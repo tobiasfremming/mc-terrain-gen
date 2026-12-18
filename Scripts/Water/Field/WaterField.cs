@@ -63,11 +63,19 @@ public sealed class WaterField : MonoBehaviour
     public const string WetnessPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldWet.compute";
     [Header("Caustics")]
     [Tooltip("Strength of the caustic light the water reflects onto rock above and beside it (overhangs, cave ceilings, walls, banks). 0 = off.")]
-    public float reflectedCausticStrength = 0.15f;
+    public float reflectedCausticStrength = 0.4f;
     [Tooltip("Metres above the water surface by which the reflected caustics are gone.")]
-    public float reflectedCausticHeight = 4f;
+    public float reflectedCausticHeight = 12f;
     [Tooltip("Metres (e-folding) the reflected caustics fade over with horizontal distance from the water (walls and banks beside it).")]
-    public float reflectedCausticReach = 2.5f;
+    public float reflectedCausticReach = 4f;
+    [Tooltip("Water depth (m) under which no reflected caustics are cast (streams stay dark).")]
+    public float causticDepthMin = WaterFieldWetness.DeepMin;
+    [Tooltip("Water depth (m) from which the reflected caustics are at full weight (gour pools).")]
+    public float causticDepthFull = WaterFieldWetness.DeepFull;
+    [Tooltip("Strength of the lamp-lit caustics under CAVE water (the lantern's light, on the pool floor). 0 = off.")]
+    public float caveUnderwaterCausticStrength = WaterFieldWetness.CaveUnderwaterStrength;
+    [Tooltip("Metres of water over which the underwater caustics fade in from the waterline (shallow margins).")]
+    public float underwaterCausticRamp = WaterFieldWetness.UnderwaterRamp;
     [Tooltip("Size of the reflected pattern, as a multiple of the underwater caustic tile (larger = softer).")]
     public float reflectedCausticScale = 2f;
     [Tooltip("Strength of the underwater caustics on the ground under field water (open-sky water only). 0 = off.")]
@@ -713,9 +721,27 @@ public sealed class WaterField : MonoBehaviour
         int t0 = TileOf(seed);
         if (t0 < 0 || _state[t0] != TileState.Built) return 0;
         int start = CellFor(seed);
-        if (start < 0) return 0;
         var g = _grid; int L = WaterColumns.Layers, n = g.N, ts = WaterColumnsGpu.TileSize;
-        if (!(g.Floor[start] < level)) return 0;
+        if (start < 0 || !(g.Floor[start] < level))
+        {
+            // the seed sits on an island or a crescent lake's centroid (above the water, or in rock): take the lowest valid cell-layer below the level in
+            // the 5 x 5 columns around it (within 3 m under the seed's height, so a cave below is not picked)
+            int si = Mathf.FloorToInt((seed.x - g.Origin.x) / g.Cell), sj = Mathf.FloorToInt((seed.z - g.Origin.z) / g.Cell), best = -1;
+            for (int dj = -2; dj <= 2; dj++)
+                for (int di = -2; di <= 2; di++)
+                {
+                    int ci = si + di, cj = sj + dj;
+                    if (ci < 0 || cj < 0 || ci >= n || cj >= n || _state[(cj / ts) * _tiles + ci / ts] != TileState.Built) continue;
+                    for (int l = 0; l < L; l++)
+                    {
+                        int k = (cj * n + ci) * L + l;
+                        if ((g.Flags[k] & WaterColumns.FlagValid) == 0 || !(g.Floor[k] < level) || g.Floor[k] < seed.y - 3f) continue;
+                        if (best < 0 || g.Floor[k] < g.Floor[best]) best = k;
+                    }
+                }
+            if (best < 0) return 0;
+            start = best;
+        }
         float r2 = maxRadius * maxRadius;
         bool Within(int ni, int nj)
         {
@@ -947,7 +973,20 @@ public sealed class WaterField : MonoBehaviour
         if (causticTexture == null) causticTexture = UnityEditor.AssetDatabase.LoadAssetAtPath<Texture2DArray>(WaterSystem.CausticTexturePath);
 #endif
         WaterFieldWetness.PublishCaustics(reflectedCausticStrength, reflectedCausticHeight, reflectedCausticReach,
-                                          reflectedCausticScale, underwaterCausticStrength, causticFlowSpeedup, causticTexture);
+                                          reflectedCausticScale, underwaterCausticStrength, causticFlowSpeedup, causticTexture,
+                                          causticDepthMin, causticDepthFull, underwaterCausticRamp, caveUnderwaterCausticStrength, HasCaveLayers());
+    }
+
+    // Any valid non-sky (cave) layer in the grid: gates the shaders' cave-underwater caustics. Rescanned once a second.
+    bool _hasCave = true; float _caveScanAt = -1f;
+    bool HasCaveLayers()
+    {
+        if (_grid == null) return false;
+        if (Time.unscaledTime < _caveScanAt) return _hasCave;
+        _caveScanAt = Time.unscaledTime + 1f;
+        var fl = _grid.Flags; bool any = false;
+        for (int i = 0; i < fl.Length && !any; i++) any = (fl[i] & (WaterColumns.FlagValid | WaterColumns.FlagSky)) == WaterColumns.FlagValid;
+        return _hasCave = any;
     }
 
     public void Tick(float dt)

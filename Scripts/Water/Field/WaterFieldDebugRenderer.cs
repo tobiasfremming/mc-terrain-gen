@@ -107,7 +107,7 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
     }
 
     // Start lakes: the labs queue (seed, level) pairs; once the window is built they are flooded with
-    // WaterField.FillBasin (before the warm-up runs). A seed that lands on an island top or in rock is retried 1.5 m lower;
+    // WaterField.FillBasin (before the warm-up runs). A seed on an island top or in rock is resolved by FillBasin itself (no blind lower retry: it could flood a cavity under a shallow pool);
     // lakes outside the window are dropped. The queue is emptied on the first frame the window is Ready.
     readonly List<(Vector3 seed, float level, float radius)> _fills = new List<(Vector3, float, float)>();
     public void QueueLake(Vector3 seed, float level, float maxRadius = float.PositiveInfinity) { _fills.Add((seed, level, maxRadius)); }
@@ -120,8 +120,7 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
         double total = 0; int n = 0;
         foreach (var (seed, level, radius) in _fills)
         {
-            double a = f.FillBasin(seed, level, radius);
-            if (a <= 0) a = f.FillBasin(seed + Vector3.down * 1.5f, level, radius);
+            double a = f.FillBasin(seed, level, radius);   // islands and rock seeds are handled by FillBasin's own 5 x 5 search
             if (a > 0) { total += a; n++; }
         }
         Debug.Log($"[WaterField] start lakes: {n} of {_fills.Count} filled, {total:F0} m3");

@@ -38,6 +38,15 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
     [Range(0f, 0.1f)] public float refractionStrength = 0.025f;
     [Tooltip("Metres of view-ray thickness over which the contact line fades in.")]
     public float shoreFade = 0.15f;
+    [Header("Thin water (streams and films)")]
+    [Tooltip("Lift of the drawn surface over thin water (m); grows to 0.10 with the surface gradient. Wet corners only.")]
+    [Range(0f, 0.15f)] public float thinLift = 0.05f;
+    [Tooltip("Minimum optical path through thin water (m), so a film tints like the edge of a lake.")]
+    [Range(0f, 2f)] public float thinMinPath = 0.8f;
+    [Tooltip("Bed brightness multiplier under thin water (1 = none).")]
+    [Range(0.3f, 1f)] public float thinBedDarken = 0.7f;
+    [Tooltip("Flow speed (m/s) at which the thin-water look is full; slower water (lake rims) fades to the plain soft shore.")]
+    [Range(0.02f, 1f)] public float thinSpeedFull = 0.15f;
     [Range(0.01f, 0.5f)] public float baseRoughness = 0.08f;
     [Range(0f, 0.5f)] public float speedRoughness = 0.15f;
     [Range(0f, 1f)] public float whitewater = 0.9f;
@@ -149,6 +158,23 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
     // dist = max(|dx|, |dz|) from the draw square's centre, half = its half side.
     public static float EdgeFade(float dist, float half) => 1f - Smooth(half - EdgeFadeWidth, half, dist);
 
+    // Thin-water mirrors (WFThinAlpha and the lift / light path / bed factor in WaterFieldSurface.shader).
+    // ThinFlow: the thin terms only apply to flowing water (streams 0.3-1 m/s), not still lake margins.
+    public static float ThinFlow(float speed, float speedFull = 0.15f) => Mathf.Clamp01(speed / Mathf.Max(speedFull, 1e-4f));
+    public static float ThinAlpha(float depth, float speed = 1f, float speedFull = 0.15f)
+        => Mathf.Clamp01((depth - 0.01f) / 0.03f) * (1f - Smooth(0.15f, 0.35f, depth)) * ThinFlow(speed, speedFull);
+    // Lift of a corner's drawn height; 0 for a dry corner (depth <= 0) so the shore clamp is untouched.
+    public static float ThinLift(float depth, float gradMag, float lift = 0.05f, float speed = 1f, float speedFull = 0.15f)
+        => depth <= 0f ? 0f : Mathf.Max(lift, Mathf.Min(0.06f * gradMag, 0.10f)) * (1f - Smooth(0.10f, 0.30f, depth)) * ThinFlow(speed, speedFull);
+    // Bed light left over a film: Beer-Lambert over the minimum path times the bed darkening (default look values).
+    public static Vector3 ThinTransmittance(float depth, float minPath = 0.8f, float bed = 0.7f, float speed = 1f, float speedFull = 0.15f)
+    {
+        float a = ThinAlpha(depth, speed, speedFull);
+        float path = minPath * a, k = Mathf.Lerp(1f, bed, a);
+        var ext = new Vector3(0.35f, 0.08f, 0.05f) + Vector3.one * 0.05f;
+        return new Vector3(Mathf.Exp(-ext.x * path), Mathf.Exp(-ext.y * path), Mathf.Exp(-ext.z * path)) * k;
+    }
+
     void SetLook()
     {
         _mat.SetVector("_Absorption", absorption);
@@ -162,6 +188,10 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
         _mat.SetFloat("_ReflectionStrength", reflectionStrength);
         _mat.SetFloat("_RefractionStrength", refractionStrength);
         _mat.SetFloat("_ShoreFade", Mathf.Max(0.005f, shoreFade));
+        _mat.SetFloat("_ThinLift", thinLift);
+        _mat.SetFloat("_ThinMinPath", thinMinPath);
+        _mat.SetFloat("_ThinBed", thinBedDarken);
+        _mat.SetFloat("_ThinSpeedFull", thinSpeedFull);
         _mat.SetFloat("_BaseRoughness", baseRoughness);
         _mat.SetFloat("_SpeedRoughness", speedRoughness);
         _mat.SetFloat("_Foam", whitewater);

@@ -58,6 +58,8 @@ Shader "MarchingCubes/Water/FieldSurface"
         float _Cell, _WetDepth;
         float3 _Origin;
 
+        float _ThinLift, _ThinMinPath, _ThinBed, _ThinSpeedFull;   // thin-water look (tunables on WaterFieldSurfaceRenderer)
+
         float2 WFUnpack(uint u) { return float2(f16tof32(u & 0xffffu), f16tof32(u >> 16)); }
 
         struct WFVertex
@@ -92,10 +94,15 @@ Shader "MarchingCubes/Water/FieldSurface"
             if (dMax <= _WetDepth) return o;   // nothing of this quad is drawn as water
             WFCorner me = cs[k];
             float y = me.height;   // dry corners were clamped to the quad's wet corners in CSCorners
+            float2 g = WFUnpack(me.grad);
+            // thin-water lift (mirror: WaterFieldSurfaceRenderer.ThinLift): wet corners only, so the shore clamp still holds
+            if (me.depth > 0.0)
+                y += max(_ThinLift, min(0.06 * length(g), 0.10)) * (1.0 - smoothstep(0.10, 0.30, me.depth))
+                     * saturate(length(WFUnpack(me.vel)) / max(_ThinSpeedFull, 1e-4));   // flowing water only: still lake rims keep the soft fade
             float2 xz = (float2(i + (k & 1u), j + (k >> 1)) * _Cell) + _Origin.xz;
             o.positionWS = float3(xz.x, y, xz.y);
             o.data = float4(me.depth, (flags & 4u) ? 1.0 : 0.0, WFUnpack(me.vel));
-            o.grad = WFUnpack(me.grad);
+            o.grad = g;
             o.cover = me.depth > 0.0 ? 1.0 : 0.0;
             o.live = true;
             return o;
@@ -104,6 +111,12 @@ Shader "MarchingCubes/Water/FieldSurface"
         // 0 under 1 cm of water, 1 from 3 cm.
         float WFDepthAlpha(float depth) { return saturate((depth - _WetDepth) / 0.02); }
 
+        // Thin-water opacity: a film of 1-4 cm is drawn from its sim depth, not from the gap to the mesh; fades out for
+        // deep water, where the shore fade governs (mirror: WaterFieldSurfaceRenderer.ThinAlpha).
+        float WFThinAlpha(float depth)
+        {
+            return saturate((depth - 0.01) / 0.03) * (1.0 - smoothstep(0.15, 0.35, depth));
+        }
         // Alpha factors (one function each; Task 4's thin-water opacity multiplies in beside them).
         // Wet/dry coverage: the plate ends softly halfway between a wet and a dry cell centre (mirror: WaterFieldSurfaceRenderer.CoverAlpha).
         float WFCoverAlpha(float cover) { return smoothstep(0.35, 0.65, cover); }
@@ -220,15 +233,16 @@ Shader "MarchingCubes/Water/FieldSurface"
                 float2 suv = GetNormalizedScreenSpaceUV(i.positionCS);
                 float sceneEye = LinearEyeDepth(SampleSceneDepth(suv), _ZBufferParams);
                 float path0 = max(sceneEye - i.eyeDepth, 0.0) * rayPerEye;
-                float shore = WaterShore(path0 * cosView, _ShoreFade);
+                float thinA = WFThinAlpha(depth) * saturate(speed / max(_ThinSpeedFull, 1e-4));   // streams only (mirror: ThinFlow)
+                float shore = max(WaterShore(path0 * cosView, _ShoreFade), thinA);
 
                 // refraction: offset by the normal, scaled down in thin water; rejected if it lands in front
                 float2 offs = float2(dot(N, t), dot(N, b)) * _RefractionStrength * saturate(path0);
                 float2 ruv = suv + offs;
                 float refrEye = LinearEyeDepth(SampleSceneDepth(ruv), _ZBufferParams);
                 if (refrEye < i.eyeDepth) { ruv = suv; refrEye = sceneEye; }
-                float path = max(refrEye - i.eyeDepth, 0.0) * rayPerEye;
-                float3 refracted = SampleSceneColor(ruv);
+                float path = max(max(refrEye - i.eyeDepth, 0.0) * rayPerEye, _ThinMinPath * thinA);   // thin water: a minimum light path
+                float3 refracted = SampleSceneColor(ruv) * lerp(1.0, _ThinBed, thinA);   // thin water darkens its bed like a lake
 
                 // absorption + scatter (open sky: sun + ambient; a cave: the dim ambient only, plus the lantern below)
                 Light sun = GetMainLight();

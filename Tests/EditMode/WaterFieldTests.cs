@@ -429,6 +429,45 @@ namespace TerrainGen.Tests
             Assert.LessOrEqual(Math.Abs(err), 0.005 * w.Sourced);
         }
 
+        // The pit of PitField with a 2 x 2 island (floor 0.5) in its middle.
+        class IslandPitField : DensityField
+        {
+            public static bool Island(float x, float z) => x >= 15f && x < 17f && z >= 15f && z < 17f;
+            public override float Sample(Vector3 p, float filterWidth) => (Island(p.x, p.z) ? 0.5f : PitField.In(p.x, p.z) ? -1f : 0f) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        [Test, Category("GPU")]
+        public void FillBasin_SeedOnIsland_FindsWater()
+        {
+            var f = Field<IslandPitField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 4f);
+            double added = w.FillBasin(new Vector3(16f, 0.7f, 16f), -0.2f);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            Assert.Greater(added, 50.0, "the seed's own floor (0.5) is above the level, the pit beside it is found");
+            Assert.AreEqual(0.8f, d[g.Index(11, 11, 0)], 0.02f, "pit cell filled to -0.2");
+            Assert.AreEqual(0f, d[g.Index(30, 30, 0)], 1e-4f, "nothing outside the pit");
+        }
+
+        // The same pit with the island's top 1.8 m up: the seed (level - 0.5) is in rock, so CellFor finds no cell.
+        class TallIslandPitField : DensityField
+        {
+            public override float Sample(Vector3 p, float filterWidth) => (IslandPitField.Island(p.x, p.z) ? 1.8f : PitField.In(p.x, p.z) ? -1f : 0f) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        [Test, Category("GPU")]
+        public void FillBasin_SeedOnTallIsland_FindsWater()
+        {
+            var f = Field<TallIslandPitField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 4f);
+            double added = w.FillBasin(new Vector3(16f, -0.7f, 16f), -0.2f);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            Assert.Greater(added, 50.0, "an island 2 m over the level still finds the pit around it");
+            Assert.AreEqual(0.8f, d[g.Index(11, 11, 0)], 0.02f, "pit cell filled to -0.2");
+            Assert.AreEqual(0f, d[g.Index(30, 30, 0)], 1e-4f, "nothing outside the pit");
+        }
+
         [Test, Category("GPU")]
         public void FillBasin_StopsAtRim()
         {
@@ -789,12 +828,51 @@ namespace TerrainGen.Tests
             const float fade = 4f, reach = 2.5f;
             float down = WaterFieldWetness.ReflectGate(depthA, 1f, 0f, -1f, fade, reach);
             Assert.Greater(down, 0.1f, "rock 1 m over 1 m deep water, facing down");
-            Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthB, 1f, 0f, -1f, fade, reach), "0.1 m deep: no caustics");
+            Assert.Less(WaterFieldWetness.ReflectGate(depthB, 1f, 0f, -1f, fade, reach), down, "0.1 m deep: less than 1 m deep");
             Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthA, 1f, 0f, 1f, fade, reach), "a face pointing up: none");
             float wall = WaterFieldWetness.ReflectGate(depthA, 1f, 1.5f, 0f, fade, reach);
             Assert.That(wall, Is.GreaterThan(0f).And.LessThan(down), "a wall 1.5 m beside the water: some, less than over it");
             Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthA, 4.5f, 0f, -1f, fade, reach), "gone 4 m above the surface");
             Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthA, -0.5f, 0f, -1f, fade, reach), "under the surface: none");
+        }
+
+        // Task 5: shallow gour pools and high cave roofs now get light; streams, up-facing faces and far water stay dark.
+        [Test]
+        public void Caustics_ReflectGate_ShallowPoolsAndRoofs()
+        {
+            var w = new GameObject("wf-caustic-defaults").AddComponent<WaterField>();
+            try
+            {
+                Assert.AreEqual(12f, w.reflectedCausticHeight);
+                Assert.AreEqual(0.4f, w.reflectedCausticStrength);
+                Assert.AreEqual(4f, w.reflectedCausticReach);
+                float h = w.reflectedCausticHeight, r = w.reflectedCausticReach;
+                Assert.GreaterOrEqual(WaterFieldWetness.ReflectGate(0.35f, 3f, 0f, -1f, h, r), 0.4f, "gour pool, roof 3 m up");
+                Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(0.02f, 1f, 0f, -1f, h, r), "a stream stays off");
+                Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(1f, 1f, 0f, 1f, h, r), "up-facing face: none");
+                Assert.Less(WaterFieldWetness.ReflectGate(1f, 1f, 40f, 0f, h, r), 1e-3f, "far from the water: none");
+                Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(1f, 13f, 0f, -1f, h, r), "above the height limit: none");
+                Assert.AreEqual(0.05f, WaterFieldWetness.DeepMin);
+                Assert.AreEqual(0.3f, WaterFieldWetness.DeepFull);
+            }
+            finally { Object.DestroyImmediate(w.gameObject); }
+        }
+
+        // Fix round 1: cave pools get lamp-lit underwater caustics; none in a stream, none at the surface, off at strength 0.
+        [Test]
+        public void Caustics_CaveUnderwater_Gate()
+        {
+            var w = new GameObject("wf-cave-uw").AddComponent<WaterField>();
+            try
+            {
+                Assert.Greater(w.caveUnderwaterCausticStrength, 0.3f, "on by default, reads clearly");
+                Assert.AreEqual(0f, WaterFieldWetness.CaveUnderwaterGate(0.02f, 0.02f), "a 2 cm stream: none");
+                Assert.AreEqual(0f, WaterFieldWetness.CaveUnderwaterGate(0.5f, 0f), "at the surface (or above it): none");
+                Assert.AreEqual(0f, WaterFieldWetness.CaveUnderwaterGate(0.5f, -1f), "above the water: none");
+                Assert.AreEqual(1f, WaterFieldWetness.CaveUnderwaterGate(0.5f, 0.3f), 1e-4f, "a 0.5 m pool, 0.3 m down: full");
+                Assert.That(WaterFieldWetness.CaveUnderwaterGate(0.5f, 0.05f), Is.GreaterThan(0f).And.LessThan(1f), "fades in from the surface");
+            }
+            finally { Object.DestroyImmediate(w.gameObject); }
         }
 
         // The shaders that include WaterCaustics.hlsl (and the water shaders) still compile.
@@ -857,7 +935,14 @@ namespace TerrainGen.Tests
                         bool touches = Wet(i + sx, j) || Wet(i, j + sz) || Wet(i + sx, j + sz);
                         float h = c[q * 4 + k].height;
                         if (touches) { shared++; if (Mathf.Abs(h - level) > 0.001f) bad++; }
-                        else { sunk++; if (h > g.Floor[idx] - 0.04f) bad++; }
+                        else
+                        {
+                            // the rule: within [wetMin - Sink, wetMin] (wetMin = the pond level here); where the bank is
+                            // above the water the corner is still under the terrain (floor - 0.04 or lower)
+                            sunk++;
+                            if (h > level + 0.001f || h < level - WaterFieldCorners.Sink - 0.001f) bad++;
+                            if (g.Floor[idx] > level && h > g.Floor[idx] - 0.04f) bad++;
+                        }
                     }
                 }
             Debug.Log($"[WaterFieldTests] corners: {interior} interior cells, {shared} shore corners on the surface, {sunk} rim corners sunk, {bad} wrong");
@@ -924,6 +1009,50 @@ namespace TerrainGen.Tests
             Assert.AreEqual(1f, WaterFieldSurfaceRenderer.EdgeFade(144f, 160f), 1e-5f);
             Assert.AreEqual(0.5f, WaterFieldSurfaceRenderer.EdgeFade(152f, 160f), 1e-5f);
             Assert.AreEqual(0f, WaterFieldSurfaceRenderer.EdgeFade(160f, 160f), 1e-5f);
+        }
+
+        // Thin water: opaque enough to see (ThinAlpha), lifted over the mesh (ThinLift), tinted and darkening its bed.
+        [Test]
+        public void Surface_ThinAlpha()
+        {
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinAlpha(0.005f), 1e-5f);
+            Assert.GreaterOrEqual(WaterFieldSurfaceRenderer.ThinAlpha(0.04f), 0.9f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinAlpha(0.5f), 1e-5f);   // the shore fade governs deep water
+        }
+
+        [Test]
+        public void Surface_ThinTransmittance()
+        {
+            Assert.LessOrEqual(WaterFieldSurfaceRenderer.ThinTransmittance(0.03f).x, 0.8f);
+            Assert.LessOrEqual(WaterFieldSurfaceRenderer.ThinTransmittance(0.05f).x, 0.6f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.ThinTransmittance(0.005f).x, 1e-4f);   // no film: untouched
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.ThinTransmittance(0.5f).x, 1e-4f);     // lakes keep their own look
+        }
+
+        // Still lake rims keep the old soft fade: the thin terms follow flow speed.
+        [Test]
+        public void Surface_ThinTerms_FollowFlowSpeed()
+        {
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinAlpha(0.08f, 0f), 1e-5f);
+            Assert.AreEqual(0.5f, WaterFieldSurfaceRenderer.ThinAlpha(0.08f, 0.075f), 1e-4f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.ThinAlpha(0.08f, 0.5f), 1e-5f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.ThinTransmittance(0.08f, 0.8f, 0.7f, 0f).x, 1e-4f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(0.03f, 1.5f, 0.05f, 0f), 1e-5f);
+            Assert.AreEqual(0.05f, WaterFieldSurfaceRenderer.ThinLift(0.03f, 0.1f, 0.05f, 0.5f), 1e-5f);
+        }
+
+        // The ~5 cm lift: on a slope break it grows with the gradient (cap 10 cm), vanishes in deep water, and never
+        // touches a dry corner (so the shore clamp of the corners compute still holds: no floating at shores).
+        [Test]
+        public void Surface_ThinLift_SlopeBreakAndShores()
+        {
+            Assert.AreEqual(0.05f, WaterFieldSurfaceRenderer.ThinLift(0.03f, 0.1f), 1e-5f);
+            Assert.AreEqual(0.05f, WaterFieldSurfaceRenderer.ThinLift(0.03f, 0.6f), 1e-5f);   // 0.036 < base
+            Assert.AreEqual(0.09f, WaterFieldSurfaceRenderer.ThinLift(0.03f, 1.5f), 1e-5f);
+            Assert.AreEqual(0.10f, WaterFieldSurfaceRenderer.ThinLift(0.03f, 5f), 1e-5f);     // capped
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(0.5f, 1.5f), 1e-5f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(-0.02f, 1.5f), 1e-5f);     // dry corner
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(0f, 1.5f), 1e-5f);
         }
 
         // ------------------------------------------------------------------ Phase 2 Task D: fall sheets
