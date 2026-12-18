@@ -1,0 +1,88 @@
+// Water field, column extraction on the GPU (mirrors WaterColumns.Extract in Scripts/Water/Field/WaterColumns.cs).
+// One thread per column. _Density holds the terrain's raw density (positive = solid) for every column of the tile,
+// one column after another, _Count samples each, bottom to top at _Step -- the order TerrainGpuSampler.DispatchGrids
+// writes when each column is its own 1 x _Count x 1 request. Includes nothing from the density HLSL.
+// Streams the column: the last four kept open-air intervals live in a small ring (the topmost four are the ones
+// that are kept), intervals thinner than _MinGap are dropped before they are counted, exactly as Extract does.
+#pragma kernel CSExtract
+
+StructuredBuffer<float> _Density;
+RWStructuredBuffer<float> _OutFloor;
+RWStructuredBuffer<float> _OutCeil;
+RWStructuredBuffer<uint> _OutFlags;
+RWStructuredBuffer<int> _OutRaw;
+
+uint _Count;       // density samples per column
+uint _Columns;     // columns in this tile (width * height)
+uint _TileW;       // columns per row of the tile
+uint _I0, _J0;     // tile's first column in the grid
+uint _GridN;       // grid width and height in columns
+float _Iso, _YBottom, _Step, _MinGap;
+
+static const uint WF_VALID = 1u, WF_DRAIN = 2u, WF_SKY = 4u;
+
+[numthreads(64, 1, 1)]
+void CSExtract(uint3 tid : SV_DispatchThreadID)
+{
+    uint c = tid.x;
+    if (c >= _Columns) return;
+
+    uint i = _I0 + c % _TileW, j = _J0 + c / _TileW;
+    bool edge = i == 0 || j == 0 || i == _GridN - 1 || j == _GridN - 1;
+
+    uint baseIdx = c * _Count;
+    float fl[4] = { 0, 0, 0, 0 };
+    float ce[4] = { 0, 0, 0, 0 };
+    bool dr[4] = { false, false, false, false };
+    int cnt = 0;
+
+    float prev = _Density[baseIdx] - _Iso;
+    bool air = prev <= 0.0;
+    float pf = _YBottom;      // floor of the interval being walked (valid while air)
+    bool pd = true;           // that floor is the bottom of the scan (drain)
+
+    for (uint k = 1; k < _Count; k++)
+    {
+        float b = _Density[baseIdx + k] - _Iso;
+        bool nowAir = b <= 0.0;
+        if (nowAir != air)
+        {
+            float y = _YBottom + ((float)(k - 1) + prev / (prev - b)) * _Step;
+            if (nowAir) { pf = y; pd = false; }
+            else if (y - pf >= _MinGap)
+            {
+                fl[0] = fl[1]; fl[1] = fl[2]; fl[2] = fl[3]; fl[3] = pf;
+                ce[0] = ce[1]; ce[1] = ce[2]; ce[2] = ce[3]; ce[3] = y;
+                dr[0] = dr[1]; dr[1] = dr[2]; dr[2] = dr[3]; dr[3] = pd;
+                cnt++;
+            }
+            air = nowAir;
+        }
+        prev = b;
+    }
+    if (air && 1e6 - pf >= _MinGap)
+    {
+        fl[0] = fl[1]; fl[1] = fl[2]; fl[2] = fl[3]; fl[3] = pf;
+        ce[0] = ce[1]; ce[1] = ce[2]; ce[2] = ce[3]; ce[3] = 1e6;
+        dr[0] = dr[1]; dr[1] = dr[2]; dr[2] = dr[3]; dr[3] = pd;
+        cnt++;
+    }
+
+    _OutRaw[c] = cnt;
+    int n = min(cnt, 4);
+    [unroll]
+    for (int l = 0; l < 4; l++)
+    {
+        uint o = c * 4 + l;
+        uint f = 0; float fo = 0.0, co = 0.0;
+        if (l < n)
+        {
+            int s = l + 4 - n;
+            f = WF_VALID;
+            if (dr[s] || edge) f |= WF_DRAIN;
+            if (ce[s] > 1e5) f |= WF_SKY;
+            fo = fl[s]; co = ce[s];
+        }
+        _OutFlags[o] = f; _OutFloor[o] = fo; _OutCeil[o] = co;
+    }
+}

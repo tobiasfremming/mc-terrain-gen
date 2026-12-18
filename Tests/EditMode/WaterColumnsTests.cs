@@ -134,6 +134,16 @@ namespace TerrainGen.Tests
             uint l8 = g.Links[g.Index(8, 8, 0)] & 255u;
             Assert.AreEqual(0u, l8);
             Assert.AreEqual(0f, g.Floor[g.Index(8, 8, (int)l8)], 1e-3f);
+            // Surface layer (floor 30) at x=9: +x goes to the single sky layer at x=10, -x to the surface layer at x=8.
+            int surf9 = g.Index(9, 8, 1);
+            Assert.AreEqual(30f, g.Floor[surf9], 1e-3f);
+            Assert.AreEqual(0u, g.Links[surf9] & 255u);
+            uint toX8 = (g.Links[surf9] >> 8) & 255u;
+            Assert.AreEqual(1u, toX8);
+            Assert.AreEqual(30f, g.Floor[g.Index(8, 8, (int)toX8)], 1e-3f);
+            // The cave layer at x=9 links -x to the cave layer at x=8, never the surface one.
+            uint caveToX8 = (g.Links[cave9] >> 8) & 255u;
+            Assert.AreEqual(0f, g.Floor[g.Index(8, 8, (int)caveToX8)], 1e-3f);
             Object.DestroyImmediate(f);
         }
 
@@ -147,6 +157,54 @@ namespace TerrainGen.Tests
             Assert.AreEqual(-1, g.CellLayerAt(new Vector3(30f, 5f, 3.5f)));   // outside
             Assert.AreEqual(-1, g.CellLayerAt(new Vector3(3.5f, -5f, 3.5f))); // inside rock
             Object.DestroyImmediate(f);
+        }
+
+        // Hand-built 3x3 grid; (1,1) is the centre. Layers are given as (floor, ceil) pairs.
+        static WaterGrid Manual(int i, int j, params float[] fc)
+        {
+            var g = new WaterGrid(Vector3.zero, 3, 1f, 100f);
+            Put(g, i, j, fc);
+            return g;
+        }
+        static void Put(WaterGrid g, int i, int j, params float[] fc)
+        {
+            for (int l = 0; l * 2 < fc.Length; l++)
+            {
+                int idx = g.Index(i, j, l);
+                g.Floor[idx] = fc[l * 2]; g.Ceil[idx] = fc[l * 2 + 1]; g.Flags[idx] = WaterColumns.FlagValid;
+            }
+        }
+        static uint Dir(WaterGrid g, int i, int j, int l, int d) => (g.Links[g.Index(i, j, l)] >> (d * 8)) & 255u;
+
+        [Test]
+        public void Link_StepUp_PrefersHighestFloorWithinStepUp()
+        {
+            var g = Manual(1, 1, 0f, 10f);
+            Put(g, 2, 1, -5f, 10f, 0.8f, 10f, 3f, 10f); // layer 2 is above ours + StepUp; layer 1 is the highest allowed
+            WaterColumns.Link(g, 0, 0, 2, 2);
+            Assert.AreEqual(1u, Dir(g, 1, 1, 0, 0));
+        }
+
+        [Test]
+        public void Link_NothingWithinStepUp_FallsBackToLowestOverlapping()
+        {
+            var g = Manual(1, 1, 0f, 10f);
+            Put(g, 0, 1, 4f, 10f, 2f, 10f); // both floors above 0 + StepUp; lowest is layer 1
+            WaterColumns.Link(g, 0, 0, 2, 2);
+            Assert.AreEqual(1u, Dir(g, 1, 1, 0, 1));
+        }
+
+        [Test]
+        public void Link_OverlapBelowMinGap_Rejected()
+        {
+            var g = Manual(1, 1, 0f, 10f);
+            // +z: layer 0 [-10, 0.5] overlaps by 0.5 < MinGap and would otherwise win on floor; layer 1 [5,10] must be used.
+            Put(g, 1, 2, -10f, 0.5f, 5f, 10f);
+            // -z: only a sub-MinGap overlap, so no link.
+            Put(g, 1, 0, -10f, 0.5f);
+            WaterColumns.Link(g, 0, 0, 2, 2);
+            Assert.AreEqual(1u, Dir(g, 1, 1, 0, 2));
+            Assert.AreEqual(255u, Dir(g, 1, 1, 0, 3));
         }
     }
 }

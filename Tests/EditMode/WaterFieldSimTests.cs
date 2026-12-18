@@ -1,0 +1,324 @@
+using System;
+using System.Collections.Generic;
+using NUnit.Framework;
+using UnityEditor;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+namespace TerrainGen.Tests
+{
+    // Task 3 of the water field: the simulation step (WaterFieldSim + WaterFieldSim.compute) on small synthetic grids.
+    public class WaterFieldSimTests
+    {
+        const string kSimPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldSim.compute";
+        const int L = WaterColumns.Layers;
+
+        readonly List<Object> _made = new List<Object>();
+        readonly List<IDisposable> _sims = new List<IDisposable>();
+
+        [TearDown]
+        public void Cleanup()
+        {
+            foreach (var s in _sims) s.Dispose();
+            _sims.Clear();
+            foreach (var o in _made) if (o != null) Object.DestroyImmediate(o);
+            _made.Clear();
+        }
+
+        T Field<T>() where T : DensityField { var f = ScriptableObject.CreateInstance<T>(); _made.Add(f); return f; }
+
+        static WaterGrid Grid(DensityField f, int n, float scanBottom, float scanTop)
+        {
+            var g = new WaterGrid(new Vector3(0f, scanBottom, 0f), n, 1f, scanTop);
+            g.BuildCpu(f, 0, 0, n - 1, n - 1);
+            return g;
+        }
+
+        WaterFieldSim Sim(WaterGrid g)
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kSimPath);
+            Assert.IsNotNull(cs, kSimPath);
+            var s = new WaterFieldSim(cs, g);
+            _sims.Add(s);
+            return s;
+        }
+
+        // Turns edge columns into walls (no drain) where `wall(i, j)` says so.
+        static void Walls(WaterGrid g, Func<int, int, bool> wall)
+        {
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    if (wall(i, j))
+                        for (int l = 0; l < L; l++) g.Flags[g.Index(i, j, l)] &= ~WaterColumns.FlagDrain;
+        }
+
+        static float Level(WaterFieldSim s, float[] d, int i, int j) { int idx = s.Grid.Index(i, j, 0); return s.SurfaceOf(idx, d[idx]); }
+
+        // ------------------------------------------------------------------ fields local to these tests
+
+        // Bowl (0.03 r^2) up to a crest at r = 12, sloping away outside; a notch on the +x side cut flat at y = 3 for
+        // r in [10, 13] (4 cells wide), then sloping away.
+        class BowlNotchField : DensityField
+        {
+            public Vector2 c = new Vector2(32f, 32f);
+            public float SurfaceY(float x, float z)
+            {
+                float dx = x - c.x, dz = z - c.y, r = Mathf.Sqrt(dx * dx + dz * dz);
+                float y = r < 12f ? 0.03f * r * r : 4.32f - 0.3f * (r - 12f);
+                if (dx > 0f && Mathf.Abs(dz) < 2f) y = Mathf.Min(y, r < 13f ? 3f : 3f - 0.3f * (r - 13f));
+                return y;
+            }
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // Ground at 0; two open pits (floor -8) joined by a tunnel (floor -8, roof -6.5) under 6.5 m of rock.
+        class UTubeField : DensityField
+        {
+            public static bool PitA(float x, float z) => x >= 16f && x < 24f && z >= 28f && z < 36f;
+            public static bool PitB(float x, float z) => x >= 40f && x < 48f && z >= 28f && z < 36f;
+            static bool Tunnel(float x, float z) => x >= 24f && x < 40f && z >= 31f && z < 33f;
+            public override float Sample(Vector3 p, float filterWidth)
+            {
+                if (PitA(p.x, p.z) || PitB(p.x, p.z)) return -(p.y + 8f);
+                if (Tunnel(p.x, p.z)) return Mathf.Max(-(p.y + 8f), Mathf.Min(-p.y, p.y + 6.5f));
+                return -p.y;
+            }
+            protected override void OnValidate() { }
+        }
+
+        // Ground at 0 with a 6 x 6 shaft whose floor slopes from -100 up by 0.2 per metre in x.
+        class ShaftField : DensityField
+        {
+            public static bool In(float x, float z) => x >= 28f && x < 34f && z >= 28f && z < 34f;
+            public override float Sample(Vector3 p, float filterWidth)
+                => In(p.x, p.z) ? (-100f + 0.2f * (p.x - 28f)) - p.y : -p.y;
+            protected override void OnValidate() { }
+        }
+
+        // Ground at 0 with a 12 x 12 pit 1 m deep in the middle of a 32 m window.
+        class PitField : DensityField
+        {
+            public static bool In(float x, float z) => x >= 10f && x < 22f && z >= 10f && z < 22f;
+            public override float Sample(Vector3 p, float filterWidth) => (In(p.x, p.z) ? -1f : 0f) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // ------------------------------------------------------------------ tests
+
+        [Test, Category("GPU")]
+        public void Mass_Conserved_WithEdgeDrain()
+        {
+            var f = Field<TiltedPlaneField>();
+            f.normal = new Vector3(0.03f, 1f, 0.01f).normalized;
+            var g = Grid(f, 128, -10f, 6f);
+            var s = Sim(g);
+            Assert.GreaterOrEqual(s.AddSource(g.Index(64, 64, 0), 2f), 0);
+            s.StepAllNow(30000);   // 10 min of water time
+            double v = s.VolumeNow(), dr = s.DrainedNow(), lost = s.Lost, src = s.Sourced;
+            double err = v + dr + lost - src;
+            Debug.Log($"[WaterFieldSimTests] mass: sourced {src:F2} volume {v:F2} drained {dr:F2} lost {lost:F2} error {err:F3} m3 ({100 * err / src:F3} %)");
+            Assert.AreEqual(1200.0, src, 0.01);   // springs are counted with the float dt the GPU uses
+            Assert.Greater(dr, 0.25 * src, "the water should have reached the edge and drained");
+            Assert.LessOrEqual(Math.Abs(err), 0.005 * src);
+        }
+
+        [Test, Category("GPU")]
+        public void Manning_NormalDepth_UniformSlope()
+        {
+            const float S = 0.02f, q = 0.5f, n = 0.035f;
+            var f = Field<TiltedPlaneField>();
+            f.normal = new Vector3(S, 1f, 0f).normalized;   // y = -S x
+            var g = Grid(f, 128, -10f, 6f);
+            // infinitely wide: the side edges (z) and the top edge are walls (mirrors); only the bottom edge drains
+            Walls(g, (i, j) => i == 0 || j == 0 || j == g.N - 1);
+            for (int c = 0; c < g.Manning.Length; c++) g.Manning[c] = n;
+            var s = Sim(g);
+            s.Upload();
+            s.Evaporation = 0f;
+            for (int j = 0; j < g.N; j++) Assert.GreaterOrEqual(s.AddSource(g.Index(0, j, 0), q * g.Cell), 0);
+            s.StepAllNow(20000);   // 400 s; a kinematic wave crosses 128 m in under a minute
+            float expected = Mathf.Pow(n * q / Mathf.Sqrt(S), 0.6f);
+            var d = s.ReadDepthNow();
+            double sum = 0; int cnt = 0;
+            for (int j = 32; j < 96; j++) { sum += d[g.Index(64, j, 0)]; cnt++; }
+            float mid = (float)(sum / cnt);
+            Debug.Log($"[WaterFieldSimTests] Manning: mid-slope depth {mid:F4} m, normal depth {expected:F4} m ({100 * (mid - expected) / expected:F1} %)");
+            Assert.AreEqual(expected, mid, 0.10f * expected);
+        }
+
+        [Test, Category("GPU")]
+        public void Lake_FillsToSpill_OutletAtRim()
+        {
+            var f = Field<BowlNotchField>();
+            var g = Grid(f, 64, -10f, 10f);
+            var s = Sim(g);
+            s.Evaporation = 0f; s.ThinLoss = 0f;   // a pure spill test: every drop the spring adds leaves over the rim
+            // start just under the notch so the test doesn't spend an hour filling the bowl
+            var d0 = new float[s.Count];
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float dx = i + 0.5f - f.c.x, dz = j + 0.5f - f.c.y;
+                    int idx = g.Index(i, j, 0);
+                    if (dx * dx + dz * dz < 100f && g.Floor[idx] < 2.99f) d0[idx] = 2.99f - g.Floor[idx];
+                }
+            s.SetDepth(d0);
+            Assert.GreaterOrEqual(s.AddSource(g.Index(32, 32, 0), 0.01f), 0);
+            s.StepAllNow(80000);
+            double drained0 = s.DrainedNow();
+            s.StepAllNow(10000);   // 30 min in all; the last 200 s measure the outflow
+            double outRate = (s.DrainedNow() - drained0) / 200.0;
+            var d = s.ReadDepthNow();
+            var fl = s.ReadFluxNow();
+            float level = Level(s, d, 32, 32);
+            int notchFlowing = 0, rimLeaks = 0; float worstLeak = 0f;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float dx = i + 0.5f - f.c.x, dz = j + 0.5f - f.c.y, r = Mathf.Sqrt(dx * dx + dz * dz);
+                    if (r < 11.5f || r > 12.5f) continue;   // the crest ring
+                    var o = fl[g.Index(i, j, 0)];
+                    float out1 = o.x + o.y + o.z + o.w;
+                    bool notch = dx > 0f && Mathf.Abs(dz) < 2f;
+                    if (notch) { if (out1 > 1e-4f) notchFlowing++; }
+                    else if (out1 > 0f) { rimLeaks++; worstLeak = Mathf.Max(worstLeak, out1); }
+                }
+            Debug.Log($"[WaterFieldSimTests] lake: level {level:F4} m (notch floor 3.0), notch rim cells flowing {notchFlowing}, other rim cells flowing {rimLeaks} (max {worstLeak:E2} m3/s), outflow over the last 200 s {outRate:F4} m3/s (spring 0.01)");
+            Assert.AreEqual(3f, level, 0.03f);
+            Assert.AreEqual(0.01, outRate, 0.0025, "at spill, what the spring adds leaves over the rim");
+            Assert.Greater(notchFlowing, 0, "the outlet should run over the notch");
+            Assert.AreEqual(0, rimLeaks, "only notch cells may flow out over the rim");
+        }
+
+        [Test, Category("GPU")]
+        public void UTube_Equalises()
+        {
+            var f = Field<UTubeField>();
+            var g = Grid(f, 64, -12f, 5f);
+            var s = Sim(g);
+            s.Evaporation = 0f; s.ThinLoss = 0f;
+            int tunnel = g.Index(32, 32, 0);
+            Assert.AreEqual(-6.5f, g.Ceil[tunnel], 0.01f, "the tunnel roof");
+            var d0 = new float[s.Count];
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    if (UTubeField.PitA(i + 0.5f, j + 0.5f)) { int idx = g.Index(i, j, 0); d0[idx] = -0.5f - g.Floor[idx]; }
+            s.SetDepth(d0);
+            string trace = "";
+            float a = 0f, b = 0f;
+            for (int k = 0; k < 20; k++)
+            {
+                s.StepAllNow(3000);   // 1 min
+                var d = s.ReadDepthNow();
+                a = Level(s, d, 20, 32); b = Level(s, d, 44, 32);
+                trace += $"{a - b:F3} ";
+            }
+            Debug.Log($"[WaterFieldSimTests] U-tube: level A {a:F4} m, B {b:F4} m (tunnel roof -6.5, expected about -5); A-B per minute: {trace}");
+            Assert.AreEqual(a, b, 0.05f);
+            Assert.Greater(b, -6.5f + 0.5f, "B must rise above the tunnel roof: the flooded tunnel carries pressure");
+        }
+
+        [Test, Category("GPU")]
+        public void DeepColumn_Stable()
+        {
+            var f = Field<ShaftField>();
+            var g = Grid(f, 64, -110f, 5f);
+            var s = Sim(g);
+            s.Evaporation = 0f; s.ThinLoss = 0f;
+            var cells = new List<int>();
+            var d0 = new float[s.Count];
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    if (ShaftField.In(i + 0.5f, j + 0.5f)) { int idx = g.Index(i, j, 0); cells.Add(idx); d0[idx] = -10f - g.Floor[idx]; }
+            Assert.AreEqual(36, cells.Count);
+            Assert.Greater(d0[cells[0]], 89f);
+            d0[cells[0]] += 0.005f;   // a 5 mm bump to excite the column
+            s.SetDepth(d0);
+            var windows = new float[5];
+            for (int w = 0; w < 5; w++)
+            {
+                var start = s.ReadDepthNow();
+                float m = 0f;
+                for (int k = 0; k < 10; k++)
+                {
+                    s.StepAllNow(100);
+                    var d = s.ReadDepthNow();
+                    foreach (int idx in cells) m = Mathf.Max(m, Mathf.Abs(d[idx] - start[idx]));
+                }
+                windows[w] = m;
+            }
+            Debug.Log($"[WaterFieldSimTests] deep column: max |dlevel| per 1000-step window (m): {string.Join(", ", Array.ConvertAll(windows, x => x.ToString("E2")))}");
+            foreach (float w in windows) Assert.LessOrEqual(w, 0.01f);
+            Assert.LessOrEqual(windows[4], windows[0] + 1e-4f, "oscillation grows");
+        }
+
+        [Test, Category("GPU")]
+        public void Fall_MarkedAtCliff()
+        {
+            var f = Field<HalfSlopeField>();
+            f.edgeX = 100f; f.slopeDeg = 80f;
+            var g = Grid(f, 128, -40f, 10f);
+            var s = Sim(g);
+            Assert.GreaterOrEqual(s.AddSource(g.Index(95, 64, 0), 0.5f), 0);
+            s.StepAllNow(6000);   // 2 min
+            var mask = s.FallMask;
+            var d = s.ReadDepthNow();
+            int lips = 0, wrong = 0; string firstWrong = null;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    for (int l = 0; l < L; l++)
+                    {
+                        uint m = mask[g.Index(i, j, l)];
+                        if (m == 0) continue;
+                        if (i == 99 && l == 0 && m == 1u) lips++;
+                        else { wrong++; if (firstWrong == null) firstWrong = $"({i},{j},{l}) mask {m}"; }
+                    }
+            Debug.Log($"[WaterFieldSimTests] fall: lip cells marked {lips}, others {wrong} {firstWrong}; lip depth {d[g.Index(99, 64, 0)]:F4} m");
+            Assert.Greater(lips, 0, "the lip over the cliff should be marked");
+            Assert.AreEqual(0, wrong, "only the lip cells may carry fall bits, in +x");
+        }
+
+        [Test, Category("GPU")]
+        public void ThinWater_DriesUp()
+        {
+            // a 2 cm film on a flat walled plane is gone in 30 min
+            var plane = Field<PlaneField>();
+            var g = Grid(plane, 32, -5f, 5f);
+            Walls(g, (i, j) => true);
+            var s = Sim(g);
+            s.Upload();
+            s.Evaporation = 0f;
+            s.ThinLoss = 2e-5f;   // tests the mechanism, not the default (2e-6 would take 2.8 h)
+            var film = new float[s.Count];
+            for (int c = 0; c < g.N * g.N; c++) film[c * L] = 0.02f;
+            s.SetDepth(film);
+            s.StepAllNow(90000);
+            var d = s.ReadDepthNow();
+            float left = 0f; foreach (float x in d) left = Mathf.Max(left, x);
+            double lost = s.Lost;
+            Debug.Log($"[WaterFieldSimTests] thin: film max depth after 30 min {left:E2} m; lost {lost:F3} of {0.02 * g.N * g.N:F3} m3");
+            Assert.LessOrEqual(left, 1e-6f);
+            Assert.AreEqual(0.02 * g.N * g.N, lost, 1e-3 * 0.02 * g.N * g.N);
+
+            // a 1 m pond loses under 1 cm per hour to ThinLoss
+            var pit = Field<PitField>();
+            var g2 = Grid(pit, 32, -5f, 5f);
+            var s2 = Sim(g2);
+            s2.Evaporation = 0f;
+            s2.ThinLoss = 2e-5f;  // the same loss rate as the film: it must not touch water over 5 cm
+            var pond = new float[s2.Count];
+            int centre = g2.Index(16, 16, 0);
+            Assert.AreEqual(-1f, g2.Floor[centre], 1e-3f);
+            for (int j = 0; j < g2.N; j++)
+                for (int i = 0; i < g2.N; i++)
+                    if (PitField.In(i + 0.5f, j + 0.5f)) pond[g2.Index(i, j, 0)] = 0.95f;
+            s2.SetDepth(pond);
+            s2.StepAllNow(180000);   // 1 h
+            float after = s2.ReadDepthNow()[centre];
+            Debug.Log($"[WaterFieldSimTests] thin: pond depth 0.95 -> {after:F5} m after 1 h");
+            Assert.Less(0.95f - after, 0.01f);
+        }
+    }
+}
