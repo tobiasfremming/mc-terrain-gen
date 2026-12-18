@@ -417,7 +417,7 @@ public static class WaterRiverConform
                 float surfNow = bed + Mathf.Clamp(path[i] - bed, 0.06f, depth);
                 float hw2 = 0.5f * r.width[i], st2 = Mathf.Clamp(hw2 / 8f, 0.2f, 0.5f);
                 float L2 = Side(f, c, -nrm[i], surfNow, bed - 0.3f, hw2, st2, out _), R2 = Side(f, c, nrm[i], surfNow, bed - 0.3f, hw2, st2, out _);
-                r.width[i] = Mathf.Max(0.6f, 2f * Mathf.Min(hw2, Mathf.Min(L2, R2)));
+                r.width[i] = Mathf.Max(0.2f, 2f * Mathf.Min(hw2, Mathf.Min(L2, R2)));   // may narrow to 0.2 m over a step (a 0.6 m floor put the edges over the drop: 5 of 618 edges > 1 m in Unity)
             }
             r.surface[i] = bed + Mathf.Clamp(path[i] - bed, 0.08f, depth);
             bedY[i] = bed;
@@ -469,7 +469,7 @@ public static class WaterRiverConform
         {
             Vector3 p = c + dir * d;
             if (Solid(f, p.x, surf - 0.03f, p.z)) { bank = true; return Mathf.Min(d + 0.2f, hw + 0.6f); }
-            if (d <= hw && !Solid(f, p.x, floorY, p.z)) return Mathf.Max(d - step, 0.3f);   // the ground under the edge no lower than the centre's bed - 0.3 m (W12)
+            if (d <= hw && !Solid(f, p.x, floorY, p.z)) return Mathf.Max(d - step, 0.1f);   // the ground under the edge no lower than the centre's bed - 0.3 m (W12)
         }
         return hw;
     }

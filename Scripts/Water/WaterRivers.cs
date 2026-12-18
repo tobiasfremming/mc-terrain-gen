@@ -192,6 +192,7 @@ public class WaterRivers : MonoBehaviour
         if (_mat != null) Destroy(_mat);
         if (_mistMat != null) Destroy(_mistMat);
         if (_strandMat != null) Destroy(_strandMat);
+        if (_cascadeMat != null) Destroy(_cascadeMat);
         if (_fallMat != null) Destroy(_fallMat);
         if (_riverRockMat != null) Destroy(_riverRockMat);
         if (_rockMeshes != null) foreach (var m in _rockMeshes) if (m != null) Destroy(m);
@@ -294,6 +295,9 @@ public class WaterRivers : MonoBehaviour
             var flowAtlas = WaterParticles.FlowAtlas;
             if (flowAtlas != null) { _mat.SetTexture("_FlowAtlas", flowAtlas); _mat.SetFloat("_UseFlowAtlas", 1f); }
             _mat.SetFloat("_CaveDark", cave ? 1f : 0f);
+            // caves: streams narrower than 3.5 m fade out from 34 to 44 m (the terrain's LOD0 box is 48 m; beyond it
+            // the gour rims and grooves holding them are not resolved and the ribbons read as floating strips)
+            if (cave) _mat.SetVector("_NearFade", new Vector4(34f, 44f, 3.5f, 0f));
         }
         for (int r = 0; r < hydrology.rivers.Count; r++)
         {
@@ -369,7 +373,7 @@ public class WaterRivers : MonoBehaviour
                             cgo.transform.SetParent(transform, false);
                             cgo.AddComponent<MeshFilter>().sharedMesh = BuildStrandMesh(run, dir.sqrMagnitude > 1e-6f ? dir.normalized : Vector3.forward, 0.8f * w, 1.5f, (uint)(r * 977 + i0), true);
                             var cmr = cgo.AddComponent<MeshRenderer>();
-                            cmr.sharedMaterial = _strandMat;
+                            cmr.sharedMaterial = CascadeMaterial();
                             cmr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
                             cmr.receiveShadows = false;
                             _made.Add(cgo);
@@ -718,6 +722,19 @@ public class WaterRivers : MonoBehaviour
     [Tooltip("Strands within this distance; the simple body beyond (LOD).")]
     public float strandRange = 120f;
     Material _strandMat;
+
+    Material _cascadeMat;
+
+    // Cascades' strands: the falls' material; in caves fading out before the terrain's LOD0 edge like the small
+    // ribbons they lie on.
+    Material CascadeMaterial()
+    {
+        if (_cascadeMat != null) return _cascadeMat;
+        if (StrandMaterial() == null) return null;
+        _cascadeMat = new Material(_strandMat) { name = "WaterFall cascade strands (runtime)", hideFlags = HideFlags.DontSave };
+        if (cave) _cascadeMat.SetVector("_NearFade", new Vector4(34f, 44f, 0f, 0f));
+        return _cascadeMat;
+    }
 
     Material StrandMaterial()
     {

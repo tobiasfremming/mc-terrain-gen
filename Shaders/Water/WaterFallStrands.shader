@@ -16,6 +16,7 @@ Shader "MarchingCubes/WaterFallStrands"
         _Atlas ("Fall atlas (linear)", 2D) = "black" {}
         _Speed ("Scroll speed (tau per s)", Float) = 1.0
         _CaveDark ("Underground (no sky)", Range(0, 1)) = 0
+        _NearFade ("Fade with distance (x from m, y to m; y = 0 off)", Vector) = (0, 0, 0, 0)
     }
     SubShader
     {
@@ -42,6 +43,7 @@ Shader "MarchingCubes/WaterFallStrands"
 
             TEXTURE2D(_Atlas); SAMPLER(sampler_Atlas);
             float _Speed, _CaveDark;
+            float4 _NearFade;
 
             struct Attributes { float3 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; float2 uv1 : TEXCOORD1; float4 color : COLOR; };
             struct Varyings
@@ -87,6 +89,7 @@ Shader "MarchingCubes/WaterFallStrands"
                 float lip = smoothstep(0.0, 0.5, s);
                 float foot = 1.0 - smoothstep(drop + 0.1, drop + 0.4, s);   // on to the landing (it ends under the surface)
                 float a = strand * breakup * lip * foot * i.color.a;
+                if (_NearFade.y > 0.0) a *= 1.0 - smoothstep(_NearFade.x, _NearFade.y, length(_WorldSpaceCameraPos - i.positionWS));
                 if (core) a *= 0.7 * (1.0 - smoothstep(0.12, 0.28, f01));   // the coherent column, near the lip only
                 if (a <= 0.003) discard;
 

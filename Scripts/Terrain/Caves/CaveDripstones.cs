@@ -468,7 +468,7 @@ public class CaveDripstones : MonoBehaviour
                     float px = (q.x - pool.centre.x) / (pool.radii.x + 1f), pz = (q.z - pool.centre.z) / (pool.radii.y + 1f);
                     if (px * px + pz * pz < 1f) { dry = false; break; }
                 }
-                Cluster(s, q, h, Mathf.Lerp(1.8f, 3.2f, U(h, 4)), dry, Vector3.right, false, dry ? 0.25f : 0.5f, 1f);
+                Cluster(s, q, h, Mathf.Lerp(1.8f, 3.2f, U(h, 4)), dry, Vector3.right, false, dry ? 0.15f : 0.3f, 1f);
             }
         }
         // the island: stalagmites on its peak, its shoulder and its second summit; stalactites over the water round it
@@ -571,7 +571,7 @@ public class CaveDripstones : MonoBehaviour
             float fall = 1f - 0.75f * (r / Mathf.Max(spread, 1e-3f));
             float L = straws ? (0.25f + 0.5f * U(hk, 3)) * (k == 0 ? 1.5f : 1f) : big * fall * (k == 0 ? 1f : 0.25f + 0.6f * U(hk, 3));
             float room = ck - floor - headroom;
-            if (k == 0 && floorOk && !straws && L > 0.6f * H)
+            if (k == 0 && floorOk && !straws && (L > 0.6f * H || (hang < 0.5f && U(hk, 8) < 0.35f)))
             {
                 // the drip point meets its stalagmite: a column, fat at both ends
                 float rc = Mathf.Clamp(0.12f * H, 0.5f, 2.2f);
@@ -579,6 +579,9 @@ public class CaveDripstones : MonoBehaviour
                 column = true;
                 continue;
             }
+            // round 8: a floor-biased cluster (the terrace descent) drops its big drip-point stalactite; a few small
+            // ones stay
+            if (hang < 0.5f && (k == 0 || L > 1.5f)) continue;
             L = Mathf.Min(L, room);
             if (L < 0.2f) continue;
             float rb = straws ? 0.03f + 0.02f * U(hk, 5) : Mathf.Clamp(0.08f + 0.16f * L, 0.15f, 2.6f) * (0.8f + 0.4f * U(hk, 5));
@@ -586,7 +589,7 @@ public class CaveDripstones : MonoBehaviour
             Add(s, mesh, new Vector3(p.x, ck + 0.15f, p.z), U(hk, 4), new Vector3(rb, L + 0.15f, rb));
         }
         // a curtain along the band from the cluster's edge
-        if (!straws && U(h, 11) < 0.35f)
+        if (!straws && U(h, 11) < 0.35f * Mathf.Min(1f, 2f * hang))
         {
             float w = 2f + 4f * U(h, 12), L = Mathf.Min((0.6f + 2.2f * U(h, 13)) * Mathf.Max(1f, 0.7f * scale), H - headroom);
             Vector3 p = q + along.normalized * (spread + 0.5f * w);

@@ -30,6 +30,7 @@ Shader "MarchingCubes/WaterStream"
         _HasFlow ("Has a flow field", Float) = 0
         _FlowAtlas ("Flow atlas (linear: R streaks, G foam lines, B riffles, A edge noise)", 2D) = "black" {}
         _UseFlowAtlas ("Use the flow atlas", Float) = 0
+        _NearFade ("Small streams fade (x from m, y to m, z below width m; y = 0 off)", Vector) = (0, 0, 0, 0)
         _RibbonLength ("Ribbon length (m)", Float) = 1
     }
     SubShader
@@ -62,6 +63,7 @@ Shader "MarchingCubes/WaterStream"
             float _HasFlow;           // 0 (no field: the lip pieces): flow straight along at the vertex speed
             TEXTURE2D(_FlowAtlas); SAMPLER(sampler_FlowAtlas);   // Tools~/water/flow_atlas.py: 1 tile = 4 m across, 8 m along
             float _UseFlowAtlas;
+            float4 _NearFade;   // caves: small ribbons fade out before the terrain's LOD0 edge (their gour rims are not resolved beyond)
             float4 FlowAtlas2(float2 a0, float2 a1, float w0)   // two advected phases, cross-faded
             {
                 float4 s0 = SAMPLE_TEXTURE2D(_FlowAtlas, sampler_FlowAtlas, a0 / float2(4.0, 8.0));
@@ -241,7 +243,8 @@ Shader "MarchingCubes/WaterStream"
                 float edge = saturate((0.5 * widthM - abs(xm) - bankIn) / min(1.6, 0.3 * widthM));
                 edge = edge * edge * (3.0 - 2.0 * edge);
                 float wetBank = thin * 0.35;   // the wet line holds where the water thins out
-                return half4(col, saturate(max(max(shore, foam), wetBank)) * i.color.a * lerp(edge, 1.0, 0.5 * foam));
+                float nearFade = (_NearFade.y > 0.0 && widthM < _NearFade.z) ? 1.0 - smoothstep(_NearFade.x, _NearFade.y, viewDist) : 1.0;
+                return half4(col, saturate(max(max(shore, foam), wetBank)) * i.color.a * lerp(edge, 1.0, 0.5 * foam) * nearFade);
             }
             ENDHLSL
         }

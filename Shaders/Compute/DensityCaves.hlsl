@@ -376,11 +376,13 @@ float MC_CaveEvalGour(CavePrim P, float3 q)
     float R = P.radii.x * (1.0 + P.r * sin(P.n1 * th + P.n2) + 0.5 * P.r * sin((P.n1 + 3.0) * th + 2.0 * P.n2));
     float ht = P.radii.z * (1.0 + 0.3 * sin(3.0 * th + P.n2));
     float lip = sqrt(1.0 + 2.25 * P.r * P.r * P.n1 * P.n1);
-    float ring = (abs(rr - R) - ht) / lip * min(1.0, P.radii.y);
+    float px = abs(rr - R) / lip * min(1.0, P.radii.y);
     float t2 = th - P.s0 + 3.14159265;
     float dn = t2 - floor(t2 / 6.28318531) * 6.28318531 - 3.14159265;
     float top = P.len - (P.len + 0.02) * exp(-dn * dn * 16.0);
-    return max(ring, max(y - top, -3.0 - y));
+    float rc = 0.8 * ht, cy = 0.5 * (top - 3.0), hy = 0.5 * (top + 3.0);   // a rounded cross-section (CaveNetwork.EvalGour)
+    float dx = px - (ht - rc), dy = abs(y - cy) - (hy - rc);
+    return length(max(float2(dx, dy), 0.0)) + min(max(dx, dy), 0.0) - rc;
 }
 
 // CaveNetwork.FloorLateral / PathU / StreamU.

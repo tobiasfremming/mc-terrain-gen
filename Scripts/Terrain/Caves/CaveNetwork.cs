@@ -1368,7 +1368,7 @@ public sealed class CaveNetwork
                         cl = (int)(hs & 0x7FFFFFFF),
                         R = Mathf.Lerp(1.3f, 1.9f, U01(Salt(hp, 3u, seed))), asp = Mathf.Lerp(0.75f, 1.25f, U01(Salt(hp, 4u, seed))),
                         amp = Mathf.Lerp(0.06f, 0.14f, U01(Salt(hp, 5u, seed))), k = 4f + Mathf.Floor(U01(Salt(hp, 6u, seed)) * 4f),
-                        ph = U01(Salt(hp, 7u, seed)) * 6.2831853f, halfT = Mathf.Lerp(0.3f, 0.38f, U01(Salt(hp, 8u, seed))),
+                        ph = U01(Salt(hp, 7u, seed)) * 6.2831853f, halfT = Mathf.Lerp(0.4f, 0.5f, U01(Salt(hp, 8u, seed))),   // (round 8: 0.8-1 m thick: rims thinner than the 0.5 m voxels faceted)
                         yaw = U01(Salt(hp, 9u, seed)) * Mathf.PI,
                     };
                     // the notch: toward the floor's fall (along the descent, nudged sideways by the lateral slope)
@@ -1420,10 +1420,14 @@ public sealed class CaveNetwork
         float R = P.radii.x * (1f + P.r * Mathf.Sin(P.n1 * th + P.n2) + 0.5f * P.r * Mathf.Sin((P.n1 + 3f) * th + 2f * P.n2));
         float ht = P.radii.z * (1f + 0.3f * Mathf.Sin(3f * th + P.n2));
         float lip = Mathf.Sqrt(1f + 2.25f * P.r * P.r * P.n1 * P.n1);   // the lobes' slope (with the second harmonic)
-        float ring = (Mathf.Abs(rr - R) - ht) / lip * Mathf.Min(1f, P.radii.y);
+        float px = Mathf.Abs(rr - R) / lip * Mathf.Min(1f, P.radii.y);
         float dn = Mathf.Repeat(th - P.s0 + Mathf.PI, 2f * Mathf.PI) - Mathf.PI;
         float top = P.len - (P.len + 0.02f) * Mathf.Exp(-dn * dn * 16f);
-        return Mathf.Max(ring, Mathf.Max(y - top, -3f - y));
+        // round 8: a rounded cross-section (crest radius 0.8 x the half thickness), from 3 m under the water to the crest
+        float rc = 0.8f * ht, cy = 0.5f * (top - 3f), hy = 0.5f * (top + 3f);
+        float dx = px - (ht - rc), dy = Mathf.Abs(y - cy) - (hy - rc);
+        float ox = Mathf.Max(dx, 0f), oy = Mathf.Max(dy, 0f);
+        return Mathf.Sqrt(ox * ox + oy * oy) + Mathf.Min(Mathf.Max(dx, dy), 0f) - rc;
     }
 
     // A stretch of the descent's floor (kFloorSeg, rock): a = its start on the path line (x along e1 = the descent,
@@ -1608,13 +1612,16 @@ public sealed class CaveNetwork
         var o2 = ie1 * (0.22f * hw) - ie2 * (0.06f * hw);
         var oS = -ie1 * (0.55f * hw) + ie2 * (0.25f * hw);
         summit2 = new Vector3(b.x + oS.x, topS, b.z + oS.z);
+        // round 8: one rugged warped massif - every piece fully rounded (no flat tops: they read as terraces) and
+        // roughened by 0.85 of the wall detail, overlapping so they merge
+        Prim Blob(Vector3 c, Vector3 a1, Vector3 a2, Vector3 half) => SolidBox(c, a1, a2, half, 0.95f * Mathf.Min(half.x, half.z), 0.85f);
         return new[]
         {
-            SolidBox(At(Vector3.zero, top0), ie1, ie2, new Vector3(hw, 0.5f * (top0 - bed), 0.8f * hw), 6f, 0.6f),
-            SolidBox(At(o1, top1), ie1, ie2, new Vector3(0.68f * hw, 0.5f * (top1 - bed), 0.55f * hw), 5f, 0.6f),
-            SolidBox(At(o2, top2), ie2, ie1, new Vector3(0.42f * hw, 0.5f * (top2 - bed), 0.38f * hw), 4f, 0.6f),
-            SolidBox(At(o2 + ie2 * (0.05f * hw), peak), ie1, ie2, new Vector3(0.2f * hw, 0.5f * (peak - bed), 0.22f * hw), 2.5f, 0.6f),
-            SolidBox(At(oS, topS), ie2, ie1, new Vector3(0.3f * hw, 0.5f * (topS - bed), 0.28f * hw), 3.5f, 0.6f),
+            Blob(At(Vector3.zero, top0), ie1, ie2, new Vector3(hw, 0.5f * (top0 - bed), 0.8f * hw)),
+            Blob(At(o1, top1), ie1, ie2, new Vector3(0.68f * hw, 0.5f * (top1 - bed), 0.55f * hw)),
+            Blob(At(o2, top2), ie2, ie1, new Vector3(0.42f * hw, 0.5f * (top2 - bed), 0.38f * hw)),
+            Blob(At(o2 + ie2 * (0.05f * hw), peak), ie1, ie2, new Vector3(0.2f * hw, 0.5f * (peak - bed), 0.22f * hw)),
+            Blob(At(oS, topS), ie2, ie1, new Vector3(0.3f * hw, 0.5f * (topS - bed), 0.28f * hw)),
         };
     }
 
