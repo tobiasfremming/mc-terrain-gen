@@ -58,7 +58,31 @@ public static class WaterRiverConform
     public static void Conform(DensityField f, HydrologyAsset h, Settings s)
     {
         if (f is null || h is null) return;   // not Unity's ==: this runs on a worker
-        for (int r = 0; r < h.rivers.Count; r++)
+        // the rivers are independent here (each writes only its own points and falls): conformed on a few dedicated
+        // threads (the conform was 40-50 s on one for the labs' 50-105 streams)
+        int next = -1;
+        System.Exception err = null;
+        int nThreads = Mathf.Clamp(System.Environment.ProcessorCount - 2, 1, 6);
+        var threads = new System.Threading.Thread[nThreads];
+        for (int t = 0; t < nThreads; t++)
+        {
+            threads[t] = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    for (int r; (r = System.Threading.Interlocked.Increment(ref next)) < h.rivers.Count;) ConformOne(f, h, s, r);
+                }
+                catch (System.Exception e) { err = e; }
+            }) { IsBackground = true, Name = "WaterRiverConform" };
+            threads[t].Start();
+        }
+        foreach (var th in threads) th.Join();
+        if (err != null) throw new System.Exception("WaterRiverConform: " + err.Message, err);
+        AfterRivers(f, h, s);
+    }
+
+    static void ConformOne(DensityField f, HydrologyAsset h, Settings s, int r)
+    {
         {
             var map = Resample(h.rivers[r], s.spacing);
             foreach (var fd in h.falls)
@@ -68,7 +92,8 @@ public static class WaterRiverConform
                 if (fd.river == r) for (int i = fd.from + 1; i < fd.to && i < skip.Length; i++) skip[i] = true;
             float lake = float.NaN;
             int fl = h.rivers[r].fromLake;
-            if (fl >= 0 && h.lakes != null && fl < h.lakes.Count) lake = h.lakes[fl].spill;
+            // (the bake's spill is NOT used: seen in Unity, a stream whose first point lay outside the poured lake was
+            // held at the spill, 0.9 m over its bed; only water actually registered under the start sets a level)
             // the lake as poured (W13: a pour short of the spill drew the water lower than the stream's start, which
             // then climbed out of it): the registered body holding the stream's first point sets the level
             if (s.bodies != null && h.rivers[r].points.Length > 0)
@@ -83,6 +108,10 @@ public static class WaterRiverConform
             }
             ConformRiver(f, h.rivers[r], s, skip, lake);
         }
+    }
+
+    static void AfterRivers(DensityField f, HydrologyAsset h, Settings s)
+    {
         foreach (var k in h.rocks)
         {
             float bed = BedBelow(f, k.position.x, k.position.y + 0.5f * k.size, k.position.z, 2f, 4f + k.size);
@@ -360,7 +389,7 @@ public static class WaterRiverConform
             float surf = bed + Mathf.Clamp(r.surface[i] - bed, 0.08f, depth);
             float hw = 0.5f * r.width[i];
             float step = Mathf.Clamp(hw / 8f, 0.2f, 0.5f);
-            float L = Side(f, c, -nrm[i], surf, hw, step, out bool bankL), R = Side(f, c, nrm[i], surf, hw, step, out bool bankR);
+            float L = Side(f, c, -nrm[i], surf, bed - 0.3f, hw, step, out bool bankL), R = Side(f, c, nrm[i], surf, bed - 0.3f, hw, step, out bool bankR);
             off[i] = 0.5f * (R - L);
             r.width[i] = Mathf.Max(0.6f, L + R);
             banks[i] = (bankL ? 1 : 0) + (bankR ? 1 : 0);
@@ -387,7 +416,7 @@ public static class WaterRiverConform
                 // (seen in Unity: cave edges up to 1.5 m over the ground after the smoothing moved them)
                 float surfNow = bed + Mathf.Clamp(path[i] - bed, 0.06f, depth);
                 float hw2 = 0.5f * r.width[i], st2 = Mathf.Clamp(hw2 / 8f, 0.2f, 0.5f);
-                float L2 = Side(f, c, -nrm[i], surfNow, hw2, st2, out _), R2 = Side(f, c, nrm[i], surfNow, hw2, st2, out _);
+                float L2 = Side(f, c, -nrm[i], surfNow, bed - 0.3f, hw2, st2, out _), R2 = Side(f, c, nrm[i], surfNow, bed - 0.3f, hw2, st2, out _);
                 r.width[i] = Mathf.Max(0.6f, 2f * Mathf.Min(hw2, Mathf.Min(L2, R2)));
             }
             r.surface[i] = bed + Mathf.Clamp(path[i] - bed, 0.08f, depth);
@@ -431,14 +460,16 @@ public static class WaterRiverConform
 
     // How far the water reaches on one side: the bank (rock at the water line; tucked 0.2 m under it), or the last
     // step with ground within 0.3 m under the water (beyond it the edge would hover over lower ground); hw if neither.
-    static float Side(DensityField f, Vector3 c, Vector3 dir, float surf, float hw, float step, out bool bank)
+    // floorY: the lowest the water's floor may go under the edge (the centre's bed - 0.3 m): beyond it the edge would
+    // hover over a drop.
+    static float Side(DensityField f, Vector3 c, Vector3 dir, float surf, float floorY, float hw, float step, out bool bank)
     {
         bank = false;
         for (float d = step; d <= hw + 0.6f; d += step)
         {
             Vector3 p = c + dir * d;
             if (Solid(f, p.x, surf - 0.03f, p.z)) { bank = true; return Mathf.Min(d + 0.2f, hw + 0.6f); }
-            if (d <= hw && !Solid(f, p.x, surf - 0.3f, p.z)) return Mathf.Max(d - step, 0.3f);   // the edge needs ground within 0.3 m under it (W12)
+            if (d <= hw && !Solid(f, p.x, floorY, p.z)) return Mathf.Max(d - step, 0.3f);   // the ground under the edge no lower than the centre's bed - 0.3 m (W12)
         }
         return hw;
     }

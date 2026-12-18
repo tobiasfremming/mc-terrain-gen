@@ -381,6 +381,7 @@ public class CaveLab : MonoBehaviour
 
     void Update()
     {
+        HoldPinned();
         if (_field == null) return;
         bool back = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
         int dir = back ? -1 : 1;
@@ -662,7 +663,36 @@ public class CaveLab : MonoBehaviour
         t.SetPositionAndRotation(pos, rot);
         var aligner = t.GetComponent<GravityAligner>();
         if (aligner != null) aligner.ResetOrientation();
+        // round 6 (seen in Play at the rift): the colliders under a stand far from the last one can take over 30 s
+        // to stream in; the player used to drop through where they would be (into the rift's ledge) and then be
+        // snapped to the surface. Now it is pinned at the stand, controller off, until a collider is under it.
+        _pinned = ctrl; _pinPos = pos; _pinRot = rot; _pinSince = Time.time;
+    }
+
+    SimplePlayerController _pinned;
+    Vector3 _pinPos;
+    Quaternion _pinRot;
+    float _pinSince;
+    const float kPinTimeout = 240f;
+
+    // Pins the placed player until ground streams in under its feet (or the timeout: then it is let go anyway).
+    void HoldPinned()
+    {
+        if (_pinned == null) return;
+        var t = _pinned.transform;
+        var cc = t.GetComponent<CharacterController>();
+        float feet = cc != null ? 0.5f * cc.height - cc.center.y : 1f;
+        bool ground = false;
+        foreach (var h in Physics.RaycastAll(_pinPos + Vector3.up * 0.5f, Vector3.down, feet + 3f, ~0, QueryTriggerInteraction.Ignore))
+            if (h.collider.transform != t && !h.collider.transform.IsChildOf(t)) { ground = true; break; }
+        if (!ground && Time.time - _pinSince < kPinTimeout)
+        {
+            if (cc != null) cc.enabled = false;
+            t.SetPositionAndRotation(_pinPos, t.rotation);
+            return;
+        }
         if (cc != null) cc.enabled = true;
+        _pinned = null;
     }
 
     void AddHeadlamp(SimplePlayerController ctrl)

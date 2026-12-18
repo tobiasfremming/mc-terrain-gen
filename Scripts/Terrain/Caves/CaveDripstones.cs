@@ -448,23 +448,27 @@ public class CaveDripstones : MonoBehaviour
         _net.TerracesNear(new Vector2(s.great.centre.x, s.great.centre.z), 5f, list);
         if (list.Count == 0) return;
         var t = list[0];
-        // round 5 (C12): lots of dripstones down the slope - a station every 8 m, seven clusters each, no
-        // stalagmites in a pool (or just round it: its gour holds the water)
+        // round 7: formations along the way, mostly on the floor - coalesced stalagmite masses, columns, flowstone
+        // under curtains - in irregular groups round the path (2-4 per 6 m, 2-12 m off it), few stalactites, none
+        // standing in a pool
         for (int k = 0; k < t.chambers.Length && _samples < sampleBudget; k++)
         {
             Vector3 f = t.chambers[k];
-            for (int i = 0; i < 7; i++)
+            uint hk0 = Hash(seed ^ 0x7F4A7C15u, (uint)k, 99u);
+            int count = 2 + (int)(U(hk0, 1) * 3f);
+            for (int i = 0; i < count; i++)
             {
                 uint h = Hash(seed ^ 0x7F4A7C15u, (uint)k, (uint)i);
-                float x = (U(h, 1) * 2f - 1f) * t.chamberRadii.x, z = (U(h, 2) * 2f - 1f) * t.chamberRadii.y;
-                var q = new Vector3(f.x + x, f.y + 2.5f, f.z + z);
+                float x = (U(h, 1) * 2f - 1f) * t.chamberRadii.x;
+                float side = U(h, 2) < 0.5f ? -1f : 1f, off = Mathf.Lerp(2f, t.chamberRadii.y, U(h, 3) * U(h, 3));
+                var q = new Vector3(f.x + x, f.y + 2.5f, f.z + side * off);
                 bool dry = true;
                 foreach (var pool in t.pools)
                 {
-                    float px = (q.x - pool.centre.x) / (pool.radii.x + 1.5f), pz = (q.z - pool.centre.z) / (pool.radii.y + 1.5f);
+                    float px = (q.x - pool.centre.x) / (pool.radii.x + 1f), pz = (q.z - pool.centre.z) / (pool.radii.y + 1f);
                     if (px * px + pz * pz < 1f) { dry = false; break; }
                 }
-                Cluster(s, q, h, 2.6f, dry, Vector3.right, false);
+                Cluster(s, q, h, Mathf.Lerp(1.8f, 3.2f, U(h, 4)), dry, Vector3.right, false, dry ? 0.25f : 0.5f, 1f);
             }
         }
         // the island: stalagmites on its peak, its shoulder and its second summit; stalactites over the water round it
@@ -528,7 +532,9 @@ public class CaveDripstones : MonoBehaviour
     // One cluster round the air point q: a big member at the centre (the drip point: a stalagmite under it, a
     // column where they would meet), 5-40 smaller ones round it within 1.5-4 m, sizes falling off with distance;
     // a third of the clusters are straw patches, some have a curtain along `along` (the crack band).
-    void Cluster(Site s, Vector3 q, uint h, float scale, bool floorOk, Vector3 along, bool walkway)
+    // hang: the share of the hanging pieces kept (round 7: the terrace descent wants its formations on the
+    // floor); fusedP: the chance of the fused stalagmite mass under it
+    void Cluster(Site s, Vector3 q, uint h, float scale, bool floorOk, Vector3 along, bool walkway, float hang = 1f, float fusedP = 0.7f)
     {
         // feedback: the 2.6 m headroom holds over the walkway only; elsewhere they reach to 0.6 m off the floor
         float headroom = walkway ? kHeadroom : 0.6f;
@@ -555,6 +561,7 @@ public class CaveDripstones : MonoBehaviour
         for (int k = 0; k <= n && _count < maxPerSite; k++)
         {
             uint hk = Hash(h, (uint)k, 0x51u);
+            if (k > 0 && U(hk, 7) >= hang) continue;
             float a = 6.2831853f * U(hk, 1), r = k == 0 ? 0f : spread * Mathf.Sqrt(U(hk, 2));
             Vector3 p = q + new Vector3(Mathf.Cos(a) * r, 0f, Mathf.Sin(a) * r);
             float ck;
@@ -592,7 +599,7 @@ public class CaveDripstones : MonoBehaviour
         // the stalagmites under the drip point (feedback C5): ONE fused rock - a flowstone mound with a slender
         // big stalagmite (height : base radius 5-7) and 4-13 thinner ones (8-14) growing out of it, close enough
         // that their bases coalesce; polygonized from the cluster's own SDF (CaveFusedCluster)
-        if (floorOk && !column && !straws && U(h, 14) < 0.7f && s.fused < maxFusedPerSite)
+        if (floorOk && !column && !straws && U(h, 14) < fusedP && s.fused < maxFusedPerSite)
         {
             float lakeLevel = s.kind == 1 ? s.great.lakeLevel : (s.kind == 0 && s.node.lake ? s.node.floorAlt - 0.4f : float.MinValue);
             float Lm = Mathf.Min(scale * (1.0f + 5f * U(h, 15) * U(h, 16)), 0.45f * H);

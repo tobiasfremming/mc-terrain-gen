@@ -17,8 +17,8 @@
 //    a crevasse).
 //  - Bump: screen-space derivatives (ddx/ddy) of the same crack field fake
 //    a groove normal along the cracks -- cheap procedural detail normal.
-//  - Sparkle: sparse per-position flecks on the flat ice (mica-in-rock style)
-//    for a bit of glint without needing view/light-dependent glitter.
+//  - Sparkle: the terrain's sun glitter on the ice (MC_SurfaceGlint), view- and
+//    light-dependent and anti-aliased; strength _FrostSparkleStrength.
 
 // Thin lines along each integer contour of value*freq (the crack veins).
 half ContourLines(float value, float freq, half width)
@@ -81,11 +81,14 @@ void EvaluateFrost(MC_TriFrame frame, float3 positionWS, float3 w, half steep,
     half3 ice = lerp(colorFlat, colorSteep, steep);
     half3 iceAlb = lerp(ice, crackColor, crack);
 
-    // sparse mica-like sparkle on flat ice, absent inside cracks
-    half3 cellId = (half3)floor(positionWS * 3.0);
-    half sparkleMask = (half)step(0.985, Hash21(cellId.xz + cellId.y * 0.617));
-    // the flecks are 1/3 m cells: fade them out before they are single pixels
-    iceAlb += sparkleStrength * sparkleMask * (1.0h - crack) * MC_DetailFade(frame, 1.0 / 3.0);
+    // sparkle: the ice joins the terrain's sun glitter (SandTerrain, the T3
+    // TAA-stable glints: footprint-adaptive cells of >= 2.5 px, view- and
+    // light-dependent, faded by 45 m) instead of painting albedo flecks -- those
+    // were hard-edged 1/3 m squares (and blocky far from 0: their cell id was
+    // half precision), read as floating particles (2026-12-18). The glints ride
+    // the main light, which is already dark underground (MC_CaveSun(V)), so caves
+    // under frost do not sparkle. None inside the cracks.
+    MC_SurfaceGlint(surf, sparkleStrength * (1.0h - crack) * weight);
 
     albedo += iceAlb * weight;
     // ice: glossy and specular, more so in the cracks; full cool ambient and snow wrap

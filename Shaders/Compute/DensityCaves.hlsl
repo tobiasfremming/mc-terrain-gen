@@ -42,6 +42,8 @@
 #define MC_CAVE_GROTTO 6   // a grotto's cavern (Task 5c): main-gated, evaluated above the band too
 #define MC_CAVE_CHANNEL 7  // a river channel (water Task 13): open, unwarped, joined like a basin
 #define MC_CAVE_SOLID 8    // rock added back: a rounded box (CaveNetwork.EvalSolid): dams, ledges, islands
+#define MC_CAVE_GOUR 9     // round 7: a gour pool's rim (CaveNetwork.EvalGour), rock
+#define MC_CAVE_FLOORSEG 10 // round 7: a stretch of a terrace's floor height field (CaveNetwork.EvalFloorSeg), rock
 #define MC_CAVE_MOUTH_FADE 6.0   // CaveNetwork.kMouthFade
 #define MC_CAVE_CHANS  10  // CaveNetwork.kNoiseChans
 #define MC_CAVE_FAR    1e4
@@ -365,6 +367,56 @@ float MC_CaveEvalSolid(CavePrim P, float3 q)
     return length(max(qb, 0.0)) + min(max(qb.x, max(qb.y, qb.z)), 0.0) - rr;
 }
 
+// CaveNetwork.EvalGour: a gour's lobed rim, from 3 m under its water to its crest (a notch on the downhill side).
+float MC_CaveEvalGour(CavePrim P, float3 q)
+{
+    float3 d = q - P.a;
+    float x = dot(d, P.e1), z = dot(d, P.e2) / P.radii.y, y = dot(d, P.up);
+    float th = atan2(z, x), rr = sqrt(x * x + z * z);
+    float R = P.radii.x * (1.0 + P.r * sin(P.n1 * th + P.n2) + 0.5 * P.r * sin((P.n1 + 3.0) * th + 2.0 * P.n2));
+    float ht = P.radii.z * (1.0 + 0.3 * sin(3.0 * th + P.n2));
+    float lip = sqrt(1.0 + 2.25 * P.r * P.r * P.n1 * P.n1);
+    float ring = (abs(rr - R) - ht) / lip * min(1.0, P.radii.y);
+    float t2 = th - P.s0 + 3.14159265;
+    float dn = t2 - floor(t2 / 6.28318531) * 6.28318531 - 3.14159265;
+    float top = P.len - (P.len + 0.02) * exp(-dn * dn * 16.0);
+    return max(ring, max(y - top, -3.0 - y));
+}
+
+// CaveNetwork.FloorLateral / PathU / StreamU.
+float MC_CaveFloorLateral(float psi, float a, float u)
+{
+    float pathU = 6.0 * sin(0.07 * a + psi) + 2.5 * sin(0.19 * a + 1.7 * psi);
+    float streamU = 7.0 * sin(0.05 * a + 2.3 * psi) + 1.5 * sin(0.23 * a + 0.7 * psi);
+    float d = u - pathU;
+    float side = d < 0.0 ? 1.6 * sin(0.11 * a + 3.1 * psi) : 1.6 * sin(0.13 * a + 4.3 * psi) + 0.4;
+    float xx = saturate((abs(d) - 3.0) / 6.0), w = xx * xx * (3.0 - 2.0 * xx);
+    float n = 0.22 * sin(0.9 * a + 5.3 * psi) * sin(0.8 * u + 1.1 * psi) + 0.12 * sin(1.7 * a - 2.9 * psi + 1.3 * u);
+    float ds = u - streamU;
+    return side * w + n * (0.4 + 0.6 * w) - 0.35 * exp(-ds * ds * 0.5);
+}
+
+// CaveNetwork.EvalFloorSeg: rock under a stretch of the floor height field (divided by its slope bound 2.2).
+float MC_CaveEvalFloorSeg(CavePrim P, float3 q)
+{
+    float3 d = q - P.a;
+    float la = dot(d, P.e1), u = dot(d, P.e2), y = dot(d, P.up);
+    float L = P.radii.x, drop = P.radii.y;
+    float lac = clamp(la, 0.0, L);
+    float F = -drop * lac / L + MC_CaveFloorLateral(P.n2, P.s0 + lac, u);
+    float v = (y - F) / 2.2;
+    float box = max(max(-la, la - L), max(abs(u) - P.radii.z, -(drop + 8.0) - y));
+    return max(v, box);
+}
+
+// CaveNetwork.EvalRock: any added rock.
+float MC_CaveEvalRock(CavePrim P, float3 q, float detail)
+{
+    if (P.kind == MC_CAVE_GOUR) return MC_CaveEvalGour(P, q);
+    if (P.kind == MC_CAVE_FLOORSEG) return MC_CaveEvalFloorSeg(P, q);
+    return MC_CaveEvalSolid(P, q) - P.n1 * detail;
+}
+
 float MC_CaveEvalSky(CavePrim P, float3 q)
 {
     float3 d = q - P.a;
@@ -477,6 +529,8 @@ float MC_CaveLowerBound(CavePrim P, float3 p, float warpBound, float basinWarp)
     else if (P.kind == MC_CAVE_BASIN) { float rb; lo = MC_CaveEvalBasin(P, p, rb) - basinWarp * warpBound - P.r; }
     else if (P.kind == MC_CAVE_CHANNEL) lo = MC_CaveEvalChannel(P, p);
     else if (P.kind == MC_CAVE_SOLID) lo = MC_CaveEvalSolid(P, p) - warpBound;
+    else if (P.kind == MC_CAVE_GOUR) lo = MC_CaveEvalGour(P, p) - warpBound;
+    else if (P.kind == MC_CAVE_FLOORSEG) lo = MC_CaveEvalFloorSeg(P, p) - warpBound;
     else if (P.n2 > 1.5) { float3 d = p - P.a; lo = MC_CaveEvalRift(P, float3(dot(d, P.e1), dot(d, P.up), dot(d, P.e2))) - warpBound; }   // a rift: its wedge (CaveNetwork.LowerBound)
     else
     {
@@ -494,7 +548,7 @@ float MC_CaveLowerBound(CavePrim P, float3 p, float warpBound, float basinWarp)
 float MC_CaveLowerBoundAt(CavePrim P, float3 q)
 {
     if (P.kind == MC_CAVE_TUNNEL) return MC_CaveCapsule(q, P.a, P.b, P.y1);
-    if (P.kind == MC_CAVE_SOLID) return MC_CaveEvalSolid(P, q);
+    if (P.kind >= MC_CAVE_SOLID) return MC_CaveEvalRock(P, q, 0.0) - (P.kind == MC_CAVE_SOLID ? P.n1 * 2.5 : 0.0);
     if (P.kind == MC_CAVE_CAVERN && P.n2 > 1.5) { float3 d = q - P.a; return MC_CaveEvalRift(P, float3(dot(d, P.e1), dot(d, P.up), dot(d, P.e2))); }
     float lo = length(q - P.a) - 1.1 * max(P.radii.x, max(P.radii.y, P.radii.z));
     if (P.lake.y > 0.0) lo = min(lo, length(q - MC_CaveLakeCentreWorld(P)) - max(P.lake.x, max(P.lake.y, P.lake.z))) - 0.375;
@@ -765,7 +819,7 @@ MCCavePre MC_CavePrepare(float3 p, float fw)
     [loop] for (uint k = 0u; k < count; k++)
     {
         CavePrim P = _CavePrims[_CaveItems[start + k]];
-        if (P.kind == MC_CAVE_SOLID) { if (inBand) sSolidAcc = min(sSolidAcc, MC_CaveEvalSolid(P, q) - P.n1 * detail); continue; }   // n1: roughness (round 5)
+        if (P.kind >= MC_CAVE_SOLID) { if (inBand) sSolidAcc = min(sSolidAcc, MC_CaveEvalRock(P, q, detail)); continue; }   // added rock (CaveNetwork.EvalRock)
         if (P.kind == MC_CAVE_SKY) { float vs = MC_CaveEvalSky(P, q); sSky = min(sSky, vs); sSkyLight = min(sSkyLight, vs); continue; }
         if (P.kind == MC_CAVE_CHANNEL) { sBasin = min(sBasin, MC_CaveEvalChannel(P, pr)); continue; }
         if (P.kind == MC_CAVE_BASIN)
@@ -898,7 +952,7 @@ float MC_CaveAirSdf(float3 p, float fw)
     {
         CavePrim P = _CavePrims[_CaveItems[start + i]];
         if (!inBand && P.kind < MC_CAVE_SKY) continue;
-        if (P.kind == MC_CAVE_GROUP || P.kind == MC_CAVE_SOLID) continue;   // (solids add rock: no air)
+        if (P.kind == MC_CAVE_GROUP || P.kind >= MC_CAVE_SOLID) continue;   // (solids add rock: no air)
         if (P.kind == MC_CAVE_CHANNEL) sb = min(sb, MC_CaveEvalChannel(P, pr));
         else if (P.kind == MC_CAVE_BASIN) { float rb; float vb = MC_CaveEvalBasin(P, qb, rb); sb = min(sb, vb + P.r * dn * (1.0 - MC_Smoothstep(0.85, 1.0, rb))); }
         else if (P.kind == MC_CAVE_MOUTH) { float rr, arc; s = min(s, MC_CaveEvalMouth(P, pr, q, detail, rr, arc)); }

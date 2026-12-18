@@ -305,6 +305,47 @@ namespace TerrainGen.Tests
             Assert.GreaterOrEqual(clustered, glints / 2, "glints are single pixels: TAA would average them away");
         }
 
+        // 2026-12-18: the Frost sparkle was painted albedo flecks -- hard 1/3 m
+        // squares, read as floating particles. Now it is the sun glitter on the
+        // ice: with the sun off it adds nothing (no albedo), at the mirror angle
+        // it glints, in clusters of more than one pixel (TAA-stable).
+        [Test]
+        public void Frost_SparkleIsAGlint_NotAlbedoSquares()
+        {
+            TerrainShadeHarness.RequireGpu();
+            Material mat = TerrainShadeHarness.TerrainMaterial();
+            ShadeWorld frost = ShadeWorld.ForStyle(3);
+            Vector3 L = TerrainShadeHarness.LightDirection;
+            ShadeProbe[] probes = TerrainShadeHarness.StandardProbes();
+            for (int k = 0; k < probes.Length; k++)
+            {
+                probes[k].normal = Vector3.up;
+                probes[k].view = Vector3.Reflect(-L, Vector3.up);
+            }
+            float[] darkOn = TerrainShadeHarness.FlattenRgb(TerrainShadeHarness.Render(mat, frost, probes, 10f, Color.black, m => m.SetFloat("_FrostSparkleStrength", 1f)));
+            float[] darkOff = TerrainShadeHarness.FlattenRgb(TerrainShadeHarness.Render(mat, frost, probes, 10f, Color.black, m => m.SetFloat("_FrostSparkleStrength", 0f)));
+            float flecks = TerrainShadeHarness.MaxAbsDiff(darkOn, darkOff, out _);
+            Debug.Log($"[TerrainStyleShadeTests] frost sparkle with the sun off: max change {flecks:E2}");
+            Assert.LessOrEqual(flecks, 1f / 255f, "frost sparkle changes the albedo (painted flecks are back)");
+
+            Color[] on = TerrainShadeHarness.Render(mat, frost, probes, 10f, Color.white, m => { m.SetFloat("_FrostSparkleStrength", 1f); m.SetFloat("_GlitterStrength", 1f); });
+            Color[] off = TerrainShadeHarness.Render(mat, frost, probes, 10f, Color.white, m => { m.SetFloat("_FrostSparkleStrength", 0f); m.SetFloat("_GlitterStrength", 1f); });
+            int t = TerrainShadeHarness.Tile, glints = 0, clustered = 0;
+            bool G(int p, int x, int y) => x >= 0 && y >= 0 && x < t && y < t && Lum(on[(p * t + y) * t + x]) - Lum(off[(p * t + y) * t + x]) > 0.02f;
+            for (int p = 0; p < probes.Length; p++)
+                for (int y = 0; y < t; y++)
+                    for (int x = 0; x < t; x++)
+                    {
+                        Assert.IsFalse(float.IsNaN(on[(p * t + y) * t + x].r), "non-finite");
+                        if (!G(p, x, y)) continue;
+                        glints++;
+                        if (G(p, x - 1, y) || G(p, x + 1, y) || G(p, x, y - 1) || G(p, x, y + 1)) clustered++;
+                    }
+            Debug.Log($"[TerrainStyleShadeTests] frost glints: {glints} pixels, {clustered} with a glinting neighbour");
+            Assert.Greater(glints, 0, "no frost glints at the mirror angle");
+            Assert.GreaterOrEqual(clustered, glints / 2, "frost glints are single pixels: TAA would average them away");
+        }
+
         // Far from the origin the textures must not move when the UV origin
         // snaps: the same far probes rendered with two different snapped
         // origins (8192 m apart) match per pixel. Finite throughout.

@@ -365,7 +365,7 @@ public sealed class CaveNetwork
     // Kinds >= kSky are evaluated above the main band too: skylights and
     // basins (open to the sky, gate g = 1) and cliff mouths (open at the
     // mouth, crown-gated inside). Kind 2 was the entrance ramp (retired).
-    const int kTunnel = 0, kCavern = 1, kSky = 3, kBasin = 4, kMouth = 5, kGrotto = 6, kChannel = 7, kSolid = 8;   // kSolid: rock ADDED (a dam, a ledge, an island; feedback round 4)   // kGrotto: a grotto's cavern (main-gated, evaluated above the band too); kChannel: a river channel (water Task 13)
+    const int kTunnel = 0, kCavern = 1, kSky = 3, kBasin = 4, kMouth = 5, kGrotto = 6, kChannel = 7, kSolid = 8, kGour = 9, kFloorSeg = 10;   // kSolid: rock ADDED (a dam, a ledge, an island; feedback round 4)   // kGrotto: a grotto's cavern (main-gated, evaluated above the band too); kChannel: a river channel (water Task 13)
 
     // Lake basin column (Task 4c): the air above the cut surface reaches at
     // least 40 m over the rim, and up to the ground's highest point when the
@@ -1196,7 +1196,6 @@ public sealed class CaveNetwork
     // (0.4-1.1 m crescents of flowstone) hold small pools along a meandering stream line, two per station.
     const float kTerraceSpacing = 24f, kTerraceDrop = 10.392305f, kRampR = 11f, kRampLanding = 14f;
     const float kDamHalfW = 16f;   // the hall's half width for the bounds (the gallery floor is ~13.5 m either side)
-    const float kGourHalfT = 0.5f, kGourWing = 40f;   // a gour's half thickness; its wings' sweep back uphill (deg)
 
     struct TerraceGeom
     {
@@ -1237,10 +1236,12 @@ public sealed class CaveNetwork
         return t;
     }
 
-    // Round 6: the slope's floor profile - segments 5-11 m long, each its own slope (12-32 degrees before
-    // scaling, never over 38), some starting with a small ledge down (0.15-0.38 m: under the player's 0.4 m step-up), some tilted side to side (2-5
-    // degrees); the segments that carry a gour are untilted. Scaled so the whole descends n x kTerraceDrop.
-    struct Seg { public float a0, a1, y0, y1, tilt; public bool gour; }   // along-distances, floor heights (axis line), dy/dz
+    // Round 7 (user look: a natural path, not a tilted plane): the descent's floor is a height field - an along-
+    // profile of irregular stretches (flatter ones where gour clusters sit, short steeper drops, small ledges
+    // 0.15-0.38 m), plus, off a meandering walking path, shelves and rises on one side and hollows on the other,
+    // a gentle undulation, and the stream's own shallow trough on its own line. Evaluated as rock (kFloorSeg prims,
+    // one per stretch; CPU and GPU) under the gallery, whose own floor runs 3.5 m lower.
+    struct Seg { public float a0, a1, y0, y1; public bool gour; }   // along-distances, profile heights (path line)
 
     readonly Dictionary<Vector2Int, Seg[]> _terraceProfile = new Dictionary<Vector2Int, Seg[]>();
 
@@ -1254,24 +1255,28 @@ public sealed class CaveNetwork
         for (uint k = 0; along < L - 0.01f; k++)
         {
             uint hk = Salt(t.h, 200u + k, seed);
-            float len = Mathf.Lerp(5f, 11f, U01(hk));
-            if (along + len > L - 4f) len = L - along;
-            bool gour = len >= 6f && U01(Salt(hk, 1u, seed)) < 0.7f;
-            float step = k > 0 && !gour && U01(Salt(hk, 2u, seed)) < 0.35f ? Mathf.Lerp(0.15f, 0.38f, U01(Salt(hk, 3u, seed))) : 0f;   // <= the player's 0.4 m step-up: walkable both ways
-            float tilt = !gour && U01(Salt(hk, 4u, seed)) < 0.6f ? (U01(Salt(hk, 5u, seed)) < 0.5f ? -1f : 1f) * Mathf.Lerp(0.035f, 0.09f, U01(Salt(hk, 6u, seed))) : 0f;
-            float sl = gour ? Mathf.Lerp(0.25f, 0.4f, U01(Salt(hk, 7u, seed))) : Mathf.Lerp(0.22f, 0.62f, U01(Salt(hk, 7u, seed)));
-            segs.Add(new Seg { a0 = along, a1 = along + len, tilt = tilt, gour = gour });
+            bool gour = k > 0 && U01(Salt(hk, 1u, seed)) < 0.4f;
+            float len = gour ? Mathf.Lerp(10f, 16f, U01(hk)) : Mathf.Lerp(4f, 10f, U01(hk));
+            if (along + len > L - 4f) { len = L - along; gour = false; }
+            float step = k > 0 && !gour && U01(Salt(hk, 2u, seed)) < 0.35f ? Mathf.Lerp(0.15f, 0.38f, U01(Salt(hk, 3u, seed))) : 0f;
+            float sl = gour ? Mathf.Lerp(0.05f, 0.1f, U01(Salt(hk, 7u, seed))) : Mathf.Lerp(0.25f, 0.7f, U01(Salt(hk, 7u, seed)));
+            segs.Add(new Seg { a0 = along, a1 = along + len, gour = gour });
             slopes.Add(sl); steps.Add(step);
             along += len;
         }
-        float stepSum = 0f, slopeLen = 0f;
-        for (int k = 0; k < segs.Count; k++) { stepSum += steps[k]; slopeLen += (segs[k].a1 - segs[k].a0) * slopes[k]; }
-        float sc = (t.n * kTerraceDrop - stepSum) / Mathf.Max(slopeLen, 1e-3f);
+        float fixedDrop = 0f, scaledLen = 0f;
+        for (int k = 0; k < segs.Count; k++)
+        {
+            fixedDrop += steps[k];
+            if (segs[k].gour) fixedDrop += (segs[k].a1 - segs[k].a0) * slopes[k];
+            else scaledLen += (segs[k].a1 - segs[k].a0) * slopes[k];
+        }
+        float sc = (t.n * kTerraceDrop - fixedDrop) / Mathf.Max(scaledLen, 1e-3f);
         float y = t.top.y;
         for (int k = 0; k < segs.Count; k++)
         {
             var sg = segs[k];
-            float sl = Mathf.Min(slopes[k] * sc, 0.78f);   // <= 38 degrees: walkable
+            float sl = sg.gour ? slopes[k] : Mathf.Min(slopes[k] * sc, 0.78f);   // <= 38 degrees: walkable
             if (k == segs.Count - 1) sl = Mathf.Max(0f, (y - steps[k] - t.floorEnd) / (sg.a1 - sg.a0));   // lands on the hall floor
             sg.y0 = y - steps[k];
             sg.y1 = sg.y0 - sl * (sg.a1 - sg.a0);
@@ -1287,45 +1292,157 @@ public sealed class CaveNetwork
         return arr;
     }
 
-    // The slope's floor altitude at world (x, z) (the landing flat above the top, the hall floor past the bottom).
+    float Psi(in TerraceGeom t) => U01(Salt(t.h, 31u, seed)) * 6.2831853f;
+    static float PathU(float psi, float a) => 6f * Mathf.Sin(0.07f * a + psi) + 2.5f * Mathf.Sin(0.19f * a + 1.7f * psi);
+    static float StreamU(float psi, float a) => 7f * Mathf.Sin(0.05f * a + 2.3f * psi) + 1.5f * Mathf.Sin(0.23f * a + 0.7f * psi);
+
+    // The floor's departure from the profile at along a, lateral u (from the axis line): zero on the path (within
+    // 3 m of it), shelves/rises or hollows (+-1.6 m) beyond 9 m, a gentle undulation, the stream's trough.
+    // (Mirrored by DensityCaves.hlsl's MC_CaveFloorLateral.)
+    static float FloorLateral(float psi, float a, float u)
+    {
+        float d = u - PathU(psi, a);
+        float side = d < 0f ? 1.6f * Mathf.Sin(0.11f * a + 3.1f * psi) : 1.6f * Mathf.Sin(0.13f * a + 4.3f * psi) + 0.4f;
+        float ad = Mathf.Abs(d);
+        float x = Mathf.Clamp01((ad - 3f) / 6f), w = x * x * (3f - 2f * x);
+        float n = 0.22f * Mathf.Sin(0.9f * a + 5.3f * psi) * Mathf.Sin(0.8f * u + 1.1f * psi) + 0.12f * Mathf.Sin(1.7f * a - 2.9f * psi + 1.3f * u);
+        float ds = u - StreamU(psi, a);
+        return side * w + n * (0.4f + 0.6f * w) - 0.35f * Mathf.Exp(-ds * ds * 0.5f);
+    }
+
+    float ProfileY(in TerraceGeom t, float a)
+    {
+        if (a <= 0f) return t.top.y;
+        var segs = Profile(t);
+        foreach (var sg in segs)
+            if (a < sg.a1) return sg.y0 + (sg.y1 - sg.y0) * (a - sg.a0) / (sg.a1 - sg.a0);
+        return t.floorEnd;
+    }
+
+    // The descent's floor altitude at world (x, z) (the landing flat above the top, the hall floor past the bottom).
     float RampFloor(in TerraceGeom t, float x, float z)
     {
-        float along = (x - t.top.x) * t.dir;
-        if (along <= 0f) return t.top.y;
+        float a = (x - t.top.x) * t.dir;
         var segs = Profile(t);
-        if (along >= segs[segs.Length - 1].a1) return t.floorEnd;
-        foreach (var sg in segs)
-            if (along < sg.a1) return sg.y0 + (sg.y1 - sg.y0) * (along - sg.a0) / (sg.a1 - sg.a0) + sg.tilt * (z - t.z);
-        return t.floorEnd;
+        if (a <= 0f || a >= segs[segs.Length - 1].a1) return ProfileY(t, a);
+        return ProfileY(t, a) + FloorLateral(Psi(t), a, z - t.z);
     }
 
     float RampFloor(in TerraceGeom t, float x) => RampFloor(t, x, t.z);
 
-    struct Gour { public float x, z, F, h, bw, slope; }   // dam centre (world x), stream line (z), floor, height, half width, local slope
+    // ---- gour clusters (round 7, the user's Saint-Marcel reference): on each flatter stretch, a cluster of
+    // lobed pools (3-4 m across, scalloped outlines) on a jittered grid round the stream line - sometimes wall to
+    // wall - each held by a thin sinuous flowstone rim whose crest stands 6 cm over its water, with an overflow
+    // notch on its downhill side 2 cm under it; neighbours sit 5-40 cm apart in level, so they step into each
+    // other. Every rim is a kGour prim (rock, CPU and GPU). ----
+    struct GourPool { public Vector3 c; public float R, asp, amp, k, ph, halfT, notch, W, yaw; public int cl; }
 
-    float StreamZ(in TerraceGeom t, float along) => t.z + 5.5f * Mathf.Sin(U01(Salt(t.h, 31u, seed)) * 6.2831853f + along * 0.09f);
+    readonly Dictionary<Vector2Int, GourPool[]> _gourPools = new Dictionary<Vector2Int, GourPool[]>();
 
-    // The gours down the slope, top to bottom: one on each gour segment of the profile (62 % of the way along
-    // it), on a stream line meandering across the floor.
-    List<Gour> Gours(in TerraceGeom t, uint h)
+    GourPool[] GourPools(in TerraceGeom t)
     {
-        var list = new List<Gour>();
+        lock (_gourPools) if (_gourPools.TryGetValue(t.region, out var hit)) return hit;
+        var list = new List<GourPool>();
+        float psi = Psi(t);
         foreach (var sg in Profile(t))
         {
             if (!sg.gour) continue;
-            float along = Mathf.Lerp(sg.a0, sg.a1, 0.62f);
-            uint hk = Salt(h, 40u + (uint)Mathf.RoundToInt(along), seed);
-            float x = t.top.x + t.dir * along, z = StreamZ(t, along);
-            list.Add(new Gour
-            {
-                x = x, z = z, F = RampFloor(t, x, z), slope = (sg.y0 - sg.y1) / (sg.a1 - sg.a0),
-                h = Mathf.Lerp(0.7f, 1.2f, U01(hk)), bw = Mathf.Lerp(2.5f, 4f, U01(Salt(hk, 1u, seed))),
-            });
+            uint hs = Salt(t.h, 500u + (uint)Mathf.RoundToInt(sg.a0), seed);
+            float am = 0.5f * (sg.a0 + sg.a1);
+            bool wide = U01(hs) < 0.3f;   // wall to wall
+            float uc = wide ? 0f : StreamU(psi, am);
+            float halfU = wide ? 11f : Mathf.Lerp(3.5f, 6.5f, U01(Salt(hs, 1u, seed)));
+            float cell = Mathf.Lerp(3.6f, 4.4f, U01(Salt(hs, 2u, seed)));
+            int na = Mathf.Max(1, Mathf.FloorToInt((sg.a1 - sg.a0 - 1f) / cell)), nu = Mathf.Max(1, Mathf.FloorToInt(2f * halfU / cell));
+            for (int ia = 0; ia < na; ia++)
+                for (int iu = 0; iu < nu; iu++)
+                {
+                    uint hp = Salt(hs, 10u + (uint)(ia * 16 + iu), seed);
+                    if (U01(hp) < 0.15f) continue;   // gaps: not a full grid
+                    float a = sg.a0 + 0.5f + (ia + 0.5f + 0.35f * (U01(Salt(hp, 1u, seed)) - 0.5f)) * cell;
+                    float u = uc - halfU + (iu + 0.5f + 0.35f * (U01(Salt(hp, 2u, seed)) - 0.5f)) * cell;
+                    if (Mathf.Abs(u) > 11.5f) continue;
+                    float x = t.top.x + t.dir * a, z = t.z + u;
+                    var gp = new GourPool
+                    {
+                        cl = (int)(hs & 0x7FFFFFFF),
+                        R = Mathf.Lerp(1.3f, 1.9f, U01(Salt(hp, 3u, seed))), asp = Mathf.Lerp(0.75f, 1.25f, U01(Salt(hp, 4u, seed))),
+                        amp = Mathf.Lerp(0.06f, 0.14f, U01(Salt(hp, 5u, seed))), k = 4f + Mathf.Floor(U01(Salt(hp, 6u, seed)) * 4f),
+                        ph = U01(Salt(hp, 7u, seed)) * 6.2831853f, halfT = Mathf.Lerp(0.3f, 0.38f, U01(Salt(hp, 8u, seed))),
+                        yaw = U01(Salt(hp, 9u, seed)) * Mathf.PI,
+                    };
+                    // the notch: toward the floor's fall (along the descent, nudged sideways by the lateral slope)
+                    float fl = RampFloor(t, x, z);
+                    float gx = RampFloor(t, x + 1f, z) - RampFloor(t, x - 1f, z), gz = RampFloor(t, x, z + 1f) - RampFloor(t, x, z - 1f);
+                    var down = new Vector3(-gx, 0f, -gz);
+                    if (down.sqrMagnitude < 1e-6f) down = new Vector3(t.dir, 0f, 0f);
+                    down.Normalize();
+                    var e1 = new Vector3(Mathf.Cos(gp.yaw), 0f, Mathf.Sin(gp.yaw)); var e2 = Vector3.Cross(Vector3.up, e1);
+                    gp.notch = Mathf.Atan2(Vector3.Dot(down, e2) / gp.asp, Vector3.Dot(down, e1));
+                    float Rn = gp.R * (1f + gp.amp * Mathf.Sin(gp.k * gp.notch + gp.ph));
+                    var np = new Vector3(x, 0f, z) + e1 * (Mathf.Cos(gp.notch) * Rn) + e2 * (Mathf.Sin(gp.notch) * Rn * gp.asp);
+                    float rimH = Mathf.Lerp(0.2f, 0.4f, U01(Salt(hp, 11u, seed)));
+                    // (the floor stands ~0.2 m over the field: the smooth join with the carve; the water 0.25 m over that)
+                    gp.W = Mathf.Max(RampFloor(t, np.x, np.z) + rimH, fl + 0.45f);
+                    gp.c = new Vector3(x, gp.W, z);
+                    list.Add(gp);
+                }
         }
-        return list;
+        var arr = list.ToArray();
+        lock (_gourPools)
+        {
+            if (_gourPools.Count > 256) _gourPools.Clear();
+            _gourPools[t.region] = arr;
+        }
+        return arr;
     }
 
-    float WingLength(float gh, float slope) => (gh / Mathf.Max(slope, 0.1f) + 0.8f) / Mathf.Sin(kGourWing * Mathf.Deg2Rad);
+    const float kGourLip = 0.06f;
+
+    static Prim GourPrim(in GourPool gp)
+    {
+        var e1 = new Vector3(Mathf.Cos(gp.yaw), 0f, Mathf.Sin(gp.yaw));
+        return new Prim
+        {
+            kind = kGour, a = gp.c, b = gp.c, up = Vector3.up, e1 = e1, e2 = Vector3.Cross(Vector3.up, e1),
+            radii = new Vector3(gp.R, gp.asp, gp.halfT), r = gp.amp, n1 = gp.k, n2 = gp.ph, s0 = gp.notch, len = kGourLip,
+            y1 = gp.R * Mathf.Max(1f, gp.asp) * (1f + 1.5f * gp.amp) + gp.halfT + 3.5f,
+        };
+    }
+
+    // A gour's rim (rock): the band within halfT of its lobed outline, from 3 m under its water up to its crest
+    // (lip over the water; at the notch 2 cm under it). Lipschitz-divided (the lobes steepen the outline).
+    static float EvalGour(in Prim P, Vector3 q)
+    {
+        Vector3 d = q - P.a;
+        float x = Vector3.Dot(d, P.e1), z = Vector3.Dot(d, P.e2) / P.radii.y, y = Vector3.Dot(d, P.up);
+        float th = Mathf.Atan2(z, x), rr = Mathf.Sqrt(x * x + z * z);
+        float R = P.radii.x * (1f + P.r * Mathf.Sin(P.n1 * th + P.n2) + 0.5f * P.r * Mathf.Sin((P.n1 + 3f) * th + 2f * P.n2));
+        float ht = P.radii.z * (1f + 0.3f * Mathf.Sin(3f * th + P.n2));
+        float lip = Mathf.Sqrt(1f + 2.25f * P.r * P.r * P.n1 * P.n1);   // the lobes' slope (with the second harmonic)
+        float ring = (Mathf.Abs(rr - R) - ht) / lip * Mathf.Min(1f, P.radii.y);
+        float dn = Mathf.Repeat(th - P.s0 + Mathf.PI, 2f * Mathf.PI) - Mathf.PI;
+        float top = P.len - (P.len + 0.02f) * Mathf.Exp(-dn * dn * 16f);
+        return Mathf.Max(ring, Mathf.Max(y - top, -3f - y));
+    }
+
+    // A stretch of the descent's floor (kFloorSeg, rock): a = its start on the path line (x along e1 = the descent,
+    // z across e2), radii = (length, drop, half width), s0 = its along offset, n2 = psi. Below the floor height
+    // field (FloorLateral over the stretch's linear profile), divided by its slope bound (2.2), clipped to the
+    // stretch's box (6 m thick under its lowest point).
+    const float kFloorLip = 2.2f;
+
+    static float EvalFloorSeg(in Prim P, Vector3 q)
+    {
+        Vector3 d = q - P.a;
+        float la = Vector3.Dot(d, P.e1), u = Vector3.Dot(d, P.e2), y = Vector3.Dot(d, P.up);
+        float L = P.radii.x, drop = P.radii.y;
+        float lac = Mathf.Clamp(la, 0f, L);
+        float F = -drop * lac / L + FloorLateral(P.n2, P.s0 + lac, u);
+        float v = (y - F) / kFloorLip;
+        float box = Mathf.Max(Mathf.Max(-la, la - L), Mathf.Max(Mathf.Abs(u) - P.radii.z, -(drop + 8f) - y));
+        return Mathf.Max(v, box);
+    }
 
     TunnelLook RampLook(uint h)
     {
@@ -1392,70 +1509,71 @@ public sealed class CaveNetwork
             uint h = TerraceHash(region);
             var t = TerraceShape(h, region);
             var L = RampLook(h);
-            // the axis over the floor. Round 5: the gallery's own floor runs 3.5 m under the walking floor, so its
-            // wall detail (+-2 m) never reaches above the slabs that make the floor (exact: the gours hold their
-            // pools); the variation is the profile's (round 6) and the humps'.
+            // the axis over the path's profile. The gallery's own floor runs 3.5 m under the walking floor (the
+            // floor field's shelves and hollows, +-1.6 m, stay above it); round 7: the gallery's axis wanders with
+            // the path, half as far.
             float axisUp = -L.floorRatio * kRampR, sunk = axisUp - 3.5f;
             var segs = Profile(t);
+            float psi = Psi(t);
             var pts = new List<Vector3> { new Vector3(t.top.x - t.dir * kRampLanding, t.top.y + sunk, t.z), new Vector3(t.top.x, t.top.y + sunk, t.z) };
-            foreach (var sg in segs) { float am = 0.5f * (sg.a0 + sg.a1); pts.Add(new Vector3(t.top.x + t.dir * am, 0.5f * (sg.y0 + sg.y1) + sunk, t.z)); }
+            foreach (var sg in segs) { float am = 0.5f * (sg.a0 + sg.a1); pts.Add(new Vector3(t.top.x + t.dir * am, 0.5f * (sg.y0 + sg.y1) + sunk, t.z + 0.4f * PathU(psi, am))); }
             float run = segs[segs.Length - 1].a1;
             pts.Add(new Vector3(t.top.x + t.dir * run, t.floorEnd + sunk, t.z));
             pts.Add(new Vector3(t.top.x + t.dir * (run + 12f), t.floorEnd + axisUp, t.z));   // on into the hall (at its floor)
             AddChain(pts, 0f, L, false, prims);
-            // the floor slabs: rock up to the floor (landing, each profile segment - sloped, tilted, a ledge at its
-            // top end where it starts lower - and 10 m flat into the end hall)
+            // the floor: the landing (flat), a floor-field prim per stretch, 10 m flat into the end hall
             const float slabT = 3f;
             prims.Add(SolidBox(new Vector3(t.top.x - t.dir * 0.5f * kRampLanding, t.top.y - slabT, t.z), Vector3.right, Vector3.forward,
                                new Vector3(0.5f * kRampLanding + 1f, slabT, kDamHalfW), 0.5f));
             foreach (var sg in segs)
             {
-                float len = sg.a1 - sg.a0, sl = (sg.y0 - sg.y1) / len;
-                var along = new Vector3(t.dir, -sl, 0f).normalized;
-                var nUp = new Vector3(t.dir * sl, 1f, -sg.tilt).normalized;
-                var e2 = Vector3.Cross(nUp, along).normalized;
-                var mid = new Vector3(t.top.x + t.dir * 0.5f * (sg.a0 + sg.a1), 0.5f * (sg.y0 + sg.y1), t.z) - nUp * slabT;
-                prims.Add(SolidBox(mid, along, nUp, e2, new Vector3(0.5f * len * Mathf.Sqrt(1f + sl * sl) + 0.6f, slabT, kDamHalfW), 0.4f, 0f));
+                var a0 = new Vector3(t.top.x + t.dir * sg.a0, sg.y0, t.z);
+                var e1 = new Vector3(t.dir, 0f, 0f);
+                prims.Add(new Prim
+                {
+                    kind = kFloorSeg, a = a0, b = new Vector3(t.top.x + t.dir * sg.a1, sg.y1, t.z), up = Vector3.up, e1 = e1, e2 = Vector3.forward,
+                    radii = new Vector3(sg.a1 - sg.a0, sg.y0 - sg.y1, kDamHalfW), s0 = sg.a0, n2 = psi, y1 = kDamHalfW + 2f,
+                });
             }
             prims.Add(SolidBox(new Vector3(t.top.x + t.dir * (run + 5f), t.floorEnd - slabT, t.z), Vector3.right, Vector3.forward,
                                new Vector3(5.5f, slabT, kDamHalfW), 0.5f));
-            // ground variation (round 6): rough humps, 0.8-2.2 m over the floor and 2-5 m across, about four per
-            // station, kept off the gours and their pools
+            // features along the way (round 7): flowstone mounds and breakdown blocks in irregular groups - some
+            // off the path, some right beside it (the path winds round them) - kept off the gour clusters
             {
-                var gs = Gours(t, h);
-                int nh = 4 * t.n;
-                for (int k = 0; k < nh; k++)
+                var pools = GourPools(t);
+                int groups = 4 + t.n;
+                for (int gi = 0; gi < groups; gi++)
                 {
-                    uint hk = Salt(h, 300u + (uint)k, seed);
-                    float al = (k + U01(hk)) / nh * run;
-                    float x = t.top.x + t.dir * al;
-                    float z = t.z + (U01(Salt(hk, 3u, seed)) * 2f - 1f) * 11f;
-                    float hh = Mathf.Lerp(0.8f, 2.2f, U01(Salt(hk, 4u, seed))), hr = Mathf.Lerp(2f, 5f, U01(Salt(hk, 5u, seed)));
-                    bool clear = true;
-                    foreach (var gr in gs)
-                        if (Mathf.Abs(x - gr.x) < hr + 2f + WingLength(gr.h, gr.slope) && Mathf.Abs(z - gr.z) < hr + gr.bw + 5f) { clear = false; break; }
-                    if (!clear) continue;
-                    float yaw = U01(Salt(hk, 6u, seed)) * Mathf.PI;
-                    var he1 = new Vector3(Mathf.Cos(yaw), 0f, Mathf.Sin(yaw));
-                    prims.Add(SolidBox(new Vector3(x, RampFloor(t, x, z) + 0.5f * hh - 1.5f, z), he1, Vector3.Cross(Vector3.up, he1),
-                                       new Vector3(hr, 0.5f * hh + 1.5f, 0.7f * hr), Mathf.Min(1.6f, 0.5f * hh + 0.5f), 0.4f));
+                    uint hg = Salt(h, 300u + (uint)gi, seed);
+                    float ga = U01(hg) * run;
+                    float gu = PathU(psi, ga) + (U01(Salt(hg, 1u, seed)) * 2f - 1f) * 10f;
+                    int count = 1 + (int)(U01(Salt(hg, 2u, seed)) * 4f);
+                    for (int k = 0; k < count; k++)
+                    {
+                        uint hk = Salt(hg, 10u + (uint)k, seed);
+                        float al = Mathf.Clamp(ga + (U01(hk) - 0.5f) * 8f, 1f, run - 1f);
+                        float u = Mathf.Clamp(gu + (U01(Salt(hk, 1u, seed)) - 0.5f) * 7f, -11.5f, 11.5f);
+                        float x = t.top.x + t.dir * al, z = t.z + u;
+                        bool block = U01(Salt(hk, 2u, seed)) < 0.35f;
+                        float hh = block ? Mathf.Lerp(0.8f, 2.2f, U01(Salt(hk, 3u, seed))) : Mathf.Lerp(0.6f, 1.8f, U01(Salt(hk, 3u, seed)));
+                        float hr = block ? Mathf.Lerp(0.8f, 2.2f, U01(Salt(hk, 4u, seed))) : Mathf.Lerp(2f, 4.5f, U01(Salt(hk, 4u, seed)));
+                        bool clear = true;
+                        foreach (var gp in pools)
+                            if (new Vector2(gp.c.x - x, gp.c.z - z).magnitude < gp.R * 1.4f + hr + 1f) { clear = false; break; }
+                        if (!clear) continue;
+                        // random yaw and tilt; mounds fully rounded (r = their smallest half size), blocks less so
+                        float yaw = U01(Salt(hk, 5u, seed)) * Mathf.PI, tilt = (U01(Salt(hk, 6u, seed)) - 0.5f) * (block ? 0.7f : 0.3f);
+                        var he1 = new Vector3(Mathf.Cos(yaw), 0f, Mathf.Sin(yaw));
+                        var hup = Vector3.up * Mathf.Cos(tilt) + Vector3.Cross(he1, Vector3.up) * Mathf.Sin(tilt);   // up tipped about he1
+                        var he2 = Vector3.Cross(hup, he1).normalized;
+                        var half = new Vector3(hr * Mathf.Lerp(0.7f, 1.3f, U01(Salt(hk, 7u, seed))), 0.5f * hh + 1.5f, hr * Mathf.Lerp(0.5f, 0.9f, U01(Salt(hk, 8u, seed))));
+                        float round = block ? Mathf.Lerp(0.3f, 0.7f, U01(Salt(hk, 9u, seed))) * Mathf.Min(half.x, half.z) : Mathf.Min(half.x, Mathf.Min(half.y, half.z));
+                        prims.Add(SolidBox(new Vector3(x, RampFloor(t, x, z) + 0.5f * hh - 1.5f, z), he1, hup, he2, half, round, block ? 0.35f : 0.55f));
+                    }
                 }
             }
-            // the gours: a crescent of three smooth boxes (a middle across the stream, two wings sweeping back
-            // uphill until the slope buries them), 1 m into the floor
-            foreach (var gr in Gours(t, h))
-            {
-                float hy = 0.5f * (gr.h + 1f);
-                var mid = new Vector3(gr.x, gr.F - 1f + hy, gr.z);
-                prims.Add(SolidBox(mid, Vector3.forward, Vector3.right, new Vector3(gr.bw, hy, kGourHalfT), 0.35f));
-                float Lw = WingLength(gr.h, gr.slope);
-                for (int sd = -1; sd <= 1; sd += 2)
-                {
-                    var wdir = new Vector3(-t.dir * Mathf.Sin(kGourWing * Mathf.Deg2Rad), 0f, sd * Mathf.Cos(kGourWing * Mathf.Deg2Rad));
-                    var wc = mid + new Vector3(0f, 0f, sd * (gr.bw - 0.3f)) + wdir * (0.5f * Lw);
-                    prims.Add(SolidBox(wc, wdir, Vector3.Cross(Vector3.up, wdir).normalized, new Vector3(0.5f * Lw + 0.4f, hy, kGourHalfT), 0.35f));
-                }
-            }
+            // the gour clusters
+            foreach (var gp in GourPools(t)) prims.Add(GourPrim(gp));
             // the island in the end lake (round 5: just an island, out of the deep water, not into the roof)
             prims.AddRange(Island(t, h, out _, out _, out _));
         }
@@ -1529,51 +1647,76 @@ public sealed class CaveNetwork
         {
             var t = TerraceShape(TerraceHash(region), region);
             uint th = TerraceHash(region);
-            var gours = Gours(t, th);
-            int np = gours.Count;
+            var gp = GourPools(t);
+            int np = gp.Length;
+            float psi = Psi(t);
             var pools = new CaveTerracePool[np];
-            var flows = new CaveStream[np];
-            float Wof(Gour gr) => gr.F + gr.h - 0.08f;
-            // the pool: from the gour's uphill face (its floor slope * half thickness higher) up the slope to the water
-            float Face(Gour gr) => gr.F + gr.slope * kGourHalfT;
-            float Back(Gour gr) => Mathf.Max(0.3f, (Wof(gr) - Face(gr)) / gr.slope);
-            Vector3 PoolIn(Gour gr) => Unwarped(new Vector3(gr.x - t.dir * (kGourHalfT + Back(gr)), Wof(gr), gr.z), 1f);
-            // the floor is the slab's (exact, nominal) away from the humps
+            var flows = new List<CaveStream>();
             Vector3 Floor(float x, float z) { var p = Unwarped(new Vector3(x, RampFloor(t, x, z), z), 1f); p.y += 0.05f; return p; }
+            float AlongOf(Vector3 w) => (w.x - t.top.x) * t.dir;
+            Vector3 NotchPt(in GourPool q, float rOff)
+            {
+                var e1 = new Vector3(Mathf.Cos(q.yaw), 0f, Mathf.Sin(q.yaw)); var e2 = Vector3.Cross(Vector3.up, e1);
+                float Rn = q.R * (1f + q.amp * Mathf.Sin(q.k * q.notch + q.ph) + 0.5f * q.amp * Mathf.Sin((q.k + 3f) * q.notch + 2f * q.ph)) + rOff;
+                return q.c + e1 * (Mathf.Cos(q.notch) * Rn) + e2 * (Mathf.Sin(q.notch) * Rn * q.asp);
+            }
             for (int k = 0; k < np; k++)
             {
-                var gr = gours[k];
-                float crest = gr.F + gr.h, W = Wof(gr);
-                float back = Back(gr);   // the pool reaches this far up the slope from the gour's face
+                var q = gp[k];
+                float rx = q.R * (1f + 1.5f * q.amp);
                 pools[k] = new CaveTerracePool
                 {
-                    centre = Unwarped(new Vector3(gr.x - t.dir * (kGourHalfT + 0.5f * back), W, gr.z), 1f), level = W,
-                    radii = new Vector2(0.5f * back + 0.5f, gr.bw + 1f), lipHeight = crest, lip = Unwarped(new Vector3(gr.x, crest, gr.z), 1f),
-                };
-                // the flow: over the crest, down its face, on down the slope to the next pool (or the end lake)
-                var top = Unwarped(new Vector3(gr.x + t.dir * kGourHalfT, crest - 0.03f, gr.z), 1f);
-                var foot = Floor(gr.x + t.dir * (kGourHalfT + 0.7f), gr.z);
-                Vector3 to = k + 1 < np ? PoolIn(gours[k + 1]) : new Vector3(g.lakeCentre.x - t.dir * g.lakeRadii.x, g.lakeLevel, g.lakeCentre.z);
-                float mx = 0.5f * (foot.x + to.x), mz = 0.5f * (foot.z + to.z);
-                var mid = Floor(mx, mz);
-                var pts = new[] { Unwarped(new Vector3(gr.x - t.dir * 0.3f, W, gr.z), 1f), top, foot, mid, to };
-                Vector3 poolAt = k + 1 < np ? new Vector3(to.x, to.y + 0.03f, to.z) : new Vector3(g.lakeCentre.x, g.lakeLevel + 0.1f, g.lakeCentre.z);
-                flows[k] = new CaveStream
-                {
-                    points = pts, width = new[] { 1.6f, 1.6f, 1.6f, 1.6f, 1.6f },
-                    surface = new[] { pts[0].y, pts[1].y, pts[2].y, pts[3].y, pts[4].y },
-                    hasFall = true,
-                    fall = new CaveFall { top = top, bottom = foot, width = 1.6f, pool = poolAt, poolRadius = 0f },
+                    centre = Unwarped(q.c, 1f), level = q.W, radii = new Vector2(rx, rx * q.asp),
+                    lipHeight = q.W + 0.02f, lip = Unwarped(NotchPt(q, 0f), 1f),
                 };
             }
-            // dripstone stations every 8 m down the slope
+            for (int k = 0; k < np; k++)
+            {
+                var q = gp[k];
+                var lip = NotchPt(q, 0f);
+                var outside = NotchPt(q, q.halfT + 0.4f);
+                // the next pool down: the nearest lower one of its cluster (only a cluster's lowest pool leaves it)
+                int best = -1; float bd = float.MaxValue;
+                for (int m = 0; m < np; m++)
+                {
+                    if (m == k || gp[m].cl != q.cl || gp[m].W > q.W - 0.03f) continue;
+                    float d = new Vector2(gp[m].c.x - outside.x, gp[m].c.z - outside.z).magnitude - gp[m].R;
+                    if (d < bd) { bd = d; best = m; }
+                }
+                var pts = new List<Vector3> { Unwarped(new Vector3(lip.x, q.W, lip.z), 1f) };
+                if (best >= 0)
+                {
+                    var o = Floor(outside.x, outside.z); o.y = Mathf.Max(o.y, gp[best].W + 0.02f);
+                    pts.Add(o);
+                    pts.Add(Unwarped(new Vector3(gp[best].c.x, gp[best].W, gp[best].c.z), 1f));
+                }
+                else
+                {
+                    // out of the cluster: down the stream's own line to the next pool further down, or the end lake
+                    float a0 = AlongOf(outside);
+                    int next = -1; float na = float.MaxValue;
+                    for (int m = 0; m < np; m++) { float am = AlongOf(gp[m].c); if (gp[m].W < q.W - 0.05f && am > a0 + 3f && am < na) { na = am; next = m; } }
+                    pts.Add(Floor(outside.x, outside.z));
+                    float aEnd = next >= 0 ? na - 2f : Profile(t)[Profile(t).Length - 1].a1;
+                    // (warped-space points on the stream line, every 10 m: the water track conforms them to the floor;
+                    // Unwarped here, hundreds of times on the main thread, stalled the lab's start)
+                    for (float a = a0 + 10f; a < aEnd - 3f; a += 10f) { float x = t.top.x + t.dir * a, z = t.z + StreamU(psi, a); pts.Add(new Vector3(x, RampFloor(t, x, z) + 0.05f, z)); }
+                    pts.Add(next >= 0 ? Unwarped(new Vector3(gp[next].c.x, gp[next].W, gp[next].c.z), 1f)
+                                      : new Vector3(g.lakeCentre.x - t.dir * g.lakeRadii.x, g.lakeLevel, g.lakeCentre.z));
+                }
+                var arr = pts.ToArray();
+                var wd = new float[arr.Length]; var sf = new float[arr.Length];
+                for (int m = 0; m < arr.Length; m++) { wd[m] = best >= 0 ? 0.8f : 1.4f; sf[m] = arr[m].y; }
+                flows.Add(new CaveStream { points = arr, width = wd, surface = sf, hasFall = false });
+            }
+            // dripstone sites: points along the path every 6 m (TerraceDecor scatters round them, off the pools)
             float runA = Profile(t)[Profile(t).Length - 1].a1;
-            int ns = Mathf.FloorToInt(runA / 8f);
+            int ns = Mathf.FloorToInt(runA / 6f);
             var stations = new Vector3[ns];
-            for (int k = 0; k < ns; k++) { float x = t.top.x + t.dir * (k + 0.5f) * 8f; stations[k] = Unwarped(new Vector3(x, RampFloor(t, x), t.z), 1f); }
+            for (int k = 0; k < ns; k++) { float a = (k + 0.5f) * 6f, x = t.top.x + t.dir * a, z = t.z + PathU(psi, a); stations[k] = Unwarped(new Vector3(x, RampFloor(t, x, z), z), 1f); }
             Island(t, th, out var ic, out float peak, out var sm2);
-            api = new CaveTerrace { region = region, pools = pools, flows = flows, endLake = g, chambers = stations,
-                                    chamberRadii = new Vector2(4f, 11f), downhill = t.dir,
+            api = new CaveTerrace { region = region, pools = pools, flows = flows.ToArray(), endLake = g, chambers = stations,
+                                    chamberRadii = new Vector2(3f, 12f), downhill = t.dir,
                                     island = ic, islandHalf = new Vector3(Mathf.Lerp(15f, 22f, U01(Salt(th, 30u, seed))), peak - ic.y, 0f),
                                     summit2 = sm2 };
         }
@@ -3805,6 +3948,9 @@ public sealed class CaveNetwork
     // ledge, an end lake's island. a = centre, (e1, up, e2) its axes, radii = half sizes, r = edge radius. ----
     const float kSolidReach = 0.4f;   // the SmoothMax's reach: no effect from further out
 
+    static float EvalRock(in Prim P, Vector3 q, float detail)
+        => P.kind == kGour ? EvalGour(P, q) : P.kind == kFloorSeg ? EvalFloorSeg(P, q) : EvalSolid(P, q) - P.n1 * detail;
+
     static float EvalSolid(in Prim P, Vector3 q)
     {
         Vector3 d = q - P.a;
@@ -3992,6 +4138,8 @@ public sealed class CaveNetwork
             case kBasin: return EvalBasin(P, p) - basinWarp * warpBound - P.r;
             case kChannel: return EvalChannel(P, p);   // unwarped
             case kSolid: return EvalSolid(P, p) - warpBound;   // rock: matters only within kSolidReach of it
+            case kGour: return EvalGour(P, p) - warpBound;
+            case kFloorSeg: return EvalFloorSeg(P, p) - warpBound;
             default:
             {
                 // a rift (round 5): its wedge is itself a distance bound - the sphere round it (r ~140 m) made every
@@ -4013,7 +4161,7 @@ public sealed class CaveNetwork
     {
         if (P.kind == kTunnel) return CaveSdf.Capsule(q, P.a, P.b, P.y1);
         if (P.kind == kGroup) return kFar;
-        if (P.kind == kSolid) return EvalSolid(P, q);
+        if (P.kind >= kSolid) return EvalRock(P, q, 0f) - (P.kind == kSolid ? P.n1 * 2.5f : 0f);   // (roughness bounded by the detail's 2.5 m)
         if (P.kind == kCavern && P.n2 > 1.5f) return EvalRift(P, Local(P, q));
         float lo = EllipsoidLowerBound((q - P.a).magnitude, P.radii * kCavernShapeBound);
         if (P.lake.y > 0f) lo = Mathf.Min(lo, EllipsoidLowerBound((q - LakeCentreWorld(P)).magnitude, P.lake)) - 0.375f;
@@ -4214,10 +4362,11 @@ public sealed class CaveNetwork
                 if (v < CaveLight.MouthNear) twilight = Mathf.Max(twilight, 1f - TerrainNoise.Smoothstep(CaveLight.MouthLo, CaveLight.MouthHi, arc));
                 continue;
             }
-            if (kind == kSolid)
+            if (kind >= kSolid)
             {
-                // rock added back (a rounded box): dams, ledges, islands; joined after the carve (SmoothMax 0.4)
-                if (inBand) sSolid = Mathf.Min(sSolid, EvalSolid(prims[i], q) - prims[i].n1 * detail);
+                // rock added back: rounded boxes (dams, ledges, islands), gour rims, floor stretches; joined after the
+                // carve (SmoothMax 0.4)
+                if (inBand) sSolid = Mathf.Min(sSolid, EvalRock(prims[i], q, detail));
                 continue;
             }
             if (kind == kGrotto)
@@ -4312,7 +4461,7 @@ public sealed class CaveNetwork
         {
             int kind = cache.prims[i].kind;
             if (!inBand && kind < kSky) continue;
-            if (kind == kGroup || kind == kSolid) continue;   // (solids add rock: no air)
+            if (kind == kGroup || kind >= kSolid) continue;   // (solids add rock: no air)
             if (kind == kChannel) sb = Mathf.Min(sb, EvalChannel(cache.prims[i], pr));
             else if (kind == kBasin) { float vb = EvalBasin(cache.prims[i], qb, out float rb); sb = Mathf.Min(sb, vb + BasinNoise(cache.prims[i], rb, dn)); }
             else if (kind == kMouth) s = Mathf.Min(s, EvalMouth(cache.prims[i], pr, q, detail, out _, out _));
