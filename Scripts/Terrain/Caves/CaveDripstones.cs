@@ -448,36 +448,48 @@ public class CaveDripstones : MonoBehaviour
         _net.TerracesNear(new Vector2(s.great.centre.x, s.great.centre.z), 5f, list);
         if (list.Count == 0) return;
         var t = list[0];
-        for (int k = 0; k < t.chambers.Length && k < t.pools.Length && _samples < sampleBudget; k++)
+        // round 5 (C12): lots of dripstones down the slope - a station every 8 m, seven clusters each, no
+        // stalagmites in a pool (or just round it: its gour holds the water)
+        for (int k = 0; k < t.chambers.Length && _samples < sampleBudget; k++)
         {
             Vector3 f = t.chambers[k];
-            var pool = t.pools[k];
-            // dripstones: a few clusters per chamber (dripstone-cavern scale)
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 7; i++)
             {
                 uint h = Hash(seed ^ 0x7F4A7C15u, (uint)k, (uint)i);
-                float x = (U(h, 1) * 2f - 1f) * 0.8f * t.chamberRadii.x, z = (U(h, 2) * 2f - 1f) * 0.8f * t.chamberRadii.y;
+                float x = (U(h, 1) * 2f - 1f) * t.chamberRadii.x, z = (U(h, 2) * 2f - 1f) * t.chamberRadii.y;
                 var q = new Vector3(f.x + x, f.y + 2.5f, f.z + z);
-                float px = (q.x - pool.centre.x) / (pool.radii.x + 1.5f), pz = (q.z - pool.centre.z) / (pool.radii.y + 1.5f);
-                Cluster(s, q, h, 2.6f, px * px + pz * pz > 1f, Vector3.right, false);
+                bool dry = true;
+                foreach (var pool in t.pools)
+                {
+                    float px = (q.x - pool.centre.x) / (pool.radii.x + 1.5f), pz = (q.z - pool.centre.z) / (pool.radii.y + 1.5f);
+                    if (px * px + pz * pz < 1f) { dry = false; break; }
+                }
+                Cluster(s, q, h, 2.6f, dry, Vector3.right, false);
             }
-            // (the rimstone dams are rock in the density field now: round 4)
         }
-        // round 4: the island - stalagmites on its second summit, stalactites from the roof round its column
+        // the island: stalagmites on its peak, its shoulder and its second summit; stalactites over the water round it
         if (t.islandHalf.x > 0f)
         {
-            for (int i = 0; i < 10 && _samples < sampleBudget; i++)
+            float peakY = t.island.y + t.islandHalf.y;
+            for (int i = 0; i < 6 && _samples < sampleBudget; i++)
             {
-                uint h = Hash(seed ^ 0x2545F491u, 77u, (uint)i);
-                float a = U(h, 1) * 6.2831853f, rr = Mathf.Max(t.islandHalf.x, t.islandHalf.z) + 2f + U(h, 2) * 8f;
-                var q = new Vector3(t.island.x + Mathf.Cos(a) * rr, t.summit2.y + 2f, t.island.z + Mathf.Sin(a) * rr);
-                Cluster(s, q, h, 2.6f, false, Vector3.right, false);
+                uint h = Hash(seed ^ 0x2545F491u, 79u, (uint)i);
+                float a = U(h, 1) * 6.2831853f, rr = U(h, 2) * 0.6f * t.islandHalf.x;
+                var q = new Vector3(t.island.x + Mathf.Cos(a) * rr, peakY + 3f, t.island.z + Mathf.Sin(a) * rr);
+                Cluster(s, q, h, 2.4f, true, Vector3.right, false);
             }
-            for (int i = 0; i < 4 && _samples < sampleBudget; i++)
+            for (int i = 0; i < 3 && _samples < sampleBudget; i++)
             {
                 uint h = Hash(seed ^ 0x2545F491u, 78u, (uint)i);
-                var q = new Vector3(t.summit2.x + (U(h, 1) - 0.5f) * 6f, t.summit2.y + 2f, t.summit2.z + (U(h, 2) - 0.5f) * 6f);
+                var q = new Vector3(t.summit2.x + (U(h, 1) - 0.5f) * 5f, t.summit2.y + 2.5f, t.summit2.z + (U(h, 2) - 0.5f) * 5f);
                 Cluster(s, q, h, 2.2f, true, Vector3.right, false);
+            }
+            for (int i = 0; i < 8 && _samples < sampleBudget; i++)
+            {
+                uint h = Hash(seed ^ 0x2545F491u, 77u, (uint)i);
+                float a = U(h, 1) * 6.2831853f, rr = t.islandHalf.x + 3f + U(h, 2) * 10f;
+                var q = new Vector3(t.island.x + Mathf.Cos(a) * rr, t.endLake.lakeLevel + 3f, t.island.z + Mathf.Sin(a) * rr);
+                Cluster(s, q, h, 2.6f, false, Vector3.right, false);
             }
         }
     }

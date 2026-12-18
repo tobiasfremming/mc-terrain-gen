@@ -86,7 +86,12 @@ public class WaterCaveStreams : MonoBehaviour
             if (_field == null) break;
             {
                 var res = new WaterCaveLakes.Result();
-                var it = WaterCaveLakes.PourRoutine(_field, PlungePoolRequest(f, preset), res);
+                var q = PlungePoolRequest(f, preset);
+                // W14b: a stream leaving the pool's area starts at its outlet: fill the pool up to it (the flood stops
+                // at the real spill if the water would run out lower), so the stream flows out of the pool
+                float outlet = OutletLevel(_streams, f);
+                if (outlet > q.targetLevel) { q.targetLevel = outlet; q.depthBelow += outlet - (f.pool.y - 0.1f); }
+                var it = WaterCaveLakes.PourRoutine(_field, q, res);
                 while (it.MoveNext()) yield return null;
                 if (res.ok) { desc = res.desc; poured++; if (res.rocks != null) _rivers.AddRocks(res.rocks, 0x9001u + (uint)i); }
                 else
@@ -106,6 +111,33 @@ public class WaterCaveStreams : MonoBehaviour
         }
         if (none > 0) Debug.LogWarning($"[WaterCaveStreams] {none} plunge pools hold no water (left dry, no disc):{why}");
         Debug.Log($"[WaterCaveStreams] Plunge pools: {poured} poured onto the carved floor, {none} dry.");
+    }
+
+    // The level a stream leaving a fall's pool starts at: the highest stream point within the pool's radius + 4 m in
+    // plan and 0..8 m above the pool's water - past the fall's own foot on the stream that carries the fall (its
+    // falling points are not an outlet), anywhere on another stream. -inf when none leaves.
+    public static float OutletLevel(List<CaveStream> streams, in CaveFall f)
+    {
+        float best = float.NegativeInfinity, level = f.pool.y - 0.1f, r = f.poolRadius + 4f;
+        if (streams == null) return best;
+        foreach (var st in streams)
+        {
+            if (st.points == null || st.points.Length == 0 || st.surface == null) continue;
+            int from = 0;
+            int kb = -1; float bd = 4f;
+            for (int k = 0; k < st.points.Length; k++) { float d = (st.points[k] - f.bottom).sqrMagnitude; if (d < bd) { bd = d; kb = k; } }
+            if (kb >= 0) from = kb + 1;   // this stream carries the fall: only what runs on from its foot
+            for (int k = from; k < st.points.Length; k++)
+            {
+                Vector3 p = st.points[k];
+                float dx = p.x - f.pool.x, dz = p.z - f.pool.z;
+                if (dx * dx + dz * dz > r * r) continue;
+                float y = st.surface[k];
+                if (y < level - 0.05f || y > level + 8f) continue;
+                if (y > best) best = y;
+            }
+        }
+        return best;
     }
 
     // The pour of a fall's plunge pool (the caves carve it: CaveFall.pool on its floor, poolRadius; water at pool.y - 0.1).

@@ -82,16 +82,19 @@ public class WaterRivers : MonoBehaviour
         if (h != src) { if (_conformedCopy != null) Destroy(_conformedCopy); _conformedCopy = h; }
         hydrology = h;
         Build();
+        if (logMeshFit) StartCoroutine(MeasureMeshFit());
         // the pools at the ends of streams that reached no water (WaterRiverConform.Terminate)
         if (h.terminalPools != null && h.terminalPools.Count > 0)
         {
             var ws = WaterSystem.GetOrCreate();
+            _registering = true;
             foreach (var d in h.terminalPools)
             {
                 var desc = d; desc.preset = poolPreset != null ? poolPreset : preset;
                 if (cave) desc.darkness = 1f;
                 _poolIds.Add(ws.Register(desc));
             }
+            _registering = false;
         }
         _builtVersion = src.version;
         _conforming = false;
@@ -137,7 +140,52 @@ public class WaterRivers : MonoBehaviour
 
     void Start() { if (!_conforming && hydrology != null && _builtVersion < 0) StartCoroutine(BuildRoutine(hydrology, false)); }
 
-    void OnDisable() => Clear();
+    float _reconformAt = -1f;
+    void OnEnable() => WaterSystem.BodiesChanged += OnBodiesChanged;
+    bool _registering;
+    void OnBodiesChanged() { if (!cave && !_registering) _reconformAt = Time.time + 2f; }   // lakes poured after us: conform to them (W13)
+
+    [Tooltip("Log, a few seconds after each build, how far the ribbons sit above the rendered terrain (raycasts against the chunk colliders near the camera) and above the density's ground the conform used.")]
+    public bool logMeshFit = true;
+
+    // W12 diagnosis: ribbon surface minus the rendered mesh (colliders) and minus the density's ground, per river, near
+    // the camera. A big mesh gap with a small density gap = the GPU mesh differs from the CPU density.
+    System.Collections.IEnumerator MeasureMeshFit()
+    {
+        yield return new WaitForSeconds(4f);
+        var cam = Camera.main;
+        var field = FieldNow();
+        if (cam == null || hydrology == null) yield break;
+        var sb = new System.Text.StringBuilder();
+        int mask = ~0;
+        for (int r = 0; r < hydrology.rivers.Count; r++)
+        {
+            var rv = hydrology.rivers[r];
+            int n = 0; float sumMesh = 0f, maxMesh = float.MinValue, sumField = 0f, maxEdge = float.MinValue;
+            for (int i = 0; i < rv.points.Length; i += 2)
+            {
+                Vector3 p = rv.points[i]; float surf = rv.surface[i];
+                if ((new Vector3(p.x, surf, p.z) - cam.transform.position).sqrMagnitude > 150f * 150f) continue;
+                if (!Physics.Raycast(new Vector3(p.x, surf + 4f, p.z), Vector3.down, out var hit, 30f, mask, QueryTriggerInteraction.Ignore)) continue;
+                float dm = surf - hit.point.y;
+                n++; sumMesh += dm; maxMesh = Mathf.Max(maxMesh, dm);
+                if (field != null) { float g = WaterRiverConform.BedBelow(field, p.x, surf + 0.5f, p.z, 2f, 30f); if (!float.IsNaN(g)) sumField += surf - g; }
+                Vector3 t = rv.points[Mathf.Min(rv.points.Length - 1, i + 1)] - rv.points[Mathf.Max(0, i - 1)]; t.y = 0f;
+                Vector3 side = Vector3.Cross(Vector3.up, t.sqrMagnitude > 1e-6f ? t.normalized : Vector3.forward);
+                foreach (int sgn in new[] { -1, 1 })
+                {
+                    Vector3 e = p + side * (sgn * 0.5f * rv.width[i]);
+                    if (Physics.Raycast(new Vector3(e.x, surf + 4f, e.z), Vector3.down, out var he, 30f, mask, QueryTriggerInteraction.Ignore))
+                        maxEdge = Mathf.Max(maxEdge, surf - he.point.y);
+                }
+            }
+            if (n > 0) sb.Append($"\n  river {r}: {n} points near the camera, surface - mesh mean {sumMesh / n:F2} max {maxMesh:F2} (edges max {maxEdge:F2}), surface - density ground mean {sumField / n:F2}");
+        }
+        if (sb.Length > 0) Debug.Log($"[WaterRivers] Ribbon fit ({name}, {(cave ? "cave" : "surface")}): positive = above the ground{sb}");
+        else Debug.Log($"[WaterRivers] Ribbon fit ({name}): no ribbon points within 150 m of the camera with a collider under them.");
+    }
+
+    void OnDisable() { Clear(); WaterSystem.BodiesChanged -= OnBodiesChanged; }
 
     void OnDestroy()
     {
@@ -361,6 +409,7 @@ public class WaterRivers : MonoBehaviour
     {
         var camI = Camera.main;
         if (camI != null) WaterImpacts.Publish(camI.transform.position);
+        if (_reconformAt > 0f && Time.time >= _reconformAt && !_conforming) { _reconformAt = -1f; Reconform(); }
         var src = _source != null ? _source : hydrology;
         if (!_conforming && src != null && _builtVersion >= 0 && src.version != _builtVersion) StartCoroutine(BuildRoutine(src, false));   // rebaked while playing
         // foam rings spreading on the plunge pools near the camera

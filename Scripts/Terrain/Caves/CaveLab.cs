@@ -44,8 +44,8 @@ public class CaveLab : MonoBehaviour
     public Vector2 searchCentre = Vector2.zero;
     [Tooltip("A point light on the camera so a cavern is not pitch dark.")]
     public bool headlamp = true;
-    public float headlampRange = 55f;
-    public float headlampIntensity = 3f;
+    public float headlampRange = 90f;      // round 6: a fault rift's 80-90 m reads without brightening (Y / U still adjust)
+    public float headlampIntensity = 8f;   // ~3 x (90 / 55)^2: the same brightness at the old range
     [Tooltip("Water of the listed lake caverns and great cavern lakes (CaveLake preset); none: dry basins.")]
     public WaterPreset caveLake;
     [Tooltip("Task 7D: the small dripstones' material (Config/Rocks/Rock.mat, GPU instancing on); none: no instanced dripstones.")]
@@ -516,12 +516,18 @@ public class CaveLab : MonoBehaviour
 
     // Where to seed a great cavern's lake pour: its water's centre, or for a terrace cavern (round 4) halfway from
     // the ramp's foot to the island standing in the middle of its very deep lake (the centre is in the island).
+    public static float OffCentre(in GreatCavern g)
+    {
+        var sd = LakeSeed(g);
+        return new Vector2(sd.x - g.lakeCentre.x, sd.z - g.lakeCentre.z).magnitude;
+    }
+
     public static Vector3 LakeSeed(in GreatCavern g)
     {
         var c = new Vector3(g.lakeCentre.x, g.lakeLevel, g.lakeCentre.z);
         if (g.style != 3) return c;
         float dir = Mathf.Sign(g.hallCentre.x - g.terraceTop.x);
-        return c - Vector3.right * dir * 0.6f * g.lakeRadii.x;
+        return c - Vector3.right * dir * 0.75f * g.lakeRadii.x;   // (round 6: clear of the bigger island)
     }
 
     // Where to stand outside a cliff mouth, facing in: on the carved ground in front of the face, from just past the
@@ -617,7 +623,7 @@ public class CaveLab : MonoBehaviour
             ? $"{2f * site.node.radii.x:F0} x {2f * site.node.radii.z:F0} m, {2f * site.node.radii.y:F0} m high"
             : "tunnel junction";
         if (site.great && site.greatCavern.style == 3)
-            size = $"Terrace cavern: {site.greatCavern.Width:F0} m long, {site.greatCavern.ceilingAlt - site.greatCavern.floorAlt:F0} m from the top chamber to the end lake ({site.greatCavern.LakeArea:F0} m2), rimstone pools down the steps; {site.distance:F0} m from the lab centre";
+            size = $"Terrace cavern: {site.greatCavern.Width:F0} m long, {site.greatCavern.ceilingAlt - site.greatCavern.floorAlt:F0} m down a walkable slope with gour pools to the island lake ({site.greatCavern.LakeArea:F0} m2); {site.distance:F0} m from the lab centre";
         else if (site.great)
             size = $"{(site.greatCavern.style == 1 ? $"Fault rift (chasm {site.greatCavern.chasmDepth:F0} m under the ledge)" : site.greatCavern.style == 0 ? "Great cavern (low hall)" : "Great cavern")}: {site.greatCavern.Width:F0} x {site.greatCavern.Depth:F0} m, {site.greatCavern.Height:F0} m high" + (site.greatCavern.LakeArea > 0f ? $", lake {site.greatCavern.LakeArea:F0} m2" : "");
         else if (mouth && site.mouth.grotto)
@@ -782,7 +788,9 @@ public class CaveLab : MonoBehaviour
             jobs.Add((new WaterCaveLakes.Request
             {
                 seed = LakeSeed(g), targetLevel = g.lakeLevel, depthBelow = Mathf.Max(14f, g.chasmDepth + 4f),   // the water's centre (moved toward a fall's mouth, caves C8); a terrace's: beside its island
-                boxSize = 2f * (rMax + 15f), cell = 1f, layer = 0.5f, preset = preset, darkness = 1f, rocksPer100m2 = 0.5f,
+                // (the box is centred on the seed: a seed off the water's centre - a terrace's, beside its island - needs
+                // that offset more, or the lake's far side runs out of the box and reads as a leak: round 5, C10)
+                boxSize = 2f * (rMax + OffCentre(g) + 15f), cell = 1f, layer = 0.5f, preset = preset, darkness = 1f, rocksPer100m2 = 0.5f,
             }, new WaterBodyDesc
             {
                 centre = new Vector3(g.lakeCentre.x, g.lakeLevel, g.lakeCentre.z), up = Vector3.up, radii = g.lakeRadii,

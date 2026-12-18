@@ -240,13 +240,20 @@ namespace TerrainGen.Tests
             var lr = WaterCaveLakes.Pour(world, new WaterCaveLakes.Request
             {
                 seed = CaveLab.LakeSeed(g), targetLevel = g.lakeLevel, depthBelow = g.chasmDepth + 4f,
-                boxSize = 2f * (Mathf.Max(g.lakeRadii.x, g.lakeRadii.y) + 15f), cell = 1f, layer = 0.5f, darkness = 1f,
+                boxSize = 2f * (Mathf.Max(g.lakeRadii.x, g.lakeRadii.y) + CaveLab.OffCentre(g) + 15f), cell = 1f, layer = 0.5f, darkness = 1f,
             });
             Debug.Log($"[CaveLabTests] terrace end lake: {(lr.ok ? "ok" : "DRY: " + lr.why)}, chasm depth {g.chasmDepth:F0} m");
             Assert.IsTrue(lr.ok, "the terrace's end lake holds no water: " + lr.why);
+            Assert.IsFalse(lr.spilled, $"the terrace's end lake spilled to {lr.desc.level:F2} (design {g.lakeLevel:F2})");
             Assert.Greater(g.chasmDepth, 20f, "the end lake is not deep");
-            for (float y = g.lakeLevel - 2f; y < g.hallCentre.y + 0.75f * g.hallRadii.y + 2f; y += 2f)
-                Assert.Greater(world.Sample(new Vector3(t.island.x, y, t.island.z)), 0f, $"the island's column is not rock at {y:F1}");
+            // round 5 (C11): just an island - rock from under the water to a few metres over it, open air from
+            // over its peak to the roof (not a pillar into it)
+            for (float y = g.lakeLevel - 2f; y < g.lakeLevel + 4f; y += 1f)
+                Assert.Greater(world.Sample(new Vector3(t.island.x, y, t.island.z)), 0f, $"the island is not rock at {y:F1}");
+            float peak = t.island.y + t.islandHalf.y, roof = g.hallCentre.y + 0.75f * g.hallRadii.y;
+            Assert.Less(peak, roof - 5f, "the island reaches the roof");
+            for (float y = peak + 3f; y < roof - 3f; y += 1f)
+                Assert.Less(world.Sample(new Vector3(t.island.x, y, t.island.z)), 0f, $"rock over the island's peak at {y:F1} (a pillar)");
         }
 
         // Feedback C9: F5 reaches the nearest terrace cavern though it lies beyond the lab's 1500 m: listed first,

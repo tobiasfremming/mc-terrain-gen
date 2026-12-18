@@ -320,7 +320,7 @@ float MC_CaveEvalRift(CavePrim P, float3 l)
     float k1 = 0.6 * w / (0.7 * H), k2 = 1.4 * w / (0.3 * H);
     v = max(v, (z - w + y * k1) / sqrt(1.0 + k1 * k1));
     v = max(v, (z - 0.4 * w + (y - 0.7 * H) * k2) / sqrt(1.0 + k2 * k2));
-    float kb = (2.0 * w - 2.0) / D;
+    float kb = (2.0 * w - 6.0) / D;
     v = max(v, (z - w - y * kb) / sqrt(1.0 + kb * kb));
     float ax = abs(l.x) - rx;
     v = max(v, max((ax + y * 0.25) / sqrt(1.0 + 0.25 * 0.25), (ax - y * 0.35) / sqrt(1.0 + 0.35 * 0.35)));
@@ -477,6 +477,7 @@ float MC_CaveLowerBound(CavePrim P, float3 p, float warpBound, float basinWarp)
     else if (P.kind == MC_CAVE_BASIN) { float rb; lo = MC_CaveEvalBasin(P, p, rb) - basinWarp * warpBound - P.r; }
     else if (P.kind == MC_CAVE_CHANNEL) lo = MC_CaveEvalChannel(P, p);
     else if (P.kind == MC_CAVE_SOLID) lo = MC_CaveEvalSolid(P, p) - warpBound;
+    else if (P.n2 > 1.5) { float3 d = p - P.a; lo = MC_CaveEvalRift(P, float3(dot(d, P.e1), dot(d, P.up), dot(d, P.e2))) - warpBound; }   // a rift: its wedge (CaveNetwork.LowerBound)
     else
     {
         lo = (length(p - P.a) - warpBound) - 1.1 * max(P.radii.x, max(P.radii.y, P.radii.z));
@@ -494,6 +495,7 @@ float MC_CaveLowerBoundAt(CavePrim P, float3 q)
 {
     if (P.kind == MC_CAVE_TUNNEL) return MC_CaveCapsule(q, P.a, P.b, P.y1);
     if (P.kind == MC_CAVE_SOLID) return MC_CaveEvalSolid(P, q);
+    if (P.kind == MC_CAVE_CAVERN && P.n2 > 1.5) { float3 d = q - P.a; return MC_CaveEvalRift(P, float3(dot(d, P.e1), dot(d, P.up), dot(d, P.e2))); }
     float lo = length(q - P.a) - 1.1 * max(P.radii.x, max(P.radii.y, P.radii.z));
     if (P.lake.y > 0.0) lo = min(lo, length(q - MC_CaveLakeCentreWorld(P)) - max(P.lake.x, max(P.lake.y, P.lake.z))) - 0.375;
     return lo;
@@ -763,7 +765,7 @@ MCCavePre MC_CavePrepare(float3 p, float fw)
     [loop] for (uint k = 0u; k < count; k++)
     {
         CavePrim P = _CavePrims[_CaveItems[start + k]];
-        if (P.kind == MC_CAVE_SOLID) { if (inBand) sSolidAcc = min(sSolidAcc, MC_CaveEvalSolid(P, q)); continue; }
+        if (P.kind == MC_CAVE_SOLID) { if (inBand) sSolidAcc = min(sSolidAcc, MC_CaveEvalSolid(P, q) - P.n1 * detail); continue; }   // n1: roughness (round 5)
         if (P.kind == MC_CAVE_SKY) { float vs = MC_CaveEvalSky(P, q); sSky = min(sSky, vs); sSkyLight = min(sSkyLight, vs); continue; }
         if (P.kind == MC_CAVE_CHANNEL) { sBasin = min(sBasin, MC_CaveEvalChannel(P, pr)); continue; }
         if (P.kind == MC_CAVE_BASIN)

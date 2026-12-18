@@ -150,8 +150,12 @@ public class WaterSystem : MonoBehaviour
 
     // Registers a body; the id stays valid until Unregister. A stale id (already unregistered) is never reused
     // for a different body: the slot's generation is part of the id.
+    // A body was registered or changed (rivers conform again to the lakes as poured).
+    public static event System.Action BodiesChanged;
+
     public int Register(WaterBodyDesc desc)
     {
+        BodiesChanged?.Invoke();
         int index;
         if (_free.Count > 0) index = _free.Pop();
         else { index = _slots.Count; _slots.Add(new Slot { generation = 1 }); }

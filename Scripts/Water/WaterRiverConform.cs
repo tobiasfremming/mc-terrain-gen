@@ -10,7 +10,7 @@ using UnityEngine;
 //   3. per point, the bed under the centre (air found at or above the water line, then down to the first rock,
 //      bisected); the water stands on it: surface = bed + clamp(path surface - bed, 0.08, depth);
 //   4. per side, walk out at the water line: rock = the bank (the ribbon tucks 0.2 m under it); no ground within
-//      1.2 m under the water = the edge (no overhang over a drop); the centre moves to the middle of the two;
+//      0.3 m under the water = the edge (no sheet over lower ground); the centre moves to the middle of the two;
 //   5. a light smoothing of the surface along the path; rocks re-seated on the bed;
 //   6. falls: a ballistic spine from the lip (v0 along the flow, g down) until it reaches the foot's level or hits
 //      rock, then down the slope to the foot - the sheet drops where the ground drops, not a slanted plane.
@@ -29,9 +29,9 @@ public static class WaterRiverConform
         public Vector2 rockSize;     // stream rock sizes (m)
         public List<WaterBodyDesc> bodies;   // the water already there (a snapshot): streams ending in one need nothing
         public uint seed;
-        public static Settings Surface => new Settings { spacing = 2f, channelSearch = 0f, minDepth = 0.12f, maxDepth = 1.2f, fallSpeed = 1.8f,
+        public static Settings Surface => new Settings { spacing = 2f, channelSearch = 1.5f, minDepth = 0.06f, maxDepth = 0.45f, fallSpeed = 1.8f,
                                                          maxExtend = 150f, rockEvery = 2.5f, rockSize = new Vector2(0.35f, 1.3f), springs = true };
-        public static Settings Cave => new Settings { spacing = 1.25f, channelSearch = 2.5f, minDepth = 0.1f, maxDepth = 0.5f, fallSpeed = 1.4f,
+        public static Settings Cave => new Settings { spacing = 1.25f, channelSearch = 2.5f, minDepth = 0.06f, maxDepth = 0.35f, fallSpeed = 1.4f,
                                                       maxExtend = 60f, rockEvery = 0f, rockSize = new Vector2(0.3f, 0.9f), springs = false };   // no stones in cave streams (user)
     }
 
@@ -69,6 +69,18 @@ public static class WaterRiverConform
             float lake = float.NaN;
             int fl = h.rivers[r].fromLake;
             if (fl >= 0 && h.lakes != null && fl < h.lakes.Count) lake = h.lakes[fl].spill;
+            // the lake as poured (W13: a pour short of the spill drew the water lower than the stream's start, which
+            // then climbed out of it): the registered body holding the stream's first point sets the level
+            if (s.bodies != null && h.rivers[r].points.Length > 0)
+            {
+                Vector3 p0 = h.rivers[r].points[0];
+                foreach (var b in s.bodies)
+                    if (b.footprint != null && WaterSystem.InsideBody(b, p0) && Mathf.Abs(b.level - p0.y) < 12f)
+                    {
+                        lake = float.IsNaN(lake) ? b.level : Mathf.Min(lake, b.level);
+                        break;
+                    }
+            }
             ConformRiver(f, h.rivers[r], s, skip, lake);
         }
         foreach (var k in h.rocks)
@@ -85,6 +97,43 @@ public static class WaterRiverConform
             var rv = h.rivers[fd.river];
             int a = Mathf.Clamp(fd.from, 0, rv.points.Length - 1), b = Mathf.Clamp(fd.to, 0, rv.points.Length - 1);
             Vector3 top = fd.top, foot = fd.foot;
+            // W14b (surface): a carved plunge pool at the foot fills up to where the river leaves it (its conformed
+            // surface past the fall; the flood stops at the real spill if lower), so the river flows out of the pool
+            if (h.pools != null)
+                foreach (var pl in h.pools)
+                {
+                    if (pl.kind != "plunge") continue;
+                    float dx = pl.floor.x - fd.foot.x, dz = pl.floor.z - fd.foot.z;
+                    if (dx * dx + dz * dz > (pl.radius + 4f) * (pl.radius + 4f)) continue;
+                    int outI = Mathf.Clamp(b + 1, 0, rv.points.Length - 1);
+                    float outlet = Mathf.Max(pl.floor.y + 0.3f, rv.surface[outI]);
+                    var pr = WaterCaveLakes.Pour(f, new WaterCaveLakes.Request
+                    {
+                        seed = new Vector3(pl.floor.x, outlet, pl.floor.z), targetLevel = outlet, depthBelow = Mathf.Max(3f, outlet - pl.floor.y + 2f),
+                        boxSize = 2f * (pl.radius + 4f), cell = 0.5f, layer = 0.25f, shoreReach = 2f,
+                    });
+                    if (pr.ok)
+                    {
+                        if (h.terminalPools == null) h.terminalPools = new List<WaterBodyDesc>();
+                        h.terminalPools.Add(pr.desc);
+                        if (s.bodies != null) s.bodies.Add(pr.desc);
+                    }
+                    break;
+                }
+            // W14: the fall reaches the water below it as conformed (the stream's surface past the fall), or the ground
+            int landing = Mathf.Clamp(b + 1, 0, rv.points.Length - 1);
+            if (landing > a) foot.y = Mathf.Min(foot.y, rv.surface[landing]);
+            float ground = BedBelow(f, foot.x, foot.y + 0.5f, foot.z, 2f, 30f);
+            if (!float.IsNaN(ground))
+            {
+                // the water it lands in (a registered body over the foot), else the ground: never above either
+                float landOn = ground;
+                if (s.bodies != null)
+                    foreach (var bd in s.bodies)
+                        if (bd.level >= ground - 0.05f && bd.level <= foot.y + 0.5f && WaterSystem.InsideBody(bd, foot)) { landOn = Mathf.Max(landOn, bd.level); }
+                if (foot.y > landOn + 0.3f && (landing <= a || rv.surface[landing] < foot.y - 0.05f || float.IsNaN(rv.surface[landing]))) foot.y = landOn;
+                foot.y = Mathf.Max(foot.y, ground);
+            }
             Vector3 dir = foot - top; dir.y = 0f;
             if (dir.sqrMagnitude < 0.01f) { dir = rv.points[Mathf.Min(a + 1, rv.points.Length - 1)] - rv.points[Mathf.Max(a - 1, 0)]; dir.y = 0f; }
             dir = dir.sqrMagnitude > 1e-6f ? dir.normalized : Vector3.forward;
@@ -299,6 +348,7 @@ public static class WaterRiverConform
         // 3. banks: per point the reach on each side at the water line; the centre offset and width smoothed along the
         //    path (W9: per-point offsets made the ribbon zigzag over the cave floor)
         var off = new float[n];
+        var banks = new int[n];
         var path = (float[])r.surface.Clone();
         for (int i = 0; i < n; i++)
         {
@@ -310,9 +360,10 @@ public static class WaterRiverConform
             float surf = bed + Mathf.Clamp(r.surface[i] - bed, 0.08f, depth);
             float hw = 0.5f * r.width[i];
             float step = Mathf.Clamp(hw / 8f, 0.2f, 0.5f);
-            float L = Side(f, c, -nrm[i], surf, hw, step), R = Side(f, c, nrm[i], surf, hw, step);
+            float L = Side(f, c, -nrm[i], surf, hw, step, out bool bankL), R = Side(f, c, nrm[i], surf, hw, step, out bool bankR);
             off[i] = 0.5f * (R - L);
             r.width[i] = Mathf.Max(0.6f, L + R);
+            banks[i] = (bankL ? 1 : 0) + (bankR ? 1 : 0);
         }
         Smooth(off, skip, 4, 0.3f * s.spacing);
         Smooth(r.width, skip, 2, float.MaxValue);
@@ -326,14 +377,26 @@ public static class WaterRiverConform
             float bed = BedBelow(f, c.x, path[i], c.z, 2f, 6f);
             if (float.IsNaN(bed)) { r.points[i] = new Vector3(c.x, r.points[i].y, c.z); continue; }
             float depth = Mathf.Clamp(0.85f * Mathf.Max(r.depth[i], s.minDepth), s.minDepth, s.maxDepth);
+            // W12 (seen in Unity: 0.45 m over a flat bed, ribbon = mesh = density): water without banks cannot stand
+            // deep - with no bank on either side it is a film on the ground, with one a shallow sheet
+            if (banks[i] == 0) depth = s.minDepth;
+            else if (banks[i] == 1) depth = Mathf.Min(depth, 0.15f);
             r.points[i] = new Vector3(c.x, bed, c.z);
+            {
+                // the smoothed centre and width checked again at the final water line: no edge past its support
+                // (seen in Unity: cave edges up to 1.5 m over the ground after the smoothing moved them)
+                float surfNow = bed + Mathf.Clamp(path[i] - bed, 0.06f, depth);
+                float hw2 = 0.5f * r.width[i], st2 = Mathf.Clamp(hw2 / 8f, 0.2f, 0.5f);
+                float L2 = Side(f, c, -nrm[i], surfNow, hw2, st2, out _), R2 = Side(f, c, nrm[i], surfNow, hw2, st2, out _);
+                r.width[i] = Mathf.Max(0.6f, 2f * Mathf.Min(hw2, Mathf.Min(L2, R2)));
+            }
             r.surface[i] = bed + Mathf.Clamp(path[i] - bed, 0.08f, depth);
             bedY[i] = bed;
         }
         // 5. water runs downhill (W10: out of a lake the first points sat low in the lake's basin and the surface
         //    climbed to the outlet): no point is lower than one downstream of it - a dip fills to the sill below it
         for (int i = n - 2; i >= 0; i--)
-            if (!skip[i] && !skip[i + 1]) r.surface[i] = Mathf.Max(r.surface[i], Mathf.Min(r.surface[i + 1], r.surface[i] + 3f));   // a > 3 m "dam" is a path error: not filled
+            if (!skip[i] && !skip[i + 1]) r.surface[i] = Mathf.Max(r.surface[i], Mathf.Min(r.surface[i + 1], r.surface[i] + 0.4f));   // a small dip fills; a deeper one is run through (W12: a filled 3 m dip floated over the ground)
         // out of a lake: the points still in its basin are at its level (the lake hides them), none above it
         if (!float.IsNaN(lakeLevel))
         {
@@ -367,14 +430,15 @@ public static class WaterRiverConform
     }
 
     // How far the water reaches on one side: the bank (rock at the water line; tucked 0.2 m under it), or the last
-    // step with ground within 1.2 m under the water (beyond it the edge would overhang a drop); hw if neither.
-    static float Side(DensityField f, Vector3 c, Vector3 dir, float surf, float hw, float step)
+    // step with ground within 0.3 m under the water (beyond it the edge would hover over lower ground); hw if neither.
+    static float Side(DensityField f, Vector3 c, Vector3 dir, float surf, float hw, float step, out bool bank)
     {
+        bank = false;
         for (float d = step; d <= hw + 0.6f; d += step)
         {
             Vector3 p = c + dir * d;
-            if (Solid(f, p.x, surf - 0.03f, p.z)) return Mathf.Min(d + 0.2f, hw + 0.6f);
-            if (d <= hw && !Solid(f, p.x, surf - 1.2f, p.z)) return Mathf.Max(d - step, 0.3f);
+            if (Solid(f, p.x, surf - 0.03f, p.z)) { bank = true; return Mathf.Min(d + 0.2f, hw + 0.6f); }
+            if (d <= hw && !Solid(f, p.x, surf - 0.3f, p.z)) return Mathf.Max(d - step, 0.3f);   // the edge needs ground within 0.3 m under it (W12)
         }
         return hw;
     }
