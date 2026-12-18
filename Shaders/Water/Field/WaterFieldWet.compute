@@ -1,0 +1,37 @@
+// Wet ground from the water field (WaterFieldWetness.cs). One thread per column of the window; one channel per layer.
+//   _WaterFieldWet   RGBA8: wetness = max(saturate(depth / _WetDepth), previous - _Decay)  (thin water darkens the ground,
+//                    and it dries slowly after the water has passed)
+//   _WaterFieldFloor RGBAHalf: the layer's floor relative to _OriginY (the terrain shader picks the layer nearest its pixel)
+#pragma kernel CSWet
+
+StructuredBuffer<float> _Floor;
+StructuredBuffer<float> _Ceil;
+StructuredBuffer<uint> _Flags;
+StructuredBuffer<float> _Depth;
+Texture2D<float4> _Prev;
+RWTexture2D<float4> _Wet;
+RWTexture2D<float4> _FloorTex;
+uint _N, _L;
+float _WetDepth, _Decay, _OriginY;
+
+[numthreads(8, 8, 1)]
+void CSWet(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= _N || tid.y >= _N) return;
+    uint col = tid.y * _N + tid.x;
+    float4 prev = _Prev[tid.xy];
+    float w[4] = { 0, 0, 0, 0 };
+    float f[4] = { 6e4, 6e4, 6e4, 6e4 };
+    [unroll] for (uint l = 0; l < 4; l++)
+    {
+        if (l >= _L) continue;
+        uint idx = col * _L + l;
+        if ((_Flags[idx] & 1u) == 0) continue;
+        float d = clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0));
+        w[l] = saturate(d / _WetDepth);
+        f[l] = _Floor[idx] - _OriginY;
+    }
+    float4 cur = float4(w[0], w[1], w[2], w[3]);
+    _Wet[tid.xy] = max(cur, saturate(prev - _Decay));
+    _FloorTex[tid.xy] = float4(f[0], f[1], f[2], f[3]);
+}

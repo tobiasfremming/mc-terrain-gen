@@ -70,7 +70,7 @@ RWStructuredBuffer<float4> _Gather;     // CSGather output: depth, vel.x, vel.z,
 
 uint _N, _L, _Tiles, _TileCount, _AwakeCount, _SourceCount, _RainOn;
 uint _GI0, _GJ0, _GW, _GH;
-float _Dt, _Cell, _G, _HMax, _Theta, _Evap, _ThinLoss, _ThinDepth, _FallDrop;
+float _Dt, _Cell, _G, _HMax, _Theta, _Evap, _Seep, _ThinLoss, _ThinDepth, _FallDrop;
 
 static const int2 OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
 
@@ -242,6 +242,7 @@ void CSDepth(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
     float loss = 0;
     if (d > 0 && d < _ThinDepth) loss += _ThinLoss * dt;
     if (d > 0 && sky) loss += _Evap * dt;
+    if (d > 0 && !sky) loss += _Seep * dt;   // seepage into rock: what balances a spring in a closed cave
     loss = min(loss, max(d, 0));
     d -= loss;
     if (d < 0) { loss += d; d = 0; }   // float rounding: book the clip so the balance stays exact

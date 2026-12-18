@@ -1,0 +1,83 @@
+using System;
+using System.Runtime.InteropServices;
+using UnityEngine;
+
+// The corner pass of the water field's surface (Shaders/Water/Field/WaterFieldCorners.compute): for every cell-layer of
+// the drawn square (columns i0..i0+side-1, j0..j0+side-1, all layers) the heights of its quad's four corners, read
+// straight from the sim's GPU buffers. A corner is the average surface of the wet cells around it that are linked in
+// the same layer (and within FallDrop of the cell's own surface: a fall leaves a gap for the fall sheet, not a ramp),
+// clamped to their ceilings; a corner with no wet linked cell sinks Sink under the lowest floor around it, so the
+// terrain cuts the water at the contact line. Wet = drawn depth (clamped to the ceiling) > WetDepth.
+// Corner k of cell-layer q (q = local column * Layers + layer, local column = (j - j0) * side + (i - i0)) is entry
+// q * 4 + k, k = sx + 2 sz (sx, sz = 1 on the +x / +z side). Per corner: height, depth (average wet depth; -Sink when
+// sunk), velocity and surface gradient packed as two halves each.
+public sealed class WaterFieldCorners : IDisposable
+{
+    public const float WetDepth = 0.01f, Sink = 0.05f;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Corner
+    {
+        public float height, depth;
+        public uint vel, grad;   // f16 x | f16 z << 16
+        public Vector2 Velocity => Unpack(vel);
+        public Vector2 Gradient => Unpack(grad);
+        static Vector2 Unpack(uint u) => new Vector2(Mathf.HalfToFloat((ushort)(u & 0xffff)), Mathf.HalfToFloat((ushort)(u >> 16)));
+    }
+
+    public float FallDrop = 1.5f;
+
+    readonly ComputeShader _cs;
+    readonly int _k;
+    ComputeBuffer _buf;
+    int _side;
+
+    public ComputeBuffer Buffer => _buf;
+    public int Side => _side;
+
+    public WaterFieldCorners(ComputeShader cs)
+    {
+        _cs = cs;
+        _k = cs.FindKernel("CSCorners");
+    }
+
+    // Writes the corners of the square (immediate dispatch, before this frame's draws).
+    public void Run(WaterFieldSim sim, WaterGrid g, int i0, int j0, int side)
+    {
+        int L = WaterColumns.Layers;
+        int count = side * side * L * 4;
+        if (_buf == null || _buf.count != count)
+        {
+            _buf?.Release();
+            _buf = new ComputeBuffer(count, Marshal.SizeOf<Corner>());
+        }
+        _side = side;
+        _cs.SetBuffer(_k, "_Floor", sim.FloorBuffer);
+        _cs.SetBuffer(_k, "_Ceil", sim.CeilBuffer);
+        _cs.SetBuffer(_k, "_Flags", sim.FlagsBuffer);
+        _cs.SetBuffer(_k, "_Links", sim.LinksBuffer);
+        _cs.SetBuffer(_k, "_Depth", sim.DepthBuffer);
+        _cs.SetBuffer(_k, "_Vel", sim.VelocityBuffer);
+        _cs.SetBuffer(_k, "_Corners", _buf);
+        _cs.SetInt("_N", g.N); _cs.SetInt("_L", L);
+        _cs.SetInt("_I0", i0); _cs.SetInt("_J0", j0); _cs.SetInt("_W", side);
+        _cs.SetFloat("_Cell", g.Cell);
+        _cs.SetFloat("_WetDepth", WetDepth); _cs.SetFloat("_Sink", Sink); _cs.SetFloat("_FallDrop", FallDrop);
+        int cells = side * side * L;
+        _cs.Dispatch(_k, (cells + 63) / 64, 1, 1);
+    }
+
+    // Tests: the whole corner buffer.
+    public Corner[] ReadNow()
+    {
+        var c = new Corner[_buf.count];
+        _buf.GetData(c);
+        return c;
+    }
+
+    public void Dispose()
+    {
+        _buf?.Release();
+        _buf = null;
+    }
+}

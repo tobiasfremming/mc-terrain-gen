@@ -105,7 +105,45 @@ namespace TerrainGen.Tests
             protected override void OnValidate() { }
         }
 
+        // A sealed pocket: rock everywhere except r < 6 around (32, 32), where the floor is 0.2 r^2 and the roof 3 m above it.
+        class SealedPocketField : DensityField
+        {
+            public override float Sample(Vector3 p, float filterWidth)
+            {
+                float dx = p.x - 32f, dz = p.z - 32f, r2 = dx * dx + dz * dz;
+                if (r2 >= 36f) return 1f;
+                float fl = 0.2f * r2;
+                return Mathf.Abs(p.y - fl - 1.5f) - 1.5f;
+            }
+            protected override void OnValidate() { }
+        }
+
         // ------------------------------------------------------------------ tests
+
+        [Test, Category("GPU")]
+        public void ClosedPocket_SpringReachesBalance()
+        {
+            var f = Field<SealedPocketField>();
+            var g = Grid(f, 64, -2f, 14f);
+            var s = Sim(g);
+            // the default seepage (2e-6 m/s) needs 5000 m2 of wet floor to balance 0.01 m3/s; this pocket is 10 cells wide, so the
+            // test scales seepage up to keep the same mechanism on a pocket that settles within minutes
+            s.Seepage = 1e-3f;
+            int c = g.Index(32, 32, 0);
+            Assert.AreEqual(0u, g.Flags[c] & WaterColumns.FlagSky, "the pocket must be closed");
+            Assert.GreaterOrEqual(s.AddSource(c, 0.01f), 0);
+            s.StepAllNow(60000);   // 20 min
+            float a = Level(s, s.ReadDepthNow(), 32, 32);
+            s.StepAllNow(30000);   // 10 min more
+            var d = s.ReadDepthNow();
+            float b = Level(s, d, 32, 32);
+            float ceil = g.Ceil[c];
+            Debug.Log($"[WaterFieldSimTests] closed pocket: level {a:F4} -> {b:F4} m, stored depth {d[c]:F3}, ceiling {ceil:F2}, lost {s.Lost:F2}");
+            Assert.Less(Mathf.Abs(b - a), 0.01f, "level still changing over the last 10 min");
+            Assert.Less(d[c], ceil - g.Floor[c] - 0.1f, "the pocket must not fill to its ceiling");
+            double err = s.VolumeNow() + s.DrainedNow() + s.Lost - s.Sourced;
+            Assert.LessOrEqual(Math.Abs(err), 0.005 * s.Sourced);
+        }
 
         [Test, Category("GPU")]
         public void Mass_Conserved_WithEdgeDrain()

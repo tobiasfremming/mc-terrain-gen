@@ -32,6 +32,11 @@ public struct CaveSite
 // The label at the top left reads "Cavern 3/12 - 140 m below the surface, 78 x 90 m, 28 m high".
 // Keys avoid the player's own (R digs, WASD, Q/E, Space, Shift) and the other labs' brackets.
 //
+// Water (useWaterField, the default): the live water field (WaterField + WaterFieldSurfaceRenderer; WaterFieldDebugRenderer holds the lab keys) replaces the old
+// cave water (pour lakes, stream ribbons, fall sheets, drips: not built). Springs at the stream heads and fall tops;
+// the window follows the sites you go to. K spring where you look, J rain, H fast-forward, F11 next spring, F12 debug tiles /
+// surface; R digs and the water follows. Turn useWaterField off for the old water.
+//
 // The player has a CharacterController: teleporting disables it first. CharacterGravity's kill plane (y = -80) would
 // snap a player in a deep cavern back to the surface, and its 6 s hold (no collider yet) would too, so the lab lifts
 // both on Start. Optional headlamp: a small point light on the camera, until the cave atmosphere's lantern exists.
@@ -50,6 +55,25 @@ public class CaveLab : MonoBehaviour
     public WaterPreset caveLake;
     [Tooltip("Task 7D: the small dripstones' material (Config/Rocks/Rock.mat, GPU instancing on); none: no instanced dripstones.")]
     public Material dripstoneMaterial;
+
+    [Header("Water field (unified water sim, Phase 1)")]
+    [Tooltip("Run the live water field instead of the old water (pour lakes, stream ribbons, fall sheets, drips - not built, the code stays). " +
+             "Its window starts on the search centre and moves to a site outside it when you go there; springs sit at the cave stream heads and fall tops. " +
+             "Keys: K spring where you look, J rain, H fast-forward, R digs.")]
+    public bool useWaterField = true;
+    public ComputeShader waterFieldSim, waterFieldColumns;
+    public Shader waterFieldShader;
+    [Tooltip("The water field's surface (null: by name / path).")]
+    public Shader waterSurfaceShader;
+    public ComputeShader waterCornersShader;
+    [Tooltip("Start with the water field's debug tiles instead of the surface renderer (F12 swaps them in play).")]
+    public bool debugTiles;
+    [Tooltip("Fall sheets (WaterFieldFalls) where the field's water drops over a lip: sheet, spray, splash, mist.")]
+    public bool fallSheets = true;
+    public float waterFieldWindow = 512f;
+    [Tooltip("m^3/s of each spring at a cave stream head or fall top.")]
+    public float caveSpringRate = 0.05f;
+    public float waterFieldWarmUp = 60f;
 
     public KeyCode cavernKey = KeyCode.F5, entranceKey = KeyCode.F6, skylightKey = KeyCode.F7, lakeKey = KeyCode.F8,
                    waterfallKey = KeyCode.F9, surfaceKey = KeyCode.F10, lanternKey = KeyCode.F4,
@@ -463,6 +487,7 @@ public class CaveLab : MonoBehaviour
             }
             _current = kind;
             _index[(int)kind] = idx;
+            CoverWithWaterField(pos);
             PlacePlayer(pos, look);
             SetPitch(pitch);
             _label = Describe(kind, idx, list.Count, site, pos, mouth);
@@ -734,6 +759,8 @@ public class CaveLab : MonoBehaviour
     // pour fails gets the old ellipse and an error in the log (it should not happen). Drip ripples on every lake.
     void RegisterLakes(CaveNetwork net)
     {
+        _net = net;
+        if (useWaterField) { StartWaterField(new Vector3(searchCentre.x, caves.shellAlt, searchCentre.y)); return; }
         if (caveLake == null) return;
         StartCoroutine(PourLakes(net));
         // the cave streams and waterfalls' water (their channels are carved by the network)
@@ -763,6 +790,7 @@ public class CaveLab : MonoBehaviour
     // F11: beside the next cave stream, looking at it.
     void GoToStream()
     {
+        if (useWaterField) { GoToSpring(); return; }
         if (_caveStreams == null || !_caveStreams.Ready || _caveStreams.Rivers.RiverMidpoints.Count == 0) { _label = "No cave streams (yet)."; return; }
         var pts = _caveStreams.Rivers.RiverMidpoints;
         var field = FieldNow();
@@ -908,8 +936,109 @@ public class CaveLab : MonoBehaviour
         Debug.Log($"[CaveLab] Cave lakes: {poured} of {jobs.Count} flooded on the carved rock ({ms} ms of worker time), {excluded} with no basin to fill, {failed} ellipses.");
     }
 
+    // ---- the water field (useWaterField) -----------------------------------------------------------------------
+
+    CaveNetwork _net;
+    WaterFieldDebugRenderer _water;
+    readonly List<Vector3> _springAt = new List<Vector3>();
+    int _springIndex = -1;
+
+    public WaterField Water => _water != null ? _water.Field : null;
+    public IReadOnlyList<Vector3> WaterSprings => _springAt;
+
+    void StartWaterField(Vector3 centre)
+    {
+        _water = WaterFieldDebugRenderer.Launch(transform, centre, waterFieldWindow, waterFieldSim, waterFieldColumns, waterFieldShader,
+            debugTiles, waterSurfaceShader, waterCornersShader, fallSheets);
+        _water.labControls = true;
+        _water.warmUpSeconds = waterFieldWarmUp;
+        AddCaveSprings();
+        QueueCaveLakes();
+    }
+
+    // The lab's lake designs (the dragon cave lake and every listed cavern lake) start full: each request's seed and design
+    // level go to the renderer, which floods them with WaterField.FillBasin once the window is built.
+    void QueueCaveLakes()
+    {
+        if (_net == null || _water == null) return;
+        foreach (var (q, _) in LakeJobs(_net, _sites, caveLake, searchCentre, searchRadius))
+            _water.QueueLake(q.seed, q.targetLevel - 0.05f);
+    }
+
+    // A site outside the window's inner part (64 m from its edge): the window moves there (springs re-added).
+    void CoverWithWaterField(Vector3 p)
+    {
+        if (_water == null || _water.Field.Grid == null) return;
+        var f = _water.Field;
+        float half = 0.5f * f.Grid.N * f.Grid.Cell - 64f;
+        Vector3 c = f.Centre;
+        if (Mathf.Abs(p.x - c.x) <= half && Mathf.Abs(p.z - c.z) <= half) return;
+        Debug.Log($"[CaveLab] Water field moves to {p} (was centred on {c}).");
+        f.Begin(p);
+        AddCaveSprings();
+        QueueCaveLakes();
+    }
+
+    // Springs at the cave streams' heads (a stream's source end that no other stream ends at) and at the fall tops
+    // (so a fall runs at once, whatever its stream's head does) inside the window.
+    void AddCaveSprings()
+    {
+        _springAt.Clear();
+        var f = _water.Field;
+        if (_net == null || f.Grid == null) return;
+        var streams = new List<CaveStream>();
+        var falls = new List<CaveFall>();
+        float half = 0.5f * f.Grid.N * f.Grid.Cell;
+        _net.StreamPaths(f.Centre, 1.42f * half, streams, falls);
+        var ends = new List<Vector3>();
+        foreach (var st in streams) if (st.points != null && st.points.Length > 1) ends.Add(st.points[st.points.Length - 1]);
+        var heads = new List<Vector3>();
+        foreach (var st in streams)
+        {
+            if (st.points == null || st.points.Length < 2) continue;
+            Vector3 h = st.points[0];
+            bool fed = false;
+            foreach (var e in ends) if ((e - h).sqrMagnitude < 4f) { fed = true; break; }
+            if (!fed) heads.Add(h);
+        }
+        foreach (var fa in falls) heads.Add(fa.top);
+        int added = 0, failed = 0;
+        foreach (var h in heads)
+        {
+            if (Mathf.Abs(h.x - f.Centre.x) > half || Mathf.Abs(h.z - f.Centre.z) > half) continue;
+            bool dup = false;
+            foreach (var q in _springAt) if ((q - h).sqrMagnitude < 4f) { dup = true; break; }
+            if (dup) continue;
+            int id = f.AddSpring(h + Vector3.up * 0.3f, caveSpringRate);
+            if (id < 0) id = f.AddSpring(h + Vector3.up * 1.2f, caveSpringRate);
+            if (id >= 0) { _springAt.Add(h); added++; } else failed++;
+        }
+        Debug.Log($"[CaveLab] Water field: {added} springs of {caveSpringRate} m3/s at stream heads and fall tops ({failed} not placed); " +
+                  $"{streams.Count} stream passages, {falls.Count} falls near {f.Centre}.");
+    }
+
+    // F11 (water field): beside the next spring, looking at it.
+    void GoToSpring()
+    {
+        if (_springAt.Count == 0) { _label = "No water field springs."; return; }
+        var field = FieldNow();
+        for (int tries = 0; tries < _springAt.Count; tries++)
+        {
+            _springIndex = (_springIndex + 1) % _springAt.Count;
+            Vector3 p = _springAt[_springIndex];
+            Vector3 stand = p + Vector3.up * StandClearance;
+            if (field != null && !MakeStandable(field, ref stand)) continue;
+            PlacePlayer(stand, p);
+            _label = $"Spring {_springIndex + 1}/{_springAt.Count} at {p}";
+            return;
+        }
+        _label = "No water field spring with a place to stand.";
+    }
+
     void OnDisable()
     {
+        if (_water != null) Destroy(_water.gameObject);
+        _water = null;
         _lakeQueue?.Cancel();
         if (WaterSystem.Instance != null) foreach (int id in _lakeIds) WaterSystem.Instance.Unregister(id);
         _lakeIds.Clear();

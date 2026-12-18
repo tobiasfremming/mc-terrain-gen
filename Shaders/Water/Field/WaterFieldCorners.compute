@@ -1,0 +1,128 @@
+// Corner pass of the water field's surface (WaterFieldCorners.cs, drawn by WaterFieldSurface.shader). One thread per
+// cell-layer of the drawn square; it writes the four corners of that cell-layer's quad (the cell's own square, corners
+// on the grid vertices):
+//   the 2 x 2 cells around corner k: the cell, its x and z neighbours along the layer links, and the diagonal (via x,
+//   then z; else via z, then x). Wet = drawn depth (stored depth clamped to floor..ceiling) > _WetDepth.
+//   height = mean surface of the wet ones within _FallDrop of the reference surface (the cell's own if wet, else the
+//            lowest wet one), clamped to their lowest ceiling: across a fall each side keeps its own level (the gap is
+//            the fall sheet's), and a cave layer never pokes through its roof.
+//   none wet: height = lowest floor around - _Sink, depth = -_Sink (sinks under the terrain: the contact line).
+//   gradient = central difference over the 2 x 2 block (cells without a surface take the corner height): the normal.
+// Index: corner k (k = sx + 2 sz, 1 = the +x / +z side) of local cell-layer q is q * 4 + k.
+#pragma kernel CSCorners
+
+#define WF_NONE 0xffffffffu
+
+struct Corner
+{
+    float height;
+    float depth;
+    uint vel;    // f16 x | f16 z << 16, m/s
+    uint grad;   // f16 dh/dx | f16 dh/dz << 16
+};
+
+StructuredBuffer<float> _Floor;
+StructuredBuffer<float> _Ceil;
+StructuredBuffer<uint> _Flags;      // 1 valid, 2 drain, 4 open sky
+StructuredBuffer<uint> _Links;      // per direction (0 +x, 1 -x, 2 +z, 3 -z) the neighbour column's layer, 8 bits; 255 none
+StructuredBuffer<float> _Depth;
+StructuredBuffer<float2> _Vel;
+RWStructuredBuffer<Corner> _Corners;
+uint _N, _L, _I0, _J0, _W;
+float _Cell, _WetDepth, _Sink, _FallDrop;
+
+static const int2 WC_OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+
+uint WCNb(uint idx, uint dir)
+{
+    if (idx == WF_NONE) return WF_NONE;
+    uint l = (_Links[idx] >> (dir * 8)) & 255u;
+    if (l == 255u) return WF_NONE;
+    uint col = idx / _L;
+    int2 p = int2(col % _N, col / _N) + WC_OFF[dir];
+    if (p.x < 0 || p.y < 0 || p.x >= (int)_N || p.y >= (int)_N) return WF_NONE;
+    return ((uint)p.y * _N + (uint)p.x) * _L + l;
+}
+
+float WCDepth(uint idx) { return clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0)); }
+bool WCWet(uint idx) { return idx != WF_NONE && (_Flags[idx] & 1u) != 0 && WCDepth(idx) > _WetDepth; }
+uint WCPack(float2 v) { return f32tof16(v.x) | (f32tof16(v.y) << 16); }
+
+[numthreads(64, 1, 1)]
+void CSCorners(uint3 tid : SV_DispatchThreadID)
+{
+    uint q = tid.x;
+    if (q >= _W * _W * _L) return;
+    uint c = q / _L, l = q % _L;
+    uint i = _I0 + c % _W, j = _J0 + c / _W;
+    Corner none = (Corner)0;
+    none.depth = -1.0;
+    if (i >= _N || j >= _N)
+    {
+        [unroll] for (uint k0 = 0; k0 < 4; k0++) _Corners[q * 4 + k0] = none;
+        return;
+    }
+    uint a = (j * _N + i) * _L + l;
+    if ((_Flags[a] & 1u) == 0)
+    {
+        [unroll] for (uint k1 = 0; k1 < 4; k1++) _Corners[q * 4 + k1] = none;
+        return;
+    }
+    bool aWet = WCWet(a);
+    float aSurf = _Floor[a] + WCDepth(a);
+
+    [unroll] for (uint k = 0; k < 4; k++)
+    {
+        uint dx = (k & 1u) ? 0u : 1u;     // +x corner: the x neighbour is +x
+        uint dz = (k & 2u) ? 2u : 3u;
+        uint bx = WCNb(a, dx), bz = WCNb(a, dz);
+        uint dg = bx != WF_NONE ? WCNb(bx, dz) : WCNb(bz, dx);
+        if (dg == WF_NONE && bz != WF_NONE) dg = WCNb(bz, dx);
+        uint cs[4] = { a, bx, bz, dg };
+        // the cells' sides of the corner: a is on the -sx side of a +x corner
+        float xs = (k & 1u) ? -1.0 : 1.0, zs = (k & 2u) ? -1.0 : 1.0;
+        float2 side[4] = { float2(xs, zs), float2(-xs, zs), float2(xs, -zs), float2(-xs, -zs) };
+
+        float ref = aSurf;
+        if (!aWet)
+        {
+            ref = 1e30;
+            [unroll] for (int r = 1; r < 4; r++) if (WCWet(cs[r])) ref = min(ref, _Floor[cs[r]] + WCDepth(cs[r]));
+        }
+        float floorMin = 1e30, ceilMin = 1e30, sumH = 0.0, sumD = 0.0, n = 0.0;
+        float2 sumV = 0.0;
+        bool use[4];
+        float surf[4];
+        [unroll] for (int m = 0; m < 4; m++)
+        {
+            use[m] = false; surf[m] = 0.0;
+            uint id = cs[m];
+            if (id == WF_NONE || (_Flags[id] & 1u) == 0) continue;
+            floorMin = min(floorMin, _Floor[id]);
+            if (!WCWet(id)) continue;
+            float d = WCDepth(id);
+            float s = _Floor[id] + d;
+            if (abs(s - ref) > _FallDrop) continue;
+            use[m] = true; surf[m] = s;
+            sumH += s; sumD += d; sumV += _Vel[id]; n += 1.0;
+            ceilMin = min(ceilMin, _Ceil[id]);
+        }
+        Corner o;
+        if (n > 0.0)
+        {
+            o.height = min(sumH / n, ceilMin);
+            o.depth = sumD / n;
+            o.vel = WCPack(sumV / n);
+        }
+        else
+        {
+            o.height = floorMin - _Sink;
+            o.depth = -_Sink;
+            o.vel = 0;
+        }
+        float2 g = 0.0;
+        [unroll] for (int e = 0; e < 4; e++) g += side[e] * (use[e] ? surf[e] : o.height);
+        o.grad = WCPack(n > 0.0 ? g / (2.0 * _Cell) : float2(0.0, 0.0));
+        _Corners[q * 4 + k] = o;
+    }
+}

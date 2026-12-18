@@ -354,6 +354,60 @@ namespace TerrainGen.Tests
             Assert.GreaterOrEqual(level, -0.002f, "the basin fills to its rim before the group sleeps");
         }
 
+        [Test, Category("GPU")]
+        public void FillBasin_FillsToLevel_AndConserves()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            double added = w.FillBasin(new Vector3(32f, 0.2f, 32f), 1f);
+            w.RefreshNow();
+            var smp = w.Sample(new Vector3(32.5f, 0.5f, 32.5f));
+            // bowl 0.01 r^2: a 1 m level reaches r = 10; the +1 ring (r in 11..13) must stay dry
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int outside = 0, wet = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float dx = i + 0.5f - 32f, dz = j + 0.5f - 32f, r = Mathf.Sqrt(dx * dx + dz * dz);
+                    float dep = d[g.Index(i, j, 0)];
+                    if (r > 11.5f && dep > 0f) outside++;
+                    if (r < 9f && dep > 0f) wet++;
+                }
+            Debug.Log($"[WaterFieldTests] FillBasin: added {added:F2} m3, centre surface {smp.surface:F3}, wet inner {wet}, wet outside {outside}, sourced {w.Sourced:F2}");
+            Assert.IsTrue(smp.valid);
+            Assert.AreEqual(1f, smp.surface, 0.02f);
+            Assert.AreEqual(0, outside, "cells outside the rim stay dry");
+            Assert.Greater(added, 100.0);
+            Assert.AreEqual(added, w.Sourced, 1e-3 * added, "the fill is booked as sourced");
+            w.SettleNow(60f);
+            double err = w.Volume + w.Drained + w.Lost - w.Sourced;
+            Debug.Log($"[WaterFieldTests] FillBasin balance: volume {w.Volume:F2} drained {w.Drained:F2} lost {w.Lost:F2} sourced {w.Sourced:F2} error {err:F3}");
+            Assert.LessOrEqual(Math.Abs(err), 0.005 * w.Sourced);
+        }
+
+        [Test, Category("GPU")]
+        public void FillBasin_StopsAtRim()
+        {
+            var f = Field<PitField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 4f);
+            // the pit (x, z in [10, 22), 1 m deep, rim at y = 0): a fill to the rim level must not leave the pit
+            double added = w.FillBasin(new Vector3(16f, -0.5f, 16f), 0f);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int outside = 0, inside = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    bool pit = PitField.In(i + 0.5f, j + 0.5f);
+                    float dep = d[g.Index(i, j, 0)];
+                    if (!pit && dep > 0f) outside++;
+                    if (pit && Mathf.Abs(dep - 1f) < 0.02f) inside++;
+                }
+            Debug.Log($"[WaterFieldTests] FillBasin rim: added {added:F2} m3, pit cells full {inside}, wet outside {outside}");
+            Assert.AreEqual(144, inside);
+            Assert.AreEqual(0, outside, "the fill stops at cells whose floor is at or above the level");
+            Assert.AreEqual(144.0, added, 1.0);
+        }
+
         // ------------------------------------------------------------------ Task 5: terrain edits
 
         // base field + physical edit cache, wired to the host the way the manager wires it (RegionModified, physics only)
@@ -477,6 +531,177 @@ namespace TerrainGen.Tests
             Assert.AreEqual(1, w.Rebuilds);
             Assert.AreEqual(1, valid, "the roof is gone at the centre: one merged layer");
             Assert.AreEqual(before, after, 0.001 * before, "volume kept within 0.1 %");
+        }
+
+        // Task 6: the debug renderer's shader compiles (an errored material draws nothing and logs once).
+        [Test]
+        public void DebugShader_Compiles()
+        {
+            var sh = Shader.Find("MarchingCubes/Water/FieldDebug");
+            Assert.IsNotNull(sh, "MarchingCubes/Water/FieldDebug (Shaders/Water/Field/WaterFieldDebug.shader)");
+            Assert.IsFalse(ShaderUtil.ShaderHasError(sh), "WaterFieldDebug.shader has compile errors");
+        }
+
+        // ------------------------------------------------------------------ Phase 2 Task B: the surface renderer
+
+        const string kCornersPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldCorners.compute";
+
+        [Test]
+        public void SurfaceShader_Compiles()
+        {
+            var sh = Shader.Find("MarchingCubes/Water/FieldSurface");
+            Assert.IsNotNull(sh, "MarchingCubes/Water/FieldSurface (Shaders/Water/Field/WaterFieldSurface.shader)");
+            Assert.IsFalse(ShaderUtil.ShaderHasError(sh), "WaterFieldSurface.shader has compile errors");
+            var modes = new List<string>();
+            for (int p = 0; p < sh.passCount; p++) modes.Add(sh.FindPassTagValue(p, new UnityEngine.Rendering.ShaderTagId("LightMode")).name);
+            CollectionAssert.Contains(modes, "UniversalForward");
+            CollectionAssert.Contains(modes, "DepthNormals");
+        }
+
+        // The corner pass on a pond (bowl filled to 1 m): interior corners sit on the surface; the corners of the dry rim
+        // cells that touch no wet cell sink under the floor (the terrain cuts the water at the contact line); the rim cells'
+        // corners shared with the pond sit on the surface too (no crack at the shore).
+        // Wet ground: a column under a thin sheet (2 cm) reads wet (channel = its layer), a dry column reads 0, and after the
+        // water leaves the texel dries over ~60 s (half at ~30 s, gone by ~70 s).
+        [Test, Category("GPU")]
+        public void Wetness_MarksThinWater()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            var g = w.Grid;
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(WaterField.WetnessPath);
+            Assert.IsNotNull(cs, WaterField.WetnessPath);
+            w.wetnessShader = cs;
+            int wi = 10, wj = 10, di = 40, dj = 40;
+            int a = g.Index(wi, wj, 0), b = g.Index(di, dj, 0);
+            Assert.AreNotEqual(0u, g.Flags[a] & WaterColumns.FlagValid);
+            var d = w.Sim.ReadDepthNow();
+            d[a] = 0.02f; d[b] = 0f;
+            w.Sim.UploadDepth(d, 0, 0, g.N - 1, g.N - 1);
+            w.UpdateWetnessNow(0.5f);
+            var px = w.Wetness.ReadWetNow();
+            Assert.Greater(px[wj * g.N + wi].r, 127, "thin sheet column must be wet");
+            Assert.AreEqual(0, px[dj * g.N + di].r, "dry column");
+            Assert.AreEqual(0, px[wj * g.N + wi].g, "other layers stay dry");
+
+            d[a] = 0f;
+            w.Sim.UploadDepth(d, 0, 0, g.N - 1, g.N - 1);
+            w.UpdateWetnessNow(30f);
+            px = w.Wetness.ReadWetNow();
+            Assert.That(px[wj * g.N + wi].r, Is.InRange(1, 200), "drying: still damp after 30 s");
+            w.UpdateWetnessNow(40f);
+            px = w.Wetness.ReadWetNow();
+            Assert.AreEqual(0, px[wj * g.N + wi].r, "dry after 70 s");
+        }
+
+        [Test, Category("GPU")]
+        public void Corners_ShoreSinksUnderFloor()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 1f;
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), level), 100.0);
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
+            Assert.IsNotNull(cs, kCornersPath);
+            var g = w.Grid;
+            using var corners = new WaterFieldCorners(cs);
+            corners.Run(w.Sim, g, 0, 0, g.N);
+            var c = corners.ReadNow();
+            Assert.AreEqual(g.N * g.N * L * 4, c.Length);
+            var d = w.Sim.ReadDepthNow();
+            bool Wet(int i, int j)
+            {
+                if (i < 0 || j < 0 || i >= g.N || j >= g.N) return false;
+                int k = g.Index(i, j, 0);
+                return (g.Flags[k] & WaterColumns.FlagValid) != 0 && d[k] > WaterFieldCorners.WetDepth;
+            }
+            int interior = 0, sunk = 0, shared = 0, bad = 0;
+            for (int j = 1; j < g.N - 1; j++)
+                for (int i = 1; i < g.N - 1; i++)
+                {
+                    int idx = g.Index(i, j, 0);
+                    if ((g.Flags[idx] & WaterColumns.FlagValid) == 0) continue;
+                    int q = (j * g.N + i) * L;   // drawn square = the whole window: local index = cell-layer index
+                    if (Wet(i, j))
+                    {
+                        bool all = true;
+                        for (int dj = -1; dj <= 1; dj++) for (int di = -1; di <= 1; di++) all &= Wet(i + di, j + dj);
+                        if (!all) continue;
+                        interior++;
+                        for (int k = 0; k < 4; k++) if (Mathf.Abs(c[q * 4 + k].height - level) > 0.001f) bad++;
+                        continue;
+                    }
+                    if (!(Wet(i + 1, j) || Wet(i - 1, j) || Wet(i, j + 1) || Wet(i, j - 1))) continue;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int sx = (k & 1) != 0 ? 1 : -1, sz = (k & 2) != 0 ? 1 : -1;
+                        bool touches = Wet(i + sx, j) || Wet(i, j + sz) || Wet(i + sx, j + sz);
+                        float h = c[q * 4 + k].height;
+                        if (touches) { shared++; if (Mathf.Abs(h - level) > 0.001f) bad++; }
+                        else { sunk++; if (h > g.Floor[idx] - 0.04f) bad++; }
+                    }
+                }
+            Debug.Log($"[WaterFieldTests] corners: {interior} interior cells, {shared} shore corners on the surface, {sunk} rim corners sunk, {bad} wrong");
+            Assert.Greater(interior, 100);
+            Assert.Greater(sunk, 10);
+            Assert.Greater(shared, 10);
+            Assert.AreEqual(0, bad);
+        }
+
+        // ------------------------------------------------------------------ Phase 2 Task D: fall sheets
+
+        // A plateau at y = 10 (x < 32) with a channel 6 m wide (z 29..35) cut 1 m deep, open at the cliff edge x = 32;
+        // below it ground at y = 0 with a plunge pit 2 m deep right under the edge (x 32..44, z 26..38).
+        class CliffField : DensityField
+        {
+            public static bool Channel(float x, float z) => x >= 2f && x < 32f && z >= 29f && z < 35f;
+            public static bool Pit(float x, float z) => x >= 32f && x < 44f && z >= 26f && z < 38f;
+            public float SurfaceY(float x, float z) => x < 32f ? (Channel(x, z) ? 9f : 10f) : (Pit(x, z) ? -2f : 0f);
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // A stream runs off the cliff into the pool: one lip, as wide as the stream (6 m, within a cell), its landing on
+        // the pool's surface (within 0.5 m), and the sheet's visuals build without errors.
+        [Test, Category("GPU")]
+        public void Falls_FindLipsAndLandings()
+        {
+            var f = Field<CliffField>();
+            var w = Host(f, 64f, new Vector3(32f, 4f, 32f), 6f);
+            Assert.Greater(w.FillBasin(new Vector3(38f, -1.5f, 32f), -0.3f), 50.0, "plunge pool");
+            Assert.GreaterOrEqual(w.AddSpring(new Vector3(4.5f, 9.2f, 32f), 0.5f), 0, "spring in the channel");
+            w.SettleNow(90f);
+
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(WaterFieldFalls.LipsPath);
+            Assert.IsNotNull(cs, WaterFieldFalls.LipsPath);
+            var falls = w.gameObject.AddComponent<WaterFieldFalls>();
+            falls.lipsShader = cs;
+            falls.ScanNow();
+            foreach (var l in falls.Lips)
+                Debug.Log($"[WaterFieldTests] lip dir {l.dir}: {l.cells} cells, width {l.width:F1} m, flow {l.flow:F3} m3/s, " +
+                          $"speed {l.speed:F2} m/s, lip {l.lip}, landing {l.landing}, drop {l.drop:F2} m, cave {l.cave}");
+            Assert.AreEqual(1, falls.Lips.Count, "one lip");
+            var lip = falls.Lips[0];
+            Assert.AreEqual(0, lip.dir, "falls toward +x");
+            Assert.AreEqual(6f, lip.width, 1.01f, "width = the stream's width within a cell");
+            Assert.Greater(lip.flow, 0.1f, "carries the spring's water");
+            Assert.That(lip.landing.x, Is.InRange(32f, 44f), "lands in the pool");
+
+            var g = w.Grid; var d = w.Sim.ReadDepthNow();
+            int idx = g.CellLayerAt(new Vector3(lip.landing.x, -1.5f, lip.landing.z));
+            Assert.GreaterOrEqual(idx, 0);
+            int col = g.Index(Mathf.FloorToInt((lip.landing.x - g.Origin.x) / g.Cell), Mathf.FloorToInt((lip.landing.z - g.Origin.z) / g.Cell), idx);
+            float pool = w.Sim.SurfaceOf(col, d[col]);
+            Debug.Log($"[WaterFieldTests] pool surface under the landing {pool:F2} m, landing y {lip.landing.y:F2} m");
+            Assert.AreEqual(pool, lip.landing.y, 0.5f, "landing on the pool surface");
+
+            // the sheet builds (visuals), and a second scan of the same state keeps it (no rebuild under 20 % change)
+            falls.ApplyNow();
+            Assert.AreEqual(1, falls.SheetCount);
+            int built = falls.Rebuilt;
+            falls.ScanNow(); falls.ApplyNow();
+            Assert.AreEqual(1, falls.SheetCount);
+            Assert.AreEqual(built, falls.Rebuilt, "unchanged lip is not rebuilt");
         }
     }
 }

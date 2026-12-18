@@ -173,6 +173,7 @@ Shader "MarchingCubes/Sand Terrain"
             #include "Biomes/BiomeDolomite.hlsl"
             #include "Biomes/BiomeMountain.hlsl"
             #include "Biomes/BiomeDesertMountain.hlsl"
+            #include "Biomes/BiomePebbleCanyon.hlsl"
             #include "Biomes/TerrainLayers.hlsl"
             #include "Biomes/TerrainClimate.hlsl"
             #include "Biomes/TerrainLighting.hlsl"
@@ -439,7 +440,7 @@ Shader "MarchingCubes/Sand Terrain"
 
                 // per-layer GGX specular (Task 7): ice, snow, wet ground; zero on
                 // sand. Wet = under or just above a water body.
-                half wet = _WaterCount > 0.5 ? (half)WaterWetness(i.positionWS) : 0.0h;
+                half wet = (_WaterCount > 0.5 || _WaterFieldWetRect.z > 0.0) ? (half)WaterWetness(i.positionWS) : 0.0h;
                 color += MC_TerrainSpecular(nDetail, V, mainLight, surf, wet, nVariance) * lerp(1.0h, occ, 0.35h);
 
                 // sparse sparkle glints near the sun's mirror direction.

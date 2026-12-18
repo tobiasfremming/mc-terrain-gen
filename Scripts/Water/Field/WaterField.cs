@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using UnityEngine;
+using UnityEngine.Profiling;
 using UnityEngine.Rendering;
 
 // Host of the unified water field (docs/superpowers/specs/2026-12-18-unified-water-sim-design.md, sections 2b and 3):
@@ -53,6 +54,12 @@ public sealed class WaterField : MonoBehaviour
     public float sleepGain = 1e-3f;
     [Header("Shaders")]
     public ComputeShader simShader, columnsShader;
+    [Tooltip("Wet ground from the field (WaterFieldWet.compute); null = by path in the Editor. Off with groundWetness = false.")]
+    public ComputeShader wetnessShader;
+    public bool groundWetness = true;
+    [Tooltip("Seconds between wetness passes.")]
+    public float wetnessInterval = 0.5f;
+    public const string WetnessPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldWet.compute";
     [Tooltip("Optional: TerrainDensity.compute, for GPU tile builds. Without it every tile is built on the CPU.")]
     public ComputeShader densityShader;
     [Header("Sources")]
@@ -81,11 +88,20 @@ public sealed class WaterField : MonoBehaviour
     public double Lost { get; private set; }
     public int Rebuilds { get; private set; }   // terrain-edit rebuilds applied
     public double Sourced { get; private set; }
+    // GPU time of the last measured frame's field work (steps, activity, sums, gather), from a CustomSampler recorder.
+    public double GpuMsPerFrame { get; private set; }
+    public int StepsLastFrame { get; private set; }
+    public double SimTime => _waterClock;
+    public int PendingTiles => _pendingTiles;
+    public Vector3 Centre => _centre;
+    public int SpringCount { get { int n = 0; foreach (var sp in _springs) if (sp != null) n++; return n; } }
 
     // ------------------------------------------------------------------ state
 
     WaterGrid _grid;
     WaterFieldSim _sim;
+    WaterFieldWetness _wetness;
+    float _wetAcc;
     CommandBuffer _cb;
     DensityField _field;
     TerrainGpuSampler _sampler;
@@ -124,6 +140,8 @@ public sealed class WaterField : MonoBehaviour
     Action<Bounds, bool> _onRegion;
 
     ComputeBuffer _bAwake, _bReset, _bGather;
+    CustomSampler _gpuSampler;
+    Recorder _gpuRec;
     uint[] _ids;
     float[] _scale;
 
@@ -223,6 +241,7 @@ public sealed class WaterField : MonoBehaviour
         while (_cpuTodo.TryDequeue(out _)) { }
         while (_cpuDone.TryDequeue(out _)) { }
         _gpuQueue.Clear(); _awake.Clear(); _woke.Clear(); _springs.Clear();
+        _wetness?.Dispose(); _wetness = null; _wetAcc = 0f;
         _sim?.Dispose(); _sim = null;
         _sampler?.Dispose(); _sampler = null;
         _bAwake?.Release(); _bReset?.Release(); _bGather?.Release();
@@ -647,6 +666,74 @@ public sealed class WaterField : MonoBehaviour
         return r;
     }
 
+    // ------------------------------------------------------------------ start lakes
+
+    // True once FillBasin has put water in (labs prefill their lakes after Ready).
+    public bool Prefilled { get; private set; }
+    public event Action PrefilledChanged;
+
+    // Floods from the cell-layer at `seed` across links to every connected cell-layer with floor < level, and sets its
+    // depth to min(level, ceil) - floor (never lowering existing water). Cells whose floor is at or above level stop the
+    // flood, so a level at or under the lowest rim stays in its basin; above it the water follows the terrain down. Drain
+    // cells are not filled. Works on built tiles only (call after Ready; cells in unbuilt tiles are skipped). The added
+    // volume is booked as sourced so the mass balance holds; the touched tiles are woken. Returns m^3 added.
+    public double FillBasin(Vector3 seed, float level)
+    {
+        if (_sim == null) return 0;
+        int t0 = TileOf(seed);
+        if (t0 < 0 || _state[t0] != TileState.Built) return 0;
+        int start = CellFor(seed);
+        if (start < 0) return 0;
+        var g = _grid; int L = WaterColumns.Layers, n = g.N, ts = WaterColumnsGpu.TileSize;
+        if (!(g.Floor[start] < level)) return 0;
+        var depth = _sim.ReadDepthNow();
+        var seen = new bool[_sim.Count];
+        var stack = new Stack<int>();
+        var touched = new HashSet<int>();
+        stack.Push(start); seen[start] = true;
+        double added = 0;
+        int i0 = n, j0 = n, i1 = -1, j1 = -1;
+        float area = g.Cell * g.Cell;
+        while (stack.Count > 0)
+        {
+            int idx = stack.Pop();
+            uint fl = g.Flags[idx];
+            int col = idx / L, i = col % n, j = col / n;
+            if ((fl & WaterColumns.FlagValid) != 0 && (fl & WaterColumns.FlagDrain) == 0)
+            {
+                float target = Mathf.Min(level, g.Ceil[idx]) - g.Floor[idx];
+                if (target > depth[idx])
+                {
+                    added += (target - depth[idx]) * area;
+                    depth[idx] = target;
+                    touched.Add((j / ts) * _tiles + i / ts);
+                    i0 = Mathf.Min(i0, i); i1 = Mathf.Max(i1, i); j0 = Mathf.Min(j0, j); j1 = Mathf.Max(j1, j);
+                }
+            }
+            if ((fl & WaterColumns.FlagValid) == 0) continue;
+            uint links = g.Links[idx];
+            for (int d = 0; d < 4; d++)
+            {
+                uint nl = (links >> (d * 8)) & 255u;
+                if (nl == 255u) continue;
+                int ni = i + (d == 0 ? 1 : d == 1 ? -1 : 0), nj = j + (d == 2 ? 1 : d == 3 ? -1 : 0);
+                if (ni < 0 || nj < 0 || ni >= n || nj >= n) continue;
+                if (_state[(nj / ts) * _tiles + ni / ts] != TileState.Built) continue;
+                int nb = (nj * n + ni) * L + (int)nl;
+                if (seen[nb] || (g.Flags[nb] & WaterColumns.FlagValid) == 0 || !(g.Floor[nb] < level)) continue;
+                seen[nb] = true; stack.Push(nb);
+            }
+        }
+        if (i1 < 0) return 0;
+        _sim.UploadDepth(depth, i0, j0, i1, j1);
+        _sim.BookSourced(added);
+        Sourced += added;
+        foreach (int t in touched) { Wake(t); for (int d = 0; d < 4; d++) { int u = Neighbour(t, d); if (u >= 0) Wake(u); } }
+        Prefilled = true;
+        PrefilledChanged?.Invoke();
+        return added;
+    }
+
     // ------------------------------------------------------------------ springs
 
     // A steady source of `rate` m^3/s at the open-air cell-layer containing p (the layer whose floor is the highest at
@@ -716,6 +803,21 @@ public sealed class WaterField : MonoBehaviour
 
     // ------------------------------------------------------------------ stepping
 
+    // One wetness pass (also called by Tick every wetnessInterval s): dt = seconds since the last one (the drying).
+    public void UpdateWetnessNow(float dt)
+    {
+        _wetAcc = 0f;
+        if (_sim == null || _grid == null) return;
+#if UNITY_EDITOR
+        if (wetnessShader == null) wetnessShader = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(WetnessPath);
+#endif
+        if (wetnessShader == null) return;
+        _wetness ??= new WaterFieldWetness(wetnessShader);
+        _wetness.Run(_sim, _grid, dt);
+    }
+
+    public WaterFieldWetness Wetness => _wetness;
+
     public void Tick(float dt)
     {
         if (_sim == null) return;
@@ -735,6 +837,15 @@ public sealed class WaterField : MonoBehaviour
         }
 
         _cb.Clear();
+        if (_gpuSampler == null)
+        {
+            _gpuSampler = CustomSampler.Create("WaterField.GPU", true);
+            _gpuRec = _gpuSampler.GetRecorder();
+            _gpuRec.enabled = true;
+        }
+        if (_gpuRec.isValid && _gpuRec.gpuElapsedNanoseconds > 0) GpuMsPerFrame = _gpuRec.gpuElapsedNanoseconds / 1e6;
+        StepsLastFrame = steps;
+        _cb.BeginSample(_gpuSampler);
         StepFrame(steps, true);
         bool pass = _waterClock - _lastPass >= 1.0 - 1e-6 && !_act.on;
         int[] measured = null; double span = 0;
@@ -742,7 +853,10 @@ public sealed class WaterField : MonoBehaviour
         if (pass) _sim.MeasureSums(_cb);
         bool gather = !_gather.on;
         RectInt gRect = gather ? RecordGather() : default;
+        _cb.EndSample(_gpuSampler);
         Graphics.ExecuteCommandBuffer(_cb);
+        _wetAcc += Mathf.Max(0f, dt);
+        if (groundWetness && _wetAcc >= wetnessInterval) UpdateWetnessNow(_wetAcc);
 
         if (pass)
         {

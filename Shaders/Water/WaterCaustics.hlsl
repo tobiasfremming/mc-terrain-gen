@@ -41,6 +41,10 @@ float4 _WaterCausticParams;
 float4 _WaterCausticInfo;
 float4 _WaterCausticInfo2;
 float4 _WaterShoreParams;   // x wet band height above the level (m), y albedo multiplier when fully wet
+float4 _WaterFieldWetRect;   // the live water field's wetness window (WaterFieldWetness): xy origin xz, z size (0 = no field), w origin y
+TEXTURE2D(_WaterFieldWet);    // RGBA8, a channel per layer: how wet the ground is (1 = water over 1 cm, drying slowly)
+SAMPLER(sampler_WaterFieldWet);
+TEXTURE2D(_WaterFieldFloor);  // RGBAHalf: each layer's floor height relative to _WaterFieldWetRect.w
 TEXTURE2D_ARRAY(_WaterCausticTex);
 SAMPLER(sampler_WaterCausticTex);
 
@@ -157,7 +161,7 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
     return (intensity - 1.0) * (MC_CAUSTIC_CONTRAST * slow * best * sun * facing * _WaterCausticParams.z);
 }
 
-// How wet the ground at posWS is: 1 under any body's surface and in a band _WaterShoreParams.x above its level,
+// How wet the ground at posWS is (max with the live field's wetness texture while _WaterFieldWetRect.z > 0): 1 under any body's surface and in a band _WaterShoreParams.x above its level,
 // fading over the band and outside the body's (slightly widened) ellipse. 0 with no water.
 float WaterWetness(float3 posWS)
 {
@@ -176,6 +180,20 @@ float WaterWetness(float3 posWS)
         float inside = 1.0 - smoothstep(1.0, 1.3, length(e));
         wet = max(wet, inside * (1.0 - smoothstep(0.0, band, h)));
     }
+    if (_WaterFieldWetRect.z > 0.0)
+    {
+        // the layer whose floor is nearest the pixel (cave floors and the surface above them each have their own wetness)
+        float2 uv = (posWS.xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
+        if (all(uv > 0.0) && all(uv < 1.0))
+        {
+            float4 fl = SAMPLE_TEXTURE2D_LOD(_WaterFieldFloor, sampler_PointClamp, uv, 0);
+            float4 dist = abs(fl - (posWS.y - _WaterFieldWetRect.w));
+            float m = min(min(dist.x, dist.y), min(dist.z, dist.w));
+            int ch = m == dist.x ? 0 : (m == dist.y ? 1 : (m == dist.z ? 2 : 3));
+            float4 w = SAMPLE_TEXTURE2D_LOD(_WaterFieldWet, sampler_WaterFieldWet, uv, 0);
+            wet = max(wet, w[ch] * (1.0 - smoothstep(0.5, 1.5, m)));
+        }
+    }
     return wet;
 }
 
@@ -184,7 +202,7 @@ float WaterWetness(float3 posWS)
 void WaterApplyCaustics(float3 posWS, float3 n, inout half3 albedo)
 {
     float3 c = WaterCausticTerm(posWS, n);   // first: it takes the pixel derivatives outside any branch
-    if ((int)_WaterCount <= 0) return;
+    if ((int)_WaterCount <= 0 && _WaterFieldWetRect.z <= 0.0) return;
     float wet = WaterWetness(posWS);
     if (wet > 0.0) albedo *= (half)lerp(1.0, _WaterShoreParams.y, wet);
     if (any(c != 0.0)) albedo *= (half3)max(1.0 + c, 0.0);

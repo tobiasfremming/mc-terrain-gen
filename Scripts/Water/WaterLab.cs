@@ -36,6 +36,12 @@ using UnityEngine;
 // Keys: F5 / F6 next / previous water body (teleport the player to its shore, facing the water), F10 beacons, F9
 // spill paths. World-generic placement code; the lab itself is a flat world, up = +Y.
 //
+// Water field (useWaterField, the default): the live water field (WaterField + WaterFieldSurfaceRenderer, a 512 m window
+// on the origin) replaces the old water: the pours, the river ribbons and falls and the geysers are not built (the
+// code stays; turn useWaterField off for them). Springs (riverSpringRate) sit at the baked rivers' natural heads and
+// the water finds the lakes itself. F5 / F6 go to the baked lakes' shores, F7 to the next spring, F8 to the next fall;
+// K spring where you look, J rain, H fast-forward, F12 debug tiles / surface, R digs (TerrainDigger) and the water follows.
+//
 // Ripples (Task 12b, the Fly way): the player gets a WaterRippleEmitter (wading makes a wake), and a left click
 // or R drops a full ripple (gain 1) where the view ray (the screen centre while the cursor is locked) meets the
 // water.
@@ -101,6 +107,22 @@ public class WaterLab : MonoBehaviour
     public List<WaterGeyser> geysers = new List<WaterGeyser>();
     public KeyCode rippleKey = KeyCode.R;
 
+    [Header("Water field (unified water sim, Phase 1)")]
+    public bool useWaterField = true;
+    public ComputeShader waterFieldSim, waterFieldColumns;
+    public Shader waterFieldShader;
+    [Tooltip("The water field's surface (null: by name / path).")]
+    public Shader waterSurfaceShader;
+    public ComputeShader waterCornersShader;
+    [Tooltip("Start with the water field's debug tiles instead of the surface renderer (F12 swaps them in play).")]
+    public bool debugTiles;
+    [Tooltip("Fall sheets (WaterFieldFalls) where the field's water drops over a lip: sheet, spray, splash, mist.")]
+    public bool fallSheets = true;
+    public float waterFieldWindow = 512f;
+    [Tooltip("m^3/s of each spring at a baked river's natural head.")]
+    public float riverSpringRate = 0.3f;
+    public float waterFieldWarmUp = 60f;
+
 
     public struct Sites
     {
@@ -160,12 +182,21 @@ public class WaterLab : MonoBehaviour
     Material _beaconMat;
     readonly List<Vector3> _samples = new List<Vector3>();
 
+    // The old water is not built in water field mode: WaterRivers and the geysers are switched off before their Start.
+    void Awake()
+    {
+        if (!useWaterField) return;
+        if (rivers != null) rivers.enabled = false;
+        foreach (var g in geysers) if (g != null) g.gameObject.SetActive(false);
+    }
+
     IEnumerator Start()
     {
         // the chunk manager publishes its field in Awake/OnEnable; wait a frame in case it is late
         for (int i = 0; i < 30 && FieldNow() == null; i++) yield return null;
         _field = FieldNow();
         if (_field == null) { Debug.LogWarning("[WaterLab] No density field (MCChunkManager) in the scene."); yield break; }
+        if (useWaterField) { FieldStart(); yield break; }
 
         if (pourWater)
         {
@@ -630,8 +661,100 @@ public class WaterLab : MonoBehaviour
         WaterRipples.Emit(hit, 1f);
     }
 
+    // ---- the water field (useWaterField) -----------------------------------------------------------------------
+
+    WaterFieldDebugRenderer _water;
+    readonly List<Vector3> _springAt = new List<Vector3>();
+    readonly List<Vector3> _springLook = new List<Vector3>();
+    int _fieldLake = -1, _fieldSpring = -1, _fieldFall = -1;
+
+    public WaterField Water => _water != null ? _water.Field : null;
+    public IReadOnlyList<Vector3> WaterSprings => _springAt;
+
+    HydrologyAsset Hydro => rivers != null ? rivers.hydrology : null;
+
+    void FieldStart()
+    {
+        _water = WaterFieldDebugRenderer.Launch(transform, Vector3.zero, waterFieldWindow, waterFieldSim, waterFieldColumns, waterFieldShader,
+            debugTiles, waterSurfaceShader, waterCornersShader, fallSheets);
+        _water.labControls = true;
+        _water.warmUpSeconds = waterFieldWarmUp;
+        var f = _water.Field;
+        int added = 0, failed = 0, first = -1;
+        var h = Hydro;
+        if (h != null && f.Grid != null)
+        {
+            float half = 0.5f * f.Grid.N * f.Grid.Cell;
+            for (int r = 0; r < h.rivers.Count; r++)
+            {
+                var rv = h.rivers[r];
+                if (rv.fromLake >= 0 || rv.points == null || rv.points.Length < 2) continue;   // natural sources only
+                Vector3 p = rv.points[0];
+                if (Mathf.Abs(p.x - f.Centre.x) > half || Mathf.Abs(p.z - f.Centre.z) > half) continue;
+                int id = f.AddSpring(p + Vector3.up * 0.3f, riverSpringRate);
+                if (id < 0) id = f.AddSpring(p + Vector3.up * 1.2f, riverSpringRate);
+                if (id < 0) { failed++; continue; }
+                _springAt.Add(p);
+                _springLook.Add(rv.points[Mathf.Min(rv.points.Length - 1, 12)]);
+                if (first < 0 && rv.toLake >= 0) first = added;
+                added++;
+            }
+        }
+        if (h != null)
+            foreach (var lk in h.lakes)   // the baked lakes start full, to their spill level
+                _water.QueueLake(new Vector3(lk.centre.x, lk.spill - 0.5f, lk.centre.y), lk.spill - 0.05f);
+        _label = $"Water field: {added} springs of {riverSpringRate} m3/s at the river heads   " +
+                 $"[{nextWaterKey}/{prevWaterKey} lakes, {streamHeadKey} next spring, {waterfallFootKey} next fall]";
+        Debug.Log($"[WaterLab] Water field: {added} springs at the baked rivers' natural heads ({failed} not placed); the old water is off.");
+        if (spawnAtLakeOnStart && added > 0) { _fieldSpring = Mathf.Max(0, first) - 1; FieldSpring(); }
+    }
+
+    // F7: beside the next spring, looking down its river.
+    void FieldSpring()
+    {
+        if (_springAt.Count == 0) return;
+        _fieldSpring = (_fieldSpring + 1) % _springAt.Count;
+        Vector3 p = _springAt[_fieldSpring], look = _springLook[_fieldSpring];
+        Vector3 back = p - look; back.y = 0f;
+        back = back.sqrMagnitude > 1e-4f ? back.normalized : Vector3.left;
+        Vector3 spot = p + back * 8f + Vector3.Cross(Vector3.up, back) * 4f;
+        if (!GroundAt(_field, spot.x, spot.z, out float y)) y = p.y;
+        if (_settle != null) StopCoroutine(_settle);
+        _settle = StartCoroutine(PlaceAndSettle(new Vector3(spot.x, y + 2.5f, spot.z), look));
+        StartCoroutine(LookUpAt(look));
+        _label = $"Spring {_fieldSpring + 1}/{_springAt.Count} (river head) at {p:F0}   [{streamHeadKey} next spring, {nextWaterKey}/{prevWaterKey} lakes, {waterfallFootKey} falls]";
+    }
+
+    // F5 / F6: the shore of the next baked lake (where the field's water collects).
+    void FieldLake(int step)
+    {
+        var h = Hydro;
+        if (h == null || h.lakes.Count == 0) return;
+        int n = h.lakes.Count;
+        _fieldLake = _fieldLake < 0 ? (step > 0 ? 0 : n - 1) : ((_fieldLake + step) % n + n) % n;
+        var lk = h.lakes[_fieldLake];
+        var c = new Vector3(lk.centre.x, lk.spill, lk.centre.y);
+        StandBeside(c, Mathf.Max(lk.radii.x, lk.radii.y) + 8f);
+        _label = $"Lake {_fieldLake + 1}/{n} (baked): {2f * Mathf.Max(lk.radii.x, lk.radii.y):F0} m, spill {lk.spill:F1} m   [{nextWaterKey}/{prevWaterKey} lakes, {streamHeadKey} springs, {waterfallFootKey} falls]";
+    }
+
+    // F8: out from the next baked fall's foot, looking at it.
+    void FieldFall()
+    {
+        var h = Hydro;
+        if (h == null || h.falls.Count == 0) return;
+        _fieldFall = (_fieldFall + 1) % h.falls.Count;
+        var fa = h.falls[_fieldFall];
+        Vector3 mid = 0.5f * (fa.top + fa.foot);
+        StandBeside(fa.foot, Mathf.Clamp(1.1f * fa.drop + 10f, 15f, 80f));
+        StartCoroutine(LookUpAt(mid));
+        _label = $"Fall {_fieldFall + 1}/{h.falls.Count}: {fa.drop:F1} m drop   [{waterfallFootKey} next fall, {streamHeadKey} springs, {nextWaterKey}/{prevWaterKey} lakes]";
+    }
+
     void OnDisable()
     {
+        if (_water != null) Destroy(_water.gameObject);
+        _water = null;
         var water = WaterSystem.Instance;
         if (water != null)
         {
@@ -655,6 +778,14 @@ public class WaterLab : MonoBehaviour
 
     void Update()
     {
+        if (useWaterField)
+        {
+            if (Input.GetKeyDown(nextWaterKey)) FieldLake(+1);
+            if (Input.GetKeyDown(prevWaterKey)) FieldLake(-1);
+            if (Input.GetKeyDown(streamHeadKey)) FieldSpring();
+            if (Input.GetKeyDown(waterfallFootKey)) FieldFall();
+            return;
+        }
         if (Input.GetKeyDown(nextWaterKey)) CycleWater(+1);
         if (Input.GetKeyDown(prevWaterKey)) CycleWater(-1);
         if (Input.GetKeyDown(beaconKey)) SetBeacons(_beacons.Count == 0);

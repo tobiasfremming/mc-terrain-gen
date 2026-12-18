@@ -24,7 +24,7 @@ public sealed class WaterFieldSim : IDisposable
     public const float ThinDepth = 0.05f;
 
     // ThinLoss: infiltration on water under 5 cm, m/s (2e-6 = 7 mm/h, below the lab rain so rain still runs off).
-    public float Dt = 0.02f, Evaporation = 1e-5f, ThinLoss = 2e-6f;
+    public float Dt = 0.02f, Evaporation = 1e-5f, Seepage = 2e-6f, ThinLoss = 2e-6f;
     // Weight of a face's own previous flux against its up- and downstream neighbours' (de Almeida et al. 2012).
     // 1 = the plain local-inertial scheme, which keeps deep-water sloshing alive for many minutes.
     public float Theta = 0.9f;
@@ -166,6 +166,9 @@ public sealed class WaterFieldSim : IDisposable
     // m^3 the springs have added so far (CPU count, exact with the float dt the GPU uses).
     public double SpringSourced => _springSourced;
 
+    // Books water that was put into the depth buffer by hand (WaterField.FillBasin) as sourced, so the mass balance holds.
+    public void BookSourced(double m3) { _springSourced += m3; }
+
     public void RemoveSource(int id)
     {
         if (id < 0 || id >= MaxSources || !_sources[id].used) return;
@@ -249,6 +252,7 @@ public sealed class WaterFieldSim : IDisposable
         cb.SetComputeFloatParam(_cs, "_HMax", hMax);
         cb.SetComputeFloatParam(_cs, "_Theta", Theta);
         cb.SetComputeFloatParam(_cs, "_Evap", Evaporation);
+        cb.SetComputeFloatParam(_cs, "_Seep", Seepage);
         cb.SetComputeFloatParam(_cs, "_ThinLoss", ThinLoss);
         cb.SetComputeFloatParam(_cs, "_ThinDepth", ThinDepth);
         cb.SetComputeFloatParam(_cs, "_FallDrop", 1.5f * g.Cell);

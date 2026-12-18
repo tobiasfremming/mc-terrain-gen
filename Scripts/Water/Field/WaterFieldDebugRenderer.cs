@@ -1,0 +1,254 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+// Debug look of the unified water field (Shaders/Water/Field/WaterFieldDebug.shader): the water surface and the fall
+// curtains drawn procedurally straight from the sim's buffers (Graphics.RenderPrimitives, no mesh, no readback), over
+// a square of columns within drawRadius of the camera. Port of the spike's renderer. The real look is
+// WaterFieldSurfaceRenderer (Launch adds it); these tiles draw only with drawTiles (off by default; tilesKey F12 in the
+// labs swaps between the two). This component also holds the lab controls, the HUD and the queued start lakes.
+// The curtains are not drawn while WaterFieldFalls (the fall sheets, Launch adds it) is enabled.
+//
+// labControls (the labs turn it on): K adds a spring where you look (springRate, 0.2 m^3/s), J toggles rain
+// (RainAt = rainMmPerHour everywhere, 50 mm/h), H toggles fast-forward; the HUD line shows awake tiles, the field's
+// GPU ms per frame (WaterField's CustomSampler recorder) and volume / drained / sourced. TerrainDigger's R digs, and
+// the field rebuilds the dug columns by itself. warmUpSeconds fast-forwards that much water time once the window is
+// built, so springs have run before the first look.
+[RequireComponent(typeof(WaterField))]
+public sealed class WaterFieldDebugRenderer : MonoBehaviour
+{
+    public const string ShaderName = "MarchingCubes/Water/FieldDebug";
+    public const string SimPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldSim.compute";
+    public const string ColumnsPath = "Assets/TerrainGen/Shaders/Water/Field/WaterColumns.compute";
+
+    public Shader shader;
+    [Tooltip("Columns within this distance (m) of the camera are drawn.")]
+    public float drawRadius = 160f;
+    public Color shallow = new Color(0.25f, 0.45f, 0.42f, 1f), deep = new Color(0.03f, 0.12f, 0.16f, 1f);
+
+    [Header("Lab controls")]
+    public bool labControls;
+    public bool showHud = true;
+    public KeyCode springKey = KeyCode.K, rainKey = KeyCode.J, fastKey = KeyCode.H;
+    [Tooltip("Draw the debug tiles (and curtains). Off: only WaterFieldSurfaceRenderer draws the water.")]
+    public bool drawTiles;
+    [Tooltip("Lab key: swap between the debug tiles and the surface renderer.")]
+    public KeyCode tilesKey = KeyCode.F12;
+    public float springRate = 0.2f;
+    public float rainMmPerHour = 50f;
+    [Tooltip("Water seconds fast-forwarded once the window is built (0: none).")]
+    public float warmUpSeconds;
+    public float hudY = 80f;
+
+    WaterField _field;
+    Material _surf, _curtain;
+    WaterFieldSim _bound, _boundMat;
+    bool _raining, _warmed, _warming;
+    string _hud;
+    float _hudAt;
+    GUIStyle _style;
+
+    public WaterField Field => _field != null ? _field : (_field = GetComponent<WaterField>());
+    public bool Raining => _raining;
+
+    // A GameObject with a WaterField (window `window` m centred on `centre`, begun), this renderer (tiles only with
+    // debugTiles) and, unless debugTiles, the surface renderer (surfaceShader / cornersShader: null = by name / path), plus
+    // the fall sheets (WaterFieldFalls, enabled with fallSheets).
+    public static WaterFieldDebugRenderer Launch(Transform parent, Vector3 centre, float window, ComputeShader sim, ComputeShader columns, Shader shader,
+                                                 bool debugTiles = false, Shader surfaceShader = null, ComputeShader cornersShader = null,
+                                                 bool fallSheets = true)
+    {
+#if UNITY_EDITOR
+        if (sim == null) sim = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(SimPath);
+        if (columns == null) columns = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(ColumnsPath);
+#endif
+        if (shader == null) shader = Shader.Find(ShaderName);
+        var go = new GameObject("Water field");
+        if (parent != null) go.transform.SetParent(parent, false);
+        var wf = go.AddComponent<WaterField>();
+        wf.windowSize = window;
+        wf.simShader = sim;
+        wf.columnsShader = columns;
+        var mcm = MCChunkManager.Instance != null ? MCChunkManager.Instance : FindFirstObjectByType<MCChunkManager>();
+        if (mcm != null) wf.densityShader = mcm.densityCompute;
+        var r = go.AddComponent<WaterFieldDebugRenderer>();
+        r.shader = shader;
+        var s = go.AddComponent<WaterFieldSurfaceRenderer>();
+        s.shader = surfaceShader;
+        s.cornersShader = cornersShader;
+        r.SetTiles(debugTiles);
+        go.AddComponent<WaterFieldFalls>().enabled = fallSheets;
+        wf.Begin(centre);
+        return r;
+    }
+
+    void Awake() => _field = GetComponent<WaterField>();
+
+    void OnDestroy()
+    {
+        if (_surf != null) Destroy(_surf);
+        if (_curtain != null) Destroy(_curtain);
+    }
+
+    // After WaterField.Update has recorded this frame's steps.
+    void LateUpdate()
+    {
+        if (Field == null) return;
+        FillQueued();
+        TrackSim();
+        if (labControls) Controls();
+        if (drawTiles) Draw();
+    }
+
+    // Start lakes: the labs queue (seed, level) pairs; once the window is built they are flooded with
+    // WaterField.FillBasin (before the warm-up runs). A seed that lands on an island top or in rock is retried 1.5 m lower;
+    // lakes outside the window are dropped. The queue is emptied on the first frame the window is Ready.
+    readonly List<(Vector3 seed, float level)> _fills = new List<(Vector3, float)>();
+    public void QueueLake(Vector3 seed, float level) { _fills.Add((seed, level)); }
+    public void ClearQueuedLakes() { _fills.Clear(); }
+
+    void FillQueued()
+    {
+        var f = _field;
+        if (_fills.Count == 0 || !f.Ready) return;
+        double total = 0; int n = 0;
+        foreach (var (seed, level) in _fills)
+        {
+            double a = f.FillBasin(seed, level);
+            if (a <= 0) a = f.FillBasin(seed + Vector3.down * 1.5f, level);
+            if (a > 0) { total += a; n++; }
+        }
+        Debug.Log($"[WaterField] start lakes: {n} of {_fills.Count} filled, {total:F0} m3");
+        _fills.Clear();
+    }
+
+    void Controls()
+    {
+        var f = _field;
+        if (Input.GetKeyDown(fastKey)) { f.FastForward = !f.FastForward; _warming = false; }
+        if (Input.GetKeyDown(rainKey)) SetRain(!_raining);
+        if (Input.GetKeyDown(springKey)) SpringWhereYouLook();
+        if (Input.GetKeyDown(tilesKey)) SetTiles(!drawTiles);
+        if (warmUpSeconds > 0f && !_warmed && f.Ready && _bound == f.Sim)
+        {
+            if (!_warming) { _warming = true; _warmStart = f.SimTime; f.FastForward = true; }
+            else if (f.SimTime - _warmStart >= warmUpSeconds) { _warmed = true; _warming = false; f.FastForward = false; }
+        }
+    }
+    double _warmStart;
+
+    // Tiles on: the surface renderer (if any) is off, and the other way round.
+    public void SetTiles(bool on)
+    {
+        drawTiles = on;
+        var s = GetComponent<WaterFieldSurfaceRenderer>();
+        if (s != null) s.enabled = !on;
+    }
+
+    public void SetRain(bool on)
+    {
+        _raining = on;
+        float rate = rainMmPerHour / 1000f / 3600f;
+        Field.RainAt = on ? (p => rate) : (System.Func<Vector3, float>)null;
+    }
+
+    // K: a spring on the ground where the camera looks (300 m).
+    public int SpringWhereYouLook()
+    {
+        var cam = Camera.main;
+        if (cam == null) return -1;
+        if (!Physics.Raycast(cam.transform.position, cam.transform.forward, out var hit, 300f, ~0, QueryTriggerInteraction.Ignore)) return -1;
+        int id = Field.AddSpring(hit.point + hit.normal * 0.2f, springRate);
+        Debug.Log(id >= 0 ? $"[WaterField] spring {id} at {hit.point}, {springRate} m3/s" : $"[WaterField] no spring at {hit.point} (outside the window or in rock)");
+        return id;
+    }
+
+    // A new window (Begin again, a new sim): warm it up too.
+    void TrackSim()
+    {
+        var sim = _field.Sim;
+        if (sim == null || sim == _bound) return;
+        _bound = sim;
+        if (_warming) _field.FastForward = false;
+        _warmed = _warming = false;
+    }
+
+    bool EnsureMaterials()
+    {
+        if (_surf != null) return true;
+        if (shader == null) shader = Shader.Find(ShaderName);
+        if (shader == null) { if (!_warned) Debug.LogError($"[WaterFieldDebugRenderer] shader {ShaderName} not found"); _warned = true; return false; }
+        _surf = new Material(shader) { name = "WaterFieldDebug surface" };
+        _curtain = new Material(shader) { name = "WaterFieldDebug curtains" };
+        _curtain.SetFloat("_Mode", 1f);
+        _boundMat = null;
+        return true;
+    }
+    bool _warned;
+
+    void Draw()
+    {
+        var sim = _field.Sim;
+        var g = _field.Grid;
+        if (sim == null || g == null || !EnsureMaterials()) return;
+        if (sim != _boundMat)
+        {
+            foreach (var m in new[] { _surf, _curtain })
+            {
+                m.SetBuffer("_Floor", sim.FloorBuffer); m.SetBuffer("_Ceil", sim.CeilBuffer);
+                m.SetBuffer("_Flags", sim.FlagsBuffer); m.SetBuffer("_Links", sim.LinksBuffer);
+                m.SetBuffer("_Depth", sim.DepthBuffer); m.SetBuffer("_Flux", sim.FluxBuffer);
+                m.SetBuffer("_Vel", sim.VelocityBuffer);
+            }
+            _boundMat = sim;
+        }
+        var cam = Camera.main;
+        Vector3 vp = cam != null ? cam.transform.position : _field.Centre;
+        float c = g.Cell;
+        int side = Mathf.Clamp(Mathf.CeilToInt(2f * drawRadius / c), 1, g.N);
+        int i0 = Mathf.Clamp(Mathf.FloorToInt((vp.x - g.Origin.x) / c) - side / 2, 0, g.N - side);
+        int j0 = Mathf.Clamp(Mathf.FloorToInt((vp.z - g.Origin.z) / c) - side / 2, 0, g.N - side);
+        int L = WaterColumns.Layers;
+        foreach (var m in new[] { _surf, _curtain })
+        {
+            m.SetInt("_N", g.N); m.SetInt("_L", L);
+            m.SetInt("_I0", i0); m.SetInt("_J0", j0); m.SetInt("_W", side);
+            m.SetFloat("_Cell", c); m.SetFloat("_FallDrop", 1.5f * c);
+            m.SetVector("_Origin", g.Origin);
+            m.SetColor("_Shallow", shallow); m.SetColor("_Deep", deep);
+        }
+        float y0 = g.Origin.y, y1 = g.ScanTop;
+        var bounds = new Bounds(new Vector3(g.Origin.x + (i0 + 0.5f * side) * c, 0.5f * (y0 + y1), g.Origin.z + (j0 + 0.5f * side) * c),
+                                new Vector3(side * c, y1 - y0 + 10f, side * c));
+        int count = side * side * L;
+        var rp = new RenderParams(_surf) { worldBounds = bounds, shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false };
+        Graphics.RenderPrimitives(rp, MeshTopology.Triangles, count * 6, 1);
+        var falls = GetComponent<WaterFieldFalls>();
+        if (falls != null && falls.enabled) return;   // the fall sheets draw the falls
+        var rc = new RenderParams(_curtain) { worldBounds = bounds, shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false };
+        Graphics.RenderPrimitives(rc, MeshTopology.Triangles, count * 4 * 6, 1);
+    }
+
+    public string HudLine()
+    {
+        var f = Field;
+        if (f == null || f.Sim == null) return "Water field: not running";
+        string build = f.Ready ? "" : $", building {f.TileCount - f.PendingTiles}/{f.TileCount} tiles";
+        return $"Water field: {f.AwakeTiles}/{f.TileCount} tiles awake{build}, GPU {f.GpuMsPerFrame:F2} ms/frame ({f.StepsLastFrame} steps), " +
+               $"volume {f.Volume:F0} m3, drained {f.Drained:F0}, sourced {f.Sourced:F0}, {f.SpringCount} springs" +
+               (_raining ? $", rain {rainMmPerHour:F0} mm/h" : "") + (f.FastForward ? (_warming ? ", WARM-UP" : ", FAST") : "") +
+               $"   [{springKey} spring, {rainKey} rain, {fastKey} fast, {tilesKey} {(drawTiles ? "surface" : "debug tiles")}, R dig]";
+    }
+
+    void OnGUI()
+    {
+        if (!labControls || !showHud) return;
+        if (_hud == null || Time.unscaledTime >= _hudAt) { _hud = HudLine(); _hudAt = Time.unscaledTime + 0.25f; }
+        _style ??= new GUIStyle(GUI.skin.label) { fontSize = 14 };
+        Color old = GUI.color;
+        GUI.color = new Color(0f, 0f, 0f, 0.6f);
+        GUI.Label(new Rect(11, hudY + 1, 1600, 24), _hud, _style);
+        GUI.color = old;
+        GUI.Label(new Rect(10, hudY, 1600, 24), _hud, _style);
+    }
+}

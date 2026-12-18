@@ -74,6 +74,11 @@ public static class WaterLabSceneBuilder
         lab.surfaceLake = surfaceLake;
         lab.caveLake = caveLake;
         lab.ocean = ocean;   // the sea (key 3)
+        // the water field (unified water sim, Phase 1): on by default, the old water stays one toggle away
+        lab.useWaterField = true;
+        lab.waterFieldSim = AssetDatabase.LoadAssetAtPath<ComputeShader>(WaterFieldDebugRenderer.SimPath);
+        lab.waterFieldColumns = AssetDatabase.LoadAssetAtPath<ComputeShader>(WaterFieldDebugRenderer.ColumnsPath);
+        lab.waterFieldShader = Shader.Find(WaterFieldDebugRenderer.ShaderName);
         string pours = hydro != null && hydro.lakes.Count > 0 ? AddHydrologyPours(root, lab, hydro, surfaceLake, ocean)
                                                               : AddPours(root, lab, surfaceLake, caveLake, ocean);
         if (hydro != null) pours += "; " + AddRiversAndGeysers(root, lab, hydro, surfaceLake);

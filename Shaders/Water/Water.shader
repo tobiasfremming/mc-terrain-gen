@@ -124,22 +124,7 @@ Shader "MarchingCubes/Water"
             float _CaveDark;          // caves Task 7 (WaterBodyDesc.darkness): 1 = no sky (probe, glint, foam, fog fade)
             SAMPLER(sampler_WaterTrilinearClamp);
 
-            // How much of a normal-perturbing pattern of wavelength `lambda` (m) survives at `fw` metres per pixel:
-            // all of it at four pixels per wavelength or more, none at two (the swell's rule).
-            float WaterNormalKeep(float lambda, float fw) { return saturate((lambda / max(fw, 1e-5) - 2.0) * 0.5); }
-
-            // Environment BRDF for a dielectric (Karis' mobile approximation of the split-sum integral, after
-            // Lazarov 2013): the reflectance of a surface of perceptual roughness `rough` under an environment, F0
-            // = 0.02 for water. Smooth: Schlick-like, ~1 at grazing; rough: the grazing peak falls (~0.55 at 0.2).
-            float WaterEnvFresnel(float NoV, float rough)
-            {
-                const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
-                const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
-                float4 r = rough * c0 + c1;
-                float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
-                float2 AB = float2(-1.04, 1.04) * a004 + r.zw;
-                return saturate(0.02 * AB.x + AB.y);
-            }
+            // WaterNormalKeep and WaterEnvFresnel live in WaterCommon.hlsl (shared with the water field surface).
 
             float _UnderwaterActive;   // WaterSystem: 1 while the camera is under a body (its fog absorbs the path)
 
