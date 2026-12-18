@@ -25,12 +25,20 @@
 // Dispatch: kernels run over awake tiles only (64x64 columns). Group (gx, gy): gy = slot in _AwakeTiles, gx = block
 // of 64 cell-layers inside the tile. A neighbour in a sleeping tile is a wall for this step (no flux to it, no inflow
 // gathered from it), so mass is conserved across the awake/sleeping border.
+//
+// Per-tile time step (WaterField's over-budget half rate): _TileScale[tile] multiplies _Dt for the cells of that tile
+// (0 = not stepping; sources there are skipped). A cell removes its outflow over its own dt and a receiving cell adds
+// the sender's outflow over the SENDER's dt, so a face between a dt tile and a 2*dt tile still moves exactly the
+// volume one side loses. The pressure-term cap _HMax is divided by scale^2, so the Courant number stays <= 0.5.
 #pragma kernel CSClearAwake
 #pragma kernel CSMarkAwake
 #pragma kernel CSFlux
 #pragma kernel CSDepth
 #pragma kernel CSSources
 #pragma kernel CSTileActivity
+#pragma kernel CSResetFlux
+#pragma kernel CSTileSums
+#pragma kernel CSGather
 
 #define WF_TILE 64
 #define WF_NONE 0xffffffffu
@@ -54,8 +62,14 @@ RWStructuredBuffer<float> _Rained;      // m^3 added by rain, per cell
 RWStructuredBuffer<uint> _FallMask;     // bit d: the face in direction d is a fall lip
 RWStructuredBuffer<float> _DepthPrev;   // depth at the last activity pass
 RWStructuredBuffer<float> _TileActivity;// per tile, max |delta depth| since the last activity pass
+RWStructuredBuffer<float> _TileGain;    // per tile, sum of (depth - depth at the last pass) * cell area, m^3
+RWStructuredBuffer<uint> _TileBorder;   // per tile, bit d: a cell on the tile's edge in direction d is wet and linked across
+StructuredBuffer<float> _TileScale;     // per tile, dt multiplier (0 = not stepping)
+RWStructuredBuffer<float4> _TileSums;   // per tile: depth sum, drained, lost, rained
+RWStructuredBuffer<float4> _Gather;     // CSGather output: depth, vel.x, vel.z, 0 per cell-layer of the rect
 
 uint _N, _L, _Tiles, _TileCount, _AwakeCount, _SourceCount, _RainOn;
+uint _GI0, _GJ0, _GW, _GH;
 float _Dt, _Cell, _G, _HMax, _Theta, _Evap, _ThinLoss, _ThinDepth, _FallDrop;
 
 static const int2 OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
@@ -63,6 +77,10 @@ static const int2 OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
 uint LinkOf(uint idx, uint dir) { return (_Links[idx] >> (dir * 8)) & 255u; }
 
 bool TileAwakeAt(int2 p) { return _TileAwake[((uint)p.y / WF_TILE) * _Tiles + (uint)p.x / WF_TILE] != 0; }
+
+float ScaleAt(int2 p) { return _TileScale[((uint)p.y / WF_TILE) * _Tiles + (uint)p.x / WF_TILE]; }
+
+float ScaleOfCol(uint col) { return ScaleAt(int2(col % _N, col / _N)); }
 
 // Neighbour cell-layer in direction dir, or WF_NONE (no link, off the grid, or in a sleeping tile).
 uint Neighbour(uint idx, uint dir)
@@ -120,7 +138,7 @@ float FaceFlux(uint a, uint dir, float fallback)
 // flux is theta-weighted with the faces behind and ahead (de Almeida et al. 2012). That leaves uniform flow alone and
 // damps the sloshing the plain local-inertial scheme keeps for many minutes in deep water. Only the positive part
 // is our outflow; the cell on the other side computes the mirror image of the same face.
-float OutDir(uint id, uint dir, float floor0, float ceil0, float h, float s, float n2, inout uint mask)
+float OutDir(uint id, uint dir, float floor0, float ceil0, float h, float s, float n2, float dt, float hMax, inout uint mask)
 {
     uint nb = Neighbour(id, dir);
     if (nb == WF_NONE) return 0;
@@ -131,9 +149,9 @@ float OutDir(uint id, uint dir, float floor0, float ceil0, float h, float s, flo
     uint back = Neighbour(id, dir ^ 1u);
     float q0 = FaceFlux(id, dir, 0);
     float q = _Theta * q0 + (1 - _Theta) * 0.5 * (FaceFlux(back, dir, q0) + FaceFlux(nb, dir, q0));
-    q += _Dt * _G * min(hf, _HMax) * dh;
+    q += dt * _G * min(hf, hMax) * dh;
     float u = abs(q) / (_Cell * hf);
-    q /= 1 + _Dt * _G * n2 * u / pow(abs(hf), 4.0 / 3.0);
+    q /= 1 + dt * _G * n2 * u / pow(abs(hf), 4.0 / 3.0);
     if (q <= 0) return 0;
     // Fall lip: a big head drop to a lower surface, carrying water, and not itself fed by a fall from upstream
     // (the cells down a fall's face are part of that fall, not new lips).
@@ -159,14 +177,16 @@ void CSFlux(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
     float n = _Manning[id / _L];
     float n2 = n * n;
     uint mask = 0;
-    float o0 = OutDir(id, 0, floor0, ceil0, h, s, n2, mask);
-    float o1 = OutDir(id, 1, floor0, ceil0, h, s, n2, mask);
-    float o2 = OutDir(id, 2, floor0, ceil0, h, s, n2, mask);
-    float o3 = OutDir(id, 3, floor0, ceil0, h, s, n2, mask);
+    float sc = ScaleOfCol(id / _L);
+    float dt = _Dt * sc, hMax = _HMax / (sc * sc);
+    float o0 = OutDir(id, 0, floor0, ceil0, h, s, n2, dt, hMax, mask);
+    float o1 = OutDir(id, 1, floor0, ceil0, h, s, n2, dt, hMax, mask);
+    float o2 = OutDir(id, 2, floor0, ceil0, h, s, n2, dt, hMax, mask);
+    float o3 = OutDir(id, 3, floor0, ceil0, h, s, n2, dt, hMax, mask);
     float4 f = float4(o0, o1, o2, o3);
     float sum = o0 + o1 + o2 + o3;
     float vol = d * _Cell * _Cell;
-    if (sum * _Dt > vol) f *= vol / max(sum * _Dt, 1e-12);
+    if (sum * dt > vol) f *= vol / max(sum * dt, 1e-12);
     _FluxNew[id] = f;
     _FallMask[id] = mask;
 }
@@ -188,6 +208,14 @@ float Inflow(int2 c, uint dir, uint l)
     return s;
 }
 
+// The sender's dt for inflow from direction dir (0 off the grid).
+float SenderDt(int2 c, uint dir)
+{
+    int2 p = c + OFF[dir];
+    if (p.x < 0 || p.y < 0 || p.x >= (int)_N || p.y >= (int)_N) return 0;
+    return _Dt * ScaleAt(p);
+}
+
 [numthreads(64, 1, 1)]
 void CSDepth(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
 {
@@ -202,16 +230,18 @@ void CSDepth(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
     int2 c = int2(col % _N, col / _N);
     float i0 = Inflow(c, 0, l), i1 = Inflow(c, 1, l), i2 = Inflow(c, 2, l), i3 = Inflow(c, 3, l);
     float area = _Cell * _Cell;
-    float d = _Depth[id] + ((i0 + i1 + i2 + i3) - (o.x + o.y + o.z + o.w)) * _Dt / area;
+    float dt = _Dt * ScaleAt(c);
+    float vin = i0 * SenderDt(c, 0) + i1 * SenderDt(c, 1) + i2 * SenderDt(c, 2) + i3 * SenderDt(c, 3);
+    float d = _Depth[id] + (vin - (o.x + o.y + o.z + o.w) * dt) / area;
     bool sky = (fl & 4u) != 0;
     if (_RainOn != 0 && sky)
     {
-        float r = _Rain[col] * _Dt;
+        float r = _Rain[col] * dt;
         if (r > 0) { d += r; _Rained[id] += r * area; }
     }
     float loss = 0;
-    if (d > 0 && d < _ThinDepth) loss += _ThinLoss * _Dt;
-    if (d > 0 && sky) loss += _Evap * _Dt;
+    if (d > 0 && d < _ThinDepth) loss += _ThinLoss * dt;
+    if (d > 0 && sky) loss += _Evap * dt;
     loss = min(loss, max(d, 0));
     d -= loss;
     if (d < 0) { loss += d; d = 0; }   // float rounding: book the clip so the balance stays exact
@@ -230,35 +260,117 @@ void CSSources(uint id : SV_DispatchThreadID)
     if (id >= _SourceCount) return;
     float2 s = _Sources[id];
     uint idx = asuint(s.x);
-    _Depth[idx] += s.y * _Dt / (_Cell * _Cell);
+    float sc = ScaleOfCol(idx / _L);
+    if (sc <= 0) return;   // its tile is not stepping (asleep, or a far tile on its off frame)
+    _Depth[idx] += s.y * _Dt * sc / (_Cell * _Cell);
 }
 
 groupshared float gsMax[256];
+groupshared float gsSum[256];
+groupshared uint gsBorder;
 
-// One group per awake tile: max |depth - depth at the last pass| over the tile, then snapshot the depth.
+// Bit for the tile edge a cell at local column (ci, cj) sits on, if its link in that direction exists.
+uint EdgeBits(uint idx, uint ci, uint cj)
+{
+    uint b = 0;
+    if (ci == WF_TILE - 1 && LinkOf(idx, 0) != 255u) b |= 1u;
+    if (ci == 0 && LinkOf(idx, 1) != 255u) b |= 2u;
+    if (cj == WF_TILE - 1 && LinkOf(idx, 2) != 255u) b |= 4u;
+    if (cj == 0 && LinkOf(idx, 3) != 255u) b |= 8u;
+    return b;
+}
+
+// One group per awake tile: max |depth - depth at the last pass| over the tile and the summed change (m^3), then
+// snapshot the depth. Also the tile's wet border mask (depth > 1 mm on an edge cell linked across that edge).
 [numthreads(256, 1, 1)]
 void CSTileActivity(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
 {
     uint tile = _AwakeTiles[gid.x];
     uint ti = tile % _Tiles, tj = tile / _Tiles;
     uint cells = WF_TILE * WF_TILE * _L;
-    float m = 0;
+    if (gtid == 0) gsBorder = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float m = 0, sum = 0;
+    uint border = 0;
+    for (uint local = gtid; local < cells; local += 256)
+    {
+        uint l = local % _L, c = local / _L;
+        uint ci = c % WF_TILE, cj = c / WF_TILE;
+        uint i = ti * WF_TILE + ci, j = tj * WF_TILE + cj;
+        if (i >= _N || j >= _N) continue;
+        uint idx = (j * _N + i) * _L + l;
+        float d = _Depth[idx];
+        float dd = d - _DepthPrev[idx];
+        m = max(m, abs(dd));
+        sum += dd;
+        _DepthPrev[idx] = d;
+        if (d > 1e-3 && (_Flags[idx] & 1u) != 0) border |= EdgeBits(idx, ci, cj);
+    }
+    gsMax[gtid] = m;
+    gsSum[gtid] = sum;
+    if (border != 0) InterlockedOr(gsBorder, border);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128; s > 0; s >>= 1)
+    {
+        if (gtid < s) { gsMax[gtid] = max(gsMax[gtid], gsMax[gtid + s]); gsSum[gtid] += gsSum[gtid + s]; }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gtid == 0)
+    {
+        _TileActivity[tile] = gsMax[0];
+        _TileGain[tile] = gsSum[0] * _Cell * _Cell;
+        _TileBorder[tile] = gsBorder;
+    }
+}
+
+// Zeroes the flux of the listed tiles (_AwakeTiles = tiles just woken): a tile's flux from before it slept would act
+// as inertia against neighbours that moved on meanwhile. Same group layout as CSFlux.
+[numthreads(64, 1, 1)]
+void CSResetFlux(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
+{
+    uint id = CellOf(gid, gtid);
+    if (id == WF_NONE) return;
+    _Flux[id] = 0;
+    _FluxNew[id] = 0;
+}
+
+groupshared float4 gsSums[256];
+
+// One group per tile (all tiles): depth sum, drained, lost and rained, for the host's cached balance.
+[numthreads(256, 1, 1)]
+void CSTileSums(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
+{
+    uint tile = gid.x;
+    uint ti = tile % _Tiles, tj = tile / _Tiles;
+    uint cells = WF_TILE * WF_TILE * _L;
+    float4 a = 0;
     for (uint local = gtid; local < cells; local += 256)
     {
         uint l = local % _L, c = local / _L;
         uint i = ti * WF_TILE + (c % WF_TILE), j = tj * WF_TILE + (c / WF_TILE);
         if (i >= _N || j >= _N) continue;
         uint idx = (j * _N + i) * _L + l;
-        float d = _Depth[idx];
-        m = max(m, abs(d - _DepthPrev[idx]));
-        _DepthPrev[idx] = d;
+        a += float4(_Depth[idx], _Drained[idx], _Lost[idx], _Rained[idx]);
     }
-    gsMax[gtid] = m;
+    gsSums[gtid] = a;
     GroupMemoryBarrierWithGroupSync();
     for (uint s = 128; s > 0; s >>= 1)
     {
-        if (gtid < s) gsMax[gtid] = max(gsMax[gtid], gsMax[gtid + s]);
+        if (gtid < s) gsSums[gtid] += gsSums[gtid + s];
         GroupMemoryBarrierWithGroupSync();
     }
-    if (gtid == 0) _TileActivity[tile] = gsMax[0];
+    if (gtid == 0) _TileSums[tile] = gsSums[0];
+}
+
+// Copies depth and velocity of the column rect [_GI0, _GI0 + _GW) x [_GJ0, _GJ0 + _GH) into _Gather, for queries.
+[numthreads(64, 1, 1)]
+void CSGather(uint id : SV_DispatchThreadID)
+{
+    if (id >= _GW * _GH * _L) return;
+    uint l = id % _L, c = id / _L;
+    uint i = _GI0 + c % _GW, j = _GJ0 + c / _GW;
+    if (i >= _N || j >= _N) { _Gather[id] = 0; return; }
+    uint idx = (j * _N + i) * _L + l;
+    float2 v = _Vel[idx];
+    _Gather[id] = float4(_Depth[idx], v.x, v.y, 0);
 }
