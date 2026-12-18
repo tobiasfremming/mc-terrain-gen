@@ -1,0 +1,30 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 20f601a17bf548c43a456f4db0134569, type: 3}
+  m_Name: Breakdown
+  m_EditorClassIdentifier: TerrainGen.Runtime::RockStyle
+  cutsMin: 6
+  cutsMax: 9
+  chipsMin: 5
+  chipsMax: 5
+  orthogonalCuts: 0
+  orthoJitterDeg: 20
+  roundingPasses: 0
+  noiseAmp: 0.04
+  noiseFreq: 2.2
+  elongation: 1
+  elongationAxisHashed: 0
+  upFlatten: 0.5
+  baseFlatten: 0.18
+  strataSteps: 0
+  strataStepsMax: 0
+  strataInset: 0

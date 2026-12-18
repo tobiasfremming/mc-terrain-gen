@@ -17,14 +17,25 @@ public struct OctoIntent
     public bool swing;            // (swinging, later) the brain wants to brachiate
     public Vector3 swingDir;      // (swinging, later) the swing's direction
     public Vector3 routeNext;     // (swinging, later) the next hint waypoint; zero = none
+    public bool climb;            // Travel / Retreat by hand-over-hand pulling (back up from the ground) instead of swinging
+    public bool feed;             // Hold: the mouth tentacles (MouthFeeder) take `prey` when it is within their reach
+    // Play (a planned body - the swinger - only; OctopusBrain.State.Play): a move for the joy of it. Rest + a move in
+    // place (BigSwing, HighSwing, Circle, Drop), or Travel + Run (a chained run, swung higher than it needs).
+    public PlayMove play;
+    public float playAmplitude;   // rad: BigSwing / HighSwing / Run - the swing's amplitude; Circle - the cone's half angle
+    public int playId;            // a new move (even of the same kind) has a new id
 }
+
+// The swinger's play moves (OctopusBrain picks them, SwingSequencer swings them).
+public enum PlayMove { None, BigSwing, HighSwing, Circle, Drop, Run, Pause }
 
 // What an arm is for (user decision 5): the octopus (ArmCoordinator) decides, the arm executes it itself.
 //   Rest    curled at rest                  Anchor  hold on (or find a support hold); never pulls the body
 //   Grip    grip on the route and pull      Feel    explore around, grips only when allowed (support low)
 //   Hang    limp, draped down               Groom   strokes over the mantle or a neighbouring arm
 //   Tuck    curled compactly under the body Strike  may strike / hold prey
-public enum ArmRole { Rest, Anchor, Grip, Feel, Hang, Groom, Tuck, Strike }
+//   Feed    (mouth tentacles only, MouthFeeder) reach for, grab and eat prey; never an arm's role
+public enum ArmRole { Rest, Anchor, Grip, Feel, Hang, Groom, Tuck, Strike, Feed }
 
 // What the arm says back about its role.
 public enum ArmReport { None, Busy, Done, Failed }
@@ -38,8 +49,9 @@ public struct ArmCommand
     public int groomArm;          // Groom: the neighbour to stroke, -1 = the mantle
     public int group;             // grip group id (swinging, later), -1 = none
     public float urgency;         // 0..1
-    public bool allowGrip;        // Feel: may it commit to a hold it touches (support is low)
-    public bool swing;            // (swinging, later)
+    public bool allowGrip;        // Feel: may it commit to a hold it touches (support is low); swing: may it seek a hold now
+    public bool swing;            // swinging traversal: the arm works in grip group `group` (ArmCoordinator)
+    public bool letGo;            // swing: the body has swung over to the other group's holds - let this hold go
 }
 
 // Something the octopus can grab (design 2.5). The prey's own body supplies the grab volume.
@@ -75,6 +87,9 @@ public interface IBranchHints
 public sealed class OctopusEvents
 {
     public event Action<IPreyTarget> Strike, Grabbed, Released;
+    // The prey was eaten (MouthFeeder, after the grab): the owner removes it. No release follows.
+    public event Action<IPreyTarget> Eaten;
+    internal void RaiseEaten(IPreyTarget p) => Eaten?.Invoke(p);
     internal void RaiseStrike(IPreyTarget p) => Strike?.Invoke(p);
     internal void RaiseGrabbed(IPreyTarget p) => Grabbed?.Invoke(p);
     internal void RaiseReleased(IPreyTarget p) => Released?.Invoke(p);

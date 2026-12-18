@@ -59,10 +59,22 @@ public class FrostVolumeField : HeightDensityField
 
     public override bool TryGetHeightBounds(out float minH, out float maxH)
     {
-        float up = plainAmplitude + peakAmp + (sastrugi ? sastrugiAmp : 0f) + (hummocks ? hummockAmp : 0f) + 1f;
-        float down = plainAmplitude + (permafrostPolygons ? polygonTroughDepth : 0f) + (crevasses ? crevasseDepth : 0f) + 1f;
-        minH = baseHeight - down;
-        maxH = baseHeight + up;
+        // Sign-safe (AddAmpRange): ridged terms and trough masks are in [0, 1],
+        // fbm in +-kFbmBound; the sastrugi lee asymmetry adds
+        // +-0.5 * asymmetry * (two GNoise taps).
+        float lo = baseHeight, hi = baseHeight;
+        AddAmpRange(plainAmplitude, -kFbmBound, kFbmBound, ref lo, ref hi);
+        AddAmpRange(peakAmp, 0f, 1f, ref lo, ref hi);
+        if (sastrugi)
+        {
+            float asym = Mathf.Abs(sastrugiAsymmetry) * kFbmBound;
+            AddAmpRange(sastrugiAmp, -asym, 1f + asym, ref lo, ref hi);
+        }
+        if (permafrostPolygons) AddAmpRange(-polygonTroughDepth, 0f, 1f, ref lo, ref hi);
+        if (crevasses) AddAmpRange(-crevasseDepth, 0f, 1f, ref lo, ref hi);
+        if (hummocks) AddAmpRange(hummockAmp, -kFbmBound, kFbmBound, ref lo, ref hi);
+        minH = lo - 1f;
+        maxH = hi + 1f;
         return true;
     }
 

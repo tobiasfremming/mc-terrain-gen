@@ -61,6 +61,8 @@ MonoBehaviour:
     impostorDistance: 70
     cullDistance: 220
     enabled: 1
+    nearRocks: 1
+    nearRocksPerMetre: 0.8
   - label: FernPlant
     prototypes: {fileID: 11400000, guid: c82b2375b6fdf6040bccf07599caf9cc, type: 2}
     rarity: 1
@@ -80,6 +82,8 @@ MonoBehaviour:
     impostorDistance: 70
     cullDistance: 220
     enabled: 1
+    nearRocks: 1
+    nearRocksPerMetre: 1
   - label: CrozierPlant
     prototypes: {fileID: 11400000, guid: 0bf88fcba5f3c0e4d8f0d842b87f88fb, type: 2}
     rarity: 1
@@ -118,6 +122,8 @@ MonoBehaviour:
     impostorDistance: 70
     cullDistance: 220
     enabled: 1
+    nearRocks: 1
+    nearRocksPerMetre: 0.6
   - label: BellowsPlant
     prototypes: {fileID: 11400000, guid: c49494154a0751d439bde78279b00ced, type: 2}
     rarity: 2
@@ -273,5 +279,13 @@ MonoBehaviour:
   colony: {fileID: 11400000, guid: 03e24f5a6b7c8d9e0f1a2b3c4d5e6f70, type: 2}
   colonyChance: 0.45
   coverScale: 140
-  coverThreshold: 0.05
-  coverSoftness: 0.25
+  coverThreshold: 0.1
+  coverSoftness: 0.15
+  rockCover: 2
+  layers:
+    rock: 0
+    scree: 3
+    ground: 5
+  climate:
+    temperature: -15
+    humidity: 0.45

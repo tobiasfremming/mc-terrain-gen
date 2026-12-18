@@ -57,7 +57,10 @@ using UnityEngine;
 //
 // NOTHING IS A GAMEOBJECT. A forest is instance matrices grouped by
 // (species, variant, LOD) and handed to Graphics.RenderMeshInstanced -- one
-// draw call per group, per submesh.
+// draw call per group, per submesh. In Play mode with gpuDriven on, plots
+// resident in the GPU pool are culled on the GPU and drawn with
+// Graphics.RenderMeshIndirect instead (PlantScatter.GpuDraw); the instanced
+// path stays as the fallback for everything the GPU path cannot take.
 //
 // BIOMES. The species table is PlantWorld.species (everywhere) followed by
 // every Biome's flora list, in BiomeWorld order. A biome species' candidate
@@ -88,8 +91,21 @@ using UnityEngine;
 //      job; exclusion is this.
 // Everything is still a pure function of (world, plot id): the colony seed
 // is the plot hash, the neighbour walk is symmetric, the mask is noise.
+//
+// ROCKS. A species whose prototype set is a RockPrototypeSet is geology, not
+// vegetation: it ignores any colony letter, is scattered uniformly even in a
+// colony biome, and is not gated by the cover mask (rocks lie in glades too).
+// Where a Biome turns rockClusters on, its rocks are instead placed together by
+// one cluster process (cores of boulders or blocks with stones and pebbles,
+// at cliff feet and on slopes, plus a few loners), and its colony plants keep
+// out of the big rocks and may gather at their shaded side (nearRocks): see
+// PlantScatter.RockClusters.cs.
 [ExecuteAlways]
-public class PlantScatter : MonoBehaviour
+// Late in the frame: LateUpdate (cull + draw) must run after camera rigs that
+// move in LateUpdate at the default order, and before WaterSystem (10000),
+// whose LateUpdate renders the planar reflection from this frame's lists.
+[DefaultExecutionOrder(9000)]
+public partial class PlantScatter : MonoBehaviour
 {
     [Tooltip("Last-resort eye, used only when Viewer is empty, the MCChunkManager has no target, and there is no main camera. It does NOT define the coordinate frame -- placement is absolute world space by construction.")]
     public Transform target;
@@ -219,24 +235,30 @@ public class PlantScatter : MonoBehaviour
     Bounds _drawBounds;
     int _settingsHash;
 
-    void OnDisable() { StopWorkers(); }
-    void OnDestroy() { StopWorkers(); }
+    void OnDisable() { WaterSystem.ReflectionCameraRendering -= OnReflectionCameraRendering; StopWorkers(); DisposeGpuPool(); _gpuDrawActive = false; }
+    void OnDestroy() { StopWorkers(); DisposeGpuPool(); }
+
+    // Update streams (pool uploads, the region); LateUpdate culls and draws once
+    // the player and camera have moved this frame. Null: nothing to draw this frame.
+    PlantWorld _lateWorld;
+    float _maxCull;   // the farthest species cull distance this frame (Update)
 
     void Update()
     {
-        _visiblePlots = 0; _instances = 0; _drawCalls = 0; _plotsPending = 0;
+        _visiblePlots = 0; _instances = 0; _drawCalls = 0; _plotsPending = 0; _cpuDrawCalls = 0;
+        _lateWorld = null;
 
-        if (!Application.isPlaying && !drawInEditMode) { _status = "edit-mode drawing off"; return; }
+        if (!Application.isPlaying && !drawInEditMode) { _status = "edit-mode drawing off"; DisposeGpuPool(); return; }
 
         WorldConfig cfg = ResolveConfig();
-        if (cfg == null) { _status = "no WorldConfig"; return; }
-        if (!cfg.enablePlants) { _status = "disabled in WorldConfig"; return; }
+        if (cfg == null) { _status = "no WorldConfig"; DisposeGpuPool(); return; }
+        if (!cfg.enablePlants) { _status = "disabled in WorldConfig"; DisposeGpuPool(); return; }
 
         PlantWorld world = cfg.plantWorld;
-        if (world == null) { _status = "no PlantWorld"; return; }
+        if (world == null) { _status = "no PlantWorld"; DisposeGpuPool(); return; }
 
         DensityField field = cfg.EffectiveDensity;
-        if (field == null) { _status = "no density field"; return; }
+        if (field == null) { _status = "no density field"; DisposeGpuPool(); return; }
         BiomeDensityField biomeField = BiomeFieldOf(field);
 
         // The ground is found on the field band-limited to LOD0's spacing --
@@ -261,12 +283,13 @@ public class PlantScatter : MonoBehaviour
 
         int hash = PlacementHash(world, field, biomeField, _filterWidth);
         if (hash != _settingsHash || _table.Length == 0) { _settingsHash = hash; BuildTable(world, biomeField); ClearCache(); }
-        if (_table.Length == 0) { _status = "no species on the PlantWorld or any Biome"; return; }
+        if (_table.Length == 0) { _status = "no species on the PlantWorld or any Biome"; DisposeGpuPool(); return; }
         if (_ctx == null || _ctx.generation != _generation) _ctx = BuildContext.Capture(_table, world, field, biomeField, _planet, _cellInv, _filterWidth, _generation);
 
         Transform v = ResolveViewer();
         if (v == null) { _status = "no viewer and no target"; return; }
         Vector3 eye = v.position;
+        _viewerPos = eye;
 
         if (_planet != null && (eye - _planet.center).sqrMagnitude < 1e-6f) { _status = "viewer is at the planet centre"; return; }
 
@@ -277,6 +300,7 @@ public class PlantScatter : MonoBehaviour
         // radius two plots beyond the farthest cull, biome species included
         // (PlantWorld.OnValidate can only see its own list).
         _radius = Mathf.Max(world.radius, maxCull + PlotSize(world) * 2f);
+        _maxCull = maxCull;
 
         // Bounds for the instanced draws, in WORLD space around the eye: on a
         // globe the plants sit 100 km from the origin, so a box around this
@@ -284,10 +308,33 @@ public class PlantScatter : MonoBehaviour
         _drawBounds = new Bounds(eye, Vector3.one * (maxCull * 2f + 100f));
 
         _status = "OK";
+        EnsureGpuPool(world);
         DrainResults();
         EnsureRegion(world, eye);
+        _lateWorld = world;
+    }
+
+    // The cull uses the camera as it renders this frame (SimplePlayerController
+    // turns it in Update; a fast turn would otherwise pop the leading screen
+    // edge for a frame). Order: this frame's uploads (Update) -> GPU cull ->
+    // gather/draw -> evictions, the pool's slot-reuse precondition.
+    void LateUpdate()
+    {
+        PlantWorld world = _lateWorld;
+        _lateWorld = null;
+        if (world == null) { _gpuDrawActive = false; return; }
+
+        // The viewer as it stands now (the region was placed from Update's eye; a
+        // frame of movement is far inside its two-plot margin).
+        Transform v = ResolveViewer();
+        if (v != null) _viewerPos = v.position;
+        Vector3 eye = _viewerPos;
+        _drawBounds.center = eye;
+
+        GpuCullForDraw();
         Gather(world, eye);
         Draw();
+        DrawGpu();
         EvictFarPlots(world);
     }
 
@@ -353,18 +400,36 @@ public class PlantScatter : MonoBehaviour
         }
         for (int i = 0; i < n; i++)
         {
-            PlantSpecies sp = _table[i].sp;
-            bool on = sp != null && sp.enabled && sp.prototypes != null;
-            _cull[i] = on ? sp.cullDistance : 0f;
-            _cull2[i] = _cull[i] * _cull[i];
-            _imp2[i] = on ? sp.impostorDistance * sp.impostorDistance : 0f;
-            _lod1sq[i] = on ? sp.lod1Distance * sp.lod1Distance : 0f;
-            _lod2sq[i] = on ? sp.lod2Distance * sp.lod2Distance : 0f;
-            _useLod[i] = on && sp.useLod;
             // Unity-object null checks are not free; ask once per species per
             // frame rather than once per instance.
-            _hasImpostor[i] = on && sp.prototypes.HasImpostor;
+            SpeciesThresholds(_table[i].sp, out _cull[i], out _cull2[i], out _imp2[i], out _lod1sq[i], out _lod2sq[i], out _useLod[i], out _hasImpostor[i]);
         }
+    }
+
+    // One species' draw thresholds, squared for the hot loop. Shared with the
+    // GPU cull (FloraGpuCuller) so both paths read the same numbers.
+    internal static void SpeciesThresholds(PlantSpecies sp, out float cull, out float cull2, out float imp2, out float lod1sq, out float lod2sq, out bool useLod, out bool hasImpostor)
+    {
+        bool on = sp != null && sp.enabled && sp.prototypes != null;
+        cull = on ? sp.cullDistance : 0f;
+        cull2 = cull * cull;
+        imp2 = on ? sp.impostorDistance * sp.impostorDistance : 0f;
+        lod1sq = on ? sp.lod1Distance * sp.lod1Distance : 0f;
+        lod2sq = on ? sp.lod2Distance * sp.lod2Distance : 0f;
+        useLod = on && sp.useLod;
+        hasImpostor = on && sp.prototypes.HasImpostor;
+    }
+
+    // The draw slot for an instance d2 (squared metres) from the eye: -1 culled,
+    // 0..2 mesh LOD, kImpostorLod the baked card. FloraCull.compute mirrors it.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static int SelectLod(float d2, float cull2, float imp2, float l1, float l2, bool useLod, bool hasImpostor)
+    {
+        if (d2 > cull2) return -1;
+        // Far: the baked card, if the set has one. Nearer: mesh LODs, or LOD0
+        // throughout when the species opts out.
+        if (hasImpostor && d2 > imp2) return kImpostorLod;
+        return !useLod ? 0 : d2 > l2 ? 2 : d2 > l1 ? 1 : 0;
     }
 
     // ---- plot ids ---------------------------------------------------------
@@ -535,6 +600,8 @@ public class PlantScatter : MonoBehaviour
             // Whole-plot rejection: farther than a species' cull, nothing of
             // that species in it draws.
             float plotDist = (plot.centre - eye).magnitude - plot.reach;
+            // Resident plots go to the GPU path (PlantScatter.GpuDraw) species by species.
+            bool gpuPlot = GpuResidentPlot(key);
 
             Instance[] items = plot.items;
             int[] runs = plot.runStart;
@@ -544,9 +611,11 @@ public class PlantScatter : MonoBehaviour
                 int start = runs[si], end = runs[si + 1];
                 if (start == end) continue;
                 if (plotDist > _cull[si]) continue;
+                if (GpuTakesPlotSpecies(gpuPlot, si, plotDist, plotDist + 2f * plot.reach)) continue;
                 float cull2 = _cull2[si], imp2 = _imp2[si], l1 = _lod1sq[si], l2 = _lod2sq[si];
                 bool useLod = _useLod[si], hasImpostor = _hasImpostor[si];
                 int batchBase = si * kMaxVariants * kLodSlots;
+                int cpuBefore = _instances;
 
                 for (int i = start; i < end; i++)
                 {
@@ -568,9 +637,7 @@ public class PlantScatter : MonoBehaviour
 
                     // Far: the baked card, if the set has one. Nearer: mesh
                     // LODs, or LOD0 throughout when the species opts out.
-                    int lod;
-                    if (hasImpostor && d2 > imp2) lod = kImpostorLod;
-                    else lod = !useLod ? 0 : d2 > l2 ? 2 : d2 > l1 ? 1 : 0;
+                    int lod = SelectLod(d2, cull2, imp2, l1, l2, useLod, hasImpostor);
 
                     int b = batchBase + inst.variant * kLodSlots + lod;
                     List<Matrix4x4> list = _batches[b];
@@ -578,6 +645,7 @@ public class PlantScatter : MonoBehaviour
                     list.Add(inst.trs);
                     _instances++;
                 }
+                if (_instances > cpuBefore) GpuNoteCpuLeftover(key, gpuPlot, si, _instances - cpuBefore);
             }
         }
     }
@@ -590,7 +658,7 @@ public class PlantScatter : MonoBehaviour
         _evictScratch.Clear();
         foreach (var kv in _plots)
             if (!_regionSet.Contains(kv.Key)) _evictScratch.Add(kv.Key);
-        for (int i = 0; i < _evictScratch.Count; i++) _plots.Remove(_evictScratch[i]);
+        for (int i = 0; i < _evictScratch.Count; i++) { _plots.Remove(_evictScratch[i]); GpuFree(_evictScratch[i]); }
     }
 
     // ---- obstacles -------------------------------------------------------------
@@ -670,6 +738,82 @@ public class PlantScatter : MonoBehaviour
             }
         }
     }
+
+    // ---- instance queries (rock colliders) --------------------------------------
+
+    // PlantInstanceRef (species index, variant, full transform) is declared beside RockColliderStreamer.
+
+    // The prototype set of species `species` (index as GetInstances reports it), or null. Lets a consumer
+    // find a species' meshes without a second table. Append-only API.
+    public PlantPrototypeSet PrototypesOf(int species)
+    {
+        if (species < 0 || species >= _table.Length) return null;
+        PlantSpecies sp = _table[species].sp;
+        return sp != null ? sp.prototypes : null;
+    }
+
+    // Instances in ALREADY-BUILT plots whose centre lies within `world` (padded by the species' largest size),
+    // appended to `into`. The same rules as GetObstacles: main thread only, never requests a build, allocates
+    // nothing beyond growing `into`, same stale-plot test. bigRocksOnly keeps only species whose prototype set
+    // is a RockPrototypeSet of class Boulder or Block (the ones that get colliders), so the pebbles by the
+    // thousand are never walked.
+    public void GetInstances(Bounds world, List<PlantInstanceRef> into, bool bigRocksOnly = false)
+    {
+        if (into == null) return;
+        int speciesCount = _table.Length;
+        if (speciesCount == 0 || _plots.Count == 0) return;
+
+        float pad = 0f;
+        for (int si = 0; si < speciesCount; si++)
+        {
+            if (!InstanceQueryWants(_table[si].sp, bigRocksOnly)) continue;
+            pad = Mathf.Max(pad, InstanceReach(_table[si].sp));
+        }
+        if (pad <= 0f) return;
+
+        Vector3 lo = world.min, hi = world.max;
+        foreach (var kv in _plots)
+        {
+            Plot plot = kv.Value;
+            if (plot.items.Length == 0) continue;
+            int[] runs = plot.runStart;
+            if (runs.Length != speciesCount + 1) continue;
+
+            float pr = plot.reach + pad;
+            Vector3 c = plot.centre;
+            if (c.x + pr < lo.x || c.x - pr > hi.x || c.y + pr < lo.y || c.y - pr > hi.y || c.z + pr < lo.z || c.z - pr > hi.z) continue;
+
+            Instance[] items = plot.items;
+            for (int si = 0; si < speciesCount; si++)
+            {
+                int start = runs[si], end = runs[si + 1];
+                if (start == end) continue;
+                PlantSpecies sp = _table[si].sp;
+                if (!InstanceQueryWants(sp, bigRocksOnly)) continue;
+                float spPad = InstanceReach(sp);
+                for (int i = start; i < end; i++)
+                {
+                    Vector3 p = items[i].pos;
+                    float dx = p.x < lo.x ? lo.x - p.x : p.x > hi.x ? p.x - hi.x : 0f;
+                    float dy = p.y < lo.y ? lo.y - p.y : p.y > hi.y ? p.y - hi.y : 0f;
+                    float dz = p.z < lo.z ? lo.z - p.z : p.z > hi.z ? p.z - hi.z : 0f;
+                    if (dx * dx + dy * dy + dz * dz > spPad * spPad) continue;
+                    into.Add(new PlantInstanceRef { species = si, variant = items[i].variant, matrix = items[i].trs });
+                }
+            }
+        }
+    }
+
+    static bool InstanceQueryWants(PlantSpecies sp, bool bigRocksOnly)
+    {
+        if (sp == null || sp.prototypes == null) return false;
+        if (!bigRocksOnly) return true;
+        return sp.prototypes is RockPrototypeSet rs && rs.sizeClass >= RockSizeClass.Boulder;
+    }
+
+    // How far an instance of this species can reach from its position at the species' largest scale.
+    static float InstanceReach(PlantSpecies sp)
+        => Mathf.Max(1f, sp.prototypes.maxHeight) * Mathf.Max(sp.scaleRange.x, sp.scaleRange.y);
 
     // ---- climbable plants (creature climbing) ----------------------------------
 
@@ -824,6 +968,7 @@ public class PlantScatter : MonoBehaviour
             _inFlight.Remove(r.key);
             if (r.generation != _generation) continue; // built against settings since replaced
             _plots[r.key] = r.plot;
+            GpuUpload(r.key, r.generation, r.plot);
             _plotsBuiltTotal++;
         }
     }
@@ -844,13 +989,17 @@ public class PlantScatter : MonoBehaviour
         public int biomeCount;
         public Species[] species;
         public Source[] sources;               // index 0 = everywhere (PlantWorld), 1 + b = biome b
+        public RockClusterContext rocks;       // biomes whose rocks cluster (PlantScatter.RockClusters.cs); null = none
 
         public struct Species
         {
             public bool enabled;
             public int variants, perPlot, biome;   // biome -1: everywhere
             public float plotChance, minUpness, minHeight, maxHeight, scaleMin, scaleMax, lean, sink, spacing;
+            public float maxUpness, satScaleMin, satScaleMax, satRingMin, satRingMax;   // slope ceiling and clusters
+            public int satMin, satMax;
             public char symbol;
+            public bool rock;   // a RockPrototypeSet: geology, not vegetation (no colony letter, no cover mask)
         }
 
         // One colony source: a grammar and the letter table of its species.
@@ -930,7 +1079,16 @@ public class PlantScatter : MonoBehaviour
                     sink = on ? sp.sink : 0f,
                     spacing = on ? Mathf.Max(0f, sp.minSpacing) : 0f,
                     symbol = on ? sp.SymbolChar() : '\0',
+                    maxUpness = on ? sp.maxUpness : 1f,
+                    satMin = on ? sp.satellitesMin : 0,
+                    satMax = on ? sp.satellitesMax : 0,
+                    satScaleMin = on ? Mathf.Min(sp.satelliteScale.x, sp.satelliteScale.y) : 0f,
+                    satScaleMax = on ? Mathf.Max(sp.satelliteScale.x, sp.satelliteScale.y) : 0f,
+                    satRingMin = on ? Mathf.Min(sp.satelliteRing.x, sp.satelliteRing.y) : 0f,
+                    satRingMax = on ? Mathf.Max(sp.satelliteRing.x, sp.satelliteRing.y) : 0f,
+                    rock = on && sp.prototypes is RockPrototypeSet,
                 };
+                if (c.species[i].rock) c.species[i].symbol = '\0';   // rocks never answer a colony letter
                 if (on && c.species[i].symbol != '\0' && c.species[i].symbol < 128)
                 {
                     Source src = c.sources[1 + biome];
@@ -941,6 +1099,7 @@ public class PlantScatter : MonoBehaviour
                     src.bySymbol[c.species[i].symbol] = grown;
                 }
             }
+            c.rocks = RockClusterContext.Capture(table, biomeField, c.species, c.sources);
             return c;
         }
     }
@@ -1094,9 +1253,13 @@ public class PlantScatter : MonoBehaviour
 
         Span<float> bw = stackalloc float[BiomeDensityField.MaxBiomes];
 
+        // ---- rock clusters: this plot's and its eight neighbours' (PlantScatter.RockClusters.cs) ----
+        List<RockPlacement> rockPlan = ctx.rocks != null ? PlanRocks(ctx, key, bw) : null;
+
         // ---- colonies: this plot's and its eight neighbours' -----------------
         bool anyColony = false;
         for (int s = 0; s < ctx.sources.Length; s++) if (ctx.sources[s].grammar != null) { anyColony = true; break; }
+        if (rockPlan != null && ctx.rocks.anyAffinity) anyColony = true;   // rock-affinity plants take the colony path
         List<Instance>[] perSpecies = null;
         if (anyColony)
         {
@@ -1109,6 +1272,11 @@ public class PlantScatter : MonoBehaviour
                     if (!_neighbourKeys.Contains(nk)) _neighbourKeys.Add(nk);
                 }
             for (int n = 0; n < _neighbourKeys.Count; n++) ColonyCandidates(ctx, _neighbourKeys[n], key, _candidates);
+            if (rockPlan != null && ctx.rocks.anyAffinity)
+            {
+                AddRockAffinityCandidates(ctx, key, rockPlan, _candidates);
+                AddUniformAsCandidates(ctx, key, plotHash, areaFactor, _candidates);   // grammar-less nearRocks species
+            }
             _candidates.Sort(CompareCandidates);
 
             perSpecies = new List<Instance>[ctx.species.Length];
@@ -1125,6 +1293,7 @@ public class PlantScatter : MonoBehaviour
                     if (cand.accept > bw[sp.biome]) continue;
                 }
                 if (cand.cover > CoverMask(ctx, src, cand.anchor, globe)) continue;
+                if (rockPlan != null && InsideRock(ctx, rockPlan, cand.anchor, globe)) continue;   // not inside a boulder or block
 
                 bool blocked = false;
                 for (int j = 0; j < _accepted.Count && !blocked; j++)
@@ -1146,6 +1315,7 @@ public class PlantScatter : MonoBehaviour
                     float height = rad - ctx.planetRadius;
                     if (height < sp.minHeight || height > sp.maxHeight) continue;
                     if (Vector3.Dot(normal, dir) < sp.minUpness) continue;
+                    if (sp.maxUpness < 1f && Vector3.Dot(normal, dir) > sp.maxUpness) continue;
                     rot = FromTo(Vector3.up, dir) * AxisAngle(Vector3.up, cand.yaw);
                     if (sp.lean > 0f) rot = rot * AxisAngle(Vector3.right, cand.leanX) * AxisAngle(Vector3.forward, cand.leanZ);
                     pos = ctx.planetCentre + dir * (rad - sp.sink * cand.scale);
@@ -1156,6 +1326,7 @@ public class PlantScatter : MonoBehaviour
                     float y = ctx.flatTop - depth;
                     if (y < sp.minHeight || y > sp.maxHeight) continue;
                     if (normal.y < sp.minUpness) continue;
+                    if (sp.maxUpness < 1f && normal.y > sp.maxUpness) continue;
                     rot = AxisAngle(Vector3.up, cand.yaw);
                     if (sp.lean > 0f) rot = AxisAngle(Vector3.right, cand.leanX) * AxisAngle(Vector3.forward, cand.leanZ) * rot;
                     pos = new Vector3(cand.anchor.x, y - sp.sink * cand.scale, cand.anchor.z);
@@ -1166,6 +1337,8 @@ public class PlantScatter : MonoBehaviour
             }
         }
 
+        List<Instance>[] rockSpecies = rockPlan != null ? PlaceRockPlan(ctx, key, rockPlan, bw) : null;
+
         // ---- uniform scatter for sources without a colony grammar ------------
         for (int si = 0; si < ctx.species.Length; si++)
         {
@@ -1173,8 +1346,17 @@ public class PlantScatter : MonoBehaviour
             BuildContext.Species sp = ctx.species[si];
             if (!sp.enabled) continue;
             if (perSpecies != null && perSpecies[si] != null) scratch.AddRange(perSpecies[si]);
+            if (ctx.rocks != null && ctx.rocks.uniformAsCandidate[si]) continue;   // drawn as candidates above
+            if (ctx.rocks != null && ctx.rocks.clustered[si])
+            {
+                // A clustered rock species: the cluster plan placed it (perPlot and satellites are not used).
+                if (rockSpecies != null && rockSpecies[si] != null) scratch.AddRange(rockSpecies[si]);
+                continue;
+            }
             BuildContext.Source source = ctx.sources[1 + sp.biome];
-            if (source.grammar != null) continue;   // the colony placed it
+            // The colony placed it. Rocks are scattered uniformly even in a colony biome: they are geology,
+            // not part of a plant stand (no species with a colony letter is a rock, so plants are unchanged).
+            if (source.grammar != null && !sp.rock) continue;
 
             // Each species gets its own stream off the plot hash, so adding a
             // species does not reshuffle the ones already placed.
@@ -1212,13 +1394,14 @@ public class PlantScatter : MonoBehaviour
                         ctx.biomeField.ComputeWeights3D(dir * ctx.planetRadius, bw, ctx.biomeCount);
                         if (accept > bw[sp.biome]) continue;
                     }
-                    if (cover > CoverMask(ctx, source, dir, true)) continue;
+                    if (!sp.rock && cover > CoverMask(ctx, source, dir, true)) continue;   // rocks ignore glades
                     if (!FindSurface(ctx.field, ctx.planetCentre + dir * ctx.rHi, -dir, ctx.rHi - ctx.rLo, ctx.filterWidth,
                                      out float depth, out Vector3 normal)) continue;
                     float rad = ctx.rHi - depth;
                     float height = rad - ctx.planetRadius;
                     if (height < sp.minHeight || height > sp.maxHeight) continue;
                     if (Vector3.Dot(normal, dir) < sp.minUpness) continue; // "upright" is radial here
+                    if (sp.maxUpness < 1f && Vector3.Dot(normal, dir) > sp.maxUpness) continue;
 
                     // Stand the plant along the local up, then spin and lean.
                     rot = FromTo(Vector3.up, dir) * AxisAngle(Vector3.up, yaw);
@@ -1233,19 +1416,27 @@ public class PlantScatter : MonoBehaviour
                         ctx.biomeField.ComputeWeights(x, z, bw, ctx.biomeCount);
                         if (accept > bw[sp.biome]) continue;
                     }
-                    if (cover > CoverMask(ctx, source, new Vector3(x, 0f, z), false)) continue;
+                    if (!sp.rock && cover > CoverMask(ctx, source, new Vector3(x, 0f, z), false)) continue;   // rocks ignore glades
                     if (!FindSurface(ctx.field, new Vector3(x, ctx.flatTop, z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth,
                                      out float depth, out Vector3 normal)) continue;
                     float y = ctx.flatTop - depth;
                     if (y < sp.minHeight || y > sp.maxHeight) continue;
                     if (normal.y < sp.minUpness) continue;
+                    if (sp.maxUpness < 1f && normal.y > sp.maxUpness) continue;
 
                     rot = AxisAngle(Vector3.up, yaw);
                     if (sp.lean > 0f) rot = AxisAngle(Vector3.right, leanX) * AxisAngle(Vector3.forward, leanZ) * rot;
                     pos = new Vector3(x, y - sp.sink * scale, z);
                 }
 
+                int clusterStart = scratch.Count;
                 scratch.Add(new Instance { trs = TRS(pos, rot, scale), pos = pos, variant = variant });
+                if (sp.satMax > 0)
+                {
+                    Vector3 parentAnchor = globe ? FaceUVToDir(face, -1f + (a + fa) * ctx.cellInv, -1f + (b + fb) * ctx.cellInv)
+                                                 : new Vector3((a + fa) * size, 0f, (b + fb) * size);
+                    PlaceSatellites(ctx, sp, plotHash, si, i, globe, parentAnchor, scale, scratch, clusterStart);
+                }
             }
         }
         runs.Add(scratch.Count);
@@ -1261,6 +1452,108 @@ public class PlantScatter : MonoBehaviour
         plot.centre = c;
         plot.reach = reach;
         return plot;
+    }
+
+    // Rock clusters: the chips and pebbles around a parent already accepted at
+    // scratch[clusterStart]. Hashed angle and ring distance (in parent radii),
+    // grounded with the same surface search and the same slope and height
+    // filters. Its own stream off (plotHash, species, parent index), so the
+    // parent draws of the uniform scatter are untouched and a species without
+    // satellites never reaches here. A satellite keeps minSpacing * 0.3 from
+    // the parent and from its cluster mates, and is skipped, not moved, when
+    // it fails.
+    static void PlaceSatellites(BuildContext ctx, BuildContext.Species sp, uint plotHash, int si, int parentIndex,
+                                bool globe, Vector3 anchor, float parentScale, List<Instance> scratch, int clusterStart)
+    {
+        var rng = new LRandom(plotHash ^ 0xA5F1C3E7u, unchecked((uint)(si * 0x9E3779B9u + (uint)(parentIndex + 1) * 0x85EBCA6Bu)));
+        int n = sp.satMin + (int)(rng.NextFloat() * (sp.satMax - sp.satMin + 1));
+        n = Mathf.Min(n, sp.satMax);
+        float minGap = sp.spacing * 0.3f;
+
+        Vector3 t1 = Vector3.right, t2 = Vector3.forward;
+        if (globe)
+        {
+            t1 = Vector3.Cross(anchor, Vector3.up);
+            if (t1.sqrMagnitude < 1e-8f) t1 = Vector3.Cross(anchor, Vector3.right);
+            t1.Normalize();
+            t2 = Vector3.Cross(anchor, t1);
+        }
+
+        for (int k = 0; k < n; k++)
+        {
+            // Every draw a satellite can consume, before any test.
+            float ang = rng.Range(0f, 2f * Mathf.PI);
+            float ring = rng.Range(sp.satRingMin, sp.satRingMax);
+            float scaleT = rng.NextFloat();
+            float yaw = rng.Range(0f, 360f);
+            float leanX = rng.Range(-sp.lean, sp.lean);
+            float leanZ = rng.Range(-sp.lean, sp.lean);
+            int variant = (int)(rng.NextUInt() % (uint)sp.variants);
+
+            float scale = parentScale * (sp.satScaleMin + (sp.satScaleMax - sp.satScaleMin) * scaleT);
+            float dist = ring * parentScale;
+            float ca = Mathf.Cos(ang), sa = Mathf.Sin(ang);
+
+            Vector3 pos; Quaternion rot;
+            if (globe)
+            {
+                Vector3 dir = (anchor * ctx.planetRadius + (t1 * ca + t2 * sa) * dist).normalized;
+                if (!FindSurface(ctx.field, ctx.planetCentre + dir * ctx.rHi, -dir, ctx.rHi - ctx.rLo, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
+                float rad = ctx.rHi - depth;
+                float height = rad - ctx.planetRadius;
+                if (height < sp.minHeight || height > sp.maxHeight) continue;
+                float up = Vector3.Dot(normal, dir);
+                if (up < sp.minUpness || (sp.maxUpness < 1f && up > sp.maxUpness)) continue;
+                rot = FromTo(Vector3.up, dir) * AxisAngle(Vector3.up, yaw);
+                if (sp.lean > 0f) rot = rot * AxisAngle(Vector3.right, leanX) * AxisAngle(Vector3.forward, leanZ);
+                pos = ctx.planetCentre + dir * (rad - sp.sink * scale);
+            }
+            else
+            {
+                float x = anchor.x + ca * dist, z = anchor.z + sa * dist;
+                if (!FindSurface(ctx.field, new Vector3(x, ctx.flatTop, z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
+                float y = ctx.flatTop - depth;
+                if (y < sp.minHeight || y > sp.maxHeight) continue;
+                if (normal.y < sp.minUpness || (sp.maxUpness < 1f && normal.y > sp.maxUpness)) continue;
+                rot = AxisAngle(Vector3.up, yaw);
+                if (sp.lean > 0f) rot = AxisAngle(Vector3.right, leanX) * AxisAngle(Vector3.forward, leanZ) * rot;
+                pos = new Vector3(x, y - sp.sink * scale, z);
+            }
+
+            bool blocked = false;
+            for (int j = clusterStart; j < scratch.Count && !blocked; j++)
+                if ((scratch[j].pos - pos).sqrMagnitude < minGap * minGap) blocked = true;
+            if (blocked) continue;
+
+            scratch.Add(new Instance { trs = TRS(pos, rot, scale), pos = pos, variant = variant });
+        }
+    }
+
+    // The instances one flat plot builds, parent first then its satellites,
+    // exactly as the background workers would build it. For tests: the plot
+    // cache and the species table are otherwise reachable only through a
+    // running scatter. `species` is the table index of each instance.
+    internal static List<(Matrix4x4 trs, Vector3 pos, int variant, int species)> BuildFlatPlotForTest(
+        PlantWorld world, DensityField field, BiomeDensityField biomeField, float filterWidth, int plotX, int plotZ)
+    {
+        var entries = new List<Entry>();
+        if (world.species != null)
+            foreach (PlantSpecies sp in world.species) entries.Add(new Entry { sp = sp, biome = -1 });
+        if (biomeField != null)
+            for (int b = 0; b < biomeField.BiomeCount; b++)
+            {
+                Biome biome = biomeField.biomes[b];
+                if (biome == null || biome.flora == null) continue;
+                foreach (PlantSpecies sp in biome.flora) entries.Add(new Entry { sp = sp, biome = b });
+            }
+        BuildContext ctx = BuildContext.Capture(entries.ToArray(), world, field, biomeField, null, 0f, filterWidth, 0);
+        var runs = new List<int>();
+        Plot plot = BuildPlot(ctx, PackFlat(plotX, plotZ), new List<Instance>(), runs);
+        var result = new List<(Matrix4x4, Vector3, int, int)>();
+        for (int s = 0; s + 1 < plot.runStart.Length; s++)
+            for (int i = plot.runStart[s]; i < plot.runStart[s + 1]; i++)
+                result.Add((plot.items[i].trs, plot.items[i].pos, plot.items[i].variant, s));
+        return result;
     }
 
     // Walks a ray from open air into the ground and returns how far along it
@@ -1416,12 +1709,17 @@ public class PlantScatter : MonoBehaviour
             Mesh mesh = pv.Lod(lod);
             if (mesh == null) continue;
 
-            DrawSubmesh(mesh, 0, set.barkMaterial, list, true);
+            DrawSubmesh(mesh, 0, set.barkMaterial, list, true, set.FadeEnd > 0f ? sp.cullDistance : 0f);
             if (mesh.subMeshCount > 1) DrawSubmesh(mesh, 1, set.leafMaterial, list, true);
         }
     }
 
-    void DrawSubmesh(Mesh mesh, int submesh, Material mat, List<Matrix4x4> list, bool shadows)
+    static MaterialPropertyBlock _fadeProps;
+    static readonly int kFadeEndId = Shader.PropertyToID("_RockFadeEnd");
+    static readonly int kFadeEyeId = Shader.PropertyToID("_RockFadeEye");
+    Vector3 _viewerPos;   // the eye the draw distances are measured from (Update's ResolveViewer position)
+
+    void DrawSubmesh(Mesh mesh, int submesh, Material mat, List<Matrix4x4> list, bool shadows, float fadeEnd = 0f)
     {
         if (mat == null) return;
         // RenderMeshInstanced THROWS on a material without instancing enabled,
@@ -1437,6 +1735,13 @@ public class PlantScatter : MonoBehaviour
             shadowCastingMode = shadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off,
             receiveShadows = shadows,
         };
+        if (fadeEnd > 0f)
+        {
+            if (_fadeProps == null) _fadeProps = new MaterialPropertyBlock();
+            _fadeProps.SetFloat(kFadeEndId, fadeEnd);
+            _fadeProps.SetVector(kFadeEyeId, _viewerPos);
+            rp.matProps = _fadeProps;
+        }
 
         // Submit straight from the batch's own list: per-batch lists cannot
         // alias each other the way a shared scratch array once did.
@@ -1445,6 +1750,7 @@ public class PlantScatter : MonoBehaviour
             int n = Mathf.Min(kMaxPerCall, list.Count - start);
             Graphics.RenderMeshInstanced(rp, mesh, submesh, list, n, start);
             _drawCalls++;
+            _cpuDrawCalls++;
         }
     }
 
@@ -1457,6 +1763,7 @@ public class PlantScatter : MonoBehaviour
         _regionValid = false;
         _generation++;      // results still in flight were built for the old world; DrainResults drops them
         _inFlight.Clear();  // ...and their keys must be requested again
+        GpuReset();
     }
 
     // Deliberately empty: nothing on this component changes where a plant
@@ -1498,6 +1805,7 @@ public class PlantScatter : MonoBehaviour
                     h = h * 31 + biome.coverThreshold.GetHashCode();
                     h = h * 31 + biome.coverSoftness.GetHashCode();
                     h = h * 31 + (biome.flora != null ? biome.flora.Length : 0);
+                    if (biome.rockClusters != null && biome.rockClusters.enabled) h = h * 31 + biome.rockClusters.PlacementHash();
                     if (biome.flora != null)
                         foreach (PlantSpecies sp in biome.flora) h = h * 31 + SpeciesHash(sp);
                 }
@@ -1538,6 +1846,20 @@ public class PlantScatter : MonoBehaviour
             h = h * 31 + sp.scaleRange.GetHashCode();
             h = h * 31 + sp.leanDegrees.GetHashCode();
             h = h * 31 + sp.sink.GetHashCode();
+            // Only when set, so a species without the new features hashes exactly as before.
+            if (sp.maxUpness < 1f) h = h * 31 + sp.maxUpness.GetHashCode();
+            if (sp.satellitesMax > 0)
+            {
+                h = h * 31 + sp.satellitesMin;
+                h = h * 31 + sp.satellitesMax;
+                h = h * 31 + sp.satelliteScale.GetHashCode();
+                h = h * 31 + sp.satelliteRing.GetHashCode();
+            }
+            if (sp.nearRocks)
+            {
+                h = h * 31 + 0x5EED;
+                h = h * 31 + sp.nearRocksPerMetre.GetHashCode();
+            }
             return h;
         }
     }

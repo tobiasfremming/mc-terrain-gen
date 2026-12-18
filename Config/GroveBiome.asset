@@ -22,3 +22,11 @@ MonoBehaviour:
   colorSteep: {r: 0.33, g: 0.3, b: 0.3, a: 1}
   albedo: {fileID: 0}
   normalMap: {fileID: 0}
+  rockCover: 1
+  layers:
+    rock: 0
+    scree: 3
+    ground: 4
+  climate:
+    temperature: 18
+    humidity: 0.8

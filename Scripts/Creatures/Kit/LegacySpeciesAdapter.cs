@@ -47,7 +47,7 @@ namespace CreatureKit
             parts.Add(new SpineBody
             {
                 id = "body", spacing = sp.spacing, headCapLength = sp.headCapLength, tailTipLength = sp.tailTipLength, joints = joints,
-                ringSegments = sp.ringSegments, ringsPerSegment = sp.ringsPerSegment,
+                ringSegments = sp.ringSegments, ringsPerSegment = sp.ringsPerSegment, rigidHeadJoints = sp.rigidHeadJoints,
             });
 
             // legs: leg l -> its part id (folded pairs: <id>.L / <id>.R)
@@ -75,6 +75,7 @@ namespace CreatureKit
                 speed = sp.speed, turnRateDeg = sp.turnRateDeg, accel = sp.accel, turnSlowdown = sp.turnSlowdown,
                 gaitSwayDeg = sp.gaitSwayDeg, gaitRollDeg = sp.gaitRollDeg, subSteps = sp.subSteps,
                 bob = new GaitBobDef { amplitude = sp.gaitBob.amplitude, hz = sp.gaitBob.hz, damping = sp.gaitBob.damping },
+                burst = new GaitBurstDef { factor = sp.gaitBurst.factor, every = sp.gaitBurst.every, seconds = sp.gaitBurst.seconds },
                 pattern = GaitPattern.Explicit,
             };
             modules.Add(walk);
@@ -99,6 +100,8 @@ namespace CreatureKit
             for (int k = 0; k < cluster.Length; k++) cluster[k] = new EyeSpotDef { offset = sp.eyeCluster[k].offset, radius = sp.eyeCluster[k].radius };
             parts.Add(new Eyes { id = "eyes", at = new PartSocket(sp.eyeJoint, 0, sp.eyeOffset), radius = sp.eyeRadius, cluster = cluster });
             if (sp.appendages != null) for (int a = 0; a < sp.appendages.Length; a++) parts.Add(RigidCone.From(sp.appendages[a], "cone" + a));
+            if (sp.fins != null) for (int f = 0; f < sp.fins.Length; f++) parts.Add(FinStrip.From(sp.fins[f], "fin" + f));
+            if (sp.antennae != null) for (int a = 0; a < sp.antennae.Length; a++) parts.Add(Antenna.From(sp.antennae[a], "antenna" + a));
 
             if (sp.WingCount > 0 && sp.flight != null) modules.Add(new Fly { spec = KitTypes.Memberwise(sp.flight) });
             modules.Add(new Wander());
@@ -117,10 +120,12 @@ namespace CreatureKit
         static void Look(in CreatureLook l, List<CreatureModule> modules)
         {
             modules.Add(Skin.From(l));
-            if (Set(l.membrane) || l.membraneTranslucency != 0f || l.veinContrast != 0f || l.membraneRim != 0f)
-                modules.Add(new Membrane { colour = l.membrane, translucency = l.membraneTranslucency, veinContrast = l.veinContrast, rim = l.membraneRim });
+            if (Set(l.membrane) || l.membraneTranslucency != 0f || l.veinContrast != 0f || l.membraneRim != 0f || l.membraneInner != 0f)
+                modules.Add(new Membrane { colour = l.membrane, translucency = l.membraneTranslucency, veinContrast = l.veinContrast, rim = l.membraneRim, inner = l.membraneInner });
             if (Set(l.bandColor) || l.sheen != 0f || Set(l.sheenColor))
                 modules.Add(new Chitin { bandColor = l.bandColor, sheen = l.sheen, sheenColor = l.sheenColor });
+            if (l.shimmer != 0f || Set(l.shimmerColor) || Set(l.shimmerColor2) || l.shimmerWavelength != 0f || l.shimmerPeriod != 0f || l.shimmerGlow != 0f)
+                modules.Add(new Shimmer { colour = l.shimmerColor, colour2 = l.shimmerColor2, strength = l.shimmer, wavelength = l.shimmerWavelength, period = l.shimmerPeriod, glow = l.shimmerGlow });
         }
 
         // exact (Unity's Color == is approximate)

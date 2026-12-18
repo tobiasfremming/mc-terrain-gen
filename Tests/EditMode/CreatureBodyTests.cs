@@ -90,7 +90,11 @@ namespace TerrainGen.Tests
                         for (int k = 0; k < 16; k++) Assert.AreEqual(want[k], got[k], 0f, $"frame {f} sim {i} bone {b} [{k}]");
                     }
                     foreach (Vector3 j in sims[i].Joints) { lo = Vector3.Min(lo, j); hi = Vector3.Max(hi, j); }
-                    foreach (LegState l in sims[i].Legs) { lo = Vector3.Min(lo, l.foot); hi = Vector3.Max(hi, l.foot); }
+                    foreach (LegState l in sims[i].Legs)
+                    {
+                        lo = Vector3.Min(lo, l.foot); hi = Vector3.Max(hi, l.foot);
+                        lo = Vector3.Min(lo, l.elbow); hi = Vector3.Max(hi, l.elbow);   // as SpineBody: knees peak above the body
+                    }
                     maxScale = Mathf.Max(maxScale, sims[i].SizeScale);
                 }
                 var bounds = new Bounds();
@@ -115,6 +119,7 @@ namespace TerrainGen.Tests
             body.Body.Arms[0].Pin(23, body.Body.Arms[0].X[23], Vector3.up);
             r.Add(body, new CreatureInstance { sizeScale = 1.3f });
             OctopusMeshBuilder.Data d = OctopusMeshBuilder.BuildData(sp.cephalopod);
+            Matrix4x4[] bind = OctopusRestPose.BindPoses(sp.cephalopod);
             for (int f = 0; f < 300; f++)
             {
                 body.Tick(1f / 60f);
@@ -124,7 +129,7 @@ namespace TerrainGen.Tests
                 Matrix4x4[] skin = r.SkinForTest;
                 for (int i = 0; i < d.pos.Count; i++)
                 {
-                    Vector3 p = OctopusMeshTests.Skin(d, skin, i);
+                    Vector3 p = OctopusMeshTests.Skin(d, skin, i, false, bind);
                     Assert.IsTrue(b.Contains(p), $"frame {f}: vertex {i} (part {d.uv1[i].x}) at {p} outside {b}");
                 }
             }

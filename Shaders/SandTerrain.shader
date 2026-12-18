@@ -10,6 +10,26 @@
 //   BiomeCanyon, BiomeAlien, BiomeFrost) so they can be authored/iterated
 //   independently; this shader composes them into one pass/one draw call,
 //   weighted by the vertex-baked biome weights from BiomeDensityField.
+//
+// Material stack (docs/superpowers/plans/2026-12-17-terrain-material-stack.md):
+// - Layers: Config/TerrainLayers (TerrainLayerTable + BC7/BC5 Texture2DArrays,
+//   Marching Cubes/Build/Terrain Layers; CC0 sources in Textures/TerrainLayers,
+//   licences in sources.json). Biomes/TerrainLayers.hlsl samples them:
+//   sharpened triplanar, near/far scale, macro variation, height blend, ONE
+//   sample site per map (MC_SampleLayer) shared by every layered style
+//   through EVALUATE_STYLE's Pick -> sample -> Shade.
+// - Globe precision: uvs are relative to _TerrainUVOrigin (snapped to 8192 m
+//   near the viewer, built in Vert); the origin's own frac(origin / tile) is
+//   published in double by TerrainMaterialStack.cs.
+// - Climate: Biomes/TerrainClimate.hlsl MC_ClimateAt (biome-weighted
+//   temperature/humidity, lapse rate, latitude) -- the single GPU plug-in point
+//   for the future climate map; CPU twin Scripts/Terrain/TerrainClimate.cs.
+//   Snow, moss and crease dust come from it plus the erosion ridge in vertex
+//   colour R (TerrainMesh.compute / ChunkMesher). Vertex G belongs to the caves
+//   (sky visibility); A is baked AO.
+// - Lighting: Biomes/TerrainLighting.hlsl, per-surface warm/cool ambient, sand
+//   and snow wrap, GGX specular with normal-variance specular AA, wet ground.
+// - Sand (style 0) is the reference: pinned by TerrainDesertGoldenTests.
 Shader "MarchingCubes/Sand Terrain"
 {
     Properties
@@ -55,6 +75,11 @@ Shader "MarchingCubes/Sand Terrain"
         _RockTex    ("Canyon rock albedo (triplanar)", 2D) = "white" {}
         _RockNormal ("Canyon rock normal", 2D) = "bump" {}
         _RockTexScale ("Rock texture scale (m)", Float) = 6.0
+        // Rock styles (Canyon, Dolomite, Mountain, Desert Mountain): rock normals
+        // get their own strength (sand normals keep _NormalStrength), multiplied
+        // by each terrain layer's normalStrength. The far scale comes from the
+        // layer table (TerrainLayerTable.farMultiplier, _TerrainLayerFar).
+        _RockNormalStrength ("Rock normal strength", Range(0, 3)) = 1.4
         // Alien: pebble textures (flat/steep color comes from the per-channel properties above)
         _PebbleTex    ("Alien pebble albedo (triplanar)", 2D) = "white" {}
         _PebbleNormal ("Alien pebble normal", 2D) = "bump" {}
@@ -81,8 +106,9 @@ Shader "MarchingCubes/Sand Terrain"
         _DoloScreeStart ("Dolomite scree starts (steep)", Range(0, 1)) = 0.25
         _DoloScreeEnd ("Dolomite scree ends / wall starts (steep)", Range(0, 1)) = 0.75
         // NOTE: localHeight is the distance from the planet centre in globe mode (~radius), so this is absolute, not above-nominal.
-        _DoloSnowLine ("Dolomite snow line (local height, m; off by default)", Float) = 1000000000
-        _DoloSnowBlend ("Dolomite snow blend (m)", Range(1, 100)) = 25
+        // Superseded by the climate snow (material stack Task 9); kept for Rock.shader name parity.
+        [HideInInspector] _DoloSnowLine ("Dolomite snow line (local height, m; off by default)", Float) = 1000000000
+        [HideInInspector] _DoloSnowBlend ("Dolomite snow blend (m)", Range(1, 100)) = 25
         // Mountain: eroded alpine rock (BiomeMountain.hlsl). The biome's Flat is
         // the grass, Steep the rock; its snow/grass lines come from the globals.
         _MtnRockColor2 ("Mountain rock stratum color", Color) = (0.42, 0.40, 0.38, 1)
@@ -129,9 +155,14 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
             #pragma multi_compile_fog
+            #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
+            // debug view (Marching Cubes/Debug/Terrain Tile Grid): a GLOBAL shader_feature, so builds strip it
+            // and the default variant -- the compile budget -- carries none of its code
+            #pragma shader_feature_fragment MC_TERRAIN_TILE_DEBUG
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "CaveLight.hlsl"
 
             #include "Biomes/BiomeSelectGlobals.hlsl"
             #include "Biomes/BiomeCommon.hlsl"
@@ -142,6 +173,10 @@ Shader "MarchingCubes/Sand Terrain"
             #include "Biomes/BiomeDolomite.hlsl"
             #include "Biomes/BiomeMountain.hlsl"
             #include "Biomes/BiomeDesertMountain.hlsl"
+            #include "Biomes/TerrainLayers.hlsl"
+            #include "Biomes/TerrainClimate.hlsl"
+            #include "Biomes/TerrainLighting.hlsl"
+            #include "Water/WaterCaustics.hlsl"
 
             // Per-pixel biome weights (1) or per-vertex weights interpolated
             // across the triangle (0). Per-pixel gives exact boundaries on every
@@ -149,53 +184,7 @@ Shader "MarchingCubes/Sand Terrain"
             // bake. Flip to 0 if the selection noise measures too costly.
             #define MC_BIOME_WEIGHTS_PER_PIXEL 1
 
-            // Shades ONE biome slot with whichever module its style selects.
-            // Style values must match Biome.SurfaceStyle:
-            // 0=Sand,1=Canyon,2=Alien,3=Frost,4=Dolomite,5=Mountain,6=DesertMountain.
-            // FLATCOL/STEEPCOL/LINES are that biome's table entries.
-            #define EVALUATE_STYLE(STYLE, FLATCOL, STEEPCOL, LINES, CHW) \
-                { \
-                    int _style = (STYLE); \
-                    if (_style == 0) \
-                        EvaluateSand(uvX, uvY, uvZ, mX, mY, mZ, texAlb, FLATCOL, STEEPCOL, steep, _NormalStrength, \
-                                     CHW, albedo, tnX, tnY, tnZ); \
-                    else if (_style == 1) \
-                        EvaluateCanyon(i.positionWS, w, texAlb, _CanyonFloorColor.rgb, \
-                                       _Layer1Color.rgb, _Layer2Color.rgb, _Layer3Color.rgb, _Layer4Color.rgb, \
-                                       _LayerScale, _LayerDistortion, _LayerSharpness, _LayerNoiseScale, \
-                                       _SubLayerScale, _SubLayerIntensity, _RockTexScale, steep, _NormalStrength, localHeight, \
-                                       CHW, albedo, tnX, tnY, tnZ); \
-                    else if (_style == 2) \
-                        EvaluateAlien(i.positionWS, w, FLATCOL, STEEPCOL, _PebbleTexScale, steep, _NormalStrength, \
-                                      CHW, albedo, tnX, tnY, tnZ); \
-                    else if (_style == 4) \
-                        EvaluateDolomite(i.positionWS, w, steep, localHeight, FLATCOL, STEEPCOL, \
-                                         _DoloBandColor.rgb, _DoloScreeColor.rgb, \
-                                         _DoloBandSpacing, _DoloBandDistortion, _DoloBandContrast, \
-                                         _DoloScreeStart, _DoloScreeEnd, _DoloSnowLine, _DoloSnowBlend, \
-                                         (LINES).x, (LINES).y, \
-                                         _RockTexScale, _NormalStrength, \
-                                         CHW, albedo, tnX, tnY, tnZ); \
-                    else if (_style == 5) \
-                        EvaluateMountain(i.positionWS, w, n, up, localHeight, FLATCOL, STEEPCOL, \
-                                         _MtnRockColor2.rgb, _MtnScreeColor.rgb, _MtnSnowColor.rgb, \
-                                         _MtnRockSlope, _MtnRockSlopeWidth, _MtnBandSpacing, _MtnBandContrast, \
-                                         (LINES).x, (LINES).y, (LINES).z, (LINES).w, \
-                                         _RockTexScale, _NormalStrength, \
-                                         CHW, albedo, tnX, tnY, tnZ); \
-                    else if (_style == 6) \
-                        EvaluateDesertMountain(i.positionWS, w, n, up, localHeight, uvX, uvY, uvZ, mX, mY, mZ, texAlb, \
-                                         FLATCOL, STEEPCOL, _DsrtBandColor.rgb, _DsrtVarnishColor.rgb, \
-                                         _DsrtBandSpacing, _DsrtBandContrast, _DsrtVarnish, \
-                                         _DsrtSandSlope, _DsrtSandSlopeWidth, (LINES).x, (LINES).y, \
-                                         _RockTexScale, _NormalStrength, \
-                                         CHW, albedo, tnX, tnY, tnZ); \
-                    else \
-                        EvaluateFrost(i.positionWS, w, steep, FLATCOL, STEEPCOL, _FrostCrackColor.rgb, \
-                                      _FrostGlowColor.rgb, _FrostGlowStrength, _FrostScale, _FrostCrackFreq, _FrostCrackWidth, \
-                                      _FrostWarpStrength, _FrostBumpStrength, _FrostSparkleStrength, \
-                                      CHW, albedo, emissive, tnX, tnY, tnZ); \
-                }
+            #include "Biomes/BiomeEvaluate.hlsl"
 
             CBUFFER_START(UnityPerMaterial)
                 half _UseSphericalUp;
@@ -213,6 +202,7 @@ Shader "MarchingCubes/Sand Terrain"
                 float _SubLayerScale;
                 half _SubLayerIntensity;
                 float _RockTexScale;
+                half _RockNormalStrength;
                 float _PebbleTexScale;
                 half4 _FrostCrackColor;
                 half4 _FrostGlowColor;
@@ -261,6 +251,11 @@ Shader "MarchingCubes/Sand Terrain"
                 half _BackfaceDarken;
             CBUFFER_END
 
+            // Test hook, a GLOBAL (never set at runtime, so 0): 1 = the pre-T3
+            // fixed 41/m glint cells. TerrainDesertGoldenTests sets it to prove
+            // the desert still matches the v1 golden apart from the glint size.
+            float _MC_GlitterReference;
+
             struct Attributes
             {
                 float4 positionOS : POSITION;
@@ -275,6 +270,7 @@ Shader "MarchingCubes/Sand Terrain"
                 float3 normalWS   : TEXCOORD1;
                 half   fogFactor  : TEXCOORD2;
                 half4  vcol       : COLOR;      // .a = baked AO
+                float3 uvPos      : TEXCOORD5;  // position relative to _TerrainUVOrigin (material stack Task 5)
             #if !MC_BIOME_WEIGHTS_PER_PIXEL
                 float4 bw0        : TEXCOORD3;  // biome weights 0..3 (per-vertex variant)
                 float4 bw1        : TEXCOORD4;  // biome weights 4..7
@@ -289,6 +285,9 @@ Shader "MarchingCubes/Sand Terrain"
                 o.normalWS = TransformObjectToWorldNormal(v.normalOS);
                 o.fogFactor = ComputeFogFactor(o.positionCS.z);
                 o.vcol = (half4)v.color;
+                // relative to the texture origin, translation difference first so
+                // planet-scale magnitudes cancel before the local offset is added
+                o.uvPos = mul((float3x3)UNITY_MATRIX_M, v.positionOS.xyz) + (UNITY_MATRIX_M._m03_m13_m23 - _TerrainUVOrigin.xyz);
             #if !MC_BIOME_WEIGHTS_PER_PIXEL
                 float vw[MC_MAX_BIOMES]; int vn;
                 MC_BiomeShadeWeights(o.positionWS, vw, vn);
@@ -306,13 +305,23 @@ Shader "MarchingCubes/Sand Terrain"
                 // --- triplanar sampling (mesh has no UVs) ---
                 float3 w = abs(n);
                 w /= max(w.x + w.y + w.z, 1e-4);
+                // sharpened weights for every non-sand style (material stack
+                // S2): pow 4 narrows the 45-degree band where two projections
+                // ghost over each other. Sand keeps the linear w (golden-pinned).
+                float3 wS = pow(abs(n), 4.0);
+                wS /= max(dot(wS, 1.0), 1e-4);
+                float camDist = distance(_WorldSpaceCameraPos, i.positionWS);
+                // origin-relative triplanar frame (material stack Task 5): uvs
+                // stay precise far from the world origin. Sand: xy plain, zw
+                // detile, each plus the origin's frac computed in double on the CPU.
+                MC_TriFrame frame = MC_MakeTriFrame(i.uvPos, n, camDist);
                 float invS = 1.0 / max(_TexScale, 0.01);
-                float2 uvX = i.positionWS.zy * invS;
-                float2 uvY = i.positionWS.xz * invS;
-                float2 uvZ = i.positionWS.xy * invS;
-                half mX = DetileMask(uvX);
-                half mY = DetileMask(uvY);
-                half mZ = DetileMask(uvZ);
+                float4 uvX = float4(MC_OriginUV(frame, 0, invS, _TerrainSandOriginUV[0].xy), MC_OriginDetileUV(frame, 0, invS, _TerrainSandOriginUV[0].zw));
+                float4 uvY = float4(MC_OriginUV(frame, 1, invS, _TerrainSandOriginUV[1].xy), MC_OriginDetileUV(frame, 1, invS, _TerrainSandOriginUV[1].zw));
+                float4 uvZ = float4(MC_OriginUV(frame, 2, invS, _TerrainSandOriginUV[2].xy), MC_OriginDetileUV(frame, 2, invS, _TerrainSandOriginUV[2].zw));
+                half mX = DetileMask(i.positionWS.zy * invS);   // absolute: the mask noise is not periodic
+                half mY = DetileMask(i.positionWS.xz * invS);
+                half mZ = DetileMask(i.positionWS.xy * invS);
 
                 // "up" for slope tinting / sediment banding: radial from
                 // _PlanetCenter when in planet mode, otherwise plain world Y.
@@ -345,6 +354,10 @@ Shader "MarchingCubes/Sand Terrain"
             #endif
 
                 half3 texAlb = SandDetailAlbedo(uvX, uvY, uvZ, mX, mY, mZ, w);
+                MC_Climate clim = MC_ClimateAt(i.positionWS, up, localHeight, bw, biomeCount);
+                MC_SurfaceProps surf = MC_SurfaceInit();   // consumed by the lighting from Task 7
+                half ridge = (half)i.vcol.r;   // erosion ridge signal, -1 crease .. +1 ridge (Task 8/9)
+                half vao = i.vcol.a;           // baked AO, for the moss cover
 
                 half3 albedo = 0;
                 half3 emissive = 0;
@@ -365,16 +378,20 @@ Shader "MarchingCubes/Sand Terrain"
                         half3 flatCol = (half3)_BiomeShadeFlat[b].rgb;
                         half3 steepCol = (half3)_BiomeShadeSteep[b].rgb;
                         float4 lines = _BiomeShadeLines[b];
-                        EVALUATE_STYLE(style, flatCol, steepCol, lines, chw)
+                        EVALUATE_STYLE(style, flatCol, steepCol, lines, chw, b)
                         if (style == 0) sandy += chw;
                     }
                 }
                 sandy = saturate(sandy);
+                WaterApplyCaustics(i.positionWS, n, albedo);   // underwater caustics; no-op without water
 
                 tnX = half3(tnX.xy + (half2)n.zy, abs(tnX.z) * (half)n.x);
                 tnY = half3(tnY.xy + (half2)n.xz, abs(tnY.z) * (half)n.y);
                 tnZ = half3(tnZ.xy + (half2)n.xy, abs(tnZ.z) * (half)n.z);
-                float3 nDetail = normalize(tnX.zyx * w.x + tnY.xzy * w.y + tnZ.xyz * w.z);
+                // sand normals combine with the linear weights, everything else
+                // with the sharpened ones its modules sampled with
+                float3 wN = lerp(w, wS, 1.0 - (float)sandy);
+                float3 nDetail = normalize(tnX.zyx * wN.x + tnY.xzy * wN.y + tnZ.xyz * wN.z);
 
                 // large-scale brightness variation to break texture tiling
                 float tv = VNoise(i.positionWS.xz / max(_TintScale, 0.5));
@@ -386,17 +403,21 @@ Shader "MarchingCubes/Sand Terrain"
                 // lighting with the detail normal: main light + shadows + SH
                 float4 shadowCoord = TransformWorldToShadowCoord(i.positionWS);
                 Light mainLight = GetMainLight(shadowCoord);
-                half ndotl = saturate(dot(nDetail, mainLight.direction));
-                // soften the terminator a touch: sand scatters light
-                ndotl = ndotl * 0.85h + 0.15h * sqrt(ndotl);
+                mainLight.color *= MC_CaveSun(MC_CaveSkyV(i.vcol.g));   // caves: dark underground (CaveLight.hlsl)
+                // diffuse by surface (material stack Task 7): the sand wrap that
+                // softens the terminator, a wider wrap for snow and ice with a blue
+                // shadow-side scatter (both zero-cost identities on pure desert)
+                half ndotl = MC_TerrainDiffuse(nDetail, mainLight.direction, surf);
                 half3 lighting = mainLight.color * (mainLight.shadowAttenuation * ndotl);
+                lighting += mainLight.color * (mainLight.shadowAttenuation * MC_TerrainScatter(nDetail, mainLight.direction, surf));
+                float nVariance = MC_NormalVariance(nDetail);   // specular AA, top level (derivatives)
 
                 // desert shadows stay WARM: sand bounces orange light into
                 // them, so pull the (usually blue-ish sky) ambient toward a
-                // warm tint of the same brightness
-                half3 ambient = SampleSH(nDetail);
-                half ambLum = dot(ambient, half3(0.299h, 0.587h, 0.114h));
-                ambient = lerp(ambient, ambLum * half3(1.30h, 0.80h, 0.52h), _ShadowWarmth);
+                // warm tint of the same brightness -- by how warm the surface
+                // is (its layers' `warm`); snow and ice get a cool tint. The
+                // caves scale the sky ambient first (CaveLight.hlsl).
+                half3 ambient = MC_TerrainAmbient(SampleSH(nDetail) * MC_CaveAmbient(MC_CaveSkyV(i.vcol.g)), surf, _ShadowWarmth);
 
                 // baked vertex AO: darkens crevices, strata seams, overhang
                 // undersides (the raymarchers' curvature/occlusion analog)
@@ -404,7 +425,9 @@ Shader "MarchingCubes/Sand Terrain"
                 ambient *= occ;
                 lighting *= lerp(1.0h, occ, 0.35h);
 
-                half3 color = albedo * (lighting + ambient) + emissive;
+                // caves: the frost cracks' glow is lit ice (sky light through it): none underground (it lit whole halls
+                // under a frost surface blue)
+                half3 color = albedo * (lighting + ambient + MC_CaveLamps(i.positionWS, nDetail, i.positionCS)) + emissive * MC_CaveSkyV(i.vcol.g);
 
                 // grazing-angle sheen: quartz grains scatter toward the eye at
                 // low view angles (bright rims on lit crests)
@@ -414,23 +437,47 @@ Shader "MarchingCubes/Sand Terrain"
                 color += _SheenColor.rgb * mainLight.color *
                          (fres * _SheenStrength * sandy * (0.25h + 0.75h * sunlit));
 
-                // sparse sparkle glints near the sun's mirror direction
+                // per-layer GGX specular (Task 7): ice, snow, wet ground; zero on
+                // sand. Wet = under or just above a water body.
+                half wet = _WaterCount > 0.5 ? (half)WaterWetness(i.positionWS) : 0.0h;
+                color += MC_TerrainSpecular(nDetail, V, mainLight, surf, wet, nVariance) * lerp(1.0h, occ, 0.35h);
+
+                // sparse sparkle glints near the sun's mirror direction.
+                // TAA-stable (2026-12-18, T3): with TAA on the view cameras, a
+                // glint smaller than a pixel lands on a different grain each
+                // jittered frame and is averaged away (the "lost" glitter). So a
+                // glint cell spans at least ~2.5 pixels: the jitter keeps hitting
+                // the same grain and TAA accumulates it. Two power-of-two cell
+                // sizes, blended by the fractional level, so nothing pops; up
+                // close (cells already > 2.5 px) it is exactly the old 41/m glitter.
                 if (_GlitterStrength > 0.001h)
                 {
-                    float camDist = distance(_WorldSpaceCameraPos, i.positionWS);
                     half gFade = (half)saturate(1.0 - camDist / 45.0);
                     if (gFade > 0.001h)
                     {
-                        float3 c3 = floor(i.positionWS * 41.0);
-                        half gMask = (half)step(0.88, Hash21(c3.xz + c3.y * 0.731));
-                        float3 jitter = float3(Hash21(c3.xy + 3.1), Hash21(c3.yz + 7.7), Hash21(c3.zx + 9.3)) - 0.5;
-                        float3 gN = normalize(nDetail + jitter * 1.1);
-                        half glint = pow(saturate(dot(reflect(-mainLight.direction, gN), V)), 48.0h);
-                        color += mainLight.color * (glint * gMask * gFade * _GlitterStrength * sandy * mainLight.shadowAttenuation);
+                        float lv = _MC_GlitterReference > 0.5 ? 0.0 : max(0.0, log2(max(MC_Footprint(frame), 1e-6) * 2.5 * 41.0));
+                        float l0 = floor(lv);
+                        half glintSum = 0.0h;
+                        [loop] for (int gl = 0; gl < 2; gl++)
+                        {
+                            half lw = gl == 0 ? (half)(1.0 - (lv - l0)) : (half)(lv - l0);
+                            if (lw <= 0.001h) continue;
+                            float level = l0 + gl;
+                            float freq = 41.0 / exp2(level);
+                            // origin-relative cells plus the origin's whole cells (an
+                            // exact integer: 8192 m x 41 / 2^level), precise on planets
+                            float3 c3 = floor(frame.rel * freq) + round(_TerrainUVOrigin.xyz * freq);
+                            float2 lo = level * float2(17.3, 5.9);
+                            half gMask = (half)step(0.88, Hash21(c3.xz + c3.y * 0.731 + lo));
+                            float3 jitter = float3(Hash21(c3.xy + 3.1 + lo), Hash21(c3.yz + 7.7 + lo), Hash21(c3.zx + 9.3 + lo)) - 0.5;
+                            float3 gN = normalize(nDetail + jitter * 1.1);
+                            glintSum += pow(saturate(dot(reflect(-mainLight.direction, gN), V)), 48.0h) * gMask * lw;
+                        }
+                        color += mainLight.color * (glintSum * gFade * _GlitterStrength * saturate(sandy + surf.glint) * mainLight.shadowAttenuation);
                     }
                 }
 
-                color = MixFog(color, i.fogFactor);
+                color = MC_CaveFog(color, i.fogFactor, MC_CaveSkyV(i.vcol.g));
                 return half4(color, 1);
             }
             ENDHLSL
@@ -509,6 +556,42 @@ Shader "MarchingCubes/Sand Terrain"
             }
 
             half4 DepthFrag(Varyings i) : SV_Target { return 0; }
+            ENDHLSL
+        }
+
+        // SSAO runs from depth + normals, so URP fills _CameraDepthTexture from this pass, not DepthOnly:
+        // without it the terrain is absent from the depth texture (see DepthNormalsOut.hlsl).
+        Pass
+        {
+            Name "DepthNormals"
+            Tags { "LightMode" = "DepthNormals" }
+            Cull Off
+            ZWrite On
+
+            HLSLPROGRAM
+            #pragma vertex DepthNormalsVert
+            #pragma fragment DepthNormalsFrag
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "DepthNormalsOut.hlsl"
+
+            struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; };
+            struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; };
+
+            Varyings DepthNormalsVert(Attributes v)
+            {
+                Varyings o;
+                o.positionCS = TransformObjectToHClip(v.positionOS.xyz);
+                o.normalWS = TransformObjectToWorldNormal(v.normalOS);
+                return o;
+            }
+
+            half4 DepthNormalsFrag(Varyings i, FRONT_FACE_TYPE face : FRONT_FACE_SEMANTIC) : SV_Target
+            {
+                float3 n = IS_FRONT_VFACE(face, i.normalWS, -i.normalWS);
+                return MC_DepthNormalsOut(n);
+            }
             ENDHLSL
         }
     }

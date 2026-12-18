@@ -241,7 +241,7 @@ public class MCChunkManager : MonoBehaviour
     // Extent must be even and >= 6 for the box math (margins + even alignment).
     int Extent => Mathf.Max(6, (worldConfig ? worldConfig.chunksPerLevel : 6) & ~1);
 
-    float ChunkWorldSize => CellsPerChunk.x * CellSize;
+    public float ChunkWorldSize => CellsPerChunk.x * CellSize;   // LOD0 chunk edge in metres (also the tile-grid debug view)
     float LevelChunkSize(int k) => ChunkWorldSize * (1 << k);
 
     int WorkerCount => Mathf.Clamp(workerThreads > 0 ? workerThreads : SystemInfo.processorCount - 2, 1, 8);
@@ -335,6 +335,7 @@ public class MCChunkManager : MonoBehaviour
     void OnDisable()
     {
         TerrainTuning.Changed -= OnTerrainTuningChanged;
+        _gpuSampler?.StopBackgroundWork(); // the cave atlas worker; see CaveGpuAtlas.StopWorker
         if (Instance == this) Instance = null;
     }
 
@@ -362,6 +363,10 @@ public class MCChunkManager : MonoBehaviour
     // Batcher can now put them in one batch.
     Material _runtimeMaterial;
     Material _runtimeMaterialSource; // what _runtimeMaterial was copied from, so a changed source is detected
+
+    // The material the chunks render with: the runtime copy, else its source (read-only; caves' CaveDripstones
+    // draws its baked dripstone/rock meshes with it so they colour-match the terrain).
+    public Material TerrainMaterial => _runtimeMaterial != null ? _runtimeMaterial : SourceTerrainMaterial;
 
     // The material a chunk should render with if we cannot make a runtime
     // copy: the BiomeWorld choice, else whatever the prefab itself carries.
@@ -528,7 +533,7 @@ public class MCChunkManager : MonoBehaviour
             var b = world != null && i < n ? world.biomes[i] : null;
             bias[i] = b != null ? b.bias : -10f; // same "unassigned" bias the CPU softmax uses
             if (b == null) { a[i] = new Vector4(0f, 1f, 0f, 0f); continue; }
-            a[i] = new Vector4((float)b.surfaceStyle, Mathf.Max(0.01f, b.blendSharpness), b.hardness, 0f);
+            a[i] = new Vector4((float)b.surfaceStyle, Mathf.Max(0.01f, b.blendSharpness), b.hardness, (float)b.rockCover);
             flat[i] = ShadingColor(b.colorFlat);
             steep[i] = ShadingColor(b.colorSteep);
             switch (b.surfaceStyle)
@@ -569,10 +574,17 @@ public class MCChunkManager : MonoBehaviour
         }
         Shader.SetGlobalVector("_BiomeSelBias0", new Vector4(bias[0], bias[1], bias[2], bias[3]));
         Shader.SetGlobalVector("_BiomeSelBias1", new Vector4(bias[4], bias[5], bias[6], bias[7]));
+        // Lab tiles: flat worlds only (planets keep sphere selection), count 0 = off.
+        Vector4 tiles = Vector4.zero, tiles0 = new Vector4(-1f, -1f, -1f, -1f), tiles1 = tiles0;
+        if (world != null && planet == null) world.GetLabTileVectors(out tiles, out tiles0, out tiles1);
+        Shader.SetGlobalVector("_BiomeSelTiles", tiles);
+        Shader.SetGlobalVector("_BiomeSelTiles0", tiles0);
+        Shader.SetGlobalVector("_BiomeSelTiles1", tiles1);
         Shader.SetGlobalVectorArray("_BiomeShadeA", a);
         Shader.SetGlobalVectorArray("_BiomeShadeFlat", flat);
         Shader.SetGlobalVectorArray("_BiomeShadeSteep", steep);
         Shader.SetGlobalVectorArray("_BiomeShadeLines", lines);
+        TerrainMaterialStack.Publish(world, planet);
     }
 
     // An sRGB-authored Color as the linear value a shader should shade with,
@@ -735,6 +747,7 @@ public class MCChunkManager : MonoBehaviour
     void Update()
     {
         if (!target) return;
+        TerrainMaterialStack.UpdateUVOrigin(target.position); // globe-precision texture coordinates
 
         if (_pendingRefresh) ApplyPendingRefresh();
 
@@ -744,6 +757,7 @@ public class MCChunkManager : MonoBehaviour
             Level0BoxChanged?.Invoke();
         }
 
+        PrefetchCaveMouths();
         ApplyCompletedBuilds();
         PumpColliderBakes();
         DispatchBuilds();
@@ -759,6 +773,26 @@ public class MCChunkManager : MonoBehaviour
             _modSystem.maxDepth = modMaxDepth;
             _modSystem.Flush(Time.time);
         }
+    }
+
+    // Caves (Task 5 fix): cliff mouths are found by a search on the uncarved
+    // ground (~1300 samples each). Queue the ones round the viewer for the
+    // network's background thread whenever the viewer enters a new cave
+    // cell, so the main thread's own samples (colliders, probes) find them
+    // built. Hashing only when nothing is missing.
+    Vector3Int _caveViewerCell = new Vector3Int(int.MinValue, 0, 0);
+    CaveNetwork _caveNet;
+
+    void PrefetchCaveMouths()
+    {
+        var net = BaseField is BiomeDensityField bf ? bf.CaveNetworkOrNull()
+                : BaseField is PlanetField pf ? pf.CaveNetworkOrNull() : null;
+        if (net == null) return;
+        if (net != _caveNet) { _caveNet = net; _caveViewerCell = new Vector3Int(int.MinValue, 0, 0); }   // a replaced network starts unprefetched
+        Vector3 p = target.position;
+        var cell = Vector3Int.FloorToInt(p / net.CellSize);
+        if (cell == _caveViewerCell) return;
+        if (net.PrefetchMouths(p, 2)) _caveViewerCell = cell;   // retried each frame until all are resolved
     }
 
     // Convenience wrapper; prefer Modifications.StampSphere/StampLine directly.
@@ -1508,6 +1542,10 @@ public class MCChunkManager : MonoBehaviour
         if (_gpuPending.Count == 0) return;
         if (_gpuInFlightBatches.Count >= kMaxConcurrentGpuBatches) return;
 
+        // Caves: stay queued until the atlas worker has built every cave key
+        // this batch can sample (dispatching without them would mesh no caves).
+        if (!GpuCavesReady(_gpuPending, null)) return;
+
         var batch = new GpuBatch { generation = _gpuGeneration };
         var requests = new List<TerrainGpuSampler.Request>();
 
@@ -1582,6 +1620,9 @@ public class MCChunkManager : MonoBehaviour
 
         int take = GatherHomogeneous(_gpuMeshPending, 0, _batchIdxScratch, out bool needsReadback);
         if (take == 0) return;
+        // Caves: the gathered jobs stay in _gpuMeshPending until their cave
+        // keys are built (see GpuCavesReady).
+        if (!GpuCavesReady(_gpuMeshPending, _batchIdxScratch)) return;
         var batch = new GpuMeshBatch { generation = _gpuGeneration };
         _meshJobsScratch.Clear();
         for (int i = 0; i < take; i++)
@@ -1979,6 +2020,27 @@ public class MCChunkManager : MonoBehaviour
         for (int i = from; i < src.Count && into.Count < TerrainGpuMesher.MaxChunksPerBatch; i++)
             if (NeedsReadback(src[i]) == needsReadback) into.Add(i);
         return into.Count;
+    }
+
+    // Caves (Task 4): true once the GPU cave atlas holds every key the jobs'
+    // grids can sample. The keys are built on the atlas's worker thread (about
+    // 1 ms each), so the first batch in a new area waits a frame or two
+    // instead of costing main-thread time; it must not dispatch without its
+    // caves. Never blocks. idx: the gathered subset of src, or null for all.
+    bool GpuCavesReady(List<InFlight> src, List<int> idx)
+    {
+        if (_gpuSampler == null || !_gpuSampler.HasCaves) return true;
+        _gpuSampler.BeginCaveRegion();
+        int n = idx != null ? idx.Count : src.Count;
+        for (int i = 0; i < n; i++)
+        {
+            var f = src[idx != null ? idx[i] : i];
+            if (!_boxesValid || !IsDesired(f.key)) continue; // dropped at dispatch anyway
+            ChunkMesher.PlanGridRequests(f.job, _planScratch);
+            foreach (var pr in _planScratch)
+                _gpuSampler.AddCaveGrid(pr.origin, pr.step, pr.countX, pr.countY, pr.countZ);
+        }
+        return !_gpuSampler.CaveRegionPending();
     }
 
     // Back to front, so the indices still to be removed stay valid.

@@ -37,6 +37,7 @@ namespace TerrainGen.Tests
         {
             Applies(CreatureKitAssets.Validate);
             Assert.IsNull(CreatureKitAssets.LoadAsset(name).Validate(), name);   // a kit asset: compose errors included
+            Assert.IsNull(CreatureKit.MaterialSlots.For(sp).Problem, name);       // its part kinds fit the material table
         }
 
         // 2. The asset's script is CreatureSpecies and every serialized key is a field (a renamed or misspelt
@@ -109,6 +110,31 @@ namespace TerrainGen.Tests
 
         // 11. Perf: timing, in CreatureKitPerfTests (TerrainGen.Tests.Perf).
 
+        // 13. Pose sweep: the mesh skinned through every phase the species has (its own brain and modules: wing-walk,
+        // launch, beats, glide, stoop, flare, touchdown; burrow; tuck; display ...): no triangle inverts, no normal
+        // flips or pinches, no spine kink; every required phase reached (CreatureKitPoseSweep.cs).
+        [Test] public void PoseSweep()
+        {
+            Applies(CreatureKitAssets.PoseSweep);
+            KitPoseSweep.Result r = KitPoseSweep.Run(sp, sp.scale, 1);
+            TestContext.Out.WriteLine($"{name}: {r.Samples} samples over {r.Seconds:F0} s; phases seen: {(r.Seen.Count > 0 ? string.Join(", ", r.Seen) : "walk only")}");
+            TestContext.Out.Write(r.Table());
+            Assert.IsNull(r.Problem, name);
+        }
+
+        // 14. Group: a species the lab keeps as a group (roster count > 1), spawned as the lab spawns it with its own
+        // brains, three minutes: no two members' bodies (capsules fitted to the real mesh, per bone) ever touch while in
+        // sight (CreatureKitGroupCheck.cs).
+        [Test] public void Group()
+        {
+            Applies(CreatureKitAssets.Group);
+            int count = KitGroupCheck.RosterCount(name, out int k);
+            if (count < 2) Assert.Ignore($"not a group in the lab (roster count {count})");
+            KitGroupCheck.Result r = KitGroupCheck.Run(sp, count, k);
+            TestContext.Out.WriteLine($"{name}: {count} members, {r.Samples} samples over {r.Seconds:F0} s; closest {r.Closest:F3} m ({r.ClosestAt})");
+            Assert.IsNull(r.Problem, name);
+        }
+
         // 12. The lab can house it: a habitat from its data and an enclosure (or aviary) it fits.
         [Test] public void Lab()
         {
@@ -150,6 +176,68 @@ namespace TerrainGen.Tests
             int allocs = KitChecks.TickAllocs(Monitor(), true);
             TestContext.Out.WriteLine("RED: an allocating tick counted " + allocs);
             Assert.Greater(allocs, 0, "an allocating tick counted 0: the GC check would be vacuous");
+        }
+
+        // The pose sweep bites where MaxBend (one walking circle) cannot: the body mirrored (turned inside out) only
+        // while the manta glides - its sweep is clean otherwise - must be reported with its phase and a part.
+        [Test] public void Red_PoseSweep_InsideOutInGlide_Fails()
+        {
+            CreatureSpecies sp = CreatureKitAssets.Load("SkyManta");
+            Assert.IsNull(KitPoseSweep.Run(sp, sp.scale, 1, 40f).Problem, "control: the manta's sweep is clean");
+            var mirror = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(1f, 1f, -1f));
+            int mirrored = 0;
+            KitPoseSweep.Result r = KitPoseSweep.Run(sp, sp.scale, 1, 40f, true, (sim, label, bones) =>
+            {
+                if (!label.Contains("soar=glide")) return;
+                for (int b = 0; b < bones.Length; b++) bones[b] = bones[b] * mirror;
+                mirrored++;
+            });
+            TestContext.Out.WriteLine($"RED ({mirrored} frames mirrored): " + r.Problem);
+            Assert.Greater(mirrored, 0, "the manta glided in 40 s");
+            Assert.IsNotNull(r.Problem, "a body turned inside out in the glide passed the sweep");
+            StringAssert.Contains("soar=glide", r.Problem);
+            StringAssert.Contains(" of ", r.Problem);
+        }
+
+        // Too short a run never reaches the landing: the coverage rule reports it instead of passing vacuously.
+        [Test] public void Red_PoseSweep_ShortRun_MissesPhases()
+        {
+            CreatureSpecies sp = CreatureKitAssets.Load("Hexadrake");
+            KitPoseSweep.Result r = KitPoseSweep.Run(sp, sp.scale, 1, 5f);
+            TestContext.Out.WriteLine("RED: " + r.Problem);
+            Assert.IsNotNull(r.Problem);
+            Assert.IsTrue(r.Missing.Contains("flight=touchdown"), "missing: " + string.Join(", ", r.Missing));
+        }
+
+        // The drawn-feet gait rule bites: BendyLegSystem's planted tips unpinned (the flex applied on the ground) slide.
+        [Test] public void Red_Gait_DrawnTipUnpinned_Fails()
+        {
+            CreatureSpecies sp = CreatureKitAssets.Load("GolfballStrider");
+            Assert.IsNull(KitChecks.DrawnFeetProblem(sp, out _, out _), "control: the pinned strider passes");
+            CreatureKit.BendyLegSystem.UnpinForTest = true;
+            try
+            {
+                string p = KitChecks.DrawnFeetProblem(sp, out float drift, out _);
+                TestContext.Out.WriteLine("RED: " + p);
+                Assert.IsNotNull(p, $"unpinned drawn tips passed (drift {drift * 100f:F2} %)");
+            }
+            finally { CreatureKit.BendyLegSystem.UnpinForTest = false; }
+        }
+
+        // The group check bites: five crabs all steered at the same point pile into each other.
+        [Test] public void Red_Group_AllToTheCentre_Touch()
+        {
+            CreatureSpecies sp = CreatureKitAssets.Load("RockCrab");
+            KitGroupCheck.Result r = KitGroupCheck.Run(sp, 5, 0, 30f, true, (sim, area, seed) => new PointBrain(area.center));
+            TestContext.Out.WriteLine("RED: " + r.Problem);
+            Assert.IsNotNull(r.Problem, "five crabs walking into one point never touched");
+        }
+
+        sealed class PointBrain : ICreatureBrain
+        {
+            readonly Vector3 p;
+            public PointBrain(Vector3 p) { this.p = p; }
+            public Vector3 Target(CreatureSim sim, float dt) => p;
         }
 
         // A mesh index past the layout must be reported.
@@ -202,16 +290,24 @@ namespace TerrainGen.Tests
 
         internal static string LayoutProblem(CreatureSpecies sp)
         {
-            int bones = CreatureKitAssets.RendererBones(sp);
-            Mesh mesh = CreatureKitAssets.BuildMesh(sp);
+            // a skeleton-only species (SkeletonOnly: no skin until step 3) has no mesh: the bone layout alone is checked
+            bool skinned = !sp.skeletonOnly;
+            int bones = 0;
             var uv2 = new List<Vector4>(); var uv3 = new List<Vector4>();
-            mesh.GetUVs(2, uv2);
-            if (sp.bodyPlan == CreatureBodyPlan.Cephalopod) mesh.GetUVs(3, uv3);
-            int verts = mesh.vertexCount;
-            Object.DestroyImmediate(mesh);
-            if (uv2.Count != verts) return $"uv2 (skin) has {uv2.Count} entries for {verts} vertices";
-            string skin = SkinIndexProblem(sp, uv2, sp.bodyPlan == CreatureBodyPlan.Cephalopod ? uv3 : null, bones);
-            if (skin != null) return skin;
+            if (skinned)
+            {
+                bones = CreatureKitAssets.RendererBones(sp);
+                Mesh mesh = CreatureKitAssets.BuildMesh(sp);
+                mesh.GetUVs(2, uv2);
+                // four-bone meshes: the octopus and an ImplicitSkin (its uv3 = bone2, bone3, w2, w3)
+                bool four = sp.bodyPlan == CreatureBodyPlan.Cephalopod || CreatureKit.ImplicitSkin.Of(sp.Compiled.Runtime) != null;
+                if (four) mesh.GetUVs(3, uv3);
+                int verts = mesh.vertexCount;
+                Object.DestroyImmediate(mesh);
+                if (uv2.Count != verts) return $"uv2 (skin) has {uv2.Count} entries for {verts} vertices";
+                string skin = SkinIndexProblem(sp, uv2, four ? uv3 : null, bones);
+                if (skin != null) return skin;
+            }
             if (sp.bodyPlan == CreatureBodyPlan.Cephalopod) return null;   // own layout (OctopusBody); registry in T1.2
 
             int n = sp.JointCount, next = n;
@@ -223,24 +319,63 @@ namespace TerrainGen.Tests
             for (int w = 0; w < sp.WingCount; w++)
             {
                 if (sp.WingBone(w, 0) != next) return $"wing {w} starts at bone {sp.WingBone(w, 0)}, expected {next}";
-                next += WingBoneLayout.BonesPerWing;
+                next += WingBlock(sp, w);
             }
             if (sp.EyeBone(0) != next || sp.EyeBone(1) != next + 1) return $"eyes at bones {sp.EyeBone(0)}, {sp.EyeBone(1)}, expected {next}, {next + 1}";
-            if (sp.BoneCount != next + 2) return $"BoneCount {sp.BoneCount} != spine + legs + wings + eyes = {next + 2}";
+            next += 2;
+            for (int a = 0; a < sp.AntennaCount; a++)
+            {
+                if (sp.AntennaBone(a, 0) != next) return $"antenna {a} starts at bone {sp.AntennaBone(a, 0)}, expected {next}";
+                next += sp.antennae[a].Segments;
+            }
+            // kit-only parts with bones (no legacy field: Flapper, ...) follow, contiguous, in layout order
+            int legacyEnd = next;
+            foreach (CreatureKit.BoneRange r in sp.Layout.Ranges)
+            {
+                if (r.Start < legacyEnd) continue;
+                if (r.Start != next) return $"part {r.Id} starts at bone {r.Start}, expected {next} (contiguous after the legacy blocks)";
+                next += r.Count;
+            }
+            if (sp.BoneCount != next) return $"BoneCount {sp.BoneCount} != spine + legs + wings + eyes + antennae + kit parts = {next}";
             int bind = CreatureRestPose.BindPoses(sp).Length;
             if (bind != sp.BoneCount) return $"{bind} bind poses for {sp.BoneCount} bones";
+            if (!skinned) return null;
 
             // which bones carry skin: every spine joint, every leg bone, every wing bone, the eyes when they exist
             var used = new bool[bones];
             foreach (Vector4 s in uv2) { if (s.z > 0f) used[(int)s.x] = true; if (s.w > 0f) used[(int)s.y] = true; }
+            // an ImplicitSkin's four-bone pair (uv3 = bone2, bone3, w2, w3) carries skin too, and the bones the skin's design
+            // leaves bare are not asked for (SkinBareBones: a DigitWing's flight block, its arm's foot bone)
+            bool[] exempt = null;
+            if (CreatureKit.ImplicitSkin.Of(sp.Compiled.Runtime) != null)
+            {
+                foreach (Vector4 e in uv3) { if (e.z > 0f) used[(int)e.x] = true; if (e.w > 0f) used[(int)e.y] = true; }
+                exempt = SkinBareBones(sp, bones);
+                for (int i = 0; i < bones; i++) if (exempt[i]) used[i] = true;
+            }
+            // and the bones a placeholder skin leaves bare by design (PlaceholderBareBones: a FingerWing's flight block, toes
+            // DrakeLeg's foot draws)
+            bool[] placeholder = PlaceholderBareBones(sp, bones);
+            for (int i = 0; i < bones; i++) if (placeholder[i]) used[i] = true;
             var bare = new List<string>();
             for (int i = 0; i < n; i++) if (!used[i]) bare.Add("spine " + i);
             for (int l = 0; l < (sp.legs != null ? sp.legs.Length : 0); l++)
                 for (int k = 0; k < sp.legs[l].SegmentCount; k++) if (!used[sp.LegBone(l, k)]) bare.Add($"leg {l} bone {k}");
             for (int w = 0; w < sp.WingCount; w++)
-                for (int k = 0; k < WingBoneLayout.BonesPerWing; k++) if (!used[sp.WingBone(w, k)]) bare.Add($"wing {w} bone {k}");
+                for (int k = 0; k < WingBlock(sp, w); k++) if (!used[sp.WingBone(w, k)]) bare.Add($"wing {w} bone {k}");
             if (sp.eyeRadius > 0f) for (int e = 0; e < 2; e++) if (!used[sp.EyeBone(e)]) bare.Add("eye " + e);
+            foreach (CreatureKit.BoneRange r in sp.Layout.Ranges)
+                if (r.Start >= legacyEnd) for (int k = 0; k < r.Count; k++) if (!used[r.Start + k]) bare.Add($"{r.Id} bone {k}");
             return bare.Count > 0 ? "bones with no skinned vertex: " + string.Join(", ", bare) : null;
+        }
+
+        // A wing's block: the flight's bones (WingBoneLayout.Bones) plus a wing type's own after them (PteroWing's
+        // phalanges), as the layout gave the wing part; a legacy species' wings have exactly the flight's.
+        static int WingBlock(CreatureSpecies sp, int w)
+        {
+            int start = sp.WingBone(w, 0);
+            foreach (CreatureKit.BoneRange r in sp.Layout.Ranges) if (r.Start == start && r.Count > 0) return Mathf.Max(r.Count, WingBoneLayout.Bones(sp.wings[w]));
+            return WingBoneLayout.Bones(sp.wings[w]);
         }
 
         // Skin indices within [0, bones) wherever their weight is non-zero (uv3: the octopus's extra influences).
@@ -260,6 +395,64 @@ namespace TerrainGen.Tests
             return null;
         }
 
+        // The bones an ImplicitSkin species leaves bare by design: a DigitWing's flight block (the legacy flight bones; its
+        // fingers, hand, thumb and claw carry the membrane and the thin meshes), its claw's last bone (the claw is one
+        // keratin cone on the first), the foot bone of the arm it rides (the hand is the DigitWing's own chain), and a
+        // two-ended AttachedChain's first and last bones (their balls sit on the mother joints, inside the body and its masses).
+        static bool[] SkinBareBones(CreatureSpecies sp, int bones)
+        {
+            var o = new bool[bones];
+            IReadOnlyList<CreatureKit.CreaturePart> ps = CreatureKit.KitView.Parts(sp.Compiled.Runtime);
+            int[] ord = CreatureKit.KitView.Ordinals(ps);
+            // (ImplicitSkin.modelMesh) a model's own mesh: its skull rides one head joint whole (the snout's joint carries
+            // none) and its hands have no thumb (the DigitWing's thumb and claw bones carry none)
+            bool model = CreatureKit.ImplicitSkin.DrawsModel(sp.Compiled.Runtime);
+            if (model && bones > 0) o[0] = true;
+            for (int i = 0; i < ps.Count; i++)
+            {
+                int a = sp.Layout.Start(i);
+                if (ps[i] is CreatureKit.DigitWing dw)
+                {
+                    for (int k = 0; k < dw.FlightBones && a + k < bones; k++) o[a + k] = true;
+                    if (dw.ClawSegments > 0) { int c = a + dw.FlightBones + dw.ThumbBone(dw.ThumbSegments + dw.ClawSegments - 1); if (c < bones) o[c] = true; }
+                    if (model) for (int j = 0; j < dw.ThumbSegments + dw.ClawSegments; j++) { int c = a + dw.FlightBones + dw.ThumbBone(j); if (c < bones) o[c] = true; }
+                    for (int k = 0; k < ps.Count; k++)
+                        if (ps[k].id == dw.arm && ord[k] >= 0 && sp.legs[ord[k]].SegmentCount > 2) o[sp.LegBone(ord[k], 2)] = true;
+                }
+                else if (ps[i] is CreatureKit.AttachedChain ch && ch.endJoint >= 0 && a + ch.JointCount - 1 < bones) { o[a] = true; o[a + ch.JointCount - 1] = true; }
+            }
+            return o;
+        }
+
+        // The bones a skin-pipeline placeholder leaves bare by design (no ImplicitSkin needed): a FingerWing's flight block (the
+        // flight's finger, rib and flank-patch bones carry the membrane, which is not drawn yet: its own tubes skin the arm, the
+        // fingers, the club, the heel and the thumb), and DrakeToes without an ImplicitSkin (DrakeLeg's foot draws the toes).
+        static bool[] PlaceholderBareBones(CreatureSpecies sp, int bones)
+        {
+            var o = new bool[bones];
+            IReadOnlyList<CreatureKit.CreaturePart> ps = CreatureKit.KitView.Parts(sp.Compiled.Runtime);
+            bool skin = CreatureKit.ImplicitSkin.Of(sp.Compiled.Runtime) != null;
+            for (int i = 0; i < ps.Count; i++)
+            {
+                // an AttachedChain whose web the body's loft draws (webWrap): its bones carry the crest only where the chain
+                // stands out of the body (a buried joint raises nothing), and none with webWrapFollow 0 (the loft's own skin)
+                if (ps[i] is CreatureKit.AttachedChain wc && wc.web && wc.webWrap)
+                {
+                    int s0 = sp.Layout.Start(i);
+                    for (int k = 0; k < (wc.HasRootBones ? 2 * wc.JointCount : wc.JointCount) && s0 + k < bones; k++) o[s0 + k] = true;
+                    continue;
+                }
+                if (!(ps[i] is CreatureKit.FingerWing) && !(ps[i] is CreatureKit.DrakeToes)) continue;   // (a legacy asset's parts have no layout index)
+                int a = sp.Layout.Start(i);
+                if (ps[i] is CreatureKit.FingerWing fw)
+                    for (int k = 0; k < fw.FlightBones && a + k < bones; k++) o[a + k] = true;
+                else if (ps[i] is CreatureKit.DrakeToes && !skin)
+                    foreach (CreatureKit.BoneRange r in sp.Layout.Ranges)
+                        if (r.Start == a) for (int k = 0; k < r.Count && a + k < bones; k++) o[a + k] = true;
+            }
+            return o;
+        }
+
         static bool InRange(float b, int bones) => b >= 0f && b < bones && b == Mathf.Floor(b);
 
         // ------------------------------------------------------------ 5. max bend
@@ -277,7 +470,7 @@ namespace TerrainGen.Tests
             var sim = Flat(sp, sp.scale);
             float sc = sp.scale, ts = Mathf.Sqrt(sc);
             Vector3 centre = new Vector3(0f, 0f, 0.25f) * sc;
-            float maxBend = 0f; int frames = 0;
+            float maxBend = 0f, maxLimb = 0f; int frames = 0;
             for (int t = 0; t < (int)(300 * ts); t++)
             {
                 float a = t / 60f * 3f / ts;
@@ -287,6 +480,7 @@ namespace TerrainGen.Tests
                     maxBend = Mathf.Max(maxBend, Vector3.Angle(sim.Joints[i - 1] - sim.Joints[i], sim.Joints[i] - sim.Joints[i + 1]));
                 sim.WriteBoneWorld(world, 0);
                 for (int b = 0; b < skin.Length; b++) skin[b] = world[b] * bind[b];
+                for (int b = 1; b < skin.Length; b++) maxLimb = Mathf.Max(maxLimb, Articulation(world, bind, b));
                 for (int i = 0; i < pos.Length; i++)
                 {
                     Vector4 s = uv2[i];
@@ -299,13 +493,31 @@ namespace TerrainGen.Tests
                     Vector3 now = Vector3.Cross(pos[i1] - pos[i0], pos[i2] - pos[i0]);
                     Vector3 want = skin[(int)uv2[i0].x].MultiplyVector(rest);
                     if (!(Vector3.Dot(now, want) > 0f))
-                        return $"t={t}: triangle {k / 3} (part {Mathf.RoundToInt(uv1[i0].x)}, bones {uv2[i0]}) inverted (dot {Vector3.Dot(now, want):E2})";
+                        return $"t={t}: triangle {k / 3} of {KitPoseSweep.BonePart(sp, (int)uv2[i0].x)} (layer {Mathf.RoundToInt(uv1[i0].x)}, bones {uv2[i0]}) inverted (dot {Vector3.Dot(now, want):E2}) " +
+                               $"at {pos[i0]} {pos[i1]} {pos[i2]}";
                 }
                 frames++;
             }
-            TestContext.Out.WriteLine($"{sp.name}: max joint bend {maxBend:F1} deg over {frames} frames");
+            TestContext.Out.WriteLine($"{sp.name}: max joint bend {maxBend:F1} deg, max bone articulation {maxLimb:F1} deg over {frames} frames");
             float bite = CreatureLegTests.BendBite(sp);
-            return maxBend > bite ? null : $"the chain never reached its bend limit ({maxBend:F1} <= {bite:F1} deg): the check does not bite";
+            if (bite > 0f)
+                return maxBend > bite ? null : $"the chain never reached its bend limit ({maxBend:F1} <= {bite:F1} deg): the check does not bite";
+            // Every interior spine joint is rigid (crabs, striders): the spine has no bend limit to reach, and its
+            // bend is float noise (0.0 in Mono, a few hundredths offline). The check then bites on what does move
+            // through the circle - the bones turning against the body (legs, claws, tendrils) - or it fails.
+            TestContext.Out.WriteLine($"{sp.name}: rigid spine - spine bend N/A, inversions checked on the moving bones");
+            return maxLimb > kLimbBite ? null : $"rigid spine and no bone turned more than {kLimbBite:F0} deg against the body ({maxLimb:F1} deg): the check does not bite";
+        }
+
+        // The least articulation (deg, some bone against bone 0, from rest) a rigid-spined species must show in the circle.
+        internal const float kLimbBite = 10f;
+
+        // How far bone b has turned against bone 0 from their rest relation (deg; forward and up axes, scale ignored).
+        static float Articulation(Matrix4x4[] world, Matrix4x4[] bind, int b)
+        {
+            Matrix4x4 now = world[0].inverse * world[b];
+            Matrix4x4 rest = bind[0] * bind[b].inverse;
+            return Mathf.Max(Vector3.Angle(now.GetColumn(2), rest.GetColumn(2)), Vector3.Angle(now.GetColumn(1), rest.GetColumn(1)));
         }
 
         // ------------------------------------------------------------ 6. bounds
@@ -350,15 +562,23 @@ namespace TerrainGen.Tests
         {
             float big = CreatureLab.MaxScale(sp);
             EnclosureArea area = EnclosureArea.For(Vector3.zero, Vector3.up, CreatureLab.EnclosureRadius(sp, big), sp, big);
-            if (sp.CanFly) area.maxHeight = CreatureLab.kAviaryHeight * Mathf.Max(1f, big);
+            // a flyer (legacy wings, or an airborne kit module: KitAirborne.cs) has the aviary's roof
+            if (sp.CanFly || CreatureKit.Airborne.Of(sp) != null) area.maxHeight = AviarySizing.Height(sp, big, CreatureLab.kAviaryHeight);
             return area;
         }
+
+        // The brain the checks drive a species with: the flyer's FlightBrain, an airborne kit flyer's own (its behaviour
+        // modules: BrainFactory - a WanderBrain's ground points mean nothing to it), else the WanderBrain.
+        static ICreatureBrain Brain(CreatureSpecies sp, EnclosureArea area, int seed)
+            => sp.CanFly ? new FlightBrain(area, seed)
+             : CreatureKit.Airborne.Of(sp) != null ? CreatureKit.BrainFactory.Create(sp, area, seed)
+             : (ICreatureBrain)WanderBrain.For(sp, area, seed);
 
         internal static string WanderProblem(CreatureSpecies sp, float sizeScale, int seed, EnclosureArea area, float seconds)
         {
             const float dt = 1f / 30f;
             var sim = new CreatureSim(sp, new FlatGroundProbe(), _ => Vector3.up, area.center, Vector3.forward, sizeScale, seed) { Bounds = area };
-            ICreatureBrain brain = sp.CanFly ? new FlightBrain(area, seed) : (ICreatureBrain)new WanderBrain(area, seed);
+            ICreatureBrain brain = Brain(sp, area, seed);
             float far = 0f, path = 0f, top = 0f;
             Vector3 last = sim.Joints[0];
             for (int t = 0; t < (int)(seconds / dt); t++)
@@ -409,7 +629,8 @@ namespace TerrainGen.Tests
                         if (slide >= 1e-5f * s) return $"weave t={sim.Time:F2}: planted foot {l} slid {slide * 1000f:F3} mm";
                         planted++;
                     }
-                    float reach = (st.foot - st.shoulder).magnitude, max = sp.legs[l].TotalLength * s * 1.001f;
+                    // (LegSpec.hockInReach: the limb reaches the contact through the hock - its metatarsus, AnkleHeight, counts)
+                    float reach = (st.foot - st.shoulder).magnitude, max = (sp.legs[l].TotalLength + (sp.legs[l].hockInReach ? sp.legs[l].AnkleHeight : 0f) + HandInReach(sp, l)) * s * 1.001f;
                     if (reach > max) return $"weave t={sim.Time:F2}: leg {l} reaches {reach:F4} m > its length {max:F4} m";
                     prev[l] = st.foot; prevPlanted[l] = now;
                 }
@@ -440,7 +661,97 @@ namespace TerrainGen.Tests
             TestContext.Out.WriteLine($"{sp.name}: steps per leg {string.Join(", ", steps)}; ticks with a group in the air {airborne}/900, two groups at once {overlap}");
             for (int l = 0; l < n; l++) if (!Feeler(sp, l) && steps[l] < 3) return $"leg {l} stepped {steps[l]} times in 15 s of walking";
             if (overlap > 0) return $"two gait groups in the air at once on {overlap} ticks";
-            return null;
+            return DrawnFeetProblem(sp, out _, out _);
+        }
+
+        // (WingSpec.handInReach: a wing arm's gait limb ends at its held-up wrist, groundHandHeight above the contact)
+        static float HandInReach(CreatureSpecies sp, int l)
+        {
+            for (int w = 0; w < sp.WingCount; w++)
+                if (sp.wings[w] != null && sp.wings[w].leg == l && sp.wings[w].handInReach) return sp.wings[w].groundHandHeight;
+            return 0f;
+        }
+
+        // ------------------------------------------------------------ 8b. gait on the drawn feet
+
+        // How far a planted DRAWN tip may drift from its sim foot over one plant, x the leg's length (kit services
+        // 2026-10-20: a part that re-poses the leg bones after CreatureLegs - BendyLegSystem's flex, a posture - could
+        // slide the foot in the picture while the sim foot stays put; the sim-foot check above never sees it).
+        internal const float kDrawnDrift = 0.01f;
+
+        // The drawn tip of leg l: where the rest sim's foot sits in the leg's last bone (fresh unticked sim, scale 1:
+        // CreatureRestPose), carried by that bone now. Generic over every limb type: no part knowledge.
+        internal static Vector3[] DrawnTipsLocal(CreatureSpecies sp)
+        {
+            var rest = new CreatureSim(sp, new FlatGroundProbe(), _ => Vector3.up, Vector3.zero, Vector3.forward);
+            var bones = new Matrix4x4[sp.BoneCount];
+            rest.WriteBoneWorld(bones, 0);
+            var tips = new Vector3[sp.legs.Length];
+            for (int l = 0; l < tips.Length; l++)
+                tips[l] = bones[sp.LegBone(l, sp.legs[l].SegmentCount - 1)].inverse.MultiplyPoint3x4(rest.Legs[l].foot);
+            return tips;
+        }
+
+        // What stands on the ground for leg l in the picture: a wing-walking arm stands on its thumb claw (WingSpec.
+        // groundWristLift: the hand bone flexes until the claw's tip is on the foot point - CreatureWings.ThumbTip); any
+        // other leg on its last bone's tip (DrawnTipsLocal). A wing arm with a ground hand (WingSpec.groundHandHeight, the
+        // kit's DigitWing.handSegments) stands on the hand's contact - CreatureWings.Contact (ThumbTip without the hand).
+        internal static Vector3 DrawnTip(CreatureSim sim, Matrix4x4[] bones, Vector3[] local, int l)
+        {
+            CreatureSpecies sp = sim.Species;
+            if (sim.Flight != null)
+                for (int w = 0; w < sp.WingCount; w++)
+                    if (sp.wings[w].leg == l && (sp.wings[w].groundWristLift > 0f || sp.wings[w].groundHandHeight > 0f)) return sim.Flight.Wings.Contact(w);
+            return bones[sp.LegBone(l, sp.legs[l].SegmentCount - 1)].MultiplyPoint3x4(local[l]);
+        }
+
+        // The weaving walk again, bones drawn every tick: each planted walking leg's drawn tip keeps its offset from
+        // the planted sim foot (the offset at touch-down; drift < kDrawnDrift x leg length). Returns the largest drift
+        // and offset (x leg length) seen.
+        internal static string DrawnFeetProblem(CreatureSpecies sp, out float maxDrift, out float maxOffset)
+        {
+            maxDrift = 0f; maxOffset = 0f;
+            int n = sp.legs.Length;
+            float s = sp.scale;
+            Vector3[] local = DrawnTipsLocal(sp);
+            var sim = Flat(sp, s);
+            var bones = new Matrix4x4[sp.BoneCount];
+            var off0 = new Vector3[n]; var was = new bool[n];
+            string where = null;
+            int samples = 0;
+            for (int t = 0; t < 900; t++)
+            {
+                sim.Tick(kDt, Weave(sim, t));
+                sim.WriteBoneWorld(bones, 0);
+                bool folded = LegsFolded(sim);
+                for (int l = 0; l < n; l++)
+                {
+                    LegState st = sim.Legs[l];
+                    bool now = !Feeler(sp, l) && Planted(st) && !folded;
+                    if (now)
+                    {
+                        Vector3 tip = DrawnTip(sim, bones, local, l);
+                        Vector3 off = tip - st.foot;
+                        float len = sp.legs[l].TotalLength * s;
+                        if (!was[l]) off0[l] = off;
+                        float drift = (off - off0[l]).magnitude / len;
+                        maxOffset = Mathf.Max(maxOffset, off.magnitude / len);
+                        if (drift > maxDrift) { maxDrift = drift; where = $"leg {l} ({KitPoseSweep.BonePart(sp, sp.LegBone(l, 0))}) t={sim.Time:F2} s, drawn tip {tip} vs foot {st.foot}"; }
+                        samples++;
+                    }
+                    was[l] = now;
+                }
+            }
+            TestContext.Out.WriteLine($"{sp.name}: drawn planted tips: drift max {maxDrift * 100f:F2} % of the leg, offset max {maxOffset * 100f:F2} % ({samples} samples)");
+            if (samples < 1000) return $"only {samples} planted drawn-tip samples: the check does not bite";
+            return maxDrift <= kDrawnDrift ? null : $"a planted foot slides in the picture: its drawn tip drifted {maxDrift * 100f:F2} % of the leg's length from its sim foot ({where})";
+        }
+
+        // A posture that folds the legs off their feet by design (a Tuck's curl): the sim feet wait where they were.
+        static bool LegsFolded(CreatureSim sim)
+        {
+            foreach (CreatureKit.IPartRuntime r in sim.PartRuntimes) if (r is CreatureKit.TuckRuntime t && t.Progress > 0f) return true;
+            return false;
         }
 
         // A foot on the ground: not stepping, or waiting out its lift-off delay (arthropod metachronal wave).
@@ -495,7 +806,7 @@ namespace TerrainGen.Tests
         {
             EnclosureArea area = LabArea(sp);
             var sim = new CreatureSim(sp, new FlatGroundProbe(), _ => Vector3.up, Vector3.zero, Vector3.forward, sp.scale, 1) { Bounds = area };
-            ICreatureBrain brain = sp.CanFly ? new FlightBrain(area, 1) : (ICreatureBrain)new WanderBrain(area, 1);
+            ICreatureBrain brain = Brain(sp, area, 1);
             var bones = new Matrix4x4[sp.BoneCount];
             for (int t = 0; t < 120; t++) { sim.Tick(kDt, brain.Target(sim, kDt)); sim.WriteBoneWorld(bones, 0); }
             return GcAllocs.Count(() =>

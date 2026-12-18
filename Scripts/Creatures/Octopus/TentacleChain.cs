@@ -56,6 +56,12 @@ public sealed class TentacleChain
     public readonly Vector3[] BendTarget;    // per joint j (0..N-2): target direction of segment j in the frame of segment j-1
     public readonly bool[] Pinned;
     public readonly Vector3[] PinPoint, PinNormal;
+    // An eased pin (Pin(..., ease: true)) starts where the particle is and slides to PinGoal at PinEaseSpeed x
+    // sqrt(size) m/s: a pin that teleported its particle onto the surface moved it a size-proportional distance
+    // in one sub-step - a velocity growing with size instead of sqrt(size), so the zips and hauls of a large
+    // octopus jolted it far harder (in body weights) than a small one's.
+    public readonly Vector3[] PinGoal;
+    public const float PinEaseSpeed = 0.8f;
     public readonly int[] PinSource;
 
     public Vector3 Back;                     // virtual particle behind the root
@@ -73,16 +79,47 @@ public sealed class TentacleChain
     // curl, which is defined in the twisted frame, and can keep a toned arm oscillating).
     public Vector3 AxisOrigin, AxisDir;
     public float ExtraDamping;               // absolute velocity damping, 1/s (settling, tests)
+    // A chain with no job holds itself the way the body moves (a muscular tentacle is viscous, not a rope): while it
+    // holds nothing, its velocity relative to the body's motion at each particle (refVel + RefOmega x (x - RefCentre))
+    // is damped at CalmDamping 1/s (at scale 1, Froude-slowed) instead of Spec.Damping. 0 = off. Used by the idle
+    // mouth tentacles (not coupled back to the body); on the arms it fed the swing (a third of the swinging mass).
+    public float CalmDamping;
+    // A passive chain's speed relative to its reference motion (m/s; 0 = off, only the hard kMaxSpeed cap): a coil let
+    // go of springs open at the bend cone within a sub-step, and a planned body's free arm should trail, not whip.
+    public float SpeedCap;
+    public Vector3 RefOmega, RefCentre;      // the body's angular velocity and centre (OctopusBody sets them per sub-step)
     // Tip-led reaching: each free particle is pulled toward its place on the last SetTargetShape's FABRIK
     // chain by this fraction per solver iteration, rising from 0 at the root to 1 x at the tip. 0 = off
     // (the curvature muscle alone). Reaching and striking arms use it: the curvature target holds a shape,
     // the pull carries the tip to the target against gravity.
     public float ShapePull;
+    // How fast the pull's goal may move (m/s at scale 1, x sqrt(size); 0 = it jumps to each new shape at once - a
+    // strike). The goal travels from where the arm is toward its place on the FABRIK chain at this speed, so a new
+    // shape is reached like a reach, never whipped into: pulled straight at a far new place (a feeling arm's aim, a
+    // tuck point, a groom stroke) the tip moved a few percent of the distance per solver pass and hit 30 m/s within
+    // two frames (2026-10-19). Starts at Spec.ReachSpeed.
+    public float PullSpeed;
+    readonly Vector3[] pullAt;
+    bool pullLive;
     bool hasShape;
     // Particles closer to the root than this (in particles) cannot twist: the web holds the arm base.
     // The cap then grows by MaxTwistDeg per particle. 0 = no cap (a free-standing arm).
     public float TwistFreeFrom;
     public float Time => time;
+    // Size-free solver response (Froude similarity: lengths x s, times x sqrt s, masses x s^3). A PBD muscle or
+    // positional pull that corrects a fixed fraction k of its error per iteration acts like a spring whose
+    // stiffness relative to the weight it carries grows with size (the correction is a length, x s, per fixed
+    // sub-step; the weight's sag per sub-step is not): at 4x the muscles were four times too strong for the
+    // weight and the held runs fought each other and their holds. The solver's correction acts like an
+    // exponential relaxation, K = 1 - exp(-x) per sub-step with x proportional to the spring's w^2 h^2 (fitted on
+    // a hanging arm at tone 0.25 / 1 / 1.6: the normalised motion at 4x matches 1x within 3-5 % of the arm's
+    // length; K / s, the linear-spring guess, is right for weak muscles only and leaves toned arms floppy). A
+    // similar size-s arm has w^2 / s, so it corrects 1 - (1 - k)^(1/s) per pass; its velocity damping is
+    // Damping / sqrt s and its segment compliance is / s^2 (spring constants of a similar body grow with s^2).
+    // At scale 1 all three are exact.
+    public float SizeFree(float k) => invSize == 1f || k <= 0f ? k : k >= 1f ? 1f : 1f - MathF.Pow(1f - k, invSize);
+    public int Iterations = 3;               // solver passes per sub-step (OctopusBody sets its own; unused by SizeFree)
+    readonly float invSize;
     // Overload of the most loaded pin: root distance / the arc at maximum stretch (> 1 = the pins cannot all
     // hold: an infeasible pull). OverloadedPin is that pin, or -1. The maximum over the current sub-step's iterations.
     public float Overload { get; private set; }
@@ -102,15 +139,28 @@ public sealed class TentacleChain
     public TentacleChain(TentacleSpec spec, Vector3 root, Quaternion rootFrame, float sizeScale = 1f)
     {
         Spec = spec;
+        PullSpeed = spec.ReachSpeed;
         N = spec.Segments;
         SizeScale = Mathf.Max(1e-3f, sizeScale);
+        invSize = SizeScale == 1f ? 1f : 1f / SizeScale;
         Spacing = spec.Spacing * SizeScale;
         X = new Vector3[N]; Prev = new Vector3[N]; InvMass = new float[N]; Mass = new float[N];
         Frames = new Quaternion[N]; Twist = new float[N]; Stretch = new float[N]; Squeeze = new float[N];
         LengthTarget = new float[N - 1]; restLength = new float[N - 1]; arc = new float[N];
         BendTarget = new Vector3[N - 1]; restCurl = new Vector3[N - 1]; localTarget = new Vector3[N - 1]; muscleBend = new Vector3[N - 1];
-        Pinned = new bool[N]; PinPoint = new Vector3[N]; PinNormal = new Vector3[N]; PinSource = new int[N];
-        fab = new Vector3[N]; frameX = new Vector3[N]; rmfX = new Vector3[N]; rmfT = new Vector3[N];
+        Pinned = new bool[N]; PinPoint = new Vector3[N]; PinNormal = new Vector3[N]; PinSource = new int[N]; PinGoal = new Vector3[N];
+        fab = new Vector3[N]; pullAt = new Vector3[N]; frameX = new Vector3[N]; rmfX = new Vector3[N]; rmfT = new Vector3[N];
+        DisplayX = new Vector3[N]; DisplayFrames = new Quaternion[N]; DisplayStretch = new float[N];
+        // the drawn joint at particle k turns at most so far that the arc it is drawn as (CreatureSkin's arm curve,
+        // radius = segment / (2 tan(angle / 2))) keeps 1.2 x the tube's radius at its shortest, thickest segment
+        displayCos = new float[N]; displaySin = new float[N];
+        for (int k = 0; k < N; k++)
+        {
+            float rk = spec.RadiusAt(spec.Spacing * k) * MathF.Max(1f, 1f / MathF.Sqrt(spec.MinStretch)), seg = spec.MinStretch * spec.Spacing;
+            float lim = MathF.Min(DisplayConeDeg * Mathf.Deg2Rad, 2f * MathF.Atan(seg / (2f * 1.2f * rk)));
+            if (k == 1) lim = MathF.Min(lim, RootDisplayConeDeg * Mathf.Deg2Rad);
+            displayCos[k] = MathF.Cos(lim); displaySin[k] = MathF.Sin(lim);
+        }
 
         cosLimit = Mathf.Cos(spec.BendLimitDeg * Mathf.Deg2Rad);
         fabCos = Mathf.Cos(0.9f * spec.BendLimitDeg * Mathf.Deg2Rad); fabSin = Mathf.Sin(0.9f * spec.BendLimitDeg * Mathf.Deg2Rad);
@@ -152,12 +202,17 @@ public sealed class TentacleChain
         Back = root - (frame * Vector3.forward) * Spacing;
     }
 
-    public void Pin(int k, Vector3 point, Vector3 normal, int source = 0)
+    public void Pin(int k, Vector3 point, Vector3 normal, int source = 0, bool ease = false)
     {
         if (k <= 0 || k >= N) return; // the root belongs to the body
-        Pinned[k] = true; PinPoint[k] = point; PinNormal[k] = OctoMath.Norm(normal, Vector3.up); PinSource[k] = source;
-        X[k] = point; Prev[k] = point; InvMass[k] = 0f;
+        Vector3 from = Pinned[k] ? PinPoint[k] : X[k];
+        Pinned[k] = true; PinGoal[k] = point; PinNormal[k] = OctoMath.Norm(normal, Vector3.up); PinSource[k] = source;
+        if (ease) PinPoint[k] = from; else PinPoint[k] = point;
+        X[k] = PinPoint[k]; Prev[k] = PinPoint[k]; InvMass[k] = 0f;
     }
+
+    // a pin still sliding to its goal
+    public bool PinEasing(int k) => Pinned[k] && (PinPoint[k].x != PinGoal[k].x || PinPoint[k].y != PinGoal[k].y || PinPoint[k].z != PinGoal[k].z);
 
     public void Unpin(int k)
     {
@@ -260,24 +315,53 @@ public sealed class TentacleChain
     // free fall of the whole animal. The root is integrated by its owner.
     public void Integrate(float h, Vector3 refVel)
     {
-        float damp = MathF.Exp(-Spec.Damping * h), abs = MathF.Exp(-ExtraDamping * h);
+        float damp = MathF.Exp(-Spec.Damping * (invSize == 1f ? h : h / MathF.Sqrt(SizeScale))), abs = MathF.Exp(-ExtraDamping * h);
         float vmax = kMaxSpeed * MathF.Sqrt(SizeScale), vmax2 = vmax * vmax;
         float inv = 1f / h;
         float gx = Gravity.x * h, gy = Gravity.y * h, gz = Gravity.z * h;
         float rx = refVel.x, ry = refVel.y, rz = refVel.z;
         Vector3[] x = X, p = Prev;
         Overload = 0f; OverloadedPin = -1; // max over this sub-step's iterations
+        // A held run is damped relative to the motion it has as part of the swing - the body's velocity at the
+        // root, falling to the hold's (zero) at the base pin - and the arm past its hold relative to the hold. Damped
+        // relative to the whole animal's velocity instead, a run swinging about its hold lost the swing's energy in
+        // a few periods (the run's particles move slower than the body) and no pumping could build one.
+        int bp = -1;
+        for (int k = 1; k < N; k++) if (Pinned[k]) { bp = k; break; }
+        bool calm = bp < 0 && CalmDamping > Spec.Damping;
+        if (calm) damp = MathF.Exp(-CalmDamping * (invSize == 1f ? h : h / MathF.Sqrt(SizeScale)));
+        float wx = RefOmega.x, wy = RefOmega.y, wz = RefOmega.z, cx0 = RefCentre.x, cy0 = RefCentre.y, cz0 = RefCentre.z;
+        float invBp = bp > 0 ? 1f / bp : 0f;
+        float ease = PinEaseSpeed * MathF.Sqrt(SizeScale) * h;
         for (int k = 1; k < N; k++)
         {
-            if (Pinned[k]) { x[k] = PinPoint[k]; p[k] = PinPoint[k]; continue; }
+            if (Pinned[k])
+            {
+                if (PinEasing(k)) PinPoint[k] = Vector3.MoveTowards(PinPoint[k], PinGoal[k], ease);
+                x[k] = PinPoint[k]; p[k] = PinPoint[k]; continue;
+            }
             Vector3 xk = x[k], pk = p[k];
-            float vx = ((xk.x - pk.x) * inv - rx) * damp + rx, vy = ((xk.y - pk.y) * inv - ry) * damp + ry, vz = ((xk.z - pk.z) * inv - rz) * damp + rz;
+            float fr = bp > 0 ? (k < bp ? 1f - k * invBp : 0f) : 1f;
+            float qx = rx * fr, qy = ry * fr, qz = rz * fr;
+            if (calm)
+            {
+                float ox = xk.x - cx0, oy = xk.y - cy0, oz = xk.z - cz0;
+                qx += wy * oz - wz * oy; qy += wz * ox - wx * oz; qz += wx * oy - wy * ox;
+            }
+            float vx = ((xk.x - pk.x) * inv - qx) * damp + qx, vy = ((xk.y - pk.y) * inv - qy) * damp + qy, vz = ((xk.z - pk.z) * inv - qz) * damp + qz;
+            if (SpeedCap > 0f)
+            {
+                float rx2 = vx - qx, ry2 = vy - qy, rz2 = vz - qz, r2 = rx2 * rx2 + ry2 * ry2 + rz2 * rz2;
+                if (r2 > SpeedCap * SpeedCap) { float f = SpeedCap / MathF.Sqrt(r2); vx = qx + rx2 * f; vy = qy + ry2 * f; vz = qz + rz2 * f; }
+            }
             vx = vx * abs + gx; vy = vy * abs + gy; vz = vz * abs + gz;
             float s2 = vx * vx + vy * vy + vz * vz;
             if (s2 > vmax2) { float f = vmax / MathF.Sqrt(s2); vx *= f; vy *= f; vz *= f; }
             p[k] = xk;
             x[k].x = xk.x + vx * h; x[k].y = xk.y + vy * h; x[k].z = xk.z + vz * h;
         }
+
+        KeepPinRunsLegal();
 
         // the muscles follow a new shape over ~1/ShapeRate s instead of at once: a target switched in one step
         // (curl -> feel, a new reach) flicked the arm at up to 14 m/s for a few frames, the visible whip
@@ -288,6 +372,21 @@ public sealed class TentacleChain
             muscleBend[j] = OctoMath.Norm(m + (g - m) * follow, g);
         }
         sinusNow += (SinusAmount - sinusNow) * follow;
+        // the pull's goal travels toward the shape at PullSpeed (it starts where the arm is)
+        if (ShapePull > 0f && hasShape)
+        {
+            if (!pullLive) { for (int k = 0; k < N; k++) pullAt[k] = X[k]; pullLive = true; }
+            float step = PullSpeed > 0f ? PullSpeed * MathF.Sqrt(SizeScale) * h : float.PositiveInfinity;
+            for (int k = 1; k < N; k++)
+            {
+                Vector3 a = pullAt[k], b = fab[k];
+                float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 <= step * step) { pullAt[k] = b; continue; }
+                float f = step / MathF.Sqrt(d2);
+                pullAt[k].x = a.x + dx * f; pullAt[k].y = a.y + dy * f; pullAt[k].z = a.z + dz * f;
+            }
+        }
+        else pullLive = false;
         // this sub-step's local bend targets: the muscles' bend + the travelling sinus (lateral, about local
         // +Y), fading in from the root
         float amp = sinusNow * Spec.SinusAmpDeg * Mathf.Deg2Rad;
@@ -313,8 +412,8 @@ public sealed class TentacleChain
     // (joint j = segment j-1 -> j; joint 0 uses the virtual Back particle).
     public void SolveIteration(float h)
     {
-        float alpha = kDistCompliance / (h * h);
-        float k0 = Mathf.Clamp01(Tone * Spec.Muscle);
+        float alpha = kDistCompliance * invSize * invSize / (h * h);
+        float k0 = SizeFree(Mathf.Clamp01(Tone * Spec.Muscle));
         float cl = cosLimit, mn = minLen, mx = maxLen;
         Vector3 rootX = OctoMath.Rotate(RootFrame, 1f, 0f, 0f);
         Vector3[] X = this.X;
@@ -413,12 +512,12 @@ public sealed class TentacleChain
 
         if (ShapePull > 0f && hasShape)
         {
-            float inv = 1f / (N - 1);
+            float inv = 1f / (N - 1), pull = SizeFree(ShapePull);
             for (int k = 1; k < N; k++)
             {
                 if (Pinned[k]) continue;
-                float w = ShapePull * k * inv;
-                Vector3 x = X[k], f = fab[k];
+                float w = pull * k * inv;
+                Vector3 x = X[k], f = pullAt[k];
                 X[k].x = x.x + (f.x - x.x) * w; X[k].y = x.y + (f.y - x.y) * w; X[k].z = x.z + (f.z - x.z) * w;
             }
         }
@@ -473,6 +572,51 @@ public sealed class TentacleChain
         }
     }
 
+    const float kPinRunCos = 0.2588f;   // cos 75 deg
+    // Pins still easing to their goals keep the arm's lengths, and a joint no sharper than 75 deg, between
+    // neighbours: each slides straight to its own goal at its own pace, and neighbours crossed or bunched on the
+    // way (0.06 spacings, folds to 176 deg). Only an easing pin yields; one that has arrived stays on its goal.
+    bool EasingRigid(int k) => Pinned[k] && PinEasing(k);
+    void KeepPinRunsLegal()
+    {
+        float mn = minLen, mx = maxLen, cl = kPinRunCos;
+        bool any = false;
+        for (int k = 1; k < N; k++) if (EasingRigid(k)) { any = true; break; }
+        if (!any) return;
+        for (int pass = 0; pass < 2; pass++)
+            for (int k = 1; k < N - 1; k++)
+            {
+                if (!Pinned[k] || !Pinned[k + 1]) continue;
+                float wa = EasingRigid(k) ? 1f : 0f, wb = EasingRigid(k + 1) ? 1f : 0f, w = wa + wb;
+                if (w == 0f) continue;
+                Vector3 e = PinPoint[k + 1] - PinPoint[k];
+                float len = e.magnitude, glen = (PinGoal[k + 1] - PinGoal[k]).magnitude;
+                float lo = mn < glen ? mn : glen, hi = mx > glen ? mx : glen;
+                if (len > 1e-9f && (len < lo || len > hi))
+                {
+                    float lambda = ((len < lo ? lo : hi) - len) / (w * len);
+                    PinPoint[k] -= e * (lambda * wa); PinPoint[k + 1] += e * (lambda * wb);
+                }
+                if (!Pinned[k - 1]) continue;
+                float wA = k - 1 > 0 && EasingRigid(k - 1) ? 1f : 0f, wac = wA + wb;
+                if (wac == 0f) continue;
+                // never sharper than the goals themselves are (a wrap round a thin branch is legitimately tight)
+                Vector3 gu = PinGoal[k] - PinGoal[k - 1], gv = PinGoal[k + 1] - PinGoal[k];
+                float gl = gu.magnitude * gv.magnitude, ccl = cl;
+                if (gl > 1e-12f) { float gc = Vector3.Dot(gu, gv) / gl - 0.1f; if (gc < ccl) ccl = gc; }
+                Vector3 A = PinPoint[k - 1], B = PinPoint[k], C = PinPoint[k + 1];
+                Vector3 u = B - A, v = C - B, ex = C - A;
+                float la2 = u.sqrMagnitude, lc2 = v.sqrMagnitude;
+                float dmin2 = la2 + lc2 + 2f * MathF.Sqrt(la2 * lc2) * ccl, d2 = ex.sqrMagnitude;
+                if (d2 < dmin2 && d2 > 1e-14f)
+                {
+                    float d = MathF.Sqrt(d2), s = (d - MathF.Sqrt(dmin2)) / (d * wac);
+                    PinPoint[k - 1] += ex * (s * wA); PinPoint[k + 1] -= ex * (s * wb);
+                }
+            }
+        for (int k = 1; k < N; k++) if (Pinned[k]) { X[k] = PinPoint[k]; Prev[k] = PinPoint[k]; }
+    }
+
     // Ends a sub-step: the strict tail pass. Frames are updated once per frame (UpdateFrames).
     public void EndSubStep(float h)
     {
@@ -520,7 +664,7 @@ public sealed class TentacleChain
     {
         Vector3 r0 = OctoMath.Rotate(RootFrame, 1f, 0f, 0f), r2 = OctoMath.Rotate(RootFrame, 0f, 0f, 1f);
         float rxx = r0.x, rxy = r0.y, rxz = r0.z, rzx = r2.x, rzy = r2.y, rzz = r2.z;
-        float rate = Spec.TwistRateDeg * Mathf.Deg2Rad * h;
+        float rate = Spec.TwistRateDeg * Mathf.Deg2Rad * (invSize == 1f ? h : h / MathF.Sqrt(SizeScale));   // deg/s, Froude-slowed
         float ax = AxisDir.x, ay = AxisDir.y, az = AxisDir.z, al = MathF.Sqrt(ax * ax + ay * ay + az * az);
         bool hasAxis = al > 1e-6f;
         if (hasAxis) { ax /= al; ay /= al; az /= al; }
@@ -636,18 +780,138 @@ public sealed class TentacleChain
         }
     }
 
+    // ------------------------------------------------------------------ the drawn arm
+    // The bones are taken from a display copy of the particles that keeps a drawable arm: every free segment
+    // within the arm's length limits ([MinStretch, MaxStretch] x spacing) and its joints within DisplayConeDeg
+    // (the first one within RootDisplayConeDeg of the body's own direction at the root, where the tube blends into
+    // the web); a pin is moved only past wide limits
+    // (PinDisplayMin/Max x spacing, PinDisplayConeDeg: a held run laid at odd spacing or folded sharper than a
+    // tube can be drawn - a few millimetres off the bark). The solve leaves a segment torn or folded now and then
+    // (a contact pushed one particle after the solve, a tether, a swing it has not converged on yet, eased pins
+    // bunched on their way: 0.1-3.9 x spacing, joints to 179 deg), and such a joint drew a tube whose rings
+    // crossed - nearly all the inverted arm triangles (2026-10-19). Drawn only: nothing in the simulation reads it;
+    // it is taken when the bones are written (once per drawn frame), not per tick.
+    public readonly Vector3[] DisplayX;
+    public readonly Quaternion[] DisplayFrames;
+    public readonly float[] DisplayStretch;
+    readonly float[] displayCos, displaySin;   // per joint (the particle the joint is at)
+    public const float DisplayConeDeg = 60f, RootDisplayConeDeg = 30f, PinDisplayConeDeg = 80f, PinDisplayMin = 0.7f, PinDisplayMax = 1.4f;
+    static readonly float cosRootDisplay = MathF.Cos(RootDisplayConeDeg * Mathf.Deg2Rad), sinRootDisplay = MathF.Sin(RootDisplayConeDeg * Mathf.Deg2Rad);
+    static readonly float cosPinDisplay = MathF.Cos(PinDisplayConeDeg * Mathf.Deg2Rad), sinPinDisplay = MathF.Sin(PinDisplayConeDeg * Mathf.Deg2Rad);
+
+    void UpdateDisplay()
+    {
+        Vector3[] d = DisplayX;
+        for (int k = 0; k < N; k++) d[k] = X[k];
+        float mn = minLen, mx = maxLen, pmn = PinDisplayMin * Spacing, pmx = PinDisplayMax * Spacing;
+        int last = -1;
+        for (int k = N - 1; k > 0; k--) if (Pinned[k]) { last = k; break; }
+        Vector3 back = d[0] - OctoMath.Rotate(RootFrame, 0f, 0f, 1f) * Spacing;   // the body's own direction at the root
+        int first = N;   // the first particle the display moved
+        for (int pass = 0; pass < 3; pass++)
+        {
+            bool moved = false;
+            // outward from the root, then back from the last pin
+            for (int j = 0; j < N - 1; j++)
+            {
+                bool pin = Pinned[j + 1];
+                float cc = pin ? cosPinDisplay : j == 0 ? cosRootDisplay : displayCos[j], ss = pin ? sinPinDisplay : j == 0 ? sinRootDisplay : displaySin[j];
+                if (DisplayLimit(d, j + 1, j, true, j > 0 ? d[j - 1] : back, pin ? pmn : mn, pin ? pmx : mx, cc, ss)) { moved = true; if (j + 1 < first) first = j + 1; }
+            }
+            for (int j = last - 1; j >= 1; j--)
+            {
+                bool pin = Pinned[j];
+                if (DisplayLimit(d, j, j + 1, j + 2 < N, j + 2 < N ? d[j + 2] : default, pin ? pmn : mn, pin ? pmx : mx, pin ? cosPinDisplay : displayCos[j + 1], pin ? sinPinDisplay : displaySin[j + 1])) { moved = true; if (j < first) first = j; }
+            }
+            if (!moved) break;
+        }
+        // frames: the simulation's where the display did not move (the common case: all of them), else
+        // rotation-minimising along the display chain from there on, with the simulation's twist
+        int k0 = first <= 1 ? 0 : first - 1;
+        for (int k = 0; k < k0 && k < N; k++) { DisplayFrames[k] = Frames[k]; DisplayStretch[k] = Stretch[k]; }
+        if (k0 >= N) return;
+        Vector3 px, pt;
+        if (k0 == 0) { px = OctoMath.Rotate(RootFrame, 1f, 0f, 0f); pt = OctoMath.Rotate(RootFrame, 0f, 0f, 1f); }
+        else
+        {
+            // the untwisted transported frame of k0 - 1: its frame turned back by its twist
+            Quaternion f = Frames[k0 - 1];
+            Vector3 fx = OctoMath.Rotate(f, 1f, 0f, 0f), fy = OctoMath.Rotate(f, 0f, 1f, 0f);
+            float c0 = MathF.Cos(Twist[k0 - 1]), s0 = MathF.Sin(Twist[k0 - 1]);
+            px = fx * c0 - fy * s0; pt = OctoMath.Rotate(f, 0f, 0f, 1f);
+        }
+        float invSp = 1f / Spacing;
+        for (int k = k0; k < N; k++)
+        {
+            int i0 = k < N - 1 ? k : N - 2;
+            Vector3 tv = d[i0 + 1] - d[i0];
+            float len = tv.magnitude;
+            Vector3 tn = len > 1e-9f ? tv / len : pt;
+            float cc = Vector3.Dot(pt, tn);
+            Vector3 x;
+            if (cc > -0.99f)
+            {
+                Vector3 kx = Vector3.Cross(pt, tn);
+                x = px * cc + Vector3.Cross(kx, px) + kx * (Vector3.Dot(kx, px) / (1f + cc));
+            }
+            else x = px;
+            x -= tn * Vector3.Dot(x, tn);
+            float xl = x.magnitude;
+            x = xl > 1e-6f ? x / xl : OctoMath.Norm(Vector3.Cross(Vector3.up, tn), Vector3.right);
+            px = x; pt = tn;
+            Vector3 y = Vector3.Cross(tn, x);
+            float c = MathF.Cos(Twist[k]), s = MathF.Sin(Twist[k]);
+            Vector3 x2 = x * c + y * s, y2 = y * c - x * s;
+            DisplayFrames[k] = OctoMath.FromBasis(x2.x, x2.y, x2.z, y2.x, y2.y, y2.z, tn.x, tn.y, tn.z);
+            DisplayStretch[k] = len * invSp;
+        }
+    }
+
+    // Moves d[m] (d[a] fixed) so the segment a-m has its length within [mn, mx] and, given the point before a (bp),
+    // the joint at a is within the cone (cos c, sin s).
+    static bool DisplayLimit(Vector3[] d, int m, int a, bool hasB, Vector3 bp, float mn, float mx, float c, float s)
+    {
+        Vector3 e = d[m] - d[a];
+        float len = e.magnitude;
+        if (len < 1e-9f) return false;
+        Vector3 dir = e / len;
+        bool fix = false;
+        if (hasB && s > 0f)
+        {
+            Vector3 pdir = d[a] - bp;
+            float pl = pdir.magnitude;
+            if (pl > 1e-9f)
+            {
+                pdir /= pl;
+                float cs = Vector3.Dot(dir, pdir);
+                if (cs < c - 1e-4f)   // (a joint at the limit to float precision is left as it is)
+                {
+                    Vector3 q = dir - pdir * cs;
+                    float ql = q.magnitude;
+                    q = ql > 1e-6f ? q / ql : OctoMath.Norm(Vector3.Cross(pdir, Vector3.up), Vector3.right);
+                    dir = pdir * c + q * s;
+                    fix = true;
+                }
+            }
+        }
+        if (len < 0.999f * mn) { len = mn; fix = true; } else if (len > 1.001f * mx) { len = mx; fix = true; }
+        if (fix) d[m] = d[a] + dir * len;
+        return fix;
+    }
+
     // ------------------------------------------------------------------ output
 
     // N bone-world matrices (see the class comment) into dst[offset..offset+N).
     public void WriteBones(Matrix4x4[] dst, int offset)
     {
+        UpdateDisplay();
         for (int k = 0; k < N; k++)
         {
-            float s = Stretch[k] > 1e-3f ? Stretch[k] : 1e-3f;
+            float s = DisplayStretch[k] > 1e-3f ? DisplayStretch[k] : 1e-3f;
             // volume-preserving thinning, capped: a muscular arm under load does not neck down to a spike
             float inv = 1f / MathF.Sqrt(s);
             float sigma = Squeeze[k] * (inv < kMinThin ? kMinThin : inv);
-            dst[offset + k] = OctoMath.TRS(X[k], Frames[k], sigma * SizeScale, sigma * SizeScale, s * SizeScale);
+            dst[offset + k] = OctoMath.TRS(DisplayX[k], DisplayFrames[k], sigma * SizeScale, sigma * SizeScale, s * SizeScale);
         }
     }
 

@@ -165,8 +165,9 @@ public class AlienVolumeField : DensityField
 
     public override bool TryGetHeightBounds(out float minH, out float maxH)
     {
-        float hillSpread = (lattice1Amp + lattice2Amp) * hillAmp + 2f;
-        float tunnelSpread = enableTunnel ? (pathAmpB + pathDriftAmp * 2f + tunnelRadiusY + tunnelBlend + 3f) : 0f;
+        // Abs throughout: a negative amplitude must widen the band, not invert it.
+        float hillSpread = (Mathf.Abs(lattice1Amp) + Mathf.Abs(lattice2Amp)) * Mathf.Abs(hillAmp) + 2f;
+        float tunnelSpread = enableTunnel ? (Mathf.Abs(pathAmpB) + Mathf.Abs(pathDriftAmp) * 2f + Mathf.Abs(tunnelRadiusY) + Mathf.Abs(tunnelBlend) + 3f) : 0f;
         minH = -hillSpread - tunnelSpread;
         maxH = hillSpread + tunnelSpread;
         return true;

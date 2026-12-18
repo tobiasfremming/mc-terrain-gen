@@ -10,6 +10,7 @@ public sealed class WanderBrain : ICreatureBrain
 
     readonly EnclosureArea area;
     readonly float pauseMin, pauseMax, arriveRadius;
+    readonly bool froudePauses;     // pauses x the individual's time scale (the kit's Wander.pauseMin/Max); off: seconds as given
     uint rng;
 
     bool walking;
@@ -22,6 +23,9 @@ public sealed class WanderBrain : ICreatureBrain
     public int PausesStarted { get; private set; }
     // An obstacle the head may walk up to instead of around (the one being climbed); -1 = none.
     public int IgnoreObstacle = -1;
+    // Keeps clear of the group's other members (the kit's KeepApart module: BrainFactory sets it); null = off, the
+    // wander exactly as before.
+    public CreatureKit.GroupSpacing Spacing;
 
     public WanderBrain(EnclosureArea area, int seed, float pauseMin = 0.5f, float pauseMax = 3f, float arriveRadius = 0.4f)
     {
@@ -30,13 +34,32 @@ public sealed class WanderBrain : ICreatureBrain
         if (rng == 0) rng = 2463534242u;
     }
 
+    // The species' own wander (the kit's Wander module: arriveRadius, pauseMin / pauseMax; all 0 = the defaults above,
+    // exactly the brain every shipped species had).
+    public WanderBrain(EnclosureArea area, int seed, float pauseMin, float pauseMax, float arriveRadius, bool froudePauses)
+        : this(area, seed, pauseMin, pauseMax, arriveRadius) { this.froudePauses = froudePauses; }
+
+    public static WanderBrain For(CreatureSpecies sp, EnclosureArea area, int seed)
+    {
+        CreatureKit.Wander w = null;
+        if (sp != null)
+        {
+            var mods = CreatureKit.KitView.Modules(sp.Compiled.Runtime);
+            for (int i = 0; i < mods.Count && w == null; i++) w = mods[i] as CreatureKit.Wander;
+        }
+        if (w == null || !w.Custom) return new WanderBrain(area, seed);
+        bool pauses = w.pauseMax > 0f;
+        return new WanderBrain(area, seed, pauses ? w.pauseMin : 0.5f, pauses ? w.pauseMax : 3f, w.arriveRadius > 0f ? w.arriveRadius : 0.4f, pauses);
+    }
+
     float Rand()
     {
         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
         return (rng & 0xFFFFFFu) / 16777216f;
     }
 
-    public Vector3 Target(CreatureSim sim, float dt) => AroundObstacles(sim, Wander(sim, dt));
+    public Vector3 Target(CreatureSim sim, float dt)
+        => Spacing == null ? AroundObstacles(sim, Wander(sim, dt)) : AroundObstacles(sim, Spacing.Apply(sim, Wander(sim, dt), dt));
 
     // Head steering around the enclosure's obstacles: when the straight line to the target passes through an
     // obstacle's keep-out disc (grown by kSkirt), aim along the tangent to that disc on the target's side;
@@ -82,7 +105,8 @@ public sealed class WanderBrain : ICreatureBrain
     Vector3 Wander(CreatureSim sim, float dt)
     {
         Vector3 head = sim.Joints[0];
-        Vector3 heading = sim.Rotations[0] * Vector3.forward;
+        // the way it is going: a sideways walker's travel (its bearing rule and glances follow the travel, not its face)
+        Vector3 heading = sim.TravelSide != 0 ? sim.Travel : sim.Rotations[0] * Vector3.forward;
         if (goal == Vector3.zero && !walking && pauseLeft <= 0f) { PickGoal(head, heading); walking = true; }
 
         if (walking)
@@ -93,7 +117,7 @@ public sealed class WanderBrain : ICreatureBrain
             {
                 walking = false;
                 PausesStarted++;
-                pauseLen = pauseLeft = Mathf.Lerp(pauseMin, pauseMax, Rand());
+                pauseLen = pauseLeft = froudePauses ? Mathf.Lerp(pauseMin, pauseMax, Rand()) * sim.TimeScale : Mathf.Lerp(pauseMin, pauseMax, Rand());
                 looks = Rand() < kLookChance;
                 lookSign = Rand() < 0.5f ? -1f : 1f;
             }

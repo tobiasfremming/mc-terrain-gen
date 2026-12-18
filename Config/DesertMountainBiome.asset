@@ -214,7 +214,14 @@ MonoBehaviour:
     cullDistance: 900
     enabled: 1
   colony: {fileID: 11400000, guid: f2d13e4f5a6b7c8d9e0f1a2b3c4d5e6f, type: 2}
-  colonyChance: 0.42
+  colonyChance: 0.45
   coverScale: 120
-  coverThreshold: 0.08
-  coverSoftness: 0.25
+  coverThreshold: 0.12
+  coverSoftness: 0.15
+  layers:
+    rock: 2
+    scree: 3
+    ground: 6
+  climate:
+    temperature: 30
+    humidity: 0.1

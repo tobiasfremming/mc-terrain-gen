@@ -95,32 +95,62 @@ public class ErodedHeightField : HeightDensityField
     public float sandBlend = 25f;
 
     [Header("Shading only")]
-    [Tooltip("Metres over baseHeight. Mountain style: snow above this. Pushed to the terrain material as _MtnSnowLine (+ planet radius in globe mode).")]
+    [Tooltip("Metres over baseHeight. Height line for the grass scatter and the Mountain style's legacy snow; the material stack takes snow from Biome.climate (TerrainClimate) instead.")]
     public float snowLine = 140f;
     public float snowBlend = 35f;
     [Tooltip("Metres over baseHeight. Mountain style: grass gives way to bare rock and scree above this; Dolomite style: the meadow/rock line. Grass stops here too.")]
     public float grassLine = 110f;
     public float grassLineBlend = 60f;
 
+    // Sign-safe throughout (AddAmpRange / Abs): an asset with a negative
+    // amplitude used to get minH > maxH here (D1 in the 2026-12-16 terrain
+    // research report), which BiomeDensityField's min/max silently dropped.
     public override bool TryGetHeightBounds(out float minH, out float maxH)
     {
-        float e = erosion.MaxHeightDelta() + erosion.MagnitudeSum() * Mathf.Max(1f, Mathf.Abs(heightOffset.x));
+        // |delta| of the erosion filter: each octave adds strength_i * w * fH,
+        // and fH = lerp(fadeTarget, gH * gullyWeight, mask) with |fadeTarget|
+        // clamped to 1 and |gH| <= 1, so |fH| <= max(1, |gullyWeight|) by
+        // induction. Summed as absolute values so a negative strength or gain
+        // cannot shrink the band.
+        float mag = 0f, s = erosion.strength * erosion.scale;
+        for (int i = 0; i < erosion.octaves; i++) { mag += Mathf.Abs(s); s *= erosion.gain; }
+        float e = mag * Mathf.Max(1f, Mathf.Abs(erosion.gullyWeight));
+        // The Fbm base adds offset = Mathf.Lerp(x, -fadeTarget, y) * magnitude
+        // (t = clamp01(y), |fadeTarget| <= 1): |offset| <= (|x| (1 - t) + t) mag,
+        // exactly 0 for the default (0, 0). The massif base adds none. (This
+        // used to be counted as max(1, |x|) * mag always, which made the
+        // Mountain band 118 m wider than it can be on each side.)
+        if (baseMode != BaseMode.Massif)
+        {
+            float t = Mathf.Clamp01(heightOffset.y);
+            e += mag * (Mathf.Abs(heightOffset.x) * (1f - t) + t);
+        }
+
+        float lo = baseHeight, hi = baseHeight;
         if (baseMode == BaseMode.Massif)
         {
-            float floorSwing = valleyAmp + meadowAmp;
-            minH = baseHeight - floorSwing - e - ledgeAmp - 1f;
-            maxH = baseHeight + floorSwing + screeHeight + wallHeight + ridgeAmp + spireAmp + e + ledgeAmp + 1f;
+            AddAmpRange(valleyAmp, -kFbmBound, kFbmBound, ref lo, ref hi);
+            AddAmpRange(meadowAmp, -kFbmBound, kFbmBound, ref lo, ref hi);
+            AddAmpRange(screeHeight, 0f, 1f, ref lo, ref hi);           // apron = screeHeight * ss^exp, ss in [0, 1]
+            float tLo = wallHeight, tHi = wallHeight;                   // top = wall + ridged summits, ridged in [0, 1]
+            AddAmpRange(ridgeAmp, 0f, 1f, ref tLo, ref tHi);
+            AddAmpRange(spireAmp, 0f, 1f, ref tLo, ref tHi);
+            lo += Mathf.Min(0f, tLo);                                   // sw * top, sw in [0, 1]
+            hi += Mathf.Max(0f, tHi);
+            if (ledgeAmp > 0f) { lo -= ledgeAmp; hi += ledgeAmp; }      // sawtooth in [-1, 1], only when > 0
         }
         else
         {
-            minH = baseHeight - baseAmp - e - 1f;
-            maxH = baseHeight + baseAmp + e + 1f;
+            AddAmpRange(baseAmp, -kFbmBound, kFbmBound, ref lo, ref hi);
         }
+        minH = lo - e - 1f;
+        maxH = hi + e + 1f;
         if (sandEnabled)
         {
             // smooth max can overshoot max(a, b) by at most sandBlend / 4
-            minH = Mathf.Min(minH, sandLevel - sandAmp - 1f);
-            maxH = Mathf.Max(maxH, sandLevel + sandAmp + 1f) + Mathf.Max(0f, sandBlend) * 0.25f;
+            float sa = Mathf.Abs(sandAmp) * kFbmBound;
+            minH = Mathf.Min(minH, sandLevel - sa - 1f);
+            maxH = Mathf.Max(maxH, sandLevel + sa + 1f) + Mathf.Max(0f, sandBlend) * 0.25f;
         }
         return true;
     }
@@ -191,7 +221,18 @@ public class ErodedHeightField : HeightDensityField
                            fz + dapron * tz + dsw * tz * top + sw * sz);
     }
 
-    public override float HeightAt(float wx, float wz, float fw)
+    public override float HeightAt(float wx, float wz, float fw) => Evaluate(wx, wz, fw, out _);
+
+    // The erosion filter's ridge map of the same call HeightAt makes (times the
+    // meadow mask in Massif mode, like the height delta). Mirrors the ridge
+    // DensityEroded.hlsl hands to TerrainMesh.compute's vertex colour.
+    public override float SurfaceRidge(Vector3 p, float fw)
+    {
+        Evaluate(p.x, p.z, fw, out float ridge);
+        return ridge;
+    }
+
+    float Evaluate(float wx, float wz, float fw, out float ridge)
     {
         uint s = unchecked((uint)seed);
         float h;
@@ -203,9 +244,10 @@ public class ErodedHeightField : HeightDensityField
             // fade target 0 everywhere (symmetric gullies, no baseline shift)
             // rising to +1 over the upper wall and summit: sharp crests
             float fadeTarget = TerrainNoise.Smoothstep(screeHeight + 0.5f * wallHeight, top0, relief);
-            Vector4 e = ErosionNoise.Filter(wx, wz, n, fadeTarget, erosion, s + 101u, fw, out _);
+            Vector4 e = ErosionNoise.Filter(wx, wz, n, fadeTarget, erosion, s + 101u, fw, out float rm);
             // the meadow stays a meadow: erosion fades in across the apron foot
             float emask = TerrainNoise.Smoothstep(0f, erosionOnsetRelief, relief);
+            ridge = rm * emask;
             h = n.x + e.x * emask;
             if (ledgeAmp > 0f)
             {
@@ -227,7 +269,7 @@ public class ErodedHeightField : HeightDensityField
         // -1 at valley floors, +1 at peaks: where flat ground fades to
         float ft = Mathf.Clamp(nb.x / (baseAmp * fadeRange), -1f, 1f);
 
-        Vector4 eb = ErosionNoise.Filter(wx, wz, nb, ft, erosion, s + 101u, fw, out _);
+        Vector4 eb = ErosionNoise.Filter(wx, wz, nb, ft, erosion, s + 101u, fw, out ridge);
         float offset = Mathf.Lerp(heightOffset.x, -ft, heightOffset.y) * eb.w;
         h = baseHeight + nb.x + eb.x + offset;
 

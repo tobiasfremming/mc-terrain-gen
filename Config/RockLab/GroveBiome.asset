@@ -1,0 +1,139 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: b3fbd777630b4533bc0bdbd0291ce18b, type: 3}
+  m_Name: GroveBiome
+  m_EditorClassIdentifier: 
+  displayName: Spire Grove
+  terrain: {fileID: 11400000, guid: 2f6fd9807d5549678e9bcc3cb6ab2a34, type: 2}
+  bias: 0.4
+  surfaceStyle: 2
+  hardness: 1
+  blendSharpness: 1.4
+  colorFlat: {r: 0.51, g: 0.47, b: 0.44, a: 1}
+  colorSteep: {r: 0.33, g: 0.3, b: 0.3, a: 1}
+  albedo: {fileID: 0}
+  normalMap: {fileID: 0}
+  flora:
+  - label: GrovePebble
+    prototypes: {fileID: 11400000, guid: 6b0ace2bd8d03814fbe29b3a2846d098, type: 2}
+    rarity: 0
+    perPlot: 12
+    plotChance: 1
+    symbol: 
+    minSpacing: 0
+    minUpness: 0.55
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.025, y: 0.125}
+    leanDegrees: 25
+    sink: 0.05
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 8.75
+    lod2Distance: 19.25
+    impostorDistance: 35
+    cullDistance: 35
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: GroveStone
+    prototypes: {fileID: 11400000, guid: 0dc67264ffcacc442acde11a2966c186, type: 2}
+    rarity: 0
+    perPlot: 6
+    plotChance: 1
+    symbol: 
+    minSpacing: 0.5
+    minUpness: 0.55
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.125, y: 0.3}
+    leanDegrees: 18
+    sink: 0.05
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 20
+    lod2Distance: 44
+    impostorDistance: 80
+    cullDistance: 80
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: GroveBoulder
+    prototypes: {fileID: 11400000, guid: 3f38956521bb5fb45a8268aa7dac1ea7, type: 2}
+    rarity: 0
+    perPlot: 3
+    plotChance: 1
+    symbol: 
+    minSpacing: 2
+    minUpness: 0.3
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.3, y: 2}
+    leanDegrees: 10
+    sink: 0.05
+    obstacleRadius: 0.8
+    obstacleHeight: 1
+    useLod: 1
+    lod1Distance: 62.5
+    lod2Distance: 137.5
+    impostorDistance: 250
+    cullDistance: 250
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 2
+    satellitesMax: 6
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: GroveBlock
+    prototypes: {fileID: 11400000, guid: 1c71f41b70d27204bb2444b769724338, type: 2}
+    rarity: 0
+    perPlot: 1
+    plotChance: 0.3
+    symbol: 
+    minSpacing: 6
+    minUpness: 0.3
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 2, y: 6}
+    leanDegrees: 6
+    sink: 0.05
+    obstacleRadius: 0.8
+    obstacleHeight: 1
+    useLod: 1
+    lod1Distance: 150
+    lod2Distance: 330
+    impostorDistance: 600
+    cullDistance: 600
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 2
+    satellitesMax: 6
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  colony: {fileID: 0}
+  colonyChance: 0.6
+  coverScale: 140
+  coverThreshold: 0
+  coverSoftness: 0.3
+  grassDensity: 0
+  grassColorBase: {r: 0.13, g: 0.3, b: 0.06, a: 1}
+  grassColorTip: {r: 0.58, g: 0.74, b: 0.27, a: 1}
+  densityPerMetre: 1
+  rockCover: 1

@@ -2,6 +2,8 @@
 #define MC_BIOME_FROST_INCLUDED
 
 #include "BiomeCommon.hlsl"
+#include "TerrainLayers.hlsl" // MC_TriFrame, MC_DetailFade
+#include "TerrainLighting.hlsl"
 
 // Frost biome: cracked glacier ice. Fully procedural -- no textures needed --
 // so it renders correctly with zero extra asset setup. Weight comes from
@@ -26,6 +28,19 @@ half ContourLines(float value, float freq, half width)
     return 1.0h - (half)smoothstep(0.0, width, d);
 }
 
+// Anti-aliased contour lines (material stack Task 6, the far-distance
+// sparkle): `contoursPerPixel` is how many contour spacings one pixel spans.
+// The line widens to at least the pixel and its contrast scales by
+// width / (width + footprint), so at range the network fades to its average
+// coverage instead of flickering on and off between frames.
+half ContourLinesAA(float value, float freq, half width, float contoursPerPixel)
+{
+    float t = frac(value * freq);
+    float d = min(t, 1.0 - t);
+    float wEff = width + contoursPerPixel;
+    return (1.0h - (half)smoothstep(0.0, wEff, d)) * (half)(width / wEff);
+}
+
 // Domain-warped fbm: gives the crack network an organic, non-grid-aligned
 // wiggle instead of following raw Perlin contours.
 float FrostField(float2 p, float warpStrength)
@@ -34,13 +49,14 @@ float FrostField(float2 p, float warpStrength)
     return FbmN(p + warp * warpStrength, 4);
 }
 
-void EvaluateFrost(float3 positionWS, float3 w, half steep,
+void EvaluateFrost(MC_TriFrame frame, float3 positionWS, float3 w, half steep,
                     half3 colorFlat, half3 colorSteep, half3 crackColor,
                     half3 glowColor, half glowStrength,
                     float scale, float crackFreq, half crackWidth, float warpStrength,
                     half bumpStrength, half sparkleStrength,
                     half weight, inout half3 albedo, inout half3 emissive,
-                    inout half3 tnX, inout half3 tnY, inout half3 tnZ)
+                    inout half3 tnX, inout half3 tnY, inout half3 tnZ,
+                    inout MC_SurfaceProps surf)
 {
     float invS = 1.0 / max(scale, 0.01);
     float2 uvX = positionWS.zy * invS;
@@ -51,9 +67,15 @@ void EvaluateFrost(float3 positionWS, float3 w, half steep,
     float fY = FrostField(uvY, warpStrength);
     float fZ = FrostField(uvZ, warpStrength);
 
-    half crackX = ContourLines(fX, crackFreq, crackWidth);
-    half crackY = ContourLines(fY, crackFreq, crackWidth);
-    half crackZ = ContourLines(fZ, crackFreq, crackWidth);
+    // contour spacings per pixel, per projection (screen-space derivatives of
+    // the field; also what the bump below is built from)
+    float2 dX = float2(ddx(fX), ddy(fX)), dY = float2(ddx(fY), ddy(fY)), dZ = float2(ddx(fZ), ddy(fZ));
+    float cpX = (abs(dX.x) + abs(dX.y)) * crackFreq;
+    float cpY = (abs(dY.x) + abs(dY.y)) * crackFreq;
+    float cpZ = (abs(dZ.x) + abs(dZ.y)) * crackFreq;
+    half crackX = ContourLinesAA(fX, crackFreq, crackWidth, cpX);
+    half crackY = ContourLinesAA(fY, crackFreq, crackWidth, cpY);
+    half crackZ = ContourLinesAA(fZ, crackFreq, crackWidth, cpZ);
     half crack = crackX * (half)w.x + crackY * (half)w.y + crackZ * (half)w.z;
 
     half3 ice = lerp(colorFlat, colorSteep, steep);
@@ -62,17 +84,21 @@ void EvaluateFrost(float3 positionWS, float3 w, half steep,
     // sparse mica-like sparkle on flat ice, absent inside cracks
     half3 cellId = (half3)floor(positionWS * 3.0);
     half sparkleMask = (half)step(0.985, Hash21(cellId.xz + cellId.y * 0.617));
-    iceAlb += sparkleStrength * sparkleMask * (1.0h - crack);
+    // the flecks are 1/3 m cells: fade them out before they are single pixels
+    iceAlb += sparkleStrength * sparkleMask * (1.0h - crack) * MC_DetailFade(frame, 1.0 / 3.0);
 
     albedo += iceAlb * weight;
+    // ice: glossy and specular, more so in the cracks; full cool ambient and snow wrap
+    MC_SurfaceAdd(surf, weight, lerp(0.6h, 0.15h, crack), lerp(0.4h, 0.6h, crack), 0.0h, 1.0h);
     emissive += glowColor * (crack * glowStrength) * weight;
 
     // fake bump from the crack field's screen-space slope: grooves along the
     // cracks, flat elsewhere. Same accumulation convention as the texture-
     // sampled biomes (small xy tilt, ~1 z), so it combines identically.
-    half2 gX = (half2)float2(ddx(fX), ddy(fX)) * bumpStrength;
-    half2 gY = (half2)float2(ddx(fY), ddy(fY)) * bumpStrength;
-    half2 gZ = (half2)float2(ddx(fZ), ddy(fZ)) * bumpStrength;
+    // faded out as the contours go sub-pixel (the slope is then noise)
+    half2 gX = (half2)dX * bumpStrength * (half)(1.0 - smoothstep(0.2, 0.6, cpX));
+    half2 gY = (half2)dY * bumpStrength * (half)(1.0 - smoothstep(0.2, 0.6, cpY));
+    half2 gZ = (half2)dZ * bumpStrength * (half)(1.0 - smoothstep(0.2, 0.6, cpZ));
     tnX += half3(gX, 1.0h) * weight;
     tnY += half3(gY, 1.0h) * weight;
     tnZ += half3(gZ, 1.0h) * weight;

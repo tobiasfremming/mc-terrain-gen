@@ -550,11 +550,23 @@ public static class ChunkMesher
     // BIOME_SHADING.md), never baked per vertex. The stream stays Float32x4
     // so the 40-byte layout TerrainMesh.compute and the grass scatter address
     // is unchanged.
+    // R: the erosion ridge signal (-1 crease .. +1 ridge, 0 none; terrain
+    // material stack Task 8), taken at the AO probe point -- a 2D signal, so
+    // the probe's 2.5-step offset is immaterial, and the GPU mesher gets it
+    // from the same single evaluation (TerrainMesh.compute MC_VertexColor).
+    // G: cave darkness 1 - sky visibility (caves track, CaveLight). A: baked AO.
     static Color VertexColorWithAO(DensityField field, Vector3 worldPos, Vector3 n, float step, float fw)
     {
         float d = 2.5f * step;
-        float above = field.Sample(worldPos + n * d, fw);
-        return new Color(0f, 0f, 0f, 0.25f + 0.75f * Mathf.Clamp01(-above / d));
+        Vector3 probe = worldPos + n * d;
+        CaveLight.Begin();
+        float above = field.Sample(probe, fw);
+        // G: darkness 1 - sky visibility (caves Task 7A, CaveLight), from the same probe; 0 = lit (no data).
+        // Read right after the Sample it was recorded by, before anything else samples.
+        float darkness = 1f - CaveLight.Visibility();
+        // R: the erosion ridge (terrain material stack Task 8)
+        float ridge = Mathf.Clamp(field.SurfaceRidge(probe, fw), -1f, 1f);
+        return new Color(ridge, darkness, 0f, 0.25f + 0.75f * Mathf.Clamp01(-above / d));
     }
 
     // Lengyel Eq. 4.2/4.3. Offsets vertices within one cell of each face that

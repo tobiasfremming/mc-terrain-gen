@@ -33,6 +33,11 @@ public sealed class OctopusController
     public IBranchHints Hints;
     public OctopusBrain Brain;
     public readonly ArmCoordinator Coordinator;   // decides what each arm is for (ticked after the brain)
+    public readonly MouthFeeder Feeder;           // the mouth tentacles (null: none - the octopus)
+    // A planned body (CephalopodSpec.locomotion 1: the swinger): the locomotion sequencer moves the body and runs the
+    // arms; the coordinator and the arm agents are not ticked. null: the emergent octopus path.
+    public readonly SwingSequencer Sequencer;
+    public BranchRoute Route => Sequencer != null ? Sequencer.Route : Coordinator.Route;
     public OctoIntent Intent;                 // set by the brain, or by a test directly
     public Func<Vector3, Vector3> UpAt;
     public int RestAnchors = 4;               // at rest, free arms keep feeling until this many hold on
@@ -68,12 +73,14 @@ public sealed class OctopusController
     public OctopusController(OctopusBody body, ISurfaceProbe probe, Func<Vector3, Vector3> upAt = null, uint seed = 1, int slotBase = 0)
     {
         Body = body; SurfaceProbe = probe; UpAt = upAt; this.slotBase = slotBase;
-        Board = new ArmBlackboard(body.ArmCount);
+        Board = new ArmBlackboard(body.ArmCount) { MinAnchorsHanging = body.Spec.MinHolds };
         Agents = new TentacleAgent[body.ArmCount];
         for (int a = 0; a < body.ArmCount; a++)
             Agents[a] = new TentacleAgent(a, body.Arms[a], OctopusShape.ArmDir(body.Spec, a), seed);
         Intent = new OctoIntent { mode = OctoMode.Rest, goal = body.HeadCentre };
         Coordinator = new ArmCoordinator(body, seed);
+        if (body.MouthCount > 0) Feeder = new MouthFeeder(body);
+        if (body.Spec.Planned) { body.EnablePlanned(); Sequencer = new SwingSequencer(body, seed); }
     }
 
     public int SlotOf(int arm) => slotBase + arm;
@@ -144,9 +151,33 @@ public sealed class OctopusController
         if (g.x != bg.x || g.y != bg.y || g.z != bg.z) Body.Gravity = g;
 
         gripPlanned = false;
+        if (Sequencer != null)
+        {
+            // the planned body: intent -> the sequencer (body pose, arms) -> the mouths -> the body follows
+            Brain?.Tick(dt, this);
+            Sequencer.Tick(dt, this);
+            Feeder?.Tick(dt, this);
+            Body.MouthCurl = Feeder == null || !Feeder.Feeding;   // idle mouths ride the body curled (no splay, no solve)
+            Body.Tick(dt);
+            if (!Body.Asleep)
+            {
+                // the free arms meet real surfaces as before (swept segments -> contact planes); the holding arms lie
+                // on the bark by their pins, and the lattice is the planned pose's - neither is pushed (a pushed run
+                // fought its pins at rest, a pushed lattice would flick back the next tick)
+                if (!Far) SweepFreeArms();
+                ApplyPlanes(false);
+                Body.RefreshArmFrames();
+            }
+            RememberMotion();
+            QueriesThisFrame = queries;
+            MaxQueriesPerFrame = Mathf.Max(MaxQueriesPerFrame, queries);
+            TotalQueries += queries;
+            return;
+        }
         Brain?.Tick(dt, this);
         Coordinator.Tick(dt, this);
         for (int a = 0; a < Agents.Length; a++) Agents[a].Tick(dt, this);
+        Feeder?.Tick(dt, this);
         RestRelax();
         bool wasAsleep = Body.Asleep;
         Body.Tick(dt);
@@ -165,6 +196,10 @@ public sealed class OctopusController
             ApplyPlanes();
             // a grooming arm's tip rests on the skin, not in it (after the solve, like the contact planes)
             for (int a = 0; a < Agents.Length; a++) Agents[a].KeepOffShell(this);
+            // the contact passes above moved arm particles after the body took its frames: re-take them, so the
+            // bones (and the next solve's frames) follow the arms as they are. Stale, a bone pointed up to 170 deg
+            // away from its own segment and the arm tube between two such bones turned inside out.
+            Body.RefreshArmFrames();
             // fell asleep this tick: the pose to hold is the one after contact (the body's sleep snapshot is
             // taken before it; holding that one would leave a part resting on a surface where the solver had it,
             // inside the surface, and show as a jump the moment the octopus falls asleep)
@@ -202,7 +237,11 @@ public sealed class OctopusController
         // resting but an arm still looking for a hold: the body (only) already calms - a resting octopus holds
         // itself still with its muscles, it does not swing on its holds for seconds while one arm searches
         float body = settled ? want : rest && Board.AnchoredCount >= Board.MinAnchors ? RestBodyCalm * TentacleAgent.RestRelaxRate / Body.TimeScale : 0f;
+        // a swing past its comfortable amplitude is calmed (the arms brace; the energy bound of the pumping)
+        if (Coordinator.SwingDamping > body) body = Coordinator.SwingDamping;
         if (Body.Lattice.ExtraDamping != body) Body.Lattice.ExtraDamping = body;
+        Body.SwingGovernor = Coordinator.SwingGovernor;
+        Body.SwingPush = Coordinator.SwingPush;
         for (int a = 0; a < Agents.Length; a++)
             if (Agents[a].Mode == TentacleAgent.State.Anchored)
             {
@@ -218,6 +257,7 @@ public sealed class OctopusController
     // in reach. Returns how many arms took hold. Meant for placing an octopus in a tree at spawn time.
     public int AnchorNearby(int maxArms = 8)
     {
+        if (Sequencer != null) return Sequencer.AnchorNearby(this);
         int held = 0;
         float L = Body.Arms[0].Length;
         for (int a = 0; a < Agents.Length && held < maxArms; a++)
@@ -243,8 +283,20 @@ public sealed class OctopusController
         return held;
     }
 
+    // An arm holds prey (the brain's Hold state waits for this to end).
+    public bool HoldingPrey
+    {
+        get
+        {
+            if (Sequencer != null) return Sequencer.HoldingPrey;
+            for (int a = 0; a < Agents.Length; a++) if (Agents[a].Holding) return true;
+            return false;
+        }
+    }
+
     internal void NotifyGrab(IPreyTarget prey) { Brain?.OnGrab(prey); Events.RaiseGrabbed(prey); prey.OnGrabbed(); }
     internal void NotifyRelease(IPreyTarget prey) { Brain?.OnRelease(prey); Events.RaiseReleased(prey); prey.OnReleased(); }
+    internal void NotifyEaten(IPreyTarget prey) { Brain?.OnEaten(prey); Events.RaiseEaten(prey); }
 
     // ------------------------------------------------------------------ contact
 
@@ -380,7 +432,7 @@ public sealed class OctopusController
                 if (!ch.Pinned[k]) continue;
                 float rk = ch.Spec.RadiusAt(ch.Spec.Spacing * k) * ch.SizeScale;
                 Vector3 n = ch.PinNormal[k];
-                AddPlane(new SurfaceHit { point = ch.PinPoint[k] - n * rk, normal = n, source = ch.PinSource[k] }, patch);
+                AddPlane(new SurfaceHit { point = ch.PinGoal[k] - n * rk, normal = n, source = ch.PinSource[k] }, patch);
                 break;
             }
         }
@@ -422,7 +474,7 @@ public sealed class OctopusController
     }
 
     // Keep every particle near a contact plane on its outer side (skin / arm radius), velocity into it removed.
-    void ApplyPlanes()
+    void ApplyPlanes(bool lattice = true)
     {
         int live = 0;
         for (int i = 0; i < planeCount; i++) if (planes[i].until >= Time) planes[live++] = planes[i];
@@ -431,11 +483,12 @@ public sealed class OctopusController
         for (int i = 0; i < planeCount; i++) planeTouched[i] = false;
         SoftLattice lat = Body.Lattice;
         float skin = Skin;
-        for (int i = 0; i < SoftLattice.Count; i++)
+        for (int i = 0; i < SoftLattice.Count && lattice; i++)
             if (Project(ref lat.X[i], ref lat.Prev[i], skin, i)) BodyPushes++;
         for (int a = 0; a < Agents.Length; a++)
         {
             TentacleChain ch = Body.Arms[a];
+            if (Sequencer != null && (Sequencer.Use[a] != SwingSequencer.ArmUse.Free && Sequencer.Use[a] != SwingSequencer.ArmUse.Peel || Body.ArmPose[a] >= 1f)) continue;   // (a posed arm is display only)
             for (int k = 1; k < ch.N; k++)
             {
                 if (ch.Pinned[k]) continue;
@@ -542,7 +595,9 @@ public sealed class OctopusController
         for (int tries = 0; tries < arms && budget > 0; tries++)
         {
             TentacleAgent ag = Agents[sweepArm];
-            if (ag.Mode == TentacleAgent.State.Strike || ag.Mode == TentacleAgent.State.Hold) { sweepArm = (sweepArm + 1) % arms; sweepSeg = 0; continue; }
+            bool skip = Sequencer != null ? Sequencer.Use[sweepArm] != SwingSequencer.ArmUse.Free && Sequencer.Use[sweepArm] != SwingSequencer.ArmUse.Peel || Body.ArmPose[sweepArm] >= 1f
+                                          : ag.Mode == TentacleAgent.State.Strike || ag.Mode == TentacleAgent.State.Hold;
+            if (skip) { sweepArm = (sweepArm + 1) % arms; sweepSeg = 0; continue; }
             TentacleChain ch = ag.Arm;
             while (budget > 0 && sweepSeg < ch.N - 1)
             {

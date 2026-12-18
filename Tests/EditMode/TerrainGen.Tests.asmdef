@@ -3,6 +3,8 @@
     "rootNamespace": "TerrainGen.Tests",
     "references": [
         "TerrainGen.Runtime",
+        "TerrainGen.LSystem",
+        "TerrainGen.Editor",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner",
         "Unity.AI.Navigation"

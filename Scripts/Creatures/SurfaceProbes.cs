@@ -170,6 +170,9 @@ public sealed class CompositeSurfaceProbe : ISurfaceProbe, ISurfaceSlots
         {
             SurfaceQueries++;
             sHit = surfaces.Probe(near, u, window, prefer, slot, out sh);
+            // a collider's face under the terrain (a trunk's bark below the sand it stands in) is no ground: a body
+            // that walked down the bark into the sand kept standing on it there, under the ground
+            if (sHit && Buried(sh.point, window, smooth)) sHit = false;
             // still on the surface it stood on, right at near: the terrain cannot be meaningfully nearer, and probing
             // it along a climbing joint's tilted up is the costly part (the density field along up)
             if (sHit && prefer == sh.source && Mathf.Abs(sh.distance) < kTrustSurface * window) { SurfaceWins++; hit = sh; return true; }
@@ -203,6 +206,17 @@ public sealed class CompositeSurfaceProbe : ISurfaceProbe, ISurfaceSlots
     }
 
     // ---- terrain ----
+
+    const float kBuriedTol = 0.05f;    // fraction of the window: a collider point this far under the terrain is buried
+
+    // p lies under the terrain along gravity (the terrain's own vertical answer above it).
+    bool Buried(Vector3 p, float window, bool smooth)
+    {
+        IGroundProbe t = smooth ? terrainSmooth : terrain;
+        Vector3 g = Gravity(p);
+        if (!t.Probe(p, g, window, out Vector3 tp, out _)) return false;
+        return SurfaceMath.Dot(tp - p, g) > kBuriedTol * window;
+    }
 
     Vector3 Gravity(Vector3 p) => gravityUp != null ? SurfaceMath.Norm(gravityUp(p), Vector3.up) : Vector3.up;
 
@@ -422,6 +436,15 @@ public static class SurfaceMath
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector3 Cross(Vector3 a, Vector3 b) => new Vector3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+
+    // v / |v|, bit for bit what Vector3.normalized gives wherever that is a unit vector (|v| > 1e-5); unlike it, a short
+    // v (1e-6 < |v| <= 1e-5, which .normalized turns into zero) still comes back unit, and only a vanishing one
+    // (|v| <= 1e-6, the old sqrMagnitude > 1e-12 test) takes the (unit) fallback. Never returns zero.
+    public static Vector3 Unit(Vector3 v, Vector3 fallback)
+    {
+        float m = v.magnitude;
+        return m > 1e-6f ? v / m : fallback;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector3 Norm(Vector3 v, Vector3 fallback)

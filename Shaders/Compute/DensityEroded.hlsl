@@ -4,6 +4,18 @@
 #include "TerrainNoiseGPU.hlsl"
 #include "ErosionNoiseGPU.hlsl"
 
+// Erosion ridge signal for vertex colour R (terrain material stack Task 8).
+// Only TerrainMesh.compute defines MC_RIDGE_SIGNAL 1; everywhere else these
+// hooks compile out and the preprocessed source is unchanged. The leaf writes
+// its ridge into a per-thread static; DensityBiomeBlend/DensityPlanet blend
+// it exactly as they blend density (ErodedHeightField.SurfaceRidge on the CPU).
+#ifndef MC_RIDGE_SIGNAL
+#define MC_RIDGE_SIGNAL 0
+#endif
+#if MC_RIDGE_SIGNAL
+static float g_mcLeafRidge = 0.0;
+#endif
+
 // GPU port of Scripts/Terrain/ErodedHeightField.cs's HeightAt(wx, wz).
 // Returns HEIGHT (not density); the caller subtracts y. Field order/names
 // mirror ErodedGpuParams exactly; keep the two in lockstep.
@@ -184,6 +196,9 @@ float EvaluateErodedHeight(float wx, float wz, ErodedParams p, float fw)
         // the meadow stays a meadow: erosion fades in across the apron foot
         float emask = MC_Smoothstep(0.0, p.erosionOnsetRelief, relief);
         h = n.x + d.x * emask;
+#if MC_RIDGE_SIGNAL
+        g_mcLeafRidge = ridge * emask;
+#endif
         if (p.ledgeAmp > 0.0)
         {
             float top0 = p.screeHeight + p.wallHeight;
@@ -196,6 +211,9 @@ float EvaluateErodedHeight(float wx, float wz, ErodedParams p, float fw)
     }
     else
     {
+#if MC_RIDGE_SIGNAL
+        g_mcLeafRidge = ridge;
+#endif
         float offset = lerp(p.heightOffsetX, -fadeTarget, p.heightOffsetY) * d.w;
         h = p.baseHeight + n.x + d.x + offset;
         if (p.sandEnabled > 0.5)

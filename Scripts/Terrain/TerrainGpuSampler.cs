@@ -33,11 +33,43 @@ public class TerrainGpuSampler : IDisposable
     int _kernel = -1;
     uint _threadGroupSizeX = 64;
 
+    // Column cache (R2, Shaders/Compute/DensityColumnCache.hlsl): the
+    // heightfield leaves' 2D heights once per grid line instead of once per
+    // voxel. -1 kernels (an older shader): the cache stays off and CSMain
+    // evaluates every voxel itself, as before.
+    int _kColumns = -1, _kColumnMask = -1, _kClearMask = -1;
+    ComputeBuffer _columnCache;   // floats: cells * stride
+    ComputeBuffer _columnMask;    // uint per cell
+    bool _isPlanet;
+
+    // Off: CSMain evaluates every voxel without the cache (the reference the
+    // parity tests compare against). Same densities either way, to float noise.
+    public bool UseColumnCache = true;
+    public bool ColumnCacheAvailable => _kColumns >= 0 && _kColumnMask >= 0 && _kClearMask >= 0;
+    uint _lastCachedCells; // cells the last cached dispatch filled (0: the cache did not run)
+
+    // Diagnostics / tests: how many heights the last dispatch's column cache
+    // held (set mask bits over its cells). Blocking readback.
+    public int CountCachedHeights()
+    {
+        if (_lastCachedCells == 0 || _columnMask == null) return 0;
+        var masks = new uint[_lastCachedCells];
+        _columnMask.GetData(masks, 0, 0, (int)_lastCachedCells);
+        int count = 0;
+        foreach (uint m in masks) for (uint b = m; b != 0; b &= b - 1) count++;
+        return count;
+    }
+
     ComputeBuffer _leafParamsBuffer;
     ComputeBuffer _fieldTypeBuffer;
     ComputeBuffer _biasBuffer;
     ComputeBuffer _blendBuffer;
     ComputeBuffer _planetBuffer;
+
+    // Cave carve (Task 4): the world's cave primitives near the region being
+    // dispatched. Always allocated (one-element placeholders, enabled = 0)
+    // so every kernel that includes DensityCaves.hlsl has valid bindings.
+    CaveGpuAtlas _caves;
 
     // ---- grove atlas ----------------------------------------------------
     //
@@ -100,6 +132,12 @@ public class TerrainGpuSampler : IDisposable
             if (k < 0) return;
             _shader.GetKernelThreadGroupSizes(k, out _threadGroupSizeX, out _, out _);
             _kernel = k;
+            if (_shader.HasKernel("CSColumns") && _shader.HasKernel("CSColumnMask") && _shader.HasKernel("CSClearMask"))
+            {
+                _kColumns = _shader.FindKernel("CSColumns");
+                _kColumnMask = _shader.FindKernel("CSColumnMask");
+                _kClearMask = _shader.FindKernel("CSClearMask");
+            }
         }
         catch (Exception e)
         {
@@ -114,6 +152,7 @@ public class TerrainGpuSampler : IDisposable
         _biasBuffer = new ComputeBuffer(MaxBiomes, sizeof(float));
         _blendBuffer = new ComputeBuffer(1, Marshal.SizeOf<BiomeBlendGpuParams>());
         _planetBuffer = new ComputeBuffer(1, Marshal.SizeOf<PlanetGpuParams>());
+        _caves = new CaveGpuAtlas();
 
         // One-element placeholders so every kernel including DensityGrove.hlsl
         // has valid bindings even in a world with no grove in it. An unbound
@@ -127,6 +166,11 @@ public class TerrainGpuSampler : IDisposable
         _groveCellYBuffer = new ComputeBuffer(1, sizeof(float) * 2);
         _groveAtlasBuffer = new ComputeBuffer(1, Marshal.SizeOf<GroveAtlasGpuParams>());
         _groveAtlasBuffer.SetData(new[] { default(GroveAtlasGpuParams) });
+
+        // CSMain reads these whether or not the cache runs (_ColumnCacheOn
+        // gates the reads, but every buffer a kernel declares must be bound).
+        _columnCache = new ComputeBuffer(1, sizeof(float));
+        _columnMask = new ComputeBuffer(1, sizeof(uint));
     }
 
     // Rebuilds the persistent per-world parameter buffers. Call whenever
@@ -183,6 +227,41 @@ public class TerrainGpuSampler : IDisposable
         _shader.SetBuffer(_kernel, "_BiomeBlendBuf", _blendBuffer);
         _shader.SetBuffer(_kernel, "_PlanetBuf", _planetBuffer);
         BindGroveBuffers(_shader, _kernel);
+        _isPlanet = planetParams.isPlanet > 0.5f;
+        if (ColumnCacheAvailable)
+            foreach (int k in new[] { _kColumns, _kColumnMask })
+            {
+                _shader.SetBuffer(k, "_LeafParams", _leafParamsBuffer);
+                _shader.SetBuffer(k, "_BiomeFieldType", _fieldTypeBuffer);
+                _shader.SetBuffer(k, "_BiomeBias", _biasBuffer);
+                _shader.SetBuffer(k, "_BiomeBlendBuf", _blendBuffer);
+                _shader.SetBuffer(k, "_PlanetBuf", _planetBuffer);
+            }
+
+        // Caves: the planet carves in its own frame (its surface's own
+        // `caves` is ignored, as on the CPU); a bare biome world carves flat.
+        // The ground (what lake basin rims follow) is the field that carves,
+        // as on the CPU, so both build the same network.
+        CaveSettings caveSettings;
+        CaveFrame caveFrame;
+        BiomeDensityField caveWorld;
+        ICaveGround caveGround;
+        if (baseField is PlanetField pf)
+        {
+            caveSettings = pf.caves;
+            caveFrame = CaveFrame.Planet(pf.center, pf.radius);
+            caveWorld = pf.surface as BiomeDensityField;
+            caveGround = pf;
+        }
+        else
+        {
+            caveWorld = (BiomeDensityField)baseField;
+            caveSettings = caveWorld.caves;
+            caveFrame = CaveFrame.Flat;
+            caveGround = caveWorld;
+        }
+        _caves.Configure(caveSettings != null && caveSettings.enabled ? caveSettings.Network(caveFrame, caveGround) : null, caveWorld);
+        _caves.Bind(_shader, _kernel);
 
         // The world's leaves may have been swapped out from under an atlas
         // built for the previous set.
@@ -230,6 +309,7 @@ public class TerrainGpuSampler : IDisposable
         shader.SetBuffer(kernel, "_BiomeBlendBuf", _blendBuffer);
         shader.SetBuffer(kernel, "_PlanetBuf", _planetBuffer);
         BindGroveBuffers(shader, kernel);
+        _caves.Bind(shader, kernel);
         return true;
     }
 
@@ -243,6 +323,7 @@ public class TerrainGpuSampler : IDisposable
         totalVoxels = 0;
         if (!IsWorldGpuCapable || requests == null || requests.Count == 0 || outBuffer == null) return false;
         EnsureGroveAtlasForRequests(requests);
+        if (!EnsureCaveAtlasForRequests(requests)) return false;
 
         BuildDescriptors(requests, out GpuGridRequest[] descriptors, out totalVoxels);
         if (outBuffer.count < (int)totalVoxels) return false;
@@ -370,6 +451,63 @@ public class TerrainGpuSampler : IDisposable
         EnsureGroveAtlas(new Vector3(minX, 0f, minZ), new Vector3(maxX, 0f, maxZ));
     }
 
+    // Makes the cave table hold every neighbourhood key the requests can
+    // sample, building any missing key on this thread: the safety net at
+    // every dispatch. The streaming callers check GpuCavesReady first (keys
+    // built on the atlas worker), so this is normally only the cheap
+    // residency step. False: a box too large to list its keys (logged once);
+    // the caller then falls back to CPU density, which carves on the CPU.
+    bool EnsureCaveAtlasForRequests(IList<Request> requests)
+    {
+        if (_caves == null || !_caves.Enabled) return true;
+        _caves.BeginRegion();
+        for (int i = 0; i < requests.Count; i++)
+        {
+            Request r = requests[i];
+            AddCaveGrid(r.origin, r.step, r.countX, r.countY, r.countZ);
+        }
+        bool ok = _caves.CommitRegion(block: true) == CaveGpuAtlas.Region.Ready;
+        _caves.Bind(_shader, _kernel); // CommitRegion may have replaced buffers
+        return ok;
+    }
+
+    // ---- cave readiness for the streaming callers (MCChunkManager) ----
+    //
+    // BeginCaveRegion, AddCaveGrid per grid the batch will request, then
+    // CaveRegionPending: true means some cave key is still being built on the
+    // atlas worker, so the batch should stay queued and ask again next frame
+    // (it must not dispatch without its caves). Never blocks.
+
+    // Stops the cave atlas's background worker (MCChunkManager.OnDisable);
+    // it restarts by itself on the next streaming batch that needs it.
+    public void StopBackgroundWork() => _caves?.StopWorker();
+
+    public bool HasCaves => _caves != null && _caves.Enabled && IsWorldGpuCapable;
+
+    public void BeginCaveRegion()
+    {
+        if (HasCaves) _caves.BeginRegion();
+    }
+
+    // Each box is padded by 4 steps: TerrainGpuMesher's kernels also
+    // evaluate the density just outside the grids (the AO probe reaches 2.5
+    // steps along the normal, gradient taps half a step).
+    public void AddCaveGrid(Vector3 origin, float step, int countX, int countY, int countZ)
+    {
+        if (!HasCaves) return;
+        float pad = 4f * step;
+        var max = origin + new Vector3(Mathf.Max(0, countX - 1), Mathf.Max(0, countY - 1), Mathf.Max(0, countZ - 1)) * step;
+        _caves.AddBox(origin - Vector3.one * pad, max + Vector3.one * pad);
+    }
+
+    public bool CaveRegionPending()
+    {
+        if (!HasCaves) return false;
+        var r = _caves.CommitRegion(block: false);
+        if (r == CaveGpuAtlas.Region.Ready) _caves.Bind(_shader, _kernel);
+        return r == CaveGpuAtlas.Region.Pending; // Uncoverable: let the dispatch fall back to CPU
+    }
+
     public struct Request
     {
         public Vector3 origin;
@@ -386,6 +524,7 @@ public class TerrainGpuSampler : IDisposable
     {
         if (!IsWorldGpuCapable || requests == null || requests.Count == 0) return false;
         EnsureGroveAtlasForRequests(requests);
+        if (!EnsureCaveAtlasForRequests(requests)) return false;
 
         BuildDescriptors(requests, out GpuGridRequest[] descriptors, out uint totalVoxels);
 
@@ -437,6 +576,11 @@ public class TerrainGpuSampler : IDisposable
         }
 
         EnsureGroveAtlasForRequests(requests);
+        if (!EnsureCaveAtlasForRequests(requests))
+        {
+            onComplete?.Invoke(false); // a box too large to list its cave keys: CPU density
+            return;
+        }
         BuildDescriptors(requests, out GpuGridRequest[] descriptors, out uint totalVoxels);
 
         ComputeBuffer reqBuffer = null, outBuffer = null;
@@ -483,17 +627,51 @@ public class TerrainGpuSampler : IDisposable
     void Dispatch(ComputeBuffer reqBuffer, ComputeBuffer outBuffer, GpuGridRequest[] descriptors, uint totalVoxels)
     {
         reqBuffer.SetData(descriptors);
-        _shader.SetBuffer(_kernel, "_Requests", reqBuffer);
-        _shader.SetBuffer(_kernel, "_Output", outBuffer);
         _shader.SetInt("_RequestCount", descriptors.Length);
         _shader.SetInt("_TotalVoxels", (int)totalVoxels);
 
-        int totalGroups = Mathf.Max(1, Mathf.CeilToInt(totalVoxels / (float)_threadGroupSizeX));
+        // Column cache first (see TerrainDensity.compute's header for the
+        // order): planet -- clear the masks, mark which heights each line
+        // needs, fill them; flat -- fill weights and heights per column.
+        uint totalCells = 0;
+        for (int i = 0; i < descriptors.Length; i++) totalCells += descriptors[i].cellCount;
+        bool cache = UseColumnCache && ColumnCacheAvailable && totalCells > 0;
+        _shader.SetInt("_ColumnCacheOn", cache ? 1 : 0);
+        _lastCachedCells = cache ? totalCells : 0;
+        if (cache)
+        {
+            Grow(ref _columnCache, (int)(totalCells * (_isPlanet ? 8u : 24u)), sizeof(float)); // MC_COLUMN_STRIDE_PLANET / _FLAT
+            Grow(ref _columnMask, (int)totalCells, sizeof(uint));
+            _shader.SetInt("_TotalCells", (int)totalCells);
+            foreach (int k in new[] { _kColumns, _kColumnMask, _kClearMask })
+            {
+                _shader.SetBuffer(k, "_ColumnCache", _columnCache);
+                _shader.SetBuffer(k, "_ColumnMask", _columnMask);
+                _shader.SetBuffer(k, "_Requests", reqBuffer);
+            }
+            if (_isPlanet)
+            {
+                DispatchLinear(_kClearMask, totalCells);
+                DispatchLinear(_kColumnMask, totalVoxels);
+            }
+            DispatchLinear(_kColumns, totalCells);
+        }
+
+        _shader.SetBuffer(_kernel, "_ColumnCache", _columnCache);
+        _shader.SetBuffer(_kernel, "_ColumnMask", _columnMask);
+        _shader.SetBuffer(_kernel, "_Requests", reqBuffer);
+        _shader.SetBuffer(_kernel, "_Output", outBuffer);
+        DispatchLinear(_kernel, totalVoxels);
+    }
+
+    // One thread per item, 64 per group, spread over X and Y (see above).
+    void DispatchLinear(int kernel, uint count)
+    {
+        int totalGroups = Mathf.Max(1, Mathf.CeilToInt(count / (float)_threadGroupSizeX));
         int groupsX = Mathf.Min(totalGroups, kMaxGroupsPerAxis);
         int groupsY = Mathf.Min(Mathf.CeilToInt(totalGroups / (float)groupsX), kMaxGroupsPerAxis);
-
         _shader.SetInt("_GroupsX", groupsX);
-        _shader.Dispatch(_kernel, groupsX, groupsY, 1);
+        _shader.Dispatch(kernel, groupsX, groupsY, 1);
     }
 
     // Scatter one flat readback buffer back into the per-request dest arrays.
@@ -529,10 +707,10 @@ public class TerrainGpuSampler : IDisposable
             NativeArray<float>.Copy(src, (int)descriptors[i].outputOffset, requests[i].dest, 0, (int)descriptors[i].VoxelCount);
     }
 
-    static void BuildDescriptors(IList<Request> requests, out GpuGridRequest[] descriptors, out uint totalVoxels)
+    void BuildDescriptors(IList<Request> requests, out GpuGridRequest[] descriptors, out uint totalVoxels)
     {
         descriptors = new GpuGridRequest[requests.Count];
-        uint offset = 0;
+        uint offset = 0, cells = 0;
         for (int i = 0; i < requests.Count; i++)
         {
             var r = requests[i];
@@ -545,9 +723,12 @@ public class TerrainGpuSampler : IDisposable
                 countZ = (uint)r.countZ,
                 outputOffset = offset,
                 voxelOffset = offset,
+                cellOffset = cells,
             };
+            d.cellCount = GpuGridRequest.CellCount(_isPlanet, d.countX, d.countY, d.countZ);
             descriptors[i] = d;
             offset += d.VoxelCount;
+            cells += d.cellCount;
         }
         totalVoxels = offset;
     }
@@ -559,11 +740,14 @@ public class TerrainGpuSampler : IDisposable
         _biasBuffer?.Dispose();
         _blendBuffer?.Dispose();
         _planetBuffer?.Dispose();
+        _caves?.Dispose();
         _groveCapsuleBuffer?.Dispose();
         _grovePlotBuffer?.Dispose();
         _groveCellStartBuffer?.Dispose();
         _groveCellItemBuffer?.Dispose();
         _groveCellYBuffer?.Dispose();
         _groveAtlasBuffer?.Dispose();
+        _columnCache?.Dispose();
+        _columnMask?.Dispose();
     }
 }

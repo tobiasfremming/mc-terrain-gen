@@ -1,0 +1,24 @@
+// AntiAliasingTests: the derivative-free helpers of Shaders/AntiAliasing.hlsl on the GPU, for extreme inputs.
+//   _In[i]  = (exponent or width, variance or dist, footprint or pixelAngle, cycles or minPixels)
+//   _Out[i] = (MC_SpecAAExponent, its peakScale, MC_AADetailFade(z, w), MC_PixelWidenFactor(x, y, z, w, 4))
+//   _Out2[i] = (MC_SpecAAAlpha2(x, y), 0, 0, 0)
+#pragma kernel CSMain
+
+#define MC_AA_NO_DERIVATIVES
+#include "../../../Shaders/AntiAliasing.hlsl"
+
+StructuredBuffer<float4> _In;
+RWStructuredBuffer<float4> _Out;
+RWStructuredBuffer<float4> _Out2;
+uint _Count;
+
+[numthreads(64, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Count) return;
+    float4 v = _In[id.x];
+    float peak;
+    float p = MC_SpecAAExponent(v.x, v.y, peak);
+    _Out[id.x] = float4(p, peak, MC_AADetailFade(v.z, v.w), MC_PixelWidenFactor(v.x, v.y, v.z, v.w, 4.0));
+    _Out2[id.x] = float4(MC_SpecAAAlpha2(v.x, v.y), 0.0, 0.0, 0.0);
+}

@@ -100,12 +100,18 @@ public class DuneHeightfield : HeightDensityField
 
     public override bool TryGetHeightBounds(out float minH, out float maxH)
     {
-        // fbm outputs stay within roughly [-1.3, 1.3]; dune terms are >= 0.
+        // fbm outputs stay within roughly [-1.3, 1.3]; each dune system's
+        // profile is in [0, 1] (scaled by sizeMod <= 0.85 + 0.5 * fbmMax for the
+        // mega dunes), so a dune height adds on one side only -- which side is
+        // its sign's business (AddAmpRange).
         const float fbmMax = 1.3f;
-        float duneMax = megaHeight * (0.85f + 0.5f * fbmMax)
-                      + secondaryHeight + rippleHeight;
-        minH = baseHeight - plainAmplitude * fbmMax - 1f;
-        maxH = baseHeight + plainAmplitude * fbmMax + duneMax + 1f;
+        float lo = baseHeight, hi = baseHeight;
+        AddAmpRange(plainAmplitude, -fbmMax, fbmMax, ref lo, ref hi);
+        AddAmpRange(megaHeight, 0f, 0.85f + 0.5f * fbmMax, ref lo, ref hi);
+        AddAmpRange(secondaryHeight, 0f, 1f, ref lo, ref hi);
+        AddAmpRange(rippleHeight, 0f, 1f, ref lo, ref hi);
+        minH = lo - 1f;
+        maxH = hi + 1f;
         return true;
     }
 

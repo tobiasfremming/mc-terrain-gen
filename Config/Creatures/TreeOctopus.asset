@@ -12,11 +12,12 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 39d3296fcbe55a0429fe582610f52ec3, type: 3}
   m_Name: TreeOctopus
   m_EditorClassIdentifier: TerrainGen.Runtime::CreatureSpecies
-  scale: 1
+  scale: 3.1
   spacing: 0
   joints: []
   headCapLength: 0
   tailTipLength: 0
+  rigidHeadJoints: 0
   legs: []
   speed: 0
   turnRateDeg: 0
@@ -96,6 +97,7 @@ MonoBehaviour:
     bodyDamping: 0
     subSteps: 0
     iterations: 0
+    locomotion: 1
     look:
       sucker: {r: 0, g: 0, b: 0, a: 0}
       subsurface: {r: 0, g: 0, b: 0, a: 0}

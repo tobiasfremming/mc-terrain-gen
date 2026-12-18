@@ -1,0 +1,8 @@
+{
+  "TAIL_SIZE": 2.2,
+  "TAIL_THICKNESS": 2.0,
+  "POUCH_HZ": 6.0,
+  "POUCH_DAMP": 24,
+  "POUCH_AIR_STIFF": 2,
+  "POUCH_MAX_SWING": 12
+}

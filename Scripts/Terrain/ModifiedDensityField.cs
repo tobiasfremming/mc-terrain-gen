@@ -128,6 +128,8 @@ public class ModifiedDensityField : DensityField
     // Reports the BASE terrain's bounds only. Edits are handled per chunk via
     // ChunkMeshJob.modsOverlapChunk (a local overlap test), which is both
     // exact and avoids one deep cave un-skipping every solid chunk world-wide.
+    public override float SurfaceRidge(Vector3 p, float fw) => source != null ? source.SurfaceRidge(p, fw) : 0f;
+
     public override bool TryGetHeightBounds(out float minH, out float maxH)
     {
         if (source == null) { minH = maxH = 0f; return false; }

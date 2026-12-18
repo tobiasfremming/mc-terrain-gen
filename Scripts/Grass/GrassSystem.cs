@@ -131,7 +131,17 @@ public sealed class GrassSystem : System.IDisposable
         kLodOffset = Shader.PropertyToID("_LodOffset"), kSegments = Shader.PropertyToID("_Segments"),
         kBladeSize = Shader.PropertyToID("_BladeSize"), kWindDir = Shader.PropertyToID("_WindDir"),
         kWindParams = Shader.PropertyToID("_WindParams"), kBendPos = Shader.PropertyToID("_BendPos"),
-        kFadeParams = Shader.PropertyToID("_FadeParams");
+        kFadeParams = Shader.PropertyToID("_FadeParams"), kPixelFloor = Shader.PropertyToID("_PixelFloor");
+
+    // The pixel floor (Grass.shader + CSCull, AntiAliasing.hlsl): x = 2 tan(fov / 2) / pixel height (world size of a
+    // pixel per metre of distance), y = min blade pixels, z = max widen, w = the mean blade width. Zero (off) for an
+    // orthographic or missing camera, or minBladePixels 0.
+    public static Vector4 PixelFloor(Camera cam, GrassSettings settings)
+    {
+        if (cam == null || settings == null || cam.orthographic || settings.minBladePixels <= 0f) return Vector4.zero;
+        float pixelAngle = 2f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight);
+        return new Vector4(pixelAngle, settings.minBladePixels, Mathf.Max(1f, settings.maxPixelWiden), settings.bladeWidth);
+    }
 
     public GrassSystem(GrassSettings settings)
     {
@@ -301,6 +311,7 @@ public sealed class GrassSystem : System.IDisposable
         if (cam == null || _material == null) return;
 
         float fadeEnd = _settings.fadeEnd;
+        Vector4 pixelFloor = PixelFloor(cam, _settings);
         float pad = _settings.bladeHeight * (1f + _settings.heightVariation) * 1.5f;
         GeometryUtility.CalculateFrustumPlanes(cam, _planes);
         for (int i = 0; i < 6; i++)
@@ -346,6 +357,7 @@ public sealed class GrassSystem : System.IDisposable
             _cs.SetFloat(kLod0Dist, _settings.lod0Distance);
             _cs.SetFloat(kLod1Dist, _settings.lod1Distance);
             _cs.SetFloat(kBoundsRadius, pad);
+            _cs.SetVector(kPixelFloor, pixelFloor);
             _cs.Dispatch(_kCull, (n * _capacity + 63) / 64, 1, 1);
 
             _cs.SetBuffer(_kFinalize, kCounters, _counters);
@@ -362,6 +374,8 @@ public sealed class GrassSystem : System.IDisposable
             shadowCastingMode = _settings.castShadows ? ShadowCastingMode.On : ShadowCastingMode.Off,
             receiveShadows = _settings.receiveShadows,
             layer = layer,
+            // the wind moves the blades: Grass.shader's MotionVectors pass (with its AlwaysRenderMotionVectors tag)
+            motionVectorMode = MotionVectorGenerationMode.Object,
         };
         Vector3 wd = windDir.sqrMagnitude > 1e-6f ? windDir.normalized : Vector3.right;
         var bladeSize = new Vector4(_settings.bladeHeight, _settings.bladeWidth, _settings.heightVariation, _settings.widthVariation);
@@ -382,6 +396,7 @@ public sealed class GrassSystem : System.IDisposable
             m.SetVector(kWindParams, windP);
             m.SetVector(kBendPos, bend);
             m.SetVector(kFadeParams, fade);
+            m.SetVector(kPixelFloor, pixelFloor);
             m.SetVector(kPlanetCenter, planetCenter);
             rp.matProps = m;
             Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _indices, _args, 1, l);

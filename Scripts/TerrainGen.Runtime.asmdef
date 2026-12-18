@@ -3,7 +3,9 @@
     "rootNamespace": "",
     "references": [
         "TerrainGen.LSystem",
-        "Unity.AI.Navigation"
+        "Unity.AI.Navigation",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.Universal.Runtime"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

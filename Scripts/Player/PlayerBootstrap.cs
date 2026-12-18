@@ -56,7 +56,9 @@ public static class PlayerBootstrap
             var go = new GameObject("Main Camera") { tag = "MainCamera" };
             cam = go.AddComponent<Camera>();
             go.AddComponent<AudioListener>();
+            CameraAntialiasing.ConfigureMain(cam);   // a camera made here: TAA
         }
+        else CameraAntialiasing.ConfigureMain(cam, keepExplicitChoice: true);   // the scene's camera: TAA unless it chose an AA mode
         cam.transform.SetParent(player.transform, false);
         cam.transform.localPosition = new Vector3(0f, 0.7f, 0f); // eye height
         cam.transform.localRotation = Quaternion.identity;
@@ -76,6 +78,8 @@ public static class PlayerBootstrap
             var digger = player.AddComponent<TerrainDigger>();
             digger.aimSource = cam.transform;
         }
+
+        AddRockColliders(player);
 
         // --- spawn ---
         // Planet mode: drop from well above the tallest possible terrain
@@ -115,5 +119,14 @@ public static class PlayerBootstrap
 
         Debug.Log($"[PlayerBootstrap] Player ready at {player.transform.position} " +
                   $"({surfaceDesc}). WASD move, mouse look, Space jump, Shift sprint, Esc frees cursor.");
+    }
+
+    // Boulder and Block rocks are scatter instances with no physics of their own; the streamer gives the ones near the player colliders.
+    static void AddRockColliders(GameObject player)
+    {
+        if (Object.FindFirstObjectByType<RockColliderStreamer>() != null) return;
+        var go = new GameObject("RockColliders");
+        var streamer = go.AddComponent<RockColliderStreamer>();
+        streamer.target = player.transform;
     }
 }

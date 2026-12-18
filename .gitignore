@@ -4,3 +4,6 @@
 # 8 variants x 3 LODs of one tree is ~12 MB of YAML.
 Config/Flora/Prototypes/
 Config/Flora/Prototypes.meta
+
+# The Wingwalker Skeleton Editor's history copies of the overrides file (local safety net, never committed)
+Tools~/SpeciesGen/WingwalkerOverridesHistory/

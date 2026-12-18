@@ -17,3 +17,4 @@ MonoBehaviour:
   radius: 100000
   center: {x: 0, y: 0, z: 0}
   spawnMargin: 40
+  caves: {fileID: 11400000, guid: 99f1648019743ee4a8e33e2e4711d1a1, type: 2}

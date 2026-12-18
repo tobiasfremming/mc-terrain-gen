@@ -16,6 +16,14 @@
 // Lit template cannot express, and pulling the full lighting stack into the
 // impostor shader once blew up the d3d11 compiler (see PlantImpostor.shader).
 // Shadows are cast (ShadowCaster pass) but not received.
+//
+// Two instanced paths in every pass: INSTANCING_ON (RenderMeshInstanced, the CPU
+// fallback) and PROCEDURAL_INSTANCING_ON (RenderMeshIndirect, the GPU-driven
+// path; FloraSetup in FloraIndirect.hlsl loads the matrix from the flora pool).
+//
+// Anti-aliasing: once a pixel covers about a leaf (_FlattenSize) the per-leaf normal, which flips light/dark from one
+// pixel to the next as the camera moves, eases toward the plant's up, so the far crown is lit as one canopy
+// (_FarFlatten). Near plants are unchanged.
 Shader "MarchingCubes/Plant"
 {
     Properties
@@ -24,6 +32,9 @@ Shader "MarchingCubes/Plant"
         _EmissionStrength ("Emission strength", Range(0, 8)) = 1.6
         _Wrap ("Wrap lighting (leaves)", Range(0, 1)) = 0.35
         _Ambient ("Ambient floor", Range(0, 1)) = 0.25
+        _FarFlatten ("Flatten leaf lighting once leaves are sub-pixel", Range(0, 1)) = 0.7
+        _FlattenSize ("Leaf size for the flattening (m)", Float) = 0.15
+        [HideInInspector] _FloraIndirect ("Has the GPU-driven flora path (FloraIndirect.hlsl); PlantScatter checks for it", Float) = 1
     }
 
     SubShader
@@ -33,12 +44,15 @@ Shader "MarchingCubes/Plant"
 
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+        #include "FloraIndirect.hlsl"
 
         CBUFFER_START(UnityPerMaterial)
         half4 _BaseColor;
         half _EmissionStrength;
         half _Wrap;
         half _Ambient;
+        half _FarFlatten;
+        float _FlattenSize;
         CBUFFER_END
         ENDHLSL
 
@@ -49,11 +63,15 @@ Shader "MarchingCubes/Plant"
 
             HLSLPROGRAM
             #pragma target 3.5
+            // the GPU-driven variant reads StructuredBuffers (FloraIndirect.hlsl); the CPU variants stay 3.5
+            #pragma target 4.5 PROCEDURAL_INSTANCING_ON
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile_instancing
+            #pragma instancing_options procedural:FloraSetup
             #pragma multi_compile_fog
             #include "PlantColor.hlsl"
+            #include "AntiAliasing.hlsl"
 
             struct Attributes
             {
@@ -69,6 +87,8 @@ Shader "MarchingCubes/Plant"
                 float3 normalWS : TEXCOORD0;
                 half4 color : COLOR;
                 float fog : TEXCOORD1;
+                float3 positionWS : TEXCOORD2;
+                float3 upWS : TEXCOORD3;      // the plant's own up (the scatter aligns it to the ground)
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
@@ -82,14 +102,19 @@ Shader "MarchingCubes/Plant"
                 o.normalWS = TransformObjectToWorldNormal(input.normalOS);
                 o.color = input.color;
                 o.fog = ComputeFogFactor(o.positionCS.z);
+                o.positionWS = posWS;
+                o.upWS = normalize(mul((float3x3)UNITY_MATRIX_M, float3(0.0, 1.0, 0.0)));
                 return o;
             }
 
             half4 Frag(Varyings i, bool isFront : SV_IsFrontFace) : SV_Target
             {
-                UNITY_SETUP_INSTANCE_ID(i);
+                FLORA_SETUP_FRAGMENT_INSTANCE_ID(i);
+                float footprint = MC_Footprint(i.positionWS);   // metres per pixel, before any branch
                 half3 n = normalize(i.normalWS);
                 if (!isFront) n = -n;
+                half farFlat = (half)(_FarFlatten * smoothstep(0.25, 1.0, footprint / max(_FlattenSize, 1e-3)));
+                n = (half3)SafeNormalize(lerp((float3)n, normalize(i.upWS), (float)farFlat));   // never NaN (n opposite up)
 
                 half3 albedo = (half3)PlantVertexAlbedo(i.color.rgb) * _BaseColor.rgb;
                 half3 sunDir = (half3)_MainLightPosition.xyz;
@@ -125,9 +150,12 @@ Shader "MarchingCubes/Plant"
 
             HLSLPROGRAM
             #pragma target 3.5
+            // the GPU-driven variant reads StructuredBuffers (FloraIndirect.hlsl); the CPU variants stay 3.5
+            #pragma target 4.5 PROCEDURAL_INSTANCING_ON
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
             #pragma multi_compile_instancing
+            #pragma instancing_options procedural:FloraSetup
             #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 
@@ -180,9 +208,12 @@ Shader "MarchingCubes/Plant"
 
             HLSLPROGRAM
             #pragma target 3.5
+            // the GPU-driven variant reads StructuredBuffers (FloraIndirect.hlsl); the CPU variants stay 3.5
+            #pragma target 4.5 PROCEDURAL_INSTANCING_ON
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
             #pragma multi_compile_instancing
+            #pragma instancing_options procedural:FloraSetup
 
             struct Attributes
             {
@@ -204,6 +235,50 @@ Shader "MarchingCubes/Plant"
             }
 
             half DepthFrag(Varyings i) : SV_Target { return 0; }
+            ENDHLSL
+        }
+
+        // SSAO runs from depth + normals: URP fills _CameraDepthTexture from this pass (DepthNormalsOut.hlsl).
+        Pass
+        {
+            Name "DepthNormals"
+            Tags { "LightMode" = "DepthNormals" }
+            ZWrite On
+
+            HLSLPROGRAM
+            #pragma target 3.5
+            // the GPU-driven variant reads StructuredBuffers (FloraIndirect.hlsl); the CPU variants stay 3.5
+            #pragma target 4.5 PROCEDURAL_INSTANCING_ON
+            #pragma vertex DepthNormalsVert
+            #pragma fragment DepthNormalsFrag
+            #pragma multi_compile_instancing
+            #pragma instancing_options procedural:FloraSetup
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #include "DepthNormalsOut.hlsl"
+
+            struct Attributes
+            {
+                float3 positionOS : POSITION;
+                float3 normalOS : NORMAL;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 normalWS : TEXCOORD0;
+            };
+
+            Varyings DepthNormalsVert(Attributes input)
+            {
+                Varyings o;
+                UNITY_SETUP_INSTANCE_ID(input);
+                o.positionCS = TransformObjectToHClip(input.positionOS);
+                o.normalWS = TransformObjectToWorldNormal(input.normalOS);
+                return o;
+            }
+
+            half4 DepthNormalsFrag(Varyings i) : SV_Target { return MC_DepthNormalsOut(i.normalWS); }
             ENDHLSL
         }
     }

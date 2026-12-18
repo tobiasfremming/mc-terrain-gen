@@ -382,10 +382,19 @@ public class CanyonVolumeField : DensityField
     {
         // Spire tops are hard-clamped to the peak cap in HeightAt, so they
         // never extend the bounds beyond peakBase+peakRange+detailAmp.
-        float peakMax = peakBase + peakRange + detailAmp;
-        float bridgeMax = enableBridges ? (bridgeHalfSpanMax * 0.9f + bridgeTubeRadiusMax + 4f) : 0f;
-        minH = floorHeight - disAmp - 2f;
-        maxH = floorHeight + peakMax + rrAmp + disAmp + bridgeMax + 2f;
+        // Sign-safe: the massif (peakBase + peakRange * ridge + detailAmp *
+        // detail, ridged terms in [0, 1]) is scaled by (1 - th) in [0, 1], so
+        // it spans [min(0, lo), max(0, hi)]; the 3D erosion shifts the surface
+        // by at most |disAmp|.
+        float mLo = peakBase, mHi = peakBase;
+        AddAmpRange(peakRange, 0f, 1f, ref mLo, ref mHi);
+        AddAmpRange(detailAmp, 0f, 1f, ref mLo, ref mHi);
+        float bridgeMax = enableBridges ? (Mathf.Abs(bridgeHalfSpanMax) * 0.9f + Mathf.Abs(bridgeTubeRadiusMax) + 4f) : 0f;
+        float lo = floorHeight + Mathf.Min(0f, mLo), hi = floorHeight + Mathf.Max(0f, mHi);
+        AddAmpRange(rrAmp, 0f, 1f, ref lo, ref hi);     // rrAmp * 0.3 * rr, rr in [0, 1] (bounded by the full amp)
+        float dis = Mathf.Abs(disAmp);
+        minH = lo - dis - 2f;
+        maxH = hi + dis + bridgeMax + 2f;
         return true;
     }
 

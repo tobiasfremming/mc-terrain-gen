@@ -1,0 +1,29 @@
+// Test probe for RockLabTileTests.Gpu_WeightsMatchCpu: the density
+// pipeline's biome selection (MC_ComputeBiomeWeightsRelief, which reads
+// _BiomeBlendBuf / _BiomeBias through MC_BiomeSelectFromBuffers) at a list of
+// (x, z) points. Only the selection is called, so none of the leaf buffers
+// DensityBiomeBlend.hlsl declares need binding.
+#pragma kernel CSMain
+
+#include "Assets/TerrainGen/Shaders/Compute/DensityBiomeBlend.hlsl"
+
+StructuredBuffer<float2> _ProbePoints;
+RWStructuredBuffer<float> _ProbeOut;   // per point: 8 weights, then 8 relief factors
+uint _ProbeCount;
+int _ProbeBiomeCount;
+
+[numthreads(64, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ProbeCount) return;
+    float2 p = _ProbePoints[id.x];
+    float w[MC_MAX_BIOMES];
+    float r[MC_MAX_BIOMES];
+    MC_ComputeBiomeWeightsRelief(p.x, p.y, w, r, _ProbeBiomeCount);
+    uint o = id.x * 16;
+    [unroll] for (int i = 0; i < MC_MAX_BIOMES; i++)
+    {
+        _ProbeOut[o + i] = w[i];
+        _ProbeOut[o + 8 + i] = r[i];
+    }
+}

@@ -1,0 +1,337 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 39d3296fcbe55a0429fe582610f52ec3, type: 3}
+  m_Name: RockCrab
+  m_EditorClassIdentifier: TerrainGen.Runtime::CreatureSpecies
+  scale: 1
+  kitVersion: 1
+  parts:
+  - rid: 999
+  - rid: 1009
+  - rid: 1010
+  - rid: 1011
+  - rid: 1015
+  - rid: 1016
+  - rid: 1017
+  - rid: 1018
+  modules:
+  - rid: 1021
+  - rid: 1025
+  - rid: 1022
+  - rid: 1023
+  - rid: 1024
+  references:
+    version: 2
+    RefIds:
+    - rid: 999
+      type: {class: ArthropodPlan, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: plan
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        form: 1
+        bodyLength: 0.31
+        bodyWidth: 1.32
+        bodyBulk: 0.44
+        legPairs: 0
+        legLength: 0.7
+        legFormula: []
+        frontYawDeg: 60
+        backYawDeg: 135
+        legBulk: 1.3
+        posture: 1.1
+        stepFroude: 0
+        speedFroude: 0
+        clawSize: 1.2
+        crusherRatio: 1.35
+        lumps: 0.058
+        lumpRidge: 0.6
+        outline: 0
+        clawYawDeg: 20
+        tuck: 1
+        tuckScareSeconds: 14
+        travel: 0
+        legFlatten: 0
+    - rid: 1009
+      type: {class: SpineField, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: marginTeeth
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        loft: carapace
+        count: 4
+        row: 0
+        tMin: 0.56
+        tMax: 0.86
+        phiMinDeg: -4
+        phiMaxDeg: -4
+        lengthMin: 0.026
+        lengthMax: 0.0299
+        baseRatio: 0.85
+        tipRatio: 0.42
+        startScale: 1.15
+        endScale: 0.75
+        leanDeg: -28
+        curveDeg: 0
+        spacing: 0
+        seed: 1
+        layer: 0
+        sides: 8
+    - rid: 1010
+      type: {class: SpineField, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: frontLobe
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        loft: carapace
+        count: 1
+        row: 0
+        tMin: 0.975
+        tMax: 0.975
+        phiMinDeg: 62
+        phiMaxDeg: 62
+        lengthMin: 0.018
+        lengthMax: 0.018
+        baseRatio: 1
+        tipRatio: 0.5
+        startScale: 1
+        endScale: 1
+        leanDeg: -45
+        curveDeg: 0
+        spacing: 0
+        seed: 1
+        layer: 0
+        sides: 8
+    - rid: 1011
+      type: {class: SpineField, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: orbitTooth
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        loft: carapace
+        count: 1
+        row: 0
+        tMin: 0.93
+        tMax: 0.93
+        phiMinDeg: 18
+        phiMaxDeg: 18
+        lengthMin: 0.017
+        lengthMax: 0.017
+        baseRatio: 0.9
+        tipRatio: 0.45
+        startScale: 1
+        endScale: 1
+        leanDeg: -35
+        curveDeg: 0
+        spacing: 0
+        seed: 1
+        layer: 0
+        sides: 8
+    - rid: 1015
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: hair0
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        leg: leg0
+        fromSegment: 2
+        toSegment: 4
+        perMetre: 260
+        aroundDeg: -150
+        spreadDeg: 45
+        length: 0.011
+        lengthJitter: 0.35
+        baseRatio: 0.12
+        tipRatio: 0
+        leanDeg: 62
+        curveDeg: 10
+        seed: 11
+        layer: 9
+        sides: 4
+    - rid: 1016
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: hair1
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        leg: leg1
+        fromSegment: 2
+        toSegment: 4
+        perMetre: 260
+        aroundDeg: -150
+        spreadDeg: 45
+        length: 0.011
+        lengthJitter: 0.35
+        baseRatio: 0.12
+        tipRatio: 0
+        leanDeg: 62
+        curveDeg: 10
+        seed: 12
+        layer: 9
+        sides: 4
+    - rid: 1017
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: hair2
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        leg: leg2
+        fromSegment: 2
+        toSegment: 4
+        perMetre: 260
+        aroundDeg: -150
+        spreadDeg: 45
+        length: 0.011
+        lengthJitter: 0.35
+        baseRatio: 0.12
+        tipRatio: 0
+        leanDeg: 62
+        curveDeg: 10
+        seed: 13
+        layer: 9
+        sides: 4
+    - rid: 1018
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: hair3
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        leg: leg3
+        fromSegment: 2
+        toSegment: 4
+        perMetre: 260
+        aroundDeg: -150
+        spreadDeg: 45
+        length: 0.011
+        lengthJitter: 0.35
+        baseRatio: 0.12
+        tipRatio: 0
+        leanDeg: 62
+        curveDeg: 10
+        seed: 14
+        layer: 9
+        sides: 4
+    - rid: 1021
+      type: {class: Wander, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+    - rid: 1025
+      type: {class: KeepApart, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        clearance: 0.35
+    - rid: 1022
+      type: {class: Skin, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        dorsal: {r: 0.33, g: 0.15, b: 0.12, a: 1}
+        flank: {r: 0.42, g: 0.22, b: 0.17, a: 1}
+        belly: {r: 0.7, g: 0.58, b: 0.46, a: 1}
+        pattern: {r: 0.58, g: 0.56, b: 0.52, a: 1}
+        patternType: 2
+        patternScale: 30
+        patternContrast: 0.55
+        patternSoftness: 0.4
+        spotScale: 0.42
+        smoothness: 0.16
+        rimStrength: 0.12
+        subsurface: 0
+        sizeJitter: 0.1
+        hueJitter: 0.02
+        valueJitter: 0.08
+    - rid: 1023
+      type: {class: Chitin, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        bandColor: {r: 0.12, g: 0.08, b: 0.07, a: 1}
+        sheen: 0
+        sheenColor: {r: 0, g: 0, b: 0, a: 1}
+    - rid: 1024
+      type: {class: Layers, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        rows:
+        - partId: 0
+          model: 1
+          noPattern: 0
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0, g: 0, b: 0, a: 1}
+          tintAmount: 0
+          smoothnessScale: 0.9
+        - partId: 1
+          model: 1
+          noPattern: 0
+          limbPattern: 1
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0, g: 0, b: 0, a: 1}
+          tintAmount: 0
+          smoothnessScale: 1
+        - partId: 2
+          model: 4
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0.05, g: 0.04, b: 0.04, a: 1}
+          tintAmount: 0.92
+          smoothnessScale: 1.2
+        - partId: 9
+          model: 1
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 2
+          tint: {r: 0, g: 0, b: 0, a: 1}
+          tintAmount: 0.9
+          smoothnessScale: 0.6

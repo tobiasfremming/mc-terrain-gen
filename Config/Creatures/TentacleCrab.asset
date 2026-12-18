@@ -1,0 +1,524 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 39d3296fcbe55a0429fe582610f52ec3, type: 3}
+  m_Name: TentacleCrab
+  m_EditorClassIdentifier: TerrainGen.Runtime::CreatureSpecies
+  scale: 1.6
+  kitVersion: 1
+  parts:
+  - rid: 999
+  - rid: 1009
+  - rid: 1010
+  - rid: 1011
+  - rid: 1012
+  - rid: 1013
+  - rid: 1014
+  - rid: 1015
+  - rid: 1016
+  - rid: 1017
+  - rid: 1018
+  - rid: 1019
+  - rid: 1020
+  - rid: 1021
+  - rid: 1022
+  modules:
+  - rid: 1024
+  - rid: 1025
+  - rid: 1026
+  - rid: 1027
+  references:
+    version: 2
+    RefIds:
+    - rid: 999
+      type: {class: ArthropodPlan, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: plan
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        form: 1
+        bodyLength: 0.29
+        bodyWidth: 1.07
+        bodyBulk: 0.5
+        legPairs: 3
+        legLength: 1.85
+        legFormula: []
+        frontYawDeg: 60
+        backYawDeg: 130
+        legBulk: 0
+        posture: 0
+        stepFroude: 0
+        speedFroude: 0
+        clawSize: 0.75
+        crusherRatio: 1.25
+        lumps: 0.052
+        lumpRidge: 0.35
+        outline: 1
+        clawYawDeg: 30
+        tuck: 0
+        tuckScareSeconds: 0
+        travel: 0
+        legFlatten: 0.15
+    - rid: 1009
+      type: {class: RigidCone, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: rostrum
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0.035, z: 0.075}
+          slot: 0
+        mirror: 0
+        direction: {x: 0, y: 0.25, z: 0.97}
+        length: 0.055
+        radiusStart: 0.011
+        radiusEnd: 0.001
+        curveDeg: -10
+        fangLength: 0
+        ownBone: 0
+    - rid: 1010
+      type: {class: RigidCone, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: rostrumSpine
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0.05, z: 0.07}
+          slot: 0
+        mirror: 0
+        direction: {x: 0, y: 0.85, z: 0.5}
+        length: 0.03
+        radiusStart: 0.007
+        radiusEnd: 0.001
+        curveDeg: -8
+        fangLength: 0
+        ownBone: 0
+    - rid: 1011
+      type: {class: Tendril, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: tentacle
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0.018, y: -0.03, z: 0.035}
+          slot: 0
+        mirror: 1
+        direction: {x: 0.15, y: -0.55, z: 0.82}
+        length: 0.18
+        segments: 12
+        rootRadius: 0.011
+        tipRadius: 0.0015
+        curlDeg: 112
+        bendLimitDeg: 28
+        muscle: 0.7
+        damping: 6
+        mass: 0.009
+        writheDeg: 10
+        writheHz: 0.7
+        reach: 0.7
+        holdSeconds: 2
+        releaseSpeed: 0.25
+        layer: 9
+    - rid: 1012
+      type: {class: Tendril, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: feeler
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0.04, y: -0.026, z: 0.03}
+          slot: 0
+        mirror: 1
+        direction: {x: 0.5, y: -0.4, z: 0.77}
+        length: 0.12
+        segments: 8
+        rootRadius: 0.007
+        tipRadius: 0.001
+        curlDeg: 96
+        bendLimitDeg: 28
+        muscle: 0.7
+        damping: 6
+        mass: 0.006
+        writheDeg: 14
+        writheHz: 1.1
+        reach: 0
+        holdSeconds: 1.6
+        releaseSpeed: 0.25
+        layer: 9
+    - rid: 1013
+      type: {class: SpineField, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: spines
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        loft: carapace
+        count: 34
+        row: 0
+        tMin: 0.06
+        tMax: 0.9
+        phiMinDeg: 8
+        phiMaxDeg: 88
+        lengthMin: 0.012
+        lengthMax: 0.026
+        baseRatio: 0.34
+        tipRatio: 0
+        startScale: 1.15
+        endScale: 0.8
+        leanDeg: 18
+        curveDeg: -10
+        spacing: 0.034
+        seed: 3
+        layer: 0
+        sides: 6
+    - rid: 1014
+      type: {class: SpineField, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: marginSpines
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        loft: carapace
+        count: 7
+        row: 1
+        tMin: 0.08
+        tMax: 0.86
+        phiMinDeg: -6
+        phiMaxDeg: -6
+        lengthMin: 0.016
+        lengthMax: 0.024
+        baseRatio: 0.32
+        tipRatio: 0
+        startScale: 1.1
+        endScale: 0.75
+        leanDeg: 25
+        curveDeg: -8
+        spacing: 0
+        seed: 1
+        layer: 0
+        sides: 6
+    - rid: 1015
+      type: {class: SpineField, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: midSpines
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        loft: carapace
+        count: 5
+        row: 1
+        tMin: 0.18
+        tMax: 0.78
+        phiMinDeg: 78
+        phiMaxDeg: 78
+        lengthMin: 0.02
+        lengthMax: 0.028
+        baseRatio: 0.32
+        tipRatio: 0
+        startScale: 1
+        endScale: 1
+        leanDeg: 12
+        curveDeg: -8
+        spacing: 0
+        seed: 1
+        layer: 0
+        sides: 6
+    - rid: 1016
+      type: {class: Chela, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: crusherClaw
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        leg: crusher
+        palmLength: 0.117
+        palmHeight: 0.0468
+        palmWidth: 0.0351
+        wrist: 0.6
+        square: 2
+        fingerLength: 0.078
+        fingerHeight: 0.0221
+        fingerWidth: 0.85
+        dactylScale: 1.05
+        openDeg: 14
+        curveDeg: 18
+        pitchDeg: 8
+        rollDeg: 20
+        yawDeg: 35
+        tipRound: 0.2
+        teeth: 4
+        toothSize: 0.0078
+        molar: 1.6
+        tipFraction: 0.3
+        spines: 12
+        spineLength: 0.0143
+        seed: 5
+        layer: 1
+        tipLayer: 2
+        spineLayer: 1
+        around: 14
+    - rid: 1017
+      type: {class: Chela, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: cutterClaw
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        leg: cutter
+        palmLength: 0.09
+        palmHeight: 0.0306
+        palmWidth: 0.02295
+        wrist: 0.6
+        square: 2
+        fingerLength: 0.06
+        fingerHeight: 0.01445
+        fingerWidth: 0.85
+        dactylScale: 1.05
+        openDeg: 14
+        curveDeg: 18
+        pitchDeg: 8
+        rollDeg: 20
+        yawDeg: 35
+        tipRound: 0.2
+        teeth: 6
+        toothSize: 0.004
+        molar: 1
+        tipFraction: 0.3
+        spines: 12
+        spineLength: 0.011
+        seed: 6
+        layer: 1
+        tipLayer: 2
+        spineLayer: 1
+        around: 14
+    - rid: 1018
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: legSpines0
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        leg: leg0
+        fromSegment: 2
+        toSegment: 4
+        perMetre: 75
+        aroundDeg: 10
+        spreadDeg: 75
+        length: 0.012
+        lengthJitter: 0.35
+        baseRatio: 0.32
+        tipRatio: 0
+        leanDeg: 45
+        curveDeg: -10
+        seed: 21
+        layer: 1
+        sides: 5
+    - rid: 1019
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: legSpines1
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        leg: leg1
+        fromSegment: 2
+        toSegment: 4
+        perMetre: 75
+        aroundDeg: 10
+        spreadDeg: 75
+        length: 0.012
+        lengthJitter: 0.35
+        baseRatio: 0.32
+        tipRatio: 0
+        leanDeg: 45
+        curveDeg: -10
+        seed: 22
+        layer: 1
+        sides: 5
+    - rid: 1020
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: legSpines2
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        leg: leg2
+        fromSegment: 2
+        toSegment: 4
+        perMetre: 75
+        aroundDeg: 10
+        spreadDeg: 75
+        length: 0.012
+        lengthJitter: 0.35
+        baseRatio: 0.32
+        tipRatio: 0
+        leanDeg: 45
+        curveDeg: -10
+        seed: 23
+        layer: 1
+        sides: 5
+    - rid: 1021
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: crusherSpines
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        leg: crusher
+        fromSegment: 1
+        toSegment: 2
+        perMetre: 90
+        aroundDeg: 0
+        spreadDeg: 90
+        length: 0.011
+        lengthJitter: 0.35
+        baseRatio: 0.32
+        tipRatio: 0
+        leanDeg: 45
+        curveDeg: -10
+        seed: 31
+        layer: 1
+        sides: 5
+    - rid: 1022
+      type: {class: LimbSpines, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: cutterSpines
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        leg: cutter
+        fromSegment: 1
+        toSegment: 2
+        perMetre: 90
+        aroundDeg: 0
+        spreadDeg: 90
+        length: 0.011
+        lengthJitter: 0.35
+        baseRatio: 0.32
+        tipRatio: 0
+        leanDeg: 45
+        curveDeg: -10
+        seed: 32
+        layer: 1
+        sides: 5
+    - rid: 1024
+      type: {class: Wander, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+    - rid: 1025
+      type: {class: Skin, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        dorsal: {r: 0.5, g: 0.07, b: 0.05, a: 1}
+        flank: {r: 0.78, g: 0.22, b: 0.09, a: 1}
+        belly: {r: 0.94, g: 0.85, b: 0.7, a: 1}
+        pattern: {r: 0.66, g: 0.12, b: 0.07, a: 1}
+        patternType: 2
+        patternScale: 24
+        patternContrast: 0.35
+        patternSoftness: 0.5
+        spotScale: 0.4
+        smoothness: 0.5
+        rimStrength: 0.35
+        subsurface: 0.1
+        sizeJitter: 0.07
+        hueJitter: 0.02
+        valueJitter: 0.06
+    - rid: 1026
+      type: {class: Chitin, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        bandColor: {r: 0.4, g: 0.18, b: 0.62, a: 1}
+        sheen: 0
+        sheenColor: {r: 0, g: 0, b: 0, a: 1}
+    - rid: 1027
+      type: {class: Layers, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        rows:
+        - partId: 0
+          model: 1
+          noPattern: 0
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0, g: 0, b: 0, a: 1}
+          tintAmount: 0
+          smoothnessScale: 1.2
+        - partId: 1
+          model: 1
+          noPattern: 0
+          limbPattern: 1
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0, g: 0, b: 0, a: 1}
+          tintAmount: 0
+          smoothnessScale: 1.2
+        - partId: 2
+          model: 4
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0.14, g: 0.07, b: 0.06, a: 1}
+          tintAmount: 0.8
+          smoothnessScale: 0
+        - partId: 9
+          model: 0
+          noPattern: 0
+          limbPattern: 1
+          noGrain: 0
+          fineGrain: 1
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 2
+          tint: {r: 0, g: 0, b: 0, a: 1}
+          tintAmount: 0.85
+          smoothnessScale: 0

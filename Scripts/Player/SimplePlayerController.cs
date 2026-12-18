@@ -3,6 +3,7 @@ using UnityEngine;
 // First-person controller for walking on the marching-cubes terrain.
 // Uses the classic Input API (the project has activeInputHandler = Both).
 // WASD move, mouse look, Space jump, LeftShift sprint, Escape releases the cursor.
+// (opt-in flyMode, the creature labs) Q up, E down, no gravity: hover anywhere to look at a creature from every angle.
 //
 // Deliberately only owns HORIZONTAL input and look -- orientation ("which
 // way is up") is GravityAligner's job, and vertical velocity/ground-snap/
@@ -19,6 +20,11 @@ public class SimplePlayerController : MonoBehaviour
     [Header("Movement")]
     public float walkSpeed = 6f;
     public float sprintSpeed = 60f;
+
+    [Header("Fly (opt-in)")]
+    [Tooltip("Q flies up, E down, and gravity is off (VesperLab turns it on)")]
+    public bool flyMode;
+    public float flySpeed = 4f;
 
     [Header("Look")]
     public Transform cameraTransform;
@@ -64,6 +70,13 @@ public class SimplePlayerController : MonoBehaviour
         Cursor.visible = !locked;
     }
 
+    // Sets the camera pitch (degrees, down positive), e.g. after a teleport. Yaw is the body's, set by the caller.
+    public void SetPitch(float degrees)
+    {
+        _pitch = Mathf.Clamp(degrees, -pitchLimit, pitchLimit);
+        if (cameraTransform) cameraTransform.localRotation = Quaternion.Euler(_pitch, 0f, 0f);
+    }
+
     void HandleLook()
     {
         float mx = Input.GetAxis("Mouse X") * mouseSensitivity;
@@ -81,6 +94,16 @@ public class SimplePlayerController : MonoBehaviour
 
         float speed = Input.GetKey(KeyCode.LeftShift) ? sprintSpeed : walkSpeed;
         bool jumpPressed = Input.GetKeyDown(KeyCode.Space);
+
+        if (flyMode)
+        {
+            // hover: Q up, E down along this frame's up, no gravity (sprint speeds both up)
+            float v = (Input.GetKey(KeyCode.Q) ? 1f : 0f) - (Input.GetKey(KeyCode.E) ? 1f : 0f);
+            float k = Input.GetKey(KeyCode.LeftShift) ? sprintSpeed / walkSpeed : 1f;
+            Vector3 fly = (transform.right * input.x + transform.forward * input.y) * speed + transform.up * (v * flySpeed * k);
+            _cc.Move(fly * Time.deltaTime);
+            return;
+        }
 
         Vector3 verticalDelta = _characterGravity.Tick(jumpPressed);
 

@@ -46,6 +46,10 @@ public class GrassSettings : ScriptableObject
     public float lod0Distance = 10f;
     [Tooltip("Within this distance blades have 3 segments; beyond it, one triangle.")]
     public float lod1Distance = 26f;
+    [Tooltip("Anti-aliasing: a blade is never drawn narrower than this many pixels. Blades farther out widen and the cull keeps the same fraction of them, so the covered ground stays the same (fewer, wider blades) instead of sub-pixel blades sparkling as the camera moves. 0 = off.")]
+    [Range(0f, 3f)] public float minBladePixels = 1f;
+    [Tooltip("The most a blade widens for minBladePixels (beyond that distance blades thin below it again).")]
+    [Range(1f, 8f)] public float maxPixelWiden = 4f;
 
     [Header("Interaction")]
     [Tooltip("Blades within this radius of the viewer bend away from it. 0 = off.")]

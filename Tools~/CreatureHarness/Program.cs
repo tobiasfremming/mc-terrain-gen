@@ -7,6 +7,9 @@
 //                                                   (exit 1), or write them (the Unity menu writes the same bytes)
 //   kit-convert <Species> <NewName>                 write Config/Creatures/<NewName>.asset: the legacy species as
 //                                                   kit parts + modules (kitVersion 1, mirror/pattern sugar)
+//   stats <Species> | trace <Species> ... | pose-dump <Species> --out DIR ...
+//                                                   authoring tools (HarnessTools.cs): gait / stance numbers, the bone
+//                                                   trace (CSV per tick, per phase), the skinned mesh per phase (OBJ)
 // Exit code: the number of failures (0 = green). Statuses: PASS, FAIL, SKIP (Inconclusive/Ignore, or the
 // harness skip list below), NATIVE (RealUnity mode: the test reached engine code the harness cannot run),
 // XFAIL / XPASS (kKnown: a known offline divergence or a recorded finding).
@@ -35,20 +38,39 @@ public static class Program
     //             in the species or the code, never by loosening the check.
     static readonly Dictionary<string, string> kKnown = new Dictionary<string, string>
     {
-        { "CreatureMonitorTests.Monitor_TightTurn_LegsClearTheTrunk",
-          "offline: drift at wander seed 3 t=3208 of a 60 s run; fails the same on a7665f2 (before the legs merge); PASSES in Unity 2026-10-18" },
-        { "CreatureMonitorTests.Monitor_MaxBend_NoInvertedTriangles",
-          "offline: one near-zero triangle (-2e-6) at t=324; fails the same on a7665f2; PASSES in Unity 2026-10-18" },
-        { "CreatureKitTests(DesertMonitor).MaxBend",
-          "offline: the same near-zero triangle as Monitor_MaxBend_NoInvertedTriangles; PASSES in Unity 2026-10-18" },
-        { "CreatureKitTests(KitMonitor).MaxBend",
-          "offline: KitMonitor is DesertMonitor in the kit format (bit-identical): the same near-zero triangle 3356 at t=324" },
-        { "CreatureKitTests(WingedSerpent).Gait",
-          "finding: a hind foot at full reach (0.999) is dragged 0.5-5.5 mm while the gait throttle holds the body at 0 (weave t=7.2..13.7 s); fails in Unity 2026-10-18 too (weave t=3.60: foot 3 slid 0.574 mm)" },
-        { "CreatureKitTests(WingedSerpent).Size",
-          "offline: stop-go walk (throttle 0 on ~25 %) makes the motion chaotic: 0.9x/1.1x distance 6 % apart; PASSES in Unity 2026-10-18" },
+        // (2026-10-19, rigid head: the monitor's two near-zero-triangle / drift entries and their kit copies pass offline now
+        // and were removed; the dragon's Size moved the other way - float chaos, not the head. On merge/next the wyvern's MaxBend and Size pass offline again and were removed)
+        // Seeded samples of chaotic runs: the rigid head moves which seeds land in a failure mode the integration branch
+        // has too (measured 2026-10-19 on more seeds, integration 310a026+ vs this branch; findings for their owners)
+        // (R38 climbing fix 2026-10-19: CreatureClimbWhipTests.LabCycle_SlopedBuriedFoot_NoWhip passes offline and in Unity again - entry removed)
+        // (dragon v3 2026-10-19, four limbs + wing-walk: SkyDragon Size (steps 75 vs 77) and Brain_Manoeuvres(1,0.94) pass offline - entries removed)
+        // feat/wyvern-trees (32795f7: racetrack laps green on seeds 1,2); seeds 3,4 still fail offline - findings for the flight owner
+        { "WingedSerpentTreeTests.Perch_TreeCrown_Brain(0.9,3)",
+          "finding: no perch within 3 minutes at x0.9 seed 3 (approaches rejected 14, room 13, aborted 2, 2 flights); known open on feat/wyvern-trees (32795f7), seen again on merge/next with the rigid head" },
+        { "WingedSerpentTreeTests.Perch_TreeCrown_Brain(1.1,4)",
+          "finding: x1.1 seed 4 puts a joint 6 cm into the bark on the way (bound 5.5 mm); known open on feat/wyvern-trees (32795f7), seen again on merge/next with the rigid head" },
+        // (2026-10-20, arthropod archetype: the king crab on the crab plan, walking sideways) CreatureTendrilTests.Tendril_Size_FroudeSimilar
+        // passes offline again - its entry (a chaos-sensitive instantaneous hang on the old tripod walk) was removed
         { "CreatureKitTests(TestHexapod).Size",
           "finding: stop-go walk (throttle 0 on 27 % of a straight walk): 0.9x/1.1x distance 1.4 % apart (test fixture, Task 10); fails in Unity 2026-10-18 too (5.1733 vs 5.3894, 4.2 % apart)" },
+        // (2026-10-20, kit services: check 13 PoseSweep and the Gait check on the drawn feet are new; what they found in the
+        // shipped species on their first run - findings for the species' owners, full lists in the kit-services report)
+        { "CreatureKitTests(Delver).PoseSweep",
+          "finding: lunge / rise - the burst folds the band between spine joints 5 and 6 (the neck's last joint against the carapace's front edge; 2026-10-26: the dive and the rest curl are fixed by Burrow.carapaceEase / headPivotHalf); the burst's turn needs the shell to tip (Burrow.carapaceLean 0.15: up to 22 deg) or a softer burst - a look call for the user" },
+        { "CreatureKitTests(Hexadrake).PoseSweep",
+          "finding: launch - wingarm.R bone 1 (elbow blend) inverts; beat / glide / flare / touchdown / wing-walk - triangle 8179 (spine joints 6/7, the shoulder) inverts again and again; a 64 deg kink at spine joint 15 in a later launch" },
+        { "CreatureKitTests(SkyDragon).PoseSweep",
+          "finding: launch - the shoulder blend (spine joint 40 with arm bone 78) inverts; beat / flare (spine 14 with arm bones 72/75), touchdown (spine 11/12, 18/19), glide (spine 5/4) invert or flip normals; wing.R bone 13 normal flips in the beat" },
+        { "CreatureKitTests(WingedSerpent).PoseSweep",
+          "finding: launch / beat - the shoulder blend (spine joint 6 with arm bone 36) inverts; touchdown - an accordion kink of 75 deg at spine joint 2 (limit 18) with an inverted triangle at joint 1/2" },
+        { "CreatureKitTests(WingedSerpent).Gait",
+          "finding: wing-walk - the planted hand's thumb claw skates 3.8 % of the arm's length over a plant (SkyDragon 0.99 %, under the 1 % bound)" },
+        // (2026-10-29, the Wingwalker's first skin: its PoseSweep runs now; the body loft itself is clean in every phase but one
+        // frame-twist case below - findings for the motion / limb owners, details in skin-step1-report.md)
+        { "CreatureKitTests(Wingwalker).PoseSweep",
+          "finding: launch - the hind DrakeLeg's haunch blend (spine joint 18 with hind bone 50, placeholder limb) inverts / flips a normal at t=19.2 s; launch - the chain kinks 58 deg at the arm joint 13 (limit 12) at t=49.4 s (sim, hidden while skeleton-only); touchdown - the tail's frames roll 74 deg between joints 22 and 23 at t=83.7 s and the flat tail ribbon's skin (bones 22/23) flips a normal" },
+        // (2026-10-26, the group fix: check 14 Group - RockCrab, Delver and ShaggyMonitor walked into each other; the KeepApart
+        // module (KitGroup + Separation, capsules of the real mesh) keeps them clear - their entries were removed)
     };
 
     sealed class Case
@@ -77,6 +99,7 @@ public static class Program
             case "kit-convert": return KitConvert(filters);
             case "catalogue": return Catalogue(filters.Contains("--write"));
             case "test": return Run(Discover(filters, excludeCats), verbose);
+            case "stats": case "trace": case "pose-dump": return HarnessTools.Run(mode, filters);
             default:
                 Console.WriteLine("usage: CreatureHarness test [filter ...] [-v] [--exclude-category C] | list [filter ...] | species");
                 return 2;
@@ -242,6 +265,8 @@ public static class Program
         foreach (Case c in cases)
         {
             string reason = SkipReason(c.Name);
+            // [Ignore("...")] on the test (NUnit's: Unity skips it too)
+            if (reason == null && c.Method.GetCustomAttribute<IgnoreAttribute>() is IgnoreAttribute ig) reason = "ignored: " + ig.Reason;
             if (reason != null) { skip++; console.WriteLine($"SKIP {c.Name}: {reason}"); continue; }
             string fkey = c.Fixture.FullName + "|" + (c.FixtureArgs == null ? "" : string.Join(",", c.FixtureArgs.Select(Show)));
             var log = new StringWriter();

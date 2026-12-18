@@ -33,9 +33,9 @@ namespace CreatureKit
     }
 
     [Serializable]
-    [Part("SpineBody", PartKind.Body, Bones = "= joints", Summary = "Bend-limited follow-the-leader chain riding the ground or a climbed surface (CreatureSim). The body of every walker, snake and the wyvern.",
+    [Part("SpineBody", PartKind.Body, Bones = "= joints", Summary = "Bend-limited follow-the-leader chain riding the ground or a climbed surface (CreatureSim). The body of every walker, snake and the wyvern. Its head is rigid by default (rigidHeadJoints: auto from the profile; 0 = off).",
           System = "CreatureSim chain + grounding", MaterialLayers = new[] { 0 }, UseWhen = "anything with a backbone or a segmented trunk")]
-    public sealed class SpineBody : CreaturePart
+    public sealed partial class SpineBody : CreaturePart
     {
         [Param(ParamUnit.Metres, "segment length (joint spacing)", Example = "monitor 0.06, snake 0.03")] public float spacing = 0.06f;
         [Param(ParamUnit.Metres, "snout cap length in front of joint 0")] public float headCapLength = 0.05f;
@@ -44,10 +44,26 @@ namespace CreatureKit
         [Param(ParamUnit.Struct, "profile keys (sugar): interpolated to jointCount joints; >= 2 keys, t = 0 and t = 1 included")] public ProfileKey[] profile = new ProfileKey[0];
         [Param(ParamUnit.Count, "joints made from the profile (ignored when joints are written out)", Min = 2, Max = 128)] public int jointCount;
         [Param(ParamUnit.Count, "profile: joints 1..rigidHead are rigid (neck stiffness)", Min = 0, Max = 8)] public int rigidHead;
+        [Param(ParamUnit.Count, "rigid head: the first N joints move as one rigid body (no bend, draping or twist between them; the neck behind bends). -1 = auto: the joints up to where the body first narrows (in its front half), 0 = off (the body deforms all the way)", Min = -1, Max = 16, Default = "-1 (auto)", Example = "monitor 3 (auto), snake 2")] public int rigidHeadJoints = -1;
         [Param(ParamUnit.Count, "mesh: vertices around each ring", Default = "16")] public int ringSegments = 16;
         [Param(ParamUnit.Count, "mesh: rings per spine segment", Default = "3")] public int ringsPerSegment = 3;
 
         public int JointCount => joints != null && joints.Length > 0 ? joints.Length : jointCount;
+        // The rigid head's joint count (rigidHeadJoints resolved: auto from the joints, at most JointCount - 1).
+        public int RigidHeadJoints => rigidHeadJoints >= 0 ? Mathf.Min(rigidHeadJoints, Mathf.Max(0, JointCount - 1)) : AutoHead(BuildJoints());
+
+        // A spine body's head: the joints in front of the neck - the first joint at least kNeckStep narrower than its
+        // predecessor, looked for in the front half (the monitor's snout-skull-jaw 0..2 before the neck at 3, -10 %; a
+        // snake's 0..1, -40 %; the dragon's 0..1). No neck there (a worm, an eel tapering gently into its tail, a body
+        // that only widens), or a head of one joint: 0.
+        const float kNeckStep = 0.05f;
+        public static int AutoHead(SpineJoint[] js)
+        {
+            int n = js != null ? js.Length : 0;
+            for (int i = 1; i <= n / 2; i++)
+                if (js[i].halfWidth < (1f - kNeckStep) * js[i - 1].halfWidth) return i >= 2 ? i : 0;
+            return 0;
+        }
         public float BodyLength => headCapLength + spacing * (JointCount - 1) + tailTipLength;
         public override int BoneCount(in SpeciesCtx c) => JointCount;
         protected override void CopyArrays() { joints = (JointDef[])joints?.Clone(); profile = (ProfileKey[])profile?.Clone(); }
@@ -56,6 +72,7 @@ namespace CreatureKit
         {
             if (JointCount < 2) return $"{id}: needs at least 2 joints (joints, or profile + jointCount)";
             if (!(spacing > 0f)) return $"{id}: spacing must be > 0";
+            if (rigidHeadJoints < -1 || rigidHeadJoints > JointCount - 1) return $"{id}: rigidHeadJoints {rigidHeadJoints} out of range -1..{JointCount - 1}";
             if ((joints == null || joints.Length == 0))
             {
                 if (profile == null || profile.Length < 2) return $"{id}: profile needs >= 2 keys";
@@ -91,29 +108,46 @@ namespace CreatureKit
 
         static float Channel(in ProfileKey k, int ch) => ch == 0 ? k.halfWidth : ch == 1 ? k.halfHeight : ch == 2 ? k.clearance : k.bendLimitDeg;
 
-        // Monotone cubic Hermite (Fritsch-Carlson) through the keys: smooth, no overshoot between keys (a body
-        // never bulges past its widest key), exact at every key.
-        public float Profile(float t, int ch)
+        // Monotone cubic Hermite through the keys (MonotoneCubic): smooth, no overshoot between keys (a body never
+        // bulges past its widest key), exact at every key.
+        public float Profile(float t, int ch) => MonotoneCubic.Eval(new Keys(profile, ch), t);
+
+        readonly struct Keys : MonotoneCubic.IKeys
         {
-            ProfileKey[] k = profile;
-            int n = k.Length;
-            if (t <= k[0].t) return Channel(k[0], ch);
-            if (t >= k[n - 1].t) return Channel(k[n - 1], ch);
+            readonly ProfileKey[] k; readonly int ch;
+            public Keys(ProfileKey[] k, int ch) { this.k = k; this.ch = ch; }
+            public int Count => k.Length;
+            public float X(int i) => k[i].t;
+            public float Y(int i) => Channel(k[i], ch);
+        }
+    }
+
+    // Monotone cubic Hermite (Fritsch-Carlson) through keys (x increasing): smooth, no overshoot between keys, exact
+    // at every key, flat outside them. SpineBody.Profile's interpolation (extracted unchanged, arithmetic and all, so
+    // every shipped body keeps its joints bit for bit); FlowBody uses it for its channels. No allocation (struct keys).
+    public static class MonotoneCubic
+    {
+        public interface IKeys { int Count { get; } float X(int i); float Y(int i); }
+
+        public static float Eval<K>(in K k, float t) where K : struct, IKeys
+        {
+            int n = k.Count;
+            if (t <= k.X(0)) return k.Y(0);
+            if (t >= k.X(n - 1)) return k.Y(n - 1);
             int i = 0;
-            while (i < n - 2 && t >= k[i + 1].t) i++;
-            if (t == k[i].t) return Channel(k[i], ch);
-            float h = k[i + 1].t - k[i].t, y0 = Channel(k[i], ch), y1 = Channel(k[i + 1], ch);
-            float m0 = Tangent(i, ch), m1 = Tangent(i + 1, ch);
-            float s = (t - k[i].t) / h, s2 = s * s, s3 = s2 * s;
+            while (i < n - 2 && t >= k.X(i + 1)) i++;
+            if (t == k.X(i)) return k.Y(i);
+            float h = k.X(i + 1) - k.X(i), y0 = k.Y(i), y1 = k.Y(i + 1);
+            float m0 = Tangent(k, i), m1 = Tangent(k, i + 1);
+            float s = (t - k.X(i)) / h, s2 = s * s, s3 = s2 * s;
             return (2f * s3 - 3f * s2 + 1f) * y0 + (s3 - 2f * s2 + s) * h * m0 + (-2f * s3 + 3f * s2) * y1 + (s3 - s2) * h * m1;
         }
 
-        float Tangent(int i, int ch)
+        static float Tangent<K>(in K k, int i) where K : struct, IKeys
         {
-            ProfileKey[] k = profile;
-            int n = k.Length;
-            float dPrev = i > 0 ? (Channel(k[i], ch) - Channel(k[i - 1], ch)) / (k[i].t - k[i - 1].t) : 0f;
-            float dNext = i < n - 1 ? (Channel(k[i + 1], ch) - Channel(k[i], ch)) / (k[i + 1].t - k[i].t) : 0f;
+            int n = k.Count;
+            float dPrev = i > 0 ? (k.Y(i) - k.Y(i - 1)) / (k.X(i) - k.X(i - 1)) : 0f;
+            float dNext = i < n - 1 ? (k.Y(i + 1) - k.Y(i)) / (k.X(i + 1) - k.X(i)) : 0f;
             if (i == 0) return dNext;
             if (i == n - 1) return dPrev;
             if (dPrev * dNext <= 0f) return 0f;                     // a local extremum: flat, no overshoot
@@ -125,27 +159,30 @@ namespace CreatureKit
     }
 
     [Serializable]
-    [Part("SoftBody", PartKind.Body, Bones = "6", Summary = "Shape-matched soft lattice (OctopusBody/SoftLattice: 14 particles, 5 clusters) driven by its Tentacle chains: mantle, head, web.",
+    [Part("SoftBody", PartKind.Body, Bones = "6 + mouthCount x mouth.segments", Summary = "Shape-matched soft lattice (OctopusBody/SoftLattice: 14 particles, 5 clusters) driven by its Tentacle chains: mantle, head, web. Deforms everywhere: never a rigid head.",
           System = "OctopusBody (self-ticking ICreatureBody)", MaterialLayers = new[] { 5, 6, 7 }, UseWhen = "boneless bodies: octopus, slug, jelly")]
     public sealed class SoftBody : CreaturePart
     {
         public const int SoftBones = 6;
         [Param(ParamUnit.Spec, "the octopus body (CephalopodSpec: web, head, mantle, siphon, lattice); its `arm` comes from the Tentacle parts")]
         public CephalopodSpec spec;
-        public override int BoneCount(in SpeciesCtx c) => SoftBones;
+        // the 6 soft bones, then the mouth tentacles' (cephalopod.mouthCount; OctopusBody's order)
+        public override int BoneCount(in SpeciesCtx c) => SoftBones + OctopusBody.MouthBonesFor(spec);
     }
 
     // ------------------------------------------------------------------ limbs
 
     // Walk: steps in its gait group. Feeler: posed at its rest point, never plants (a pedipalp). WingArm: walks on
-    // the ground, a Wing drives it in the air (set by compose for the arm a Wing names). Folded: held folded at
-    // rest (a wing arm on a six-limbed flyer; needs the T5.4 flag).
+    // the ground, a Wing drives it in the air (set by compose for the arm a Wing names). Folded (T5.4): a Wing's arm
+    // that never walks - on the ground the wrist is held at restOffset (attach frame, not projected to the ground:
+    // the folded wing's wrist up beside the shoulders) and the wing folds on it; in the air the Wing drives it as
+    // ever (a six-limbed flyer: four legs and the wings).
     public enum LimbRole { Walk = 0, Feeler = 1, WingArm = 2, Folded = 3 }
 
     [Serializable]
     public abstract class LimbPart : CreaturePart
     {
-        [Param(ParamUnit.Enum, "Walk steps in its gait group; Feeler is posed, never plants; WingArm is set by compose for a Wing's arm; Folded is planned (T5.4)")]
+        [Param(ParamUnit.Enum, "Walk steps in its gait group; Feeler is posed, never plants; WingArm is set by compose for a Wing's arm; Folded: a Wing's arm held folded on the ground (wrist at restOffset, never plants), flown by the Wing in the air")]
         public LimbRole role;
         [Param(ParamUnit.Count, "gait group (one group steps at a time); -1 = from the Walk module's pattern", Min = -1, Max = 31)]
         public int gaitGroup = -1;
@@ -171,7 +208,7 @@ namespace CreatureKit
             stepThreshold = stepThreshold, stepDuration = stepDuration, stepLift = stepLift, overshoot = overshoot,
             gaitGroup = gaitGroup < 0 ? 0 : gaitGroup, footLength = footLength, toeCount = toeCount,
             forwardSwingLimitDeg = forwardSwingLimitDeg, backSwingLimitDeg = backSwingLimitDeg, kneeRangeDeg = kneeRangeDeg, kneeFlexDeg = kneeFlexDeg,
-            feeler = role == LimbRole.Feeler,
+            feeler = role == LimbRole.Feeler || role == LimbRole.Folded,   // a folded wing arm is posed, never plants
         };
 
         protected void CopyBase(LegSpec l)
@@ -189,7 +226,12 @@ namespace CreatureKit
         {
             if (!c.Soft && (at.joint < 0 || at.joint >= c.Joints)) return $"{id}: attach joint {at.joint} outside 0..{c.Joints - 1}";
             if (at.side != -1 && at.side != 1) return $"{id}: side must be -1 or +1 (or mirror)";
-            if (role == LimbRole.Folded) return $"{id}: role Folded needs the folded-wing flag (T5.4, not available yet)";
+            if (role == LimbRole.Folded)
+            {
+                bool winged = false;
+                for (int i = 0; i < c.Parts.Count; i++) if (c.Parts[i] is WingPart w && w.arm == id) winged = true;
+                if (!winged || !(this is Leg2Bone)) return $"{id}: role Folded is a Wing's arm (a Leg2Bone a Wing names)";
+            }
             return null;
         }
     }
@@ -197,7 +239,7 @@ namespace CreatureKit
     [Serializable]
     [Part("Leg2Bone", PartKind.Limb, Bones = "3", Summary = "Vertebrate two-bone limb: TwoBoneIK with a pole, rounded knee blend, swing/knee limits (R16), keep-out (R28). Also the wyvern's wing arm.",
           System = "CreatureLegs (gait groups, throttle, sway)", MaterialLayers = new[] { 1, 2 }, UseWhen = "lizards, mammals, birds' legs, wing arms")]
-    public sealed class Leg2Bone : LimbPart
+    public sealed partial class Leg2Bone : LimbPart
     {
         public const int Bones = 3; // upper, lower, foot
         [Param(ParamUnit.Metres, "upper bone length", Min = 0.005f, Max = 2f, Example = "monitor 0.145")] public float upperLength;
@@ -205,7 +247,16 @@ namespace CreatureKit
         [Param(ParamUnit.Metres, "upper bone radius")] public float upperRadius;
         [Param(ParamUnit.Metres, "lower bone radius")] public float lowerRadius;
         [Param(ParamUnit.Direction, "knee direction hint in the attach frame (x mirrored); needs a clear fore/aft part (front z < 0, rear z > 0) or the skin folds")] public Vector3 pole;
-        [Param(ParamUnit.Fraction, "share of each bone blended into the rounded knee, 0 = 0.45", Min = 0f, Max = 0.49f)] public float kneeBlend;
+        [Param(ParamUnit.Fraction, "0 = ball knee (rigid tubes meeting in one sphere, never creases); > 0 = the older skinned knee curve blending this share of each bone", Min = 0f, Max = 0.49f)] public float kneeBlend;
+        [Param(ParamUnit.Metres, "ankle height above the foot's contact point (the foot is built from it down to the toes), 0 = 1.2 x lowerRadius, < 0 = none; a high ankle is a digitigrade hock")] public float ankleHeight;
+        [Param(ParamUnit.Metres, "claw length, 0 = 0.16 x footLength")] public float clawLength;
+        [Param(ParamUnit.Degrees, "claw curl over its length, 0 = 75")] public float clawCurveDeg;
+        [Param(ParamUnit.Fraction, "webbing between the toes, share of the toe length (0 = none)", Min = 0f, Max = 1f)] public float toeWeb;
+        [Param(ParamUnit.Flag, "digitigrade dragon / raptor leg mesh: heavy muscled thigh, lean shin, knobbly raised hock (ankleHeight = the metatarsus' height), long metatarsus, three forward toes (+ a hallux when toeCount >= 4) with knuckles and big talons")] public bool digitigrade;
+        [Param(ParamUnit.Fraction, "digitigrade: the thigh's muscle masses, x upperRadius (0 = 0.5)", Min = 0f, Max = 1.5f)] public float thighMass;
+        [Param(ParamUnit.Flag, "digitigrade: overlapping scutes on the front of the shin and metatarsus and on the toes")] public bool scutes;
+        [Param(ParamUnit.Metres, "digitigrade: a spur on the back of the hock (0 = none)")] public float spurLength;
+        [Param(ParamUnit.Fraction, "a strut limb (needs the clocked gait): a planted limb stands nearly straight, at up to this share of its reach - the gait lowers its girdle (a vault: the body rides over the planted strut) instead of stepping or braking at the usual 0.91 / 0.92; 0 = off", Min = 0f, Max = 0.99f)] public float strutReach;
 
         public override int BoneCount(in SpeciesCtx c) => Bones;
 
@@ -213,7 +264,10 @@ namespace CreatureKit
         {
             LegSpec l = BaseSpec();
             l.upperLength = upperLength; l.lowerLength = lowerLength; l.upperRadius = upperRadius; l.lowerRadius = lowerRadius;
-            l.pole = pole; l.kneeBlend = kneeBlend;
+            l.pole = pole; l.kneeBlend = kneeBlend; l.ankleHeight = ankleHeight;
+            l.clawLength = clawLength; l.clawCurveDeg = clawCurveDeg; l.toeWeb = toeWeb;
+            l.digitigrade = digitigrade; l.thighMass = thighMass; l.scutes = scutes; l.spurLength = spurLength;
+            l.strutReach = strutReach;
             return l;
         }
 
@@ -222,13 +276,17 @@ namespace CreatureKit
             var p = new Leg2Bone { id = id };
             p.CopyBase(l);
             p.upperLength = l.upperLength; p.lowerLength = l.lowerLength; p.upperRadius = l.upperRadius; p.lowerRadius = l.lowerRadius;
-            p.pole = l.pole; p.kneeBlend = l.kneeBlend;
+            p.pole = l.pole; p.kneeBlend = l.kneeBlend; p.ankleHeight = l.ankleHeight;
+            p.clawLength = l.clawLength; p.clawCurveDeg = l.clawCurveDeg; p.toeWeb = l.toeWeb;
+            p.digitigrade = l.digitigrade; p.thighMass = l.thighMass; p.scutes = l.scutes; p.spurLength = l.spurLength;
+            p.strutReach = l.strutReach;
             return p;
         }
 
         public override string Validate(in SpeciesCtx c)
         {
             if (!(upperLength > 0f && lowerLength > 0f)) return $"{id}: limb lengths must be > 0";
+            if (strutReach < 0f || strutReach > 0.99f) return $"{id}: strutReach must be 0 (off) or up to 0.99";
             return base.Validate(c);
         }
     }
@@ -249,24 +307,28 @@ namespace CreatureKit
         [Param(ParamUnit.Fraction, "joint bulb at the end: radius = knuckle x the larger adjacent radius (0 = none)")] public float knuckle;
         [Param(ParamUnit.Fraction, "start of the band-coloured stretch (fraction of the segment)", Min = 0, Max = 1)] public float bandStart;
         [Param(ParamUnit.Fraction, "end of the band-coloured stretch", Min = 0, Max = 1)] public float bandEnd;
+        [Param(ParamUnit.Metres, "a sharp spur at the segment's distal end, on its lower side, raked toward the tip (claw layer); 0 = none", Example = "scolopendra 0.0018")] public float spurLength;
+        [Param(ParamUnit.Fraction, "cross-section flattened in the leg's plane: height = (1 - flatten) x width (0 = round): a crab's broad flat leg segments", Min = 0, Max = 0.8f, Example = "stone crab merus 0.35")] public float flatten;
 
         public LegSegment ToRuntime() => new LegSegment
         {
             length = length, radiusStart = radiusStart, radiusEnd = radiusEnd, restBendDeg = restBendDeg, minBendDeg = minBendDeg, maxBendDeg = maxBendDeg,
             flexWeight = flexWeight, liftWeight = liftWeight, axisTiltDeg = axisTiltDeg, knuckle = knuckle, bandStart = bandStart, bandEnd = bandEnd,
+            spurLength = spurLength, flatten = flatten,
         };
 
         public static SegmentDef From(in LegSegment s) => new SegmentDef
         {
             length = s.length, radiusStart = s.radiusStart, radiusEnd = s.radiusEnd, restBendDeg = s.restBendDeg, minBendDeg = s.minBendDeg, maxBendDeg = s.maxBendDeg,
             flexWeight = s.flexWeight, liftWeight = s.liftWeight, axisTiltDeg = s.axisTiltDeg, knuckle = s.knuckle, bandStart = s.bandStart, bandEnd = s.bandEnd,
+            spurLength = s.spurLength, flatten = s.flatten,
         };
     }
 
     [Serializable]
     [Part("ArthropodLeg", PartKind.Limb, Bones = "= segments", Summary = "3-7 rigid segments solved by synergy IK (ArthropodLegIK): high knees, tarsus at a contact angle, knee bands. Feeler role = a pedipalp.",
           System = "CreatureLegs + ArthropodLegModel", MaterialLayers = new[] { 1, 2, 9 }, UseWhen = "insects, spiders, crabs, centipedes; anything with visible segments")]
-    public sealed class ArthropodLeg : LimbPart
+    public sealed partial class ArthropodLeg : LimbPart
     {
         [Param(ParamUnit.Struct, "segments body outward (coxa .. tarsus), one bone each")] public SegmentDef[] segments = new SegmentDef[0];
         [Param(ParamUnit.Degrees, "tarsus angle to the ground, 0 = 20")] public float contactAngleDeg;
@@ -316,19 +378,24 @@ namespace CreatureKit
 
     // ------------------------------------------------------------------ wings, chains
 
+    // A membrane wing on an arm limb, flown by CreatureFlight + CreatureWings (the wingbeat physics, the arm and the
+    // finger/rib bones): Wing (the dragon's / serpent's mesh) and PteroWing (a pterosaur's) differ in how they look and
+    // in bones of their own after the flight's. Compose, the bone layout and the Fly module see every WingPart.
     [Serializable]
-    [Part("Wing", PartKind.Wing, Bones = "6", Summary = "3-finger membrane wing on an arm limb (a Leg2Bone it names); a wingbeat is a step with a vertical comfort band (CreatureWings, FlightModel).",
-          System = "CreatureFlight + CreatureWings", MaterialLayers = new[] { 8, 1, 2 }, UseWhen = "bats, pterosaurs, dragons; the Fly module makes it fly")]
-    public sealed class Wing : CreaturePart
+    public abstract class WingPart : CreaturePart
     {
-        public const int Bones = 6; // 3 fingers + 3 membrane ribs
         [Param(ParamUnit.PartRef, "the Leg2Bone this wing rides on (its role becomes WingArm); a mirrored wing names the unmirrored id and gets .L / .R")]
         public string arm = "";
         [Param(ParamUnit.Spec, "the wing (WingSpec: rest tip, comfort band, stroke, fingers, membrane joints); its `leg` is set from `arm`")]
         public WingSpec spec = new WingSpec();
 
-        public override int BoneCount(in SpeciesCtx c) => Bones;
+        // the flight's bones (WingBoneLayout); a subtype's own bones follow them in its block
+        public int FlightBones => WingBoneLayout.Bones(spec);
+        public override int BoneCount(in SpeciesCtx c) => FlightBones;
         public override void CollectReferences(List<string> into) => into.Add(arm);
+        // A subtype's own fields that drive the flight's runtime spec (the copy CompiledSpecies hands the sim; the
+        // part's spec is untouched). Default: nothing - every shipped wing unchanged.
+        protected internal virtual void ConfigureRuntimeSpec(WingSpec runtime) { }
         protected override void CopyArrays()
         {
             if (spec == null) return;
@@ -337,12 +404,36 @@ namespace CreatureKit
             spec = s;
         }
 
+        // Whether this wing's drawn pose reads the landing flare (WingSpec.landingFlare): only the DigitWing's does (the
+        // others draw from the flight's angle and fold) - landingFlare on any other wing is refused (it would do nothing).
+        protected virtual bool DrawsLandingFlare => false;
+
         public override string Validate(in SpeciesCtx c)
         {
             if (spec == null) return $"{id}: no spec";
             if (!(c.Find(arm) is Leg2Bone)) return $"{id}: arm '{arm}' must name a Leg2Bone";
+            return FlareProblem();
+        }
+
+        string FlareProblem()
+        {
+            if (!(spec.landingFlare >= 0f) || spec.landingFlare > 1f) return $"{id}: landingFlare in 0..1";
+            if (spec.landingFlare > 0f && !DrawsLandingFlare)
+                return $"{id}: a {Meta.Name} does not draw the landing flare (only a DigitWing does): landingFlare must be 0";
+            if (!(spec.flareSpreadDeg >= 0f) || spec.flareSpreadDeg > 45f) return $"{id}: flareSpreadDeg in 0..45";
+            if (!(spec.flareSweepDeg >= 0f) || spec.flareSweepDeg > 90f) return $"{id}: flareSweepDeg in 0..90";
+            if (!(spec.flareRaiseDeg >= -30f) || spec.flareRaiseDeg > 60f) return $"{id}: flareRaiseDeg in -30..60";
+            if (!(spec.flarePitchDeg >= 0f) || spec.flarePitchDeg > 80f) return $"{id}: flarePitchDeg in 0..80";
             return null;
         }
+    }
+
+    [Serializable]
+    [Part("Wing", PartKind.Wing, Bones = "6 + max(1, spec.flankPatches), +1 with spec.groundTallStance", Summary = "3-finger membrane wing on an arm limb (a Leg2Bone it names); a wingbeat is a step with a vertical comfort band (CreatureWings, FlightModel).",
+          System = "CreatureFlight + CreatureWings", MaterialLayers = new[] { 8, 1, 2 }, UseWhen = "bats, pterosaurs, dragons; the Fly module makes it fly")]
+    public sealed partial class Wing : WingPart
+    {
+        // 3 fingers, 2 ribs, arm sector, the humerus patch (or spec.flankPatches flank patches), a tall stance's fan-side rear rib
     }
 
     [Serializable]
@@ -360,8 +451,8 @@ namespace CreatureKit
 
     [Serializable]
     [Part("RigidCone", PartKind.Rigid, Bones = "0 (1 with ownBone)", Summary = "Curved cone rigid to a spine joint: horn, spike, claw, chelicera with a fang (BodyAppendage). mirror emits the pair from this one part (no .L/.R: it has no bones). ownBone: the octopus siphon.",
-          System = "mesh only (CreatureMeshBuilder)", MaterialLayers = new[] { 2 }, UseWhen = "horns, spikes, fangs, mandibles, chelicerae")]
-    public sealed class RigidCone : CreaturePart
+          System = "mesh only (RigidCone.EmitMesh: a horn on the emitter)", MaterialLayers = new[] { 2 }, UseWhen = "horns, spikes, fangs, mandibles, chelicerae")]
+    public sealed partial class RigidCone : CreaturePart
     {
         [Param(ParamUnit.Direction, "direction in the joint frame (x mirrored)")] public Vector3 direction = new Vector3(0f, 1f, 0f);
         [Param(ParamUnit.Metres, "cone length")] public float length;
@@ -398,8 +489,8 @@ namespace CreatureKit
 
     [Serializable]
     [Part("Eyes", PartKind.Sense, Bones = "2", Summary = "Two glossy eye spheres on their own bones (sp.EyeBone), placed at the socket (joint, offset x mirrored); cluster eyes ride them (spiders).",
-          System = "CreatureSim.WriteBoneWorld", MaterialLayers = new[] { 3 }, UseWhen = "always (every shipped species has two eye bones)")]
-    public sealed class Eyes : CreaturePart
+          System = "EyesRuntime (part runtime: writes the two eye bones)", MaterialLayers = new[] { 3 }, UseWhen = "always (every shipped species has two eye bones)")]
+    public sealed partial class Eyes : CreaturePart
     {
         [Param(ParamUnit.Metres, "eye radius (0 = no visible eyes; the bones stay)")] public float radius;
         [Param(ParamUnit.Struct, "extra eyes rigid to the eye bones")] public EyeSpotDef[] cluster = new EyeSpotDef[0];

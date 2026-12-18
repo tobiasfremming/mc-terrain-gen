@@ -9,6 +9,14 @@
 // with a warm terminator, GGX specular, SH ambient, rim, received shadows, SSAO and fog
 // (Creature/CreatureLighting.hlsl). Eyes are black and glossy.
 //
+// Four bones (_CREATURE_FOUR_BONES, a local vertex keyword): a species whose mesh blends four bones (an ImplicitSkin)
+// draws this variant (CreatureRenderer sets it on its own material copy); see Creature/CreatureSkin.hlsl.
+//
+// Look layers (creature kit T4.1, Creature/CreatureLayers.hlsl): a fragment's part id (uv1.x) picks its row of
+// the species' _PartLayers table, and the row's SHADING MODEL (Skin, Chitin, Membrane, Eye, Claw) + layer flags
+// (pattern, scale grain, sheen, shimmer) + tint decide how it is shaded - never the id itself. A new part takes
+// the next free id and a row in Kit/PartLayers.cs; no edit here. Legacy ids 0-9 keep their former shading.
+//
 // The material's properties are look-tuning constants shared by all species; per-species values
 // live in CreatureSpecies.look.
 Shader "MarchingCubes/Creature"
@@ -71,9 +79,12 @@ Shader "MarchingCubes/Creature"
         float4 _SurfaceParams;  // smoothness, rim, subsurface, 0
         float4 _BodyParams;     // body length, 1 / length, arc length where the tail begins, 0
         float4 _MembraneColor;  // wing membrane colour (winged species)
-        float4 _MembraneParams; // translucency, vein contrast, trailing rim darkening, 0
+        float4 _MembraneParams; // translucency, vein contrast, trailing rim darkening, inner (body colour toward the root)
         float4 _BandColor;      // arthropod knee bands (part 9)
         float4 _SheenColor;     // velvet sheen colour, alpha = strength (0 = none)
+        float4 _ShimmerColor;   // iridescent shimmer: colour facing, alpha = strength (0 = none)
+        float4 _ShimmerColor2;  // ... colour at grazing angles, alpha = glow
+        float4 _ShimmerParams;  // bands per rest metre, bands per second, 0, 0
         ENDHLSL
 
         Pass
@@ -85,6 +96,7 @@ Shader "MarchingCubes/Creature"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_local_vertex _ _CREATURE_FOUR_BONES
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
             #pragma multi_compile_fragment _ _SCREEN_SPACE_OCCLUSION
@@ -94,6 +106,7 @@ Shader "MarchingCubes/Creature"
             #include "Creature/CreatureLighting.hlsl"
             #include "Creature/CreatureCloak.hlsl"
             #include "Creature/CreatureMembrane.hlsl"
+            #include "Creature/CreatureLayers.hlsl"
 
             struct Varyings
             {
@@ -133,10 +146,15 @@ Shader "MarchingCubes/Creature"
             {
                 float2 uv0 = i.uv.xy, uv1 = i.uv.zw;
                 int part = (int)(uv1.x + 0.5);
-                bool eye = part == CREATURE_PART_EYE;
+                CreatureLayer layer = CreatureLayerOf(part, _PatternColor.rgb, _BandColor.rgb, _Dorsal.rgb, _Belly.rgb, _MembraneColor.rgb);
+                bool eye = layer.model == CREATURE_MODEL_EYE;
                 float3 posWS = i.positionWS.xyz;
                 float3 n = normalize(i.normalWS.xyz);
                 float seed = i.inst.x;
+                // anti-aliasing, before any branch (AntiAliasing.hlsl): specular AA for CreatureShade, and the shimmer
+                // bands (uv0.x x bands per metre) fading to their mean once a band is thinner than about two pixels
+                g_CreatureSpecVariance = MC_NormalVariance(n);
+                float shimmerFade = MC_AADetailFade(MC_Footprint1(uv0.x) * _ShimmerParams.x, 1.0);
 
                 CreatureLightParams lp;
                 lp.wrap = _Wrap;
@@ -149,12 +167,14 @@ Shader "MarchingCubes/Creature"
                 float2 screenUV = GetNormalizedScreenSpaceUV(i.positionCS);
 
                 // --- wing membrane: translucent skin with veins and a darker trailing rim (CreatureMembrane.hlsl)
-                if (part == CREATURE_PART_MEMBRANE)
+                if (layer.model == CREATURE_MODEL_MEMBRANE)
                 {
                     half vein = CreatureMembraneVeins(uv0);
                     float edge = saturate((abs(uv1.y) - 0.1) / 0.9);   // radial fraction to the edge
                     half rimDark = (half)(smoothstep(0.82, 1.0, edge) * _MembraneParams.z);
                     float3 mc = _MembraneColor.rgb * (1.0 + _Mottle * (CreatureFbm(float3(uv0 * float2(6.0, 40.0), seed), 0x846CA68Bu) - 0.5) * 2.0);
+                    // toward the root the membrane takes on the body's dorsal colour (0 = one colour: unchanged)
+                    if (_MembraneParams.w > 0.0) mc = lerp(mc, _Dorsal.rgb, _MembraneParams.w * (1.0 - smoothstep(0.0, 0.75, edge)));
                     mc = CreatureHueShift((half3)mc, (half)i.inst.y) * (1.0 + i.inst.z);
                     CreatureSurface ms;
                     ms.albedo = (half3)saturate(mc * (1.0 - _MembraneParams.y * vein) * (1.0 - rimDark));
@@ -178,16 +198,16 @@ Shader "MarchingCubes/Creature"
                 base *= 1.0 + _Mottle * (CreatureFbm(P * 22.0, 0x846CA68Bu) - 0.5) * 2.0;
 
                 // --- pattern (dark marks, pale spots)
-                float2 pat = CreaturePattern(uv0, uv1, seed, _PatternType, _PatternParams, i.positionWS.w, _BodyParams);
+                float2 pat = CreaturePatternMode(uv0, uv1, seed, _PatternType, _PatternParams, i.positionWS.w, _BodyParams, CreatureLayerPatternMode(layer));
                 float3 pale = lerp(_Dorsal.rgb, _Belly.rgb, 0.65) * 1.08;
                 float3 albedo = lerp(base, _PatternColor.rgb, pat.x);
                 albedo = lerp(albedo, pale, pat.y);
-                if (part == CREATURE_PART_FOOT) albedo = lerp(albedo, _PatternColor.rgb, 0.3);
-                if (part == CREATURE_PART_BAND) albedo = lerp(albedo, _BandColor.rgb, 0.9);
+                // the row's tint (legacy: feet 0.3 toward the pattern colour, arthropod bands 0.9 toward the band colour)
+                if (layer.tintAmount > 0.0) albedo = lerp(albedo, layer.tint, layer.tintAmount);
 
                 // --- scale grain: per-scale tint, darker grooves, a small bump, rougher grooves
-                float3 g = CreatureScaleGrain(uv0, uv1, _ScaleSize, _ScaleColumns);
-                float vis = eye ? 0.0 : g.z;
+                float3 g = CreatureScaleGrainFine(uv0, uv1, _ScaleSize, _ScaleColumns, CreatureLayerHas(layer, CREATURE_LAYER_FINE_GRAIN));
+                float vis = CreatureLayerNoGrain(layer) ? 0.0 : g.z;
                 albedo *= 1.0 + _ScaleTint * g.x * vis;
                 albedo *= 1.0 - _ScaleGroove * (1.0 - g.y) * vis;
                 float3 nb = PerturbNormal(n, posWS, g.y * _ScaleBump * vis);
@@ -210,17 +230,46 @@ Shader "MarchingCubes/Creature"
                     s.subsurface = 0.0h;
                     s.dorsal = 1.0h;
                 }
+                else if (layer.model == CREATURE_MODEL_CHITIN)
+                {
+                    // hard cuticle: no grain (vis 0 above), glossier, light barely enters
+                    s.smoothness = (half)saturate(_SurfaceParams.x * layer.smoothnessScale);
+                    s.subsurface = (half)(_SurfaceParams.z * 0.3);
+                }
+                else if (layer.model == CREATURE_MODEL_CLAW)
+                {
+                    // keratin (claws, horns, beaks, stingers): the tint carries the colour, glossy, opaque, no belly shade
+                    s.smoothness = (half)saturate(_SurfaceParams.x * layer.smoothnessScale);
+                    s.subsurface = 0.0h;
+                    s.dorsal = 1.0h;
+                }
 
                 half3 rgb = CreatureShade(s, lp, posWS, screenUV);
                 if (glint > 0.0) rgb += (half3)(glint * 0.6 * (SampleSH(n) + 0.3));
                 // velvet sheen (a hairy body seen at grazing angles): a rim lobe in the light's and the sky's colour
-                if (_SheenColor.a > 0.0 && !eye)
+                if (_SheenColor.a > 0.0 && CreatureLayerHas(layer, CREATURE_LAYER_SHEEN))
                 {
                     float3 V = GetWorldSpaceNormalizeViewDir(posWS);
                     Light sun = GetMainLight();
                     half graze = (half)pow(1.0 - saturate(dot(nb, V)), 3.0);
                     half wrapLit = (half)saturate(dot(nb, sun.direction) * 0.5 + 0.5);
                     rgb += (half3)_SheenColor.rgb * (half)_SheenColor.a * graze * (sun.color * (0.6h * wrapLit) + SampleSH(nb) * 0.4h);
+                }
+                // iridescent shimmer (the dragon): thin-film colour bands travelling head -> tail along the rest arc,
+                // on the back and flanks; the hue slides with the view angle, each band glows faintly
+                if (_ShimmerColor.a > 0.0 && CreatureLayerHas(layer, CREATURE_LAYER_SHIMMER))
+                {
+                    float3 Vs = GetWorldSpaceNormalizeViewDir(posWS);
+                    half ndv = (half)saturate(dot(nb, Vs));
+                    float ph = uv0.x * _ShimmerParams.x - _Time.y * _ShimmerParams.y + seed * 0.37;
+                    half wave = (half)pow(0.5 + 0.5 * sin(6.2831853 * ph), 6.0);
+                    wave = (half)lerp(0.2256, (float)wave, shimmerFade);   // sub-pixel bands: their mean, no crawl
+                    half3 irid = lerp((half3)_ShimmerColor.rgb, (half3)_ShimmerColor2.rgb, 0.5h + 0.5h * (half)cos(6.2831853 * ((float)ndv * 1.5 + ph * 0.25)));
+                    half onBack = (half)smoothstep(-0.35, 0.35, uv1.y);
+                    half fres = (half)pow(1.0h - ndv, 2.0h);
+                    Light sunS = GetMainLight();
+                    rgb += irid * ((half)_ShimmerColor.a * onBack * (0.3h * fres + wave * (0.3h + 0.7h * fres))) * (half3)(SampleSH(nb) * 0.6 + sunS.color * 0.4)
+                         + irid * ((half)_ShimmerColor2.a * onBack * wave);
                 }
                 rgb = MixFog(rgb, (half)i.normalWS.w);
                 return half4(rgb, 1.0h);
@@ -240,6 +289,7 @@ Shader "MarchingCubes/Creature"
             #pragma target 4.5
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
+            #pragma multi_compile_local_vertex _ _CREATURE_FOUR_BONES
             #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 
@@ -282,6 +332,7 @@ Shader "MarchingCubes/Creature"
             #pragma target 4.5
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
+            #pragma multi_compile_local_vertex _ _CREATURE_FOUR_BONES
 
             struct Varyings { float4 positionCS : SV_POSITION; };
 
@@ -310,6 +361,7 @@ Shader "MarchingCubes/Creature"
             #pragma target 4.5
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
+            #pragma multi_compile_local_vertex _ _CREATURE_FOUR_BONES
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
 
             struct Varyings

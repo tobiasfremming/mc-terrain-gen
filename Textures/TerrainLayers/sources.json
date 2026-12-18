@@ -1,0 +1,88 @@
+{
+  "layers": [
+    {
+      "layer": "Granite",
+      "provider": "ambientCG",
+      "assetId": "Rock030",
+      "url": "https://ambientcg.com/view?id=Rock030",
+      "download": "https://ambientcg.com/get?file=Rock030_1K-PNG.zip",
+      "license": "CC0 1.0",
+      "files": {
+        "albedo": "_Color.png",
+        "normal": "_NormalGL.png",
+        "normalConvention": "OpenGL",
+        "height": "_Displacement.png"
+      }
+    },
+    {
+      "layer": "Limestone",
+      "provider": "ambientCG",
+      "assetId": "Rock026",
+      "url": "https://ambientcg.com/view?id=Rock026",
+      "download": "https://ambientcg.com/get?file=Rock026_1K-PNG.zip",
+      "license": "CC0 1.0",
+      "files": {
+        "albedo": "_Color.png",
+        "normal": "_NormalGL.png",
+        "normalConvention": "OpenGL",
+        "height": "_Displacement.png"
+      }
+    },
+    {
+      "layer": "Scree",
+      "provider": "ambientCG",
+      "assetId": "Gravel022",
+      "url": "https://ambientcg.com/view?id=Gravel022",
+      "download": "https://ambientcg.com/get?file=Gravel022_1K-PNG.zip",
+      "license": "CC0 1.0",
+      "files": {
+        "albedo": "_Color.png",
+        "normal": "_NormalGL.png",
+        "normalConvention": "OpenGL",
+        "height": "_Displacement.png"
+      }
+    },
+    {
+      "layer": "Turf",
+      "provider": "ambientCG",
+      "assetId": "Grass004",
+      "url": "https://ambientcg.com/view?id=Grass004",
+      "download": "https://ambientcg.com/get?file=Grass004_1K-PNG.zip",
+      "license": "CC0 1.0",
+      "files": {
+        "albedo": "_Color.png",
+        "normal": "_NormalGL.png",
+        "normalConvention": "OpenGL",
+        "height": "_Displacement.png"
+      }
+    },
+    {
+      "layer": "Snow",
+      "provider": "ambientCG",
+      "assetId": "Snow006",
+      "url": "https://ambientcg.com/view?id=Snow006",
+      "download": "https://ambientcg.com/get?file=Snow006_1K-PNG.zip",
+      "license": "CC0 1.0",
+      "files": {
+        "albedo": "_Color.png",
+        "normal": "_NormalGL.png",
+        "normalConvention": "OpenGL",
+        "height": "_Displacement.png"
+      }
+    },
+    {
+      "layer": "Soil",
+      "provider": "Poly Haven",
+      "assetId": "brown_mud_dry",
+      "url": "https://polyhaven.com/a/brown_mud_dry",
+      "download": "",
+      "license": "CC0 1.0",
+      "files": {
+        "albedo": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_diff_1k.png",
+        "normal": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_nor_gl_1k.png",
+        "normalConvention": "OpenGL",
+        "height": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_disp_1k.png"
+      }
+    }
+  ]
+}

@@ -28,6 +28,7 @@ namespace CreatureKit
         Struct,          // a nested kit struct or array of them; its own fields carry [Param]
         Spec,            // an existing runtime spec class held by value (WingSpec, FlightSpec, CephalopodSpec):
                          // its fields are documented where it is defined (creature-module skill)
+        Kilograms,       // a mass: x s^3 (a similar body's volume)
     }
 
     public static class UnitRules
@@ -39,6 +40,7 @@ namespace CreatureKit
                 case ParamUnit.Metres: return s;
                 case ParamUnit.Seconds: case ParamUnit.MetresPerSecond: return (float)Math.Sqrt(s);
                 case ParamUnit.Hz: case ParamUnit.DegPerSecond: return 1f / (float)Math.Sqrt(s);
+                case ParamUnit.Kilograms: return s * s * s;
                 default: return 1f;
             }
         }
@@ -50,6 +52,7 @@ namespace CreatureKit
                 case ParamUnit.Metres: return "x s";
                 case ParamUnit.Seconds: case ParamUnit.MetresPerSecond: return "x sqrt(s)";
                 case ParamUnit.Hz: case ParamUnit.DegPerSecond: return "/ sqrt(s)";
+                case ParamUnit.Kilograms: return "x s^3";
                 default: return "-";
             }
         }
@@ -63,6 +66,11 @@ namespace CreatureKit
         public string Summary = "", System = "", Status = "exists", Branch = "", UseWhen = "";
         public string Bones = "0";           // how many bones it takes, for the catalogue ("= joints", "3", ...)
         public int[] MaterialLayers = new int[0];
+        // part kinds by name with no global id (PartLayers.NamedKinds): a slot per species (MaterialSlots)
+        public string[] MaterialKinds = new string[0];
+        // no legacy CreatureSpecies form (it exists only in kit assets): legacy-equivalence tests skip a species
+        // that uses it (CreatureKitAssets.KitOnlyReason)
+        public bool KitOnly;
         public PartAttribute(string name, PartKind kind) { Name = name; Kind = kind; }
     }
 
@@ -72,6 +80,7 @@ namespace CreatureKit
     {
         public readonly string Name, Category;
         public string Summary = "", Status = "exists", Needs = "", Branch = "";
+        public bool KitOnly;   // no legacy form (see PartAttribute.KitOnly)
         public ModuleAttribute(string name, string category) { Name = name; Category = category; }
     }
 

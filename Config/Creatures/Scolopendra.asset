@@ -1,0 +1,768 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 39d3296fcbe55a0429fe582610f52ec3, type: 3}
+  m_Name: Scolopendra
+  m_EditorClassIdentifier: TerrainGen.Runtime::CreatureSpecies
+  scale: 14
+  kitVersion: 1
+  parts:
+  - rid: 1000
+  - rid: 1001
+  - rid: 1002
+  - rid: 1003
+  - rid: 1004
+  - rid: 1005
+  - rid: 1006
+  - rid: 1007
+  - rid: 1008
+  - rid: 1009
+  modules:
+  - rid: 1010
+  - rid: 1011
+  - rid: 1012
+  - rid: 1013
+  - rid: 1014
+  - rid: 1015
+  references:
+    version: 2
+    RefIds:
+    - rid: 1000
+      type: {class: SpineBody, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: body
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        spacing: 0.0055
+        headCapLength: 0.0048
+        tailTipLength: 0.0028
+        joints:
+        - halfWidth: 0.0074
+          halfHeight: 0.0018
+          clearance: 0.0028
+          bendLimitDeg: 10
+          rigid: 0
+        - halfWidth: 0.008
+          halfHeight: 0.002
+          clearance: 0.003
+          bendLimitDeg: 10
+          rigid: 0
+        - halfWidth: 0.0072
+          halfHeight: 0.004
+          clearance: 0.006
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.0092
+          halfHeight: 0.005704
+          clearance: 0.007704
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.00828
+          halfHeight: 0.004968
+          clearance: 0.007704
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009323
+          halfHeight: 0.00578
+          clearance: 0.00778
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008391
+          halfHeight: 0.005034
+          clearance: 0.00778
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009446
+          halfHeight: 0.005856
+          clearance: 0.007856
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008501
+          halfHeight: 0.005101
+          clearance: 0.007856
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009568
+          halfHeight: 0.005932
+          clearance: 0.007932
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008612
+          halfHeight: 0.005167
+          clearance: 0.007932
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009691
+          halfHeight: 0.006009
+          clearance: 0.008009
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008722
+          halfHeight: 0.005233
+          clearance: 0.008009
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009814
+          halfHeight: 0.006085
+          clearance: 0.008085
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008833
+          halfHeight: 0.0053
+          clearance: 0.008085
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009937
+          halfHeight: 0.006161
+          clearance: 0.008161
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008943
+          halfHeight: 0.005366
+          clearance: 0.008161
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.01006
+          halfHeight: 0.006237
+          clearance: 0.008237
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009054
+          halfHeight: 0.005432
+          clearance: 0.008237
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.010182
+          halfHeight: 0.006313
+          clearance: 0.008313
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009164
+          halfHeight: 0.005499
+          clearance: 0.008313
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.010305
+          halfHeight: 0.006389
+          clearance: 0.008389
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009275
+          halfHeight: 0.005565
+          clearance: 0.008389
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.010428
+          halfHeight: 0.006465
+          clearance: 0.008465
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009385
+          halfHeight: 0.005631
+          clearance: 0.008465
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.010551
+          halfHeight: 0.006542
+          clearance: 0.008542
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009496
+          halfHeight: 0.005697
+          clearance: 0.008542
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.010521
+          halfHeight: 0.006523
+          clearance: 0.008523
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009469
+          halfHeight: 0.005681
+          clearance: 0.008523
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.010389
+          halfHeight: 0.006441
+          clearance: 0.008441
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009351
+          halfHeight: 0.00561
+          clearance: 0.008441
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.010258
+          halfHeight: 0.00636
+          clearance: 0.00836
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009232
+          halfHeight: 0.005539
+          clearance: 0.00836
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.010126
+          halfHeight: 0.006278
+          clearance: 0.008278
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009114
+          halfHeight: 0.005468
+          clearance: 0.008278
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009995
+          halfHeight: 0.006197
+          clearance: 0.008197
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008995
+          halfHeight: 0.005397
+          clearance: 0.008197
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009863
+          halfHeight: 0.006115
+          clearance: 0.008115
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008877
+          halfHeight: 0.005326
+          clearance: 0.008115
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.009732
+          halfHeight: 0.006034
+          clearance: 0.008034
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.008758
+          halfHeight: 0.005255
+          clearance: 0.008034
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.0096
+          halfHeight: 0.005952
+          clearance: 0.007952
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.00864
+          halfHeight: 0.005184
+          clearance: 0.007952
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.0086
+          halfHeight: 0.005332
+          clearance: 0.007332
+          bendLimitDeg: 13
+          rigid: 0
+        - halfWidth: 0.0052
+          halfHeight: 0.00312
+          clearance: 0.00512
+          bendLimitDeg: 16
+          rigid: 0
+        profile: []
+        jointCount: 0
+        rigidHead: 0
+        rigidHeadJoints: 2
+        ringSegments: 16
+        ringsPerSegment: 2
+    - rid: 1001
+      type: {class: Eyes, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: eyes
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0.007, y: 0.003, z: 0.0008}
+          slot: 0
+        mirror: 0
+        radius: 0.00095
+        cluster:
+        - offset: {x: 0.0006, y: 0.0001, z: -0.0009}
+          radius: 0.0007
+        - offset: {x: -0.0002, y: 0.0002, z: -0.0012}
+          radius: 0.0006
+        - offset: {x: 0.0005, y: 0, z: -0.0019}
+          radius: 0.0006
+    - rid: 1002
+      type: {class: RigidLoft, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: headShield
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0.001, z: -0.0114}
+          slot: 0
+        mirror: 0
+        direction: {x: 0, y: 0, z: 1}
+        length: 0.0215
+        keys:
+        - t: 0
+          halfWidth: 0.0086
+          halfHeight: 0.0017
+          rise: 0.0001
+          squareTop: 4
+          squareBottom: 2
+        - t: 0.35
+          halfWidth: 0.0134
+          halfHeight: 0.0024
+          rise: 0.0002
+          squareTop: 4.6
+          squareBottom: 2.2
+        - t: 0.72
+          halfWidth: 0.013802
+          halfHeight: 0.0022
+          rise: 0.0001
+          squareTop: 5
+          squareBottom: 2.4
+        - t: 0.91
+          halfWidth: 0.01206
+          halfHeight: 0.0015
+          rise: -0.0003
+          squareTop: 5.5
+          squareBottom: 2.4
+        - t: 1
+          halfWidth: 0.008844
+          halfHeight: 0.0007
+          rise: -0.0008
+          squareTop: 4
+          squareBottom: 2
+        curveDeg: 7
+        rollDeg: 0
+        shade: 2
+        around: 28
+        rings: 16
+        lumpHeight: 0.00018
+        lumpSize: 0.003
+        lumpSeed: 7
+    - rid: 1003
+      type: {class: Antenna, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: antenna
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0.005, y: 0.001, z: 0.0064}
+          slot: 0
+        mirror: 1
+        direction: {x: 0.3, y: 0.12, z: 0.946}
+        length: 0.052
+        segments: 12
+        radiusStart: 0.00078
+        radiusEnd: 0.00022
+        stiffnessHz: 2.6
+        damping: 0.8
+        airDrag: 0.6
+        droopDeg: 12
+        maxBendDeg: 0
+        probeDeg: 16
+        probeHz: 1.2
+    - rid: 1004
+      type: {class: Repeat, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: leg
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 1
+        count: 20
+        fromJoint: 3
+        toJoint: 41
+        lastScale: 1.28
+        template: {rid: 2000}
+    - rid: 1005
+      type: {class: ArmourPlates, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: tergites
+        at:
+          joint: 3
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        toJoint: 43
+        step: 2
+        width: 1.04
+        edgeHeight: 0.05
+        crown: 1.1
+        flatness: 2.2
+        slope: 0.4
+        overlap: 0.16
+        rim: 0.1
+        grooves: 1
+        grooveDepth: 0.05
+        thickness: 0.1
+        cornerRound: 0.25
+        keel: 0.16
+        cornerSpike: 0.35
+        firstReach: 0.85
+        layer: 10
+        across: 16
+        along: 8
+    - rid: 1006
+      type: {class: ArmourPlates, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: sternites
+        at:
+          joint: 3
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        toJoint: 43
+        step: 2
+        ventral: 1
+        width: 0.64
+        edgeHeight: 0.8
+        crown: 0.22
+        flatness: 3.2
+        slope: 0.1
+        overlap: 0.08
+        rim: 0.06
+        grooves: 0
+        grooveDepth: 0
+        thickness: 0.06
+        cornerRound: 0.45
+        keel: 0
+        cornerSpike: 0
+        firstReach: 0
+        layer: 12
+        across: 8
+        along: 4
+    - rid: 1007
+      type: {class: Pincer, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: forcipule
+        at:
+          joint: 1
+          side: 0
+          offset: {x: 0.0064, y: -0.002, z: 0.0058}
+          slot: 0
+        mirror: 1
+        direction: {x: 0.82, y: 0, z: 0.8}
+        hingeAxis: {x: 0, y: 1, z: 0}
+        length: 0.028
+        segments: 3
+        baseFraction: 0.42
+        radiusStart: 0.0034
+        radiusEnd: 0.0012
+        tipLength: 0.0066
+        curveDeg: 120
+        knuckle: 0.2
+        spines: 2
+        spineLength: 0.002
+        openDeg: 28
+        distalShare: 0.3
+        flexPeriod: 2.4
+        idleDelay: 0.25
+        walkOpen: 0.1
+        phase: 0
+        displayOpenDeg: 60
+        displayRaiseDeg: 10
+        spineSegments: 1
+        layer: 11
+        sides: 12
+    - rid: 1008
+      type: {class: Pincer, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: ultimate
+        at:
+          joint: 43
+          side: 0
+          offset: {x: 0.0066, y: -0.0016, z: -0.0026}
+          slot: 0
+        mirror: 1
+        direction: {x: 0.44, y: 0.32, z: -0.876}
+        hingeAxis: {x: 0, y: -1, z: 0}
+        length: 0.06
+        segments: 4
+        baseFraction: 0.28
+        radiusStart: 0.0028
+        radiusEnd: 0.0013
+        tipLength: 0.006
+        curveDeg: 16
+        knuckle: 0.32
+        spines: 4
+        spineLength: 0.003
+        openDeg: 16
+        distalShare: 0.2
+        flexPeriod: 2.4
+        idleDelay: 0.25
+        walkOpen: 0.25
+        phase: 0.5
+        displayOpenDeg: 38
+        displayRaiseDeg: 34
+        spineSegments: 3
+        layer: 1
+        sides: 10
+    - rid: 1009
+      type: {class: ThreatDisplay, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: threat
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0, y: 0, z: 0}
+          slot: 0
+        mirror: 0
+        idleDelay: 0.25
+        riseSeconds: 0.35
+        dropSeconds: 0.15
+        headLift: 0.01
+        liftJoints: 9
+    - rid: 1010
+      type: {class: Walk, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        speed: 0.11
+        turnRateDeg: 80
+        accel: 2.5
+        turnSlowdown: 0.4
+        gaitSwayDeg: 0
+        gaitRollDeg: 0
+        subSteps: 1
+        pattern: 5
+        waveGroups: 4
+        waveTailToHead: 0
+        bob:
+          amplitude: 0
+          hz: 0
+          damping: 0
+        burst:
+          factor: 1.8
+          every: 3.5
+          seconds: 1.1
+    - rid: 1011
+      type: {class: Slither, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        undulationDeg: 12
+        undulationHz: 0.38
+    - rid: 1012
+      type: {class: Wander, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        arriveRadius: 0.12
+        pauseMin: 0.6
+        pauseMax: 1.4
+    - rid: 1013
+      type: {class: Skin, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        dorsal: {r: 0.025, g: 0.026, b: 0.03, a: 1}
+        flank: {r: 0.3, g: 0.27, b: 0.19, a: 1}
+        belly: {r: 0.22, g: 0.14, b: 0.06, a: 1}
+        pattern: {r: 0.02, g: 0.02, b: 0.02, a: 1}
+        patternType: 0
+        patternScale: 0
+        patternContrast: 0
+        patternSoftness: 0.3
+        spotScale: 0
+        smoothness: 0.66
+        rimStrength: 0.45
+        subsurface: 0.02
+        sizeJitter: 0.06
+        hueJitter: 0.01
+        valueJitter: 0.04
+    - rid: 1014
+      type: {class: Chitin, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        bandColor: {r: 0.012, g: 0.01, b: 0.01, a: 1}
+        sheen: 0.3
+        sheenColor: {r: 0.08, g: 0.26, b: 0.3, a: 1}
+    - rid: 1015
+      type: {class: Layers, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        rows:
+        - partId: 0
+          model: 1
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0, g: 0, b: 0, a: 1}
+          tintAmount: 0
+          smoothnessScale: 0.9
+        - partId: 1
+          model: 1
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0.95, g: 0.66, b: 0.12, a: 1}
+          tintAmount: 0.92
+          smoothnessScale: 1.4
+        - partId: 2
+          model: 4
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0.01, g: 0.01, b: 0.012, a: 1}
+          tintAmount: 1
+          smoothnessScale: 2
+        - partId: 8
+          model: 1
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0.7, g: 0.42, b: 0.1, a: 1}
+          tintAmount: 0.9
+          smoothnessScale: 1.3
+        - partId: 9
+          model: 4
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 2
+          tint: {r: 0, g: 0, b: 0, a: 1}
+          tintAmount: 1
+          smoothnessScale: 2
+        - partId: 10
+          model: 1
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 0
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0.008, g: 0.009, b: 0.011, a: 1}
+          tintAmount: 1
+          smoothnessScale: 2
+        - partId: 11
+          model: 4
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0.2, g: 0.035, b: 0.02, a: 1}
+          tintAmount: 1
+          smoothnessScale: 1.9
+        - partId: 12
+          model: 1
+          noPattern: 1
+          limbPattern: 0
+          noGrain: 1
+          fineGrain: 0
+          noSheen: 1
+          noShimmer: 1
+          tintSource: 0
+          tint: {r: 0.3, g: 0.16, b: 0.05, a: 1}
+          tintAmount: 1
+          smoothnessScale: 1.7
+    - rid: 2000
+      type: {class: ArthropodLeg, ns: CreatureKit, asm: TerrainGen.Runtime}
+      data:
+        id: leg
+        at:
+          joint: 0
+          side: 0
+          offset: {x: 0.008, y: -0.003, z: 0}
+          slot: 0
+        mirror: 1
+        role: 0
+        gaitGroup: -1
+        restOffset: {x: 0.032, y: 0, z: -0.003}
+        stepThreshold: 0.006
+        stepDuration: 0.026
+        stepLift: 0.004
+        overshoot: 0.004
+        footLength: 0.0032
+        toeCount: 1
+        forwardSwingLimitDeg: 0
+        backSwingLimitDeg: 0
+        kneeRangeDeg: 0
+        kneeFlexDeg: 0
+        segments:
+        - length: 0.003
+          radiusStart: 0.0019
+          radiusEnd: 0.0016
+          restBendDeg: -4
+          minBendDeg: -30
+          maxBendDeg: 25
+          flexWeight: 0
+          liftWeight: 0
+          axisTiltDeg: 0
+          knuckle: 0
+          bandStart: 0
+          bandEnd: 0
+          spurLength: 0.001925
+        - length: 0.0145
+          radiusStart: 0.0015
+          radiusEnd: 0.0012
+          restBendDeg: 34
+          minBendDeg: 0
+          maxBendDeg: 85
+          flexWeight: 0.35
+          liftWeight: 0
+          axisTiltDeg: 0
+          knuckle: 1.15
+          bandStart: 0
+          bandEnd: 0
+          spurLength: 0.0035
+        - length: 0.0135
+          radiusStart: 0.00105
+          radiusEnd: 0.00078
+          restBendDeg: -84
+          minBendDeg: -150
+          maxBendDeg: -25
+          flexWeight: -1
+          liftWeight: 0
+          axisTiltDeg: 0
+          knuckle: 1.15
+          bandStart: 0
+          bandEnd: 0
+          spurLength: 0.0035
+        - length: 0.0062
+          radiusStart: 0.00066
+          radiusEnd: 0.0001
+          restBendDeg: 30
+          minBendDeg: -40
+          maxBendDeg: 100
+          flexWeight: 0
+          liftWeight: 0
+          axisTiltDeg: 0
+          knuckle: 0
+          bandStart: 0.55
+          bandEnd: 1
+          spurLength: 0.00245
+        contactAngleDeg: 34
+        kneeLiftDeg: 0
+        swingRetract: 0.1
+        elevMinDeg: 0
+        elevMaxDeg: 0
+        liftDelay: 0
+        kneeJoint: 0
+        legSides: 6

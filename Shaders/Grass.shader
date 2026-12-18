@@ -12,6 +12,14 @@
 // main-light shadow reception, a root-to-tip AO gradient, tip translucency
 // and a small specular sheen -- the four things that make blades read as
 // grass rather than green triangles.
+//
+// Anti-aliasing (2026-12-17, the per-pixel sparkle on camera motion; AntiAliasing.hlsl):
+//   pixel floor   a blade is never narrower than _PixelFloor.y pixels: it widens, and GrassScatter.compute's
+//                 CSCull keeps 1 / widen of the blades, so the covered area stays the same (fewer, wider blades)
+//   far flatten   with the distance fade the colour goes to the blade's mean (no root/tip or per-blade tint
+//                 contrast) and the sheen and tip translucency fade out (_FarFlatten)
+//   specular AA   the sheen's exponent widens with the normal's change across the pixel
+//   motion        a MotionVectors pass rebuilds the blade at last frame's time (wind), so TAA does not ghost
 Shader "MarchingCubes/Grass"
 {
     Properties
@@ -23,17 +31,20 @@ Shader "MarchingCubes/Grass"
         _RootDarken ("Root darkening", Range(0, 1)) = 0.55
         _ViewThicken ("Edge-on thickening", Range(0, 2)) = 0.5
         _FarWiden ("Widen faded blades", Range(0, 4)) = 1.6
+        _FarFlatten ("Flatten colour and shine with the distance fade", Range(0, 1)) = 0.8
     }
 
     SubShader
     {
-        Tags { "RenderType" = "Opaque" "Queue" = "Geometry" "RenderPipeline" = "UniversalPipeline" }
+        // AlwaysRenderMotionVectors: the blades move in the wind while the draw itself never moves
+        Tags { "RenderType" = "Opaque" "Queue" = "Geometry" "RenderPipeline" = "UniversalPipeline" "AlwaysRenderMotionVectors" = "true" }
         Cull Off
 
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Compute/GrassCommon.hlsl"
         #include "SrgbColor.hlsl"
+        #include "AntiAliasing.hlsl"
 
         CBUFFER_START(UnityPerMaterial)
         half _Wrap;
@@ -43,6 +54,7 @@ Shader "MarchingCubes/Grass"
         half _RootDarken;
         half _ViewThicken;
         half _FarWiden;
+        half _FarFlatten;
         CBUFFER_END
 
         // Per-draw / per-frame, from GrassSystem's property blocks.
@@ -56,6 +68,7 @@ Shader "MarchingCubes/Grass"
         float4 _BendPos;      // xyz player position, w radius (0 = off)
         float4 _FadeParams;   // x fade start, y fade end
         float4 _PlanetCenter; // w = 1 on a globe
+        float4 _PixelFloor;   // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
 
         struct BladeVertex
         {
@@ -64,9 +77,12 @@ Shader "MarchingCubes/Grass"
             half3 albedo;
             half t;        // 0 root .. 1 tip
             half ao;
+            half3 meanAlbedo;  // the blade's colour without root/tip and tint contrast (far flatten)
+            half far;          // the distance fade, 0 near .. 1 gone
         };
 
-        BladeVertex BuildBlade(uint vid, uint iid)
+        // windTime: _Time.y for this frame, _LastTimeParameters.x for the motion-vector pass' previous position
+        BladeVertex BuildBladeAt(uint vid, uint iid, float windTime)
         {
             Blade b = _Blades[_VisibleBlades[_LodOffset + iid]];
 
@@ -98,7 +114,7 @@ Shader "MarchingCubes/Grass"
             float wl = length(wt);
             wt = wl > 1e-3 ? wt / wl : ta;
             float3 wperp = cross(up, wt);
-            float time = _Time.y * _WindParams.x;
+            float time = windTime * _WindParams.x;
             float ph = dot(b.pos, _WindDir.xyz) / max(_WindParams.y, 0.5) - time;
             float gust = sin(ph) * 0.5
                        + sin(ph * 2.3 + dot(b.pos, wperp) * 0.7 / max(_WindParams.y, 0.5) + time * 0.7) * 0.3
@@ -137,6 +153,8 @@ Shader "MarchingCubes/Grass"
             float camDist = distance(_WorldSpaceCameraPos, b.pos);
             float fade = smoothstep(_FadeParams.x, _FadeParams.y, camDist);
             float widen = 1.0 + _ViewThicken * (1.0 - abs(dot(V, faceN))) + _FarWiden * fade;
+            // pixel floor: CSCull kept 1 / this of the blades at this distance (same width and pixel angle)
+            widen *= MC_PixelWidenFactor(_PixelFloor.w, camDist, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
             float taper = 1.0 - t * (0.4 + 0.6 * t);   // slender: 0.86 at a quarter, 0.65 halfway, 0 at the tip
             posWS += sideDir * (side * 0.5 * width * widen * taper);
 
@@ -155,8 +173,12 @@ Shader "MarchingCubes/Grass"
             o.albedo = lerp(base, tipC, (half)t) * tint;
             o.t = (half)t;
             o.ao = (half)ao;
+            o.meanAlbedo = lerp(base, tipC, 0.6h);
+            o.far = (half)fade;
             return o;
         }
+
+        BladeVertex BuildBlade(uint vid, uint iid) { return BuildBladeAt(vid, iid, _Time.y); }
         ENDHLSL
 
         Pass
@@ -179,7 +201,7 @@ Shader "MarchingCubes/Grass"
                 float3 positionWS : TEXCOORD0;
                 float3 normalWS : TEXCOORD1;
                 half4 color : COLOR;      // rgb albedo, a = t
-                half2 misc : TEXCOORD2;   // x ao, y fog
+                half3 misc : TEXCOORD2;   // x ao, y fog, z far flatten (0..1)
             };
 
             Varyings Vert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
@@ -189,16 +211,20 @@ Shader "MarchingCubes/Grass"
                 o.positionWS = b.posWS;
                 o.positionCS = TransformWorldToHClip(b.posWS);
                 o.normalWS = b.normalWS;
-                o.color = half4(b.albedo, b.t);
-                o.misc = half2(b.ao, ComputeFogFactor(o.positionCS.z));
+                half farFlat = b.far * _FarFlatten;
+                o.color = half4(lerp(b.albedo, b.meanAlbedo, farFlat), b.t);
+                o.misc = half3(b.ao, ComputeFogFactor(o.positionCS.z), farFlat);
                 return o;
             }
 
             half4 Frag(Varyings i, bool isFront : SV_IsFrontFace) : SV_Target
             {
+                float specVar = MC_NormalVariance(i.normalWS);   // before any branch: derivatives
                 half3 n = normalize(i.normalWS);
                 if (!isFront) n = -n;
+                half farFlat = i.misc.z;
                 half t = i.color.a;
+                half tShade = lerp(t, 0.6h, farFlat);   // far: the root-to-tip shading flattens to its mean
                 half3 albedo = i.color.rgb;
 
                 float4 shadowCoord = TransformWorldToShadowCoord(i.positionWS);
@@ -211,15 +237,18 @@ Shader "MarchingCubes/Grass"
                 half3 sun = L.color * (L.shadowAttenuation * diffuse);
 
                 // Thin blades glow when the sun is behind them.
-                half trans = pow(saturate(dot(-V, (half3)L.direction)), 4.0h) * _Translucency * t * L.shadowAttenuation;
+                half shine = 1.0h - farFlat;   // sub-pixel blades far away: no glints
+                half trans = pow(saturate(dot(-V, (half3)L.direction)), 4.0h) * _Translucency * tShade * L.shadowAttenuation * shine;
                 sun += L.color * trans;
 
                 half3 h = normalize((half3)L.direction + V);
-                half spec = pow(saturate(dot(n, h)), 32.0h) * _Specular * t * L.shadowAttenuation;
+                float peak;
+                float specExp = MC_SpecAAExponent(32.0, specVar, peak);
+                half spec = (half)(pow(saturate((float)dot(n, h)), specExp) * peak) * _Specular * tShade * L.shadowAttenuation * shine;
 
                 // Baked terrain AO plus a root-to-tip gradient: the base of a
                 // clump is buried in its neighbours.
-                half occ = lerp(1.0h - _RootDarken, 1.0h, t) * lerp(0.6h, 1.0h, i.misc.x);
+                half occ = lerp(1.0h - _RootDarken, 1.0h, tShade) * lerp(0.6h, 1.0h, i.misc.x);
                 half3 ambient = SampleSH(n) * occ;
 
                 half3 rgb = albedo * (sun * lerp(0.75h, 1.0h, occ) + ambient) + L.color * spec;
@@ -295,6 +324,72 @@ Shader "MarchingCubes/Grass"
             }
 
             half DepthFrag(Varyings i) : SV_Target { return 0; }
+            ENDHLSL
+        }
+
+        // SSAO runs from depth + normals: URP fills _CameraDepthTexture from this pass (DepthNormalsOut.hlsl).
+        Pass
+        {
+            Name "DepthNormals"
+            Tags { "LightMode" = "DepthNormals" }
+            ZWrite On
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex DepthNormalsVert
+            #pragma fragment DepthNormalsFrag
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #include "DepthNormalsOut.hlsl"
+
+            struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; };
+
+            Varyings DepthNormalsVert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
+            {
+                BladeVertex b = BuildBlade(vid, iid);
+                Varyings o;
+                o.positionCS = TransformWorldToHClip(b.posWS);
+                o.normalWS = b.normalWS;
+                return o;
+            }
+
+            half4 DepthNormalsFrag(Varyings i) : SV_Target { return MC_DepthNormalsOut(i.normalWS); }
+            ENDHLSL
+        }
+
+        // TAA motion: the blade this frame and at last frame's wind time, both through the non-jittered matrices.
+        // GrassSystem draws with motionVectorMode Object and the SubShader's AlwaysRenderMotionVectors tag, so URP
+        // runs this pass every frame (the draw's own matrix never moves). Last frame's camera-dependent widening and
+        // trample are approximated by this frame's (sub-centimetre).
+        Pass
+        {
+            Name "MotionVectors"
+            Tags { "LightMode" = "MotionVectors" }
+            ColorMask RG
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex MotionVert
+            #pragma fragment MotionFrag
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float4 curCS : TEXCOORD0;
+                float4 prevCS : TEXCOORD1;
+            };
+
+            Varyings MotionVert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
+            {
+                BladeVertex b = BuildBladeAt(vid, iid, _Time.y);
+                BladeVertex p = BuildBladeAt(vid, iid, _LastTimeParameters.x);
+                Varyings o;
+                o.positionCS = TransformWorldToHClip(b.posWS);
+                o.curCS = mul(_NonJitteredViewProjMatrix, float4(b.posWS, 1.0));
+                o.prevCS = mul(_PrevViewProjMatrix, float4(p.posWS, 1.0));
+                return o;
+            }
+
+            float4 MotionFrag(Varyings i) : SV_Target { return float4(MC_MotionVector(i.curCS, i.prevCS), 0.0, 0.0); }
             ENDHLSL
         }
 

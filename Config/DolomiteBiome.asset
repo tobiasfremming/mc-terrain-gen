@@ -42,6 +42,8 @@ MonoBehaviour:
     impostorDistance: 70
     cullDistance: 220
     enabled: 1
+    nearRocks: 1
+    nearRocksPerMetre: 1.5
   - label: RedMossPlant
     prototypes: {fileID: 11400000, guid: 60881100569fd8243b00e384897d0518, type: 2}
     rarity: 1
@@ -61,6 +63,8 @@ MonoBehaviour:
     impostorDistance: 70
     cullDistance: 220
     enabled: 1
+    nearRocks: 1
+    nearRocksPerMetre: 1
   - label: HorsetailPlant
     prototypes: {fileID: 11400000, guid: 82dbc05fb24588e43b1d0aaf8feffc91, type: 2}
     rarity: 1
@@ -385,10 +389,17 @@ MonoBehaviour:
     cullDistance: 900
     enabled: 1
   colony: {fileID: 11400000, guid: 14f35a6b7c8d9e0f1a2b3c4d5e6f7081, type: 2}
-  colonyChance: 0.45
+  colonyChance: 0.5
   coverScale: 140
-  coverThreshold: 0.05
-  coverSoftness: 0.25
+  coverThreshold: 0.12
+  coverSoftness: 0.15
   grassDensity: 60
   grassColorBase: {r: 0.13, g: 0.3, b: 0.06, a: 1}
   grassColorTip: {r: 0.58, g: 0.74, b: 0.27, a: 1}
+  layers:
+    rock: 1
+    scree: 3
+    ground: 4
+  climate:
+    temperature: 9
+    humidity: 0.6

@@ -57,11 +57,13 @@ namespace TerrainGen.Tests
 
         // ------------------------------------------------------------ what the kit knows per species
 
-        // The lab habitat a species gets from its legacy fields (CreatureLab.BrainFor / OctopusLab today; the
-        // roster's Habitat.For replaces this in T3.5).
+        // The lab habitat a species gets: the runtime's CreatureKit.LabHabitat (from its modules; T3.5). The
+        // legacy-fields rule it replaced is LegacyHabitatOf (CreatureKitLabTests.Habitat_Resolves pins them equal).
         public enum Habitat { Plain, Climbable, Aviary, Grove }
 
-        public static Habitat HabitatOf(CreatureSpecies sp)
+        public static Habitat HabitatOf(CreatureSpecies sp) => (Habitat)(int)CreatureKit.LabHabitat.For(sp);
+
+        public static Habitat LegacyHabitatOf(CreatureSpecies sp)
         {
             if (sp.bodyPlan == CreatureBodyPlan.Cephalopod) return Habitat.Grove;
             if (sp.CanFly) return Habitat.Aviary;
@@ -80,7 +82,12 @@ namespace TerrainGen.Tests
 
         // The generic checks, by name (CreatureKitTests' test names without the species).
         public const string Validate = "Validate", NoMissingTypes = "NoMissingTypes", Layout = "Layout", MeshTime = "MeshTime",
-            MaxBend = "MaxBend", Bounds = "Bounds", Wander = "Wander", Gait = "Gait", Size = "Size", Gc = "Gc", Perf = "Perf", Lab = "Lab";
+            MaxBend = "MaxBend", Bounds = "Bounds", Wander = "Wander", Gait = "Gait", Size = "Size", Gc = "Gc", Perf = "Perf", Lab = "Lab",
+            PoseSweep = "PoseSweep", Group = "Group";
+
+        // A species with the SkeletonOnly module draws no mesh (Vesper step 1): the mesh-based checks wait for its skin.
+        public const string SkeletonOnlySkip = "skeleton only: no skin until step 3";
+        public const string ImplicitSkinSkip = "ImplicitSkin: four-bone + helper skinning, judged by CreatureImplicitSkinTests.ImplicitSkin_Poses_NoInvertedTriangles";
 
         // Why a check does not apply to a species (null = it runs). Reasons are about the species, never "it
         // fails": a failing check is a finding, fixed in the species or the code, not skipped here.
@@ -89,11 +96,30 @@ namespace TerrainGen.Tests
             if (sp.bodyPlan == CreatureBodyPlan.Cephalopod)
                 switch (check)
                 {
-                    case MaxBend: case Bounds: case Wander: case Gait: case Size: case Gc: case Perf:
+                    case MaxBend: case Bounds: case Wander: case Gait: case Size: case Gc: case Perf: case PoseSweep: case Group:
                         return "cephalopod: OctopusCreature (body + controller + brain) is not a CreatureSim; its arm, " +
                                "soft-body, cloak and containment tests are Octopus*Tests until the octopus joins the kit (T1.2/T3.3)";
                 }
+            if (sp.skeletonOnly)
+                switch (check)
+                {
+                    case MeshTime: case MaxBend: case Bounds: case PoseSweep: case Group: return SkeletonOnlySkip;
+                }
+            // an ImplicitSkin (Vesper skin): four-bone + helper-bone skinning the generic two-bone sweeps cannot replay; its
+            // deformation is judged by CreatureImplicitSkinTests (ImplicitSkin_Poses_NoInvertedTriangles: real sim frames,
+            // the renderer's maths, the body skin's bound; the membrane's flips printed)
+            if ((check == MaxBend || check == PoseSweep) && CreatureKit.ImplicitSkin.Of(sp.Compiled.Runtime) != null) return ImplicitSkinSkip;
             if (check == Gait && (sp.legs == null || sp.legs.Length == 0)) return "legless: no feet to plant or gait groups to keep";
+            return null;
+        }
+
+        // Why a legacy-equivalence test (the kit path vs the frozen pre-kit code) does not apply: the species uses
+        // a kit-only part or module (no legacy form: [Part/Module(KitOnly = true)]). null = it has a legacy form.
+        public static string KitOnlyReason(CreatureSpecies sp)
+        {
+            CreatureSpecies r = sp.Compiled.Runtime;
+            foreach (CreatureKit.CreaturePart p in CreatureKit.KitView.Parts(r)) if (p.Meta.KitOnly) return $"kit-only part {p.Meta.Name} ({p.id}): no legacy form";
+            foreach (CreatureKit.CreatureModule m in CreatureKit.KitView.Modules(r)) if (m.Meta.KitOnly) return $"kit-only module {m.Meta.Name}: no legacy form";
             return null;
         }
 
@@ -108,7 +134,9 @@ namespace TerrainGen.Tests
 
         // Bones the renderer uploads per individual.
         public static int RendererBones(CreatureSpecies sp)
-            => sp.bodyPlan == CreatureBodyPlan.Cephalopod ? OctopusBody.BoneCountFor(sp.cephalopod) : sp.BoneCount;
+            => sp.bodyPlan == CreatureBodyPlan.Cephalopod ? OctopusBody.BoneCountFor(sp.cephalopod)
+             : CreatureKit.SkinHelpers.For(sp.Compiled.Runtime) is CreatureKit.SkinHelpers h ? h.TotalBones   // an ImplicitSkin's helper bones
+             : sp.BoneCount;
 
         // Serialized fields of a type by Unity's rules (public or [SerializeField], not [NonSerialized]).
         public static HashSet<string> SerializedFields(Type t)

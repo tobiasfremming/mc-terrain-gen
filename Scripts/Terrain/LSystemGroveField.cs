@@ -187,9 +187,11 @@ public class LSystemGroveField : DensityField
     // ability to skip the empty chunks that make up most of a clipmap column.
     public override bool TryGetHeightBounds(out float minH, out float maxH)
     {
-        float top = groundHeight + groundAmp + blend;
-        minH = groundHeight - groundAmp - rootDepth - blend;
-        maxH = grammar != null ? top + maxHeight : top;
+        // Abs: a negative amplitude must widen the band, not invert it.
+        float amp = Mathf.Abs(groundAmp), bl = Mathf.Abs(blend);
+        float top = groundHeight + amp + bl;
+        minH = groundHeight - amp - Mathf.Abs(rootDepth) - bl;
+        maxH = grammar != null ? top + Mathf.Max(0f, maxHeight) : top;
         return true;
     }
 

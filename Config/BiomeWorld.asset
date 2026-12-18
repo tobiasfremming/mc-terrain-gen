@@ -26,3 +26,16 @@ MonoBehaviour:
   edgeHeight: 0
   edgeBand: 0.2
   terrainMaterial: {fileID: 2100000, guid: 18c6bc84e3bc488bb08862a1ca3ff129, type: 2}
+  labTiles:
+    enabled: 0
+    tileSize: 0
+    border: 0
+    columns: 0
+    tileBiome: 
+  caves: {fileID: 0}
+  climate:
+    lapseRate: 0.04
+    latitudeRange: 0
+    snowSoftness: 1.5
+    mossColor: {r: 0.24, g: 0.32, b: 0.12, a: 1}
+  layerTable: {fileID: 11400000, guid: c1bbf9a4373ac2645baebfd02a0f27c8, type: 2}

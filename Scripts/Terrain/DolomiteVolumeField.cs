@@ -78,10 +78,18 @@ public class DolomiteVolumeField : HeightDensityField
 
     public override bool TryGetHeightBounds(out float minH, out float maxH)
     {
-        // Fbm is in [-1, 1] after normalisation, RidgedFbm in [0, ~1].
-        float floorSwing = valleyAmp + meadowAmp;
-        minH = baseHeight - floorSwing - 1f;
-        maxH = baseHeight + floorSwing + screeHeight + wallHeight + ridgeAmp + spireAmp + 1f;
+        // Fbm is in +-kFbmBound after normalisation, RidgedFbm in [0, ~1], the
+        // scree/wall masks in [0, 1]. Sign-safe (AddAmpRange).
+        float lo = baseHeight, hi = baseHeight;
+        AddAmpRange(valleyAmp, -kFbmBound, kFbmBound, ref lo, ref hi);
+        AddAmpRange(meadowAmp, -kFbmBound, kFbmBound, ref lo, ref hi);
+        AddAmpRange(screeHeight, 0f, 1f, ref lo, ref hi);
+        AddAmpRange(wallHeight, 0f, 1f, ref lo, ref hi);
+        float sLo = 0f, sHi = 0f;                       // summit, weighted by sw in [0, 1]
+        AddAmpRange(ridgeAmp, 0f, 1f, ref sLo, ref sHi);
+        AddAmpRange(spireAmp, 0f, 1f, ref sLo, ref sHi);
+        minH = lo + sLo - 1f;
+        maxH = hi + sHi + 1f;
         return true;
     }
 

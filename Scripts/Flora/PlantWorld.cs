@@ -64,6 +64,22 @@ public class PlantSpecies
 
     public bool enabled = true;
 
+    [Header("Slope ceiling and clusters")]
+    [Tooltip("Ground must be at most this upright: the ceiling to minUpness's floor. 1 = no ceiling (flat ground allowed). Below 1 the species grows only on slopes, which is how scree is kept off the flats.")]
+    [Range(0f, 1f)] public float maxUpness = 1f;
+    [Tooltip("Satellites placed around each accepted plant (a boulder with its chips). Zero max = none, and placement is exactly what it was before clusters existed.")]
+    public int satellitesMin = 0, satellitesMax = 0;
+    [Tooltip("Satellite scale as a fraction of the parent's scale.")]
+    public Vector2 satelliteScale = new Vector2(0.2f, 0.5f);
+    [Tooltip("Satellite distance from the parent, in multiples of the parent's scale (its radius for a unit rock).")]
+    public Vector2 satelliteRing = new Vector2(1f, 2.5f);
+
+    [Header("Rock affinity")]
+    [Tooltip("Small shade plants (moss, ferns, fungi): extra plants on the shaded / downhill side of the boulders and blocks of this biome's rock clusters (Biome.rockClusters), within 1.5x the rock's radius. Off = nothing changes.")]
+    public bool nearRocks = false;
+    [Tooltip("Expected extra plants per metre of rock radius (a 2 m boulder gets twice as many as a 1 m one).")]
+    [Min(0f)] public float nearRocksPerMetre = 1.5f;
+
     // Clamps the distances into a sane order and applies the rarity preset.
     // Called from every asset that holds a species list, so a Biome and a
     // PlantWorld agree on what "rare" means.
@@ -79,6 +95,9 @@ public class PlantSpecies
         if (symbol != null && symbol.Length > 1) symbol = symbol.Substring(0, 1);
         if (symbol == "F" || symbol == "G" || symbol == "f" || symbol == "g") symbol = "";
         minSpacing = Mathf.Max(0f, minSpacing);
+        satellitesMin = Mathf.Max(0, satellitesMin);
+        satellitesMax = Mathf.Max(satellitesMin, satellitesMax);
+        nearRocksPerMetre = Mathf.Max(0f, nearRocksPerMetre);
         obstacleRadius = Mathf.Max(0f, obstacleRadius);
         obstacleHeight = Mathf.Max(0f, obstacleHeight);
         cullDistance = Mathf.Max(0f, cullDistance);

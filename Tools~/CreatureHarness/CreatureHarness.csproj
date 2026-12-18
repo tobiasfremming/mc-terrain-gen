@@ -48,6 +48,8 @@
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\AssemblyInfo.cs" />          <!-- InternalsVisibleTo: one assembly here -->
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\CreatureWorld.cs" />         <!-- MonoBehaviour, renderers, scene -->
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\CreatureLab.cs" />           <!-- MonoBehaviour, scene building -->
+    <UnityOnlySources Include="$(TG)\Scripts\Creatures\VesperLab.cs" />            <!-- MonoBehaviour, IMGUI, player, aviary GameObjects (its logic: VesperLabMenu, VesperLabLayout) -->
+    <UnityOnlySources Include="$(TG)\Scripts\Creatures\LivelySpikePanel.cs" />     <!-- SPIKE: MonoBehaviour, IMGUI, input (the lab's A/B switches; the logic: LivelySpike.cs) -->
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\CreatureDebugView.cs" />     <!-- MonoBehaviour, GL / Gizmos -->
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\CreatureEnclosure.cs" />     <!-- curb mesh GameObject -->
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\EnclosurePlant.cs" />        <!-- plant prototype GameObjects -->
@@ -62,28 +64,36 @@
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\Octopus\OctopusCreature.cs" /> <!-- MonoBehaviour wrapper -->
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\Octopus\OctopusPreyAdapters.cs" /> <!-- CreatureWorld prey -->
     <UnityOnlySources Include="$(TG)\Scripts\Creatures\Octopus\BranchHints.cs" />   <!-- PlantWorld skeletons -->
+    <UnityOnlySources Include="$(TG)\Scripts\Creatures\CreatureThreatSource.cs" />  <!-- MonoBehaviour, Camera.main (the viewer as a Flee threat) -->
+    <UnityOnlySources Include="$(TG)\Scripts\Creatures\Fur\CreatureFur.cs" />          <!-- ComputeShader, GraphicsBuffer, Camera, Resources: the fur's GPU side (its CPU reference is FurBuilder / FurSim) -->
+    <UnityOnlySources Include="$(TG)\Scripts\Creatures\CreatureReferenceOverlay.cs" />  <!-- MonoBehaviour, GL, Input, FBX bone Transforms (its FitSimilarity is tested in Unity) -->
 
     <!-- EditMode tests that need the Editor (scene objects, physics, shaders, AssetDatabase beyond species
          assets, Perf assembly) or non-creature runtime code. Everything else matching the include globs runs. -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\ClimbTestMeshes.cs" />            <!-- GameObject + MeshCollider fixtures -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureClimbTests.cs" />         <!-- ClimbTestMeshes, physics -->
+    <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureTreeSpiderClimbTests.cs" /><!-- ClimbTestMeshes, physics (the swinger's prey) -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureContainmentTests.cs" />   <!-- obstacles via CreatureLab -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureEnclosureTests.cs" />     <!-- curb meshes, lab GameObjects -->
+    <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureLabTerrainTests.cs" />    <!-- the whole lab on DesertWorld: GameObjects, plants -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureGroundProbeTests.cs" />   <!-- physics + world config assets -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureOctopusPhysicsTests.cs" /><!-- physics colliders -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureOctopusWorldTests.cs" />  <!-- CreatureWorld, GameObjects -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreaturePerfTests.cs" />          <!-- Perf assembly, real terrain -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureRendererTests.cs" />      <!-- shader compile, materials, GPU buffers -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureShaderTests.cs" />        <!-- shaders, materials -->
+    <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureShaderLayerTests.cs" />   <!-- GPU draws, ReadPixels (T4.1 pixel guard) -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureWingedEditorTests.cs" />  <!-- CreatureLab / aviary GameObjects -->
     <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureWorldTests.cs" />         <!-- CreatureWorld MonoBehaviour -->
+    <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureKitWorldTests.cs" />      <!-- CreatureWorld MonoBehaviour, ClimbTestMeshes -->
+    <UnityOnlyTests Include="$(TG)\Tests\EditMode\CreatureReferenceOverlayTests.cs" /><!-- the overlay MonoBehaviour is Unity-only -->
   </ItemGroup>
 
   <ItemGroup>
     <Compile Include="$(TG)\Scripts\Creatures\**\*.cs" Exclude="@(UnityOnlySources)" />
     <Compile Include="$(TG)\Tests\EditMode\Creature*.cs;$(TG)\Tests\EditMode\Arthropod*.cs;$(TG)\Tests\EditMode\Octopus*.cs;$(TG)\Tests\EditMode\Winged*.cs;$(TG)\Tests\EditMode\LegacyLegs*.cs;$(TG)\Tests\EditMode\GcAllocs.cs;$(TG)\Tests\EditMode\TestFields.cs"
              Exclude="@(UnityOnlyTests)" />
-    <Compile Include="MiniNUnit.cs;Program.cs;HarnessSelfTests.cs;Stubs\Harness*.cs;Stubs\UnityOnlyMirrors.cs;Stubs\TerrainGenRuntime.cs" />
+    <Compile Include="MiniNUnit.cs;Program.cs;HarnessSelfTests.cs;HarnessTools.cs;Stubs\Harness*.cs;Stubs\UnityOnlyMirrors.cs;Stubs\TerrainGenRuntime.cs" />
     <Compile Include="Stubs\UnityEngine*.cs" Condition="'$(RealUnity)' != 'true'" />
     <!-- scratch experiments without touching the tree: -p:HarnessExtra=<folder> compiles <folder>/*.cs in too
          (a class in namespace TerrainGen.Tests.* with [Test] methods runs like any test) -->

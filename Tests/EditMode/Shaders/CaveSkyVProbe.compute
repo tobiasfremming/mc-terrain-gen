@@ -1,0 +1,10 @@
+// Test probe (caves Task 7A, CaveLightTests.SkyVisibility_GpuMatchesCpu): TerrainDensity.compute's kernels,
+// writing the mesher's sky visibility V (CaveLight) instead of the density. Only the test loads it, so the
+// shipping kernel carries no test code. Same kernels and buffers: TerrainGpuSampler drives it unchanged.
+#pragma kernel CSMain
+#pragma kernel CSColumns
+#pragma kernel CSColumnMask
+#pragma kernel CSClearMask
+
+#define MC_TEST_SKY_V 1
+#include "Assets/TerrainGen/Shaders/Compute/TerrainDensityKernels.hlsl"

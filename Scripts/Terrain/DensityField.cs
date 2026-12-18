@@ -32,6 +32,12 @@ public abstract class DensityField : ScriptableObject
     // Biome blends override this; plain fields default to soft.
     public virtual float SurfaceHardness(Vector3 worldPos) => 0f;
 
+    // Signed erosion ridge signal at a position (terrain material stack plan,
+    // Task 8): -1 in creases (gullies), +1 on ridges, 0 = none. A pure function
+    // of position and filter width like Sample; fields without an erosion
+    // filter return 0. Written into vertex colour R by the meshers.
+    public virtual float SurfaceRidge(Vector3 worldPos, float filterWidth) => 0f;
+
     protected virtual void OnValidate() => TerrainTuning.NotifyChanged();
 
     // Step used for gradient finite-difference (normals). Override if needed.
@@ -62,6 +68,26 @@ public abstract class DensityField : ScriptableObject
         minH = maxH = 0f;
         return false;
     }
+
+    // Bounds helper: widens [lo, hi] by the range of amp * t for t in
+    // [tLo, tHi], WHATEVER amp's sign. Every amplitude in a TryGetHeightBounds
+    // goes through this (or Mathf.Abs for a symmetric term): writing
+    // `base - amp .. base + amp` assumes amp >= 0, and a negative amplitude in
+    // an asset then yields minH > maxH -- an inverted band that the biome world
+    // silently drops, so the empty-chunk skip cuts the surface off (the
+    // MountainField baseAmp -1221.6 bug, research report D1).
+    protected static void AddAmpRange(float amp, float tLo, float tHi, ref float lo, ref float hi)
+    {
+        float a = amp * tLo, b = amp * tHi;
+        lo += Mathf.Min(a, b);
+        hi += Mathf.Max(a, b);
+    }
+
+    // |TerrainNoise.GNoise| <= 1.6 * sqrt(2)/2 (all four corner gradients
+    // aimed at the cell centre; the 32-direction LUT holds the diagonals), so
+    // the normalised Fbm/FbmD can reach about +-1.131, not +-1. Symmetric fbm
+    // terms in the bounds use this.
+    protected const float kFbmBound = 1.132f;
 
     // General empty-chunk test: can this world-space AABB be skipped because
     // it's provably entirely air or entirely solid (no possible surface

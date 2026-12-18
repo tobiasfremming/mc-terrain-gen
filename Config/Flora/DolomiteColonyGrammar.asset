@@ -12,21 +12,23 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 2e27993a11194c29b3db0e6c5a2c76a0, type: 3}
   m_Name: DolomiteColonyGrammar
   m_EditorClassIdentifier: TerrainGen.LSystem::LSystems.LSystemGrammarAsset
-  source: '// Dolomite colonies. Groves: a chain of three to five anchor trees eight to
+  source: '// Dolomite colonies. Groves: a chain of three to five anchor trees five to
 
-    // sixteen metres apart, each with moss, red moss and horsetails at its feet
+    // nine metres apart, each with moss, red moss and horsetails tight at its
 
-    // and three to five satellites (blooms, anemones, coral shrubs, a kraken
+    // foot (one to two and a half metres) and three to five satellites (blooms,
 
-    // vine, a dandelion) within eight metres. Veins: a long meandering runner of
+    // anemones, coral shrubs, a kraken vine, a dandelion) within four and a half
 
-    // moss and small things. Reed beds: tremor reeds in a tight patch. Heroes:
+    // metres. Veins: a meandering runner of moss and small things. Reed beds:
 
-    // one landmark with two anchor trees, a coral shrub and a curtain tree kept
+    // tremor reeds in a tight patch. Heroes: one landmark with two anchor trees,
 
-    // well back. Thickets: a tight cluster of coral shrubs and anemones. Fewer
+    // a coral shrub and a curtain tree close by. Thickets: a tight cluster of
 
-    // colonies, each bigger: the space between them is the point.
+    // coral shrubs and anemones. Stands are dense and the cover mask keeps the
+
+    // ground between them open (Task 5b tuning).
 
     
 
@@ -40,15 +42,15 @@ MonoBehaviour:
 
     
 
-    K : 0.44 -> V(rand(3,5))
+    K : 0.46 -> V(rand(3,5))
 
-    K : 0.22 -> W(rand(12,18), rand(1.5,3))
+    K : 0.18 -> W(rand(10,16), rand(1.2,2))
 
-    K : 0.04 -> H
+    K : 0.03 -> H
 
-    K : 0.16 -> C(rand(6,10))
+    K : 0.17 -> C(rand(8,12))
 
-    K : 0.08 -> R(rand(5,9))
+    K : 0.10 -> R(rand(6,10))
 
     K : 0.06 -> f(0)
 
@@ -56,9 +58,11 @@ MonoBehaviour:
 
     // grove
 
-    V(n) : n > 0 -> A [ +(rand(360)) f(rand(2.5,4)) m(rand(0.8,1.3)) ] [ +(rand(360)) f(rand(3,5)) r(1) ] [ +(rand(360)) f(rand(3,6)) x(1) ] S(rand(3,5)) +(rand(-60,60)) f(rand(9,16)) V(n-1)
+    V(n) : n > 0 -> A D S(rand(3,5)) +(rand(-60,60)) f(rand(5,9)) V(n-1)
 
-    V(n) : n <= 0 -> A [ +(rand(360)) f(rand(2.5,4)) m(1) ] [ +(rand(360)) f(rand(3,6)) x(1) ]
+    V(n) : n <= 0 -> A D S(rand(2,3))
+
+    D -> [ +(rand(360)) f(rand(0.9,1.8)) m(rand(0.8,1.3)) ] [ +(rand(360)) f(rand(1,2)) r(1) ] [ +(rand(360)) f(rand(1.8,2.6)) x(1) ] [ +(rand(360)) f(rand(1.2,2.5)) m(1) ]
 
     A : 0.55 -> T(rand(0.9,1.3))
 
@@ -68,7 +72,7 @@ MonoBehaviour:
 
     A : 0.08 -> l(1)
 
-    S(n) : n > 0 -> [ +(rand(360)) f(rand(4,8)) B ] S(n-1)
+    S(n) : n > 0 -> [ +(rand(360)) f(rand(2,4.5)) B ] S(n-1)
 
     S(n) : n <= 0 -> f(0)
 
@@ -86,7 +90,7 @@ MonoBehaviour:
 
     // vein
 
-    W(n,l) : n > 0 -> +(rand(-45,45)) f(l) [ +(rand(-90,90)) f(rand(0,1.5)) M ] W(n-1, l)
+    W(n,l) : n > 0 -> +(rand(-45,45)) f(l) [ +(rand(-90,90)) f(rand(0,1)) M ] W(n-1, l)
 
     W(n,l) : n <= 0 -> f(0)
 
@@ -102,7 +106,7 @@ MonoBehaviour:
 
     // reed bed
 
-    R(n) : n > 0 -> [ +(rand(360)) f(rand(1,4)) v(rand(0.8,1.2)) ] R(n-1)
+    R(n) : n > 0 -> [ +(rand(360)) f(rand(0.8,3)) v(rand(0.8,1.2)) ] R(n-1)
 
     R(n) : n <= 0 -> f(0)
 
@@ -110,7 +114,7 @@ MonoBehaviour:
 
     // hero
 
-    H -> L [ +(rand(360)) f(rand(14,22)) A ] [ +(rand(360)) f(rand(14,22)) A ] [ +(rand(360)) f(rand(10,18)) c(1) ] [ +(rand(360)) f(rand(8,14)) u(1) ] [ +(rand(360)) f(rand(6,10)) b(1) ]
+    H -> L [ +(rand(360)) f(rand(8,12)) A D ] [ +(rand(360)) f(rand(8,12)) A D ] [ +(rand(360)) f(rand(6,9)) c(1) ] [ +(rand(360)) f(rand(5,8)) u(1) ] [ +(rand(360)) f(rand(4,6)) b(1) ]
 
     L : 0.35 -> O(1)
 
@@ -124,7 +128,7 @@ MonoBehaviour:
 
     // thicket
 
-    C(n) : n > 0 -> [ +(rand(360)) f(rand(1.5,5)) E ] C(n-1)
+    C(n) : n > 0 -> [ +(rand(360)) f(rand(0.8,3.5)) E ] C(n-1)
 
     C(n) : n <= 0 -> f(0)
 

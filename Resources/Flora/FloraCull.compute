@@ -1,0 +1,245 @@
+// GPU-driven flora, step 2: cull + LOD + compaction over FloraGpuPool.
+// Frustum (rendering camera) and distance (the scatter's viewer) only; Hi-Z
+// comes later. Driven by FloraGpuCuller, loaded with Resources.Load.
+//
+// Buckets are (species, variant, lod): bucket = speciesBase + variant*4 + lod.
+// Draw entries are (bucket, submesh): entry = bucket*2 + submesh, five uints
+// each (IndirectDrawIndexedArgs) in a Structured mirror that the C# side
+// copies into the real IndirectArguments buffer (D3D11: never bind args as a UAV).
+//
+// Order per frame: CSClear -> CSCount -> CSScan -> CSCompact -> CSArgs.
+// CSCount and CSCompact run the same Classify(), so an instance lands in the
+// bucket it was counted in. The order inside a bucket is arbitrary.
+#pragma kernel CSClear
+#pragma kernel CSCount
+#pragma kernel CSScan
+#pragma kernel CSCompact
+#pragma kernel CSArgs
+
+#define LOD_SLOTS 4u
+#define IMPOSTOR_LOD 3u
+#define SLOT_SIZE 16u
+#define SCAN_THREADS 1024u
+
+// Must match FloraGpuPool.FloraInstance (stride 56).
+struct FloraInstance
+{
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    uint speciesVariant;
+    float radius;
+};
+
+// Must match FloraGpuCuller.SpeciesCull (stride 32).
+struct SpeciesCull
+{
+    float4 dist;   // cull^2, impostor^2, lod1^2, lod2^2
+    uint4 info;    // bucket base, variant count (0 = draws nothing), flags (1 useLod, 2 hasImpostor), unused
+};
+
+StructuredBuffer<FloraInstance> _Instances;
+StructuredBuffer<uint> _SlotCounts;
+StructuredBuffer<SpeciesCull> _Species;
+StructuredBuffer<uint4> _DrawStatic;           // per entry: indexCount, startIndex, baseVertex (as uint), unused
+
+RWStructuredBuffer<uint> _BucketCounts;
+RWStructuredBuffer<uint> _BucketFill;
+RWStructuredBuffer<uint> _BucketOffsets;
+RWStructuredBuffer<uint> _Visible;             // pool indices, bucket ranges [offset, offset + count)
+RWStructuredBuffer<uint> _ArgsMirror;          // entries x 5 uints
+RWStructuredBuffer<uint> _BucketReach;         // 1 = some live instance can land in this bucket within _ReachMargin
+                                               // of the eye, frustum ignored (read back late; PlantScatter skips
+                                               // draws of buckets nothing can reach)
+
+uint _HighWater;       // slots to scan
+uint _RowSize;         // threads per dispatch row (2D dispatch past 65535 groups)
+uint _SpeciesCount;
+uint _BucketCount;
+uint _EntryCount;
+uint _VisibleCapacity;
+float4 _Eye;           // the scatter's viewer: distances are measured from here
+#define MAX_PLANES 12u
+float4 _FrustumPlanes[MAX_PLANES];   // inward normals; unused entries pass everything
+uint _PlaneCount;                    // 6 for a camera frustum, up to 12 for the shadow-caster volume
+float _ReachMargin;    // metres of viewer movement the reach marks cover
+
+[numthreads(64, 1, 1)]
+void CSClear(uint3 id : SV_DispatchThreadID)
+{
+    uint b = id.y * _RowSize + id.x;
+    if (b >= _BucketCount) return;
+    _BucketCounts[b] = 0u;
+    _BucketFill[b] = 0u;
+    _BucketReach[b] = 0u;
+}
+
+// SelectLod for a squared distance: LOD slot, or 0xFFFFFFFF beyond the cull.
+uint LodAt(float d2, SpeciesCull sp)
+{
+    if (d2 > sp.dist.x) return 0xFFFFFFFFu;
+    bool useLod = (sp.info.z & 1u) != 0u;
+    bool hasImpostor = (sp.info.z & 2u) != 0u;
+    if (hasImpostor && d2 > sp.dist.y) return IMPOSTOR_LOD;
+    return !useLod ? 0u : (d2 > sp.dist.w ? 2u : (d2 > sp.dist.z ? 1u : 0u));
+}
+
+// Marks every bucket live element i could fall in while the eye stays within
+// _ReachMargin of where it is now: the LOD slots of [d - margin, d + margin].
+// No frustum test, so turning the camera never needs a bucket that was unmarked.
+void MarkReach(uint i)
+{
+    uint slot = i / SLOT_SIZE;
+    if (slot >= _HighWater) return;
+    if (i - slot * SLOT_SIZE >= _SlotCounts[slot]) return;
+    FloraInstance inst = _Instances[i];
+    uint species = inst.speciesVariant >> 16;
+    if (species >= _SpeciesCount) return;
+    SpeciesCull sp = _Species[species];
+    uint variants = sp.info.y;
+    if (variants == 0u) return;
+
+    float3 rel = float3(inst.row0.w, inst.row1.w, inst.row2.w) - _Eye.xyz;
+    float d = sqrt(dot(rel, rel));
+    float n = max(0.0, d - _ReachMargin), f = d + _ReachMargin;
+    uint lo = LodAt(n * n, sp);
+    if (lo == 0xFFFFFFFFu) return;
+    bool useLod = (sp.info.z & 1u) != 0u;
+    bool hasImpostor = (sp.info.z & 2u) != 0u;
+    uint hi = LodAt(f * f, sp);
+    if (hi == 0xFFFFFFFFu) hi = hasImpostor ? IMPOSTOR_LOD : (useLod ? 2u : 0u);
+    uint base = sp.info.x + ((inst.speciesVariant & 0xFFFFu) % variants) * LOD_SLOTS;
+    [unroll]
+    for (uint l = 0u; l < LOD_SLOTS; l++)
+    {
+        if (l < lo || l > hi) continue;
+        if ((l == 1u || l == 2u) && !useLod) continue;
+        if (l == IMPOSTOR_LOD && !hasImpostor) continue;
+        uint b = base + l;
+        if (b < _BucketCount) _BucketReach[b] = 1u;   // every writer writes 1: no atomic needed
+    }
+}
+
+// The bucket of live pool element i, or 0xFFFFFFFF when it is dead or culled.
+// Mirrors PlantScatter.SelectLod: d2 > cull^2 culled; impostor past imp^2 when
+// the set has one; else lod2 / lod1 / 0 (0 throughout without useLod).
+uint Classify(uint i)
+{
+    uint slot = i / SLOT_SIZE;
+    if (slot >= _HighWater) return 0xFFFFFFFFu;
+    if (i - slot * SLOT_SIZE >= _SlotCounts[slot]) return 0xFFFFFFFFu;
+
+    FloraInstance inst = _Instances[i];
+    uint species = inst.speciesVariant >> 16;
+    if (species >= _SpeciesCount) return 0xFFFFFFFFu;
+    SpeciesCull sp = _Species[species];
+    uint variants = sp.info.y;
+    if (variants == 0u) return 0xFFFFFFFFu;
+
+    float3 pos = float3(inst.row0.w, inst.row1.w, inst.row2.w);
+    // Same operation order as the CPU (rx*rx + ry*ry + rz*rz), no fused mads.
+    precise float rx = pos.x - _Eye.x;
+    precise float ry = pos.y - _Eye.y;
+    precise float rz = pos.z - _Eye.z;
+    precise float d2 = rx * rx + ry * ry + rz * rz;
+    if (d2 > sp.dist.x) return 0xFFFFFFFFu;
+
+    [unroll]
+    for (uint p = 0; p < MAX_PLANES; p++)
+        if (p < _PlaneCount && dot(_FrustumPlanes[p].xyz, pos) + _FrustumPlanes[p].w < -inst.radius) return 0xFFFFFFFFu;
+
+    bool useLod = (sp.info.z & 1u) != 0u;
+    bool hasImpostor = (sp.info.z & 2u) != 0u;
+    uint lod;
+    if (hasImpostor && d2 > sp.dist.y) lod = IMPOSTOR_LOD;
+    else lod = !useLod ? 0u : (d2 > sp.dist.w ? 2u : (d2 > sp.dist.z ? 1u : 0u));
+
+    uint variant = (inst.speciesVariant & 0xFFFFu) % variants;
+    return sp.info.x + variant * LOD_SLOTS + lod;
+}
+
+[numthreads(64, 1, 1)]
+void CSCount(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.y * _RowSize + id.x;
+    MarkReach(i);
+    uint bucket = Classify(i);
+    if (bucket >= _BucketCount) return;
+    InterlockedAdd(_BucketCounts[bucket], 1u);
+}
+
+// Exclusive prefix sum of the bucket counts, one group: each thread sums a
+// contiguous run of buckets, the group scans the run totals, each thread
+// writes its run's offsets.
+groupshared uint gs_Sum[SCAN_THREADS];
+
+[numthreads(1024, 1, 1)]
+void CSScan(uint3 gtid : SV_GroupThreadID)
+{
+    uint t = gtid.x;
+    uint per = (_BucketCount + SCAN_THREADS - 1u) / SCAN_THREADS;
+    uint begin = min(t * per, _BucketCount);
+    uint end = min(begin + per, _BucketCount);
+
+    uint sum = 0u;
+    [loop]
+    for (uint b = begin; b < end; b++) sum += _BucketCounts[b];
+    gs_Sum[t] = sum;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Hillis-Steele inclusive scan; the trip count is uniform across the group.
+    [loop]
+    for (uint off = 1u; off < SCAN_THREADS; off <<= 1)
+    {
+        uint v = t >= off ? gs_Sum[t - off] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        gs_Sum[t] += v;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint run = gs_Sum[t] - sum;
+    [loop]
+    for (uint c = begin; c < end; c++)
+    {
+        _BucketOffsets[c] = run;
+        run += _BucketCounts[c];
+    }
+}
+
+[numthreads(64, 1, 1)]
+void CSCompact(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.y * _RowSize + id.x;
+    uint bucket = Classify(i);
+    if (bucket >= _BucketCount) return;
+    uint k;
+    InterlockedAdd(_BucketFill[bucket], 1u, k);
+    uint dst = _BucketOffsets[bucket] + k;
+    if (dst < _VisibleCapacity) _Visible[dst] = i;
+}
+
+// One thread per draw entry. Empty buckets and missing submeshes get
+// instanceCount 0, rewritten every frame, so a stale count never draws.
+// startInstance stays 0: the draw reads _BucketOffsets[bucket] itself
+// (SV_InstanceID does not include the base instance on every API).
+[numthreads(64, 1, 1)]
+void CSArgs(uint3 id : SV_DispatchThreadID)
+{
+    uint e = id.x;
+    if (e >= _EntryCount) return;
+    uint bucket = e >> 1;
+    uint4 st = _DrawStatic[e];
+    uint count = 0u;
+    if (st.x != 0u && bucket < _BucketCount)
+    {
+        uint offset = _BucketOffsets[bucket];
+        uint room = offset < _VisibleCapacity ? _VisibleCapacity - offset : 0u;
+        count = min(_BucketCounts[bucket], room);
+    }
+    uint a = e * 5u;
+    _ArgsMirror[a + 0u] = st.x;
+    _ArgsMirror[a + 1u] = count;
+    _ArgsMirror[a + 2u] = st.y;
+    _ArgsMirror[a + 3u] = st.z;
+    _ArgsMirror[a + 4u] = 0u;
+}

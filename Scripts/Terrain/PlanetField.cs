@@ -28,7 +28,7 @@ using UnityEngine;
 // weight axes are skipped -- most points (away from the roughly-cube-edge-
 // shaped blend zones) only pay for one or two.
 [CreateAssetMenu(fileName = "PlanetField", menuName = "Marching Cubes/Planet Field")]
-public class PlanetField : DensityField
+public class PlanetField : DensityField, ICaveGround
 {
     [Tooltip("The existing field to wrap -- a BiomeWorld, a single Biome's terrain, anything. Left completely unmodified; it just receives a different position than the raw world position.")]
     public DensityField surface;
@@ -39,6 +39,9 @@ public class PlanetField : DensityField
 
     [Tooltip("Extra clearance (m) above the highest possible terrain when computing a safe spawn/drop altitude (SafeSpawnRadius).")]
     public float spawnMargin = 40f;
+
+    [Tooltip("Cave network carved into the planet after the triplanar blend (Config/CaveSettings.asset). Empty or disabled = no caves; densities are then bit-identical to a planet without this field.")]
+    public CaveSettings caves;
 
     const float kWeightEpsilon = 0.0005f;
 
@@ -73,8 +76,45 @@ public class PlanetField : DensityField
         return radius * 1.5f + spawnMargin;
     }
 
+    // Caves are a world-level post-step: carved here, after the triplanar
+    // blend, in the planet's own radial frame, so a cave never depends on the
+    // blend weights (no seams at cube edges). The crown gate of entrance ramps
+    // needs the uncarved density elsewhere; that goes through _uncarved, which
+    // reads the filter width from a thread-static (no closure per sample).
+    [ThreadStatic] static float t_carveFw;
+    Func<Vector3, float> _uncarved;
+
     public override float Sample(Vector3 p, float fw)
     {
+        var cs = caves;
+        float d = SampleCore(p, fw, true, out float roofScale);
+        CaveLight.SetBase(d, roofScale);   // Task 7A: the mesher's sky visibility
+        if (cs == null || !cs.enabled) return d;
+        t_carveFw = fw;
+        _uncarved ??= q => SampleUncarved(q, t_carveFw);
+        return cs.Network(CaveFrame.Planet(center, radius), this).Carve(p, d, fw, _uncarved, roofScale);
+    }
+
+    // The planet surface without caves (the pre-cave Sample, unchanged).
+    public float SampleUncarved(Vector3 p, float fw) => SampleCore(p, fw, false, out _);
+
+    // ICaveGround (lake basin rims, Task 4c): the surface's height bounds are
+    // altitudes above the radius.
+    // The cave network this planet carves with (null without enabled caves).
+    public CaveNetwork CaveNetworkOrNull()
+        => caves != null && caves.enabled ? caves.Network(CaveFrame.Planet(center, radius), this) : null;
+
+    public bool TryGetSurfaceAltitudes(out float lo, out float hi)
+    {
+        lo = hi = 0f;
+        return surface != null && surface.TryGetHeightBounds(out lo, out hi);
+    }
+
+    // roofScale: the blended Biome.densityPerMetre (1 for a non-biome surface),
+    // only computed when asked, from the same weights the blend uses.
+    float SampleCore(Vector3 p, float fw, bool wantRoofScale, out float roofScale)
+    {
+        roofScale = 1f;
         if (surface == null) return radius - Vector3.Distance(p, center);
 
         Vector3 rel = p - center;
@@ -101,6 +141,7 @@ public class PlanetField : DensityField
             // stacked on top of another in the same column (frost caps
             // floating over canyon), which reads as a "monolith".
             bdf.ComputeWeights3D(rel.normalized * radius, bw, br, n);
+            if (wantRoofScale) roofScale = bdf.DensityPerMetre(bw, n);
 
             float d = 0f;
             // The triplanar permutation is a rigid relabelling of axes, so
@@ -117,6 +158,109 @@ public class PlanetField : DensityField
         if (w.y > kWeightEpsilon) d2 += w.y * surface.Sample(new Vector3(rel.x, localHeight, rel.z), fw);
         if (w.z > kWeightEpsilon) d2 += w.z * surface.Sample(new Vector3(rel.x, localHeight, rel.y), fw);
         return d2;
+    }
+
+    // Grid fill with a column cache (R2 of the 2026-12-16 terrain research
+    // report; GPU twin: Shaders/Compute/DensityColumnCache.hlsl). Each
+    // triplanar face samples the surface at a local (x, z) that depends on
+    // only two of the grid's three indices -- face x at (rel.z, rel.y), face y
+    // at (rel.x, rel.z), face z at (rel.x, rel.y) -- so a heightfield biome's
+    // height is shared by a whole grid line. It is computed the first time a
+    // voxel on that line needs it and reused for the rest. Everything else
+    // (selection weights, volume leaves, caves) runs per point exactly as in
+    // Sample, so the result is bit-identical to the per-point default.
+    [ThreadStatic] static float[] t_lineHeights;
+
+    public override void SampleGrid(Vector3 origin, int countX, int countY, int countZ, float step, float[] dest)
+    {
+        if (!(surface is BiomeDensityField bdf) || bdf.BiomeCount == 0)
+        {
+            base.SampleGrid(origin, countX, countY, countZ, step, dest);
+            return;
+        }
+        int n = bdf.BiomeCount;
+        int f0 = countZ * countY, f1 = countX * countZ, f2 = countX * countY;
+        int need = (f0 + f1 + f2) * n;
+        // Taken out of the thread-static slot while in use: a nested grid fill
+        // on this thread (cave code querying the ground) gets its own array
+        // instead of overwriting these lines.
+        var heights = t_lineHeights;
+        t_lineHeights = null;
+        if (heights == null || heights.Length < need) heights = new float[need];
+        heights.AsSpan(0, need).Fill(float.NaN);
+
+        var cs = caves;
+        bool carve = cs != null && cs.enabled;
+        CaveNetwork net = null;
+        if (carve)
+        {
+            t_carveFw = step;
+            _uncarved ??= q => SampleUncarved(q, t_carveFw);
+            net = cs.Network(CaveFrame.Planet(center, radius), this);
+        }
+
+        Span<float> bw = stackalloc float[BiomeDensityField.MaxBiomes];
+        Span<float> br = stackalloc float[BiomeDensityField.MaxBiomes];
+        int i = 0;
+        for (int z = 0; z < countZ; z++)
+            for (int y = 0; y < countY; y++)
+                for (int x = 0; x < countX; x++, i++)
+                {
+                    // the same expression DensityField.SampleGrid passes to Sample
+                    Vector3 p = origin + new Vector3(x, y, z) * step;
+                    Vector3 rel = p - center;
+                    float dist = rel.magnitude;
+                    float d, roofScale = 1f;
+                    if (dist < 1e-5f) d = radius; // exact center, as SampleCore
+                    else
+                    {
+                        float localHeight = dist - radius;
+                        Vector3 w = BlendWeights(rel);
+                        bdf.ComputeWeights3D(rel.normalized * radius, bw, br, n);
+                        if (carve) roofScale = bdf.DensityPerMetre(bw, n);
+                        d = 0f;
+                        if (w.x > kWeightEpsilon) d += w.x * bdf.SampleWithWeightsCached(new Vector3(rel.z, localHeight, rel.y), bw, br, n, step,
+                                                                                         heights.AsSpan((y * countZ + z) * n, n));
+                        if (w.y > kWeightEpsilon) d += w.y * bdf.SampleWithWeightsCached(new Vector3(rel.x, localHeight, rel.z), bw, br, n, step,
+                                                                                         heights.AsSpan((f0 + z * countX + x) * n, n));
+                        if (w.z > kWeightEpsilon) d += w.z * bdf.SampleWithWeightsCached(new Vector3(rel.x, localHeight, rel.y), bw, br, n, step,
+                                                                                         heights.AsSpan((f0 + f1 + y * countX + x) * n, n));
+                    }
+                    if (carve)
+                    {
+                        t_carveFw = step; // a nested sample may have changed it
+                        d = net.Carve(p, d, step, _uncarved, roofScale);
+                    }
+                    dest[i] = d;
+                }
+        t_lineHeights = heights;
+    }
+
+    // The ridge signal through the same triplanar face blend as Sample.
+    public override float SurfaceRidge(Vector3 p, float fw)
+    {
+        if (surface == null) return 0f;
+        Vector3 rel = p - center;
+        float dist = rel.magnitude;
+        if (dist < 1e-5f) return 0f;
+        float localHeight = dist - radius;
+        Vector3 w = BlendWeights(rel);
+        float r = 0f;
+        if (surface is BiomeDensityField bdf)
+        {
+            int n = bdf.BiomeCount;
+            Span<float> bw = stackalloc float[BiomeDensityField.MaxBiomes];
+            Span<float> br = stackalloc float[BiomeDensityField.MaxBiomes];
+            bdf.ComputeWeights3D(rel.normalized * radius, bw, br, n);
+            if (w.x > kWeightEpsilon) r += w.x * bdf.SurfaceRidgeWithWeights(new Vector3(rel.z, localHeight, rel.y), bw, br, n, fw);
+            if (w.y > kWeightEpsilon) r += w.y * bdf.SurfaceRidgeWithWeights(new Vector3(rel.x, localHeight, rel.z), bw, br, n, fw);
+            if (w.z > kWeightEpsilon) r += w.z * bdf.SurfaceRidgeWithWeights(new Vector3(rel.x, localHeight, rel.y), bw, br, n, fw);
+            return r;
+        }
+        if (w.x > kWeightEpsilon) r += w.x * surface.SurfaceRidge(new Vector3(rel.z, localHeight, rel.y), fw);
+        if (w.y > kWeightEpsilon) r += w.y * surface.SurfaceRidge(new Vector3(rel.x, localHeight, rel.z), fw);
+        if (w.z > kWeightEpsilon) r += w.z * surface.SurfaceRidge(new Vector3(rel.x, localHeight, rel.y), fw);
+        return r;
     }
 
     public override float SurfaceHardness(Vector3 p)
@@ -191,9 +335,12 @@ public class PlanetField : DensityField
         float closestSq = ClosestDistanceSq(center, boxMin, boxMax);
         float farthestSq = FarthestDistanceSq(center, boxMin, boxMax);
 
-        if (farthestSq < rLo * rLo) return true; // entire box closer to center than the shell -> all solid
-        if (closestSq > rHi * rHi) return true;  // entire box farther from center than the shell -> all air
-        return false;
+        bool skip = farthestSq < rLo * rLo   // entire box closer to center than the shell -> all solid
+                 || closestSq > rHi * rHi;   // entire box farther from center than the shell -> all air
+        // Caves carve air into "all solid" rock: keep any chunk a cave can reach.
+        if (skip && caves != null && caves.enabled
+            && caves.Network(CaveFrame.Planet(center, radius), this).MayCarve(boxMin, boxMax)) return false;
+        return skip;
     }
 
     static float ClosestDistanceSq(Vector3 p, Vector3 boxMin, Vector3 boxMax)

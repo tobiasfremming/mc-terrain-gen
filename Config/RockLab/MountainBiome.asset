@@ -1,0 +1,659 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: b3fbd777630b4533bc0bdbd0291ce18b, type: 3}
+  m_Name: MountainBiome
+  m_EditorClassIdentifier: 
+  displayName: Eroded Mountains
+  terrain: {fileID: 11400000, guid: 5982c97d44ab4f178783b0dbc58985fe, type: 2}
+  bias: 0.35
+  surfaceStyle: 5
+  hardness: 0.9
+  blendSharpness: 1
+  colorFlat: {r: 0.34, g: 0.46, b: 0.22, a: 1}
+  colorSteep: {r: 0.5, g: 0.49, b: 0.47, a: 1}
+  albedo: {fileID: 0}
+  normalMap: {fileID: 0}
+  flora:
+  - label: MossCarpetPlant
+    prototypes: {fileID: 11400000, guid: a9c71353467abdb47802be5d4b2992e1, type: 2}
+    rarity: 1
+    perPlot: 8
+    plotChance: 0.85
+    symbol: m
+    minSpacing: 0.8
+    minUpness: 0.7
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.1
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 25
+    lod2Distance: 50
+    impostorDistance: 70
+    cullDistance: 220
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: RedMossPlant
+    prototypes: {fileID: 11400000, guid: 60881100569fd8243b00e384897d0518, type: 2}
+    rarity: 1
+    perPlot: 8
+    plotChance: 0.85
+    symbol: r
+    minSpacing: 0.8
+    minUpness: 0.7
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.1
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 25
+    lod2Distance: 50
+    impostorDistance: 70
+    cullDistance: 220
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: HorsetailPlant
+    prototypes: {fileID: 11400000, guid: 82dbc05fb24588e43b1d0aaf8feffc91, type: 2}
+    rarity: 1
+    perPlot: 8
+    plotChance: 0.85
+    symbol: x
+    minSpacing: 1.8
+    minUpness: 0.75
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.2
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 40
+    lod2Distance: 80
+    impostorDistance: 100
+    cullDistance: 400
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: DandelionPlant
+    prototypes: {fileID: 11400000, guid: 03b0c757365a1304a8ce11d849200d83, type: 2}
+    rarity: 2
+    perPlot: 3
+    plotChance: 0.5
+    symbol: y
+    minSpacing: 1.8
+    minUpness: 0.75
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 45
+    lod2Distance: 90
+    impostorDistance: 120
+    cullDistance: 700
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: TreePlant
+    prototypes: {fileID: 11400000, guid: 64aaff2b43c8c85429858d161a39e2a0, type: 2}
+    rarity: 2
+    perPlot: 3
+    plotChance: 0.5
+    symbol: T
+    minSpacing: 4
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 45
+    lod2Distance: 90
+    impostorDistance: 120
+    cullDistance: 700
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: NestedBloomPlant
+    prototypes: {fileID: 11400000, guid: 281f8249eb28979468f39a9d3d4c7cc8, type: 2}
+    rarity: 2
+    perPlot: 3
+    plotChance: 0.5
+    symbol: n
+    minSpacing: 1.8
+    minUpness: 0.75
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.2
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 40
+    lod2Distance: 80
+    impostorDistance: 100
+    cullDistance: 400
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: AnemonePlant
+    prototypes: {fileID: 11400000, guid: 8437eddf2f1a8db4a8e44feb53570b8d, type: 2}
+    rarity: 2
+    perPlot: 3
+    plotChance: 0.5
+    symbol: a
+    minSpacing: 1.8
+    minUpness: 0.75
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.2
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 40
+    lod2Distance: 80
+    impostorDistance: 100
+    cullDistance: 400
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: RedCoralShrubPlant
+    prototypes: {fileID: 11400000, guid: b781e7be01cd53d40b0a31f094bbb391, type: 2}
+    rarity: 2
+    perPlot: 3
+    plotChance: 0.5
+    symbol: c
+    minSpacing: 0.8
+    minUpness: 0.7
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.1
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 25
+    lod2Distance: 50
+    impostorDistance: 70
+    cullDistance: 220
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: TendrilTreePlant
+    prototypes: {fileID: 11400000, guid: bda4c9c6e1f2c2c4ab8ba01d01bfb36f, type: 2}
+    rarity: 2
+    perPlot: 3
+    plotChance: 0.5
+    symbol: t
+    minSpacing: 4
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 45
+    lod2Distance: 90
+    impostorDistance: 120
+    cullDistance: 700
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: FanTreePlant
+    prototypes: {fileID: 11400000, guid: 4723bd22fdb843b478bc9e18870ce673, type: 2}
+    rarity: 2
+    perPlot: 3
+    plotChance: 0.5
+    symbol: d
+    minSpacing: 4
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 45
+    lod2Distance: 90
+    impostorDistance: 120
+    cullDistance: 700
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: TremorReedPlant
+    prototypes: {fileID: 11400000, guid: 1bb852dc704f58e41a0f9dd1a3c04d95, type: 2}
+    rarity: 3
+    perPlot: 1
+    plotChance: 0.25
+    symbol: v
+    minSpacing: 1.8
+    minUpness: 0.75
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.2
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 40
+    lod2Distance: 80
+    impostorDistance: 100
+    cullDistance: 400
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: BanyanPlant
+    prototypes: {fileID: 11400000, guid: bf5ee3b5ef333bc47a4503b069551c63, type: 2}
+    rarity: 3
+    perPlot: 1
+    plotChance: 0.25
+    symbol: b
+    minSpacing: 4
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 45
+    lod2Distance: 90
+    impostorDistance: 120
+    cullDistance: 700
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: CurtainTreePlant
+    prototypes: {fileID: 11400000, guid: 2b67ba35492f495469ab2ed1c62413c4, type: 2}
+    rarity: 3
+    perPlot: 1
+    plotChance: 0.25
+    symbol: u
+    minSpacing: 4
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 45
+    lod2Distance: 90
+    impostorDistance: 120
+    cullDistance: 700
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: KrakenVinePlant
+    prototypes: {fileID: 11400000, guid: b9c59cc627a077e4fabf18a2e1429740, type: 2}
+    rarity: 3
+    perPlot: 1
+    plotChance: 0.25
+    symbol: k
+    minSpacing: 1.8
+    minUpness: 0.75
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 6
+    sink: 0.2
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 40
+    lod2Distance: 80
+    impostorDistance: 100
+    cullDistance: 400
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: LanternTreePlant
+    prototypes: {fileID: 11400000, guid: b732a5f16a8bd234082c58c9f7ce957b, type: 2}
+    rarity: 3
+    perPlot: 1
+    plotChance: 0.25
+    symbol: l
+    minSpacing: 4
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.85, y: 1.2}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 1
+    lod1Distance: 45
+    lod2Distance: 90
+    impostorDistance: 120
+    cullDistance: 700
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: OakPlant
+    prototypes: {fileID: 11400000, guid: 5ed2b0d9ed9993c4e96c029c686b1ea6, type: 2}
+    rarity: 4
+    perPlot: 1
+    plotChance: 0.04
+    symbol: O
+    minSpacing: 40
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.9, y: 1.1}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 60
+    lod2Distance: 120
+    impostorDistance: 150
+    cullDistance: 900
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: PodTreePlant
+    prototypes: {fileID: 11400000, guid: 4e2527b6a797c37429eae749d7cf03ae, type: 2}
+    rarity: 4
+    perPlot: 1
+    plotChance: 0.04
+    symbol: P
+    minSpacing: 40
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.9, y: 1.1}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 60
+    lod2Distance: 120
+    impostorDistance: 150
+    cullDistance: 900
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: RedUmbrellaPlant
+    prototypes: {fileID: 11400000, guid: 574ec35772f3e7e41a514b476cb6dc91, type: 2}
+    rarity: 4
+    perPlot: 1
+    plotChance: 0.04
+    symbol: U
+    minSpacing: 40
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.9, y: 1.1}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 60
+    lod2Distance: 120
+    impostorDistance: 150
+    cullDistance: 900
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: PagodaTreePlant
+    prototypes: {fileID: 11400000, guid: 76b9562f4fe6dc041b439a9f7c22f9c4, type: 2}
+    rarity: 4
+    perPlot: 1
+    plotChance: 0.04
+    symbol: Q
+    minSpacing: 40
+    minUpness: 0.85
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.9, y: 1.1}
+    leanDegrees: 3
+    sink: 0.4
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 60
+    lod2Distance: 120
+    impostorDistance: 150
+    cullDistance: 900
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: MountainPebble
+    prototypes: {fileID: 11400000, guid: bb5d22d273c15ed4d9a5b79fba1afa42, type: 2}
+    rarity: 0
+    perPlot: 20
+    plotChance: 1
+    symbol: 
+    minSpacing: 0
+    minUpness: 0.55
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.025, y: 0.125}
+    leanDegrees: 25
+    sink: 0.05
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 8.75
+    lod2Distance: 19.25
+    impostorDistance: 35
+    cullDistance: 35
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: MountainStone
+    prototypes: {fileID: 11400000, guid: dda253704a8510849ad73700e25903e1, type: 2}
+    rarity: 0
+    perPlot: 12
+    plotChance: 1
+    symbol: 
+    minSpacing: 0.5
+    minUpness: 0.55
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.125, y: 0.3}
+    leanDegrees: 18
+    sink: 0.05
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 20
+    lod2Distance: 44
+    impostorDistance: 80
+    cullDistance: 80
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: MountainBoulder
+    prototypes: {fileID: 11400000, guid: 38d3c3ddb26d72748a1f1a80e4fd78a4, type: 2}
+    rarity: 0
+    perPlot: 5
+    plotChance: 1
+    symbol: 
+    minSpacing: 2
+    minUpness: 0.3
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.3, y: 2}
+    leanDegrees: 10
+    sink: 0.05
+    obstacleRadius: 0.8
+    obstacleHeight: 1
+    useLod: 1
+    lod1Distance: 62.5
+    lod2Distance: 137.5
+    impostorDistance: 250
+    cullDistance: 250
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 2
+    satellitesMax: 6
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: MountainBlock
+    prototypes: {fileID: 11400000, guid: 28edd963f9551604d8f07aa643e68f8b, type: 2}
+    rarity: 0
+    perPlot: 1
+    plotChance: 0.6
+    symbol: 
+    minSpacing: 6
+    minUpness: 0.3
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 2, y: 6}
+    leanDegrees: 6
+    sink: 0.05
+    obstacleRadius: 0.8
+    obstacleHeight: 1
+    useLod: 1
+    lod1Distance: 150
+    lod2Distance: 330
+    impostorDistance: 600
+    cullDistance: 600
+    enabled: 1
+    maxUpness: 1
+    satellitesMin: 2
+    satellitesMax: 6
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  - label: MountainScree
+    prototypes: {fileID: 11400000, guid: dda253704a8510849ad73700e25903e1, type: 2}
+    rarity: 0
+    perPlot: 24
+    plotChance: 1
+    symbol: 
+    minSpacing: 0.5
+    minUpness: 0.55
+    minHeight: -1000
+    maxHeight: 1000
+    scaleRange: {x: 0.125, y: 0.3}
+    leanDegrees: 18
+    sink: 0.05
+    obstacleRadius: 0
+    obstacleHeight: 0
+    useLod: 0
+    lod1Distance: 20
+    lod2Distance: 44
+    impostorDistance: 80
+    cullDistance: 80
+    enabled: 1
+    maxUpness: 0.9
+    satellitesMin: 0
+    satellitesMax: 0
+    satelliteScale: {x: 0.2, y: 0.5}
+    satelliteRing: {x: 1, y: 2.5}
+  colony: {fileID: 11400000, guid: 14f35a6b7c8d9e0f1a2b3c4d5e6f7081, type: 2}
+  colonyChance: 0.5
+  coverScale: 140
+  coverThreshold: 0.12
+  coverSoftness: 0.15
+  grassDensity: 60
+  grassColorBase: {r: 0.13, g: 0.3, b: 0.06, a: 1}
+  grassColorTip: {r: 0.58, g: 0.74, b: 0.27, a: 1}
+  densityPerMetre: 2.1
+  rockCover: 0

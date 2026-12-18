@@ -12,6 +12,14 @@
 //
 // No shadow caster pass on purpose: PlantScatter draws impostors with shadows
 // off. They live beyond any sane shadow distance anyway.
+//
+// Instanced (RenderMeshInstanced) or procedural (RenderMeshIndirect from the
+// GPU-driven flora path: FloraSetup in FloraIndirect.hlsl sets UNITY_MATRIX_M and
+// UNITY_MATRIX_I_M from the flora pool), in every pass.
+//
+// Anti-aliasing: alpha-tested leaves lose coverage in the atlas' smaller mips (averaged alpha drops under the cutoff),
+// so a far card thins out and its leaves blink pixel by pixel as it moves. SampleCard scales alpha up with the mip
+// level (Golus, "Anti-aliased alpha test", _MipCoverage), in every pass, so depth, normals and colour clip alike.
 Shader "MarchingCubes/Plant Impostor"
 {
     Properties
@@ -21,6 +29,8 @@ Shader "MarchingCubes/Plant Impostor"
         _Cutoff ("Alpha cutoff", Range(0, 1)) = 0.4
         _Tint ("Tint", Color) = (1, 1, 1, 1)
         _Ambient ("Sun floor (how lit the shadow side is)", Range(0, 1)) = 0.3
+        _MipCoverage ("Keep leaf coverage in small mips (alpha x 1 + mip x this)", Range(0, 1)) = 0.25
+        [HideInInspector] _FloraIndirect ("Has the GPU-driven flora path (FloraIndirect.hlsl); PlantScatter checks for it", Float) = 1
     }
 
     SubShader
@@ -31,6 +41,7 @@ Shader "MarchingCubes/Plant Impostor"
 
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+        #include "FloraIndirect.hlsl"
 
         TEXTURE2D(_MainTex);
         SAMPLER(sampler_MainTex);
@@ -41,6 +52,8 @@ Shader "MarchingCubes/Plant Impostor"
         float _Cutoff;
         half4 _Tint;
         float _Ambient;
+        float4 _MainTex_TexelSize;
+        float _MipCoverage;
         CBUFFER_END
 
         struct Attributes
@@ -86,7 +99,13 @@ Shader "MarchingCubes/Plant Impostor"
         {
             half4 a = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv + float2(frame.x, 0.0));
             half4 b = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv + float2(frame.y, 0.0));
-            return lerp(a, b, (half)frame.z);
+            half4 c = lerp(a, b, (half)frame.z);
+            // the mip the sampler picked (from the same derivatives), alpha scaled up with it to keep the coverage
+            float2 texel = uv * _MainTex_TexelSize.zw;
+            float2 dx = ddx(texel), dy = ddy(texel);
+            float mip = max(0.0, 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8)));
+            c.a *= (half)(1.0 + mip * _MipCoverage);
+            return c;
         }
         ENDHLSL
 
@@ -97,9 +116,12 @@ Shader "MarchingCubes/Plant Impostor"
 
             HLSLPROGRAM
             #pragma target 3.5
+            // the GPU-driven variant reads StructuredBuffers (FloraIndirect.hlsl); the CPU variants stay 3.5
+            #pragma target 4.5 PROCEDURAL_INSTANCING_ON
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile_instancing
+            #pragma instancing_options procedural:FloraSetup
             #pragma multi_compile_fog
             // Deliberately NOT Lighting.hlsl. Pulling the full URP lighting
             // stack into this two-triangle shader made the d3d11 compiler
@@ -146,7 +168,7 @@ Shader "MarchingCubes/Plant Impostor"
 
             half4 Frag(Varyings i) : SV_Target
             {
-                UNITY_SETUP_INSTANCE_ID(i);
+                FLORA_SETUP_FRAGMENT_INSTANCE_ID(i);
                 half4 c = SampleCard(i.uv, i.frame);
                 clip(c.a - (half)_Cutoff);
                 half3 rgb = c.rgb * _Tint.rgb * i.light;
@@ -164,9 +186,12 @@ Shader "MarchingCubes/Plant Impostor"
 
             HLSLPROGRAM
             #pragma target 3.5
+            // the GPU-driven variant reads StructuredBuffers (FloraIndirect.hlsl); the CPU variants stay 3.5
+            #pragma target 4.5 PROCEDURAL_INSTANCING_ON
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
             #pragma multi_compile_instancing
+            #pragma instancing_options procedural:FloraSetup
 
             struct Varyings
             {
@@ -191,9 +216,59 @@ Shader "MarchingCubes/Plant Impostor"
 
             half DepthFrag(Varyings i) : SV_Target
             {
-                UNITY_SETUP_INSTANCE_ID(i);
+                FLORA_SETUP_FRAGMENT_INSTANCE_ID(i);
                 clip(SampleCard(i.uv, i.frame).a - (half)_Cutoff);
                 return 0;
+            }
+            ENDHLSL
+        }
+
+        // SSAO runs from depth + normals: URP fills _CameraDepthTexture from this pass (DepthNormalsOut.hlsl).
+        // The card faces the camera, so its normal is the direction back to the camera.
+        Pass
+        {
+            Name "DepthNormals"
+            Tags { "LightMode" = "DepthNormals" }
+
+            HLSLPROGRAM
+            #pragma target 3.5
+            // the GPU-driven variant reads StructuredBuffers (FloraIndirect.hlsl); the CPU variants stay 3.5
+            #pragma target 4.5 PROCEDURAL_INSTANCING_ON
+            #pragma vertex DepthNormalsVert
+            #pragma fragment DepthNormalsFrag
+            #pragma multi_compile_instancing
+            #pragma instancing_options procedural:FloraSetup
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #include "DepthNormalsOut.hlsl"
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 uv : TEXCOORD0;
+                float3 frame : TEXCOORD1;
+                float3 normalWS : TEXCOORD2;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            Varyings DepthNormalsVert(Attributes input)
+            {
+                Varyings o;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_TRANSFER_INSTANCE_ID(input, o);
+                float3 posWS, upWS, frame;
+                CardVertex(input.positionOS, posWS, upWS, frame);
+                o.positionCS = TransformWorldToHClip(posWS);
+                o.uv = input.uv;
+                o.frame = frame;
+                o.normalWS = normalize(_WorldSpaceCameraPos - posWS);
+                return o;
+            }
+
+            half4 DepthNormalsFrag(Varyings i) : SV_Target
+            {
+                FLORA_SETUP_FRAGMENT_INSTANCE_ID(i);
+                clip(SampleCard(i.uv, i.frame).a - (half)_Cutoff);
+                return MC_DepthNormalsOut(i.normalWS);
             }
             ENDHLSL
         }

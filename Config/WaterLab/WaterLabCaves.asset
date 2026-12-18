@@ -1,0 +1,99 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: d27f078715ac5ce45a0b1fa3dfe37460, type: 3}
+  m_Name: WaterLabCaves
+  m_EditorClassIdentifier: TerrainGen.Runtime::CaveSettings
+  enabled: 1
+  seed: 4242
+  cellSize: 160
+  shellAlt: -90
+  levels:
+  - -50
+  - -95
+  - -140
+  pExtraEdge: 0.25
+  pRiver: 0.2
+  pCavern: 0
+  pLake: 0.4
+  pEntrance: 0
+  pSkylight: 0
+  pStalagmite: 0.6
+  speleoCell: 5
+  speleoDensity: 0.35
+  pBoulder: 0.04
+  roofMin: 6
+  roofBand: 4
+  gateLift: 60
+  carveBlend: 2
+  warpAmp: 9
+  warpFreq: 0.012
+  wallDetailAmp: 1.5
+  tunnels: 0
+  lakeBasins:
+  - position: {x: -46, y: 0, z: 74}
+    radii: {x: 20, y: 15}
+    depth: 4
+    yaw: 90
+    flatFloor: 0
+    floorNoise: 0.3
+  - position: {x: 26, y: 0, z: 92}
+    radii: {x: 7.5, y: 7.5}
+    depth: 2.5
+    yaw: 0
+    flatFloor: 0
+    floorNoise: 0.2
+  - position: {x: 92, y: 0, z: -34}
+    radii: {x: 7.5, y: 7.5}
+    depth: 2.5
+    yaw: 0
+    flatFloor: 0
+    floorNoise: 0.2
+  - position: {x: 80, y: 0, z: -88}
+    radii: {x: 6, y: 6}
+    depth: 2
+    yaw: 0
+    flatFloor: 0
+    floorNoise: 0.15
+  - position: {x: -508, y: 0, z: -796}
+    radii: {x: 150, y: 110}
+    depth: 8
+    yaw: 45
+    flatFloor: 0.5
+    floorNoise: 0.5
+  pLakeBasin: 0
+  basinRadius: {x: 20, y: 60}
+  basinDepth: {x: 2, y: 6}
+  basinFlatFloor: 0.3
+  basinFloorNoise: 0.4
+  basinWarp: 0.35
+  mouthWarp: 0.25
+  meander: 0.25
+  meanderVertical: 0.08
+  tunnelRadius: 3.5
+  tunnelRadiusSpread: 0.45
+  tunnelRadiusRange: {x: 1.2, y: 10}
+  radiusVariation: 0.5
+  swellChance: 0.35
+  swell: {x: 0.6, y: 1.2}
+  sectionWeights: {x: 0.5, y: 0.25, z: 0.25}
+  floorFill: {x: 0.15, y: 0.25}
+  pocketChance: 0.35
+  warpPersistence: 0.35
+  pGrotto: 0.3
+  grottoWidth: {x: 14, y: 30}
+  grottoHeight: {x: 5, y: 9}
+  grottoCavern: {x: 40, y: 90}
+  grottoCavernHeight: {x: 15, y: 25}
+  nodeDropout: 0.2
+  drainageRelief: 60
+  hydrology: {fileID: 11400000, guid: ac35f71a3d105064da0b2417c591f8c1, type: 2}
+  carveRivers: 1

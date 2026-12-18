@@ -90,10 +90,7 @@ public static class PlantPrototypeBaker
         if (fresh) AssetDatabase.CreateAsset(set, assetPath);
 
         set.barkMaterial = EnsureMaterial(set, set.barkMaterial, "Bark", profile.stemColor);
-        Color leaf = profile.stemColor;
-        foreach (var p in profile.parts)
-            if (p != null && p.enabled && p.shape != PlantPartShape.None) { leaf = p.color; break; }
-        set.leafMaterial = EnsureMaterial(set, set.leafMaterial, "Leaf", leaf);
+        set.leafMaterial = EnsureMaterial(set, set.leafMaterial, "Leaf", LeafColor(profile));
 
         foreach (var variant in set.variants)
             foreach (var m in variant.lods)
@@ -367,6 +364,9 @@ public static class PlantPrototypeBaker
     static Material EnsureMaterial(PlantPrototypeSet set, Material existing, string name, Color color)
     {
         Material m = existing;
+        // A reused material's colour, read before any shader switch below.
+        bool hadOld = m != null && (m.HasProperty("_BaseColor") || m.HasProperty("_Color"));
+        Color old = !hadOld ? Color.white : m.HasProperty("_BaseColor") ? m.GetColor("_BaseColor") : m.GetColor("_Color");
         if (m == null)
         {
             Shader sh = Shader.Find("MarchingCubes/Plant");
@@ -375,18 +375,147 @@ public static class PlantPrototypeBaker
             m = new Material(sh) { name = set.name + " " + name };
             AssetDatabase.AddObjectToAsset(m, set);
         }
+        // Sets baked while MarchingCubes/Plant was missing kept the URP Lit fallback,
+        // and a rebake reuses the material: move them onto the plant shader (it has
+        // the GPU-driven procedural path; Lit does not).
+        else if (!m.HasProperty(kFloraIndirect))
+        {
+            Shader plant = Shader.Find("MarchingCubes/Plant");
+            if (plant != null) m.shader = plant;
+        }
         // Without this Graphics.RenderMeshInstanced throws outright:
         // "Material needs to enable instancing". Every prototype material
         // exists to be instanced, so it is never not wanted.
         m.enableInstancing = true;
-        // The plant shader reads colour from the vertices; its _BaseColor is
-        // a tint and stays white. Fallback shaders get the flat colour.
-        Color tint = m.shader.name == "MarchingCubes/Plant" ? Color.white : color;
+        // The plant shader reads colour from the vertices; its _BaseColor is a
+        // tint, white unless set by hand. Fallback shaders get the flat colour.
+        // Same rule as Upgrade Plant Materials: a reused material's colour that is
+        // neither white nor this placeholder was set by hand and is kept (never
+        // wiped by a rebake), and logged.
+        bool handSet = hadOld && !ColorsClose(old, Color.white) && !ColorsClose(old, color);
+        Color tint = handSet ? old : m.shader.name == "MarchingCubes/Plant" ? Color.white : color;
+        if (handSet) Debug.Log($"[PlantPrototypeBaker] {m.name}: kept the hand-set colour {old} as the tint.", m);
         if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", tint);
         if (m.HasProperty("_Color")) m.SetColor("_Color", tint);
         EditorUtility.SetDirty(m);
         return m;
     }
+
+    const string kFloraIndirect = "_FloraIndirect";   // the GPU-driven path's marker (FloraIndirect.hlsl)
+
+    // The flat colour the baker gives a fallback-shader leaf material.
+    static Color LeafColor(PlantProfile profile)
+    {
+        Color leaf = profile.stemColor;
+        foreach (var p in profile.parts)
+            if (p != null && p.enabled && p.shape != PlantPartShape.None) { leaf = p.color; break; }
+        return leaf;
+    }
+
+    // One material the upgrade menu would change.
+    struct UpgradeItem
+    {
+        public PlantPrototypeSet set;
+        public Material material;
+        public Shader target;
+        public bool hasOld;          // the old material had a _BaseColor/_Color
+        public Color oldColor;
+        public bool keepAsTint;      // the old colour is not the baker's placeholder: carry it over as the plant shader's tint
+        public string slot;
+    }
+
+    // Moves plant prototype set materials whose shader lacks the GPU-driven path
+    // (no _FloraIndirect marker; e.g. URP Lit from an early bake) onto
+    // MarchingCubes/Plant (bark, leaf) or MarchingCubes/Plant Impostor (cards),
+    // without a rebake. Lists everything first and asks; one undo step reverts it.
+    // Colour: the plant shader takes its albedo from the mesh's vertex colours and
+    // reads _BaseColor as a tint. The baker gave fallback materials a flat
+    // placeholder colour (the profile's stem / first part colour); that becomes
+    // white. Any other colour was set by hand and is kept as the tint (logged).
+    // A deliberate look change for the affected species.
+    [MenuItem("Marching Cubes/Flora/Upgrade Plant Materials")]
+    static void UpgradePlantMaterialsMenu() => UpgradePlantMaterials(true);
+
+    // interactive = false (scripted / MCP use): no modal dialog; the same list is
+    // logged before the change, with the same undo group and colour handling.
+    public static void UpgradePlantMaterials(bool interactive)
+    {
+        Shader plant = Shader.Find("MarchingCubes/Plant"), card = Shader.Find("MarchingCubes/Plant Impostor");
+        if (plant == null || card == null) { Debug.LogError("[PlantPrototypeBaker] MarchingCubes/Plant or Plant Impostor shader not found."); return; }
+
+        var items = new System.Collections.Generic.List<UpgradeItem>();
+        foreach (string guid in AssetDatabase.FindAssets("t:PlantPrototypeSet"))
+        {
+            var set = AssetDatabase.LoadAssetAtPath<PlantPrototypeSet>(AssetDatabase.GUIDToAssetPath(guid));
+            if (set == null || set is RockPrototypeSet) continue;
+            Color stem = set.source != null ? set.source.stemColor : Color.clear;
+            Color leaf = set.source != null ? LeafColor(set.source) : Color.clear;
+            Collect(items, set, set.barkMaterial, plant, "bark", set.source != null, stem);
+            Collect(items, set, set.leafMaterial, plant, "leaf", set.source != null, leaf);
+            Collect(items, set, set.impostorMaterial, card, "card", false, Color.clear);
+        }
+        if (items.Count == 0) { Debug.Log("[PlantPrototypeBaker] Upgrade Plant Materials: every plant material already has the GPU-driven path."); return; }
+
+        var list = new System.Text.StringBuilder();
+        foreach (UpgradeItem it in items)
+        {
+            list.Append(it.set.name).Append(" ").Append(it.slot).Append(": '").Append(it.material.name).Append("' ")
+                .Append(it.material.shader != null ? it.material.shader.name : "(none)").Append(" -> ").Append(it.target.name);
+            if (it.keepAsTint) list.Append(" (keeps its colour as a tint)");
+            list.Append('\n');
+        }
+        if (!interactive)
+            Debug.Log($"[PlantPrototypeBaker] Upgrade Plant Materials (non-interactive) will change {items.Count} material(s):\n{list}");
+        else if (!EditorUtility.DisplayDialog("Upgrade Plant Materials",
+                "These materials move onto the GPU-driven plant shaders. The species will look different: the plant shader colours from the mesh's vertex colours, like every other baked species. Undo reverts it.\n\n" + list,
+                "Upgrade", "Cancel"))
+            return;
+
+        Undo.IncrementCurrentGroup();
+        int group = Undo.GetCurrentGroup();
+        Undo.SetCurrentGroupName("Upgrade Plant Materials");
+        foreach (UpgradeItem it in items)
+        {
+            Material m = it.material;
+            Undo.RecordObject(m, "Upgrade Plant Materials");
+            m.shader = it.target;
+            m.enableInstancing = true;
+            if (m.HasProperty("_BaseColor"))
+            {
+                if (it.keepAsTint)
+                {
+                    m.SetColor("_BaseColor", it.oldColor);
+                    Debug.Log($"[PlantPrototypeBaker] {it.set.name} {it.slot}: kept the hand-set colour {it.oldColor} as the plant shader's tint.", m);
+                }
+                else if (it.target == plant) m.SetColor("_BaseColor", Color.white);   // vertex colour carries the albedo
+            }
+            EditorUtility.SetDirty(m);
+        }
+        Undo.CollapseUndoOperations(group);
+        AssetDatabase.SaveAssets();   // after the group: Undo still reverts it (and re-dirties the assets)
+        Debug.Log($"[PlantPrototypeBaker] Upgraded {items.Count} material(s):\n{list}");
+    }
+
+    static void Collect(System.Collections.Generic.List<UpgradeItem> items, PlantPrototypeSet set, Material m, Shader target, string slot,
+        bool knowsPlaceholder, Color placeholder)
+    {
+        if (m == null || m.HasProperty(kFloraIndirect)) return;
+        var it = new UpgradeItem { set = set, material = m, target = target, slot = slot };
+        if (m.HasProperty("_BaseColor")) { it.hasOld = true; it.oldColor = m.GetColor("_BaseColor"); }
+        else if (m.HasProperty("_Color")) { it.hasOld = true; it.oldColor = m.GetColor("_Color"); }
+        // A hand-set colour (not the baker's placeholder, and not white) survives as a tint.
+        // Without the profile the placeholder is unknown: keep the colour, it is logged.
+        if (it.hasOld && target.name == "MarchingCubes/Plant")
+        {
+            bool white = ColorsClose(it.oldColor, Color.white);
+            bool placeholder2 = knowsPlaceholder && ColorsClose(it.oldColor, placeholder);
+            it.keepAsTint = !white && !placeholder2;
+        }
+        items.Add(it);
+    }
+
+    static bool ColorsClose(Color a, Color b) =>
+        Mathf.Abs(a.r - b.r) < 0.01f && Mathf.Abs(a.g - b.g) < 0.01f && Mathf.Abs(a.b - b.b) < 0.01f;
 }
 
 // The bake controls live on the profile, because that is the asset you are

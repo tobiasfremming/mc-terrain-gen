@@ -38,6 +38,9 @@
 #pragma kernel CSTransition
 #pragma kernel CSCopyOut
 
+// vertex colour R = erosion ridge (terrain material stack Task 8): the
+// density headers carry it through per-thread statics, here only
+#define MC_RIDGE_SIGNAL 1
 #include "DensityPlanet.hlsl"
 
 // Mirrors ChunkMeshJob.PackedVertex and MarchingChunk.kVertexLayout exactly:
@@ -332,8 +335,11 @@ float4 MC_VertexColor(float3 worldPos, float3 n, float probeStep, float fw)
     // spacing so both sides of the seam agree -- exactly as
     // ChunkMesher.VertexColorWithAO's two parameters do.
     float d = 2.5 * probeStep;
-    float above = EvaluateWorldDensity(worldPos + n * d, fw);
+    float ridge;
+    float above = EvaluateWorldDensityR(worldPos + n * d, fw, ridge);
+    c.r = clamp(ridge, -1.0, 1.0);   // erosion ridge at the probe (ChunkMesher.VertexColorWithAO); G is the caves'
     c.a = 0.25 + 0.75 * saturate(-above / d);
+    c.g = 1.0 - MC_CaveSkyVisibility(g_MCCaveDepth, g_MCCaveTwilight);   // caves Task 7A: darkness 1 - V (CaveLight; 0 = lit)
     return c;
 }
 

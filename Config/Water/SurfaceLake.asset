@@ -1,0 +1,25 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: ad3cb0c79c87b12429d31691ec643fd1, type: 3}
+  m_Name: SurfaceLake
+  m_EditorClassIdentifier: TerrainGen.Runtime::WaterPreset
+  absorption: {x: 0.16, y: 0.07, z: 0.06}
+  scatterColor: {r: 0.068, g: 0.195, b: 0.127, a: 1}
+  normalStrength: 0.5
+  reflectionStrength: 0.85
+  refractionStrength: 0.025
+  shoreFade: 0.6
+  normalTiling: 6
+  flowSpeed: 0.15
+  causticStrength: 1.4
+  turbidity: 0.35
+  turbidityColor: {r: 0.1, g: 0.2, b: 0.14, a: 1}

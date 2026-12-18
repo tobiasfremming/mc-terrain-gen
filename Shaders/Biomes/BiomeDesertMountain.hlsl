@@ -3,7 +3,9 @@
 
 #include "BiomeCommon.hlsl"
 #include "BiomeSand.hlsl"   // sand albedo / normal samplers
-#include "BiomeCanyon.hlsl" // _RockTex / _RockNormal (orange sandstone)
+#include "TerrainLayers.hlsl"
+#include "TerrainClimate.hlsl"
+#include "TerrainLighting.hlsl"
 
 // Desert Mountain biome: eroded sandstone ranges rising out of sand basins
 // (ErodedHeightField with the DesertMountain erosion settings + sand fill).
@@ -16,21 +18,12 @@
 //    darkens the upper, steeper, long-exposed faces.
 //  - The sand/rock line wanders with noise so pediments feather into rock.
 
-void EvaluateDesertMountain(float3 positionWS, float3 w, float3 n, float3 up, float localHeight,
-                             float2 uvX, float2 uvY, float2 uvZ, half mX, half mY, half mZ, half3 texAlb,
-                             half3 sandColor, half3 rockColor, half3 bandColor, half3 varnishColor,
-                             float bandSpacing, half bandContrast, half varnish,
-                             half sandSlope, half sandSlopeWidth, float sandLine, float sandBlend,
-                             float rockTexScale, half normalStrength,
-                             half weight, inout half3 albedo, inout half3 tnX, inout half3 tnY, inout half3 tnZ)
+// Pick: the rock mask (sand holds on gentle ground and in the basin), and
+// the rock layer only where rock shows. data0 = (rockMask, upness, -, -).
+MC_LayerPick PickDesertMountain(float3 positionWS, float3 n, float3 up, float localHeight,
+                                half sandSlope, half sandSlopeWidth, float sandLine, float sandBlend, float4 layerSet)
 {
-    float rS = 1.0 / max(rockTexScale, 0.01);
-
-    half3 rockTex = SAMPLE_TEXTURE2D(_RockTex, sampler_RockTex, positionWS.zy * rS).rgb * w.x
-                  + SAMPLE_TEXTURE2D(_RockTex, sampler_RockTex, positionWS.xz * rS).rgb * w.y
-                  + SAMPLE_TEXTURE2D(_RockTex, sampler_RockTex, positionWS.xy * rS).rgb * w.z;
-    rockTex *= 1.7h; // mean ~0.55 -> ~1
-
+    MC_LayerPick p = MC_PickNone();
     half upness = (half)saturate(dot(n, up));
     half jitter = (half)(FbmN(positionWS.xz * 0.04 + 7.3, 2) - 0.5) * 0.16h
                 + (half)(VNoise(positionWS.xz * 0.5 + 2.9) - 0.5) * 0.06h;
@@ -39,6 +32,23 @@ void EvaluateDesertMountain(float3 positionWS, float3 w, float3 n, float3 up, fl
     // and the basin floor is sand whatever its slope
     half basin = 1.0h - (half)smoothstep(sandLine, sandLine + max(sandBlend, 1.0), localHeight + jitter * 20.0h);
     rockMask *= 1.0h - basin;
+    p.layer1 = (int)layerSet.x;
+    p.count = rockMask > 0.002h ? 1 : 0;
+    p.data0 = float4(rockMask, upness, 0, 0);
+    return p;
+}
+
+void ShadeDesertMountain(MC_LayerPick pick, MC_LayerSample s1, float3 positionWS, float localHeight,
+                         float4 uvX, float4 uvY, float4 uvZ, half mX, half mY, half mZ, half3 texAlb,
+                         half3 sandColor, half3 rockColor, half3 bandColor, half3 varnishColor,
+                         float bandSpacing, half bandContrast, half varnish, float sandLine,
+                         half normalStrength, MC_Climate clim, half ridge,
+                         half weight, inout half3 albedo, inout half3 tnX, inout half3 tnY, inout half3 tnZ,
+                         inout MC_SurfaceProps surf)
+{
+    half rockMask = (half)pick.data0.x, upness = (half)pick.data0.y;
+    half3 rockTex = (pick.count > 0 ? s1.albedo : half3(0.55h, 0.55h, 0.55h)) * 1.7h // mean ~0.55 -> ~1
+                  * MC_LayerMacro(positionWS, pick.layer1);
 
     // --- strata ---
     float2 slow = positionWS.xz * 0.005;
@@ -61,17 +71,23 @@ void EvaluateDesertMountain(float3 positionWS, float3 w, float3 n, float3 up, fl
     half3 sand = sandColor * texAlb * lerp(0.9h, 1.05h, (half)VNoise(positionWS.xz * 0.2));
 
     half3 col = lerp(sand, rock, rockMask);
+    // dust in the erosion creases (Task 9); the varnish above is the existing exposure patina
+    col = lerp(col, MC_DUST_COLOR * (half3)_TerrainLayerTint[MC_LAYER_SOIL].rgb, 0.6h * MC_DustCover(clim, ridge));
     albedo += col * weight;
 
-    // rock normal on rock, sand grain on sand
-    half rStr = normalStrength * rockMask;
+    // rock normal on rock (the layer's strength x _RockNormalStrength), sand
+    // grain on sand (_NormalStrength)
     half sStr = normalStrength * (1.0h - rockMask);
-    tnX += (UnpackNormalScale(SAMPLE_TEXTURE2D(_RockNormal, sampler_RockNormal, positionWS.zy * rS), rStr)
-            + SandSampleNormalTS(uvX, mX, sStr) - half3(0, 0, 1)) * weight;
-    tnY += (UnpackNormalScale(SAMPLE_TEXTURE2D(_RockNormal, sampler_RockNormal, positionWS.xz * rS), rStr)
-            + SandSampleNormalTS(uvY, mY, sStr) - half3(0, 0, 1)) * weight;
-    tnZ += (UnpackNormalScale(SAMPLE_TEXTURE2D(_RockNormal, sampler_RockNormal, positionWS.xy * rS), rStr)
-            + SandSampleNormalTS(uvZ, mZ, sStr) - half3(0, 0, 1)) * weight;
+    half3 rX = pick.count > 0 ? half3(s1.tnX.xy * rockMask, s1.tnX.z) : half3(0, 0, 1);
+    half3 rY = pick.count > 0 ? half3(s1.tnY.xy * rockMask, s1.tnY.z) : half3(0, 0, 1);
+    half3 rZ = pick.count > 0 ? half3(s1.tnZ.xy * rockMask, s1.tnZ.z) : half3(0, 0, 1);
+    tnX += (rX + SandSampleNormalTS(uvX, mX, sStr) - half3(0, 0, 1)) * weight;
+    tnY += (rY + SandSampleNormalTS(uvY, mY, sStr) - half3(0, 0, 1)) * weight;
+    tnZ += (rZ + SandSampleNormalTS(uvZ, mZ, sStr) - half3(0, 0, 1)) * weight;
+
+    int l = pick.layer1;
+    MC_SurfaceAdd(surf, weight, (half)lerp(0.9, _TerrainLayerA[l].y, rockMask), (half)lerp(0.05, _TerrainLayerA[l].z, rockMask),
+                  (half)lerp(1.0, _TerrainLayerB[l].y, rockMask), 0.0h);
 }
 
 #endif

@@ -59,6 +59,10 @@ public class PlantPrototypeSet : ScriptableObject
     [Tooltip("Size on disk. Assets serialize as text in this project, so meshes are expensive to store and to commit.")]
     public long assetBytes;
 
+    // Where a dithered distance fade ends (0 = none). Rock sets override it; PlantScatter hands it to the
+    // material as _RockFadeEnd on the bark draw only, so plants are drawn exactly as before.
+    public virtual float FadeEnd => 0f;
+
     public int LodCount => variants != null && variants.Length > 0 && variants[0].lods != null
         ? variants[0].lods.Length : 0;
 

@@ -1,0 +1,26 @@
+// FloraGpuPool's grow: copies the used front of the old instance buffer into
+// the bigger new one. Graphics.CopyBuffer cannot do this (whole-buffer only,
+// and D3D11's CopyResource needs equal sizes). Loaded with Resources.Load.
+#pragma kernel CSCopy
+
+// Must match FloraGpuPool.FloraInstance (stride 56).
+struct FloraInstance
+{
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    uint speciesVariant;
+    float radius;
+};
+
+StructuredBuffer<FloraInstance> _Src;
+RWStructuredBuffer<FloraInstance> _Dst;
+uint _Count;     // elements to copy
+uint _RowSize;   // threads per dispatch row (groupsX * 64), for counts past 65535 groups
+
+[numthreads(64, 1, 1)]
+void CSCopy(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.y * _RowSize + id.x;
+    if (i < _Count) _Dst[i] = _Src[i];
+}

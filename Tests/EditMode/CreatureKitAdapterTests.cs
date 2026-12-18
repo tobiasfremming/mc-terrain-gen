@@ -33,7 +33,7 @@ namespace TerrainGen.Tests
                 int l = int.Parse(path.Substring(5, path.IndexOf(']') - 5));
                 string f = path.Substring(path.IndexOf(']') + 2);
                 bool arthropod = sp.legs[l].IsArthropod;
-                if (arthropod) return f == "upperLength" || f == "lowerLength" || f == "upperRadius" || f == "lowerRadius" || f.StartsWith("pole") || f == "kneeBlend";
+                if (arthropod) return f == "upperLength" || f == "lowerLength" || f == "upperRadius" || f == "lowerRadius" || f.StartsWith("pole") || f == "kneeBlend" || f == "ankleHeight";
                 return f == "contactAngleDeg" || f == "kneeLiftDeg" || f == "swingRetract" || f == "elevMinDeg" || f == "elevMaxDeg"
                        || f == "liftDelay" || f == "kneeJoint" || f == "legSides";
             }
@@ -74,6 +74,8 @@ namespace TerrainGen.Tests
             CreatureSpecies sp = CreatureKitAssets.Load(name);
             CompiledSpecies c = sp.Compiled;
             Assert.IsNull(c.Error, name + ": " + c.Error);
+            string why = CreatureKitAssets.KitOnlyReason(sp);
+            if (why != null) Assert.Ignore(why);
             Assert.AreSame(sp, c.Runtime, "a legacy asset is its own runtime view (the same objects)");
             if (sp.bodyPlan == CreatureBodyPlan.Spine)
             {

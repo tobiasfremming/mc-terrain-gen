@@ -43,6 +43,8 @@ internal static class SampleSceneCopy
         foreach (var c in copies)
             foreach (var comp in c.GetComponentsInChildren<Component>(true))
                 RemapReferences(comp, map);
+        // every derived scene's view camera renders with TAA (the copied Player's camera), helpers without
+        foreach (var c in copies) CameraAntialiasing.ConfigureViewCameras(c);
         return copies;
     }
 

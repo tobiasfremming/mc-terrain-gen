@@ -1,0 +1,24 @@
+// Test probe for RockLabTileTests.ShadingWeights_MatchCpu: the terrain
+// shader's biome weights (MC_BiomeShadeWeights, from the shader globals
+// MCChunkManager.PublishBiomeShadingGlobals uploads) at a list of (x, z)
+// points on a flat world.
+#pragma kernel CSMain
+
+#include "Assets/TerrainGen/Shaders/Biomes/BiomeSelectGlobals.hlsl"
+
+StructuredBuffer<float2> _ProbePoints;
+RWStructuredBuffer<float> _ProbeOut;   // per point: 8 shading weights
+uint _ProbeCount;
+
+[numthreads(64, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ProbeCount) return;
+    float2 p = _ProbePoints[id.x];
+    float w[MC_MAX_BIOMES];
+    int count;
+    MC_BiomeShadeWeights(float3(p.x, 0.0, p.y), w, count);
+    uint o = id.x * 8;
+    [unroll] for (int i = 0; i < MC_MAX_BIOMES; i++)
+        _ProbeOut[o + i] = i < count ? w[i] : 0.0;
+}

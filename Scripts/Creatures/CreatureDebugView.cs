@@ -1,10 +1,12 @@
+using CreatureKit;
 using UnityEngine;
 
 // F3 debug overlay for every creature of the CreatureWorld on this object, in the video's colours:
 // the spine chain (grey, head segment orange #FFB347), each joint's body ellipse in its joint frame (blue
 // #5AA9E6), the feet's rest points (small crosses), shoulder-elbow-foot (green #6FBF7C) and the
 // enclosure's safe disc. Lines are built into preallocated arrays (grown only when a creature is added)
-// and drawn with GL.LINES in OnRenderObject, on top of the scene.
+// and drawn with GL.LINES in OnRenderObject, on top of the scene. The creature kit's part runtimes (eyes, antenna
+// strands, new moving parts) draw themselves through ICreatureDebugDraw (counted first, then emitted).
 [RequireComponent(typeof(CreatureWorld))]
 public sealed class CreatureDebugView : MonoBehaviour
 {
@@ -82,9 +84,11 @@ public sealed class CreatureDebugView : MonoBehaviour
         if (world == null) return 0;
         var sims = world.Sims;
         int need = 0;
-        for (int s = 0; s < sims.Count; s++) need += VerticesFor(sims[s]);
+        for (int s = 0; s < sims.Count; s++) need += VerticesFor(sims[s]) + PartVertices(sims[s]);
         CreatureSurfaces reg = world.SurfacesIfAny;
         if (reg != null) need += 24 * reg.Count;
+        var bodies = world.Bodies;
+        for (int b = 0; b < bodies.Count; b++) if (bodies[b] is OctopusCreature) need += OctopusVertices;
         if (need > verts.Length)
         {
             int cap = Mathf.Max(need, 2 * verts.Length);
@@ -93,6 +97,7 @@ public sealed class CreatureDebugView : MonoBehaviour
         for (int s = 0; s < sims.Count; s++)
         {
             AddCreature(sims[s]);
+            AddParts(sims[s]);
             if (world.BrainOf(s) is ClimbingBrain cb && cb.Mode != ClimbingBrain.State.Wander)
             {
                 float c = 0.1f * sims[s].SizeScale; Vector3 g = cb.Goal;
@@ -101,29 +106,178 @@ public sealed class CreatureDebugView : MonoBehaviour
                 Line(g - Vector3.forward * c, g + Vector3.forward * c, kGoal);
             }
         }
+        for (int b = 0; b < bodies.Count; b++) if (bodies[b] is OctopusCreature oc) AddOctopus(oc);
         if (reg != null) for (int i = 0; i < reg.Count; i++) Box(reg[i].bounds, kAabb);
         return count;
+    }
+
+    // An octopus (F3): its intent - the goal (green cross), the planned route over the branches from the holds it
+    // hangs from (yellow; done waypoints grey), the waypoint it reaches for now (magenta cross) - and the swing:
+    // the pivot (cyan cross) with a line to the body, each hold line root -> hold (green: the group it hangs
+    // from, orange: the catching group, grey: others).
+    static readonly Color32 kRoute = new Color32(0xFF, 0xE0, 0x40, 0xFF), kRouteDone = new Color32(0x80, 0x80, 0x80, 0xC0);
+    static readonly Color32 kWaypoint = new Color32(0xFF, 0x40, 0xE0, 0xFF), kPivot = new Color32(0x40, 0xE0, 0xFF, 0xFF);
+    static readonly Color32 kCatch = new Color32(0xFF, 0x9A, 0x30, 0xFF);
+    static readonly Color32 kArc = new Color32(0xF0, 0xF0, 0xF0, 0xFF);
+    const int OctopusVertices = 2 * (3 + 3 + 3 + 1 + BranchRoute.MaxWaypoints + 1 + 16 + 4 + 7 + 4 * PlannedSwing.MaxHolds + 24 + 8 * 4);
+
+    void Cross(Vector3 p, float r, Color32 c)
+    {
+        Line(p - Vector3.right * r, p + Vector3.right * r, c);
+        Line(p - Vector3.up * r, p + Vector3.up * r, c);
+        Line(p - Vector3.forward * r, p + Vector3.forward * r, c);
+    }
+
+    void AddOctopus(OctopusCreature oc)
+    {
+        OctopusController c = oc.Controller;
+        float r = 0.15f * oc.SizeScale;
+        Vector3 head = c.Body.HeadCentre;
+        bool travel = ArmCoordinator.Travelling(c.Intent.mode);
+        if (travel) Cross(c.Brain != null ? c.Brain.Goal : c.Intent.goal, r, kGoal);
+        ArmBlackboard b = c.Board;
+        BranchRoute route = c.Route;
+        if (route.Valid)
+        {
+            Vector3 prev = b.PivotGroup >= 0 ? b.SwingCentre : head;
+            for (int i = 0; i < route.Count; i++)
+            {
+                Line(prev, route.Waypoints[i], i < route.Current ? kRouteDone : kRoute);
+                prev = route.Waypoints[i];
+            }
+            Line(prev, route.Goal, kRoute);
+            if (!route.Done) Cross(route.Next, 1.5f * r, kWaypoint);
+        }
+        SwingSequencer q = c.Sequencer;
+        if (q != null)
+        {
+            // the planned body (the swinger): each rope pivot -> the crown (cyan), the next hold (magenta), the predicted
+            // arc to the forward apex (white) and the apex (white cross), where the last hold was let go (grey) and caught (orange)
+            PlannedSwing sw = q.Swing;
+            for (int i = 0; i < PlannedSwing.MaxHolds; i++)
+                if (sw.Active[i]) { Cross(sw.Pivot[i], r, kPivot); Line(sw.Pivot[i], sw.Position, kPivot); }
+            if (q.HasNext) Cross(q.NextHold, 1.5f * r, kWaypoint);
+            if (q.Mode == SwingSequencer.Step.Pump || q.Mode == SwingSequencer.Step.Reach)
+            {
+                for (int i = 1; i < q.ArcCount; i++) Line(q.Arc[i - 1], q.Arc[i], kArc);
+                if (q.ArcCount > 0) Cross(q.PredictedApex, r, kArc);
+            }
+            if (q.Transfers > 0) { Cross(q.LastRelease, 0.6f * r, kRouteDone); Cross(q.LastCatch, 0.6f * r, kCatch); }
+            // many arms (the octopus): a striking arm's root -> the intercept (red, the intercept a red cross), a prey
+            // holder's tip -> the prey (magenta), a grooming arm's tip (white cross)
+            bool striking = false;
+            for (int a = 0; a < c.Body.ArmCount; a++)
+            {
+                TentacleChain ch = c.Body.Arms[a];
+                if (q.Use[a] == SwingSequencer.ArmUse.Strike) { Line(ch.X[0], q.StrikeAt, kBlocked); striking = true; }
+                else if (q.Use[a] == SwingSequencer.ArmUse.Prey && q.HeldPrey != null) Line(ch.X[ch.N - 1], q.HeldPrey.Position, kWaypoint);
+                else if (q.Use[a] == SwingSequencer.ArmUse.Groom) Cross(ch.X[ch.N - 1], 0.4f * r, kArc);
+            }
+            if (striking) Cross(q.StrikeAt, 0.8f * r, kBlocked);
+            // the hunt: the head -> the spider it hunts (green: reachable, orange: its last check found it out of reach),
+            // and where the last spider it gave up was when it gave up (grey cross; the lab readout says why)
+            OctopusBrain br = c.Brain;
+            if (br != null)
+            {
+                if (br.Target != null && (br.Mode == OctopusBrain.State.Stalk || br.Mode == OctopusBrain.State.Feed || br.Mode == OctopusBrain.State.Eat
+                                          || br.Mode == OctopusBrain.State.Ambush || br.Mode == OctopusBrain.State.Strike || br.Mode == OctopusBrain.State.Hold))
+                {
+                    Vector3 t = br.Target.Position;
+                    Line(head, t, br.TargetReachable ? kGoal : kCatch);
+                    Cross(t, 0.7f * r, br.TargetReachable ? kGoal : kCatch);
+                }
+                if (br.GiveUps > 0) Cross(br.LastGiveUpAt, 0.7f * r, kRouteDone);
+            }
+        }
+        else if (b.PivotGroup >= 0)
+        {
+            Cross(b.SwingCentre, r, kPivot);
+            Line(b.SwingCentre, head, kPivot);
+        }
+        for (int a = 0; a < b.Arms && a < 8; a++)
+        {
+            if (!b.Anchored[a]) continue;
+            int g = q != null ? (q.Use[a] == SwingSequencer.ArmUse.Hold ? b.PivotGroup : 1) : c.Coordinator.GroupOf(a);
+            Color32 col = g < 0 ? kChain : g == b.PivotGroup ? kGoal : kCatch;
+            Line(c.Body.Arms[a].X[0], b.Anchor[a], col);
+        }
+        // mouth tentacles feeding (the swinger): the beak to the prey they reach for or eat (magenta)
+        MouthFeeder fd = c.Feeder;
+        if (fd != null && fd.Feeding && fd.Prey != null)
+        {
+            Vector3 p = fd.Prey.Position;
+            Line(fd.Centre, p, kWaypoint);
+            Cross(p, 0.5f * r, kWaypoint);
+        }
     }
 
     static int VerticesFor(CreatureSim sim)
     {
         int n = sim.Joints.Length, legs = sim.Legs.Length;
-        return 2 * (n - 1) + 2 * kEllipseSegments * n + legs * (4 + 4) + (sim.Bounds.HasValue ? 2 * kDiscSegments : 0)
+        // per leg: shoulder-knee-ankle-foot (3 lines; the ankle since the leg look) and the rest cross (2)
+        return 2 * (n - 1) + 2 * kEllipseSegments * n + legs * (6 + 4) + (sim.Bounds.HasValue ? 2 * kDiscSegments : 0)
              + (sim.CanClimb ? 2 * n + 4 : 0) + 6
              + (sim.Flight != null ? 2 * sim.Flight.Wings.Count * 8 + 2 * n + 12 : 0);
     }
 
+    // The part runtimes' own lines (ICreatureDebugDraw): counted, then emitted, without allocating.
+    sealed class PartLines : ICreatureDebugDraw
+    {
+        public CreatureDebugView view;
+        public bool counting;
+        public int counted;
+        public void Line(Vector3 a, Vector3 b, Color c) { if (counting) counted += 2; else view.Line(a, b, c); }
+        public void Point(Vector3 p, float r, Color c)
+        {
+            if (counting) { counted += 6; return; }
+            view.Line(p - Vector3.right * r, p + Vector3.right * r, c);
+            view.Line(p - Vector3.up * r, p + Vector3.up * r, c);
+            view.Line(p - Vector3.forward * r, p + Vector3.forward * r, c);
+        }
+    }
+    readonly PartLines partLines = new PartLines();
+
+    int PartVertices(CreatureSim sim)
+    {
+        partLines.view = this; partLines.counting = true; partLines.counted = 0;
+        IPartRuntime[] rs = sim.PartRuntimes;
+        for (int i = 0; i < rs.Length; i++) rs[i].DrawDebug(partLines);
+        return partLines.counted;
+    }
+
+    void AddParts(CreatureSim sim)
+    {
+        partLines.view = this; partLines.counting = false;
+        IPartRuntime[] rs = sim.PartRuntimes;
+        for (int i = 0; i < rs.Length; i++) rs[i].DrawDebug(partLines);
+    }
+
     void Line(Vector3 a, Vector3 b, Color32 c)
     {
+        // VerticesFor is an estimate (arthropod segments, wings, climb goals, surfaces grow it); never trust it to
+        // be exact - grow instead of overrunning. Debug view only, and the buffer keeps its size once grown.
+        if (count + 2 > verts.Length)
+        {
+            int cap = Mathf.Max(64, 2 * verts.Length);
+            System.Array.Resize(ref verts, cap); System.Array.Resize(ref colors, cap);
+        }
         verts[count] = a; colors[count++] = c;
         verts[count] = b; colors[count++] = c;
     }
 
+    static readonly Color32 kSection = new Color32(0x5A, 0xE6, 0xC8, 0xFF);   // a cross-section's outline (ImplicitSkin)
+    Matrix4x4[] outlineBones = new Matrix4x4[0];
     static readonly Color32 kBand = new Color32(0x9C, 0xE6, 0x5A, 0xFF), kWrist = new Color32(0xFF, 0x66, 0xCC, 0xFF);
     static readonly Color32 kAir = new Color32(0x66, 0xD9, 0xFF, 0xFF), kLand = new Color32(0xFF, 0xE0, 0x40, 0xFF);
 
     // A flyer (F3): each wing's comfort band (green, vertical through the rest wrist), its wrist (magenta
     // cross), the air weight per joint (cyan, its length), the landing point and the approach's entry (yellow).
+    static bool HandArm(CreatureSpecies sp, int l)
+    {
+        for (int w = 0; w < sp.WingCount; w++) if (sp.wings[w].leg == l && sp.wings[w].groundHandHeight > 0f) return true;
+        return false;
+    }
+
     void AddFlight(CreatureSim sim)
     {
         CreatureFlight fl = sim.Flight;
@@ -165,8 +319,26 @@ public sealed class CreatureDebugView : MonoBehaviour
         for (int i = 1; i < j.Length; i++) Line(j[i - 1], j[i], i == 1 ? kHead : kChain);
         if (sim.Flight != null) AddFlight(sim);
 
+        // (opt-in) a species skinned from cross-sections (ImplicitSkin polar / BoneSections): each section's own outline on
+        // its bone as it moves (precomputed on the bind; the bones into a buffer kept between frames), not the circles
+        CreatureKit.ImplicitSkin.Outline[] outlines = CreatureKit.ImplicitSkin.Outlines(sp);
+        CreatureKit.ImplicitSkin skin = CreatureKit.ImplicitSkin.Of(sp.Compiled.Runtime);
+        bool sectioned = outlines.Length > 0 && skin != null && skin.Polar;
+        if (outlines.Length > 0)
+        {
+            if (outlineBones.Length < sp.BoneCount) outlineBones = new Matrix4x4[sp.BoneCount];
+            sim.WriteBoneWorld(outlineBones, 0);
+            for (int o = 0; o < outlines.Length; o++)
+            {
+                Vector3[] pts = outlines[o].local;
+                Matrix4x4 m = outlineBones[outlines[o].bone];
+                Vector3 prev = m.MultiplyPoint3x4(pts[pts.Length - 1]);
+                for (int k = 0; k < pts.Length; k++) { Vector3 q = m.MultiplyPoint3x4(pts[k]); Line(prev, q, kSection); prev = q; }
+            }
+        }
         for (int i = 0; i < j.Length; i++)
         {
+            if (sectioned) { if (sim.CanClimb) Line(j[i], j[i] + sim.Up[i] * (0.1f * s), kUp); continue; }
             Vector3 right = r[i] * Vector3.right, up = r[i] * Vector3.up;
             float a = sp.joints[i].halfWidth * s, b = sp.joints[i].halfHeight * s;
             Color32 jc = sim.Source[i] != 0 ? kOnSurface : kJoint;
@@ -196,7 +368,10 @@ public sealed class CreatureDebugView : MonoBehaviour
             else
             {
                 Line(st.shoulder, st.elbow, kLeg);
-                Line(st.elbow, st.foot, kLeg);
+                Line(st.elbow, st.ankle, kLeg);
+                // (a ground hand's arm, WingSpec.groundHandHeight: the ankle is the held-up wrist and the part draws the
+                // hand from it down to the foot point - no straight line under it)
+                if (!HandArm(sim.Species, l)) Line(st.ankle, st.foot, kLeg);
             }
             Vector3 q = sim.LegRestPoint(l);
             Line(q - Vector3.right * c, q + Vector3.right * c, kRest);

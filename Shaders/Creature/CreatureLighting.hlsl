@@ -6,8 +6,15 @@
 //   rim       a soft fresnel rim lit by the sky, stronger toward the sun side
 // The main light carries real-time shadows (MainLightRealtimeShadow inside GetMainLight) and
 // screen-space AO where the renderer has it.
+// Specular AA (AntiAliasing.hlsl): the fragment sets g_CreatureSpecVariance (MC_NormalVariance of its normal, taken
+// before any branch); GGX roughness and the environment reflection widen by it, so a small or far animal's curved
+// body does not sparkle as it moves. 0 (the default) leaves the lobe exactly as before.
 #ifndef CREATURE_LIGHTING_INCLUDED
 #define CREATURE_LIGHTING_INCLUDED
+
+#include "../AntiAliasing.hlsl"
+
+static float g_CreatureSpecVariance = 0.0;
 
 struct CreatureSurface
 {
@@ -79,6 +86,12 @@ half3 CreatureShade(CreatureSurface s, CreatureLightParams p, float3 positionWS,
     float perceptualRough = max(1.0 - s.smoothness, 0.04);
     float rough = perceptualRough * perceptualRough;
     float rough2 = rough * rough;
+    if (g_CreatureSpecVariance > 0.0)
+    {
+        rough2 = MC_SpecAAAlpha2(rough2, g_CreatureSpecVariance);
+        rough = sqrt(rough2);
+        perceptualRough = sqrt(rough);
+    }
     float3 H = SafeNormalize(L + V);
     float nh = saturate(dot(N, H));
     float lh = saturate(dot(L, H));

@@ -8,8 +8,10 @@ using UnityEngine;
 // the branch hints), a curb around it, the octopus spawned and anchored in the central canopy, and a prey
 // creature wandering the floor. The player is prey too and the viewer the octopus freezes for. Lab default:
 // a grab holds 1.5 s, releases, fires events (logged here); no damage.
-// Size: the arms fit the branches - unless overridden, the scale is chosen so a mid-canopy branch takes at
-// least MinWrapTurns of wrap (user decision 3).
+// Size: the species pipeline (species.scale x the individual's look.sizeJitter = sizeScale; user 2026-10-18:
+// 4x the old lab size, TreeOctopus.scale 3.1). octopusScale > 0 overrides the species scale; fitScaleToBranches
+// (opt-in) instead chooses it so a mid-canopy branch takes at least MinWrapTurns of wrap (user decision 3, the
+// old default, 0.77 in the lab's grove). The curb is sized from the octopus: its goals and holds stay inside.
 [RequireComponent(typeof(CreatureWorld))]
 public sealed class OctopusLab : MonoBehaviour
 {
@@ -23,8 +25,16 @@ public sealed class OctopusLab : MonoBehaviour
     [Tooltip("The prey creature on the grove floor (e.g. the desert beetle or snake); none = only the player.")]
     public CreatureSpecies preySpecies;
     public float preyScale = 0f;
-    [Tooltip("Octopus size scale; 0 = fit to the grove's branches (MinWrapTurns).")]
+    [Tooltip("How many prey creatures (the swinger's grove: several small spiders).")]
+    public int preyCount = 1;
+    [Tooltip("The prey climbs the grove's trees (ClimbingBrain on their real bark; the species needs climb.canClimb).")]
+    public bool preyClimbs = false;
+    [Tooltip("A prey that was eaten (mouth feeders: the swinger) comes back after this many seconds, at a tree's foot.")]
+    public float respawnSeconds = 20f;
+    [Tooltip("Octopus size scale; 0 = the species' scale (x the individual's size jitter).")]
     public float octopusScale = 0f;
+    [Tooltip("Opt-in: ignore the species' scale and fit the size to the grove's branches (MinWrapTurns).")]
+    public bool fitScaleToBranches = false;
     public float minWrapTurns = 1.2f;
     public int seed = 31;
     public Material borderMaterial;
@@ -40,6 +50,10 @@ public sealed class OctopusLab : MonoBehaviour
 
     public OctopusCreature Octopus { get; private set; }
     public CreatureSim Prey { get; private set; }
+    public readonly List<CreatureSim> PreySims = new List<CreatureSim>();
+    // placed (or given up): the next OctopusLab on this object waits for it, so two groves never take one spot
+    public bool Done { get; private set; }
+    public int Meals { get; private set; }
     public CreatureEnclosure Enclosure { get; private set; }
     public readonly List<EnclosurePlant> Trees = new List<EnclosurePlant>();
     public BranchHints Hints { get; private set; }
@@ -64,8 +78,28 @@ public sealed class OctopusLab : MonoBehaviour
             yield return null;
             waited += Time.unscaledDeltaTime;
         }
-        if (player == null || world.Ground == null) { Debug.LogWarning("[OctopusLab] no ground / player; no grove placed."); yield break; }
-        Place(world, player);
+        // groves one after another (each keeps clear of the ones placed before it)
+        while (!EarlierDone() && waited <= 3f * kWaitSeconds) { yield return null; waited += Time.unscaledDeltaTime; }
+        if (player == null || world.Ground == null) { Debug.LogWarning("[OctopusLab] no ground / player; no grove placed."); Done = true; yield break; }
+        try { Place(world, player); }
+        finally { Done = true; }
+    }
+
+    bool EarlierDone()
+    {
+        foreach (OctopusLab l in GetComponents<OctopusLab>())
+        {
+            if (l == this) return true;
+            if (l.enabled && l.octopus != null && !l.Done) return false;
+        }
+        return true;
+    }
+
+    int Index()
+    {
+        OctopusLab[] all = GetComponents<OctopusLab>();
+        for (int i = 0; i < all.Length; i++) if (all[i] == this) return i;
+        return 0;
     }
 
     PlantPrototypeSet SetFor(int i)
@@ -80,7 +114,7 @@ public sealed class OctopusLab : MonoBehaviour
         if (octopus == null) { Debug.LogWarning("[OctopusLab] no octopus species assigned."); return; }
         PlantPrototypeSet first = SetFor(0);
         if (first == null) { Debug.LogWarning("[OctopusLab] no tree prototype set for the grove."); return; }
-        IGroundProbe ground = world.Ground;
+        IGroundProbe ground = LabGround.Wrap(world.Ground);   // the column's surface wherever the grove lands
         Vector3 origin = player.position;
         Vector3 up = PlanetGravity.UpAt(origin);
         Vector3 fwd = Vector3.ProjectOnPlane(player.forward, up).normalized;
@@ -93,7 +127,12 @@ public sealed class OctopusLab : MonoBehaviour
         float step = Mathf.Max(1.5f, canopyOverlap * canopy);
         int n = Mathf.Max(1, groveTrees);
         float groveRadius = n == 1 ? 0.5f * canopy : step * Mathf.Ceil((n - 1) / 6f) + 0.5f * canopy;
-        float radius = groveRadius + kMargin;
+        // the octopus's goals stay EnclosureRadius - 1.6 L from the curb and its holds 1.3 L (OctopusBrain.Clip,
+        // OctopusController.HoldInside): the curb lies that far beyond the grove, for the largest individual, so
+        // the whole grove is its to cross (a 4x octopus in a curb sized for 1x could not leave the centre tree)
+        float plannedScale = octopusScale > 0f ? octopusScale : fitScaleToBranches ? 4f : octopus.scale;
+        float armReach = 1.6f * octopus.cephalopod.arm.Length * CreatureLab.MaxScale(octopus, plannedScale);
+        float radius = groveRadius + Mathf.Max(kMargin, armReach);
 
         // a flat spot beyond the lab's enclosures, toward the player's left of the arc
         var placed = new List<Vector4>();
@@ -103,7 +142,9 @@ public sealed class OctopusLab : MonoBehaviour
         foreach (Vector4 p in placed) farthest = Mathf.Max(farthest, Vector3.ProjectOnPlane((Vector3)p - origin, up).magnitude + p.w);
         Vector3 side = Vector3.Cross(up, fwd).normalized;
         Vector3 slot = origin + (fwd * 0.6f - side * 0.8f).normalized * (Mathf.Max(farthest, 20f) * 0.6f + radius + kGap);
-        Vector3 centre = CreatureLab.FlattestSpot(ground, slot, up, radius, 2f * radius, placed, out float flatness);
+        // clear of every enclosure and grove placed (the lab's ring can run through this slot) and of the player
+        placed.Add(new Vector4(origin.x, origin.y, origin.z, 1f));
+        Vector3 centre = LabLayout.FreeSpot(ground, origin, slot, up, radius, 2f * radius, placed, out float flatness);
         Vector3 cUp = PlanetGravity.UpAt(centre);
 
         var encGo = new GameObject("Enclosure " + octopus.name);
@@ -149,7 +190,7 @@ public sealed class OctopusLab : MonoBehaviour
         Physics.SyncTransforms();
 
         // size: fit the branches
-        ChosenScale = octopusScale > 0f ? octopusScale : FitScale(octopus.cephalopod, Hints, canopyRegions.Count > 0 ? canopyRegions[0] : centre + cUp * (0.55f * height), cUp);
+        ChosenScale = octopusScale > 0f ? octopusScale : !fitScaleToBranches ? octopus.scale : FitScale(octopus.cephalopod, Hints, canopyRegions.Count > 0 ? canopyRegions[0] : centre + cUp * (0.55f * height), cUp);
 
         // the octopus: in the central canopy, anchored
         var area = new EnclosureArea { center = centre, up = cUp, radius = radius, safeRadius = groveRadius, maxHeight = tallest };
@@ -165,30 +206,86 @@ public sealed class OctopusLab : MonoBehaviour
         Octopus.Viewer = Camera.main != null ? Camera.main.transform : player;
         Octopus.Brain.Prey.Add(new PlayerPrey(player));
 
-        // the prey creature on the floor, walking around the trunks
+        // the prey creatures: on the floor walking around the trunks, or (preyClimbs: the swinger's spiders) climbing
+        // the trees' real bark
         if (preySpecies != null)
         {
             float pScale = preyScale > 0f ? preyScale : preySpecies.scale;
-            EnclosureArea parea = EnclosureArea.For(centre, cUp, radius, preySpecies, CreatureLab.MaxScale(preySpecies, pScale));
-            parea.obstacleCenters = new Vector3[Enclosure.obstacles.Count]; parea.obstacleRadii = new float[Enclosure.obstacles.Count];
-            for (int i = 0; i < Enclosure.obstacles.Count; i++) { parea.obstacleCenters[i] = Enclosure.obstacles[i]; parea.obstacleRadii[i] = Enclosure.obstacles[i].w; }
-            parea.keepOut = EnclosureArea.KeepOutFor(preySpecies, CreatureLab.MaxScale(preySpecies, pScale));
-            var brain = new PreyBrain(new WanderBrain(parea, seed + 1), seed + 1);
-            Vector3 pAt = centre + t0 * (0.5f * groveRadius);
-            if (ground.Probe(pAt + cUp * 2f, cUp, kProbeWindow + 2f, out Vector3 pg, out _)) pAt = pg;
-            Prey = world.Spawn(preySpecies, pAt, t1, brain, parea, seed + 1, pScale);
-            OctopusCreature oct = Octopus;
-            Octopus.Brain.Prey.Add(new CreaturePrey(Prey, brain) { GrabberPosition = () => oct.Body.HeadCentre });
+            preyArea = EnclosureArea.For(centre, cUp, radius, preySpecies, CreatureLab.MaxScale(preySpecies, pScale));
+            int no = Enclosure.obstacles.Count;
+            preyArea.obstacleCenters = new Vector3[no]; preyArea.obstacleRadii = new float[no];
+            for (int i = 0; i < no; i++) { preyArea.obstacleCenters[i] = Enclosure.obstacles[i]; preyArea.obstacleRadii[i] = Enclosure.obstacles[i].w; }
+            preyArea.keepOut = EnclosureArea.KeepOutFor(preySpecies, CreatureLab.MaxScale(preySpecies, pScale));
+            if (preyClimbs && preySpecies.climb.canClimb)
+            {
+                preyArea.obstacleClimbable = new bool[no];
+                for (int i = 0; i < no; i++) preyArea.obstacleClimbable[i] = true;
+                preyArea.maxHeight = 0.8f * tallest;
+            }
+            preyWorld = world; preyScaleUsed = pScale; preyCentre = centre; preyUp = cUp; preyT0 = t0; preyT1 = t1; preyRadius = groveRadius;
+            for (int k = 0; k < Mathf.Max(1, preyCount); k++) SpawnPrey(k);
+            Prey = PreySims.Count > 0 ? PreySims[0] : null;
         }
+        Octopus.Controller.Events.Eaten += OnEaten;
 
         if (logEvents)
         {
+            Octopus.Controller.Events.Eaten += p => Debug.Log($"[OctopusLab] {octopus.name} ate {Name(p)}");
             Octopus.Controller.Events.Strike += p => Debug.Log($"[OctopusLab] strike at {Name(p)}");
             Octopus.Controller.Events.Grabbed += p => Debug.Log($"[OctopusLab] grabbed {Name(p)}");
             Octopus.Controller.Events.Released += p => Debug.Log($"[OctopusLab] released {Name(p)}");
         }
         Debug.Log($"[OctopusLab] grove of {Trees.Count} trees at {centre} (r {radius:F1} m, flatness {flatness:F3}, tallest {tallest:F1} m), " +
                   $"octopus at scale {ChosenScale:F2} holding with {held} arms, prey {(Prey != null ? preySpecies.name : "player only")}, hints {Hints.TreeCount} trees");
+    }
+
+    // ------------------------------------------------------------------ prey (spawn, eaten, respawn)
+
+    EnclosureArea preyArea;
+    CreatureWorld preyWorld;
+    float preyScaleUsed, preyRadius;
+    Vector3 preyCentre, preyUp, preyT0, preyT1;
+    int preySpawned;
+    readonly List<float> respawnAt = new List<float>();
+
+    // Prey k: at a tree's foot (climbers: a little out from the trunk) or on the floor between the trees.
+    void SpawnPrey(int k)
+    {
+        int seedK = seed + 1 + 17 * preySpawned++;
+        float ring = preyClimbs ? 0f : 0.5f * preyRadius;
+        Vector3 at = preyCentre + preyT0 * ring;
+        if (preyClimbs && preyArea.obstacleCenters != null && preyArea.obstacleCenters.Length > 0)
+        {
+            int o = (k + preySpawned) % preyArea.obstacleCenters.Length;
+            float a = 2.4f * preySpawned;
+            Vector3 off = (preyT0 * Mathf.Cos(a) + preyT1 * Mathf.Sin(a)) * (preyArea.obstacleRadii[o] + 0.6f);
+            at = preyArea.obstacleCenters[o] + off;
+        }
+        if (preyWorld.Ground.Probe(at + preyUp * 2f, preyUp, kProbeWindow + 2f, out Vector3 pg, out _)) at = pg;
+        ICreatureBrain inner = preyClimbs ? (ICreatureBrain)new ClimbingBrain(preyArea, seedK, 0.9f) : new WanderBrain(preyArea, seedK);
+        var brain = new PreyBrain(inner, seedK);
+        CreatureSim sim = preyWorld.Spawn(preySpecies, at, preyT1, brain, preyArea, seedK, preyScaleUsed);
+        PreySims.Add(sim);
+        OctopusCreature oct = Octopus;
+        Octopus.Brain.Prey.Add(new CreaturePrey(sim, brain) { GrabberPosition = () => oct.Body.HeadCentre });
+    }
+
+    // Eaten (a mouth feeder's grab-and-eat): the prey is gone - no gore, it simply leaves the world - and another
+    // comes back at a tree's foot after respawnSeconds.
+    void OnEaten(IPreyTarget p)
+    {
+        Meals++;
+        if (!(p is CreaturePrey cp)) return;
+        Octopus.Brain.Prey.Remove(p);
+        PreySims.Remove(cp.Sim);
+        if (preyWorld != null) preyWorld.Despawn(cp.Sim);
+        respawnAt.Add(Time.time + respawnSeconds);
+    }
+
+    void Update()
+    {
+        for (int i = respawnAt.Count - 1; i >= 0; i--)
+            if (Time.time >= respawnAt[i] && preySpecies != null && preyWorld != null) { respawnAt.RemoveAt(i); SpawnPrey(PreySims.Count); }
     }
 
     // ------------------------------------------------------------------ role readout (plan T5)
@@ -226,16 +323,75 @@ public sealed class OctopusLab : MonoBehaviour
         float minutes = Mathf.Clamp(c.Time / 60f, 1f / 60f, 1f);
         float weight = Octopus.Body.TotalMass * OctopusController.Gravity;
         roleText.Length = 0;
-        roleText.Append("octopus  ").Append(Octopus.Brain.Mode).Append("  intent ").Append(c.Intent.mode)
+        roleText.Append(octopus.name).Append("  ").Append(Octopus.Brain.Mode).Append("  intent ").Append(c.Intent.mode)
                 .Append("  speed ").Append(c.Board.DesiredVelocity.magnitude.ToString("F2")).Append(" m/s  holds ").Append(b.AnchoredCount)
                 .Append("  role changes/min/arm ").Append((recent / (minutes * n)).ToString("F1")).Append('\n');
+        // the intent: where it is going, its route over the branches (waypoint / count), the swing
+        ArmCoordinator co = c.Coordinator;
+        BranchRoute route = c.Route;
+        SwingSequencer q = c.Sequencer;
+        if (q != null)
+        {
+            // the planned body: the sequencer's step, the swing, the plan and the arms' uses
+            roleText.Append("goal ").Append(Octopus.Brain.Goal.ToString("F1")).Append("  trips ").Append(Octopus.Brain.Trips).Append(" arrived ").Append(Octopus.Brain.Arrivals).Append("  route ");
+            if (route.Valid) { roleText.Append(route.Current).Append('/').Append(route.Count); if (!route.ReachesGoal) roleText.Append(" (partial)"); }
+            else roleText.Append('-');
+            roleText.Append('\n').Append("step ").Append(q.Mode).Append("  swing ").Append((q.Swing.Amplitude * Mathf.Rad2Deg).ToString("F0"))
+                    .Append(" / ").Append((q.TargetAmplitude * Mathf.Rad2Deg).ToString("F0")).Append(" deg  next hold ").Append(q.HasNext ? q.NextHold.ToString("F1") : "-");
+            if (q.Mode == SwingSequencer.Step.Pump || q.Mode == SwingSequencer.Step.Reach) roleText.Append("  apex in ").Append(q.PredictedApexTime.ToString("F2")).Append(" s");
+            roleText.Append('\n').Append("transfers ").Append(q.Transfers).Append("  catches ").Append(q.Catches).Append('/').Append(q.CatchAttempts)
+                    .Append("  hauls ").Append(q.Hauls).Append("  falls ").Append(q.Falls).Append("  sleeps ").Append(q.Sleeps).Append(Octopus.Body.Asleep ? "  ASLEEP" : "").Append('\n');
+            // many arms (the octopus): the sling, the strikes, the held prey, the grooming
+            if (q.Sling)
+                roleText.Append("sling ").Append(q.Swing.HoldCount).Append(q.Swing.Braced ? " braced" : "").Append("  supports ").Append(q.Supports)
+                        .Append("  strikes ").Append(q.Strikes).Append(" (missed ").Append(q.StrikeMisses).Append(")  prey ").Append(q.HoldingPrey ? "HELD" : "-")
+                        .Append("  grooms ").Append(q.Grooms).Append('\n');
+            // the hunt (target, reachable or why not, the last give-up) and play (the move, its amplitude, the tally)
+            OctopusBrain br = Octopus.Brain;
+            roleText.Append("hunt ");
+            if (br.Target != null && (br.Mode == OctopusBrain.State.Stalk || br.Mode == OctopusBrain.State.Feed || br.Mode == OctopusBrain.State.Eat
+                                      || br.Mode == OctopusBrain.State.Ambush || br.Mode == OctopusBrain.State.Strike || br.Mode == OctopusBrain.State.Hold))
+            {
+                roleText.Append(br.Target.Position.ToString("F1"));
+                if (br.TargetReachable) roleText.Append("  reachable"); else roleText.Append("  out of reach: ").Append(br.Unreachable);
+            }
+            else roleText.Append('-');
+            roleText.Append("  given up ").Append(br.GiveUps).Append(" skipped ").Append(br.HuntsSkipped);
+            if (br.GiveUps > 0) roleText.Append("  last: ").Append(br.LastGiveUp).Append(' ').Append((c.Time - br.LastGiveUpTime).ToString("F0")).Append(" s ago");
+            roleText.Append('\n').Append("play ").Append(q.Play);
+            if (q.Play == PlayMove.BigSwing || q.Play == PlayMove.HighSwing || q.Play == PlayMove.Circle || q.Play == PlayMove.Run)
+                roleText.Append(' ').Append((br.MoveAmplitude * Mathf.Rad2Deg).ToString("F0")).Append(" deg");
+            roleText.Append("  sessions ").Append(br.PlaySessions).Append(" moves ").Append(br.PlayMoves).Append("  drops ").Append(q.Drops)
+                    .Append(" (no lower branch ").Append(q.DropFailures).Append(")\n");
+            for (int a = 0; a < n; a++) roleText.Append(a).Append("  ").Append(q.Use[a]).Append('\n');
+        }
+        else
+        {
+        roleText.Append("goal ").Append(Octopus.Brain.Goal.ToString("F1")).Append("  trips ").Append(Octopus.Brain.Trips).Append(" arrived ").Append(Octopus.Brain.Arrivals).Append("  route ");
+        if (route.Valid) { roleText.Append(route.Current).Append('/').Append(route.Count); if (!route.ReachesGoal) roleText.Append(" (partial)"); }
+        else roleText.Append('-');
+        roleText.Append("  swings ").Append(co.Swings).Append(" (branch to branch ").Append(co.BranchSwings).Append(")  swing ");
+        if (co.Swing.Valid) roleText.Append((co.Swing.Theta * Mathf.Rad2Deg).ToString("F0")).Append(" deg"); else roleText.Append('-');
+        if (co.Pumping) roleText.Append("  pumping");
+        roleText.Append('\n');
         for (int a = 0; a < n; a++)
         {
+            // P: the grip group the body hangs from, C: the group catching ahead
             roleText.Append(a).Append("  ").Append(b.Role[a].ToString().PadRight(7)).Append(c.Agents[a].Mode.ToString().PadRight(9))
+                    .Append(co.GroupOf(a) < 0 ? "   " : co.GroupOf(a) == b.PivotGroup ? "P  " : "C  ")
                     .Append((Octopus.Body.ArmForce[a].magnitude / weight).ToString("F1")).Append(" W");
             if (b.Pulling[a]) roleText.Append("  pulls");
             if (b.Anchored[a]) roleText.Append("  holds");
             roleText.Append('\n');
+        }
+        }
+        // the mouth tentacles (mouth feeders: the swinger): role, what they do, meals
+        MouthFeeder fd = c.Feeder;
+        if (fd != null)
+        {
+            roleText.Append("mouth x").Append(fd.Count).Append("  ").Append(fd.RoleOf(0).ToString().PadRight(7)).Append(fd.Mode.ToString().PadRight(9));
+            if (fd.Feeding && fd.Prey != null) roleText.Append(" prey ").Append(fd.DistanceTo(fd.Prey).ToString("F2")).Append(" m (reach ").Append(fd.Reach.ToString("F2")).Append(')');
+            roleText.Append("  grabs ").Append(fd.Grabs).Append(" eaten ").Append(fd.Eats).Append('\n');
         }
         roleCache = roleText.ToString();
     }
@@ -243,7 +399,10 @@ public sealed class OctopusLab : MonoBehaviour
     void OnGUI()
     {
         if (!showRoles || Octopus == null || roleCache.Length == 0) return;
-        GUI.Box(new Rect(10f, 10f, 430f, 22f + 16f * 9f), roleCache);
+        // one box per grove, stacked (the octopus's, then the swinger's)
+        int lines = 1;
+        for (int i = 0; i < roleCache.Length; i++) if (roleCache[i] == '\n') lines++;
+        GUI.Box(new Rect(10f, 10f + Index() * 200f, 560f, 6f + 16f * lines), roleCache);
     }
 
     static string Name(IPreyTarget p) => p is PlayerPrey ? "the player" : p is CreaturePrey cp ? cp.Sim.Species.name : "prey";

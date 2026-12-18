@@ -334,6 +334,15 @@ public struct BiomeBlendGpuParams
     public float biomeCount;
     public float edgeHeight; // BiomeDensityField.edgeHeight / edgeBand -- border relief fade
     public float edgeBand;
+    // BiomeDensityField.labTiles, sanitised (GetLabTileVectors). Count 0 = off.
+    // Flat path only; the planet path never reads them. Scalars, not arrays,
+    // so the struct stays blittable and the HLSL layout is unambiguous.
+    public float labTileCount;
+    public float labTileSize;
+    public float labTileBorder;
+    public float labTileColumns;
+    public float labTile0, labTile1, labTile2, labTile3; // biome slot per tile, -1 = none
+    public float labTile4, labTile5, labTile6, labTile7;
 }
 
 // Mirrors PlanetParams in DensityPlanet.hlsl. HLSL float3 is 12 bytes with
@@ -357,6 +366,104 @@ public struct GpuGridRequest
     public uint countX, countY, countZ;
     public uint outputOffset;
     public uint voxelOffset;
+    // Column cache (DensityColumnCache.hlsl): this request's first cell and
+    // cell count -- (x, z) columns on a flat world, the three triplanar face
+    // planes on a planet. See CellCount.
+    public uint cellOffset;
+    public uint cellCount;
 
     public uint VoxelCount => countX * countY * countZ;
+
+    // Mirrors MC_ColumnCellCount.
+    public static uint CellCount(bool planet, uint countX, uint countY, uint countZ)
+        => planet ? countZ * countY + countX * countZ + countX * countY : countX * countZ;
+}
+
+// ---- caves (Task 4) -------------------------------------------------------
+// Mirrors CaveParams in Shaders/Compute/DensityCaves.hlsl, field for field.
+// enabled = 0 makes the carve a no-op (the density is then bit-identical to
+// a world without caves). Built by CaveNetwork.FillGpuParams; the per-biome
+// densityPerMetre table (the gate's roofScale) is filled by CaveGpuAtlas.
+[StructLayout(LayoutKind.Sequential)]
+public struct CaveGpuParams
+{
+    public int enabled;
+    public int planet;          // CaveFrame.planet
+    public Vector3 center;      // CaveFrame.center
+    public float radius;        // CaveFrame.radius
+    public float invCell;       // 1 / cellSize, as CaveNetwork.NeighbourhoodKey computes it
+    public float shellAlt;
+    public float bandLo, bandHi, skyHi;
+    public int hasSky;
+    public float airCap, lbAll, lbMain, warpBound;
+    public float roofMin, roofBand, gateLift, carveBlend;
+    public float warpAmp, warpFreq, wallDetailAmp;
+    public uint warpSeed, detailSeed, radiusSeed;
+    public uint slotMask;       // hash table size - 1 (CaveGpuAtlas)
+    public float dpm0, dpm1, dpm2, dpm3, dpm4, dpm5, dpm6, dpm7; // Biome.densityPerMetre per slot, 0 = empty slot
+    // Task 4c
+    public float cellSize;      // key origin = (key + 0.5) * cellSize (CaveNetwork.KeyOrigin)
+    public float basinWarp;     // share of the warp a lake basin outline gets
+    public int basinNoise;      // 1: some basin has bed noise (the detail fBm is needed even without wall detail)
+    // Task 5b
+    public float warpGain;      // octave gain of the cave warp (CaveSettings.warpPersistence)
+    // Task 6: speleothems
+    public float speleoCell, speleoDensity, pStalagmite, pBoulder;
+}
+
+// One noise channel of a neighbourhood key's frame (CaveNetwork.KeyFrame):
+// the world part of the noise input split into an integer lattice base and
+// a fraction (double, on the CPU), plus the frequency k. The input at a
+// key-relative point x is (ix, iy, iz) + ((fx, fy, fz) + x k). Channel 9 is
+// the planet frame: f = key origin - planet centre, k = |that|^2 - R^2.
+// CaveNetwork.kNoiseChans per key, at (pool start / 16) * kNoiseChans
+// (CaveGpuAtlas). Mirrors CaveNoise in DensityCaves.hlsl.
+[StructLayout(LayoutKind.Sequential)]
+public struct CaveNoiseGpu
+{
+    public int ix, iy, iz;
+    public float fx, fy, fz;
+    public float k;
+    public float pad;
+}
+
+// One air primitive (CaveNetwork.Prim), world space. Mirrors CavePrim in
+// DensityCaves.hlsl. kind: 0 tunnel, 1 cavern, 2 group header (groove = member count), 3 skylight, 4 lake basin, 5 cliff mouth.
+// Positions (a, b) are relative to the key's origin (CaveNetwork.KeyOrigin).
+[StructLayout(LayoutKind.Sequential)]
+public struct CavePrimGpu : System.IEquatable<CavePrimGpu>
+{
+    public Vector3 a, b, up, e1, e2, radii, lake;
+    public float floorY, s0, len, n1, n2, r, y1;
+    public int kind, groove;
+
+    public bool Equals(CavePrimGpu o)
+        => kind == o.kind && groove == o.groove && a.Equals(o.a) && b.Equals(o.b) && up.Equals(o.up)
+           && e1.Equals(o.e1) && e2.Equals(o.e2) && radii.Equals(o.radii) && lake.Equals(o.lake) && floorY == o.floorY && s0 == o.s0 && len == o.len
+           && n1 == o.n1 && n2 == o.n2 && r == o.r && y1 == o.y1;
+
+    public override bool Equals(object obj) => obj is CavePrimGpu o && Equals(o);
+
+    public override int GetHashCode()
+    {
+        unchecked
+        {
+            int h = kind * 31 + groove;
+            h = h * 397 ^ a.GetHashCode();
+            h = h * 397 ^ b.GetHashCode();
+            h = h * 397 ^ radii.GetHashCode();
+            h = h * 397 ^ s0.GetHashCode();
+            h = h * 397 ^ r.GetHashCode();
+            return h;
+        }
+    }
+}
+
+// One open-addressing hash slot: neighbourhood key -> range in the item list.
+// Mirrors CaveSlot in DensityCaves.hlsl.
+[StructLayout(LayoutKind.Sequential)]
+public struct CaveSlotGpu
+{
+    public int kx, ky, kz;
+    public uint start, count, used;
 }

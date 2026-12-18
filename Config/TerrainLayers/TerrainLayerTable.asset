@@ -1,0 +1,112 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 87e1e41d923226a4c9e1c71831df057c, type: 3}
+  m_Name: TerrainLayerTable
+  m_EditorClassIdentifier: TerrainGen.Runtime::TerrainLayerTable
+  layers:
+  - id: 0
+    displayName: Granite
+    tileMetres: 5
+    roughness: 0.75
+    specular: 0.15
+    normalStrength: 1
+    heightBlendDepth: 0.2
+    warm: 0
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    provider: ambientCG
+    assetId: Rock030
+    url: https://ambientcg.com/view?id=Rock030
+    license: CC0 1.0
+  - id: 1
+    displayName: Limestone
+    tileMetres: 6
+    roughness: 0.8
+    specular: 0.12
+    normalStrength: 1
+    heightBlendDepth: 0.2
+    warm: 0
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    provider: ambientCG
+    assetId: Rock026
+    url: https://ambientcg.com/view?id=Rock026
+    license: CC0 1.0
+  - id: 2
+    displayName: Sandstone
+    tileMetres: 6
+    roughness: 0.85
+    specular: 0.08
+    normalStrength: 1
+    heightBlendDepth: 0.2
+    warm: 1
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    provider: project
+    assetId: RockAlbedo.png
+    url: 
+    license: pre-existing project texture, provenance unrecorded
+  - id: 3
+    displayName: Scree
+    tileMetres: 2.5
+    roughness: 0.85
+    specular: 0.1
+    normalStrength: 1
+    heightBlendDepth: 0.25
+    warm: 0
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    provider: ambientCG
+    assetId: Gravel022
+    url: https://ambientcg.com/view?id=Gravel022
+    license: CC0 1.0
+  - id: 4
+    displayName: Turf
+    tileMetres: 2.5
+    roughness: 0.9
+    specular: 0.05
+    normalStrength: 0.6
+    heightBlendDepth: 0.15
+    warm: 0
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    provider: ambientCG
+    assetId: Grass004
+    url: https://ambientcg.com/view?id=Grass004
+    license: CC0 1.0
+  - id: 5
+    displayName: Snow
+    tileMetres: 4
+    roughness: 0.6
+    specular: 0.4
+    normalStrength: 0.5
+    heightBlendDepth: 0.3
+    warm: 0
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    provider: ambientCG
+    assetId: Snow006
+    url: https://ambientcg.com/view?id=Snow006
+    license: CC0 1.0
+  - id: 6
+    displayName: Soil
+    tileMetres: 3
+    roughness: 0.95
+    specular: 0.03
+    normalStrength: 0.8
+    heightBlendDepth: 0.2
+    warm: 0.5
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    provider: Poly Haven
+    assetId: brown_mud_dry
+    url: https://polyhaven.com/a/brown_mud_dry
+    license: CC0 1.0
+  farMultiplier: 6
+  farBlend: {x: 40, y: 150}
+  macroScales: {x: 80, y: 400}
+  macroStrength: 0.25
+  albedoArray: {fileID: 18700000, guid: 6de581e8c45bfdb4db4328a9a3b73771, type: 2}
+  normalArray: {fileID: 18700000, guid: e4e8b4ac9be9ce744b7aa739f9585b8e, type: 2}

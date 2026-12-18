@@ -33,6 +33,8 @@
 #pragma kernel CSFinalizeArgs
 
 #include "GrassCommon.hlsl"
+#define MC_AA_NO_DERIVATIVES
+#include "../AntiAliasing.hlsl"
 #include "../Biomes/BiomeSelectGlobals.hlsl"
 
 // ------------------------------------------------------------ scatter inputs
@@ -93,6 +95,7 @@ bool EvaluateTriangle(uint t, out float3 p0, out float3 p1, out float3 p2,
     LoadVertex(tri.x, p0, n0, c0);
     LoadVertex(tri.y, p1, n1, c1);
     LoadVertex(tri.z, p2, n2, c2);
+    if (c0.g + c1.g + c2.g > 1.5) return false;   // caves Task 7A: no grass without sky (G = darkness 1 - V, CaveLight)
 
     p0 = mul(_LocalToWorld, float4(p0, 1.0)).xyz;
     p1 = mul(_LocalToWorld, float4(p1, 1.0)).xyz;
@@ -227,6 +230,7 @@ float _FadeEnd;
 float _Lod0Dist;
 float _Lod1Dist;
 float _BoundsRadius;   // blade height: sphere radius for the frustum test
+float4 _PixelFloor;     // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
 
 [numthreads(1, 1, 1)]
 void CSClearArgs(uint3 id : SV_DispatchThreadID)
@@ -256,6 +260,10 @@ void CSCull(uint3 id : SV_DispatchThreadID)
     float fade = smoothstep(_FadeStart, _FadeEnd, d);
     if (fade >= 1.0) return;
     if (fade > 0.0 && GrassHash01(b.seed & 0x00FFFFFFu) < fade) return;
+    // Pixel floor (Grass.shader): a blade narrower than _PixelFloor.y pixels is widened by f there, so only 1 / f
+    // of them are kept here (an independent per-blade threshold): fewer, wider blades, the same covered area.
+    float fpix = MC_PixelWidenFactor(_PixelFloor.w, d, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
+    if (fpix > 1.0 && GrassHash01((b.seed & 0x00FFFFFFu) ^ 0x2C1B3C6Du) * fpix >= 1.0) return;
 
     [unroll]
     for (int i = 0; i < 6; i++)

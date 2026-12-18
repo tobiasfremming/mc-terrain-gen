@@ -44,7 +44,7 @@ public class SimpleHeightfield : HeightDensityField
 
     public override bool TryGetHeightBounds(out float minH, out float maxH)
     {
-        float spread = amplitude + duneAmp + ridgeAmp + 2f;
+        float spread = Mathf.Abs(amplitude) + Mathf.Abs(duneAmp) + Mathf.Abs(ridgeAmp) + 2f; // Abs: sign-safe
         minH = baseHeight - spread;
         maxH = baseHeight + spread;
         return true;

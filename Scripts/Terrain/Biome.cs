@@ -73,11 +73,31 @@ public class Biome : ScriptableObject
     public Color grassColorBase = new Color(0.13f, 0.30f, 0.06f);
     public Color grassColorTip = new Color(0.58f, 0.74f, 0.27f);
 
+    [Header("Caves")]
+    [Tooltip("How fast this biome's terrain density grows per metre into the rock (|gradient| under the surface). Caves multiply their roof thresholds (roofMin, roofBand) by it, so cave roofs stay in metres in steep-density biomes. 1 for a plain heightfield.")]
+    [Min(0.1f)] public float densityPerMetre = 1f;
+
+    // Must match Rock.shader's cover dispatch (0=Lichen,1=Moss,2=Snow); published in _BiomeShadeA.w.
+    public enum RockCover { Lichen, Moss, Snow }
+
+    [Header("Rocks")]
+    [Tooltip("What grows or lies on the tops of rocks in this biome: lichen spots on some rocks, moss, or snow. Published to the rock shader with the biome shading globals.")]
+    public RockCover rockCover = RockCover.Lichen;
+    [Tooltip("Rocks gather in clusters (a core of boulders or blocks with stones and pebbles round it, at cliff feet, on slopes and outcrops) instead of each rock species scattering on its own. Off = the old per-species scatter. See RockClusterSettings.")]
+    public RockClusterSettings rockClusters = new RockClusterSettings();
+
+    [Header("Material stack")]
+    [Tooltip("Texture layers (Config/TerrainLayers/TerrainLayerTable) this biome's style uses for rock, scree and ground.")]
+    public BiomeLayerSet layers = new BiomeLayerSet();
+    [Tooltip("Sea-level temperature (C) and humidity. Snow, moss and dust come from these (TerrainClimate), not from the biome's identity.")]
+    public BiomeClimate climate = new BiomeClimate();
+
     void OnValidate()
     {
         PlantSpecies.ValidateAll(flora);
         coverScale = Mathf.Max(1f, coverScale);
         grassDensity = Mathf.Max(0f, grassDensity);
+        rockClusters?.Validate();
         TerrainTuning.NotifyChanged();
     }
 }
@@ -87,5 +107,15 @@ public class Biome : ScriptableObject
 public static class TerrainTuning
 {
     public static event System.Action Changed;
-    public static void NotifyChanged() => Changed?.Invoke();
+
+    // Bumped on every change: caches derived from a field's content (cave
+    // lake basin rims, CaveNetwork.Matches) compare it to notice edits.
+    public static int Version => _version;
+    static int _version;
+
+    public static void NotifyChanged()
+    {
+        System.Threading.Interlocked.Increment(ref _version);
+        Changed?.Invoke();
+    }
 }

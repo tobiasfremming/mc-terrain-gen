@@ -2,6 +2,9 @@
 #define MC_BIOME_CANYON_INCLUDED
 
 #include "BiomeCommon.hlsl"
+#include "TerrainLayers.hlsl"
+#include "TerrainClimate.hlsl"
+#include "TerrainLighting.hlsl"
 
 // Canyon biome: warped sediment layers on rock walls, sandy floors/plateau
 // tops. Weight comes from vertex color R (BiomeDensityField biome index 1).
@@ -10,22 +13,40 @@
 TEXTURE2D(_RockTex);    SAMPLER(sampler_RockTex);
 TEXTURE2D(_RockNormal); SAMPLER(sampler_RockNormal);
 
-void EvaluateCanyon(float3 positionWS, float3 w, half3 texAlb, half3 canyonFloorColor,
-                     half3 layer1, half3 layer2, half3 layer3, half3 layer4,
-                     float layerScale, float layerDistortion, float layerSharpness,
-                     float layerNoiseScale, float subLayerScale, half subLayerIntensity,
-                     float rockTexScale, half steep, half normalStrength, float localHeight,
-                     half weight, inout half3 albedo, inout half3 tnX, inout half3 tnY, inout half3 tnZ)
+// _RockTex/_RockNormal stay declared for Rock.shader's own sampling; no terrain
+// module samples them since the material stack (Task 6): rock comes from the
+// terrain layer arrays (TerrainLayers.hlsl).
+
+// Pick: the wall rock layer, only where the wall shows (steep > 0).
+MC_LayerPick PickCanyon(half steep, float4 layerSet)
 {
-    float rS = 1.0 / max(rockTexScale, 0.01);
+    MC_LayerPick p = MC_PickNone();
+    p.layer1 = (int)layerSet.x;
+    p.count = steep > 0.005h ? 1 : 0;
+    return p;
+}
 
-    tnX += UnpackNormalScale(SAMPLE_TEXTURE2D(_RockNormal, sampler_RockNormal, positionWS.zy * rS), normalStrength) * weight;
-    tnY += UnpackNormalScale(SAMPLE_TEXTURE2D(_RockNormal, sampler_RockNormal, positionWS.xz * rS), normalStrength) * weight;
-    tnZ += UnpackNormalScale(SAMPLE_TEXTURE2D(_RockNormal, sampler_RockNormal, positionWS.xy * rS), normalStrength) * weight;
-
-    half3 rockTex = SAMPLE_TEXTURE2D(_RockTex, sampler_RockTex, positionWS.zy * rS).rgb * w.x
-                  + SAMPLE_TEXTURE2D(_RockTex, sampler_RockTex, positionWS.xz * rS).rgb * w.y
-                  + SAMPLE_TEXTURE2D(_RockTex, sampler_RockTex, positionWS.xy * rS).rgb * w.z;
+void ShadeCanyon(MC_LayerPick pick, MC_LayerSample s1, float3 positionWS, half3 texAlb, half3 canyonFloorColor,
+                 half3 layer1, half3 layer2, half3 layer3, half3 layer4,
+                 float layerScale, float layerDistortion, float layerSharpness,
+                 float layerNoiseScale, float subLayerScale, half subLayerIntensity,
+                 half steep, float localHeight, MC_Climate clim, half ridge,
+                 half weight, inout half3 albedo, inout half3 tnX, inout half3 tnY, inout half3 tnZ,
+                 inout MC_SurfaceProps surf)
+{
+    half3 rockTex = pick.count > 0 ? s1.albedo : half3(0.55h, 0.55h, 0.55h);
+    if (pick.count > 0)
+    {
+        tnX += half3(s1.tnX.xy * steep, s1.tnX.z) * weight;
+        tnY += half3(s1.tnY.xy * steep, s1.tnY.z) * weight;
+        tnZ += half3(s1.tnZ.xy * steep, s1.tnZ.z) * weight;
+    }
+    else
+    {
+        tnX += half3(0, 0, 1) * weight;
+        tnY += half3(0, 0, 1) * weight;
+        tnZ += half3(0, 0, 1) * weight;
+    }
 
     // --- sediment layers (adapted from MountainLayers) ---
     // Uses localHeight (planet-aware "altitude") rather than raw positionWS.y
@@ -68,9 +89,14 @@ void EvaluateCanyon(float3 positionWS, float3 w, half3 texAlb, half3 canyonFloor
 
     // sediment colors modulated by the rock texture on walls; sandy floors &
     // plateau tops keep the sand texture
-    rock *= rockTex * 1.7h; // rock tex mean ~0.55 -> renormalize
+    rock *= rockTex * 1.7h * MC_LayerMacro(positionWS, pick.layer1); // rock tex mean ~0.55 -> renormalize
     half3 canyonAlb = lerp(canyonFloorColor * texAlb, rock, steep);
+    // dust in the erosion creases of dry country (Task 9)
+    canyonAlb = lerp(canyonAlb, MC_DUST_COLOR * (half3)_TerrainLayerTint[MC_LAYER_SOIL].rgb, 0.6h * MC_DustCover(clim, ridge));
     albedo += canyonAlb * weight;
+    int l = pick.layer1;
+    MC_SurfaceAdd(surf, weight, (half)lerp(0.9, _TerrainLayerA[l].y, steep), (half)lerp(0.05, _TerrainLayerA[l].z, steep),
+                  (half)lerp(1.0, _TerrainLayerB[l].y, steep), 0.0h);
 }
 
 #endif
