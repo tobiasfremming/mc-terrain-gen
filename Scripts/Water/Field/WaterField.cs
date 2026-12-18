@@ -695,18 +695,36 @@ public sealed class WaterField : MonoBehaviour
     public event Action PrefilledChanged;
 
     // Floods from the cell-layer at `seed` across links to every connected cell-layer with floor < level, and sets its
-    // depth to min(level, ceil) - floor (never lowering existing water). Cells whose floor is at or above level stop the
-    // flood, so a level at or under the lowest rim stays in its basin; above it the water follows the terrain down. Drain
-    // cells are not filled. Works on built tiles only (call after Ready; cells in unbuilt tiles are skipped). The added
+    // depth to min(level, ceil) - floor (never lowering existing water). The level is first capped at the basin's spill:
+    // a priority flood from the seed (keyed on the highest floor along the path) finds the first drain cell it reaches
+    // (SpillHeight); if that is below the requested level the fill stops 0.02 m under it, so a level above the field's own
+    // rim fills the basin and no more, instead of flooding everything below the level. Cells in unbuilt tiles are skipped
+    // (no spill there), as before. Drain cells are not filled. Works on built tiles only (call after Ready). The added
     // volume is booked as sourced so the mass balance holds; the touched tiles are woken. Returns m^3 added.
-    public double FillBasin(Vector3 seed, float level)
+    public double FillBasin(Vector3 seed, float level) => FillBasin(seed, level, out _, float.PositiveInfinity);
+    public double FillBasin(Vector3 seed, float level, float maxRadius) => FillBasin(seed, level, out _, maxRadius);
+
+    // As above; usedLevel is the level actually filled to (the requested level, or the spill minus 0.02 when lower).
+    // Cells farther than maxRadius (horizontal, from the seed) are neither searched nor filled.
+    public double FillBasin(Vector3 seed, float level, out float usedLevel, float maxRadius = float.PositiveInfinity)
     {
+        usedLevel = level;
         if (_sim == null) return 0;
         int t0 = TileOf(seed);
         if (t0 < 0 || _state[t0] != TileState.Built) return 0;
         int start = CellFor(seed);
         if (start < 0) return 0;
         var g = _grid; int L = WaterColumns.Layers, n = g.N, ts = WaterColumnsGpu.TileSize;
+        if (!(g.Floor[start] < level)) return 0;
+        float r2 = maxRadius * maxRadius;
+        bool Within(int ni, int nj)
+        {
+            if (float.IsPositiveInfinity(maxRadius)) return true;
+            float dx = g.Origin.x + (ni + 0.5f) * g.Cell - seed.x, dz = g.Origin.z + (nj + 0.5f) * g.Cell - seed.z;
+            return dx * dx + dz * dz <= r2;
+        }
+        float spill = SpillHeight(start, level, Within);
+        if (spill < level) { level = spill - 0.02f; usedLevel = level; }
         if (!(g.Floor[start] < level)) return 0;
         var depth = _sim.ReadDepthNow();
         var seen = new bool[_sim.Count];
@@ -742,7 +760,7 @@ public sealed class WaterField : MonoBehaviour
                 if (ni < 0 || nj < 0 || ni >= n || nj >= n) continue;
                 if (_state[(nj / ts) * _tiles + ni / ts] != TileState.Built) continue;
                 int nb = (nj * n + ni) * L + (int)nl;
-                if (seen[nb] || (g.Flags[nb] & WaterColumns.FlagValid) == 0 || !(g.Floor[nb] < level)) continue;
+                if (seen[nb] || (g.Flags[nb] & WaterColumns.FlagValid) == 0 || !(g.Floor[nb] < level) || !Within(ni, nj)) continue;
                 seen[nb] = true; stack.Push(nb);
             }
         }
@@ -754,6 +772,88 @@ public sealed class WaterField : MonoBehaviour
         Prefilled = true;
         PrefilledChanged?.Invoke();
         return added;
+    }
+
+    // A pocket below a crest is the lake's own (a pothole) unless it is a way out: it reaches a drain cell, or a floor more
+    // than SpillDepth under the water level w. 0.2 m is deeper than the roughness of a floor the 1 m field samples (gour
+    // lips, rock-block relief, pits of a few cm to ~10 cm), and shallower than any real step down to another basin.
+    // Visits the unvisited connected cells with floor < w from `from` (inside `within`); if it does not spill, they are
+    // marked seen and returned in `pocket`. A region over 50000 cells counts as a spill (it is open terrain).
+    const float SpillDepth = 0.2f;
+    bool PocketSpills(int from, float w, HashSet<int> seen, Func<int, int, bool> within, List<int> pocket)
+    {
+        var g = _grid; int L = WaterColumns.Layers, n = g.N, ts = WaterColumnsGpu.TileSize;
+        var local = new HashSet<int> { from };
+        var stack = new Stack<int>(); stack.Push(from);
+        while (stack.Count > 0)
+        {
+            int idx = stack.Pop();
+            uint fl = g.Flags[idx];
+            if ((fl & WaterColumns.FlagDrain) != 0 || g.Floor[idx] < w - SpillDepth || local.Count > 50000) return true;
+            pocket.Add(idx);
+            int col = idx / L, i = col % n, j = col / n;
+            uint links = g.Links[idx];
+            for (int d = 0; d < 4; d++)
+            {
+                uint nl = (links >> (d * 8)) & 255u;
+                if (nl == 255u) continue;
+                int ni = i + (d == 0 ? 1 : d == 1 ? -1 : 0), nj = j + (d == 2 ? 1 : d == 3 ? -1 : 0);
+                if (ni < 0 || nj < 0 || ni >= n || nj >= n) continue;
+                if (_state[(nj / ts) * _tiles + ni / ts] != TileState.Built || !within(ni, nj)) continue;
+                int nb = (nj * n + ni) * L + (int)nl;
+                if ((g.Flags[nb] & WaterColumns.FlagValid) == 0 || seen.Contains(nb) || !(g.Floor[nb] < w) || !local.Add(nb)) continue;
+                stack.Push(nb);
+            }
+        }
+        foreach (int c in pocket) seen.Add(c);
+        return false;
+    }
+
+    // The height at which water poured at cell-layer `start` first leaves its basin: a priority flood in rim order, keyed
+    // on w = the highest floor along the path from the seed (ties: lower floor first). It ends, returning w, at the first
+    // drain cell popped, or at the first crest (a cell whose floor is w) with an unvisited neighbour clearly lower than
+    // it: past that rim the water runs downhill away from the basin. Returns `cap` if the pops reach it first. Cells in
+    // unbuilt tiles, off the grid or outside `within` are not spills.
+    float SpillHeight(int start, float cap, Func<int, int, bool> within)
+    {
+        var g = _grid; int L = WaterColumns.Layers, n = g.N, ts = WaterColumnsGpu.TileSize;
+        var seen = new HashSet<int>();
+        var heap = new SortedSet<(float w, float floor, int idx)>();
+        heap.Add((g.Floor[start], g.Floor[start], start)); seen.Add(start);
+        while (heap.Count > 0)
+        {
+            var top = heap.Min; heap.Remove(top);
+            if (top.w >= cap) return cap;
+            int idx = top.idx;
+            uint fl = g.Flags[idx];
+            if ((fl & WaterColumns.FlagValid) == 0) continue;
+            if ((fl & WaterColumns.FlagDrain) != 0) return top.w;
+            bool crest = idx != start && g.Floor[idx] >= top.w - 1e-4f;
+            int col = idx / L, i = col % n, j = col / n;
+            uint links = g.Links[idx];
+            for (int d = 0; d < 4; d++)
+            {
+                uint nl = (links >> (d * 8)) & 255u;
+                if (nl == 255u) continue;
+                int ni = i + (d == 0 ? 1 : d == 1 ? -1 : 0), nj = j + (d == 2 ? 1 : d == 3 ? -1 : 0);
+                if (ni < 0 || nj < 0 || ni >= n || nj >= n) continue;
+                if (_state[(nj / ts) * _tiles + ni / ts] != TileState.Built || !within(ni, nj)) continue;
+                int nb = (nj * n + ni) * L + (int)nl;
+                if ((g.Flags[nb] & WaterColumns.FlagValid) == 0 || seen.Contains(nb)) continue;
+                if (crest && g.Floor[nb] < g.Floor[idx] - 0.01f)
+                {
+                    // downhill past a crest: a spill only if the lower region drains or is clearly deeper than the lake
+                    // surface; a shallow pocket is part of our own lake, flood it at this level and carry on
+                    var pocket = new List<int>();
+                    if (PocketSpills(nb, top.w, seen, within, pocket)) return top.w;
+                    foreach (int pc in pocket) heap.Add((top.w, g.Floor[pc], pc));
+                    continue;
+                }
+                seen.Add(nb);
+                heap.Add((Mathf.Max(top.w, g.Floor[nb]), g.Floor[nb], nb));
+            }
+        }
+        return cap;
     }
 
     // ------------------------------------------------------------------ springs

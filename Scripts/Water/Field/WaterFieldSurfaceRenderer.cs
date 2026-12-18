@@ -130,6 +130,8 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
         _mat.SetInt("_I0", i0); _mat.SetInt("_J0", j0); _mat.SetInt("_W", side);
         _mat.SetFloat("_Cell", c); _mat.SetFloat("_WetDepth", WaterFieldCorners.WetDepth);
         _mat.SetVector("_Origin", g.Origin);
+        _mat.SetVector("_DrawSquare", new Vector4(g.Origin.x + (i0 + 0.5f * side) * c, g.Origin.z + (j0 + 0.5f * side) * c,
+                                                  0.5f * side * c, EdgeFadeWidth));
         SetLook();
 
         float y0 = g.Origin.y, y1 = g.ScanTop;
@@ -138,6 +140,14 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
         var rp = new RenderParams(_mat) { worldBounds = bounds, shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false };
         Graphics.RenderPrimitives(rp, MeshTopology.Triangles, side * side * L * 6, 1);
     }
+
+    public const float EdgeFadeWidth = 16f;
+
+    // CPU mirrors of the shader's alpha factors (WFCoverAlpha, WFEdgeFade).
+    static float Smooth(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3f - 2f * t); }
+    public static float CoverAlpha(float cover) => Smooth(0.35f, 0.65f, cover);
+    // dist = max(|dx|, |dz|) from the draw square's centre, half = its half side.
+    public static float EdgeFade(float dist, float half) => 1f - Smooth(half - EdgeFadeWidth, half, dist);
 
     void SetLook()
     {

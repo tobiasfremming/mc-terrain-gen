@@ -702,7 +702,7 @@ public class WaterLab : MonoBehaviour
         }
         if (h != null)
             foreach (var lk in h.lakes)   // the baked lakes start full, to their spill level
-                _water.QueueLake(new Vector3(lk.centre.x, lk.spill - 0.5f, lk.centre.y), lk.spill - 0.05f);
+                _water.QueueLake(new Vector3(lk.centre.x, lk.spill - 0.5f, lk.centre.y), lk.spill - 0.05f, Mathf.Max(lk.radii.x, lk.radii.y) * 1.5f + 8f);
         _label = $"Water field: {added} springs of {riverSpringRate} m3/s at the river heads   " +
                  $"[{nextWaterKey}/{prevWaterKey} lakes, {streamHeadKey} next spring, {waterfallFootKey} next fall]";
         Debug.Log($"[WaterLab] Water field: {added} springs at the baked rivers' natural heads ({failed} not placed); the old water is off.");

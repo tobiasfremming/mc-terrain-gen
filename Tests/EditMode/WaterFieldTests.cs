@@ -102,6 +102,50 @@ namespace TerrainGen.Tests
             protected override void OnValidate() { }
         }
 
+        // A round bowl (0.01 r^2, rim at y = 2) with a 3 m wide notch at y = 0.6 in the +x side that leads out into a
+        // channel dropping to y = -1 (the water leaves the bowl through it).
+        class NotchBowlField : DensityField
+        {
+            public Vector2 c = new Vector2(32f, 32f);
+            public float SurfaceY(float x, float z)
+            {
+                float dx = x - c.x, dz = z - c.y;
+                float y = Mathf.Min(0.01f * (dx * dx + dz * dz), 2f);
+                if (dx > 0f && Mathf.Abs(dz) < 1.5f && y > 0.6f) y = 0.6f;
+                if (dx > 13f && Mathf.Abs(dz) < 1.5f) y = Mathf.Max(-1f, 0.6f - 0.4f * (dx - 13f));
+                return y;
+            }
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // Ground at 2 with two pits side by side: A (x 10..22, floor 0) and B (x 24..36, floor -1), a ridge at 1.0 between.
+        class TwoPitField : DensityField
+        {
+            public static float SurfaceY(float x, float z)
+            {
+                if (z < 10f || z >= 22f) return 2f;
+                if (x >= 10f && x < 22f) return 0f;
+                if (x >= 22f && x < 24f) return 1f;
+                if (x >= 24f && x < 36f) return -1f;
+                return 2f;
+            }
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // Ground at 2; a flat basin (x, z in 10..30) at 0 with a 2 x 2 pothole 0.1 m deeper at x, z 18..20.
+        class PotholeField : DensityField
+        {
+            public static float SurfaceY(float x, float z)
+            {
+                if (x < 10f || x >= 30f || z < 10f || z >= 30f) return 2f;
+                return x >= 18f && x < 20f && z >= 18f && z < 20f ? -0.1f : 0f;
+            }
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
         static float[] Fill(WaterField w, Func<float, float, bool> inside, float depth)
         {
             var g = w.Grid; var d = new float[w.Sim.Count];
@@ -408,6 +452,125 @@ namespace TerrainGen.Tests
             Assert.AreEqual(144.0, added, 1.0);
         }
 
+        [Test, Category("GPU")]
+        public void FillBasin_LevelAboveSpill_ClampsToSpill()
+        {
+            var f = Field<NotchBowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            double added = w.FillBasin(new Vector3(32f, 0.2f, 32f), 1.0f, out float used);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            double expect = 0; int outside = 0; float maxSurface = float.NegativeInfinity;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float x = i + 0.5f, z = j + 0.5f, dx = x - 32f, dz = z - 32f;
+                    int idx = g.Index(i, j, 0);
+                    float dep = d[idx];
+                    if (dx * dx + dz * dz <= 8.5f * 8.5f) expect += Mathf.Max(0f, 0.58f - f.SurfaceY(x, z));
+                    else if (dep > 0.001f) outside++;
+                    if (dep > 0.001f) maxSurface = Mathf.Max(maxSurface, g.Floor[idx] + dep);
+                }
+            Debug.Log($"[WaterFieldTests] spill clamp: used {used:F3}, added {added:F2} m3, expected {expect:F2}, max surface {maxSurface:F3}, outside {outside}");
+            Assert.LessOrEqual(used, 0.6f);
+            Assert.LessOrEqual(maxSurface, 0.6f + 1e-3f, "the surface does not rise above the notch");
+            Assert.AreEqual(0, outside, "no cell outside the bowl is wet");
+            Assert.AreEqual(expect, added, 0.02 * expect, "the added volume is the bowl's volume at the spill");
+        }
+
+        [Test, Category("GPU")]
+        public void FillBasin_LevelBelowSpill_IsUnchanged()
+        {
+            var f = Field<NotchBowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            w.FillBasin(new Vector3(32f, 0.2f, 32f), 0.4f, out float used);
+            Assert.AreEqual(0.4f, used, 1e-6f);
+        }
+
+        [Test, Category("GPU")]
+        public void FillBasin_SpringPondFillsToRim_ThenOverflows()
+        {
+            var f = Field<PitField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 4f);
+            // a requested level far above the rim fills the pit to its rim (not the surrounding ground)
+            w.FillBasin(new Vector3(16f, -0.5f, 16f), 5f, out float used);
+            Assert.LessOrEqual(used, 0f, "capped at the rim");
+            w.AddSpring(new Vector3(16f, -0.5f, 16f), 0.5f);
+            w.SettleNow(60f);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int outside = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    if (!PitField.In(i + 0.5f, j + 0.5f) && d[g.Index(i, j, 0)] > 1e-4f) outside++;
+            Debug.Log($"[WaterFieldTests] spring pond overflow: wet cells outside the pit {outside}");
+            Assert.Greater(outside, 0, "the spring's water overflows the rim");
+        }
+
+        [Test, Category("GPU")]
+        public void FillBasin_SpillsIntoLowerPit_StopsAtOwnRim()
+        {
+            var f = Field<TwoPitField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            double added = w.FillBasin(new Vector3(16f, 0.2f, 16f), 2f, out float used);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int lowerWet = 0, upperFull = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float x = i + 0.5f, z = j + 0.5f, dep = d[g.Index(i, j, 0)];
+                    if (x >= 24f && x < 36f && z >= 10f && z < 22f && dep > 0.001f) lowerWet++;
+                    if (x >= 10f && x < 22f && z >= 10f && z < 22f && Mathf.Abs(dep - 0.98f) < 0.01f) upperFull++;
+                }
+            Debug.Log($"[WaterFieldTests] two pits: used {used:F3}, added {added:F2} m3, lower pit wet {lowerWet}, upper full {upperFull}");
+            Assert.AreEqual(0.98f, used, 0.005f);
+            Assert.AreEqual(0, lowerWet, "the lower pit stays dry");
+            Assert.AreEqual(144, upperFull);
+        }
+
+        [Test, Category("GPU")]
+        public void FillBasin_ShallowPothole_IsFilled()
+        {
+            var f = Field<PotholeField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            double added = w.FillBasin(new Vector3(12f, 0.2f, 12f), 1f, out float used);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int dry = 0, pothole = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float x = i + 0.5f, z = j + 0.5f, dep = d[g.Index(i, j, 0)];
+                    if (x >= 10f && x < 30f && z >= 10f && z < 30f)
+                    {
+                        if (dep < 0.9f) dry++;
+                        if (x >= 18f && x < 20f && z >= 18f && z < 20f && Mathf.Abs(dep - 1.1f) < 0.02f) pothole++;
+                    }
+                }
+            Debug.Log($"[WaterFieldTests] pothole: used {used:F3}, added {added:F1} m3, dry basin cells {dry}, pothole full {pothole}");
+            Assert.AreEqual(1f, used, 1e-6f, "the level is not capped by a shallow pothole");
+            Assert.AreEqual(0, dry);
+            Assert.AreEqual(4, pothole);
+        }
+
+        [Test, Category("GPU")]
+        public void FillBasin_StopsAtMaxRadius()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float R = 8f, level = 3f;
+            double added = w.FillBasin(new Vector3(32f, 0.2f, 32f), level, R);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int beyond = 0, wet = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float dx = i + 0.5f - 32f, dz = j + 0.5f - 32f, r = Mathf.Sqrt(dx * dx + dz * dz);
+                    if (d[g.Index(i, j, 0)] > 0f) { wet++; if (r > R + 0.75f) beyond++; }
+                }
+            Debug.Log($"[WaterFieldTests] max radius: added {added:F2} m3, wet {wet}, beyond {beyond}");
+            Assert.Greater(wet, 0);
+            Assert.AreEqual(0, beyond, "no wet cell farther than maxRadius");
+            Assert.LessOrEqual(added, Mathf.PI * R * R * level);
+        }
+
         // ------------------------------------------------------------------ Task 5: terrain edits
 
         // base field + physical edit cache, wired to the host the way the manager wires it (RegionModified, physics only)
@@ -702,6 +865,65 @@ namespace TerrainGen.Tests
             Assert.Greater(sunk, 10);
             Assert.Greater(shared, 10);
             Assert.AreEqual(0, bad);
+        }
+
+        // A pool (floor 0, x z in [20, 30)) behind a one-cell rim at 1.2 m; outside the rim the ground is 0.4.
+        class RimmedPoolField : DensityField
+        {
+            public static bool Pool(float x, float z) => x >= 20f && x < 30f && z >= 20f && z < 30f;
+            public static bool Rim(float x, float z) => x >= 19f && x < 31f && z >= 19f && z < 31f && !Pool(x, z);
+            public float SurfaceY(float x, float z) => Pool(x, z) ? 0f : Rim(x, z) ? 1.2f : 0.4f;
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // A dry corner never sinks more than Sink under its quad's lowest wet corner (no skirt over a drop outside a
+        // thin rim), and never rises above it.
+        [Test, Category("GPU")]
+        public void Corners_DryCornerNeverSkirts()
+        {
+            var f = Field<RimmedPoolField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 1.0f;
+            Assert.Greater(w.FillBasin(new Vector3(25f, 0.2f, 25f), level), 50.0);
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
+            var g = w.Grid;
+            using var corners = new WaterFieldCorners(cs);
+            corners.Run(w.Sim, g, 0, 0, g.N);
+            var c = corners.ReadNow();
+            int dry = 0, bad = 0, mixed = 0;
+            for (int q = 0; q < g.N * g.N * L; q++)
+            {
+                float wetMin = float.MaxValue;
+                for (int k = 0; k < 4; k++) if (c[q * 4 + k].depth > 0f) wetMin = Mathf.Min(wetMin, c[q * 4 + k].height);
+                if (wetMin == float.MaxValue) continue;
+                for (int k = 0; k < 4; k++)
+                {
+                    if (c[q * 4 + k].depth > 0f) continue;
+                    dry++;
+                    float h = c[q * 4 + k].height;
+                    if (h < wetMin - WaterFieldCorners.Sink - 1e-4f || h > wetMin + 1e-4f) bad++;
+                }
+                mixed++;
+            }
+            Debug.Log($"[WaterFieldTests] dry corners: {dry} in {mixed} quads with water, {bad} outside [wetMin - Sink, wetMin]");
+            Assert.Greater(dry, 20);
+            Assert.AreEqual(0, bad);
+        }
+
+        // The alpha factors beside the depth alpha: coverage (the plate ends halfway between wet and dry) and the draw-square edge.
+        [Test]
+        public void Surface_CoverAndEdgeFade()
+        {
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.CoverAlpha(1f), 1e-5f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.CoverAlpha(0f), 1e-5f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.CoverAlpha(0.3f), 1e-5f);
+            Assert.AreEqual(0.5f, WaterFieldSurfaceRenderer.CoverAlpha(0.5f), 1e-5f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.CoverAlpha(0.7f), 1e-5f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.EdgeFade(100f, 160f), 1e-5f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.EdgeFade(144f, 160f), 1e-5f);
+            Assert.AreEqual(0.5f, WaterFieldSurfaceRenderer.EdgeFade(152f, 160f), 1e-5f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.EdgeFade(160f, 160f), 1e-5f);
         }
 
         // ------------------------------------------------------------------ Phase 2 Task D: fall sheets

@@ -962,7 +962,7 @@ public class CaveLab : MonoBehaviour
     {
         if (_net == null || _water == null) return;
         foreach (var (q, _) in LakeJobs(_net, _sites, caveLake, searchCentre, searchRadius))
-            _water.QueueLake(q.seed, q.targetLevel - 0.05f);
+            _water.QueueLake(q.seed, q.targetLevel - 0.05f, q.boxSize * 0.5f);
     }
 
     // A site outside the window's inner part (64 m from its edge): the window moves there (springs re-added).
@@ -1001,7 +1001,7 @@ public class CaveLab : MonoBehaviour
             foreach (var e in ends) if ((e - h).sqrMagnitude < 4f) { fed = true; break; }
             if (!fed) heads.Add(h);
         }
-        foreach (var fa in falls) heads.Add(fa.top);
+        foreach (var fa in falls) if (fa.width > 0f) heads.Add(fa.top);   // terrace flows carry a default (empty) fall: no spring at the origin
         int added = 0, failed = 0;
         foreach (var h in heads)
         {

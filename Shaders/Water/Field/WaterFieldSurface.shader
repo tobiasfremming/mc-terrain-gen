@@ -3,7 +3,9 @@
 // (WaterFieldCorners.compute: mean surface of the linked wet cells around each grid vertex; dry corners sink under the
 // floor), so neighbouring quads share their corners: a smooth, continuous sheet, not tiles.
 //   shore     a dry corner sinks just under the terrain and the terrain cuts the water at the contact line; inside a
-//             quad the dry corner is first lowered to the quad's lowest wet corner, so the sheet never climbs a bank.
+//             quad the dry corner is clamped to [lowest wet corner - 5 cm, lowest wet corner] (CSCorners), so the sheet
+//             never climbs a bank nor skirts down to a low floor; alpha also fades by wet/dry coverage (the plate ends
+//             halfway between a wet and a dry cell) and over the last 16 m of the draw square.
 //             Alpha by depth (interpolated from the corners): 0 under 1 cm, 1 from 3 cm; times Water.shader's
 //             shoreline fade on the view ray's thickness (depth texture) for a soft contact line.
 //   look      Water.shader's, through its includes (WaterCommon.hlsl, WaterLight.hlsl): Beer-Lambert absorption over
@@ -64,6 +66,7 @@ Shader "MarchingCubes/Water/FieldSurface"
             float3 positionWS;
             float4 data;   // depth, sky, velocity xz
             float2 grad;   // surface dh/dx, dh/dz
+            float cover;   // 1 at a wet corner, 0 at a dry one (interpolated: wet/dry coverage of the quad)
         };
 
         // Vertex vid of the procedural grid: quad q = vid / 6 (local cell-layer), corners (0,1,2) (2,1,3).
@@ -88,17 +91,29 @@ Shader "MarchingCubes/Water/FieldSurface"
             }
             if (dMax <= _WetDepth) return o;   // nothing of this quad is drawn as water
             WFCorner me = cs[k];
-            float y = me.depth > 0.0 ? me.height : min(me.height, wetMin);
+            float y = me.height;   // dry corners were clamped to the quad's wet corners in CSCorners
             float2 xz = (float2(i + (k & 1u), j + (k >> 1)) * _Cell) + _Origin.xz;
             o.positionWS = float3(xz.x, y, xz.y);
             o.data = float4(me.depth, (flags & 4u) ? 1.0 : 0.0, WFUnpack(me.vel));
             o.grad = WFUnpack(me.grad);
+            o.cover = me.depth > 0.0 ? 1.0 : 0.0;
             o.live = true;
             return o;
         }
 
         // 0 under 1 cm of water, 1 from 3 cm.
         float WFDepthAlpha(float depth) { return saturate((depth - _WetDepth) / 0.02); }
+
+        // Alpha factors (one function each; Task 4's thin-water opacity multiplies in beside them).
+        // Wet/dry coverage: the plate ends softly halfway between a wet and a dry cell centre (mirror: WaterFieldSurfaceRenderer.CoverAlpha).
+        float WFCoverAlpha(float cover) { return smoothstep(0.35, 0.65, cover); }
+        // Draw-square edge: fades over the last 16 m (mirror: WaterFieldSurfaceRenderer.EdgeFade).
+        float4 _DrawSquare;   // centre xz, half side, fade width
+        float WFEdgeFade(float2 xz)
+        {
+            float d = max(abs(xz.x - _DrawSquare.x), abs(xz.y - _DrawSquare.y));
+            return 1.0 - smoothstep(_DrawSquare.z - _DrawSquare.w, _DrawSquare.z, d);
+        }
         ENDHLSL
 
         Pass
@@ -134,6 +149,7 @@ Shader "MarchingCubes/Water/FieldSurface"
                 float2 grad : TEXCOORD2;
                 float eyeDepth : TEXCOORD3;
                 float fogFactor : TEXCOORD4;
+                float cover : TEXCOORD5;
             };
 
             Varyings Vert(uint vid : SV_VertexID)
@@ -144,6 +160,7 @@ Shader "MarchingCubes/Water/FieldSurface"
                 o.positionWS = v.positionWS;
                 o.data = v.data;
                 o.grad = v.grad;
+                o.cover = v.cover;
                 o.positionCS = TransformWorldToHClip(v.positionWS);
                 o.eyeDepth = -TransformWorldToView(v.positionWS).z;
                 o.fogFactor = ComputeFogFactor(o.positionCS.z);
@@ -172,7 +189,7 @@ Shader "MarchingCubes/Water/FieldSurface"
             half4 Frag(Varyings i) : SV_Target
             {
                 float depth = i.data.x;
-                float wetA = WFDepthAlpha(depth);
+                float wetA = WFDepthAlpha(depth) * WFCoverAlpha(i.cover) * WFEdgeFade(i.positionWS.xz);
                 clip(wetA - 0.002);
                 float sky = i.data.y > 0.5 ? 1.0 : 0.0;
                 float2 vel = i.data.zw;

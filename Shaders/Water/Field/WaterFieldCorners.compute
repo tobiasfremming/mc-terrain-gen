@@ -7,6 +7,8 @@
 //            lowest wet one), clamped to their lowest ceiling: across a fall each side keeps its own level (the gap is
 //            the fall sheet's), and a cave layer never pokes through its roof.
 //   none wet: height = lowest floor around - _Sink, depth = -_Sink (sinks under the terrain: the contact line).
+//   dry corner of a quad that has a wet corner: height clamped to [lowest wet corner - _Sink, lowest wet corner], so the
+//            quad's dry half never skirts down to a low floor nor climbs a bank (the shader's coverage fade ends the plate).
 //   gradient = central difference over the 2 x 2 block (cells without a surface take the corner height): the normal.
 // Index: corner k (k = sx + 2 sz, 1 = the +x / +z side) of local cell-layer q is q * 4 + k.
 #pragma kernel CSCorners
@@ -71,6 +73,7 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
     bool aWet = WCWet(a);
     float aSurf = _Floor[a] + WCDepth(a);
 
+    Corner co[4];
     [unroll] for (uint k = 0; k < 4; k++)
     {
         uint dx = (k & 1u) ? 0u : 1u;     // +x corner: the x neighbour is +x
@@ -123,6 +126,14 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
         float2 g = 0.0;
         [unroll] for (int e = 0; e < 4; e++) g += side[e] * (use[e] ? surf[e] : o.height);
         o.grad = WCPack(n > 0.0 ? g / (2.0 * _Cell) : float2(0.0, 0.0));
-        _Corners[q * 4 + k] = o;
+        co[k] = o;
+    }
+    // the dry-corner rule: never more than _Sink below the quad's lowest wet corner, never above it
+    float wetMin = 1e30;
+    [unroll] for (uint w = 0; w < 4; w++) if (co[w].depth > 0.0) wetMin = min(wetMin, co[w].height);
+    [unroll] for (uint r2 = 0; r2 < 4; r2++)
+    {
+        if (wetMin < 1e29 && co[r2].depth <= 0.0) co[r2].height = clamp(co[r2].height, wetMin - _Sink, wetMin);
+        _Corners[q * 4 + r2] = co[r2];
     }
 }

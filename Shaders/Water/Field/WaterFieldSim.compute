@@ -153,11 +153,15 @@ float OutDir(uint id, uint dir, float floor0, float ceil0, float h, float s, flo
     float u = abs(q) / (_Cell * hf);
     q /= 1 + dt * _G * n2 * u / pow(abs(hf), 4.0 / 3.0);
     if (q <= 0) return 0;
-    // Fall lip: a big head drop to a lower surface, carrying water, and not itself fed by a fall from upstream
-    // (the cells down a fall's face are part of that fall, not new lips).
-    if (dh > _FallDrop && SurfaceOf(nb, dn) < s && q > 1e-5)
+    // Fall lip: a free overfall. The test is on the clamped surfaces (what is drawn), not on the head: a pressurised
+    // layer or a pond linked to a far lower floor has a huge head drop but no visible fall. Four conditions: the
+    // surface drops more than _FallDrop; the downstream water is below our bed (so a submerged step never fires);
+    // no pressure head here; and a shallow lip (<= half of _FallDrop: a deep cell draining into a hole is a sink,
+    // not a sheet). Not itself fed by a fall from upstream (the cells down a fall's face are part of that fall).
+    float sn = SurfaceOf(nb, dn);
+    if (q > 1e-5 && s - sn > _FallDrop && sn < floor0 - 0.1 && h - floor0 <= ceil0 - floor0 + 0.01 && h - floor0 <= 0.5 * _FallDrop)
     {
-        bool fed = back != WF_NONE && (_Floor[back] + _Depth[back]) - h > _FallDrop;
+        bool fed = back != WF_NONE && SurfaceOf(back, _Depth[back]) - s > _FallDrop;
         if (!fed) mask |= 1u << dir;
     }
     return q;

@@ -118,7 +118,110 @@ namespace TerrainGen.Tests
             protected override void OnValidate() { }
         }
 
+        // Ground at 0; a pond basin (x 8..40, z 8..56) whose floor is -3 for x < 24 and -6 beyond: a 3 m step under water.
+        class StepPondField : DensityField
+        {
+            public static bool In(float x, float z) => x >= 8f && x < 40f && z >= 8f && z < 56f;
+            public override float Sample(Vector3 p, float filterWidth) => (In(p.x, p.z) ? (p.x < 24f ? -3f : -6f) : 0f) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // Ground at 0; a basin (x 8..40, z 8..56) 2 m deep with a 1 m shaft to -30 at cell (24, 32).
+        class ShaftPondField : DensityField
+        {
+            public static bool Basin(float x, float z) => x >= 8f && x < 40f && z >= 8f && z < 56f;
+            public static bool Shaft(float x, float z) => x >= 24f && x < 25f && z >= 32f && z < 33f;
+            public override float Sample(Vector3 p, float filterWidth) => (Shaft(p.x, p.z) ? -30f : Basin(p.x, p.z) ? -2f : 0f) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // A shallow basin (x 8..40, floor -0.5) in ground at 0 that opens at x = 40 onto ground 4.5 m lower: a 4 m cliff.
+        class PondCliffField : DensityField
+        {
+            public static bool Basin(float x, float z) => x >= 8f && x < 40f && z >= 8f && z < 56f;
+            public override float Sample(Vector3 p, float filterWidth) => (p.x >= 40f ? -4.5f : Basin(p.x, p.z) ? -0.5f : 0f) - p.y;
+            protected override void OnValidate() { }
+        }
+
         // ------------------------------------------------------------------ tests
+
+        static int MaskedCells(uint[] mask) { int n = 0; foreach (uint m in mask) if (m != 0) n++; return n; }
+
+        [Test, Category("GPU")]
+        public void Lips_NoneOverSubmergedStep()
+        {
+            var f = Field<StepPondField>();
+            var g = Grid(f, 64, -10f, 5f);
+            var s = Sim(g);
+            s.Evaporation = 0f; s.ThinLoss = 0f;
+            var d0 = new float[s.Count];
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    if (StepPondField.In(i + 0.5f, j + 0.5f)) { int idx = g.Index(i, j, 0); d0[idx] = -0.5f - g.Floor[idx]; }
+            s.SetDepth(d0);
+            s.StepAllNow(1500);   // 30 s
+            Assert.AreEqual(0, MaskedCells(s.FallMask), "a submerged step is not a fall");
+        }
+
+        [Test, Category("GPU")]
+        public void Lips_NoneFromPressurisedTunnel()
+        {
+            var f = Field<PlaneField>();
+            f.height = 0f;
+            var g = Grid(f, 64, -5f, 10f);
+            int a = g.Index(30, 32, 0), b = g.Index(31, 32, 0);
+            g.Ceil[a] = g.Floor[a] + 2f;   // a sealed tunnel mouth 2 m high
+            g.Floor[b] = 1f;               // the hall floor it exits onto: 1 m of clamped drop only
+            var s = Sim(g);
+            s.Upload();
+            var d0 = new float[s.Count];
+            d0[a] = 10f;                   // pressure head: 8 m above the roof
+            s.SetDepth(d0);
+            s.StepAllNow(5);
+            Assert.AreEqual(0, MaskedCells(s.FallMask), "less than 1.5 m of clamped drop and a pressure head: no lip");
+        }
+
+        [Test, Category("GPU")]
+        public void Lips_NoneIntoSinkUnderDeepPond()
+        {
+            var f = Field<ShaftPondField>();
+            var g = Grid(f, 64, -35f, 5f);
+            var s = Sim(g);
+            s.Evaporation = 0f; s.ThinLoss = 0f;
+            var d0 = new float[s.Count];
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    if (ShaftPondField.Basin(i + 0.5f, j + 0.5f) && !ShaftPondField.Shaft(i + 0.5f, j + 0.5f)) { int idx = g.Index(i, j, 0); d0[idx] = -g.Floor[idx]; }
+            s.SetDepth(d0);
+            int shaft = g.Index(24, 32, 0);
+            Assert.AreEqual(-30f, g.Floor[shaft], 1e-3f);
+            s.StepAllNow(100);
+            var d = s.ReadDepthNow();
+            var mask = s.FallMask;
+            int bad = 0;
+            for (int idx = 0; idx < mask.Length; idx++) if (mask[idx] != 0 && d[idx] > 0.75f) bad++;
+            Assert.AreEqual(0, bad, "deep cells draining into the shaft are a sink, not a sheet");
+            Assert.Greater(d[shaft], 0.01f, "the shaft still takes water");
+        }
+
+        [Test, Category("GPU")]
+        public void Lips_PondOutletOverCliffStillFalls()
+        {
+            var f = Field<PondCliffField>();
+            var g = Grid(f, 64, -10f, 5f);
+            var s = Sim(g);
+            s.Evaporation = 0f; s.ThinLoss = 0f;
+            var d0 = new float[s.Count];
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    if (PondCliffField.Basin(i + 0.5f, j + 0.5f)) { int idx = g.Index(i, j, 0); d0[idx] = -g.Floor[idx]; }
+            s.SetDepth(d0);
+            s.StepAllNow(25);
+            var mask = s.FallMask;
+            int lips = 0;
+            for (int j = 0; j < g.N; j++) if ((mask[g.Index(39, j, 0)] & 1u) != 0) lips++;
+            Assert.Greater(lips, 10, "the pond's outlet over a 4 m cliff is a free overfall");
+        }
 
         // Records numbers only (no assertion on speed): GPU ms per substep with every tile awake, and CPU ms to build one tile.
         [Test, Category("Perf"), Explicit("records timings only")]
