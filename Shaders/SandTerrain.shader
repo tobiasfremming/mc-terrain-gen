@@ -173,7 +173,6 @@ Shader "MarchingCubes/Sand Terrain"
             #include "Biomes/BiomeDolomite.hlsl"
             #include "Biomes/BiomeMountain.hlsl"
             #include "Biomes/BiomeDesertMountain.hlsl"
-            #include "Biomes/BiomePebbleCanyon.hlsl"
             #include "Biomes/TerrainLayers.hlsl"
             #include "Biomes/TerrainClimate.hlsl"
             #include "Biomes/TerrainLighting.hlsl"
@@ -428,7 +427,9 @@ Shader "MarchingCubes/Sand Terrain"
 
                 // caves: the frost cracks' glow is lit ice (sky light through it): none underground (it lit whole halls
                 // under a frost surface blue)
-                half3 color = albedo * (lighting + ambient + MC_CaveLamps(i.positionWS, nDetail, i.positionCS)) + emissive * MC_CaveSkyV(i.vcol.g);
+                // + the caustic light field water reflects onto faces above and beside it (WaterCaustics.hlsl; 0 without)
+                half3 color = albedo * (lighting + ambient + MC_CaveLamps(i.positionWS, nDetail, i.positionCS)
+                                        + WaterReflectedCaustics(i.positionWS, n, i.positionCS)) + emissive * MC_CaveSkyV(i.vcol.g);
 
                 // grazing-angle sheen: quartz grains scatter toward the eye at
                 // low view angles (bright rims on lit crests)

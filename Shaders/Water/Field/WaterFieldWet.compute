@@ -2,15 +2,21 @@
 //   _WaterFieldWet   RGBA8: wetness = max(saturate(depth / _WetDepth), previous - _Decay)  (thin water darkens the ground,
 //                    and it dries slowly after the water has passed)
 //   _WaterFieldFloor RGBAHalf: the layer's floor relative to _OriginY (the terrain shader picks the layer nearest its pixel)
+//   _WaterFieldSurf  RGBAHalf: the layer's water surface relative to _OriginY where it holds over _WetDepth of water, else
+//                    -6e4 (the caustics: depth = surface - floor; WaterCaustics.hlsl)
+//   _WaterFieldFlow  RGBAHalf: (Sky layer ? 1 : -1) * (1 + speed m/s); 0 = no layer (the caustics' light and pace)
 #pragma kernel CSWet
 
 StructuredBuffer<float> _Floor;
 StructuredBuffer<float> _Ceil;
 StructuredBuffer<uint> _Flags;
 StructuredBuffer<float> _Depth;
+StructuredBuffer<float2> _Vel;
 Texture2D<float4> _Prev;
 RWTexture2D<float4> _Wet;
 RWTexture2D<float4> _FloorTex;
+RWTexture2D<float4> _SurfTex;
+RWTexture2D<float4> _FlowTex;
 uint _N, _L;
 float _WetDepth, _Decay, _OriginY;
 
@@ -22,6 +28,8 @@ void CSWet(uint3 tid : SV_DispatchThreadID)
     float4 prev = _Prev[tid.xy];
     float w[4] = { 0, 0, 0, 0 };
     float f[4] = { 6e4, 6e4, 6e4, 6e4 };
+    float s[4] = { -6e4, -6e4, -6e4, -6e4 };
+    float v[4] = { 0, 0, 0, 0 };
     [unroll] for (uint l = 0; l < 4; l++)
     {
         if (l >= _L) continue;
@@ -30,8 +38,12 @@ void CSWet(uint3 tid : SV_DispatchThreadID)
         float d = clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0));
         w[l] = saturate(d / _WetDepth);
         f[l] = _Floor[idx] - _OriginY;
+        if (d >= _WetDepth) s[l] = f[l] + d;
+        v[l] = ((_Flags[idx] & 4u) != 0 ? 1.0 : -1.0) * (1.0 + min(length(_Vel[idx]), 60.0));
     }
     float4 cur = float4(w[0], w[1], w[2], w[3]);
     _Wet[tid.xy] = max(cur, saturate(prev - _Decay));
     _FloorTex[tid.xy] = float4(f[0], f[1], f[2], f[3]);
+    _SurfTex[tid.xy] = float4(s[0], s[1], s[2], s[3]);
+    _FlowTex[tid.xy] = float4(v[0], v[1], v[2], v[3]);
 }

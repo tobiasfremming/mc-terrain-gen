@@ -25,6 +25,25 @@
 //   the sun     weaker as the sun drops (incidence on the water)
 //   distance    the flipbook's mips average to the mean intensity, so far caustics fade out instead of shimmering
 //   facing      floors catch more than walls
+//
+// The live water field (WaterFieldWetness, while _WaterFieldWetRect.z > 0) adds, per column and layer (1 texel per
+// column, a channel per layer, heights relative to _WaterFieldWetRect.w, all point-sampled):
+//   _WaterFieldFloor    each layer's floor (6e4 = no layer)
+//   _WaterFieldSurf     each layer's water surface where over 1 cm deep (-6e4 = none); depth = surface - floor
+//   _WaterFieldFlow     (Sky layer ? 1 : -1) * (1 + speed m/s), 0 = no layer
+//   _WaterFieldCaustics x reflected strength (0 = off), y height above the water by which they are gone (m), z the
+//                       horizontal distance fade (m, e-folding), w the reflected pattern's size (x the underwater tile)
+//   _WaterFieldCaustics2 x the flipbook frame at the fast-water rate, y the field water's underwater caustic strength
+// and with them two terms:
+//   underwater  WaterCausticTerm also takes the field water over the pixel's own column (open-sky layers only: no sun
+//               underground), the same response and pattern as a registered body
+//   reflected   WaterReflectedCaustics: light bouncing off the water surface onto rock ABOVE or BESIDE it (overhangs,
+//               cave ceilings, walls and banks). The water is looked for in the pixel's own column and the columns in
+//               front of its face (along the horizontal normal, 0.5 / 1.5 / 3 m); gated by depth (none under 0.3 m, full
+//               from 0.8 m), facing (none on faces pointing up), height above the surface and horizontal distance
+//               (WaterFieldReflectGate, mirrored in WaterFieldWetness.ReflectGate). Lit by the sun (its incidence, and
+//               the shadow at the water) on Sky layers, by the point lights (the lantern) on cave layers. ADDED light:
+//               callers add albedo * it to the lit colour.
 #ifndef MC_WATER_CAUSTICS_INCLUDED
 #define MC_WATER_CAUSTICS_INCLUDED
 
@@ -45,6 +64,10 @@ float4 _WaterFieldWetRect;   // the live water field's wetness window (WaterFiel
 TEXTURE2D(_WaterFieldWet);    // RGBA8, a channel per layer: how wet the ground is (1 = water over 1 cm, drying slowly)
 SAMPLER(sampler_WaterFieldWet);
 TEXTURE2D(_WaterFieldFloor);  // RGBAHalf: each layer's floor height relative to _WaterFieldWetRect.w
+TEXTURE2D(_WaterFieldSurf);   // RGBAHalf: each layer's water surface relative to _WaterFieldWetRect.w (-6e4 = under 1 cm)
+TEXTURE2D(_WaterFieldFlow);   // RGBAHalf: (Sky ? 1 : -1) * (1 + speed m/s); 0 = no layer
+float4 _WaterFieldCaustics;   // x reflected strength, y height fade (m), z distance fade (m), w pattern scale
+float4 _WaterFieldCaustics2;  // x fast-water frame, y underwater strength on field water
 TEXTURE2D_ARRAY(_WaterCausticTex);
 SAMPLER(sampler_WaterCausticTex);
 
@@ -92,6 +115,53 @@ float WaterCausticIntensity(float2 uv, float frame, float depthTiles, float lod)
     return lerp(i0, i1, w);
 }
 
+// The flipbook pattern at plane metres pm, `depth` m under the surface, layer 1 at mip lod1: two layers (warped,
+// red/blue split by `chroma` on layer 1) and the slow modulation. Mean ~0: the brightness change before the weights.
+float3 WaterCausticPattern(float2 pm, float depth, float lod1, float chroma)
+{
+    float scale = max(_WaterCausticParams.x, 0.01);
+    float lod2 = lod1 - 0.7049;   // layer 2's texels are 1.63x larger
+    float2 warp = float2(WaterCausticNoise(pm / 7.0 + _Time.y * 0.02, 1.0),
+                         WaterCausticNoise(pm / 7.0 - _Time.y * 0.017 + 17.3, 2.0)) * 0.8 - 0.4;   // tiles
+    float2 uv1 = pm / scale + warp;
+    const float cr = 0.79864, sr = 0.60181;   // 37 deg
+    float2 uv2 = float2(cr * pm.x - sr * pm.y, sr * pm.x + cr * pm.y) / (scale * 1.63) + float2(0.37, 0.71) - warp * 0.7;
+    float dT1 = depth / scale, dT2 = depth / (scale * 1.63);
+
+    float i2 = WaterCausticIntensity(uv2, _WaterCausticInfo.z, dT2, lod2);
+    float3 i1 = WaterCausticIntensity(uv1, _WaterCausticInfo.y, dT1, lod1);
+    if (chroma > 0.0)
+    {
+        // red and blue a little apart (on layer 1 only)
+        i1.r = WaterCausticIntensity(uv1 + float2(chroma, 0.5 * chroma), _WaterCausticInfo.y, dT1, lod1);
+        i1.b = WaterCausticIntensity(uv1 - float2(0.5 * chroma, chroma), _WaterCausticInfo.y, dT1, lod1);
+    }
+    float3 intensity = lerp(i1, i2.xxx, MC_CAUSTIC_LAYER2);   // each layer's mean is ~1
+    float slow = 0.6 + 0.7 * WaterCausticNoise(pm / 25.0 + float2(0.011, -0.008) * _Time.y, 5.0);
+    return (intensity - 1.0) * slow;
+}
+
+// The live field's water over posWS's own column: the weight (as a body's inside * response * strength) and the
+// depth under its surface. The layer: the pixel under its surface and at most 1.5 m under its floor (a cave floor
+// under a lake's column belongs to the cave), the shallowest such; open-sky layers only (no sun underground).
+float WaterFieldUnderwater(float3 posWS, float depthFade, out float depth)
+{
+    depth = 0.0;
+    if (_WaterFieldWetRect.z <= 0.0 || _WaterFieldCaustics2.y <= 0.0) return 0.0;
+    float2 uv = (posWS.xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
+    if (any(uv <= 0.0) || any(uv >= 1.0)) return 0.0;
+    float4 fl = SAMPLE_TEXTURE2D_LOD(_WaterFieldFloor, sampler_PointClamp, uv, 0);
+    float4 sf = SAMPLE_TEXTURE2D_LOD(_WaterFieldSurf, sampler_PointClamp, uv, 0);
+    float4 fv = SAMPLE_TEXTURE2D_LOD(_WaterFieldFlow, sampler_PointClamp, uv, 0);
+    float py = posWS.y - _WaterFieldWetRect.w;
+    float4 d = sf - py;
+    float4 ok = step(1e-4, d) * step(fl - 1.5, py) * step(1e-4, fv);
+    float4 dd = lerp(float4(1e5, 1e5, 1e5, 1e5), d, ok);
+    depth = min(min(dd.x, dd.y), min(dd.z, dd.w));
+    if (depth >= 1e4) { depth = 0.0; return 0.0; }
+    return smoothstep(0.0, 0.45, depth) * exp(-max(depth - 1.5, 0.0) / depthFade) * _WaterFieldCaustics2.y;
+}
+
 // The brightness change at posWS (geometric normal n), per channel: albedo *= 1 + term. 0 above every water body,
 // with no water and with no flipbook.
 float3 WaterCausticTerm(float3 posWS, float3 n)
@@ -100,7 +170,8 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
     float fw = max(length(ddx(posWS)), length(ddy(posWS)));
 
     int count = min((int)_WaterCount, MC_WATER_MAX_CAUSTIC_BODIES);
-    if (count <= 0 || _WaterCausticInfo2.z < 0.5) return 0.0;
+    if (_WaterCausticInfo2.z < 0.5) return 0.0;
+    if (count <= 0 && _WaterFieldWetRect.z <= 0.0) return 0.0;
 
     float best = 0.0, bestDepth = 0.0;
     int bestIndex = 0;
@@ -121,15 +192,31 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
         float wgt = inside * response * _WaterRadii[i].z;
         if (wgt > best) { best = wgt; bestIndex = i; bestDepth = depth; }
     }
+    // the body's plane, relative to its centre (on the 100 km planet absolute coordinates (~1e5) would lose the texel)
+    float3 upB = float3(0, 1, 0), rel = 0.0;
+    float chroma = 0.0;
+    if (best > 0.0)
+    {
+        upB = _WaterUps[bestIndex].xyz;
+        rel = posWS - _WaterCentres[bestIndex].xyz;
+        chroma = _WaterRadii[bestIndex].w;
+    }
+    float fieldDepth;
+    float fieldW = WaterFieldUnderwater(posWS, depthFade, fieldDepth);
+    if (fieldW > best)
+    {
+        // the field's water: flat, relative to the window's origin
+        best = fieldW; bestDepth = fieldDepth;
+        upB = float3(0, 1, 0);
+        rel = posWS - float3(_WaterFieldWetRect.x, _WaterFieldWetRect.w, _WaterFieldWetRect.y);
+        chroma = 0.0;
+    }
     if (best <= 0.0) return 0.0;
 
-    float3 upB = _WaterUps[bestIndex].xyz;
     float sun = saturate(dot(_MainLightPosition.xyz, upB) * 2.5);   // low sun: weak caustics
     if (sun <= 0.0) return 0.0;
     float3 tB, bB;
     WaterTangentFrame(upB, tB, bB);
-    // relative to the body centre: on the 100 km planet absolute coordinates (~1e5) would lose the texel
-    float3 rel = posWS - _WaterCentres[bestIndex].xyz;
     float2 pm = float2(dot(rel, tB), dot(rel, bB));   // plane metres
     float scale = max(_WaterCausticParams.x, 0.01);
 
@@ -137,28 +224,125 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
     float texel = scale / max(_WaterCausticInfo.w, 1.0);
     float lod1 = log2(max(fw / texel, 1e-4));
     if (lod1 > 7.0) return 0.0;   // a texel is far below a pixel: the mean
-    float lod2 = lod1 - 0.7049;   // layer 2's texels are 1.63x larger
 
-    float2 warp = float2(WaterCausticNoise(pm / 7.0 + _Time.y * 0.02, 1.0),
-                         WaterCausticNoise(pm / 7.0 - _Time.y * 0.017 + 17.3, 2.0)) * 0.8 - 0.4;   // tiles
-    float2 uv1 = pm / scale + warp;
-    const float cr = 0.79864, sr = 0.60181;   // 37 deg
-    float2 uv2 = float2(cr * pm.x - sr * pm.y, sr * pm.x + cr * pm.y) / (scale * 1.63) + float2(0.37, 0.71) - warp * 0.7;
-    float dT1 = bestDepth / scale, dT2 = bestDepth / (scale * 1.63);
-
-    float i2 = WaterCausticIntensity(uv2, _WaterCausticInfo.z, dT2, lod2);
-    float3 i1 = WaterCausticIntensity(uv1, _WaterCausticInfo.y, dT1, lod1);
-    float chroma = _WaterRadii[bestIndex].w;
-    if (chroma > 0.0)
-    {
-        // red and blue a little apart (on layer 1 only)
-        i1.r = WaterCausticIntensity(uv1 + float2(chroma, 0.5 * chroma), _WaterCausticInfo.y, dT1, lod1);
-        i1.b = WaterCausticIntensity(uv1 - float2(0.5 * chroma, chroma), _WaterCausticInfo.y, dT1, lod1);
-    }
-    float3 intensity = lerp(i1, i2.xxx, MC_CAUSTIC_LAYER2);   // each layer's mean is ~1
-    float slow = 0.6 + 0.7 * WaterCausticNoise(pm / 25.0 + float2(0.011, -0.008) * _Time.y, 5.0);
+    float3 pattern = WaterCausticPattern(pm, bestDepth, lod1, chroma);
     float facing = 0.35 + 0.65 * saturate(dot(n, upB));
-    return (intensity - 1.0) * (MC_CAUSTIC_CONTRAST * slow * best * sun * facing * _WaterCausticParams.z);
+    return pattern * (MC_CAUSTIC_CONTRAST * best * sun * facing * _WaterCausticParams.z);
+}
+
+// 0..1: how much of the water's reflected caustic light a surface receives: `depth` m of water, the surface `h` m above
+// the water surface and `dist` m horizontally from the water column, its normal's y `ny`. Mirrored on the CPU by
+// WaterFieldWetness.ReflectGate (keep the two identical): none under 0.3 m of water, full from 0.8 m; none on faces
+// pointing up (ny over 0.8), full from 0.3 down (walls, overhangs, ceilings); gone `heightFade` m above the surface;
+// e-folding over `distFade` m horizontally.
+float WaterFieldReflectGate(float depth, float h, float dist, float ny, float heightFade, float distFade)
+{
+    if (h <= 0.0) return 0.0;
+    float deep = smoothstep(0.3, 0.8, depth);
+    float facing = 1.0 - smoothstep(0.3, 0.8, ny);
+    float height = 1.0 - smoothstep(0.0, max(heightFade, 0.01), h);
+    float graze = exp(-dist / max(distFade, 0.01));
+    return deep * facing * height * graze;
+}
+
+// The caustic light the field water reflects onto posWS (geometric normal n, clip position for the light loop): rock
+// and terrain above it (overhangs, cave ceilings) and beside it (walls, banks). ADDED light: the caller adds
+// albedo * this to its lit colour. Exactly 0 without the field, with strength 0, without the flipbook, on faces
+// pointing up and away from deep water.
+half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
+{
+    // the pixel footprint first, outside any branch (derivatives)
+    float fw = max(length(ddx(posWS)), length(ddy(posWS)));
+    if (_WaterFieldWetRect.z <= 0.0 || _WaterFieldCaustics.x <= 0.0 || _WaterCausticInfo2.z < 0.5) return 0.0;
+    if (n.y >= 0.8) return 0.0;   // faces pointing up catch none (the gate's facing term is 0 there)
+
+    float py = posWS.y - _WaterFieldWetRect.w;
+    float lenH = length(n.xz);
+    float2 dir = lenH > 0.15 ? n.xz / lenH : float2(0.0, 0.0);
+    int steps = lenH > 0.15 ? 4 : 1;   // a face pointing down: only its own column
+
+    float best = 0.0, bestS = 0.0, bestH = 0.0;
+    float2 bestXZ = 0.0, bestUV = 0.0;
+    int bestCh = 0;
+    [loop] for (int k = 0; k < steps; k++)
+    {
+        float dk = k == 0 ? 0.0 : (k == 1 ? 0.5 : (k == 2 ? 1.5 : 3.0));
+        float2 xz = posWS.xz + dir * dk;
+        float2 uv = (xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
+        if (any(uv <= 0.0) || any(uv >= 1.0)) continue;
+        float4 fl = SAMPLE_TEXTURE2D_LOD(_WaterFieldFloor, sampler_PointClamp, uv, 0);
+        float4 sf = SAMPLE_TEXTURE2D_LOD(_WaterFieldSurf, sampler_PointClamp, uv, 0);
+        [unroll] for (int c = 0; c < 4; c++)
+        {
+            float s = sf[c];
+            // another layer's floor between the water and the pixel: rock in between (the pixel is in another cavity)
+            float4 above = lerp(float4(6e4, 6e4, 6e4, 6e4), fl, step(s + 0.05, fl));
+            float nextFloor = min(min(above.x, above.y), min(above.z, above.w));
+            if (py > nextFloor) continue;
+            float g = WaterFieldReflectGate(s - fl[c], py - s, dk, n.y, _WaterFieldCaustics.y, _WaterFieldCaustics.z);
+            if (g > best) { best = g; bestS = s; bestH = py - s; bestXZ = xz; bestUV = uv; bestCh = c; }
+        }
+    }
+    if (best <= 0.001) return 0.0;
+
+    float4 fvAll = SAMPLE_TEXTURE2D_LOD(_WaterFieldFlow, sampler_PointClamp, bestUV, 0);
+    float fv = dot(fvAll, float4(bestCh == 0, bestCh == 1, bestCh == 2, bestCh == 3));
+    float speed = max(abs(fv) - 1.0, 0.0);
+    float3 waterPos = float3(bestXZ.x, bestS + _WaterFieldWetRect.w, bestXZ.y);
+
+    // the light reaching the water, bounced towards the face (waves spread it: every face over the water gets some,
+    // the one facing the mirror ray most)
+    float3 light = 0.0;
+    float3 Rt = normalize(float3(-n.x * 0.8, 1.0, -n.z * 0.8));   // the light's travel up to the pixel: away from the water, into the face
+    if (fv > 0.0)
+    {
+        // the sun's shadow at the water: one hardware-compare tap, no soft filter (GetMainLight(coord) would inline all
+        // three soft-shadow qualities again; the caustics are soft anyway). Screen-space shadows: unshadowed.
+        float shadow = 1.0;
+    #if defined(_MAIN_LIGHT_SHADOWS) || defined(_MAIN_LIGHT_SHADOWS_CASCADE)
+        float4 sc = TransformWorldToShadowCoord(waterPos);
+        if (!(BEYOND_SHADOW_FAR(sc))) shadow = SAMPLE_TEXTURE2D_SHADOW(_MainLightShadowmapTexture, sampler_LinearClampCompare, sc.xyz);
+        shadow = lerp(1.0, shadow, GetMainLightShadowParams().x);   // the light's shadow strength
+    #endif
+        Light sun = GetMainLight();
+        float3 Rs = float3(-sun.direction.x, sun.direction.y, -sun.direction.z);   // the sun's mirror ray off still water
+        float receive = 0.4 + 0.6 * saturate(dot(-n, Rs));
+        light = sun.color * (shadow * saturate(sun.direction.y * 2.5) * receive);
+        Rt = normalize(Rt + float3(Rs.x, 0.0, Rs.z) * 0.5);
+    }
+    else
+    {
+#if defined(_ADDITIONAL_LIGHTS) || USE_CLUSTER_LIGHT_LOOP
+        InputData inputData = (InputData)0;
+        inputData.positionWS = posWS;
+        inputData.normalizedScreenSpaceUV = GetNormalizedScreenSpaceUV(positionCS);
+        uint lightCount = GetAdditionalLightsCount();
+        LIGHT_LOOP_BEGIN(lightCount)
+            Light l = GetAdditionalLight(lightIndex, waterPos);
+            float3 Rl = float3(-l.direction.x, l.direction.y, -l.direction.z);
+            float receive = 0.4 + 0.6 * saturate(dot(-n, Rl));
+            light += l.color * (l.distanceAttenuation * l.shadowAttenuation * saturate(l.direction.y) * receive);
+        LIGHT_LOOP_END
+#endif
+    }
+    if (dot(light, 1.0) <= 1e-5) return 0.0;
+
+    // the pattern on the water under the pixel: back along the light's travel to the water plane, relative to the
+    // window's origin (precision); larger and softer than underwater
+    float3 rel = posWS - float3(_WaterFieldWetRect.x, _WaterFieldWetRect.w, _WaterFieldWetRect.y);
+    float2 pm = rel.xz - Rt.xz * (bestH / max(Rt.y, 0.3));
+    float scale = max(_WaterCausticParams.x, 0.01) * max(_WaterFieldCaustics.w, 0.05);
+    float texel = scale / max(_WaterCausticInfo.w, 1.0);
+    float lod = log2(max(fw / texel, 1e-4)) + 1.0;
+    float2 warp = float2(WaterCausticNoise(pm / 9.0 + _Time.y * 0.03, 3.0),
+                         WaterCausticNoise(pm / 9.0 - _Time.y * 0.025 + 11.1, 4.0)) * 0.8 - 0.4;   // tiles
+    float2 uv = pm / scale + warp;
+    float frames = _WaterCausticInfo.x;   // the deeper baked depth's slices: softer filaments
+    float intensity = WaterCausticFrames(uv, _WaterCausticInfo.y, frames, lod);
+    float fast = saturate(speed / 2.0);   // faster on fast water: a crossfade to the same pattern at the fast rate
+    if (fast > 0.01) intensity = lerp(intensity, WaterCausticFrames(uv, _WaterFieldCaustics2.x, frames, lod), fast);
+    float slow = 0.6 + 0.7 * WaterCausticNoise(pm / 25.0 + float2(0.009, -0.007) * _Time.y, 6.0);
+    return (half3)(light * (intensity * slow * best * _WaterFieldCaustics.x));
 }
 
 // How wet the ground at posWS is (max with the live field's wetness texture while _WaterFieldWetRect.z > 0): 1 under any body's surface and in a band _WaterShoreParams.x above its level,

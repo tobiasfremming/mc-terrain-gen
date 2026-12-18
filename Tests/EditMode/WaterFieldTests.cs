@@ -594,6 +594,62 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0, px[wj * g.N + wi].r, "dry after 70 s");
         }
 
+        // ------------------------------------------------------------------ Task F: caustics from the field
+
+        // The wetness pass publishes each layer's surface (depth = surface - floor) and sky flag; the reflected caustics'
+        // gate (CPU mirror of WaterFieldReflectGate) lights rock above / beside deep water only, never faces pointing up.
+        [Test, Category("GPU")]
+        public void Caustics_OnlyOverDeepWater()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            var g = w.Grid;
+            w.wetnessShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(WaterField.WetnessPath);
+            int ai = 32, aj = 32, bi = 50, bj = 50, ci = 12, cj = 50;   // deep, shallow, dry
+            int a = g.Index(ai, aj, 0), b = g.Index(bi, bj, 0), c = g.Index(ci, cj, 0);
+            Assert.AreNotEqual(0u, g.Flags[a] & WaterColumns.FlagValid);
+            Assert.AreNotEqual(0u, g.Flags[b] & WaterColumns.FlagValid);
+            var d = w.Sim.ReadDepthNow();
+            d[a] = 1f; d[b] = 0.1f; d[c] = 0f;
+            w.Sim.UploadDepth(d, 0, 0, g.N - 1, g.N - 1);
+            w.UpdateWetnessNow(0.5f);
+            var surf = w.Wetness.ReadSurfNow();
+            var floor = w.Wetness.ReadFloorNow();
+            var flow = w.Wetness.ReadFlowNow();
+            int pa = aj * g.N + ai, pb = bj * g.N + bi, pc = cj * g.N + ci;
+            float depthA = surf[pa].r - floor[pa].r, depthB = surf[pb].r - floor[pb].r;
+            Assert.AreEqual(1f, depthA, 0.01f, "deep column: surface - floor");
+            Assert.AreEqual(0.1f, depthB, 0.01f, "shallow column: surface - floor");
+            Assert.Less(surf[pc].r, -1e4f, "dry column: no surface");
+            Assert.GreaterOrEqual(flow[pa].r, 1f, "open-sky layer: flow channel positive (sun-lit caustics)");
+
+            const float fade = 4f, reach = 2.5f;
+            float down = WaterFieldWetness.ReflectGate(depthA, 1f, 0f, -1f, fade, reach);
+            Assert.Greater(down, 0.1f, "rock 1 m over 1 m deep water, facing down");
+            Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthB, 1f, 0f, -1f, fade, reach), "0.1 m deep: no caustics");
+            Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthA, 1f, 0f, 1f, fade, reach), "a face pointing up: none");
+            float wall = WaterFieldWetness.ReflectGate(depthA, 1f, 1.5f, 0f, fade, reach);
+            Assert.That(wall, Is.GreaterThan(0f).And.LessThan(down), "a wall 1.5 m beside the water: some, less than over it");
+            Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthA, 4.5f, 0f, -1f, fade, reach), "gone 4 m above the surface");
+            Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthA, -0.5f, 0f, -1f, fade, reach), "under the surface: none");
+        }
+
+        // The shaders that include WaterCaustics.hlsl (and the water shaders) still compile.
+        [Test]
+        public void Caustics_ShadersCompile()
+        {
+            foreach (var path in new[]
+            {
+                "Assets/TerrainGen/Shaders/SandTerrain.shader", "Assets/TerrainGen/Shaders/Rocks/Rock.shader",
+                "Assets/TerrainGen/Shaders/Water/Water.shader", "Assets/TerrainGen/Shaders/Water/Field/WaterFieldSurface.shader",
+            })
+            {
+                var sh = AssetDatabase.LoadAssetAtPath<Shader>(path);
+                Assert.IsNotNull(sh, path);
+                Assert.IsFalse(ShaderUtil.ShaderHasError(sh), path + " has compile errors");
+            }
+        }
+
         [Test, Category("GPU")]
         public void Corners_ShoreSinksUnderFloor()
         {

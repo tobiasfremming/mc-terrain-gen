@@ -86,9 +86,15 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
 
     void OnDestroy()
     {
-        if (_surf != null) Destroy(_surf);
-        if (_curtain != null) Destroy(_curtain);
+        Kill(_surf);
+        Kill(_curtain);
     }
+    static void Kill(Object o)
+    {
+        if (o == null) return;
+        if (Application.isPlaying) Destroy(o); else DestroyImmediate(o);
+    }
+
 
     // After WaterField.Update has recorded this frame's steps.
     void LateUpdate()

@@ -28,7 +28,9 @@ float FbmN(float2 p, int octaves)
     float v = 0.0;
     float amp = 0.5;
     float freq = 1.0;
-    for (int k = 0; k < octaves; k++)
+    // [loop]: FXC fully unrolls this at every constant-octave call site and
+    // took ~12 min per terrain variant; as a real loop it takes ~2.5 min.
+    [loop] for (int k = 0; k < octaves; k++)
     {
         v += amp * VNoise(p * freq);
         freq *= 2.0;

@@ -56,10 +56,26 @@ public sealed class WaterField : MonoBehaviour
     public ComputeShader simShader, columnsShader;
     [Tooltip("Wet ground from the field (WaterFieldWet.compute); null = by path in the Editor. Off with groundWetness = false.")]
     public ComputeShader wetnessShader;
+    [Tooltip("Wet ground from the field. Also carries the caustics data (floor/surface heights): off disables caustics too.")]
     public bool groundWetness = true;
     [Tooltip("Seconds between wetness passes.")]
     public float wetnessInterval = 0.5f;
     public const string WetnessPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldWet.compute";
+    [Header("Caustics")]
+    [Tooltip("Strength of the caustic light the water reflects onto rock above and beside it (overhangs, cave ceilings, walls, banks). 0 = off.")]
+    public float reflectedCausticStrength = 0.15f;
+    [Tooltip("Metres above the water surface by which the reflected caustics are gone.")]
+    public float reflectedCausticHeight = 4f;
+    [Tooltip("Metres (e-folding) the reflected caustics fade over with horizontal distance from the water (walls and banks beside it).")]
+    public float reflectedCausticReach = 2.5f;
+    [Tooltip("Size of the reflected pattern, as a multiple of the underwater caustic tile (larger = softer).")]
+    public float reflectedCausticScale = 2f;
+    [Tooltip("Strength of the underwater caustics on the ground under field water (open-sky water only). 0 = off.")]
+    public float underwaterCausticStrength = 1f;
+    [Tooltip("How much faster the reflected pattern runs on fast water: 0.5 = 1.5x at 2 m/s and above.")]
+    public float causticFlowSpeedup = 0.5f;
+    [Tooltip("The caustic flipbook, used when no WaterSystem is in the scene (else WaterSystem's). Null = by path in the Editor.")]
+    public Texture2DArray causticTexture;
     [Tooltip("Optional: TerrainDensity.compute, for GPU tile builds. Without it every tile is built on the CPU.")]
     public ComputeShader densityShader;
     [Header("Sources")]
@@ -113,6 +129,12 @@ public sealed class WaterField : MonoBehaviour
     TileState[] _state;
     bool[] _isAwake;
     readonly List<int> _awake = new List<int>();
+    sealed class AwakeCmp : IComparer<int>
+    {
+        public WaterField F; public Vector3 Pos;
+        public int Compare(int a, int b) => F.TileDist2(a, Pos).CompareTo(F.TileDist2(b, Pos));
+    }
+    AwakeCmp _awakeCmp;
     readonly List<int> _woke = new List<int>();
     float[] _quiet;
     uint[] _border;
@@ -818,6 +840,16 @@ public sealed class WaterField : MonoBehaviour
 
     public WaterFieldWetness Wetness => _wetness;
 
+    // The caustic globals (Task F; WaterFieldWetness.PublishCaustics): every frame, the flipbook's clock runs on.
+    public void PublishCausticsNow()
+    {
+#if UNITY_EDITOR
+        if (causticTexture == null) causticTexture = UnityEditor.AssetDatabase.LoadAssetAtPath<Texture2DArray>(WaterSystem.CausticTexturePath);
+#endif
+        WaterFieldWetness.PublishCaustics(reflectedCausticStrength, reflectedCausticHeight, reflectedCausticReach,
+                                          reflectedCausticScale, underwaterCausticStrength, causticFlowSpeedup, causticTexture);
+    }
+
     public void Tick(float dt)
     {
         if (_sim == null) return;
@@ -857,6 +889,7 @@ public sealed class WaterField : MonoBehaviour
         Graphics.ExecuteCommandBuffer(_cb);
         _wetAcc += Mathf.Max(0f, dt);
         if (groundWetness && _wetAcc >= wetnessInterval) UpdateWetnessNow(_wetAcc);
+        if (_wetness != null) PublishCausticsNow();
 
         if (pass)
         {
@@ -890,7 +923,9 @@ public sealed class WaterField : MonoBehaviour
             _woke.Clear();
         }
         var vp = ViewerPos();
-        _awake.Sort((a, b) => TileDist2(a, vp).CompareTo(TileDist2(b, vp)));
+        _awakeCmp ??= new AwakeCmp { F = this };
+        _awakeCmp.Pos = vp;
+        _awake.Sort(_awakeCmp);
         Array.Clear(_scale, 0, _scale.Length);
         int near = budget ? Mathf.Max(1, maxAwakeTiles) : int.MaxValue, count = 0;
         for (int k = 0; k < _awake.Count; k++)

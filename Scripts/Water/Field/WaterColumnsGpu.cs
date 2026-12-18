@@ -98,22 +98,6 @@ public static class WaterColumnsGpu
         return true;
     }
 
-    // A conservative vertical scan band for a grid over this world: the surface's own height bounds (when the field
-    // reports them) down to the cave band's floor when caves are enabled. World-wide, not per tile; falls back to
-    // false (caller keeps the grid's own range) when the field gives no bounds.
-    public static bool ScanRange(DensityField field, CaveSettings caves, out float lo, out float hi, float margin = 4f)
-    {
-        lo = hi = 0f;
-        if (field == null || !field.TryGetHeightBounds(out float minH, out float maxH)) return false;
-        lo = minH - margin; hi = maxH + margin;
-        if (caves != null && caves.enabled)
-        {
-            var net = caves.Network(CaveFrame.Flat, field as ICaveGround);
-            if (net != null) lo = Mathf.Min(lo, net.BandLow - margin);
-        }
-        return true;
-    }
-
     // True if the physical or visual edit cache has a region overlapping the tile's world box. Uses the caches' own
     // coarse region occupancy (OverlapsBounds), so it is conservative at region granularity.
     public static bool ColumnsEdited(TerrainModificationSystem mods, WaterGrid g, int tileI, int tileJ)

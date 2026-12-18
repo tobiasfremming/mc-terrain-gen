@@ -65,9 +65,15 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
 
     void OnDestroy()
     {
-        if (_mat != null) Destroy(_mat);
-        if (_ownNormal != null) Destroy(_ownNormal);
+        Kill(_mat);
+        Kill(_ownNormal);
     }
+    static void Kill(Object o)
+    {
+        if (o == null) return;
+        if (Application.isPlaying) Destroy(o); else DestroyImmediate(o);
+    }
+
 
     void LateUpdate() => Draw();
 

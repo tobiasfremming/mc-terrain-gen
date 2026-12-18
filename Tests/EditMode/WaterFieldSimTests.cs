@@ -120,6 +120,28 @@ namespace TerrainGen.Tests
 
         // ------------------------------------------------------------------ tests
 
+        // Records numbers only (no assertion on speed): GPU ms per substep with every tile awake, and CPU ms to build one tile.
+        [Test, Category("Perf"), Explicit("records timings only")]
+        public void Perf_StepTime_And_TileBuild()
+        {
+            var f = Field<TiltedPlaneField>();
+            f.normal = new Vector3(0.03f, 1f, 0.01f).normalized;
+            foreach (int n in new[] { 192, 320, 448 })
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var g = Grid(f, n, -10f, 6f);
+                double buildMs = sw.Elapsed.TotalMilliseconds;
+                int tiles = (n / WaterFieldSim.TileSize) * (n / WaterFieldSim.TileSize);
+                var s = Sim(g);
+                s.AddSource(g.Index(n / 2, n / 2, 0), 0.2f);
+                s.StepAllNow(20); s.ReadDepthNow();   // warm up
+                sw.Restart();
+                s.StepAllNow(200); s.ReadDepthNow();   // the readback is the GPU fence
+                double ms = sw.Elapsed.TotalMilliseconds / 200.0;
+                Debug.Log($"[WaterFieldSimTests] perf: {tiles} tiles awake ({n}x{n} cells): {ms:F3} ms per substep (GPU, fenced); CPU build {buildMs:F0} ms = {buildMs / tiles:F1} ms per tile");
+            }
+        }
+
         [Test, Category("GPU")]
         public void ClosedPocket_SpringReachesBalance()
         {

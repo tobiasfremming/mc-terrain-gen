@@ -514,7 +514,9 @@ Shader "MarchingCubes/Rock"
                 ambient *= occ;
                 lighting *= lerp(1.0h, occ, 0.35h);
 
-                half3 color = max(col, 0.0h) * (1.0h - 0.35h * _Wetness) * (lighting + ambient + MC_CaveLamps(i.positionWS, n, i.positionCS));
+                // + the caustic light field water reflects onto rock above and beside it (WaterCaustics.hlsl; 0 without)
+                half3 color = max(col, 0.0h) * (1.0h - 0.35h * _Wetness) * (lighting + ambient + MC_CaveLamps(i.positionWS, n, i.positionCS)
+                                                                          + WaterReflectedCaustics(i.positionWS, n, i.positionCS));
                 if (_Wetness > 0.001h)
                 {
                     // wet sheen: a tight highlight from the sun and the lamps (the lantern)

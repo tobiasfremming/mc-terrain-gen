@@ -71,8 +71,6 @@ namespace TerrainGen.Tests
                 }
                 string ts = string.Join(", ", times.ConvertAll(x => x.ToString("F0")));
                 UnityEngine.Debug.Log($"[WaterColumnsGpuTests] BuildTile x5 ms: {ts}; last split: density submit {WaterColumnsGpu.LastDensityMs:F1}, extract+readback {WaterColumnsGpu.LastExtractMs:F1}, hardness+link {WaterColumnsGpu.LastTailMs:F1}; scan {bottom:F0}..{scanTop:F0} m");
-                WaterColumnsGpu.ScanRange(world, s, out float rLo, out float rHi);
-                UnityEngine.Debug.Log($"[WaterColumnsGpuTests] ScanRange(world): {rLo:F0}..{rHi:F0} m (world-wide, conservative)");
             }
 
             int cols = 64 * 64, sameCount = 0, intervals = 0, floorOk = 0, ceilOk = 0, bothOk = 0, withLayers = 0;

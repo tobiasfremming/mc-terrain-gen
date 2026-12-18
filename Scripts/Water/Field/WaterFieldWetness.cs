@@ -7,6 +7,12 @@ using UnityEngine;
 // to the window's origin y). Both are bound as globals with _WaterFieldWetRect = (origin x, origin z, size, origin y);
 // WaterWetness() in WaterCaustics.hlsl takes max(its own, the field's) while the rect's z > 0. Two wet textures ping-pong
 // (the kernel reads the previous one).
+//
+// Caustics (Task F): the same pass writes each layer's water surface (_WaterFieldSurf, RGBAHalf, relative to origin y,
+// -6e4 where under 1 cm) and its sky flag and speed (_WaterFieldFlow: (Sky ? 1 : -1) * (1 + m/s)). WaterCaustics.hlsl
+// reads them for the underwater caustics on field water and the caustics the water reflects onto rock above and beside
+// it (WaterReflectedCaustics). PublishCaustics (every frame, from WaterField.Tick) sets their tunables and, with no
+// WaterSystem in the scene, the caustic flipbook and the shore/caustic parameters WaterSystem would publish.
 public sealed class WaterFieldWetness : IDisposable
 {
     public const float WetDepth = 0.01f;
@@ -15,15 +21,49 @@ public sealed class WaterFieldWetness : IDisposable
     static readonly int WetId = Shader.PropertyToID("_WaterFieldWet");
     static readonly int FloorId = Shader.PropertyToID("_WaterFieldFloor");
     static readonly int RectId = Shader.PropertyToID("_WaterFieldWetRect");
+    static readonly int SurfId = Shader.PropertyToID("_WaterFieldSurf");
+    static readonly int FlowId = Shader.PropertyToID("_WaterFieldFlow");
+    static readonly int CausticsId = Shader.PropertyToID("_WaterFieldCaustics");
+    static readonly int Caustics2Id = Shader.PropertyToID("_WaterFieldCaustics2");
+    static readonly int CausticTexId = Shader.PropertyToID("_WaterCausticTex");
+    static readonly int CausticInfoId = Shader.PropertyToID("_WaterCausticInfo");
+    static readonly int CausticInfo2Id = Shader.PropertyToID("_WaterCausticInfo2");
+    static readonly int CausticParamsId = Shader.PropertyToID("_WaterCausticParams");
+    static readonly int ShoreParamsId = Shader.PropertyToID("_WaterShoreParams");
+
+    // The reflected caustics' gates (mirror of WaterFieldReflectGate in WaterCaustics.hlsl; keep the two identical):
+    // none under 0.3 m of water, full from 0.8 m; none on faces pointing up (normal y over 0.8), full from y 0.3 down.
+    public const float DeepMin = 0.3f, DeepFull = 0.8f;
+    public const float FacingFull = 0.3f, FacingNone = 0.8f;
+    static readonly float[] BakedDepths = WaterCausticsBake.Settings.Default.depths;   // the flipbook's layout (no per-frame allocation)
+    static readonly int WaterCountId = Shader.PropertyToID("_WaterCount");
 
     readonly ComputeShader _cs;
     readonly int _k;
-    RenderTexture _a, _b, _floor;
+    RenderTexture _a, _b, _floor, _surf, _flow;
     bool _flip;
     int _n;
 
     public RenderTexture Wet => _flip ? _b : _a;
     public RenderTexture Floor => _floor;
+    public RenderTexture Surf => _surf;
+    public RenderTexture Flow => _flow;
+
+    // Smoothstep as HLSL's.
+    static float Smooth(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3f - 2f * t); }
+
+    // 0..1: how much of the water's reflected caustic light a surface receives: `depth` m of water, the surface `h` m
+    // above the water surface and `dist` m horizontally from the water column, its normal's y `ny`. CPU mirror of
+    // WaterFieldReflectGate (WaterCaustics.hlsl).
+    public static float ReflectGate(float depth, float h, float dist, float ny, float heightFade, float distFade)
+    {
+        if (h <= 0f) return 0f;
+        float deep = Smooth(DeepMin, DeepFull, depth);
+        float facing = 1f - Smooth(FacingFull, FacingNone, ny);
+        float height = 1f - Smooth(0f, Mathf.Max(heightFade, 0.01f), h);
+        float graze = Mathf.Exp(-dist / Mathf.Max(distFade, 0.01f));
+        return deep * facing * height * graze;
+    }
 
     public WaterFieldWetness(ComputeShader cs)
     {
@@ -50,8 +90,12 @@ public sealed class WaterFieldWetness : IDisposable
             ReleaseTextures();
             _a = Make(n, RenderTextureFormat.ARGB32);
             _b = Make(n, RenderTextureFormat.ARGB32);
-            _floor = Make(n, RenderTextureFormat.ARGBHalf);
+            _floor = Make(n, RenderTextureFormat.ARGBFloat);
             _floor.filterMode = FilterMode.Point;
+            _surf = Make(n, RenderTextureFormat.ARGBFloat);
+            _surf.filterMode = FilterMode.Point;
+            _flow = Make(n, RenderTextureFormat.ARGBHalf);
+            _flow.filterMode = FilterMode.Point;
             _n = n; _flip = false;
             Clear(_a); Clear(_b);
         }
@@ -61,9 +105,12 @@ public sealed class WaterFieldWetness : IDisposable
         _cs.SetBuffer(_k, "_Ceil", sim.CeilBuffer);
         _cs.SetBuffer(_k, "_Flags", sim.FlagsBuffer);
         _cs.SetBuffer(_k, "_Depth", sim.DepthBuffer);
+        _cs.SetBuffer(_k, "_Vel", sim.VelocityBuffer);
         _cs.SetTexture(_k, "_Prev", prev);
         _cs.SetTexture(_k, "_Wet", next);
         _cs.SetTexture(_k, "_FloorTex", _floor);
+        _cs.SetTexture(_k, "_SurfTex", _surf);
+        _cs.SetTexture(_k, "_FlowTex", _flow);
         _cs.SetInt("_N", n); _cs.SetInt("_L", WaterColumns.Layers);
         _cs.SetFloat("_WetDepth", WetDepth);
         _cs.SetFloat("_Decay", Mathf.Max(0f, dt) / DrySeconds);
@@ -72,6 +119,8 @@ public sealed class WaterFieldWetness : IDisposable
         _flip = !_flip;
         Shader.SetGlobalTexture(WetId, next);
         Shader.SetGlobalTexture(FloorId, _floor);
+        Shader.SetGlobalTexture(SurfId, _surf);
+        Shader.SetGlobalTexture(FlowId, _flow);
         Shader.SetGlobalVector(RectId, new Vector4(g.Origin.x, g.Origin.z, n * g.Cell, g.Origin.y));
     }
 
@@ -85,6 +134,46 @@ public sealed class WaterFieldWetness : IDisposable
 
     // Tests: the current wet texture (channel = layer, 0..255).
     public Color32[] ReadWetNow() => Read(Wet, TextureFormat.RGBA32).GetPixels32();
+    // Tests: the surface / floor / flow textures (channel = layer; heights relative to the window's origin y).
+    public Color[] ReadSurfNow() => Read(_surf, TextureFormat.RGBAFloat).GetPixels();
+    public Color[] ReadFloorNow() => Read(_floor, TextureFormat.RGBAFloat).GetPixels();
+    public Color[] ReadFlowNow() => Read(_flow, TextureFormat.RGBAHalf).GetPixels();
+
+    // The caustics' globals, every frame (WaterField.Tick). `strength` the reflected caustics' (0 = off), `heightFade` m
+    // above the water by which they are gone, `distFade` m (e-folding) horizontally from the water, `scale` the pattern's
+    // size as a multiple of the underwater tile, `underwater` the field water's underwater caustic strength, `flowSpeedup`
+    // how much faster the pattern runs on fast water (0.5 = 1.5x at 2 m/s and above). `flipbook` is published (with
+    // WaterSystem's default parameters) only when no WaterSystem is enabled; else WaterSystem's own values stand.
+    public static void PublishCaustics(float strength, float heightFade, float distFade, float scale, float underwater,
+                                       float flowSpeedup, Texture2DArray flipbook)
+    {
+        var ws = WaterSystem.Instance;
+        bool own = ws == null || !ws.isActiveAndEnabled;
+        float speed = own ? 1f : ws.causticSpeed, loop = own ? 12f : ws.causticLoopSeconds;
+        var tex = own ? flipbook : ws.causticTexture;
+        int depths = BakedDepths.Length;
+        float frames = tex != null && tex.depth >= depths ? tex.depth / depths : 0f;
+        float loops = Time.timeSinceLevelLoad * speed / Mathf.Max(0.1f, loop);
+        float fast = Mathf.Repeat(loops * (1f + Mathf.Max(0f, flowSpeedup)), 1f) * frames;
+        if (own)
+        {
+            if (frames > 0f)
+            {
+                var d = BakedDepths;
+                float f1 = Mathf.Repeat(loops, 1f) * frames, f2 = Mathf.Repeat(loops * 0.77f + 0.33f, 1f) * frames;
+                Shader.SetGlobalTexture(CausticTexId, tex);
+                Shader.SetGlobalVector(CausticInfoId, new Vector4(frames, f1, f2, tex.width));
+                Shader.SetGlobalVector(CausticInfo2Id, new Vector4(d[0], d[1], 1f, 0f));
+            }
+            else Shader.SetGlobalVector(CausticInfo2Id, Vector4.zero);
+            // WaterSystem's defaults (causticScale, causticSpeed, causticStrength, causticDepthFade; wetBandHeight, wetDarkening)
+            Shader.SetGlobalVector(CausticParamsId, new Vector4(4.5f, 1f, 0.9f, 2.5f));
+            Shader.SetGlobalVector(ShoreParamsId, new Vector4(0.45f, 0.62f, 0f, 0f));
+            Shader.SetGlobalFloat(WaterCountId, 0f);
+        }
+        Shader.SetGlobalVector(CausticsId, new Vector4(Mathf.Max(0f, strength), Mathf.Max(0.01f, heightFade), Mathf.Max(0.01f, distFade), Mathf.Max(0.05f, scale)));
+        Shader.SetGlobalVector(Caustics2Id, new Vector4(fast, Mathf.Max(0f, underwater), 0f, 0f));
+    }
 
     static Texture2D Read(RenderTexture rt, TextureFormat f)
     {
@@ -99,13 +188,15 @@ public sealed class WaterFieldWetness : IDisposable
 
     void ReleaseTextures()
     {
-        foreach (var rt in new[] { _a, _b, _floor }) if (rt != null) { rt.Release(); UnityEngine.Object.DestroyImmediate(rt); }
-        _a = _b = _floor = null;
+        foreach (var rt in new[] { _a, _b, _floor, _surf, _flow }) if (rt != null) { rt.Release(); UnityEngine.Object.DestroyImmediate(rt); }
+        _a = _b = _floor = _surf = _flow = null;
     }
 
     public void Dispose()
     {
         ReleaseTextures();
         Shader.SetGlobalVector(RectId, Vector4.zero);   // the terrain shader's branch off
+        Shader.SetGlobalVector(CausticsId, Vector4.zero);
+        Shader.SetGlobalVector(Caustics2Id, Vector4.zero);
     }
 }
