@@ -34,6 +34,8 @@ public sealed class WaterFieldFalls : MonoBehaviour
         public int Dir => (int)(info & 255u);
         public uint LandFlags => (info >> 8) & 255u;
         public bool HitRock => (info & (1u << 16)) != 0;
+        // The lip falls into a hole in a pond (WaterFieldFalls.compute PondHole): a drain, no sheet.
+        public bool PondHole => (info & (1u << 17)) != 0;
     }
 
     public struct Lip
@@ -88,6 +90,10 @@ public sealed class WaterFieldFalls : MonoBehaviour
     public int SheetCount => _sheets.Count;
     public int Rebuilt { get; private set; }   // sheets built so far (tests: an unchanged lip is kept)
     public int LipCellCount => _cellCount;
+    // Lip cells of the last scan that fall into a hole in a pond (drains: no sheet), and the most seen in one scan.
+    public int PondHoleCells { get; private set; }
+    public int PondHoleCellsMax { get; private set; }
+    bool _pondHoleLogged;
 
     void OnDisable()
     {
@@ -150,7 +156,25 @@ public sealed class WaterFieldFalls : MonoBehaviour
         _bCount.GetData(c);
         _cellCount = (int)Math.Min(c[0], (uint)Capacity);
         if (_cellCount > 0) _bLips.GetData(_cells, 0, 0, _cellCount);
+        CountPondHoles(f.Grid);
         FindLips(_cells, _cellCount, f.Grid, minFlow, minDrop, _lips);
+    }
+
+    // Diagnostic (2026-12-19 stream-look diagnosis 1.4): how often a fall forms in a cell whose landing column is
+    // surrounded by lake. Logged once per component, the first time it happens; those cells draw no sheet.
+    void CountPondHoles(WaterGrid g)
+    {
+        int n = 0, first = -1;
+        for (int k = 0; k < _cellCount; k++) if (_cells[k].PondHole) { n++; if (first < 0) first = k; }
+        PondHoleCells = n;
+        PondHoleCellsMax = Math.Max(PondHoleCellsMax, n);
+        if (n == 0 || _pondHoleLogged || g == null) return;
+        _pondHoleLogged = true;
+        var lc = _cells[first];
+        int col = (int)lc.cell / WaterColumns.Layers;
+        var at = new Vector3(g.Origin.x + (col % g.N + 0.5f) * g.Cell, lc.surface, g.Origin.z + (col / g.N + 0.5f) * g.Cell);
+        Debug.Log($"[WaterFieldFalls] {n} of {_cellCount} lip cells fall into a hole in a pond (the landing column is surrounded by lake): " +
+                  $"treated as drains, no sheet. First at {at}, surface {lc.surface:F2} m, flow {lc.flow:F3} m3/s (logged once).");
     }
 
     // Builds / keeps / removes the sheets for the current Lips.
@@ -170,6 +194,7 @@ public sealed class WaterFieldFalls : MonoBehaviour
                 _cellCount = (int)Math.Min(_rCount.GetData<uint>()[0], (uint)Capacity);
                 var src = _rLips.GetData<LipCell>();
                 for (int k = 0; k < _cellCount; k++) _cells[k] = src[k];
+                CountPondHoles(f.Grid);
                 FindLips(_cells, _cellCount, f.Grid, minFlow, minDrop, _lips);
                 Apply();
             }
@@ -194,11 +219,22 @@ public sealed class WaterFieldFalls : MonoBehaviour
     }
 
     // Chains lip cells into lips: same direction, neighbours along the lip line (same line, adjacent along it), lip
-    // surfaces within 1.5 cells. Lips below minFlow or minDrop are left out.
-    public static void FindLips(LipCell[] cells, int count, WaterGrid g, float minFlow, float minDrop, List<Lip> dst)
+    // surfaces within 1.5 cells. Lips below minFlow or minDrop are left out, and so are cells that fall into a hole in
+    // a pond (PondHole: drains, not falls). Returns the number of those.
+    public static int FindLips(LipCell[] cells, int count, WaterGrid g, float minFlow, float minDrop, List<Lip> dst)
     {
         dst.Clear();
-        if (count <= 0 || g == null) return;
+        if (count <= 0 || g == null) return 0;
+        int holes = 0;
+        for (int r = 0; r < count; r++) if (cells[r].PondHole) holes++;
+        if (holes > 0)
+        {
+            var kept = new LipCell[count - holes];
+            int w = 0;
+            for (int r = 0; r < count; r++) if (!cells[r].PondHole) kept[w++] = cells[r];
+            cells = kept; count = w;
+            if (count == 0) return holes;
+        }
         int L = WaterColumns.Layers, n = g.N;
         float c = g.Cell, tol = 1.5f * c;
         var byKey = new Dictionary<long, List<int>>(count);
@@ -280,6 +316,7 @@ public sealed class WaterFieldFalls : MonoBehaviour
             if (lip.flow < minFlow || lip.drop < minDrop) continue;
             dst.Add(lip);
         }
+        return holes;
     }
 
     // Speed (m/s) of water leaving a lip carrying qm m^2/s at depth d (mirrors the compute's LipSpeed): at least

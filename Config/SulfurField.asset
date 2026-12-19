@@ -15,9 +15,9 @@ MonoBehaviour:
   isoLevel: 0
   seed: 3
   baseHeight: 0
-  hillAmp: 0
+  hillAmp: 3
   hillScale: 90
-  bumpAmp: 0
+  bumpAmp: 1.5
   bumpScale: 37
   plateauHeight: 0
   plateauScale: 260
@@ -26,15 +26,32 @@ MonoBehaviour:
   rockScale: 5
   regionScale: 600
   regionDetailScale: 220
-  regionThreshold: -1
+  regionThreshold: 0.33
   regionBand: 0.12
   rockLift: 0
   meshMinFeature: 0
-  clusterRockScale: 0.25
-  clusterSpacing: 40
-  clusterChance: 0
-  clusterRadiusMin: 4
-  clusterRadiusMax: 9
+  clusterRockScale: 0.4
+  clusterSpacing: 45
+  clusterChance: 0.55
+  clusterRadiusMin: 5
+  clusterRadiusMax: 10
+  springSpacing: 90
+  springChance: 0.5
+  geyserChance: 0.25
+  poolRadiusMin: 4
+  poolRadiusMax: 11
+  poolDepth: 2
+  poolRim: 0.5
+  craterHeight: 3
+  craterRadiusMin: 3
+  craterRadiusMax: 6
+  terraceChance: 0.35
+  terraceRadiusMin: 10
+  terraceRadiusMax: 20
+  terraceHeight: 2.5
+  organic: 0.22
+  fumaroleSpacing: 40
+  fumaroleChance: 0.4
   clusterLift: 0
   typeScale: 420
   normalDetail: 1

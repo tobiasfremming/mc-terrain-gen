@@ -69,7 +69,7 @@ Shader "MarchingCubes/Plant"
             #pragma fragment Frag
             #pragma multi_compile_instancing
             #pragma instancing_options procedural:FloraSetup
-            #pragma multi_compile_fog
+            #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "PlantColor.hlsl"
             #include "AntiAliasing.hlsl"
 

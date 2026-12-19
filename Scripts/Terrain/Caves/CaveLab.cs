@@ -348,12 +348,12 @@ public class CaveLab : MonoBehaviour
     // Standing point inside the node's carved air: from a few columns around the node, the first one that is air at
     // the node's height, marched down to the floor (first solid). Returns the player-centre position.
     // A dry rock in a Cavernic hall: the first column (rings round the lane under the abyss) whose first solid
-    // below the open band (0.85 units over the water) stands 0.5 m or more over the water, with head room.
+    // below his camera path (1 unit over the water, open all along the lane) stands 0.5 m or more over the water, with head room.
     public static bool FindCavernicStand(DensityField f, GreatCavern g, out Vector3 pos)
     {
         pos = default;
         Vector3 o = g.cavernicOrigin;
-        float top = o.y + 0.85f * g.cavernicScale;
+        float top = o.y + g.cavernicScale;
         float[] rings = { 0f, 15f, 30f, 50f, 75f, 105f, 140f };
         foreach (float r in rings)
             for (int k = 0; k < (r == 0f ? 1 : 16); k++)

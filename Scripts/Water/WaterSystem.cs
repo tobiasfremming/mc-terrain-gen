@@ -728,6 +728,10 @@ public class WaterSystem : MonoBehaviour
     void UpdateUnderwater(Camera cam)
     {
         int id = cam != null ? FindUnderwaterBody(cam.transform.position, NearPlaneHalfHeight(cam)) : -1;
+        // no body: the live water field's (WaterFieldUnderwater decided it earlier this frame; it publishes here, since
+        // this runs after it and would otherwise clear the globals)
+        var fu = id < 0 ? WaterFieldUnderwater.Active : null;
+        bool field = fu != null && fu.isActiveAndEnabled && fu.Current.active;
         if (id != _lastUnderwaterLogged)
         {
             // which body the camera is under (diagnosis: a flooded hall is one line in the log)
@@ -739,7 +743,8 @@ public class WaterSystem : MonoBehaviour
         // with swell, the fog's per-pixel waterline is the flat plane lifted by the swell at the camera's xz
         float lift = id >= 0 ? SwellOffset(id & kIndexMask, cam.transform.position) : 0f;
         PublishUnderwater(id, lift);
-        if (id >= 0 && cam != null)
+        if (field) fu.PublishNow();
+        if ((id >= 0 || field) && cam != null)
         {
             if (_underwater == null || _underwater.gameObject != cam.gameObject)
             {
@@ -760,6 +765,17 @@ public class WaterSystem : MonoBehaviour
         if (cam.orthographic) return Mathf.Sqrt(1f + cam.aspect * cam.aspect) * cam.orthographicSize;
         float h = n * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad);
         return Mathf.Sqrt(n * n + h * h * (1f + cam.aspect * cam.aspect));
+    }
+
+    // The underwater globals from raw values (the water field's path, WaterFieldUnderwater): plane = (up, level).
+    public static void PublishUnderwaterGlobals(bool active, Vector4 plane, Vector4 absorption, Vector4 scatter, Vector4 turbidity)
+    {
+        Shader.SetGlobalFloat(ID_UnderwaterActive, active ? 1f : 0f);
+        if (!active) return;
+        Shader.SetGlobalVector(ID_UnderwaterPlane, plane);
+        Shader.SetGlobalVector(ID_UnderwaterAbsorption, absorption);
+        Shader.SetGlobalVector(ID_UnderwaterScatter, scatter);
+        Shader.SetGlobalVector(ID_UnderwaterTurbidity, turbidity);
     }
 
     // Writes the underwater globals for body `id` (-1: inactive). Test hook as well as the per-frame path.

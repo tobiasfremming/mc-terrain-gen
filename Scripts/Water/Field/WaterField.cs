@@ -14,7 +14,10 @@ using UnityEngine.Rendering;
 // and the cave band, then builds tiles nearest-first: at most one GPU tile per frame on the main thread (unedited
 // tiles, WaterColumnsGpu), and BuildCpu on a dedicated worker thread for the rest (edited tiles, or no GPU world).
 // A tile that is not built yet is all-invalid columns, i.e. a wall; it wakes when it arrives. BuildAllNow finishes
-// every pending tile synchronously (tests, loading screens).
+// every pending tile synchronously (tests, loading screens). With columnsShader's CSLink, links are computed only on
+// the GPU (WaterColumnsMirror): a built tile's columns are uploaded, linked on the GPU (tile + 1 ring), and the tile is
+// in flight until the ordered async copy of its links lands in the CPU grid; then it counts as built and wakes.
+// Without the kernels, the tile is linked on the CPU and uploaded at once (WaterColumns.Link, the tests' oracle).
 //
 // Sleeping. Once per second of water time, CSTileActivity measures each awake tile (max |delta depth|, summed
 // volume change = gain, wet border mask) and the result is read back asynchronously. Two tiles are coupled when a cell
@@ -36,7 +39,7 @@ using UnityEngine.Rendering;
 // gather + async readback per frame). Volume/Drained/Lost/Sourced are cached per-tile sums refreshed once per second.
 public sealed class WaterField : MonoBehaviour
 {
-    public struct WaterSample { public bool valid; public float surface, depth; public Vector2 velocity; }
+    public struct WaterSample { public bool valid, sky; public float surface, depth; public Vector2 velocity; }
 
     [Header("Window")]
     public float windowSize = 512f, cellSize = 1f;
@@ -63,11 +66,11 @@ public sealed class WaterField : MonoBehaviour
     public const string WetnessPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldWet.compute";
     [Header("Caustics")]
     [Tooltip("Strength of the caustic light the water reflects onto rock above and beside it (overhangs, cave ceilings, walls, banks). 0 = off.")]
-    public float reflectedCausticStrength = 0.4f;
+    public float reflectedCausticStrength = 0.6f;
     [Tooltip("Metres above the water surface by which the reflected caustics are gone.")]
-    public float reflectedCausticHeight = 12f;
+    public float reflectedCausticHeight = 16f;
     [Tooltip("Metres (e-folding) the reflected caustics fade over with horizontal distance from the water (walls and banks beside it).")]
-    public float reflectedCausticReach = 4f;
+    public float reflectedCausticReach = 6f;
     [Tooltip("Water depth (m) under which no reflected caustics are cast (streams stay dark).")]
     public float causticDepthMin = WaterFieldWetness.DeepMin;
     [Tooltip("Water depth (m) from which the reflected caustics are at full weight (gour pools).")]
@@ -80,6 +83,8 @@ public sealed class WaterField : MonoBehaviour
     public float reflectedCausticScale = 2f;
     [Tooltip("Strength of the underwater caustics on the ground under field water (open-sky water only). 0 = off.")]
     public float underwaterCausticStrength = 1f;
+    [Tooltip("Metres (e-folding) over which the underwater caustics fade with depth, after full strength down to 2.5 m: 0.8 at 4 m, 0.5 at 6 m, 0.3 at 9 m with 6. The field water's own; WaterSystem's bodies keep their causticDepthFade.")]
+    public float underwaterCausticDepthFade = WaterFieldWetness.UnderwaterDepthFade;
     [Tooltip("How much faster the reflected pattern runs on fast water: 0.5 = 1.5x at 2 m/s and above.")]
     public float causticFlowSpeedup = 0.5f;
     [Tooltip("The caustic flipbook, used when no WaterSystem is in the scene (else WaterSystem's). Null = by path in the Editor.")]
@@ -125,6 +130,8 @@ public sealed class WaterField : MonoBehaviour
     WaterGrid _grid;
     WaterFieldSim _sim;
     WaterFieldWetness _wetness;
+    WaterColumnsMirror _mirror;            // null: the kernels are missing, links on the CPU
+    readonly List<int> _mirrorTags = new List<int>();
     float _wetAcc;
     CommandBuffer _cb;
     DensityField _field;
@@ -133,7 +140,7 @@ public sealed class WaterField : MonoBehaviour
     Vector3 _centre;
     int _tiles;
 
-    enum TileState : byte { Unbuilt, Built }
+    enum TileState : byte { Unbuilt, InFlight, Built }
     TileState[] _state;
     bool[] _isAwake;
     readonly List<int> _awake = new List<int>();
@@ -241,6 +248,11 @@ public sealed class WaterField : MonoBehaviour
         _grid = new WaterGrid(origin, n, cell, hi);
         _sim = new WaterFieldSim(simShader, _grid, uploadGrid: false) { Dt = 0.02f * cell };
         _cb = new CommandBuffer { name = "WaterField" };
+        if (columnsShader != null)
+        {
+            _mirror = new WaterColumnsMirror(columnsShader);
+            if (!_mirror.Available) { _mirror.Dispose(); _mirror = null; }
+        }
         _tiles = _sim.Tiles;
         int T = _sim.TileCount;
         _state = new TileState[T]; _isAwake = new bool[T]; _quiet = new float[T]; _border = new uint[T];
@@ -280,6 +292,7 @@ public sealed class WaterField : MonoBehaviour
         while (_cpuDone.TryDequeue(out _)) { }
         _gpuQueue.Clear(); _awake.Clear(); _woke.Clear(); _springs.Clear();
         _wetness?.Dispose(); _wetness = null; _wetAcc = 0f;
+        _mirror?.Dispose(); _mirror = null; _mirrorTags.Clear();
         _sim?.Dispose(); _sim = null;
         _sampler?.Dispose(); _sampler = null;
         _bAwake?.Release(); _bReset?.Release(); _bGather?.Release();
@@ -386,7 +399,24 @@ public sealed class WaterField : MonoBehaviour
             else { _cpuTodo.Enqueue(t); EnsureCpuWorker(); }
         }
         while (_cpuDone.TryDequeue(out int d)) Integrate(d, true);
+        if (_mirror != null)
+        {
+            bool any = false;
+            while (_mirror.TryApplyNext(_grid, out int t)) { any = true; if (t >= 0) FinishTile(t); }
+            if (any) _sim.MarkRainDirty();
+        }
         EnsureCpuWorker();
+    }
+
+    // Waits for every pending mirror copy, in order, and finishes the tiles they belong to.
+    void ApplyMirrorNow()
+    {
+        if (_mirror == null || _mirror.Pending == 0) return;
+        _mirrorTags.Clear();
+        _mirror.ApplyAllNow(_grid, _mirrorTags);
+        foreach (int t in _mirrorTags) if (t >= 0) FinishTile(t);
+        _mirrorTags.Clear();
+        _sim.MarkRainDirty();
     }
 
     // Finishes every pending tile now (blocking).
@@ -396,15 +426,35 @@ public sealed class WaterField : MonoBehaviour
         PumpBuilds(int.MaxValue);
         if (_cpuThread != null) { _cpuThread.Join(); _cpuThread = null; }
         while (_cpuDone.TryDequeue(out int d)) Integrate(d, true);
+        ApplyMirrorNow();
         PumpEdits(true);
     }
 
+    // A tile whose columns are in the CPU grid. GPU links: upload the tile only (never the ring, so a neighbour still in
+    // flight keeps its GPU state), link the tile + 1 ring on the GPU and request the ordered copy back; the tile is in
+    // flight until it lands (FinishTile). CPU links: relink tile + ring here (relink), upload it, and finish now.
     void Integrate(int t, bool relink)
     {
-        if (_state[t] == TileState.Built) return;
+        if (_state[t] != TileState.Unbuilt) return;
         int s = WaterColumnsGpu.TileSize, i0 = (t % _tiles) * s, j0 = (t / _tiles) * s;
+        if (_mirror != null)
+        {
+            _sim.Upload(i0, j0, i0 + s - 1, j0 + s - 1, links: false);
+            var grown = new RectInt(i0 - 1, j0 - 1, s + 2, s + 2);
+            _mirror.Link(_sim, grown);
+            _mirror.Request(_sim, null, grown, default, t);
+            _state[t] = TileState.InFlight;
+            return;
+        }
         if (relink) WaterColumns.Link(_grid, i0 - 1, j0 - 1, i0 + s, j0 + s);
         _sim.Upload(i0 - 1, j0 - 1, i0 + s, j0 + s);
+        FinishTile(t);
+    }
+
+    // The tile's data is on the GPU and in the CPU grid: it counts as built, its springs resolve, it and its neighbours wake.
+    void FinishTile(int t)
+    {
+        if (_state[t] == TileState.Built) return;
         _state[t] = TileState.Built;
         _pendingTiles--;
         ResolvePendingSprings(t);
@@ -516,6 +566,7 @@ public sealed class WaterField : MonoBehaviour
 
     void ApplyEdit(WaterGrid sc, RectInt r)
     {
+        ApplyMirrorNow();   // nothing may land on the CPU grid after the edit's own columns (normally none pending)
         var g = _grid; int L = WaterColumns.Layers, s = WaterColumnsGpu.TileSize;
         var old = _sim.ReadDepthRect(r);               // rect-local: ((j - r.y) * r.width + (i - r.x)) * L + l
         var nd = new float[old.Length];
@@ -555,8 +606,19 @@ public sealed class WaterField : MonoBehaviour
                 g.RawCounts[j * g.N + i] = sc.RawCounts[(j - r.y) * sc.N + (i - r.x)];
                 g.Manning[j * g.N + i] = sc.Manning[(j - r.y) * sc.N + (i - r.x)];
             }
-        WaterColumns.Link(g, r.x, r.y, r.xMax - 1, r.yMax - 1);
-        _sim.Upload(r.x, r.y, r.xMax - 1, r.yMax - 1);
+        if (_mirror != null)
+        {
+            // links on the GPU, copied back at once (blocking, but rect-sized; every tile is built by now)
+            _sim.Upload(r.x, r.y, r.xMax - 1, r.yMax - 1, links: false);
+            _mirror.Link(_sim, r);
+            _mirror.Request(_sim, null, r, default, -1);
+            ApplyMirrorNow();
+        }
+        else
+        {
+            WaterColumns.Link(g, r.x, r.y, r.xMax - 1, r.yMax - 1);
+            _sim.Upload(r.x, r.y, r.xMax - 1, r.yMax - 1);
+        }
         _sim.UploadDepthRect(nd, r);
         _editLost += lostDepth * g.Cell * g.Cell;
         // drop in-flight async results: a pre-edit activity snapshot must not put the woken tiles back to sleep
@@ -1083,7 +1145,8 @@ public sealed class WaterField : MonoBehaviour
 #endif
         WaterFieldWetness.PublishCaustics(reflectedCausticStrength, reflectedCausticHeight, reflectedCausticReach,
                                           reflectedCausticScale, underwaterCausticStrength, causticFlowSpeedup, causticTexture,
-                                          causticDepthMin, causticDepthFull, underwaterCausticRamp, caveUnderwaterCausticStrength, HasCaveLayers());
+                                          causticDepthMin, causticDepthFull, underwaterCausticRamp, caveUnderwaterCausticStrength, HasCaveLayers(),
+                                          underwaterCausticDepthFade);
     }
 
     // Any valid non-sky (cave) layer in the grid: gates the shaders' cave-underwater caustics. Rescanned once a second.
@@ -1321,7 +1384,17 @@ public sealed class WaterField : MonoBehaviour
         r.depth = Mathf.Min(v.x, _grid.Ceil[idx] - _grid.Floor[idx]);
         r.surface = _sim.SurfaceOf(idx, v.x);
         r.velocity = new Vector2(v.y, v.z);
+        r.sky = (_grid.Flags[idx] & WaterColumns.FlagSky) != 0;
         return r;
+    }
+
+    // Whether the last query readback covers p's column (false while the gather restarts after idle or after Begin:
+    // Sample's invalid answer then means "no data", not "dry").
+    public bool HasQueryData(Vector3 p)
+    {
+        if (_sim == null || !_gValid) return false;
+        int i = Mathf.FloorToInt((p.x - _grid.Origin.x) / _grid.Cell), j = Mathf.FloorToInt((p.z - _grid.Origin.z) / _grid.Cell);
+        return _gRect.Contains(new Vector2Int(i, j));
     }
 
     bool Under(Vector3 q) { var s = Sample(q); return s.valid && q.y <= s.surface; }

@@ -12,6 +12,9 @@ using UnityEngine;
 // Corner k of cell-layer q (q = local column * Layers + layer, local column = (j - j0) * side + (i - i0)) is entry
 // q * 4 + k, k = sx + 2 sz (sx, sz = 1 on the +x / +z side). Per corner: height, depth (average wet depth; -Sink when
 // sunk), velocity and surface gradient packed as two halves each.
+// Wet corners of flowing thin water carry the thin lift (ThinLift etc. below, set by WaterFieldSurfaceRenderer; mirror
+// WaterFieldSurfaceRenderer.ThinLift), added before the dry clamp. A second pass (CSShareDry) gives every dry grid vertex
+// one height across the drawn quads that share it - the minimum of their clamped heights - so the shore has no steps.
 public sealed class WaterFieldCorners : IDisposable
 {
     public const float WetDepth = 0.01f, Sink = 0.05f;
@@ -30,10 +33,13 @@ public sealed class WaterFieldCorners : IDisposable
     }
 
     public float FallDrop = 1.5f;
+    // The thin-water lift (the surface renderer's tunables; these defaults are its defaults).
+    public float ThinLift = 0.05f, ThinSpeedFull = 0.15f;
+    public float ThinSlopeLo = WaterFieldSurfaceRenderer.ThinSlopeLo, ThinSlopeHi = WaterFieldSurfaceRenderer.ThinSlopeHi;
 
     readonly ComputeShader _cs;
-    readonly int _k;
-    ComputeBuffer _buf;
+    readonly int _k, _kShare;
+    ComputeBuffer _buf, _raw;
     int _side;
 
     public ComputeBuffer Buffer => _buf;
@@ -43,6 +49,7 @@ public sealed class WaterFieldCorners : IDisposable
     {
         _cs = cs;
         _k = cs.FindKernel("CSCorners");
+        _kShare = cs.FindKernel("CSShareDry");
     }
 
     // Writes the corners of the square (immediate dispatch, before this frame's draws).
@@ -52,8 +59,9 @@ public sealed class WaterFieldCorners : IDisposable
         int count = side * side * L * 4;
         if (_buf == null || _buf.count != count)
         {
-            _buf?.Release();
+            _buf?.Release(); _raw?.Release();
             _buf = new ComputeBuffer(count, Marshal.SizeOf<Corner>());
+            _raw = new ComputeBuffer(count, Marshal.SizeOf<Corner>());
         }
         _side = side;
         _cs.SetBuffer(_k, "_Floor", sim.FloorBuffer);
@@ -62,14 +70,20 @@ public sealed class WaterFieldCorners : IDisposable
         _cs.SetBuffer(_k, "_Links", sim.LinksBuffer);
         _cs.SetBuffer(_k, "_Depth", sim.DepthBuffer);
         _cs.SetBuffer(_k, "_Vel", sim.VelocityBuffer);
-        _cs.SetBuffer(_k, "_Corners", _buf);
+        _cs.SetBuffer(_k, "_CornersRaw", _raw);
+        _cs.SetBuffer(_kShare, "_Links", sim.LinksBuffer);
+        _cs.SetBuffer(_kShare, "_CornersRaw", _raw);
+        _cs.SetBuffer(_kShare, "_Corners", _buf);
         _cs.SetInt("_N", g.N); _cs.SetInt("_L", L);
         _cs.SetInt("_I0", i0); _cs.SetInt("_J0", j0); _cs.SetInt("_W", side);
         _cs.SetFloat("_Cell", g.Cell);
         _cs.SetFloat("_WetDepth", WetDepth); _cs.SetFloat("_Sink", Sink); _cs.SetFloat("_FallDrop", FallDrop);
         _cs.SetFloat("_FullTol", FullTol); _cs.SetFloat("_RoofTol", RoofTol);
+        _cs.SetFloat("_ThinLift", ThinLift); _cs.SetFloat("_ThinSpeedFull", ThinSpeedFull);
+        _cs.SetFloat("_ThinSlopeLo", Mathf.Max(0f, ThinSlopeLo)); _cs.SetFloat("_ThinSlopeHi", Mathf.Max(ThinSlopeLo + 1e-4f, ThinSlopeHi));
         int cells = side * side * L;
         _cs.Dispatch(_k, (cells + 63) / 64, 1, 1);
+        _cs.Dispatch(_kShare, (cells + 63) / 64, 1, 1);
     }
 
     // Tests: the whole corner buffer.
@@ -82,7 +96,7 @@ public sealed class WaterFieldCorners : IDisposable
 
     public void Dispose()
     {
-        _buf?.Release();
-        _buf = null;
+        _buf?.Release(); _raw?.Release();
+        _buf = _raw = null;
     }
 }

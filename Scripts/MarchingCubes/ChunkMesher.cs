@@ -759,13 +759,18 @@ public static class ChunkMesher
     [ThreadStatic] static int[] t_flQueue;
 
     // Sets to air every solid sample (> 0, iso-adjusted) that is not connected,
-    // 26-way through solid samples, to a solid sample within `border` samples of
+    // 18-way through solid samples, to a solid sample within `border` samples of
     // the grid's edge (3 for the halo grid: lattice -1..1 and cells-1..cells+1,
     // everything a neighbour reads, halo normals included; 2 for the halo-less
     // collision grid).
     // Those pieces lie wholly inside the chunk: floating rock. Edge samples are
     // never written, so seams stay closed. Exact BFS (the GPU iterates to the
     // same fixed point).
+    // 18-way (face and edge neighbours, no body diagonals) because that is what
+    // the marching-cubes table joins: two solid samples meeting only across a
+    // cell's body diagonal are meshed as two separate closed pieces (case 190),
+    // so a chip touching rock only at a corner is a floater on screen and must
+    // be one here (docs/terrain-research/2026-12-19-floater-diagnosis.md 2.3).
     // The halo-grid pass as ChunkFloaterProbe replays it; true if anything was removed.
     public static bool RemoveFloatersOnGrid(float[] s, int cX, int cY, int cZ) => RemoveFloaters(s, cX, cY, cZ, 3);
 
@@ -804,6 +809,7 @@ public static class ChunkMesher
                     if (yy < 0 || yy >= cY) continue;
                     for (int dx = -1; dx <= 1; dx++)
                     {
+                        if (dx != 0 && dy != 0 && dz != 0) continue;   // body diagonal: not joined by the mesh
                         int xx = x + dx;
                         if (xx < 0 || xx >= cX) continue;
                         int j = (zz * cY + yy) * cX + xx;

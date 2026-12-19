@@ -858,4 +858,25 @@ public class TerrainGpuMesher : IDisposable
         _transVertInfo?.Dispose(); _transVertInfo = null;
         _transVertData?.Dispose(); _transVertData = null;
     }
+
+    // Runs CSFloaters alone on one halo grid ((cells + 3)^3 samples, x fastest, as ChunkMesher's halo grid) and
+    // writes the result back into `grid`: what the kernel leaves of the same grid ChunkMesher.RemoveFloatersOnGrid
+    // is given. False if the kernel is missing or the chunk is over the kernel's 32 cells. For tests.
+    internal static bool RunFloatersForTest(ComputeShader shader, float[] grid, int cells, float isoLevel)
+    {
+        int h = cells + 3, n = h * h * h;
+        if (shader == null || grid == null || grid.Length < n || cells > 32 || !shader.HasKernel("CSFloaters")) return false;
+        int k = shader.FindKernel("CSFloaters");
+        using var density = new ComputeBuffer(n, sizeof(float));
+        using var desc = new ComputeBuffer(1, Marshal.SizeOf<MeshChunkDesc>());
+        density.SetData(grid, 0, 0, n);
+        desc.SetData(new[] { new MeshChunkDesc { step = 1f, isoLevel = isoLevel, densityBase = 0 } });
+        shader.SetInt("_Cells", cells);
+        shader.SetInt("_ChunkCount", 1);
+        shader.SetBuffer(k, "_Desc", desc);
+        shader.SetBuffer(k, "_Density", density);
+        shader.Dispatch(k, 1, 1, 1);
+        density.GetData(grid, 0, 0, n);
+        return true;
+    }
 }

@@ -118,8 +118,8 @@ namespace TerrainGen.Tests
             string[][] forward =
             {
                 new string[0],
-                new[] { "_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT", "FOG_EXP2", "_SCREEN_SPACE_OCCLUSION" },
-                new[] { "_MAIN_LIGHT_SHADOWS_SCREEN", "FOG_LINEAR" },
+                new[] { "_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT", "_SCREEN_SPACE_OCCLUSION" },
+                new[] { "_MAIN_LIGHT_SHADOWS_SCREEN" },
                 new[] { "_MAIN_LIGHT_SHADOWS" },
             };
             var passes = new Dictionary<string, string[][]>

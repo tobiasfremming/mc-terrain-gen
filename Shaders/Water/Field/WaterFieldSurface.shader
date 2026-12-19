@@ -15,8 +15,18 @@
 //             corners), two phases half a cycle apart cross-faded, the phase offset by noise so no global pulse.
 //             Roughness rises with speed; foam / whitewater from the Froude number Fr = |v| / sqrt(g d): calm below
 //             0.5, rapids above 1.
+//   standing  every flow term (the thin-stream lift, film, minimum path and bed darkening; the advection, normal
+//             strength, roughness, glint and whitewater) uses the velocity times WFFlowing: a sloped surface AND moving
+//             water. Standing water (a lake, a pool, its through-flow jet) has a flat surface, so it never takes the
+//             stream look; only the calm drift (_FlowSpeed) moves its normals (2026-12-19 stream-look diagnosis 1.1-1.2).
 //   caves     layers without the Sky flag get no sky, probe, sun or glint: only WaterPointLights (the lantern) and a
 //             dim ambient (_CaveAmbient).
+//   from below Cull Off; the quads wind clockwise seen from BELOW (corner 0 -> 1 -> 2 is +x then +z: the front face is the
+//             underside), so a front face whose normal points away from the camera is the surface seen from under the
+//             water: Water.shader's FragBelow - normal flipped, the Snell window (the scene above, refracted, inside
+//             48.6 deg; Fresnel from inside) and total internal reflection (the water's in-scattered colour, a faint
+//             glow near the critical angle) outside it. The water between the camera and the surface is the underwater
+//             fog's (WaterUnderwater, fed by WaterFieldUnderwater) when it is active, else absorbed here.
 // The DepthNormals pass is the project rule (DepthNormalsOut.hlsl); the shader is transparent, so URP's opaque
 // DepthNormals prepass never draws it: the water does not occlude SSAO or the depth texture.
 Shader "MarchingCubes/Water/FieldSurface"
@@ -39,6 +49,7 @@ Shader "MarchingCubes/Water/FieldSurface"
         _DetailSlopeRms ("RMS slope of the detail normal per unit strength", Range(0, 0.5)) = 0.075
         _Foam ("Whitewater strength", Range(0, 1)) = 0.9
         _CaveAmbient ("Cave ambient (no sky)", Range(0, 0.2)) = 0.02
+        _TirEdgeGlow ("TIR edge glow (from below)", Range(0, 1)) = 0.25
         _LanternScatter ("Point-light scatter colour", Color) = (0.04, 0.16, 0.18, 1)
         _WaterDetailNormal ("Detail normal (RGB = n*0.5+0.5, linear)", 2D) = "bump" {}
     }
@@ -58,9 +69,17 @@ Shader "MarchingCubes/Water/FieldSurface"
         float _Cell, _WetDepth;
         float3 _Origin;
 
-        float _ThinLift, _ThinMinPath, _ThinBed, _ThinSpeedFull;   // thin-water look (tunables on WaterFieldSurfaceRenderer)
+        float _ThinMinPath, _ThinBed, _ThinSpeedFull;   // thin-water look (tunables on WaterFieldSurfaceRenderer; the lift is the corner pass's)
+        float _ThinSlopeLo, _ThinSlopeHi;                          // the surface slope over which water counts as flowing
 
         float2 WFUnpack(uint u) { return float2(f16tof32(u & 0xffffu), f16tof32(u >> 16)); }
+
+        // "Flowing": a sloped surface AND moving water, 0..1 (mirror: WaterFieldSurfaceRenderer.ThinFlow). Standing water
+        // (lakes, pools, the through-flow jet across them) has |grad| ~ 0, so it gets none of the stream look.
+        float WFFlowing(float2 grad, float speed)
+        {
+            return smoothstep(_ThinSlopeLo, max(_ThinSlopeHi, _ThinSlopeLo + 1e-4), length(grad)) * saturate(speed / max(_ThinSpeedFull, 1e-4));
+        }
 
         struct WFVertex
         {
@@ -71,13 +90,15 @@ Shader "MarchingCubes/Water/FieldSurface"
             float cover;   // 1 at a wet corner, 0 at a dry one (interpolated: wet/dry coverage of the quad)
         };
 
-        // Vertex vid of the procedural grid: quad q = vid / 6 (local cell-layer), corners (0,1,2) (2,1,3).
+        // Vertex vid of the procedural grid: quad q = vid / 6 (local cell-layer). The quad's diagonal is chosen per quad:
+        // corners (0,1,2) (2,1,3), or (0,1,3) (0,3,2) when the wet corners lie on the 0-3 diagonal, so a stream running
+        // along x = z keeps a continuous edge instead of cutting off two corner triangles (same winding both ways).
         WFVertex WFBuild(uint vid)
         {
             WFVertex o = (WFVertex)0;
             uint q = vid / 6;
-            static const uint CORNER[6] = { 0, 1, 2, 2, 1, 3 };
-            uint k = CORNER[vid % 6];
+            static const uint CORNER_A[6] = { 0, 1, 2, 2, 1, 3 };
+            static const uint CORNER_B[6] = { 0, 1, 3, 0, 3, 2 };
             uint c = q / _L, l = q % _L;
             uint i = _I0 + c % _W, j = _J0 + c / _W;
             if (i >= _N || j >= _N) return o;
@@ -85,20 +106,17 @@ Shader "MarchingCubes/Water/FieldSurface"
             uint flags = _Flags[id];
             if ((flags & 1u) == 0) return o;
             WFCorner cs[4] = { _Corners[q * 4], _Corners[q * 4 + 1], _Corners[q * 4 + 2], _Corners[q * 4 + 3] };
-            float wetMin = 1e30, dMax = -1e30;
-            [unroll] for (int m = 0; m < 4; m++)
-            {
-                dMax = max(dMax, cs[m].depth);
-                if (cs[m].depth > 0.0) wetMin = min(wetMin, cs[m].height);
-            }
+            float dMax = -1e30;
+            [unroll] for (int m = 0; m < 4; m++) dMax = max(dMax, cs[m].depth);
             if (dMax <= _WetDepth) return o;   // nothing of this quad is drawn as water
+            float w03 = (cs[0].depth > 0.0 ? 1.0 : 0.0) + (cs[3].depth > 0.0 ? 1.0 : 0.0);
+            float w12 = (cs[1].depth > 0.0 ? 1.0 : 0.0) + (cs[2].depth > 0.0 ? 1.0 : 0.0);
+            uint k = w03 > w12 ? CORNER_B[vid % 6] : CORNER_A[vid % 6];
             WFCorner me = cs[k];
-            float y = me.height;   // dry corners were clamped to the quad's wet corners in CSCorners
+            // the corner pass did it all: the thin lift (flowing thin water, before the clamp), the dry clamp, and one
+            // shared height per dry vertex (CSShareDry)
+            float y = me.height;
             float2 g = WFUnpack(me.grad);
-            // thin-water lift (mirror: WaterFieldSurfaceRenderer.ThinLift): wet corners only, so the shore clamp still holds
-            if (me.depth > 0.0)
-                y += max(_ThinLift, min(0.06 * length(g), 0.10)) * (1.0 - smoothstep(0.10, 0.30, me.depth))
-                     * saturate(length(WFUnpack(me.vel)) / max(_ThinSpeedFull, 1e-4));   // flowing water only: still lake rims keep the soft fade
             float2 xz = (float2(i + (k & 1u), j + (k >> 1)) * _Cell) + _Origin.xz;
             o.positionWS = float3(xz.x, y, xz.y);
             o.data = float4(me.depth, (flags & 4u) ? 1.0 : 0.0, WFUnpack(me.vel));
@@ -120,8 +138,9 @@ Shader "MarchingCubes/Water/FieldSurface"
         // Alpha factors (one function each; Task 4's thin-water opacity multiplies in beside them).
         // Wet/dry coverage: the plate ends softly halfway between a wet and a dry cell centre (mirror: WaterFieldSurfaceRenderer.CoverAlpha).
         float WFCoverAlpha(float cover) { return smoothstep(0.35, 0.65, cover); }
-        // Draw-square edge: fades over the last 16 m (mirror: WaterFieldSurfaceRenderer.EdgeFade).
-        float4 _DrawSquare;   // centre xz, half side, fade width
+        // Draw-square edge: fades over the last 16 m (mirror: WaterFieldSurfaceRenderer.EdgeFade), centred on the camera
+        // (not on the cell grid: the band would jump a cell as the camera crosses one).
+        float4 _DrawSquare;   // centre xz (the camera), half side (one cell inside the drawn square), fade width
         float WFEdgeFade(float2 xz)
         {
             float d = max(abs(xz.x - _DrawSquare.x), abs(xz.y - _DrawSquare.y));
@@ -140,7 +159,7 @@ Shader "MarchingCubes/Water/FieldSurface"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment Frag
-            #pragma multi_compile_fog
+            #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #pragma multi_compile _ _ADDITIONAL_LIGHTS
             #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
@@ -151,7 +170,8 @@ Shader "MarchingCubes/Water/FieldSurface"
 
             float4 _Absorption, _ScatterColor, _Turbidity, _ShallowTint, _LanternScatter;
             float _NormalStrength, _NormalTiling, _FlowSpeed, _FlowCycle, _ReflectionStrength, _RefractionStrength;
-            float _ShoreFade, _BaseRoughness, _SpeedRoughness, _DetailSlopeRms, _Foam, _CaveAmbient;
+            float _ShoreFade, _BaseRoughness, _SpeedRoughness, _DetailSlopeRms, _Foam, _CaveAmbient, _TirEdgeGlow;
+            float _UnderwaterActive;   // global (WaterSystem / WaterFieldUnderwater): 1 while the camera is under water, its fog absorbs the path
             TEXTURE2D(_WaterDetailNormal);
 
             struct Varyings
@@ -199,13 +219,49 @@ Shader "MarchingCubes/Water/FieldSurface"
                 return normalize(lerp(n1, n0, w0));
             }
 
-            half4 Frag(Varyings i) : SV_Target
+            // The surface seen from below (Water.shader FragBelow). nUp / Nup: the upward geometric and detail normals.
+            half4 FragBelow(Varyings i, float3 nUp, float3 Nup, float3 t, float3 b, float sky, float wetA)
+            {
+                float3 N = -Nup;
+                float3 toCam = _WorldSpaceCameraPos - i.positionWS;
+                float viewDist = length(toCam);
+                float3 V = toCam / max(viewDist, 1e-4);
+                float cosI = saturate(dot(V, N));
+                float F = WaterFresnelFromBelow(cosI);
+
+                // inside the Snell window: the scene above, bent by the normal (not where the offset lands in front)
+                float2 suv = GetNormalizedScreenSpaceUV(i.positionCS);
+                float2 ruv = suv + float2(dot(Nup, t), dot(Nup, b)) * _RefractionStrength;
+                if (LinearEyeDepth(SampleSceneDepth(ruv), _ZBufferParams) < i.eyeDepth) ruv = suv;
+                float3 above = SampleSceneColor(ruv);
+
+                // outside it: total internal reflection mirrors the water body, i.e. its in-scattered colour (the colour
+                // the underwater fog converges to), a little brighter near the critical angle (cos 0.661 = 48.6 deg)
+                float3 share = _Turbidity.w / max(_Absorption.rgb + _Turbidity.w, 1e-4);
+                float3 scatterCol = lerp(_ScatterColor.rgb, _Turbidity.rgb, share);
+                float3 inWater = scatterCol * (sky > 0.5 ? WaterInscatterLight(nUp) : _CaveAmbient.xxx);
+                float edge = saturate(1.0 - abs(cosI - 0.6614) / 0.12);
+                float3 tir = inWater * (1.0 + _TirEdgeGlow * edge * edge);
+                float3 col = lerp(above, tir, F);
+
+                // the water between the camera and the surface: the fog quad does it when active
+                if (_UnderwaterActive < 0.5)
+                {
+                    float3 T = WaterTransmittance(WaterExtinction(_Absorption.rgb, _Turbidity), viewDist);
+                    col = col * T + inWater * (1.0 - T);
+                }
+                return half4(col, wetA);
+            }
+
+            half4 Frag(Varyings i, FRONT_FACE_TYPE face : FRONT_FACE_SEMANTIC) : SV_Target
             {
                 float depth = i.data.x;
                 float wetA = WFDepthAlpha(depth) * WFCoverAlpha(i.cover) * WFEdgeFade(i.positionWS.xz);
                 clip(wetA - 0.002);
                 float sky = i.data.y > 0.5 ? 1.0 : 0.0;
-                float2 vel = i.data.zw;
+                // the flow look only where the water flows (a sloped surface): standing water keeps the calm drift
+                float flowing = WFFlowing(i.grad, length(i.data.zw));
+                float2 vel = i.data.zw * flowing;
                 float speed = length(vel);
 
                 float3 nGeo = normalize(float3(-i.grad.x, 1.0, -i.grad.y));
@@ -218,6 +274,10 @@ Shader "MarchingCubes/Water/FieldSurface"
                 float strength = _NormalStrength * (1.0 + 0.6 * saturate(speed / 2.0));
                 float foamNoise;
                 float3 N = FlowNormal(xz, vel, strength * keepD, nGeo, t, b, foamNoise);
+                // from below: the front face (the underside), with the camera on the normal's far side (the guard keeps
+                // the surface's own look if the winding were ever flipped)
+                if (IS_FRONT_VFACE(face, true, false) && dot(_WorldSpaceCameraPos - i.positionWS, nGeo) < 0.0)
+                    return FragBelow(i, nGeo, N, t, b, sky, wetA);
                 float sigmaLost2 = (_DetailSlopeRms * strength) * (_DetailSlopeRms * strength) * (1.0 - keepD * keepD);
                 float alpha0 = _BaseRoughness * _BaseRoughness;
                 float rough = sqrt(sqrt(alpha0 * alpha0 + 2.0 * sigmaLost2));
@@ -233,7 +293,7 @@ Shader "MarchingCubes/Water/FieldSurface"
                 float2 suv = GetNormalizedScreenSpaceUV(i.positionCS);
                 float sceneEye = LinearEyeDepth(SampleSceneDepth(suv), _ZBufferParams);
                 float path0 = max(sceneEye - i.eyeDepth, 0.0) * rayPerEye;
-                float thinA = WFThinAlpha(depth) * saturate(speed / max(_ThinSpeedFull, 1e-4));   // streams only (mirror: ThinFlow)
+                float thinA = WFThinAlpha(depth) * flowing;   // streams only (mirror: ThinAlpha / ThinFlow)
                 float shore = max(WaterShore(path0 * cosView, _ShoreFade), thinA);
 
                 // refraction: offset by the normal, scaled down in thin water; rejected if it lands in front

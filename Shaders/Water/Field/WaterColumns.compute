@@ -4,7 +4,15 @@
 // writes when each column is its own 1 x _Count x 1 request. Includes nothing from the density HLSL.
 // Streams the column: the last four kept open-air intervals live in a small ring (the topmost four are the ones
 // that are kept), intervals thinner than _MinGap are dropped before they are counted, exactly as Extract does.
+//
+// CSLink mirrors WaterColumns.Link over a column rect of the sim's own buffers (_Floor/_Ceil/_Flags -> _Links), bit
+// for bit: the same comparisons in the same order, `precise` so fxc does not reassociate them. CSPackMirror packs a
+// rect of the sim's column data into _Mirror for the async CPU mirror (WaterColumnsMirror): 18 uints per column,
+// floor[4], ceil[4], flags[4], links[4] (floats as asuint), manning, raw count. The sim buffers are RW so CSExtract can
+// later write them in place (perf Task 7).
 #pragma kernel CSExtract
+#pragma kernel CSLink
+#pragma kernel CSPackMirror
 
 StructuredBuffer<float> _Density;
 RWStructuredBuffer<float> _OutFloor;
@@ -85,4 +93,83 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
         }
         _OutFlags[o] = f; _OutFloor[o] = fo; _OutCeil[o] = co;
     }
+}
+
+// ---------------------------------------------------------------- links and the CPU mirror
+
+RWStructuredBuffer<float> _Floor;     // (j*_GridN + i)*4 + l, the sim's buffers
+RWStructuredBuffer<float> _Ceil;
+RWStructuredBuffer<uint> _Flags;
+RWStructuredBuffer<uint> _Links;
+RWStructuredBuffer<float> _Manning;   // j*_GridN + i
+RWStructuredBuffer<int> _Raw;         // j*_GridN + i; read only when _HasRaw
+RWStructuredBuffer<uint> _Mirror;     // ((j - _RJ0)*_RW + (i - _RI0))*18
+uint _RI0, _RJ0, _RW, _RH;            // the rect, clamped to the grid by the caller
+uint _HasRaw;
+float _StepUp;
+
+static const uint WF_MIRROR_STRIDE = 18u;
+
+[numthreads(8, 8, 1)]
+void CSLink(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= _RW || tid.y >= _RH) return;
+    int n = (int)_GridN;
+    int i = (int)(_RI0 + tid.x), j = (int)(_RJ0 + tid.y);
+    const float NEG_INF = asfloat(0xff800000u), POS_INF = asfloat(0x7f800000u);
+    [loop]
+    for (int l = 0; l < 4; l++)
+    {
+        uint idx = (uint)((j * n + i) * 4 + l);
+        uint packed = 0xffffffffu;
+        if ((_Flags[idx] & WF_VALID) != 0u)
+        {
+            float b = _Floor[idx], c = _Ceil[idx];
+            [unroll]
+            for (int d = 0; d < 4; d++)
+            {
+                int ni = i + (d == 0 ? 1 : d == 1 ? -1 : 0), nj = j + (d == 2 ? 1 : d == 3 ? -1 : 0);
+                uint best = 255u;
+                if (ni >= 0 && nj >= 0 && ni < n && nj < n)
+                {
+                    float bestBelow = NEG_INF, lowest = POS_INF;
+                    int below = -1, low = -1;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        uint nidx = (uint)((nj * n + ni) * 4 + k);
+                        if ((_Flags[nidx] & WF_VALID) == 0u) continue;
+                        float nb = _Floor[nidx], nc = _Ceil[nidx];
+                        precise float overlap = min(c, nc) - max(b, nb);
+                        if (overlap < _MinGap) continue;
+                        precise float reach = b + _StepUp;
+                        if (nb <= reach && nb > bestBelow) { bestBelow = nb; below = k; }
+                        if (nb < lowest) { lowest = nb; low = k; }
+                    }
+                    best = below >= 0 ? (uint)below : (low >= 0 ? (uint)low : 255u);
+                }
+                packed &= ~(255u << (d * 8));
+                packed |= best << (d * 8);
+            }
+        }
+        _Links[idx] = packed;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void CSPackMirror(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= _RW || tid.y >= _RH) return;
+    uint gc = (_RJ0 + tid.y) * _GridN + _RI0 + tid.x;
+    uint o = (tid.y * _RW + tid.x) * WF_MIRROR_STRIDE;
+    [unroll]
+    for (uint l = 0; l < 4u; l++)
+    {
+        uint k = gc * 4u + l;
+        _Mirror[o + l] = asuint(_Floor[k]);
+        _Mirror[o + 4u + l] = asuint(_Ceil[k]);
+        _Mirror[o + 8u + l] = _Flags[k];
+        _Mirror[o + 12u + l] = _Links[k];
+    }
+    _Mirror[o + 16u] = asuint(_Manning[gc]);
+    _Mirror[o + 17u] = _HasRaw != 0u ? asuint(_Raw[gc]) : 0u;
 }

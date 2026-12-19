@@ -21,6 +21,9 @@ float MC_CavFd(float fwU, float lam)
 
 float MC_CavMod(float x, float m) { return x - m * floor(x / m); }
 
+#define MC_CAV_GYR_ABS_MEAN 0.7546   // E|gyroid|: where a faded abs() octave goes
+#define MC_CAV_MIN_FEATURE 1.0      // floor (m) on the band-limit width: CavernicMath.MinFeature
+
 float MC_CavLeon(float x, float y, float z, float fwU)
 {
     const float tau = 6.2831853;
@@ -33,12 +36,10 @@ float MC_CavLeon(float x, float y, float z, float fwU)
     float shape = sqrt(rx * rx + ry * ry + rz * rz) - g / 1.5;
     shape = max(dist, abs(shape) - 0.1);
     dist = max(dist, -abs(shape) * 0.5);
-    float h = qy + 1.0;
-    float lw = MC_CavSs(0.7, 1.3, h) * (1.0 - MC_CavSs(1.8, 2.2, h));
     float n = 0.0;
     a = 0.5;
     [unroll] for (int i1 = 0; i1 < 3; i1++) { n += MC_CavGyr(5.0 * x / a, 1.5 * y / a, 5.0 * z / a) * a * MC_CavFd(fwU, tau * a / 5.0); a *= 0.5; }
-    dist += abs(n) * 0.2 * lw;
+    dist += abs(n) * 0.2;
     n = 0.0;
     a = 0.5;
     [unroll] for (int i2 = 0; i2 < 3; i2++) { n += MC_CavGyr(10.0 * x / a, 2.0 * y / a, 10.0 * z / a) * a * MC_CavFd(fwU, tau * a / 10.0); a *= 0.5; }
@@ -47,13 +48,13 @@ float MC_CavLeon(float x, float y, float z, float fwU)
     float px = 3.0 * x, py = 10.0 * (y + cos(z * 2.0) * 0.05), pz = 3.0 * z;
     float r = 0.0;
     a = 0.5;
-    [unroll] for (int i3 = 0; i3 < 3; i3++) { py += r * 0.5; r += abs(MC_CavGyr(px / a, py / a, pz / a) * a) * MC_CavFd(fwU, tau * a / 10.0); a *= 0.5; }
+    [unroll] for (int i3 = 0; i3 < 3; i3++) { py += r * 0.5; float f = MC_CavFd(fwU, tau * a / 10.0); r += abs(MC_CavGyr(px / a, py / a, pz / a) * a) * f + (1.0 - f) * MC_CAV_GYR_ABS_MEAN * a; a *= 0.5; }
     float r2 = r * r;
     dist -= r2 * r2 * 0.03;
     px = 10.0 * x; py = 10.0 * y; pz = 20.0 * z;
     r = 0.0;
     a = 0.5;
-    [unroll] for (int i4 = 0; i4 < 6; i4++) { pz += r * 0.5; r += abs(MC_CavGyr(px / a, py / a, pz / a) * a) * MC_CavFd(fwU, tau * a / 20.0); a *= 0.5; }
+    [unroll] for (int i4 = 0; i4 < 6; i4++) { pz += r * 0.5; float f4 = MC_CavFd(fwU, tau * a / 20.0); r += abs(MC_CavGyr(px / a, py / a, pz / a) * a) * f4 + (1.0 - f4) * MC_CAV_GYR_ABS_MEAN * a; a *= 0.5; }
     dist -= r * 0.05;
     dist -= 0.1 + 0.1 * sin(qz);
     dist -= max(0.0, qy * 10.0) * 0.02;
@@ -68,14 +69,11 @@ float MC_CavOuter(float lx, float ly, float lz, float S, float hx, float top, fl
     return sqrt(mx * mx + my * my + mz * mz) + min(max(ox, max(oz, oy)), 0.0);
 }
 
-float MC_CavHallAir(float lx, float ly, float lz, float fw, float S, float hx, float top, float hz, float W, float z0, float warp)
+float MC_CavHallAir(float lx, float ly, float lz, float fw, float S, float hx, float top, float hz, float W, float z0)
 {
     float inv = 1.0 / S;
     float sx = lz * inv, sy = -1.0 + ly * inv, sz = z0 + lx * inv;
-    float wz = MC_CavSs(0.5, 2.0, abs(sx));
-    sx += warp * sin(0.31 * sz + 1.7) * wz;
-    sz += warp * 0.8 * sin(0.43 * sx + 0.6) * wz;
-    float d = MC_CavLeon(sx, sy, sz, fw * inv);
+    float d = MC_CavLeon(sx, sy, sz, max(fw, MC_CAV_MIN_FEATURE) * inv);   // the mesh carries nothing under 1 m (CavernicMath.MinFeature)
     float ex = max(abs(lx) - hx, 0.0), ez = max(abs(lz) - hz, 0.0), et = max(ly - top, 0.0);
     d -= 2.0 * MC_CavSs(0.0, 1.0, sqrt(ex * ex + ez * ez + et * et) / W);
     float air = -S * d;

@@ -60,21 +60,21 @@ namespace TerrainGen.Tests
 
         // Recorded from SandTerrain.shader BEFORE the move (plus the DepthNormals pass added in e91f5af): each pass as "Name:LightMode", and the keywords its
         // #pragma lines declare (multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
-        // _MAIN_LIGHT_SHADOWS_SCREEN; multi_compile_fragment _ _SHADOWS_SOFT; multi_compile_fog =
-        // FOG_LINEAR FOG_EXP FOG_EXP2). The one shader_feature, MC_TERRAIN_TILE_DEBUG (a debug view, 2026-12-18 T4),
+        // _MAIN_LIGHT_SHADOWS_SCREEN; multi_compile_fragment _ _SHADOWS_SOFT). Fog is no longer a variant keyword set:
+        // `#pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2` (URP 17's own mechanism) makes it a runtime branch. The one shader_feature, MC_TERRAIN_TILE_DEBUG (a debug view, 2026-12-18 T4),
         // is stripped from builds and not listed here.
         static readonly string[] kPasses = { "ForwardLit:UniversalForward", "ShadowCaster:ShadowCaster", "DepthOnly:DepthOnly", "DepthNormals:DepthNormals" };
         static readonly string[] kKeywords =
         {
             "_MAIN_LIGHT_SHADOWS", "_MAIN_LIGHT_SHADOWS_CASCADE", "_MAIN_LIGHT_SHADOWS_SCREEN",
-            "_SHADOWS_SOFT", "FOG_LINEAR", "FOG_EXP", "FOG_EXP2",
+            "_SHADOWS_SOFT",
             // caves Task 7A: point/spot lights (the cave lantern) through Forward+'s cluster loop (CaveLight.hlsl);
             // one keyword, 2x the ForwardLit variants (32 -> 64), the per-variant compile time unchanged
             "_CLUSTER_LIGHT_LOOP",
         };
 
-        // The keywords the ForwardLit pass declares with `#pragma multi_compile*` (multi_compile_fog expands to the
-        // three fog keywords; the "_" no-keyword option is dropped).
+        // The keywords the ForwardLit pass declares with `#pragma multi_compile*` (the "_" no-keyword option is dropped).
+        // `#pragma dynamic_branch` keywords are not variants and are not listed.
         static IEnumerable<string> ForwardLitKeywords(string shaderPath)
         {
             string text = System.IO.File.ReadAllText(shaderPath);
@@ -88,7 +88,7 @@ namespace TerrainGen.Tests
                 string line = raw.Trim();
                 if (!line.StartsWith("#pragma multi_compile")) continue;
                 string[] tok = line.Split(new[] { ' ', '\t' }, System.StringSplitOptions.RemoveEmptyEntries);
-                if (tok[1] == "multi_compile_fog") { keys.Add("FOG_LINEAR"); keys.Add("FOG_EXP"); keys.Add("FOG_EXP2"); continue; }
+                Assert.AreNotEqual("multi_compile_fog", tok[1], "fog must stay a dynamic branch (doubles/triples the variants otherwise)");
                 for (int i = 2; i < tok.Length; i++) if (tok[i] != "_") keys.Add(tok[i]);
             }
             return keys;
@@ -127,6 +127,8 @@ namespace TerrainGen.Tests
             string[] actualKeywords = ForwardLitKeywords(AssetDatabase.GetAssetPath(sh)).OrderBy(k => k, System.StringComparer.Ordinal).ToArray();
             string[] expected = kKeywords.OrderBy(k => k, System.StringComparer.Ordinal).ToArray();
             CollectionAssert.AreEqual(expected, actualKeywords, "keywords: " + string.Join(" ", actualKeywords));
+            string src = System.IO.File.ReadAllText(AssetDatabase.GetAssetPath(sh));
+            StringAssert.Contains("#pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2", src);
             var all = sh.keywordSpace.keywordNames;
             foreach (string k in expected) Assert.IsTrue(all.Contains(k), "compiled keyword space lacks " + k);
         }

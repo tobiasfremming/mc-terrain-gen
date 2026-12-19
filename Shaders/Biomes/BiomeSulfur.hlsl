@@ -15,7 +15,7 @@
 
 #include "../Compute/SulfurCommon.hlsl"
 
-float4 _SulP0, _SulP1, _SulP2, _SulP3, _SulP4, _SulP5, _SulP6;
+float4 _SulP0, _SulP1, _SulP2, _SulP3, _SulP4, _SulP5, _SulP6, _SulP7, _SulP8, _SulP9, _SulP10, _SulP11;
 float4 _SulShade;   // (normal strength, crevice, rainbow, shading distance m)
 float4 _SulGround, _SulCrust, _SulRockA, _SulTopA, _SulRockB, _SulTopB;
 
@@ -30,6 +30,12 @@ SulfurParams MC_SulGlobals()
     p.clusterCell = max(_SulP4.z, 4.0); p.invClusterCell = 1.0 / p.clusterCell; p.clusterChance = _SulP4.w;
     p.clusterRMin = _SulP5.x; p.clusterRMax = _SulP5.y; p.clusterLift = _SulP5.z; p.smallFreq = max(_SulP5.w, 1e-4);
     p.smallAmp = _SulP6.x; p.minFwS = 0.0; p.octaveGain = _SulP6.y > 0.0 ? _SulP6.y : 0.4;
+    p.springCell = max(_SulP7.x, 20.0); p.invSpringCell = 1.0 / p.springCell; p.springChance = _SulP7.y; p.geyserChance = _SulP7.z;
+    p.poolRMin = max(_SulP7.w, 1.0); p.poolRMax = max(_SulP8.x, p.poolRMin); p.poolDepth = max(_SulP8.y, 0.1); p.poolRim = max(_SulP8.z, 0.05);
+    p.craterHeight = max(_SulP8.w, 0.5); p.craterRMin = max(_SulP9.x, 1.0); p.craterRMax = max(_SulP9.y, p.craterRMin);
+    p.terraceChance = _SulP9.z; p.organic = _SulP9.w;
+    p.terraceRMin = max(_SulP10.x, 5.0); p.terraceRMax = max(_SulP10.y, p.terraceRMin); p.terraceHeight = _SulP10.z;
+    p.fumaroleCell = max(_SulP10.w, 10.0); p.invFumaroleCell = 1.0 / p.fumaroleCell; p.fumaroleChance = _SulP11.x;
     return p;
 }
 
@@ -38,8 +44,20 @@ void ShadeSulfur(float3 positionWS, float3 n, half weight,
 {
     SulfurParams p = MC_SulGlobals();
     float r = MC_SulRegion(positionWS.x, positionWS.z, p);
-    float mC = MC_SulCluster(positionWS.x, positionWS.z, r, p);
-    float G = MC_SulGround(positionWS.x, positionWS.z, p);
+    MC_SulSpring sp; float spNear, shore;
+    float G = MC_SulGroundFull(positionWS.x, positionWS.z, r, p, spNear, shore, sp);
+    float mC = MC_SulCluster(positionWS.x, positionWS.z, r, p) * (1.0 - spNear);
+    // nearest fumarole of this cell, in units of its stain radius
+    float fum = 1e9;
+    {
+        int fx = (int)floor(positionWS.x * p.invFumaroleCell), fz = (int)floor(positionWS.z * p.invFumaroleCell);
+        [loop] for (int k = 0; k < MC_SUL_MAXVENTS; k++)
+        {
+            float2 vxz; float vs;
+            if (!MC_SulFumarole(fx, fz, k, p, vxz, vs)) break;
+            fum = min(fum, length(positionWS.xz - vxz) / (1.0 + 2.5 * vs));
+        }
+    }
     // rock here: the sub-biome, or a cluster rock standing above the plain
     float rock = max(smoothstep(0.05, 0.4, r), mC > 0.0 ? smoothstep(0.05, 0.3, positionWS.y - p.baseHeight - G) : 0.0);
     // XT95 units of whichever rock this is (the AO radii and strata scale with it)
@@ -83,6 +101,32 @@ void ShadeSulfur(float3 positionWS, float3 n, half weight,
     // ground: sulfur with a pale crust in patches
     float mott = MC_SulNoised(positionWS * 0.13, p.seed + 21u).w * 0.6 + MC_SulNoised(positionWS * 0.5, p.seed + 22u).w * 0.4;
     float3 ground = lerp(_SulGround.rgb, _SulCrust.rgb, smoothstep(-0.1, 0.4, mott));
+    // discoloured ground around every body of water and every fumarole: mostly
+    // sulfur yellow (lemon to mustard) with patches and bands of orange, rust,
+    // green (near the water), white crust, brown and black
+    float zoneW = shore < 1e8 ? 1.0 - smoothstep(0.0, 7.0 + 0.15 * sp.Rk, shore) : 0.0;
+    float zoneF = 1.0 - smoothstep(0.45, 1.4, fum);
+    float3 pal = 0;
+    if (max(zoneW, zoneF) > 0.0)
+    {
+        float n1 = MC_SulNoised(positionWS * 0.35, p.seed + 41u).w;
+        float n2 = MC_SulNoised(positionWS * 1.1, p.seed + 42u).w;
+        float n3 = MC_SulNoised(positionWS * 0.15, p.seed + 43u).w;
+        float dist = shore < 1e8 ? shore : fum * 3.0;
+        float band = sin(dist * 2.2 + n1 * 3.0);
+        pal = lerp(float3(0.95, 0.85, 0.12), float3(0.80, 0.62, 0.10), saturate(0.5 + 0.5 * n2));
+        pal = lerp(pal, float3(0.90, 0.45, 0.08), 0.75 * smoothstep(0.35, 0.6, n1 + 0.3 * band));
+        pal = lerp(pal, float3(0.55, 0.16, 0.07), 0.7 * smoothstep(0.5, 0.75, n3 - 0.2 * band));
+        pal = lerp(pal, float3(0.35, 0.45, 0.12), 0.7 * smoothstep(0.55, 0.8, -n1) * (1.0 - smoothstep(1.0, 4.0, dist)));
+        pal = lerp(pal, float3(0.92, 0.90, 0.82), 0.8 * smoothstep(0.6, 0.85, n2 * 0.7 + band * 0.4));
+        pal = lerp(pal, float3(0.42, 0.28, 0.12), 0.6 * smoothstep(0.5, 0.8, n3 * 0.6 - n2 * 0.4));
+        pal = lerp(pal, float3(0.12, 0.11, 0.10), 0.7 * smoothstep(0.72, 0.9, -n3));
+        if (sp.kind == MC_SUL_GEYSER && shore < 1e8)   // geyser cones: grey-white geyserite over the stain
+            pal = lerp(pal, lerp(float3(0.74, 0.73, 0.70), float3(0.86, 0.83, 0.72), saturate(0.5 + n2)), 0.55 * (1.0 - smoothstep(sp.Rk, sp.Rk * 2.4, length(positionWS.xz - float2(sp.x, sp.z)))));
+        if (shore < 0.0) pal = lerp(float3(0.86, 0.83, 0.72), pal, 0.45);            // the bed under the water
+        else pal *= lerp(0.78, 1.0, smoothstep(0.0, 0.35, shore));                 // wet at the waterline
+    }
+    ground = lerp(ground, pal, zoneW);
 
     // rock: XT95's material mix
     float3 u = positionWS / S;
@@ -98,6 +142,7 @@ void ShadeSulfur(float3 positionWS, float3 n, half weight,
     float3 rockCol = lerp(colA, colB, typeB);
 
     float3 col = lerp(ground, rockCol * ao, rock);
+    col = lerp(col, pal * lerp(1.0, ao, rock), zoneF * 0.85);   // fumarole stains cover the rock too
     albedo += (half3)col * weight;
 
     // the rock normal as a world-space offset in each triplanar plane (whiteout:

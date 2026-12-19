@@ -278,6 +278,12 @@ public struct SulfurGpuParams
     public float clusterCell, invClusterCell, clusterChance, clusterRMin, clusterRMax, clusterLift;
     public float smallFreq, smallAmp, minFwS;
     public float octaveGain;   // XT95 mgn falloff per octave (the remix: 0.35)
+    // springs on the plain (SulfurMath.SpringSite): pools and geyser craters
+    public float springCell, invSpringCell, springChance, geyserChance;
+    public float poolRMin, poolRMax, poolDepth, poolRim;
+    public float craterHeight, craterRMin, craterRMax;
+    public float terraceChance, terraceRMin, terraceRMax, terraceHeight, organic;
+    public float fumaroleCell, invFumaroleCell, fumaroleChance;
 }
 
 // Mirrors PebbleCanyonParams in Shaders/Compute/DensityPebbleCanyon.hlsl. The

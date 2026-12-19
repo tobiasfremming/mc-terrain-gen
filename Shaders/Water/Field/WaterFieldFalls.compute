@@ -6,6 +6,9 @@
 // columns' open intervals until it meets the first water surface (or dry floor) below. An arc that runs into rock (a
 // wall across, an overhang) lands on what is under the last open point. A few hundred records every 0.5 s are read
 // back instead of the whole window.
+// A lip into a HOLE IN A POND (the column it falls into has water at the lip's level on at least two of its other three
+// sides: a sinkhole or shaft in a lake bed, or a column gap the mesh does not draw) is a drain, not a fall: its record
+// carries the PondHole bit (1 << 17) and WaterFieldFalls draws no sheet for it (2026-12-19 stream-look diagnosis 1.4).
 #pragma kernel CSLips
 
 #define WF_NONE 0xffffffffu
@@ -13,7 +16,7 @@
 struct LipCell
 {
     uint cell;       // cell-layer of the lip
-    uint info;       // dir (bits 0..7) | landing cell's flags << 8 | 1 << 16 when the arc ran into rock
+    uint info;       // dir (bits 0..7) | landing cell's flags << 8 | 1 << 16 when the arc ran into rock | 1 << 17 hole in a pond
     float flow;      // m^3/s over the lip face
     float depth;     // lip depth (drawn, clamped to the ceiling), m
     float surface;   // lip water surface, m
@@ -60,6 +63,33 @@ uint LayerAt(int2 p, float y)
         if ((_Flags[idx] & 1u) != 0 && _Floor[idx] <= y && y < _Ceil[idx]) return idx;
     }
     return WF_NONE;
+}
+
+// Whether the column the lip in direction dir falls into is a hole in a pond: at least two of its three other
+// neighbours (not the lip's own column) hold free-surface water within PondTol of the lip's surface s. A cliff's foot
+// has low ground around it, so a real fall keeps its sheet.
+#define WF_POND_TOL 0.05
+bool PondHole(uint col, uint dir, float s)
+{
+    int2 c = int2(col % _N, col / _N) + OFF[dir];
+    uint wet = 0;
+    [unroll] for (uint e = 0; e < 4; e++)
+    {
+        if (e == (dir ^ 1u)) continue;   // back toward the lip
+        int2 p = c + OFF[e];
+        if (p.x < 0 || p.y < 0 || p.x >= (int)_N || p.y >= (int)_N) continue;
+        uint b = ((uint)p.y * _N + (uint)p.x) * _L;
+        for (uint l = 0; l < _L; l++)
+        {
+            uint idx = b + l;
+            if ((_Flags[idx] & 1u) == 0) continue;
+            float room = _Ceil[idx] - _Floor[idx];
+            float d = clamp(_Depth[idx], 0, room);
+            if (d <= 0.01 || d >= room - 0.01) continue;   // dry, or full (no free surface)
+            if (abs(_Floor[idx] + d - s) <= WF_POND_TOL) { wet++; break; }
+        }
+    }
+    return wet >= 2;
 }
 
 void Trace(uint id, uint dir, float y0, float u, inout LipCell r)
@@ -124,7 +154,7 @@ void CSLips(uint3 tid : SV_DispatchThreadID)
             float q = Comp(f, d);
             if (q < _MinFlow) continue;
             LipCell r;
-            r.cell = id; r.info = d; r.flow = q; r.depth = depth; r.surface = s;
+            r.cell = id; r.info = d | (PondHole(col, d, s) ? 1u << 17 : 0u); r.flow = q; r.depth = depth; r.surface = s;
             r.landY = s; r.landDist = 0; r.landDepth = 0;
             float u = LipSpeed(q / _Cell, depth);
             Trace(id, d, s, u, r);

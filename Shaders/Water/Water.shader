@@ -86,7 +86,7 @@ Shader "MarchingCubes/Water"
             #pragma target 3.5
             #pragma vertex Vert
             #pragma fragment Frag
-            #pragma multi_compile_fog
+            #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #pragma multi_compile_local _ MC_WATER_SWELL
             #pragma multi_compile _ _ADDITIONAL_LIGHTS
             #pragma multi_compile _ _CLUSTER_LIGHT_LOOP

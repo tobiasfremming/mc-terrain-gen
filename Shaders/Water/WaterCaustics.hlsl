@@ -142,9 +142,22 @@ float3 WaterCausticPattern(float2 pm, float depth, float lod1, float chroma)
     return (intensity - 1.0) * slow;
 }
 
+// The field water's own underwater depth response (W3, 2026-12-19): full to MC_FIELD_CAUSTIC_FULL m, then e-folding over
+// _WaterFieldCaustics3.w m (WaterField.underwaterCausticDepthFade, 6 m; the bodies' depthFade when unset). Clear water
+// keeps a visible pattern for several metres: 0.8 at 4 m, 0.5 at 6 m, 0.3 at 9 m.
+#define MC_FIELD_CAUSTIC_FULL 2.5
+// A pixel more than this under its column's floor belongs to another cavity (a cave floor under a lake's column);
+// within it, a wall or cliff face seen from the water (its column's floor is the rock over it) still gets the pattern.
+#define MC_FIELD_CAUSTIC_WALL 4.0
+float WaterFieldDepthResponse(float depth, float ramp, float bodyFade)
+{
+    float fade = _WaterFieldCaustics3.w > 0.0 ? _WaterFieldCaustics3.w : bodyFade;
+    return smoothstep(0.0, ramp, depth) * exp(-max(depth - MC_FIELD_CAUSTIC_FULL, 0.0) / max(fade, 1e-3));
+}
+
 // The live field's water over posWS's own column: the weight (as a body's inside * response * strength) and the
-// depth under its surface. The layer: the pixel under its surface and at most 1.5 m under its floor (a cave floor
-// under a lake's column belongs to the cave), the shallowest such; open-sky layers only (no sun underground).
+// depth under its surface. The layer: the pixel under its surface and at most MC_FIELD_CAUSTIC_WALL m under its floor
+// (a cave floor under a lake's column belongs to the cave), the shallowest such; open-sky layers only (no sun underground).
 float WaterFieldUnderwater(float3 posWS, float depthFade, out float depth)
 {
     depth = 0.0;
@@ -156,12 +169,12 @@ float WaterFieldUnderwater(float3 posWS, float depthFade, out float depth)
     float4 fv = SAMPLE_TEXTURE2D_LOD(_WaterFieldFlow, sampler_PointClamp, uv, 0);
     float py = posWS.y - _WaterFieldWetRect.w;
     float4 d = sf - py;
-    float4 ok = step(1e-4, d) * step(fl - 1.5, py) * step(1e-4, fv);
+    float4 ok = step(1e-4, d) * step(fl - MC_FIELD_CAUSTIC_WALL, py) * step(1e-4, fv);
     float4 dd = lerp(float4(1e5, 1e5, 1e5, 1e5), d, ok);
     depth = min(min(dd.x, dd.y), min(dd.z, dd.w));
     if (depth >= 1e4) { depth = 0.0; return 0.0; }
     float ramp = _WaterFieldCaustics3.x > 0.0 ? _WaterFieldCaustics3.x : 0.45;
-    return smoothstep(0.0, ramp, depth) * exp(-max(depth - 1.5, 0.0) / depthFade) * _WaterFieldCaustics2.y;
+    return WaterFieldDepthResponse(depth, ramp, depthFade) * _WaterFieldCaustics2.y;
 }
 
 // The brightness change at posWS (geometric normal n), per channel: albedo *= 1 + term. 0 above every water body,
@@ -235,14 +248,16 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
 // 0..1: how much of the water's reflected caustic light a surface receives: `depth` m of water, the surface `h` m above
 // the water surface and `dist` m horizontally from the water column, its normal's y `ny`. Mirrored on the CPU by
 // WaterFieldWetness.ReflectGate (keep the two identical): none under _WaterFieldCaustics2.z (0.05 m) of water, full from .w (0.3 m); none on faces
-// pointing up (ny over 0.8), full from 0.3 down (walls, overhangs, ceilings); gone `heightFade` m above the surface;
-// e-folding over `distFade` m horizontally.
+// pointing straight up (ny over 0.97: flat shores stay plain), full from 0.5 down (slopes, walls, overhangs, ceilings);
+// gone `heightFade` m above the surface; e-folding over `distFade` m horizontally.
+#define MC_REFLECT_FACING_FULL 0.5
+#define MC_REFLECT_FACING_NONE 0.97
 float WaterFieldReflectGate(float depth, float h, float dist, float ny, float heightFade, float distFade)
 {
     if (h <= 0.0) return 0.0;
     float2 dg = _WaterFieldCaustics2.w > 0.0 ? _WaterFieldCaustics2.zw : float2(0.3, 0.8);   // (min, full) from C#
     float deep = smoothstep(dg.x, max(dg.y, dg.x + 1e-3), depth);
-    float facing = 1.0 - smoothstep(0.3, 0.8, ny);
+    float facing = 1.0 - smoothstep(MC_REFLECT_FACING_FULL, MC_REFLECT_FACING_NONE, ny);
     float height = 1.0 - smoothstep(0.0, max(heightFade, 0.01), h);
     float graze = exp(-dist / max(distFade, 0.01));
     return deep * facing * height * graze;
@@ -260,7 +275,7 @@ half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
     float py = posWS.y - _WaterFieldWetRect.w;
 
     // UNDERWATER in cave water (the open-sky layers are WaterCausticTerm's): the pixel under a cave layer's surface and
-    // at most 1.5 m under its floor. Lit by the lamps at the surface straight above, through the same light loop below.
+    // at most MC_FIELD_CAUSTIC_WALL m under its floor. Lit by the lamps at the surface straight above, through the same light loop below.
     float uwBest = 0.0, uwS = 0.0;
     float2 uwUV = float2(0.0, 0.0);
     int uwCh = 0;
@@ -278,25 +293,27 @@ half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
             [unroll] for (int c = 0; c < 4; c++)
             {
                 float d = sf0[c] - py;   // under the surface
-                if (fv0[c] >= 0.0 || d <= 1e-4 || py < fl0[c] - 1.5) continue;
+                if (fv0[c] >= 0.0 || d <= 1e-4 || py < fl0[c] - MC_FIELD_CAUSTIC_WALL) continue;
                 float g = smoothstep(dg0.x, max(dg0.y, dg0.x + 1e-3), sf0[c] - fl0[c])   // the column's depth, as the reflected gate
-                        * smoothstep(0.0, ramp, d) * exp(-max(d - 1.5, 0.0) / depthFade);
+                        * WaterFieldDepthResponse(d, ramp, depthFade);
                 if (g > uwBest) { uwBest = g; uwS = sf0[c]; uwUV = uv0; uwCh = c; }
             }
         }
     }
     bool underwater = uwBest > 0.001;
-    if (!underwater && (n.y >= 0.8 || _WaterFieldCaustics.x <= 0.0)) return 0.0;   // faces pointing up catch none (the gate's facing term is 0 there)
+    if (!underwater && (n.y >= MC_REFLECT_FACING_NONE || _WaterFieldCaustics.x <= 0.0)) return 0.0;   // faces pointing up catch none (the gate's facing term is 0 there)
     float lenH = length(n.xz);
     float2 dir = lenH > 0.15 ? n.xz / lenH : float2(0.0, 0.0);
-    int steps = underwater ? 0 : (lenH > 0.15 ? 4 : 1);   // a face pointing down: only its own column
+    int steps = underwater ? 0 : (lenH > 0.15 ? 5 : 1);   // a face pointing down: only its own column
 
     float best = 0.0, bestS = 0.0, bestH = 0.0;
     float2 bestXZ = 0.0, bestUV = 0.0;
     int bestCh = 0;
     [loop] for (int k = 0; k < steps; k++)
     {
-        float dk = k == 0 ? 0.0 : (k == 1 ? 0.5 : (k == 2 ? 1.5 : 3.0));
+        // the water is searched along the face's normal out to 7 m (a wall or bank that far from the water still catches
+        // the light; Reach's e-fold does the fading, not the probe's end)
+        float dk = k == 0 ? 0.0 : (k == 1 ? 0.75 : (k == 2 ? 2.0 : (k == 3 ? 4.0 : 7.0)));
         float2 xz = posWS.xz + dir * dk;
         float2 uv = (xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
         if (any(uv <= 0.0) || any(uv >= 1.0)) continue;
@@ -414,14 +431,23 @@ float WaterWetness(float3 posWS)
 }
 
 // The water's marks on the ground under and around it: the wet band (darker), then the caustics. Leaves the albedo
-// untouched (no multiply at all) without water.
-void WaterApplyCaustics(float3 posWS, float3 n, inout half3 albedo)
+// untouched (no multiply at all) without water. `wet` is WaterWetness(posWS) (0 on the no-water early out), so a
+// caller that also needs it (SandTerrain's wet specular) does not evaluate it twice.
+void WaterApplyCausticsWet(float3 posWS, float3 n, inout half3 albedo, out float wet)
 {
+    wet = 0.0;
     float3 c = WaterCausticTerm(posWS, n);   // first: it takes the pixel derivatives outside any branch
     if ((int)_WaterCount <= 0 && _WaterFieldWetRect.z <= 0.0) return;
-    float wet = WaterWetness(posWS);
+    wet = WaterWetness(posWS);
     if (wet > 0.0) albedo *= (half)lerp(1.0, _WaterShoreParams.y, wet);
     if (any(c != 0.0)) albedo *= (half3)max(1.0 + c, 0.0);
+}
+
+// Same, without the wetness (Rock.shader).
+void WaterApplyCaustics(float3 posWS, float3 n, inout half3 albedo)
+{
+    float wet;
+    WaterApplyCausticsWet(posWS, n, albedo, wet);
 }
 
 #endif

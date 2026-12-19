@@ -62,8 +62,10 @@ public class SulfurField : DensityField
     public float regionBand = 0.12f;
     [Tooltip("Raise the rock terrain above the plain (metres) at the heart of a region.")]
     public float rockLift = 0f;
-    [Tooltip("Smallest feature (metres) the MESH carries; finer rock is per-pixel shading. 0 = the voxel size.")]
-    public float meshMinFeature = 0f;
+    // 1.5 m: at LOD0's 0.5 m spacing the cluster noise breaks off specks (model, 24 clusters: 19 floaters at 0,
+    // 10 at 1 m, 1 single-sample speck at 1.5 m; docs/terrain-research/2026-12-19-floater-diagnosis.md 2.4).
+    [Tooltip("Smallest feature (metres) the MESH carries; finer rock is per-pixel shading. 0 = the voxel size, which breaks off floating specks at LOD0; 1.5 keeps the mesh speck-free.")]
+    public float meshMinFeature = 1.5f;
     [Header("Rock clusters on the plain (XT95 original)")]
     [Tooltip("Metres per XT95 unit for the clusters. 0.25: rocks 1-3 m tall.")]
     public float clusterRockScale = 0.25f;
@@ -74,6 +76,36 @@ public class SulfurField : DensityField
     public float clusterRadiusMax = 9f;
     [Tooltip("Raise a cluster's rocks (metres); 0 = only the noise peaks poke out (separate rocks).")]
     public float clusterLift = 0f;
+
+    [Header("Springs on the plain (pools and geysers)")]
+    [Tooltip("Spring cell size (metres): at most one pool or geyser crater per cell, only where the plain is flat (no rock region over its footprint).")]
+    public float springSpacing = 90f;
+    [Range(0f, 1f)] public float springChance = 0.5f;
+    [Tooltip("Share of the springs that are geyser craters (the rest are pools).")]
+    [Range(0f, 1f)] public float geyserChance = 0.3f;
+    public float poolRadiusMin = 4f;
+    public float poolRadiusMax = 11f;
+    [Tooltip("Pool depth at the centre (metres).")]
+    public float poolDepth = 2f;
+    [Tooltip("Height of the sinter lip around a pool (metres); it keeps the water in on sloping ground.")]
+    public float poolRim = 0.5f;
+    [Tooltip("Height of a geyser crater's rim above the plain (metres).")]
+    public float craterHeight = 3f;
+    [Tooltip("Crater rim radius range (metres); the vent pool is 0.4 of it, the cone's foot 2.8.")]
+    public float craterRadiusMin = 3f;
+    public float craterRadiusMax = 6f;
+    [Tooltip("Share of the springs that are clusters of terrace pools on a mound the sulfur built up.")]
+    [Range(0f, 1f)] public float terraceChance = 0.35f;
+    [Tooltip("Terrace mound radius range (metres).")]
+    public float terraceRadiusMin = 10f;
+    public float terraceRadiusMax = 20f;
+    [Tooltip("Height of a terrace mound (metres).")]
+    public float terraceHeight = 2.5f;
+    [Tooltip("How organic the shores are: the wobble of a pool's radius around it (fraction).")]
+    [Range(0f, 0.4f)] public float organic = 0.22f;
+    [Tooltip("Fumarole cell size (metres): a cluster of 1-5 steaming vents per cell that has one.")]
+    public float fumaroleSpacing = 40f;
+    [Range(0f, 1f)] public float fumaroleChance = 0.4f;
 
     [Tooltip("Size of the areas of each rock colouring (XT95 orange/grey vs black with rainbow sheen).")]
     public float typeScale = 420f;
@@ -125,6 +157,24 @@ public class SulfurField : DensityField
             smallAmp = 20.6f * Sc,
             minFwS = Mathf.Max(0f, meshMinFeature) * (0.1f / Sc),
             octaveGain = Mathf.Clamp(octaveGain, 0.1f, 0.6f),
+            springCell = Mathf.Max(20f, springSpacing),
+            invSpringCell = 1f / Mathf.Max(20f, springSpacing),
+            springChance = springChance,
+            geyserChance = geyserChance,
+            poolRMin = Mathf.Max(1f, poolRadiusMin),
+            poolRMax = Mathf.Clamp(poolRadiusMax, Mathf.Max(1f, poolRadiusMin), 0.22f * Mathf.Max(20f, springSpacing)),
+            poolDepth = Mathf.Max(0.1f, poolDepth),
+            poolRim = Mathf.Max(0.05f, poolRim),
+            craterHeight = Mathf.Max(0.5f, craterHeight),
+            craterRMin = Mathf.Max(1f, craterRadiusMin),
+            craterRMax = Mathf.Clamp(craterRadiusMax, Mathf.Max(1f, craterRadiusMin), 0.15f * Mathf.Max(20f, springSpacing)),
+            terraceChance = terraceChance,
+            terraceRMin = Mathf.Max(5f, terraceRadiusMin),
+            terraceRMax = Mathf.Clamp(terraceRadiusMax, Mathf.Max(5f, terraceRadiusMin), 0.5f * Mathf.Max(20f, springSpacing) / (1f + Mathf.Clamp(organic, 0f, 0.4f)) - 5f),
+            organic = Mathf.Clamp(organic, 0f, 0.4f),
+            fumaroleCell = Mathf.Max(10f, fumaroleSpacing),
+            invFumaroleCell = 1f / Mathf.Max(10f, fumaroleSpacing),
+            fumaroleChance = fumaroleChance,
         };
     }
 
@@ -154,8 +204,9 @@ public class SulfurField : DensityField
         float gn = q.octaveGain;
         float r = (0.4f * (1f - Mathf.Pow(gn, 7f)) / (1f - gn) + 0.005f) * q.dispAmp;   // |D| <= .4 (1 - g^7) / (1 - g)
         float c = Mathf.Max(0f, clusterLift) + 0.97f * q.smallAmp;   // clusters: |D1| < .97
-        minH = baseHeight - g - Mathf.Max(0f, -rockLift) - r - 1f;
-        maxH = baseHeight + g + Mathf.Max(0f, plateauHeight) + Mathf.Max(Mathf.Max(0f, rockLift) + r, c) + 1f;
+        float sp = q.springChance > 0f ? 1.6f * q.poolDepth + 1.4f * q.poolRim + 1.4f * q.craterHeight + 1.4f * q.terraceHeight + 3f : 0f;   // pools dig, crater rims rise (both from the local ground)
+        minH = baseHeight - g - Mathf.Max(0f, -rockLift) - r - sp - 1f;
+        maxH = baseHeight + g + Mathf.Max(0f, plateauHeight) + Mathf.Max(Mathf.Max(0f, rockLift) + r, c) + sp + 1f;
         return true;
     }
 
@@ -180,6 +231,11 @@ public class SulfurField : DensityField
         Shader.SetGlobalVector("_SulP4", new Vector4(q.dispAmp, 1f / Mathf.Max(1f, typeScale), q.clusterCell, q.clusterChance));
         Shader.SetGlobalVector("_SulP5", new Vector4(q.clusterRMin, q.clusterRMax, q.clusterLift, q.smallFreq));
         Shader.SetGlobalVector("_SulP6", new Vector4(q.smallAmp, q.octaveGain, 0f, 0f));
+        Shader.SetGlobalVector("_SulP7", new Vector4(q.springCell, q.springChance, q.geyserChance, q.poolRMin));
+        Shader.SetGlobalVector("_SulP8", new Vector4(q.poolRMax, q.poolDepth, q.poolRim, q.craterHeight));
+        Shader.SetGlobalVector("_SulP9", new Vector4(q.craterRMin, q.craterRMax, q.terraceChance, q.organic));
+        Shader.SetGlobalVector("_SulP10", new Vector4(q.terraceRMin, q.terraceRMax, q.terraceHeight, q.fumaroleCell));
+        Shader.SetGlobalVector("_SulP11", new Vector4(q.fumaroleChance, 0f, 0f, 0f));
         Shader.SetGlobalVector("_SulShade", new Vector4(normalDetail, crevice, rainbow, Mathf.Max(1f, shadeDistance)));
         Shader.SetGlobalColor("_SulGround", groundColor);
         Shader.SetGlobalColor("_SulCrust", crustColor);
@@ -226,7 +282,7 @@ public static class SulfurMath
         return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
     }
 
-    public static float Ground(ref SulfurGpuParams p, float x, float z)
+    public static float GroundBase(ref SulfurGpuParams p, float x, float z)
     {
         float hills = (VN2(x * p.invHillScale, z * p.invHillScale, p.seed + 1u) - 0.5f) * p.hillAmp
                     + (VN2(x * p.invBumpScale, z * p.invBumpScale, p.seed + 2u) - 0.5f) * p.bumpAmp;
@@ -235,6 +291,263 @@ public static class SulfurMath
         pm = pm * pm * (3f - 2f * pm);
         return hills + pm * p.plateauHeight;
     }
+
+    // Springs: a lone pool, a geyser crater with a vent pool, or a cluster of
+    // terrace pools on a mound the sulfur has built up. Built into the ground,
+    // so every basin and its water level are known exactly (no search): inside
+    // a pool's shore everything is below its level, and a closed lip around it
+    // is above. Shores are organic: the distance is warped by a noise of the
+    // ANGLE only, so every level curve is still a closed ring.
+    public const int MaxPools = 8, TerraceCandidates = 16;
+    public const int KindPool = 0, KindGeyser = 1, KindTerraces = 2;
+
+    public struct Spring
+    {
+        public int kind;
+        public bool green;
+        public float x, z;       // centre
+        public float Rk;         // terraces: the mound's radius (pool/geyser: the pool's footprint)
+        public float Rt;         // footprint: the natural ground beyond
+        public float mound;      // terraces: the mound's height
+        public uint hash;
+    }
+
+    public struct Pool
+    {
+        public bool geyser, terrace;
+        public float x, z;
+        public float R;          // the shore
+        public float Rc;         // the lip's / crater rim's crest
+        public float Rt;         // where the ground is natural again
+        public float L;          // the ground at the centre before the pool
+        public float level;      // the water surface (relative to baseHeight)
+        public float depth;      // at the centre
+        public float crest;      // geyser: the rim's height
+        public float rim;        // lip height
+        public float warp;       // shore wobble amplitude (fraction of the radius)
+        public uint seed;
+    }
+
+    static float SH(int cx, int cz, int k, uint seed) => H2(cx * 13 + k, cz, seed);
+
+    // The site of spring cell (cx, cz), without the flatness test.
+    public static bool SpringCell(ref SulfurGpuParams p, int cx, int cz, out Spring s)
+    {
+        s = default;
+        uint sd = p.seed + 61u;
+        if (p.springChance <= 0f || SH(cx, cz, 5, sd) >= p.springChance) return false;
+        float k = SH(cx, cz, 6, sd);
+        s.kind = k < p.geyserChance ? KindGeyser : (k < p.geyserChance + p.terraceChance ? KindTerraces : KindPool);
+        s.green = SH(cx, cz, 7, sd) < 0.5f;
+        s.hash = Hash(unchecked((uint)cx), unchecked((uint)cz), sd + 1u);
+        float u = SH(cx, cz, 2, sd);
+        if (s.kind == KindGeyser) { s.Rk = p.craterRMin + (p.craterRMax - p.craterRMin) * u; s.Rt = 2.8f * s.Rk * (1f + kCraterWarp); }
+        else if (s.kind == KindTerraces) { s.Rk = p.terraceRMin + (p.terraceRMax - p.terraceRMin) * u; s.Rt = s.Rk * (1f + p.organic) + 3f; s.mound = p.terraceHeight * (0.6f + 0.8f * SH(cx, cz, 3, sd)); }
+        else { s.Rk = p.poolRMin + (p.poolRMax - p.poolRMin) * u; s.Rt = 1.7f * s.Rk * (1f + p.organic); }
+        float J = 0.5f * p.springCell - s.Rt - 1f;
+        J = J > 0f ? J : 0f;
+        s.x = (cx + 0.5f) * p.springCell + (SH(cx, cz, 0, sd) * 2f - 1f) * J;
+        s.z = (cz + 0.5f) * p.springCell + (SH(cx, cz, 1, sd) * 2f - 1f) * J;
+        return true;
+    }
+
+    const float kCraterWarp = 0.12f;
+
+    // Only on flat plain: no rock region at the centre or on the footprint's edge.
+    public static bool SpringFlat(ref SulfurGpuParams p, in Spring s)
+    {
+        if (Region(ref p, s.x, s.z) > 0f) return false;
+        if (Region(ref p, s.x + s.Rt, s.z) > 0f || Region(ref p, s.x - s.Rt, s.z) > 0f) return false;
+        if (Region(ref p, s.x, s.z + s.Rt) > 0f || Region(ref p, s.x, s.z - s.Rt) > 0f) return false;
+        return true;
+    }
+
+    // Angle-only noise in 0..1 (two lobes scales), from the unit direction.
+    static float AngNoise(float ux, float uz, uint seed, float o)
+        => 0.6f * VN2(ux * 1.3f + o, uz * 1.3f + o, seed) + 0.4f * VN2(ux * 3.1f + o + 7.7f, uz * 3.1f + o + 3.3f, seed + 1u);
+
+    // The organic distance: rr divided by the shore's wobble in this direction.
+    public static float WarpedDist(in Pool q, float dx, float dz, out float rimK)
+    {
+        float rr = (float)System.Math.Sqrt(dx * dx + dz * dz);
+        if (rr < 1e-4f) { rimK = 1f; return rr; }
+        float ux = dx / rr, uz = dz / rr;
+        float n = AngNoise(ux, uz, q.seed, 0f);
+        rimK = 0.6f + 0.8f * AngNoise(ux, uz, q.seed + 7u, 20f);
+        return rr / (1f + q.warp * (2f * n - 1f));
+    }
+
+    static float DomeAt(in Spring s, float d)
+    {
+        float t = d / s.Rk;
+        if (t >= 1f) return 0f;
+        float b = 1f - t * t;
+        return s.mound * b * b;
+    }
+
+    // The mound's warped distance (terraces): the same angle-only wobble.
+    static float MoundDist(ref SulfurGpuParams p, in Spring s, float dx, float dz)
+    {
+        float rr = (float)System.Math.Sqrt(dx * dx + dz * dz);
+        if (rr < 1e-4f) return rr;
+        return rr / (1f + p.organic * (2f * AngNoise(dx / rr, dz / rr, s.hash, 40f) - 1f));
+    }
+
+    // The pools of a spring (1 for a pool or a geyser's vent, up to MaxPools for
+    // terraces), with their levels. Deterministic: candidates are drawn from the
+    // spring's hash and kept when they clear the ones before them.
+    public static int SpringPools(ref SulfurGpuParams p, in Spring s, System.Span<Pool> pools)
+    {
+        uint sd = s.hash;
+        if (s.kind != KindTerraces)
+        {
+            var q = new Pool { x = s.x, z = s.z, seed = sd, L = GroundBase(ref p, s.x, s.z) };
+            float v = H2((int)(sd & 0xFFFF), 3, sd);
+            if (s.kind == KindGeyser)
+            {
+                q.geyser = true;
+                q.warp = kCraterWarp;
+                q.Rc = s.Rk; q.R = 0.4f * s.Rk; q.Rt = 2.8f * s.Rk;
+                float hc = p.craterHeight * (0.6f + 0.8f * v);
+                q.crest = q.L + hc;
+                q.level = q.L + 0.55f * hc;
+                q.depth = 1.2f;
+                q.rim = 0f;
+            }
+            else
+            {
+                q.warp = p.organic;
+                q.R = s.Rk; q.Rt = 1.7f * s.Rk; q.Rc = q.R + 0.25f * (q.Rt - q.R);
+                q.level = q.L;
+                q.depth = p.poolDepth * (0.7f + 0.6f * v);
+                q.rim = p.poolRim;
+            }
+            pools[0] = q;
+            return 1;
+        }
+        int n = 0;
+        float a1 = 1f + p.organic;
+        for (int k = 0; k < TerraceCandidates && n < MaxPools; k++)
+        {
+            float ang = 6.2831853f * H2(k, 11, sd);
+            float rad = (float)System.Math.Sqrt(H2(k, 12, sd)) * 0.8f * s.Rk;
+            float R = 1.2f + 2.3f * H2(k, 13, sd);
+            float rt = 1.7f * R * a1;
+            if (rad + rt > s.Rk + 2f) { rad = s.Rk + 2f - rt; if (rad < 0f) continue; }
+            float x = s.x + rad * (float)System.Math.Cos(ang), z = s.z + rad * (float)System.Math.Sin(ang);
+            bool ok = true;
+            for (int j = 0; j < n && ok; j++)
+            {
+                float ex = x - pools[j].x, ez = z - pools[j].z;
+                float need = 1.25f * (R + pools[j].R) * a1 + 0.3f;
+                if (ex * ex + ez * ez < need * need) ok = false;
+            }
+            if (!ok) continue;
+            var q = new Pool { terrace = true, x = x, z = z, R = R, warp = p.organic, seed = sd + 101u * (uint)(k + 1) };
+            q.Rt = 1.7f * R; q.Rc = q.R + 0.25f * (q.Rt - q.R);
+            q.L = GroundBase(ref p, x, z) + DomeAt(s, MoundDist(ref p, s, x - s.x, z - s.z));
+            q.level = q.L;
+            q.depth = 0.35f + 0.6f * H2(k, 14, sd);
+            q.rim = p.poolRim * (0.6f + 0.6f * H2(k, 15, sd));
+            pools[n++] = q;
+        }
+        return n;
+    }
+
+    static float Smooth(float t) { t = Sat(t); return t * t * (3f - 2f * t); }
+
+    // A pool built into the ground G at organic distance rw (rw < Rt).
+    public static float PoolHeight(in Pool q, float rw, float G, float rimK)
+    {
+        if (rw < q.R)
+        {
+            float t = rw / q.R, b = 1f - t * t;
+            return q.level - q.depth * b * b;
+        }
+        if (q.geyser)
+        {
+            if (rw < q.Rc)
+            {
+                float t = (rw - q.R) / (q.Rc - q.R);
+                float k = 1f - (1f - t) * (1f - t);        // the inner wall steepens toward the vent
+                return q.level + (q.crest - q.level) * k;
+            }
+            return q.crest + (G - q.crest) * Smooth((rw - q.Rc) / (q.Rt - q.Rc));
+        }
+        float sb = (rw - q.R) / (q.Rt - q.R);
+        float w = sb < 0.25f ? (float)System.Math.Sin(sb * 6.2831853f) : 1f - Smooth((sb - 0.25f) / 0.75f);
+        float h = q.L + (G - q.L) * Smooth(sb) + q.rim * rimK * w;
+        // a closed ring above the water (the crest, sb = 0.25), then free to meet lower ground
+        float lo = q.level + 0.35f * q.rim * w - 100f * Smooth((sb - 0.25f) / 0.5f);
+        h = h > lo ? h : lo;
+        // terraces: past the shore, a neighbour's lip or the mound is never cut down
+        if (q.terrace && G > h) h += (G - h) * Smooth((sb - 0.05f) / 0.24f);   // a riser up to the higher ground, whole by sb 0.29 (a neighbour's crest is never nearer)
+        return h;
+    }
+
+    // The ground with a spring built in; shore = the organic distance to the
+    // nearest shore (negative under water), for the shading.
+    public static float SpringGround(ref SulfurGpuParams p, in Spring s, float x, float z, float G, out float shore)
+    {
+        System.Span<Pool> pools = stackalloc Pool[MaxPools];
+        int n = SpringPools(ref p, s, pools);
+        float H = G;
+        if (s.kind == KindTerraces) H = G + DomeAt(s, MoundDist(ref p, s, x - s.x, z - s.z));
+        shore = 1e9f;
+        for (int i = 0; i < n; i++)
+        {
+            float rw = WarpedDist(pools[i], x - pools[i].x, z - pools[i].z, out float rimK);
+            float sd = rw - pools[i].R;
+            if (sd < shore) shore = sd;
+            if (rw < pools[i].Rt) H = PoolHeight(pools[i], rw, H, rimK);
+        }
+        return H;
+    }
+
+    // The ground: the plain's hills (faded out under the rock regions, so the
+    // XT95 terrain keeps its own reference) with the springs built in.
+    // springNear: 1 on a spring's footprint, fading to 0 a cluster's reach
+    // beyond it (keeps cluster rocks out of the pools and craters).
+    public static float Ground(ref SulfurGpuParams p, float x, float z, float region, out float springNear, out float shore)
+    {
+        springNear = 0f; shore = 1e9f;
+        float G = GroundBase(ref p, x, z) * (1f - region);
+        if (p.springChance <= 0f) return G;
+        int cx = (int)System.Math.Floor(x * p.invSpringCell), cz = (int)System.Math.Floor(z * p.invSpringCell);
+        if (!SpringCell(ref p, cx, cz, out Spring s)) return G;
+        float dx = x - s.x, dz = z - s.z;
+        float rr = (float)System.Math.Sqrt(dx * dx + dz * dz);
+        float reach = 1.25f * p.clusterRMax + 2f;
+        if (rr >= s.Rt + reach) return G;
+        springNear = 1f - Smooth((rr - s.Rt) / reach);
+        if (rr >= s.Rt + 8f || !SpringFlat(ref p, s)) return G;
+        if (rr >= s.Rt) { SpringGround(ref p, s, x, z, G, out shore); return G; }   // shading reach only
+        return SpringGround(ref p, s, x, z, G, out shore);
+    }
+
+    // Fumaroles: steaming vents in the ground, 1-5 clustered per cell (anywhere in
+    // the biome: the spawner finds the surface). Vent k of cell (cx, cz).
+    public const int MaxVents = 5;
+    public static bool Fumarole(ref SulfurGpuParams p, int cx, int cz, int k, out float x, out float z, out float strength)
+    {
+        x = z = strength = 0f;
+        uint sd = p.seed + 71u;
+        if (p.fumaroleChance <= 0f || SH(cx, cz, 0, sd) >= p.fumaroleChance) return false;
+        int count = 1 + (int)(SH(cx, cz, 1, sd) * MaxVents * 0.999f);
+        if (k >= count) return false;
+        float cxm = (cx + 0.5f) * p.fumaroleCell + (SH(cx, cz, 2, sd) * 2f - 1f) * 0.2f * p.fumaroleCell;
+        float czm = (cz + 0.5f) * p.fumaroleCell + (SH(cx, cz, 3, sd) * 2f - 1f) * 0.2f * p.fumaroleCell;
+        float ang = 6.2831853f * SH(cx, cz, 10 + k, sd);
+        float rad = (float)System.Math.Sqrt(SH(cx, cz, 20 + k, sd)) * 0.18f * p.fumaroleCell;
+        x = cxm + rad * (float)System.Math.Cos(ang);
+        z = czm + rad * (float)System.Math.Sin(ang);
+        strength = 0.3f + 0.7f * SH(cx, cz, 30 + k, sd);
+        return true;
+    }
+
+    public static float Ground(ref SulfurGpuParams p, float x, float z, float region, out float springNear) => Ground(ref p, x, z, region, out springNear, out _);
+
+    public static float Ground(ref SulfurGpuParams p, float x, float z) => Ground(ref p, x, z, Region(ref p, x, z), out _);
 
     // the rock sub-biome's weight, 0..1
     public static float Region(ref SulfurGpuParams p, float x, float z)
@@ -354,17 +667,17 @@ public static class SulfurMath
 
     public static float Density(ref SulfurGpuParams p, float x, float y, float z, float fw)
     {
-        float G = Ground(ref p, x, z);
+        float r = Region(ref p, x, z);
+        float G = Ground(ref p, x, z, r, out float sn);
         float yb = y - p.baseHeight;
         float g = G - yb;
-        float r = Region(ref p, x, z);
         float dens = g;
         if (r > 0f)
         {
             float D = Disp(ref p, x * p.noiseFreq, (yb - G) * p.noiseFreq, z * p.noiseFreq, fw * p.noiseFreq);
             dens = g + r * (p.rockLift - p.dispAmp * D);
         }
-        float m = Cluster(ref p, x, z, r);
+        float m = Cluster(ref p, x, z, r) * (1f - sn);
         if (m > 0f && g + p.clusterLift * m + p.smallAmp * m * 0.97f > dens)
         {
             float D1 = Disp1(ref p, x * p.smallFreq, (yb - G) * p.smallFreq, z * p.smallFreq, fw * p.smallFreq);

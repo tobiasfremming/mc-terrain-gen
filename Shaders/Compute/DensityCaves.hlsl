@@ -89,7 +89,7 @@ struct CavePrim
 float MC_CaveEvalCavernic(CavePrim P, float3 q, float fw)
 {
     float3 d = q - P.a;
-    return MC_CavHallAir(dot(d, P.e1), dot(d, P.up), dot(d, P.e2), fw, P.lake.x, P.radii.x, P.radii.y, P.radii.z, P.lake.y, P.r, P.lake.z);
+    return MC_CavHallAir(dot(d, P.e1), dot(d, P.up), dot(d, P.e2), fw, P.lake.x, P.radii.x, P.radii.y, P.radii.z, P.lake.y, P.r);
 }
 
 float MC_CaveCavernicOuter(CavePrim P, float3 p)

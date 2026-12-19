@@ -6,19 +6,24 @@ using UnityEngine;
 // GPU twin: Shaders/Compute/CaveCavernic.hlsl (same op order). Prototype and
 // floater checks: scratchpad cavernic/hall.py.
 //
-// Changes from his map(), all for a bounded, meshable cave:
+// Changes from his map(), all for a bounded, meshable cave (rework 2026-12-19:
+// his structure untouched, after "it doesn't look like the shader"):
 // - every gyroid octave fades out by the sample spacing (full strength down to
-//   16 samples per wavelength, gone at 4), so coarse LODs do not alias;
-// - his "intermediate structure" (the horizontal layering) fades out near the
-//   water (0.7 -> 1.3 units up) and high in the ceiling (1.8 -> 2.2): it sliced
-//   his pillars into hundreds of floating pieces (0 floaters at 2 and 4 m, 3
-//   single specks at 1 m in a 240 m hall after the fade, from 727);
-// - a slow bend (warp) breaks his exact periodicity, zero along the lane under
-//   the abyss (|x| < 0.5 units), which his camera path keeps open;
+//   16 samples per wavelength, gone at 4), so coarse LODs do not alias; an
+//   octave of his abs() noises (noise2, noise4) fades to its mean (E|gyroid| =
+//   0.7546) instead of to 0, so a coarse sample keeps his rock-to-air balance
+//   (fading to 0 opened the cave up: 46 % air instead of his 42 % at 1 m);
 // - the hall closes in to rock over its edge (his field deflated by up to 2
 //   units, more than it can ever reach), and a lake bed lies 1.5-10 m under the
 //   water (his water plane is our water: CaveLab fills it).
-// His water noise, colours and reflections are not part of the field.
+// No height fades, no bend: 0 floaters at 2 and 4 m in a 440 m hall (prototype
+// scratchpad cav2/floaters.py). His water noise, colours and reflections are
+// not part of the field.
+// At LOD0's 0.5 m spacing the octaves between 0.5 and 2 m came back and broke
+// off specks (18 floaters, 12 under 1 m, in six 64 x 40 x 64 m boxes), so the
+// band-limit width never goes under MinFeature: the mesh carries nothing finer
+// than 1 m (1 floater left, a 6.4 m piece; docs/terrain-research/
+// 2026-12-19-floater-diagnosis.md 2.4, model fwfloor.py).
 public static class CavernicMath
 {
     const float Tau = 6.2831853f;
@@ -43,6 +48,11 @@ public static class CavernicMath
 
     static float Mod(float x, float m) => x - m * Mathf.Floor(x / m);
 
+    const float GyrAbsMean = 0.7546f;   // E|gyroid|: where a faded abs() octave goes
+
+    // Floor (metres) on the sample spacing HallAir band-limits by. HLSL twin: MC_CAV_MIN_FEATURE.
+    public const float MinFeature = 1f;
+
     // His map() without the water: > 0 in air (shader units; y = -1 is his water).
     public static float Leon(float x, float y, float z, float fwU)
     {
@@ -57,13 +67,11 @@ public static class CavernicMath
         float shape = Mathf.Sqrt(rx * rx + ry * ry + rz * rz) - g / 1.5f;
         shape = Mathf.Max(dist, Mathf.Abs(shape) - 0.1f);
         dist = Mathf.Max(dist, -Mathf.Abs(shape) * 0.5f);
-        // intermediate structure: noise(5x, 1.5y, 5z), faded near the water and high up
-        float h = qy + 1f;
-        float lw = Ss(0.7f, 1.3f, h) * (1f - Ss(1.8f, 2.2f, h));
+        // intermediate structure: noise(5x, 1.5y, 5z)
         float n = 0f;
         a = 0.5f;
         for (int i = 0; i < 3; i++) { n += Gyr(5f * x / a, 1.5f * y / a, 5f * z / a) * a * Fd(fwU, Tau * a / 5f); a *= 0.5f; }
-        dist += Mathf.Abs(n) * 0.2f * lw;
+        dist += Mathf.Abs(n) * 0.2f;
         // medium vertical details: noise(10x, 2y, 10z)
         n = 0f;
         a = 0.5f;
@@ -74,14 +82,14 @@ public static class CavernicMath
         float px = 3f * x, py = 10f * (y + Mathf.Cos(z * 2f) * 0.05f), pz = 3f * z;
         float r = 0f;
         a = 0.5f;
-        for (int i = 0; i < 3; i++) { py += r * 0.5f; r += Mathf.Abs(Gyr(px / a, py / a, pz / a) * a) * Fd(fwU, Tau * a / 10f); a *= 0.5f; }
+        for (int i = 0; i < 3; i++) { py += r * 0.5f; float f = Fd(fwU, Tau * a / 10f); r += Mathf.Abs(Gyr(px / a, py / a, pz / a) * a) * f + (1f - f) * GyrAbsMean * a; a *= 0.5f; }
         float r2 = r * r;
         dist -= r2 * r2 * 0.03f;
         // surface details: noise2(10x, 10y, 20z)
         px = 10f * x; py = 10f * y; pz = 20f * z;
         r = 0f;
         a = 0.5f;
-        for (int i = 0; i < 6; i++) { pz += r * 0.5f; r += Mathf.Abs(Gyr(px / a, py / a, pz / a) * a) * Fd(fwU, Tau * a / 20f); a *= 0.5f; }
+        for (int i = 0; i < 6; i++) { pz += r * 0.5f; float f = Fd(fwU, Tau * a / 20f); r += Mathf.Abs(Gyr(px / a, py / a, pz / a) * a) * f + (1f - f) * GyrAbsMean * a; a *= 0.5f; }
         dist -= r * 0.05f;
         // inflate / deflate along z, and the ceiling
         dist -= 0.1f + 0.1f * Mathf.Sin(qz);
@@ -99,15 +107,14 @@ public static class CavernicMath
     }
 
     // The hall's air (metres, < 0 in air), local metres from the water point on the lane.
-    // S: metres per unit; (hx, top, hz): the inner box; W: the closing edge; z0: phase along the hall; warp: the bend.
-    public static float HallAir(float lx, float ly, float lz, float fw, float S, float hx, float top, float hz, float W, float z0, float warp)
+    // S: metres per unit; (hx, top, hz): the inner box; W: the closing edge; z0: phase along the hall (his travel).
+    // minFeature: the floor on fw (tests pass 0 to see the unfloored field; the GPU always uses MinFeature).
+    public static float HallAir(float lx, float ly, float lz, float fw, float S, float hx, float top, float hz, float W, float z0,
+                                float minFeature = MinFeature)
     {
         float inv = 1f / S;
         float sx = lz * inv, sy = -1f + ly * inv, sz = z0 + lx * inv;
-        float wz = Ss(0.5f, 2f, Mathf.Abs(sx));
-        sx += warp * Mathf.Sin(0.31f * sz + 1.7f) * wz;
-        sz += warp * 0.8f * Mathf.Sin(0.43f * sx + 0.6f) * wz;
-        float d = Leon(sx, sy, sz, fw * inv);
+        float d = Leon(sx, sy, sz, Mathf.Max(fw, minFeature) * inv);
         float ex = Mathf.Max(Mathf.Abs(lx) - hx, 0f), ez = Mathf.Max(Mathf.Abs(lz) - hz, 0f), et = Mathf.Max(ly - top, 0f);
         d -= 2f * Ss(0f, 1f, Mathf.Sqrt(ex * ex + ez * ez + et * et) / W);
         float air = -S * d;

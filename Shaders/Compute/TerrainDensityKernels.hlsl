@@ -49,16 +49,19 @@ uint MC_FindRequest(uint key, bool cells)
 
 uint MC_RequestOfVoxel(uint globalIdx)
 {
-    [branch] if (_RequestLookupLinear == 0u) return MC_FindRequest(globalIdx, false);
-    uint reqIdx = 0;
-    for (uint i = 0; i < _RequestCount; i++)
+    uint reqIdx = 0;   // one return: fxc warned "potentially uninitialized" on the early-return form
+    [branch] if (_RequestLookupLinear == 0u) reqIdx = MC_FindRequest(globalIdx, false);
+    else
     {
-        GridRequest r = _Requests[i];
-        uint voxelCount = r.countX * r.countY * r.countZ;
-        if (globalIdx >= r.voxelOffset && globalIdx < r.voxelOffset + voxelCount)
+        for (uint i = 0; i < _RequestCount; i++)
         {
-            reqIdx = i;
-            break;
+            GridRequest r = _Requests[i];
+            uint voxelCount = r.countX * r.countY * r.countZ;
+            if (globalIdx >= r.voxelOffset && globalIdx < r.voxelOffset + voxelCount)
+            {
+                reqIdx = i;
+                break;
+            }
         }
     }
     return reqIdx;
@@ -104,15 +107,18 @@ void CSMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 // The request owning cell `c` (as MC_RequestOfVoxel does for voxels).
 uint MC_RequestOfCell(uint c)
 {
-    [branch] if (_RequestLookupLinear == 0u) return MC_FindRequest(c, true);
-    uint reqIdx = 0;
-    for (uint i = 0; i < _RequestCount; i++)
+    uint reqIdx = 0;   // one return (see MC_RequestOfVoxel)
+    [branch] if (_RequestLookupLinear == 0u) reqIdx = MC_FindRequest(c, true);
+    else
     {
-        GridRequest r = _Requests[i];
-        if (c >= r.cellOffset && c < r.cellOffset + r.cellCount)
+        for (uint i = 0; i < _RequestCount; i++)
         {
-            reqIdx = i;
-            break;
+            GridRequest r = _Requests[i];
+            if (c >= r.cellOffset && c < r.cellOffset + r.cellCount)
+            {
+                reqIdx = i;
+                break;
+            }
         }
     }
     return reqIdx;

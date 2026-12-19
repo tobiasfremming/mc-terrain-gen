@@ -154,7 +154,7 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma fragment Frag
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
-            #pragma multi_compile_fog
+            #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
             // debug view (Marching Cubes/Debug/Terrain Tile Grid): a GLOBAL shader_feature, so builds strip it
             // and the default variant -- the compile budget -- carries none of its code
@@ -396,7 +396,8 @@ Shader "MarchingCubes/Sand Terrain"
                     }
                 }
                 sandy = saturate(sandy);
-                WaterApplyCaustics(i.positionWS, n, albedo);   // underwater caustics; no-op without water
+                float wetAll;   // WaterWetness here, once: the albedo darkening below and the wet specular use it
+                WaterApplyCausticsWet(i.positionWS, n, albedo, wetAll);   // underwater caustics; no-op without water
 
                 tnX = half3(tnX.xy + (half2)n.zy, abs(tnX.z) * (half)n.x);
                 tnY = half3(tnY.xy + (half2)n.xz, abs(tnY.z) * (half)n.y);
@@ -454,7 +455,7 @@ Shader "MarchingCubes/Sand Terrain"
 
                 // per-layer GGX specular (Task 7): ice, snow, wet ground; zero on
                 // sand. Wet = under or just above a water body.
-                half wet = (_WaterCount > 0.5 || _WaterFieldWetRect.z > 0.0) ? (half)WaterWetness(i.positionWS) : 0.0h;
+                half wet = (half)wetAll;
                 color += MC_TerrainSpecular(nDetail, V, mainLight, surf, wet, nVariance) * lerp(1.0h, occ, 0.35h);
 
                 // sparse sparkle glints near the sun's mirror direction.

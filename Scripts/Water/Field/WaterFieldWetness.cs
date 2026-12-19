@@ -33,9 +33,15 @@ public sealed class WaterFieldWetness : IDisposable
     static readonly int ShoreParamsId = Shader.PropertyToID("_WaterShoreParams");
 
     // The reflected caustics' gates (mirror of WaterFieldReflectGate in WaterCaustics.hlsl; keep the two identical):
-    // none under DeepMin (0.05 m) of water, full from DeepFull (0.3 m), both from _WaterFieldCaustics2.zw; none on faces pointing up (normal y over 0.8), full from y 0.3 down.
+    // none under DeepMin (0.05 m) of water, full from DeepFull (0.3 m), both from _WaterFieldCaustics2.zw; none on faces pointing
+    // straight up (normal y over 0.97: flat shores stay plain), full from y 0.5 down (MC_REFLECT_FACING_*: slopes catch some).
     public const float DeepMin = 0.05f, DeepFull = 0.3f, UnderwaterRamp = 0.15f, CaveUnderwaterStrength = 0.5f;   // defaults; published each frame (WaterField), the shader falls back to 0.3 / 0.8 / 0.45 when unset
-    public const float FacingFull = 0.3f, FacingNone = 0.8f;
+    public const float FacingFull = 0.5f, FacingNone = 0.97f;
+    // The field water's underwater caustics with depth (mirror of WaterFieldDepthResponse): full from the ramp down to
+    // UnderwaterFullDepth (MC_FIELD_CAUSTIC_FULL), then e-folding over UnderwaterDepthFade (_WaterFieldCaustics3.w).
+    public const float UnderwaterFullDepth = 2.5f, UnderwaterDepthFade = 6f;
+    // A pixel more than this under its column's floor is in another cavity (MC_FIELD_CAUSTIC_WALL); within it, an underwater wall.
+    public const float UnderwaterWallReach = 4f;
     static readonly float[] BakedDepths = WaterCausticsBake.Settings.Default.depths;   // the flipbook's layout (no per-frame allocation)
     static readonly int WaterCountId = Shader.PropertyToID("_WaterCount");
 
@@ -76,6 +82,11 @@ public sealed class WaterFieldWetness : IDisposable
         if (below <= 1e-4f) return 0f;
         return Smooth(deepMin, Mathf.Max(deepFull, deepMin + 1e-3f), columnDepth) * Smooth(0f, ramp, below);
     }
+
+    // 0..1: the depth response of the field water's underwater caustics `depth` m under the surface (CPU mirror of
+    // WaterFieldDepthResponse in WaterCaustics.hlsl; keep the two identical).
+    public static float UnderwaterDepthResponse(float depth, float ramp = UnderwaterRamp, float fade = UnderwaterDepthFade)
+        => Smooth(0f, ramp, depth) * Mathf.Exp(-Mathf.Max(depth - UnderwaterFullDepth, 0f) / Mathf.Max(fade, 1e-3f));
 
     public WaterFieldWetness(ComputeShader cs)
     {
@@ -158,7 +169,8 @@ public sealed class WaterFieldWetness : IDisposable
     // WaterSystem's default parameters) only when no WaterSystem is enabled; else WaterSystem's own values stand.
     public static void PublishCaustics(float strength, float heightFade, float distFade, float scale, float underwater,
                                        float flowSpeedup, Texture2DArray flipbook,
-                                       float deepMin = DeepMin, float deepFull = DeepFull, float underwaterRamp = UnderwaterRamp, float caveUnderwater = CaveUnderwaterStrength, bool caveWater = true)
+                                       float deepMin = DeepMin, float deepFull = DeepFull, float underwaterRamp = UnderwaterRamp, float caveUnderwater = CaveUnderwaterStrength, bool caveWater = true,
+                                       float underwaterDepthFade = UnderwaterDepthFade)
     {
         var ws = WaterSystem.Instance;
         bool own = ws == null || !ws.isActiveAndEnabled;
@@ -186,7 +198,7 @@ public sealed class WaterFieldWetness : IDisposable
         }
         Shader.SetGlobalVector(CausticsId, new Vector4(Mathf.Max(0f, strength), Mathf.Max(0.01f, heightFade), Mathf.Max(0.01f, distFade), Mathf.Max(0.05f, scale)));
         Shader.SetGlobalVector(Caustics2Id, new Vector4(fast, Mathf.Max(0f, underwater), Mathf.Max(0f, deepMin), Mathf.Max(deepMin + 0.01f, deepFull)));
-        Shader.SetGlobalVector(Caustics3Id, new Vector4(Mathf.Max(0.02f, underwaterRamp), Mathf.Max(0f, caveUnderwater), caveWater ? 1f : 0f, 0f));
+        Shader.SetGlobalVector(Caustics3Id, new Vector4(Mathf.Max(0.02f, underwaterRamp), Mathf.Max(0f, caveUnderwater), caveWater ? 1f : 0f, Mathf.Max(0.1f, underwaterDepthFade)));
     }
 
     static Texture2D Read(RenderTexture rt, TextureFormat f)

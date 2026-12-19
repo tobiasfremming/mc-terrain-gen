@@ -145,17 +145,26 @@ public partial class PlantScatter
         => TerrainNoise.Hash(unchecked((uint)(face * 73856093 + a)), unchecked((uint)b), unchecked((uint)ctx.seed));
 
     // Ground height above the planet centre (globe) or y (flat) under `anchor`, and the outward normal.
+    // FindGround, as plants: rock the mesher removes as floating is skipped, so no rock rests on a floater
+    // that is not drawn.
     static bool RockGround(BuildContext ctx, Vector3 anchor, bool globe, out float h, out Vector3 normal)
     {
         if (globe)
         {
-            bool ok = FindSurface(ctx.field, ctx.planetCentre + anchor * ctx.rHi, -anchor, ctx.rHi - ctx.rLo, ctx.filterWidth, out float depth, out normal);
+            bool ok = FindGround(ctx, ctx.planetCentre + anchor * ctx.rHi, -anchor, ctx.rHi - ctx.rLo, ctx.filterWidth, out float depth, out normal);
             h = ctx.rHi - depth;
             return ok;
         }
-        bool hit = FindSurface(ctx.field, new Vector3(anchor.x, ctx.flatTop, anchor.z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth, out float d, out normal);
+        bool hit = FindGround(ctx, new Vector3(anchor.x, ctx.flatTop, anchor.z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth, out float d, out normal);
         h = ctx.flatTop - d;
         return hit;
+    }
+
+    // RockGround on a flat world over `field`, with `floaters` as the mesher's floater probe (null: off). For tests.
+    internal static bool FlatRockGroundForTest(DensityField field, ChunkFloaterProbe floaters, Vector3 anchor, float top, float bottom, float fw, out float h)
+    {
+        var ctx = new BuildContext { field = field, floaters = floaters, flatTop = top, flatBottom = bottom, filterWidth = fw };
+        return RockGround(ctx, anchor, false, out h, out _);
     }
 
     // The anchor `dx` metres along t1 and `dz` along t2 from `centre` (flat: t1 = +x, t2 = +z).

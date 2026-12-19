@@ -10,6 +10,14 @@
 //   dry corner of a quad that has a wet corner: height clamped to [lowest wet corner - _Sink, lowest wet corner], so the
 //            quad's dry half never skirts down to a low floor nor climbs a bank (the shader's coverage fade ends the plate).
 //   gradient = central difference over the 2 x 2 block (cells without a surface take the corner height): the normal.
+//   thin lift (wet corners of FLOWING thin water: mirror WaterFieldSurfaceRenderer.ThinLift) is added here, BEFORE the
+//            dry-corner clamp, so a shore quad's dry edge rises with its lifted water instead of drooping under it.
+// Second pass, CSShareDry (2026-12-19 edge skips): the clamp above is per quad, so one grid vertex that is dry got a
+// different height in each quad sharing it (each clamped to its own lowest wet corner): the shared edges split into
+// steps of a few cm to 20 cm along streams. CSShareDry gives every dry vertex ONE height, the minimum of the clamped
+// heights of the drawn quads that share it and are dry there (the same 2 x 2 walk: corner k^1 of the x neighbour's
+// quad, k^2 of the z neighbour's, k^3 of the diagonal's). A quad outside the drawn square keeps its own value.
+// CSCorners writes _CornersRaw; CSShareDry reads it and writes _Corners (what the surface shader draws).
 // A full cell-layer (water up to its ceiling, within _FullTol: a pressurised layer, e.g. under a ledge below a lake's
 // surface) has no free surface: it draws no quad and is no wet cell for its neighbours' corners, which otherwise
 // averaged in its ceiling and were clamped to it (the lake dipped to the ledge's underside: "streams on the overhang
@@ -18,6 +26,7 @@
 // cell-layer's own ceiling (a pocket under a ledge does not climb to the lake beside it): they are separate sheets.
 // Index: corner k (k = sx + 2 sz, 1 = the +x / +z side) of local cell-layer q is q * 4 + k.
 #pragma kernel CSCorners
+#pragma kernel CSShareDry
 
 #define WF_NONE 0xffffffffu
 
@@ -35,9 +44,20 @@ StructuredBuffer<uint> _Flags;      // 1 valid, 2 drain, 4 open sky
 StructuredBuffer<uint> _Links;      // per direction (0 +x, 1 -x, 2 +z, 3 -z) the neighbour column's layer, 8 bits; 255 none
 StructuredBuffer<float> _Depth;
 StructuredBuffer<float2> _Vel;
-RWStructuredBuffer<Corner> _Corners;
+RWStructuredBuffer<Corner> _CornersRaw;   // CSCorners' output: each quad clamped on its own
+RWStructuredBuffer<Corner> _Corners;      // CSShareDry's output: dry vertices shared
 uint _N, _L, _I0, _J0, _W;
 float _Cell, _WetDepth, _Sink, _FallDrop, _FullTol, _RoofTol;
+float _ThinLift, _ThinSpeedFull, _ThinSlopeLo, _ThinSlopeHi;   // the surface renderer's thin-water lift (its tunables)
+
+// The thin-water lift of a wet corner (mirror: WaterFieldSurfaceRenderer.ThinLift; the shader's WFFlowing gate): flowing
+// thin water only (a sloped surface that moves), growing with the slope to 0.10 m, none from 0.30 m of depth.
+float WCThinLift(float depth, float2 g, float2 v)
+{
+    float gm = length(g);
+    float flowing = smoothstep(_ThinSlopeLo, max(_ThinSlopeHi, _ThinSlopeLo + 1e-4), gm) * saturate(length(v) / max(_ThinSpeedFull, 1e-4));
+    return max(_ThinLift, min(0.06 * gm, 0.10)) * (1.0 - smoothstep(0.10, 0.30, depth)) * flowing;
+}
 
 static const int2 WC_OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
 
@@ -69,13 +89,13 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
     none.depth = -1.0;
     if (i >= _N || j >= _N)
     {
-        [unroll] for (uint k0 = 0; k0 < 4; k0++) _Corners[q * 4 + k0] = none;
+        [unroll] for (uint k0 = 0; k0 < 4; k0++) _CornersRaw[q * 4 + k0] = none;
         return;
     }
     uint a = (j * _N + i) * _L + l;
     if ((_Flags[a] & 1u) == 0 || (WCDepth(a) > _WetDepth && WCFull(a)))
     {
-        [unroll] for (uint k1 = 0; k1 < 4; k1++) _Corners[q * 4 + k1] = none;
+        [unroll] for (uint k1 = 0; k1 < 4; k1++) _CornersRaw[q * 4 + k1] = none;
         return;
     }
     bool aWet = WCWet(a);
@@ -119,11 +139,13 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
             ceilMin = min(ceilMin, _Ceil[id]);
         }
         Corner o;
+        float2 vMean = 0.0;
         if (n > 0.0)
         {
+            vMean = sumV / n;
             o.height = min(sumH / n, ceilMin);
             o.depth = sumD / n;
-            o.vel = WCPack(sumV / n);
+            o.vel = WCPack(vMean);
         }
         else
         {
@@ -133,7 +155,9 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
         }
         float2 g = 0.0;
         [unroll] for (int e = 0; e < 4; e++) g += side[e] * (use[e] ? surf[e] : o.height);
-        o.grad = WCPack(n > 0.0 ? g / (2.0 * _Cell) : float2(0.0, 0.0));
+        float2 gc = n > 0.0 ? g / (2.0 * _Cell) : float2(0.0, 0.0);
+        o.grad = WCPack(gc);
+        if (n > 0.0) o.height = min(o.height + WCThinLift(o.depth, gc, vMean), ceilMin);   // before the dry clamp
         co[k] = o;
     }
     // the dry-corner rule: never more than _Sink below the quad's lowest wet corner, never above it
@@ -142,6 +166,58 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
     [unroll] for (uint r2 = 0; r2 < 4; r2++)
     {
         if (wetMin < 1e29 && co[r2].depth <= 0.0) co[r2].height = clamp(co[r2].height, wetMin - _Sink, wetMin);
-        _Corners[q * 4 + r2] = co[r2];
+        _CornersRaw[q * 4 + r2] = co[r2];
     }
+}
+
+// Local quad of cell-layer idx in the drawn square, or WF_NONE when its column is outside the square.
+uint WCLocal(uint idx)
+{
+    if (idx == WF_NONE) return WF_NONE;
+    uint col = idx / _L, l = idx % _L;
+    uint ci = col % _N, cj = col / _N;
+    if (ci < _I0 || cj < _J0 || ci >= _I0 + _W || cj >= _J0 + _W) return WF_NONE;
+    return ((cj - _J0) * _W + (ci - _I0)) * _L + l;
+}
+
+// A quad is drawn when one of its corners has water (WaterFieldSurface.shader: dMax > _WetDepth).
+bool WCDrawn(uint lq)
+{
+    float m = max(max(_CornersRaw[lq * 4].depth, _CornersRaw[lq * 4 + 1].depth), max(_CornersRaw[lq * 4 + 2].depth, _CornersRaw[lq * 4 + 3].depth));
+    return m > _WetDepth;
+}
+
+[numthreads(64, 1, 1)]
+void CSShareDry(uint3 tid : SV_DispatchThreadID)
+{
+    uint q = tid.x;
+    if (q >= _W * _W * _L) return;
+    Corner co[4] = { _CornersRaw[q * 4], _CornersRaw[q * 4 + 1], _CornersRaw[q * 4 + 2], _CornersRaw[q * 4 + 3] };
+    uint c = q / _L, l = q % _L;
+    uint i = _I0 + c % _W, j = _J0 + c / _W;
+    if (i < _N && j < _N && WCDrawn(q))
+    {
+        uint a = (j * _N + i) * _L + l;
+        [unroll] for (uint k = 0; k < 4; k++)
+        {
+            if (co[k].depth > 0.0) continue;   // wet vertices already agree
+            uint dx = (k & 1u) ? 0u : 1u;
+            uint dz = (k & 2u) ? 2u : 3u;
+            uint bx = WCNb(a, dx), bz = WCNb(a, dz);
+            uint dg = bx != WF_NONE ? WCNb(bx, dz) : WCNb(bz, dx);
+            if (dg == WF_NONE && bz != WF_NONE) dg = WCNb(bz, dx);
+            uint nb[3] = { WCLocal(bx), WCLocal(bz), WCLocal(dg) };
+            uint kk[3] = { k ^ 1u, k ^ 2u, k ^ 3u };
+            float h = co[k].height;
+            [unroll] for (uint m = 0; m < 3; m++)
+            {
+                uint lq = nb[m];
+                if (lq == WF_NONE || !WCDrawn(lq)) continue;
+                Corner o = _CornersRaw[lq * 4 + kk[m]];
+                if (o.depth <= 0.0) h = min(h, o.height);
+            }
+            co[k].height = h;
+        }
+    }
+    [unroll] for (uint w = 0; w < 4; w++) _Corners[q * 4 + w] = co[w];
 }

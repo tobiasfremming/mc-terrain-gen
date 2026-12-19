@@ -445,8 +445,10 @@ void CSPatch(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 // One thread group per chunk, after CSPatch (the grid is final) and before
 // CSVertices. "Attached" grows from every solid point on or next to the
 // chunk's faces (lattice -1..1 and cells-1..cells+1: everything a neighbour
-// reads, its halo normals included) through solid neighbours (26-connected, so
-// anything marching cubes could join stays) until nothing changes. A solid
+// reads, its halo normals included) through solid neighbours (18-connected:
+// face and edge neighbours, exactly what the marching-cubes table joins; two
+// solid samples meeting only across a body diagonal are meshed apart, so a
+// chip touching rock at one corner goes) until nothing changes. A solid
 // point it never reaches is a piece wholly inside the chunk, and is set to air.
 // The faces are never written, so seams and LOD transitions are untouched; a
 // piece crossing a chunk face is kept (it may continue next door). If the
@@ -486,12 +488,13 @@ void CSFloaters(uint3 groupId : SV_GroupID, uint gti : SV_GroupIndex)
         {
             uint wI = i2 >> 5, bit = 1u << (i2 & 31u);
             if ((gFlSolid[wI] & bit) == 0u || (gFlGround[wI] & bit) != 0u) continue;
-            // (not grounded: an interior point, so all 26 neighbours are in the grid)
+            // (not grounded: an interior point, so all 18 neighbours are in the grid)
             bool g = false;
             [unroll] for (int dz = -1; dz <= 1; dz++)
                 [unroll] for (int dy = -1; dy <= 1; dy++)
                     [unroll] for (int dx = -1; dx <= 1; dx++)
                     {
+                        if (dx != 0 && dy != 0 && dz != 0) continue;   // body diagonal (ChunkMesher.RemoveFloaters)
                         uint j = (uint)((int)i2 + (dz * (int)h + dy) * (int)h + dx);
                         if ((gFlGround[j >> 5] & (1u << (j & 31u))) != 0u) g = true;
                     }

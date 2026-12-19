@@ -112,8 +112,6 @@ public class CaveSettings : ScriptableObject
     [Range(1.5f, 4f)] public float cavernicTop = 3f;
     [Tooltip("Width (m) of the hall's edge, over which the Cavernic field closes in to rock.")]
     [Range(15f, 80f)] public float cavernicEdge = 40f;
-    [Tooltip("A slow bend that breaks the field's exact repetition (0: Leon's pure periodic field). The lane under the abyss never bends.")]
-    [Range(0f, 0.6f)] public float cavernicWarp = 0.35f;
 
     [Header("Lake basins (open to the sky, gate g = 1)")]
     [Tooltip("Explicit basins. Each rim follows the uncarved ground at its centre.")]

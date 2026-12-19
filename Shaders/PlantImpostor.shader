@@ -122,7 +122,7 @@ Shader "MarchingCubes/Plant Impostor"
             #pragma fragment Frag
             #pragma multi_compile_instancing
             #pragma instancing_options procedural:FloraSetup
-            #pragma multi_compile_fog
+            #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             // Deliberately NOT Lighting.hlsl. Pulling the full URP lighting
             // stack into this two-triangle shader made the d3d11 compiler
             // fail with "out of memory while parsing" inside Shadows.hlsl on

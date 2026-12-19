@@ -479,6 +479,48 @@ namespace TerrainGen.Tests
             Debug.Log($"[WaterFieldTests] perf mean of 3: FillBasin {fillSum / 3:F2} ms, edit rebuild {editSum / 3:F2} ms");
         }
 
+        // Perf_BuildAllNow_Ms: timing for perf Task 6 (links on the GPU). A 256 m window (16 CPU tiles) on the bowl field,
+        // Begin + BuildAllNow. Run on demand.
+        [Test, Explicit, Category("GPU")]
+        public void Perf_BuildAllNow_Ms()
+        {
+            var times = new List<double>();
+            for (int run = 0; run < 3; run++)
+            {
+                Cleanup();
+                var f = Field<BowlField>();
+                f.c = new Vector2(128f, 128f);
+                var w = Host(f, 256f, new Vector3(128f, 0f, 128f), 6f, build: false);
+                w.End();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                w.Begin(new Vector3(128f, 0f, 128f));
+                w.BuildAllNow();
+                times.Add(sw.Elapsed.TotalMilliseconds);
+                Assert.IsTrue(w.Ready);
+            }
+            Debug.Log($"[WaterFieldTests] perf 256 m CPU-tile window, Begin + BuildAllNow ms: {string.Join(", ", times.ConvertAll(x => x.ToString("F1")))}");
+        }
+
+        // Perf Task 6: tiles built progressively through Tick (GPU links, async mirror) end with the CPU grid's links equal to
+        // a fresh CPU link of the whole window.
+        [Test, Category("GPU")]
+        public void CpuTiles_LinksEqualFreshLink()
+        {
+            var f = Field<BowlField>();
+            f.c = new Vector2(128f, 128f);
+            var w = Host(f, 256f, new Vector3(128f, 0f, 128f), 6f, build: false);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!w.Ready && sw.Elapsed.TotalSeconds < 20) { w.Tick(0.02f); System.Threading.Thread.Sleep(1); }
+            Assert.IsTrue(w.Ready, "every tile lands through Tick");
+            var g = w.Grid;
+            var copy = (uint[])g.Links.Clone();
+            WaterColumns.Link(g, 0, 0, g.N - 1, g.N - 1);
+            int valid = 0;
+            foreach (var fl in g.Flags) if ((fl & WaterColumns.FlagValid) != 0) valid++;
+            Assert.Greater(valid, g.N * g.N / 2, "the bowl has open air");
+            CollectionAssert.AreEqual(copy, g.Links);
+        }
+
         [Test, Category("GPU")]
         public void FillBasin_FillsToLevel_AndConserves()
         {
@@ -1131,17 +1173,41 @@ namespace TerrainGen.Tests
             var w = new GameObject("wf-caustic-defaults").AddComponent<WaterField>();
             try
             {
-                Assert.AreEqual(12f, w.reflectedCausticHeight);
-                Assert.AreEqual(0.4f, w.reflectedCausticStrength);
-                Assert.AreEqual(4f, w.reflectedCausticReach);
+                Assert.AreEqual(16f, w.reflectedCausticHeight);
+                Assert.AreEqual(0.6f, w.reflectedCausticStrength);
+                Assert.AreEqual(6f, w.reflectedCausticReach);
                 float h = w.reflectedCausticHeight, r = w.reflectedCausticReach;
                 Assert.GreaterOrEqual(WaterFieldWetness.ReflectGate(0.35f, 3f, 0f, -1f, h, r), 0.4f, "gour pool, roof 3 m up");
                 Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(0.02f, 1f, 0f, -1f, h, r), "a stream stays off");
                 Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(1f, 1f, 0f, 1f, h, r), "up-facing face: none");
-                Assert.Less(WaterFieldWetness.ReflectGate(1f, 1f, 40f, 0f, h, r), 1e-3f, "far from the water: none");
-                Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(1f, 13f, 0f, -1f, h, r), "above the height limit: none");
+                Assert.Less(WaterFieldWetness.ReflectGate(1f, 1f, 60f, 0f, h, r), 1e-3f, "far from the water: none");
+                Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(1f, 17f, 0f, -1f, h, r), "above the height limit: none");
                 Assert.AreEqual(0.05f, WaterFieldWetness.DeepMin);
                 Assert.AreEqual(0.3f, WaterFieldWetness.DeepFull);
+            }
+            finally { Object.DestroyImmediate(w.gameObject); }
+        }
+
+        // W3 (2026-12-19): the caustics travel farther. Under water: full to 2.5 m, then e-folding over 6 m (was 1.5 m and
+        // 2.5 m: gone by ~6 m). Above water: a wall 7 m from the water still catches some (the probe reaches 7 m, Reach 6 m
+        // fades it), up to 16 m above the surface, and sloped banks catch some (only faces within ~14 deg of up are left out).
+        [Test]
+        public void Caustics_Reach_W3()
+        {
+            var w = new GameObject("wf-caustic-reach").AddComponent<WaterField>();
+            try
+            {
+                Assert.AreEqual(6f, w.underwaterCausticDepthFade);
+                Assert.AreEqual(1f, WaterFieldWetness.UnderwaterDepthResponse(2.4f), 1e-5f, "full to 2.5 m");
+                Assert.AreEqual(Mathf.Exp(-1.5f / 6f), WaterFieldWetness.UnderwaterDepthResponse(4f), 1e-5f);
+                Assert.Greater(WaterFieldWetness.UnderwaterDepthResponse(6f), 0.5f);
+                Assert.That(WaterFieldWetness.UnderwaterDepthResponse(9f), Is.InRange(0.3f, 0.4f), "still visible at 9 m");
+                Assert.Less(WaterFieldWetness.UnderwaterDepthResponse(0.05f), 0.5f, "fades in at the waterline");
+                float h = w.reflectedCausticHeight, r = w.reflectedCausticReach;
+                Assert.Greater(WaterFieldWetness.ReflectGate(1f, 1f, 7f, 0f, h, r), 0.25f, "a wall 7 m from the water");
+                Assert.Greater(WaterFieldWetness.ReflectGate(1f, 10f, 0f, -1f, h, r), 0.1f, "a roof 10 m up");
+                Assert.Greater(WaterFieldWetness.ReflectGate(1f, 1f, 2f, 0.9f, h, r), 0f, "a sloped bank (normal y 0.9)");
+                Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(1f, 1f, 2f, 0.98f, h, r), "a flat shore stays plain");
             }
             finally { Object.DestroyImmediate(w.gameObject); }
         }
@@ -1329,6 +1395,106 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0.05f, WaterFieldSurfaceRenderer.ThinLift(0.03f, 0.1f, 0.05f, 0.5f), 1e-5f);
         }
 
+        // W1 (2026-12-19): the stream look follows the SURFACE SLOPE as well as speed. Standing water moves (a jet through
+        // a pool, a lake's inlet) but its surface is flat: none of the look.
+        [Test]
+        public void Surface_ThinFlow_StandingIsZero()
+        {
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinFlow(0.5f, 0f), 1e-6f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinFlow(1.3f, 0.003f), 1e-6f, "a 1.3 m/s jet across a pool");
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinAlpha(0.08f, 1f, 0.15f, 0f), 1e-6f, "no film on standing water");
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(0.08f, 0f, 0.05f, 1f), 1e-6f, "no lift on standing water");
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.ThinTransmittance(0.08f, 0.8f, 0.7f, 1f, 0.15f, 0f).x, 1e-5f, "no bed darkening");
+        }
+
+        [Test]
+        public void Surface_ThinFlow_StreamIsFull()
+        {
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.ThinFlow(0.5f, 0.03f), 1e-6f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.ThinFlow(0.5f, 0.015f), 1e-6f);
+            Assert.That(WaterFieldSurfaceRenderer.ThinFlow(0.5f, 0.009f), Is.GreaterThan(0.3f).And.LessThan(0.7f), "fades in over the slope band");
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinFlow(0f, 0.3f), 1e-6f, "a still film on a slope (no speed)");
+        }
+
+        // W1 on the corner pass's real data: a bowl pond with a spring at one side drains through a notch into a steep
+        // channel. Everywhere in the standing pool (away from the spring's mound and the notch's weir) the flowing gate is
+        // ~0 - whatever the through-flow's speed - and so is every stream term; the steep channel gets the full look.
+        [Test, Category("GPU")]
+        public void Surface_StillPool_NoStreamLook_SlopeDoes()
+        {
+            var f = Field<NotchBowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), 0.58f), 20.0, "the pond");
+            Vector3 spring = new Vector3(26.5f, 0.45f, 32.5f);
+            Assert.GreaterOrEqual(w.AddSpring(spring, 0.1f), 0);
+            w.SettleNow(40f);
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
+            var g = w.Grid;
+            using var corners = new WaterFieldCorners(cs);
+            corners.Run(w.Sim, g, 0, 0, g.N);
+            var c = corners.ReadNow();
+            int pool = 0, poolFlowing = 0, chan = 0;
+            float poolMax = 0f, poolMaxSpeed = 0f, poolOldGate = 0f, chanMax = 0f, chanLook = 0f;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float x = g.Origin.x + i + 0.5f, z = g.Origin.z + j + 0.5f;
+                    float dx = x - f.c.x, dz = z - f.c.y;
+                    bool inPool = dx < 6f && dx * dx + dz * dz < 64f && (new Vector2(x, z) - new Vector2(spring.x, spring.z)).magnitude > 3f;
+                    bool inChannel = dx > 13.5f && dx < 16.5f && Mathf.Abs(dz) < 1.5f;
+                    if (!inPool && !inChannel) continue;
+                    int q = (j * g.N + i) * L;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        var co = c[q * 4 + k];
+                        if (co.depth <= WaterFieldCorners.WetDepth) continue;
+                        float speed = co.Velocity.magnitude, grad = co.Gradient.magnitude;
+                        float flow = WaterFieldSurfaceRenderer.ThinFlow(speed, grad);
+                        float look = WaterFieldSurfaceRenderer.ThinAlpha(co.depth, speed, 0.15f, grad);
+                        if (inPool)
+                        {
+                            pool++;
+                            if (flow > 0.05f) poolFlowing++;
+                            poolMax = Mathf.Max(poolMax, look);
+                            poolMaxSpeed = Mathf.Max(poolMaxSpeed, speed);
+                            poolOldGate = Mathf.Max(poolOldGate, Mathf.Clamp01(speed / 0.15f));
+                        }
+                        else { chan++; chanMax = Mathf.Max(chanMax, flow); chanLook = Mathf.Max(chanLook, look); }
+                    }
+                }
+            Debug.Log($"[WaterFieldTests] still pool: {pool} wet corners, {poolFlowing} flowing, max thin look {poolMax:F3}, max speed {poolMaxSpeed:F3} m/s " +
+                      $"(old speed gate max {poolOldGate:F2}); channel: {chan} wet corners, max flowing {chanMax:F2}, max thin look {chanLook:F2}");
+            Assert.Greater(pool, 100);
+            Assert.AreEqual(0, poolFlowing, "standing water is never flowing");
+            Assert.Less(poolMax, 0.05f, "no stream look in the pool");
+            Assert.Greater(chan, 4);
+            Assert.Greater(chanMax, 0.9f, "the steep channel flows");
+            Assert.Greater(chanLook, 0.3f, "and gets the thin-stream look");
+        }
+
+        // W1: a lip into a hole in a pond is a drain: FindLips leaves it out (no sheet); the others still chain.
+        [Test]
+        public void Falls_PondHoleLip_DrawsNoSheet()
+        {
+            var g = new WaterGrid(Vector3.zero, 64, 1f, 20f);
+            var cells = new WaterFieldFalls.LipCell[4];
+            for (int k = 0; k < 4; k++)
+            {
+                int col = (10 + k) * g.N + 20;   // a lip line along z at x = 20, falling +x
+                cells[k] = new WaterFieldFalls.LipCell
+                {
+                    cell = (uint)(col * L), info = 0u, flow = 0.05f, depth = 0.1f, surface = 5f, landY = 1f, landDist = 0.5f, landDepth = 0.5f,
+                };
+            }
+            var lips = new List<WaterFieldFalls.Lip>();
+            Assert.AreEqual(0, WaterFieldFalls.FindLips(cells, 4, g, 0.005f, 1.5f, lips));
+            Assert.AreEqual(1, lips.Count, "a cliff lip: one sheet");
+            for (int k = 0; k < 4; k++) cells[k].info |= 1u << 17;
+            Assert.AreEqual(4, WaterFieldFalls.FindLips(cells, 4, g, 0.005f, 1.5f, lips));
+            Assert.AreEqual(0, lips.Count, "a hole in a pond: no sheet");
+            Assert.IsTrue(cells[0].PondHole);
+        }
+
         // The ~5 cm lift: on a slope break it grows with the gradient (cap 10 cm), vanishes in deep water, and never
         // touches a dry corner (so the shore clamp of the corners compute still holds: no floating at shores).
         [Test]
@@ -1341,6 +1507,146 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(0.5f, 1.5f), 1e-5f);
             Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(-0.02f, 1.5f), 1e-5f);     // dry corner
             Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(0f, 1.5f), 1e-5f);
+        }
+
+        // W2 (2026-12-19 edge skips): a sheet running down a 0.15 plane. Every grid vertex has ONE height across the drawn
+        // quads that share it - the dry ones too (they were clamped per quad, each to its own lowest wet corner: steps of
+        // 5-20 cm between neighbouring quads) - so no step above 1 mm anywhere along the edges.
+        class SlopeField : DensityField
+        {
+            public float S = 0.15f;
+            public float SurfaceY(float x, float z) => -S * x;
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        [Test, Category("GPU")]
+        public void Corners_DryVertexSharedAcrossQuads()
+        {
+            var f = Field<SlopeField>();
+            var w = Host(f, 64f, new Vector3(32f, -4.8f, 32f), 6f);
+            Assert.GreaterOrEqual(w.AddSpring(new Vector3(6.5f, f.SurfaceY(6.5f, 32.5f) + 0.2f, 32.5f), 0.05f), 0);
+            w.SettleNow(20f);
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
+            var g = w.Grid;
+            using var corners = new WaterFieldCorners(cs);
+            corners.Run(w.Sim, g, 0, 0, g.N);
+            var c = corners.ReadNow();
+            int dryShared = 0, wetShared = 0, mixed = 0, dryBad = 0, wetBad = 0, lifted = 0;
+            float dryStep = 0f, wetStep = 0f;
+            for (int vj = 1; vj < g.N; vj++)
+                for (int vi = 1; vi < g.N; vi++)
+                {
+                    float lo = float.MaxValue, hi = float.MinValue, wlo = float.MaxValue, whi = float.MinValue;
+                    int dry = 0, wet = 0;
+                    for (int j = vj - 1; j <= vj; j++)
+                        for (int i = vi - 1; i <= vi; i++)
+                        {
+                            int q = (j * g.N + i) * L;
+                            float dMax = Mathf.Max(Mathf.Max(c[q * 4].depth, c[q * 4 + 1].depth), Mathf.Max(c[q * 4 + 2].depth, c[q * 4 + 3].depth));
+                            if (dMax <= WaterFieldCorners.WetDepth) continue;   // not drawn
+                            var co = c[q * 4 + (vi - i) + 2 * (vj - j)];
+                            if (co.depth > 0f) { wet++; wlo = Mathf.Min(wlo, co.height); whi = Mathf.Max(whi, co.height); }
+                            else { dry++; lo = Mathf.Min(lo, co.height); hi = Mathf.Max(hi, co.height); }
+                        }
+                    if (dry > 0 && wet > 0) { mixed++; continue; }
+                    if (dry >= 2) { dryShared++; dryStep = Mathf.Max(dryStep, hi - lo); if (hi - lo > 0.001f) dryBad++; }
+                    if (wet >= 2) { wetShared++; wetStep = Mathf.Max(wetStep, whi - wlo); if (whi - wlo > 0.001f) wetBad++; }
+                }
+            // the thin lift is in the corners now (before the clamp), and the C# mirror (ThinLift) matches it: at a vertex
+            // with all four cells wet the mean floor is the plane's height there, so height - depth - plane = the lift
+            var d = w.Sim.ReadDepthNow();
+            bool WetCell(int i, int j) => i >= 0 && j >= 0 && i < g.N && j < g.N && d[g.Index(i, j, 0)] > WaterFieldCorners.WetDepth;
+            int parityBad = 0;
+            float parityMax = 0f;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int vi = i + (k & 1), vj = j + (k >> 1);
+                        if (!(WetCell(vi - 1, vj - 1) && WetCell(vi, vj - 1) && WetCell(vi - 1, vj) && WetCell(vi, vj))) continue;
+                        var co = c[g.Index(i, j, 0) * 4 + k];
+                        float lift = co.height - co.depth - f.SurfaceY(g.Origin.x + vi, g.Origin.z + vj);
+                        float want = WaterFieldSurfaceRenderer.ThinLift(co.depth, co.Gradient.magnitude, 0.05f, co.Velocity.magnitude);
+                        parityMax = Mathf.Max(parityMax, Mathf.Abs(lift - want));
+                        if (Mathf.Abs(lift - want) > 0.003f) parityBad++;
+                        if (lift > 0.02f) lifted++;
+                    }
+            Debug.Log($"[WaterFieldTests] thin lift parity (compute vs ThinLift): max |diff| {parityMax * 1000f:F2} mm, {parityBad} over 3 mm");
+            Assert.AreEqual(0, parityBad, "the corner pass's lift matches WaterFieldSurfaceRenderer.ThinLift");
+            Debug.Log($"[WaterFieldTests] shared vertices on the 0.15 plane: {dryShared} dry (max step {dryStep * 100f:F2} cm, {dryBad} over 1 mm), " +
+                      $"{wetShared} wet (max step {wetStep * 100f:F2} cm, {wetBad} over 1 mm), {mixed} wet in one quad and dry in another; {lifted} lifted wet corners");
+            Assert.Greater(dryShared, 20, "the sheet has dry edges shared between quads");
+            Assert.AreEqual(0, dryBad, "every dry vertex has one height");
+            Assert.AreEqual(0, wetBad, "every wet vertex has one height");
+            Assert.Greater(lifted, 10, "the thin lift is applied in the corner pass");
+        }
+
+        // W2: the edge fade's square follows the camera, not the cell grid, and ends one cell inside the drawn square.
+        [Test]
+        public void Surface_DrawSquare_CentredOnCamera()
+        {
+            var a = WaterFieldSurfaceRenderer.DrawSquare(new Vector3(100.3f, 7f, 50.7f), 320, 1f);
+            Assert.AreEqual(100.3f, a.x, 1e-4f);
+            Assert.AreEqual(50.7f, a.y, 1e-4f);
+            Assert.AreEqual(159f, a.z, 1e-4f);
+            Assert.AreEqual(WaterFieldSurfaceRenderer.EdgeFadeWidth, a.w, 1e-4f);
+            var b = WaterFieldSurfaceRenderer.DrawSquare(new Vector3(100.8f, 7f, 50.7f), 320, 1f);
+            Assert.AreEqual(0.5f, b.x - a.x, 1e-4f, "moves with the camera, not by whole cells");
+        }
+
+        // W4 (2026-12-19): the underwater view from the field. A camera 0.5 m under the bowl pond's surface publishes the
+        // underwater globals (the fog's plane at the surface); 0.5 m above clears them.
+        [Test, Category("GPU")]
+        public void Underwater_FieldCamera_SetsGlobals()
+        {
+            if (WaterSystem.Instance != null && WaterSystem.Instance.isActiveAndEnabled) Assert.Ignore("a WaterSystem would own the globals");
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 1f;
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), level), 100.0);
+            w.RefreshNow();   // the query readback (the camera's per-frame Sample keeps it live in play)
+            var uw = w.gameObject.AddComponent<WaterFieldUnderwater>();
+            float before = Shader.GetGlobalFloat("_UnderwaterActive");
+            try
+            {
+                var v = uw.UpdateFor(new Vector3(32.5f, level - 0.5f, 32.5f), 0.05f, 0f);
+                Assert.IsTrue(v.active, "0.5 m under the surface");
+                Assert.IsTrue(v.sky);
+                Assert.AreEqual(level, v.level, 0.01f);
+                uw.PublishNow();
+                Assert.AreEqual(1f, Shader.GetGlobalFloat("_UnderwaterActive"));
+                var plane = Shader.GetGlobalVector("_UnderwaterPlane");
+                Assert.AreEqual(1f, plane.y, 1e-5f);
+                Assert.AreEqual(level, plane.w, 0.01f, "the fog's plane is the surface");
+                Assert.Greater(Shader.GetGlobalVector("_UnderwaterAbsorption").x, 0f, "the surface's absorption");
+
+                v = uw.UpdateFor(new Vector3(32.5f, level + 0.5f, 32.5f), 0.05f, 0.1f);
+                Assert.IsFalse(v.active, "0.5 m above the surface");
+                uw.PublishNow();
+                Assert.AreEqual(0f, Shader.GetGlobalFloat("_UnderwaterActive"));
+                v = uw.UpdateFor(new Vector3(32.5f, level + 0.03f, 32.5f), 0.05f, 0.2f);
+                Assert.IsTrue(v.active, "within the near plane's margin: the near plane dips into the water");
+            }
+            finally { Shader.SetGlobalFloat("_UnderwaterActive", before); }
+        }
+
+        // W4: the gather's restart gap (no query data for 1-2 frames) keeps the last answer for holdSeconds, then clears.
+        [Test]
+        public void Underwater_Decide_HoldsThroughDataGap()
+        {
+            float last = float.NegativeInfinity;
+            var wet = new WaterField.WaterSample { valid = true, sky = true, surface = 2f, depth = 1.5f };
+            var v = WaterFieldUnderwater.Decide(default, true, wet, 1.5f, 0.05f, 10f, ref last, 0.5f);
+            Assert.IsTrue(v.active);
+            Assert.AreEqual(2f, v.level);
+            var none = new WaterField.WaterSample();
+            var held = WaterFieldUnderwater.Decide(v, false, none, 1.5f, 0.05f, 10.05f, ref last, 0.5f);
+            Assert.IsTrue(held.active, "no data for a frame: the fog stays");
+            Assert.AreEqual(2f, held.level);
+            Assert.IsFalse(WaterFieldUnderwater.Decide(held, false, none, 1.5f, 0.05f, 10.6f, ref last, 0.5f).active, "no data for longer: off");
+            Assert.IsFalse(WaterFieldUnderwater.Decide(v, true, none, 1.5f, 0.05f, 10.1f, ref last, 0.5f).active, "data, dry: off at once");
+            Assert.IsFalse(WaterFieldUnderwater.Decide(default, false, none, 1.5f, 0.05f, 0f, ref last, 0.5f).active, "start without data: off");
         }
 
         // ------------------------------------------------------------------ Phase 2 Task D: fall sheets

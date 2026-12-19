@@ -42,6 +42,7 @@ public sealed class WaterFieldSim : IDisposable
     public ComputeBuffer CeilBuffer => _bCeil;
     public ComputeBuffer FlagsBuffer => _bFlags;
     public ComputeBuffer LinksBuffer => _bLinks;
+    public ComputeBuffer ManningBuffer => _bManning;
     public ComputeBuffer TileActivityBuffer => _bActivity;
     public ComputeBuffer TileGainBuffer => _bGain;       // per tile, summed depth change since the last pass * area (m^3)
     public ComputeBuffer TileBorderBuffer => _bBorder;   // per tile, bit d: wet edge cell linked across edge d
@@ -154,7 +155,10 @@ public sealed class WaterFieldSim : IDisposable
     }
 
     // Grid arrays -> GPU for the column rectangle (inclusive, clamped); the whole grid if no args. Depth is kept.
-    public void Upload(int i0 = 0, int j0 = 0, int i1 = int.MaxValue, int j1 = int.MaxValue)
+    public void Upload(int i0 = 0, int j0 = 0, int i1 = int.MaxValue, int j1 = int.MaxValue) => Upload(i0, j0, i1, j1, true);
+
+    // As above; links = false leaves the GPU's Links alone (they are computed there, WaterColumnsMirror.Link).
+    public void Upload(int i0, int j0, int i1, int j1, bool links)
     {
         var g = Grid; int n = g.N, L = WaterColumns.Layers;
         i0 = Mathf.Max(0, i0); j0 = Mathf.Max(0, j0); i1 = Mathf.Min(n - 1, i1); j1 = Mathf.Min(n - 1, j1);
@@ -164,7 +168,8 @@ public sealed class WaterFieldSim : IDisposable
         {
             int s = j0 * n * L, c = (j1 - j0 + 1) * n * L;
             _bFloor.SetData(g.Floor, s, s, c); _bCeil.SetData(g.Ceil, s, s, c);
-            _bFlags.SetData(g.Flags, s, s, c); _bLinks.SetData(g.Links, s, s, c);
+            _bFlags.SetData(g.Flags, s, s, c);
+            if (links) _bLinks.SetData(g.Links, s, s, c);
             _bManning.SetData(g.Manning, j0 * n, j0 * n, (j1 - j0 + 1) * n);
         }
         else
@@ -172,11 +177,15 @@ public sealed class WaterFieldSim : IDisposable
             {
                 int s = (j * n + i0) * L, c = w * L;
                 _bFloor.SetData(g.Floor, s, s, c); _bCeil.SetData(g.Ceil, s, s, c);
-                _bFlags.SetData(g.Flags, s, s, c); _bLinks.SetData(g.Links, s, s, c);
+                _bFlags.SetData(g.Flags, s, s, c);
+                if (links) _bLinks.SetData(g.Links, s, s, c);
                 _bManning.SetData(g.Manning, j * n + i0, j * n + i0, w);
             }
         _rainDirty = true;
     }
+
+    // The rain map is rebuilt from the CPU column arrays at the next Step (they changed without an Upload).
+    public void MarkRainDirty() { _rainDirty = true; }
 
     // ---------------------------------------------------------------- sources
 

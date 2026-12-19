@@ -423,8 +423,8 @@ public sealed class CaveNetwork
         bool underground = tunnels || pCavern > 0f || pEntrance > 0f;
         // round 4b: a fault rift's chasm goes down to kRiftChasmMax under its ledge (levels[1] - 2)
         if (pGreat > 0f) below = Mathf.Max(below, minLevel - (levels[Mathf.Min(1, levels.Length - 1)] - 2f - kRiftChasmMax) + pad);
-        // a Cavernic hall: its water 0.85 units under the deepest chasm, its bed and outer box 0.36 units under that
-        if (pGreat > 0f && pCavernic > 0f) below = Mathf.Max(below, minLevel - (levels[Mathf.Min(1, levels.Length - 1)] - 2f - kRiftChasmMax - 1.25f * cavS) + pad);
+        // a Cavernic hall: its water kCavernicDrop under the deepest chasm, its bed and outer box 0.36 units under that
+        if (pGreat > 0f && pCavernic > 0f) below = Mathf.Max(below, minLevel - (levels[Mathf.Min(1, levels.Length - 1)] - 2f - kRiftChasmMax - kCavernicDrop - 0.4f * cavS) + pad);
         if (underground)
         {
             bandLo = minLevel - Mathf.Max(kBandPad, below);
@@ -980,7 +980,7 @@ public sealed class CaveNetwork
     // are instanced meshes, Task 7D).
     const float kGreatMargin = 50f;
     float pGreat, greatRMax, greatRegionSize;
-    float pCavernic, cavS, cavTopU, cavEdge, cavWarp;   // Cavernic halls under fault rifts
+    float pCavernic, cavS, cavTopU, cavEdge;   // Cavernic halls under fault rifts
     int greatRegion;
     Vector2 greatW, greatH, greatLakeF, greatLakeD;
 
@@ -1002,10 +1002,9 @@ public sealed class CaveNetwork
         cavS = Mathf.Clamp(s.cavernicScale, 10f, 60f);
         cavTopU = Mathf.Clamp(s.cavernicTop, 1.5f, 4f);
         cavEdge = Mathf.Clamp(s.cavernicEdge, 15f, 80f);
-        cavWarp = Mathf.Clamp(s.cavernicWarp, 0f, 0.6f);
         greatSettings = new[] { s.pGreatCavern, s.greatCavernRegion, s.greatCavernWidth.x, s.greatCavernWidth.y, s.greatCavernHeight.x,
                                 s.greatCavernHeight.y, s.greatLakeFraction.x, s.greatLakeFraction.y, s.greatLakeDepth.x, s.greatLakeDepth.y,
-                                s.pCavernic, s.cavernicScale, s.cavernicTop, s.cavernicEdge, s.cavernicWarp };
+                                s.pCavernic, s.cavernicScale, s.cavernicTop, s.cavernicEdge };
     }
 
     float[] greatSettings;
@@ -1016,7 +1015,7 @@ public sealed class CaveNetwork
         return t[0] == s.pGreatCavern && t[1] == s.greatCavernRegion && t[2] == s.greatCavernWidth.x && t[3] == s.greatCavernWidth.y
             && t[4] == s.greatCavernHeight.x && t[5] == s.greatCavernHeight.y && t[6] == s.greatLakeFraction.x && t[7] == s.greatLakeFraction.y
             && t[8] == s.greatLakeDepth.x && t[9] == s.greatLakeDepth.y
-            && t[10] == s.pCavernic && t[11] == s.cavernicScale && t[12] == s.cavernicTop && t[13] == s.cavernicEdge && t[14] == s.cavernicWarp;
+            && t[10] == s.pCavernic && t[11] == s.cavernicScale && t[12] == s.cavernicTop && t[13] == s.cavernicEdge;
     }
 
     Vector2Int GreatRegionOf(Vector3 p)
@@ -1174,12 +1173,13 @@ public sealed class CaveNetwork
 
     // ---- Cavernic halls (Leon Denise's "Cavernic", CavernicMath) ----
     //
-    // Under a fault rift (pCavernic of them): its water lies 0.85 units under the bottom of the abyss, whose
-    // 6 m slot runs over the field's lane (his camera path, x = 0, open at y = 0 all along), so the drop from the
-    // ledge always comes out into the hall over open water. The hall runs along the rift (his z along world x),
+    // Under a fault rift (pCavernic of them): its water lies kCavernicDrop (3 m) under the bottom of the abyss,
+    // whose 6 m slot runs over the field's lane (his camera path, x = 0, open at y = 0 all along): the fall from the
+    // ledge ends just over the water (or on his rock a few metres over it, where his field is solid there). The hall runs along the rift (his z along world x),
     // fills the rift's region (an edge of cavernicEdge inside it) and reaches cavernicTop units up, capped 10 m
     // + its edge under the ledge. Prim: a = the water point on the lane (centre along x), radii = (hx, top, hz),
-    // lake = (metres per unit, edge, warp), r = the phase along his z. Joined as open air, unwarped (as a basin).
+    // lake = (metres per unit, edge, 0), r = the phase along his z. Joined as open air, unwarped (as a basin).
+    const float kCavernicDrop = 3f;
     bool CavernicPrim(Vector2Int region, out Prim P)
     {
         P = default;
@@ -1191,7 +1191,7 @@ public sealed class CaveNetwork
         if (U01(Salt(h, 15u, seed)) >= pCavernic) return false;
         var t = RiftShape(h, region);
         float S = cavS, W = cavEdge;
-        float yw = t.yL - t.D - 0.85f * S;
+        float yw = t.yL - t.D - kCavernicDrop;
         float zl = t.c.z - t.side * (t.w - 3f);   // the middle of the abyss's 6 m bottom (EvalRift)
         float x0 = region.x * greatRegionSize, z0 = region.y * greatRegionSize;
         float hx = Mathf.Clamp(Mathf.Min(t.c.x - x0, x0 + greatRegionSize - t.c.x) - W - 5f, 40f, 320f);
@@ -1201,7 +1201,7 @@ public sealed class CaveNetwork
         P = new Prim
         {
             kind = kCavernic, a = a, b = a, up = Vector3.up, e1 = Vector3.right, e2 = Vector3.forward,
-            radii = new Vector3(hx, top, hz), lake = new Vector3(S, W, cavWarp), r = 12.566371f * U01(Salt(h, 16u, seed)),
+            radii = new Vector3(hx, top, hz), lake = new Vector3(S, W, 0f), r = 12.566371f * U01(Salt(h, 16u, seed)),
         };
         return true;
     }
@@ -1210,7 +1210,7 @@ public sealed class CaveNetwork
     {
         Vector3 d = q - P.a;
         return CavernicMath.HallAir(Vector3.Dot(d, P.e1), Vector3.Dot(d, P.up), Vector3.Dot(d, P.e2), fw,
-                                    P.lake.x, P.radii.x, P.radii.y, P.radii.z, P.lake.y, P.r, P.lake.z);
+                                    P.lake.x, P.radii.x, P.radii.y, P.radii.z, P.lake.y, P.r);
     }
 
     static float CavernicOuter(in Prim P, Vector3 p)
@@ -1374,6 +1374,16 @@ public sealed class CaveNetwork
 
     readonly Dictionary<Vector2Int, Seg[]> _terraceProfile = new Dictionary<Vector2Int, Seg[]>();
 
+    const float kDescentSlopeCap = 0.70f, kDescentToe = 10f;   // 35 degrees; the toe over which the cap tapers to 0.2 x
+
+    internal int TerraceProfileForTest(Vector2Int region, List<(float a0, float a1, float y0, float y1, bool gour)> into, out float top, out float floorEnd, out int stations)
+    {
+        var t = TerraceShape(TerraceHash(region), region);
+        top = t.top.y; floorEnd = t.floorEnd; stations = t.n;
+        foreach (var sg in Profile(t)) into.Add((sg.a0, sg.a1, sg.y0, sg.y1, sg.gour));
+        return t.n;
+    }
+
     Seg[] Profile(in TerraceGeom t)
     {
         lock (_terraceProfile) if (_terraceProfile.TryGetValue(t.region, out var hit)) return hit;
@@ -1393,20 +1403,50 @@ public sealed class CaveNetwork
             slopes.Add(sl); steps.Add(step);
             along += len;
         }
-        float fixedDrop = 0f, scaledLen = 0f;
-        for (int k = 0; k < segs.Count; k++)
+        // The drop is delivered by the ordinary stretches (gour slopes stay fixed): their scale sc is solved so that
+        // sum(min(raw * sc, cap) * len) = the drop still needed, with cap = kDescentSlopeCap (35 degrees), tapering
+        // to 0.2 x over the last 10 m so the walk rolls onto the hall floor. If even an unbounded sc cannot deliver
+        // it, the lowest gour stretch is demoted to an ordinary one and the solve repeats: no cliff at the bottom.
+        int nS = segs.Count;
+        var hks = new uint[nS];
+        for (int k = 0; k < nS; k++) hks[k] = Salt(t.h, 200u + (uint)k, seed);
+        double CapOf(int k)
         {
-            fixedDrop += steps[k];
-            if (segs[k].gour) fixedDrop += (segs[k].a1 - segs[k].a0) * slopes[k];
-            else scaledLen += (segs[k].a1 - segs[k].a0) * slopes[k];
+            float d = Mathf.Clamp01((L - 0.5f * (segs[k].a0 + segs[k].a1)) / kDescentToe);
+            return kDescentSlopeCap * (0.2f + 0.8f * d);
         }
-        float sc = (t.n * kTerraceDrop - fixedDrop) / Mathf.Max(scaledLen, 1e-3f);
+        double Delivered(double sc)
+        {
+            double sum = 0.0;
+            for (int k = 0; k < nS; k++)
+                if (!segs[k].gour) sum += System.Math.Min(slopes[k] * sc, CapOf(k)) * (segs[k].a1 - segs[k].a0);
+            return sum;
+        }
+        double need;
+        while (true)
+        {
+            double fixedDrop = 0.0;
+            for (int k = 0; k < nS; k++)
+            {
+                fixedDrop += steps[k];
+                if (segs[k].gour) fixedDrop += (segs[k].a1 - segs[k].a0) * slopes[k];
+            }
+            need = t.n * kTerraceDrop - fixedDrop;
+            if (Delivered(1e4) >= need) break;
+            int low = -1;
+            for (int k = nS - 1; k >= 0; k--) if (segs[k].gour) { low = k; break; }
+            if (low < 0) break;
+            var dg = segs[low]; dg.gour = false; segs[low] = dg;
+            slopes[low] = 0.25f + 0.45f * U01(Salt(hks[low], 7u, seed));
+        }
+        double lo = 0.0, hi = 1e4;
+        for (int it = 0; it < 60; it++) { double mid = 0.5 * (lo + hi); if (Delivered(mid) < need) lo = mid; else hi = mid; }
         float y = t.top.y;
-        for (int k = 0; k < segs.Count; k++)
+        for (int k = 0; k < nS; k++)
         {
             var sg = segs[k];
-            float sl = sg.gour ? slopes[k] : Mathf.Min(slopes[k] * sc, 0.78f);   // <= 38 degrees: walkable
-            if (k == segs.Count - 1) sl = Mathf.Max(0f, (y - steps[k] - t.floorEnd) / (sg.a1 - sg.a0));   // lands on the hall floor
+            float sl = sg.gour ? slopes[k] : (float)System.Math.Min(slopes[k] * hi, CapOf(k));
+            if (k == nS - 1) sl = (y - steps[k] - t.floorEnd) / (sg.a1 - sg.a0);   // lands on the hall floor (within rounding of the solve)
             sg.y0 = y - steps[k];
             sg.y1 = sg.y0 - sl * (sg.a1 - sg.a0);
             y = sg.y1;

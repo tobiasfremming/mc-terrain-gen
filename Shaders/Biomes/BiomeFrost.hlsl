@@ -63,9 +63,12 @@ void EvaluateFrost(MC_TriFrame frame, float3 positionWS, float3 w, half steep,
     float2 uvY = positionWS.xz * invS;
     float2 uvZ = positionWS.xy * invS;
 
-    float fX = FrostField(uvX, warpStrength);
-    float fY = FrostField(uvY, warpStrength);
-    float fZ = FrostField(uvZ, warpStrength);
+    // one FrostField body for the three projections (a loop, not three inlined copies)
+    float2 uvs[3] = { uvX, uvY, uvZ };
+    float f[3];
+    [loop] for (int k = 0; k < 3; k++)
+        f[k] = FrostField(uvs[k], warpStrength);
+    float fX = f[0], fY = f[1], fZ = f[2];
 
     // contour spacings per pixel, per projection (screen-space derivatives of
     // the field; also what the bump below is built from)
