@@ -118,12 +118,14 @@ namespace TerrainGen.Tests
         }
 
         // Perf Task 8: an edited 64 x 64 tile at the cave site (a 3 m carve at the tile's centre, 200 m band). Before: the
-        // whole tile is built on the CPU from the modified field (WaterGrid.BuildCpu, as the worker does). Run on demand.
+        // whole tile is built on the CPU from the modified field (WaterGrid.BuildCpu, as the worker does). After: the GPU
+        // builds the tile and the CPU redoes only its edited columns (EditedColumnRect), timed the same way; plus the real
+        // patch job's BuildCpu in a WaterField over the same edits (LastPatchMs, that window's own scan band). Run on demand.
         [Test, Explicit, Category("GPU")]
         public void Perf_EditedTile_Ms()
         {
             var world = CaveSiteWorld(out Vector3 basePt);
-            var mf = CarvedCaveSite(world, basePt, out _, out Vector3 centre);
+            var mf = CarvedCaveSite(world, basePt, out var mods, out Vector3 centre);
             float bottom = basePt.y - 20f;
             var g = new WaterGrid(new Vector3(centre.x - 32f, bottom, centre.z - 32f), 64, 1f, bottom + 200f);
             var full = new List<double>();
@@ -133,8 +135,265 @@ namespace TerrainGen.Tests
                 g.BuildCpu(mf, 0, 0, 63, 63, 6, false);
                 full.Add(sw.Elapsed.TotalMilliseconds);
             }
+            Assert.IsTrue(WaterColumnsGpu.EditedColumnRect(mods, g, 0, 0, out RectInt r), "the carve's columns");
+            var patch = new List<double>();
+            for (int rep = 0; rep < 3; rep++)
+            {
+                var sc = WaterColumnsGpu.RectScratch(g, r);
+                var sw = Stopwatch.StartNew();
+                sc.BuildCpu(mf, 0, 0, r.width - 1, r.height - 1, 6, false);
+                patch.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            var w = GpuHost(mf, 64f, basePt);
+            w.modifications = mods;
+            w.Begin(basePt);
+            w.BuildAllNow();
+            Assert.IsTrue(w.Ready, "BuildAllNow");
+            Assert.AreEqual(1, w.PatchedTiles, "the tile was patched");
             UnityEngine.Debug.Log($"[WaterColumnsGpuTests] perf edited tile: full-tile BuildCpu x3 ms: {string.Join(", ", full.ConvertAll(x => x.ToString("F1")))}; " +
-                $"scan {bottom:F0}..{bottom + 200f:F0} m");
+                $"edited rect {r.width}x{r.height} ({r.width * r.height} of 4096 columns) BuildCpu x3 ms: {string.Join(", ", patch.ConvertAll(x => x.ToString("F1")))}; " +
+                $"scan {bottom:F0}..{bottom + 200f:F0} m; WaterField patch job {w.LastPatchMs:F1} ms (scan {w.Grid.Origin.y:F0}..{w.Grid.ScanTop:F0} m)");
+        }
+
+        // The unedited GPU build of a window: an empty edit system, so no tile reads any edit and every column is the GPU's.
+        WaterGrid UneditedGpuBuild(DensityField f, float window, Vector3 centre)
+        {
+            var plain = GpuHost(f, window, centre);
+            plain.modifications = new TerrainModificationSystem(0.5f, 10f);
+            plain.Begin(centre);
+            plain.BuildAllNow();
+            Assert.IsTrue(plain.Ready, "unedited GPU build");
+            Assert.AreEqual(plain.TileCount, plain.GpuTiles, "unedited: every tile on the GPU");
+            Assert.AreEqual(0, plain.PatchedTiles, "unedited: no patches");
+            var g = plain.Grid;
+            plain.End();   // the grid object stays intact
+            return g;
+        }
+
+        static WaterGrid FullCpu(WaterGrid like, DensityField f)
+        {
+            var c = new WaterGrid(like.Origin, like.N, like.Cell, like.ScanTop) { ScanStep = like.ScanStep };
+            c.BuildCpu(f, 0, 0, like.N - 1, like.N - 1);
+            return c;
+        }
+
+        static bool SameColumn(WaterGrid a, WaterGrid b, int i, int j)
+        {
+            int c = j * a.N + i;
+            if (a.RawCounts[c] != b.RawCounts[c]) return false;
+            for (int l = 0; l < WaterColumns.Layers; l++)
+            {
+                int k = a.Index(i, j, l);
+                if (a.Floor[k] != b.Floor[k] || a.Ceil[k] != b.Ceil[k] || a.Flags[k] != b.Flags[k]) return false;
+            }
+            return true;
+        }
+
+        // Perf Task 8: an edited GPU tile is built on the GPU and only its edited columns (EditedColumnRect R) are redone on
+        // the CPU. Inside R the columns equal a CPU BuildCpu of the modified field exactly; outside R they equal an unedited
+        // GPU build exactly, and there CPU(modified) == CPU(base) (R is conservative); the links equal WaterColumns.Link.
+        [Test, Category("GPU")]
+        public void HybridTile_EditedColumnsCpu_RestGpu()
+        {
+            var world = CaveSiteWorld(out Vector3 basePt);
+            var mf = CarvedCaveSite(world, basePt, out var mods, out _);
+            var gpu = UneditedGpuBuild(mf, 64f, basePt);
+
+            var w = GpuHost(mf, 64f, basePt);
+            w.modifications = mods;
+            w.Begin(basePt);
+            w.BuildAllNow();
+            Assert.IsTrue(w.Ready, "BuildAllNow");
+            Assert.AreEqual(1, w.GpuTiles, "the edited tile was built on the GPU");
+            Assert.AreEqual(1, w.PatchedTiles, "and patched");
+            var g = w.Grid;
+            Assert.AreEqual(gpu.Origin, g.Origin, "same window");
+            Assert.AreEqual(gpu.ScanTop, g.ScanTop, "same band");
+            Assert.IsTrue(WaterColumnsGpu.EditedColumnRect(mods, g, 0, 0, out RectInt R), "edited rect");
+            Assert.IsFalse(WaterColumnsGpu.PatchTooLarge(R, WaterColumnsGpu.TileRect(g.N, 0, 0)), "a patch, not a whole CPU tile");
+
+            var cpuMod = FullCpu(g, mf);
+            var cpuBase = FullCpu(g, world);
+            int inside = 0, badInside = 0, badOutside = 0, notConservative = 0, changed = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    if (R.Contains(new Vector2Int(i, j)))
+                    {
+                        inside++;
+                        if (!SameColumn(g, cpuMod, i, j)) badInside++;
+                        if (!SameColumn(cpuMod, cpuBase, i, j)) changed++;
+                    }
+                    else
+                    {
+                        if (!SameColumn(g, gpu, i, j)) badOutside++;
+                        if (!SameColumn(cpuMod, cpuBase, i, j)) notConservative++;
+                    }
+                }
+            var links = (uint[])g.Links.Clone();
+            WaterColumns.Link(g, 0, 0, g.N - 1, g.N - 1);
+            var simLinks = new uint[w.Sim.Count];
+            w.Sim.LinksBuffer.GetData(simLinks);
+            UnityEngine.Debug.Log($"[WaterColumnsGpuTests] hybrid tile: R {R} ({inside} columns, {changed} changed by the carve); bad inside {badInside}, " +
+                $"bad outside {badOutside}, modified != base outside R {notConservative}; patch job {w.LastPatchMs:F1} ms");
+            Assert.Greater(changed, 0, "the carve changed columns inside R");
+            Assert.AreEqual(0, badInside, "inside R: CPU BuildCpu of the modified field");
+            Assert.AreEqual(0, notConservative, "outside R the edits change nothing (R is conservative)");
+            Assert.AreEqual(0, badOutside, "outside R: the unedited GPU build");
+            CollectionAssert.AreEqual(g.Links, links, "links == WaterColumns.Link of the final arrays");
+            CollectionAssert.AreEqual(links, simLinks, "CPU links == the sim's");
+        }
+
+        // Perf Task 8: a patch job that throws does not strand its tile: the tile is retried once as a whole CPU tile (which
+        // reads the edits itself), so the window becomes Ready with that tile equal to a CPU build of the modified field.
+        [Test, Category("GPU")]
+        public void HybridTile_PatchThrows_RetriedAsCpuTile()
+        {
+            var world = CaveSiteWorld(out Vector3 basePt);
+            var mf = CarvedCaveSite(world, basePt, out var mods, out _);
+            var w = GpuHost(mf, 64f, basePt);
+            w.modifications = mods;
+            w.FailPatchForTests = t => true;
+            UnityEngine.TestTools.LogAssert.Expect(LogType.Error,
+                new System.Text.RegularExpressions.Regex(@"\[WaterField\] tile 0 failed to build, retrying on the CPU"));
+            w.Begin(basePt);
+            w.BuildAllNow();
+            Assert.IsTrue(w.Ready, "Ready after the retry");
+            Assert.AreEqual(0, w.FailedTiles, "the retry succeeded");
+            Assert.AreEqual(0, w.PatchedTiles, "the failed patch was not applied");
+            var g = w.Grid;
+            var cpu = FullCpu(g, mf);
+            int bad = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                    if (!SameColumn(g, cpu, i, j)) bad++;
+            Assert.AreEqual(0, bad, "the tile is a CPU build of the modified field");
+            CollectionAssert.AreEqual(cpu.Links, g.Links, "links");
+        }
+
+        // Perf Task 8: EditedColumnRect = the edit regions (16 voxels of 0.5 m = 8 m, aligned to the world) overlapping the
+        // tile, each grown by one voxel, in columns padded by 1, unioned over the physical and visual caches, clipped to the
+        // tile; false when none overlaps. And the kPatchMaxFraction rule.
+        [Test]
+        public void EditedColumnRect_PadsRegionsAndClipsToTile()
+        {
+            var mods = new TerrainModificationSystem(0.5f, 10f);
+            var g = new WaterGrid(new Vector3(0f, -10f, 0f), 128, 1f, 10f);
+            Assert.IsFalse(WaterColumnsGpu.EditedColumnRect(mods, g, 0, 0, out _), "no edits");
+            mods.StampSphere(new Vector3(12f, 0f, 12f), 1f, 0.5f, true);    // region x, z [8, 16): box [7.5, 16.5] -> columns 6..17
+            Assert.IsTrue(WaterColumnsGpu.EditedColumnRect(mods, g, 0, 0, out RectInt r));
+            Assert.AreEqual(new RectInt(6, 6, 12, 12), r, "padded region");
+            Assert.IsFalse(WaterColumnsGpu.EditedColumnRect(mods, g, 0, 1, out _), "tile (0, 1) is far from it");
+            mods.StampSphere(new Vector3(44f, 0f, 12f), 1f, 0.5f, false);   // visual: region x [40, 48) -> columns 38..49
+            Assert.IsTrue(WaterColumnsGpu.EditedColumnRect(mods, g, 0, 0, out r));
+            Assert.AreEqual(new RectInt(6, 6, 44, 12), r, "union over the physical and visual caches");
+            mods.StampSphere(new Vector3(62f, 0f, 2f), 1f, 0.5f, true);     // region x [56, 64), z [0, 8): columns 54..65, -2..9
+            Assert.IsTrue(WaterColumnsGpu.EditedColumnRect(mods, g, 0, 0, out r));
+            Assert.AreEqual(new RectInt(6, 0, 58, 18), r, "clipped to tile 0");
+            Assert.IsTrue(WaterColumnsGpu.EditedColumnRect(mods, g, 1, 0, out r), "the grown region reaches into tile 1");
+            Assert.AreEqual(new RectInt(64, 0, 2, 10), r, "clipped to tile 1");
+            var tile = WaterColumnsGpu.TileRect(g.N, 0, 0);
+            Assert.IsFalse(WaterColumnsGpu.PatchTooLarge(new RectInt(0, 0, 64, 32), tile), "exactly half the tile patches");
+            Assert.IsTrue(WaterColumnsGpu.PatchTooLarge(new RectInt(0, 0, 64, 33), tile), "over half rebuilds the whole tile");
+        }
+
+        // The top surface (solid below, air above) of f's column at (x, z) within [lo, hi]; NaN if none.
+        static float TopSurface(DensityField f, float x, float z, float lo, float hi)
+        {
+            const float step = 0.25f;
+            int count = Mathf.CeilToInt((hi - lo) / step) + 1;
+            var col = new float[count];
+            f.SampleGrid(new Vector3(x, lo, z), 1, count, 1, step, col);
+            for (int k = count - 2; k >= 0; k--)
+            {
+                float d0 = col[k] - f.isoLevel, d1 = col[k + 1] - f.isoLevel;
+                if (d0 > 0f && d1 <= 0f) return lo + (k + d0 / (d0 - d1)) * step;
+            }
+            return float.NaN;
+        }
+
+        // Perf Task 8: terrain edits while GPU tiles are queued or in flight. A 128 m window builds progressively; after the
+        // first Tick a 3 m carve lands in tile 0, at the centre of an edit region (x, z = 4 mod 8 m with 0.5 m voxels) so the
+        // edit's own rebuild rect lies inside the patched rect, and at least 5 m from ScanBand's 9 x 9 surface probes so a
+        // later Begin finds the same band. Tick until Ready and the edit's rebuild applied: the grid equals a fresh
+        // BuildAllNow of a new window over the same modified field.
+        [Test, Category("GPU")]
+        public void Edit_WhileGpuTilesInFlight_MatchesFreshBuild()
+        {
+            var world = CaveSiteWorld(out Vector3 basePt);
+            var mods = new TerrainModificationSystem(0.5f, 10f) { baseField = world };
+            var mf = ModifiedDensityField.Create(world, mods.physical);
+            _made.Add(mf);
+            const float window = 128f;
+            var w = GpuHost(mf, window, basePt);
+            w.modifications = mods;
+            w.Begin(basePt);
+            var edits = new List<Bounds>();
+            mods.RegionModified += (b, physics) => { if (physics) { edits.Add(b); w.OnTerrainEdited(b); } };
+            w.Tick(0.02f);
+            Assert.IsFalse(w.Ready, "tiles queued / in flight after the first Tick");
+            Assert.GreaterOrEqual(w.GpuTiles, 1, "the first Tick dispatched a GPU tile");
+            Assert.AreEqual(w.TileCount, w.PendingTiles, "no tile has landed yet (the carve must reach tiles still in flight)");
+            var g = w.Grid;
+
+            // the carve site: in tile 0, x and z = 4 mod 8, >= 6 m inside the tile, >= 5 m from every ScanBand probe column
+            float half = g.N * g.Cell * 0.5f, probe = 2f * half / 9f;
+            Vector3 c = new Vector3(float.NaN, 0f, 0f);
+            float bestD = float.PositiveInfinity;
+            for (float x = Mathf.Floor((g.Origin.x + 6f) / 8f) * 8f + 4f; x <= g.Origin.x + 58f; x += 8f)
+                for (float z = Mathf.Floor((g.Origin.z + 6f) / 8f) * 8f + 4f; z <= g.Origin.z + 58f; z += 8f)
+                {
+                    if (x < g.Origin.x + 6f || z < g.Origin.z + 6f) continue;
+                    float near = float.PositiveInfinity;
+                    for (int b = 0; b < 9; b++)
+                        for (int a = 0; a < 9; a++)
+                        {
+                            float px = basePt.x - half + (a + 0.5f) * probe, pz = basePt.z - half + (b + 0.5f) * probe;
+                            near = Mathf.Min(near, Mathf.Sqrt((px - x) * (px - x) + (pz - z) * (pz - z)));
+                        }
+                    if (near < 5f) continue;
+                    float y = TopSurface(world, x, z, g.Origin.y + 8f, g.ScanTop - 8f);
+                    if (float.IsNaN(y)) continue;
+                    float d = (x - g.Origin.x - 32f) * (x - g.Origin.x - 32f) + (z - g.Origin.z - 32f) * (z - g.Origin.z - 32f);
+                    if (d < bestD) { bestD = d; c = new Vector3(x, y, z); }
+                }
+            Assert.IsFalse(float.IsNaN(c.x), "a carve site in tile 0");
+            mods.CarveSphere(c, 3f, true);
+            Assert.IsFalse(mods.physical.IsEmpty, "the carve removed rock");
+            Assert.AreEqual(1, edits.Count, "one edit notification");
+
+            var sw = Stopwatch.StartNew();
+            while ((!w.Ready || w.Rebuilds < 1) && sw.Elapsed.TotalSeconds < 60) { w.Tick(0.02f); System.Threading.Thread.Sleep(1); }
+            Assert.IsTrue(w.Ready, "every tile lands through Tick");
+            Assert.AreEqual(1, w.Rebuilds, "the edit's rebuild applied");
+            Assert.AreEqual(w.TileCount, w.GpuTiles, "every tile was built on the GPU");
+            Assert.GreaterOrEqual(w.PatchedTiles, 1, "the carved tile redid its edited columns when it landed");
+
+            // the premise: the edit's rebuild rect (OnTerrainEdited's columns) lies inside tile 0's patched rect
+            var eb = edits[0];
+            int ei0 = Mathf.FloorToInt((eb.min.x - g.Origin.x) / g.Cell) - 1, ei1 = Mathf.FloorToInt((eb.max.x - g.Origin.x) / g.Cell) + 1;
+            int ej0 = Mathf.FloorToInt((eb.min.z - g.Origin.z) / g.Cell) - 1, ej1 = Mathf.FloorToInt((eb.max.z - g.Origin.z) / g.Cell) + 1;
+            Assert.IsTrue(WaterColumnsGpu.EditedColumnRect(mods, g, 0, 0, out RectInt R), "tile 0's edited rect");
+            Assert.IsTrue(ei0 >= R.x && ej0 >= R.y && ei1 < R.xMax && ej1 < R.yMax, $"edit rect [{ei0}..{ei1}] x [{ej0}..{ej1}] inside {R}");
+
+            var fresh = GpuHost(mf, window, basePt);
+            fresh.modifications = mods;
+            fresh.Begin(basePt);
+            fresh.BuildAllNow();
+            Assert.IsTrue(fresh.Ready, "fresh BuildAllNow");
+            var f = fresh.Grid;
+            Assert.AreEqual(f.Origin, g.Origin, "same window");
+            Assert.AreEqual(f.ScanTop, g.ScanTop, "same band");
+            int bad = 0, badLinks = 0;
+            for (int k = 0; k < g.Floor.Length; k++)
+            {
+                if (g.Flags[k] != f.Flags[k] || g.Floor[k] != f.Floor[k] || g.Ceil[k] != f.Ceil[k]) bad++;
+                if (g.Links[k] != f.Links[k]) badLinks++;
+            }
+            UnityEngine.Debug.Log($"[WaterColumnsGpuTests] edit while in flight: carve at {c}, R {R}, patched tiles {w.PatchedTiles}; " +
+                $"{bad} cell-layers differ from a fresh build, {badLinks} links");
+            Assert.AreEqual(0, bad, "Floor/Ceil/Flags == a fresh build");
+            Assert.AreEqual(0, badLinks, "Links == a fresh build");
         }
 
         // Perf Task 7: WaterColumnsGpuBuilder (GPU extraction straight into the sim, Manning and links on the GPU, the async

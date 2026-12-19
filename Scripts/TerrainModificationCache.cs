@@ -220,6 +220,30 @@ public class TerrainModificationCache
         return false;
     }
 
+    // Every occupied region that overlaps the world AABB, by OverlapsBounds's exact test, appended to dst as the region's
+    // box grown by one voxel (the trilinear support: outside these boxes SampleDelta and ApplyToGrid add exactly 0).
+    public void CollectRegionBounds(Vector3 min, Vector3 max, List<Bounds> dst)
+    {
+        if (_regionCountFast == 0 || dst == null) return;
+        float regionWorld = voxelSize * (1 << RegionShift);
+        Vector3 pad = Vector3.one * voxelSize;
+        lock (_sync)
+        {
+            foreach (var rc in _regions)
+            {
+                Vector3 rMin = (Vector3)rc * regionWorld;
+                Vector3 rMax = rMin + Vector3.one * regionWorld;
+                if (rMax.x + voxelSize < min.x || rMin.x - voxelSize > max.x ||
+                    rMax.y + voxelSize < min.y || rMin.y - voxelSize > max.y ||
+                    rMax.z + voxelSize < min.z || rMin.z - voxelSize > max.z)
+                    continue;
+                var b = new Bounds();
+                b.SetMinMax(rMin - pad, rMax + pad);
+                dst.Add(b);
+            }
+        }
+    }
+
     // Trilinear delta at an arbitrary world position, with cheap rejection when
     // nothing has been modified nearby.
     public float SampleDelta(Vector3 p)

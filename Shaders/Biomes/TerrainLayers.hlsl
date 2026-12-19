@@ -133,6 +133,41 @@ half MC_GridLine(float2 x, float period, float px)
     return (half)(1.0 - smoothstep(px * 0.75, px * 1.5, min(d.x, d.y)));
 }
 
+// ---- distance shading T8: far fades with a look cost ----
+// (docs/perf-research/2026-12-19-terrain-shader-cost-lod-priming.md R4 / 3.2.) Look-pass compare knobs (menu
+// Marching Cubes/Debug/Distance Shading): a GLOBAL (Shader.SetGlobalVector), never a material property and no
+// keyword; in its own cbuffer like _MC_DistShadeOffNoise (below). Unset = 0 = every fade on; a component at 1
+// turns that fade off (the old look):
+//   x  sand detail normals faded by the normal map's texel footprint (BiomeSand.hlsl MC_SandNormalFade)
+//   y  Canyon striations turned into their coverage (BiomeCanyon.hlsl)
+//   z  Frost crack field on the dominant projection (BiomeFrost.hlsl)
+//   w  triplanar projections under 0.15 skipped (MC_SampleLayer: the terrain layers and Rock)
+CBUFFER_START(MC_DistanceShadingFar)
+    float4 _MC_DistShadeOff;
+CBUFFER_END
+
+// Minor-projection skip: t subtracted from the triplanar weights, clamped at 0 and renormalised, so a projection
+// drops out smoothly as t passes its weight (no switch, no seam). t = 0: the weights exactly as given.
+float3 MC_ProjectionSkip(float3 w, float t)
+{
+    float3 s = max(w - t, 0.0);
+    return t > 0.0 ? s / max(dot(s, 1.0), 1e-6) : w;
+}
+
+// t rising to tMax over a footprint of 0.05 .. 0.2 m per pixel (0.25 lambda .. lambda with lambda 0.2 m: ~47 m ..
+// ~190 m head-on at 1080p / 60 degrees; grazing views 2-4x nearer). Below 0.05 m: 0.
+float MC_ProjectionSkipT(MC_TriFrame f, float tMax)
+{
+    return tMax * smoothstep(0.05, 0.2, max(length(f.drx), length(f.dry)));
+}
+
+// The generic skip: projections under 0.15 at range (fbm_bandlimit_model.py section 6: the sharpened weights then
+// sample 1.43 projections on average instead of 2.01, the linear ones 2.34 instead of 3).
+float MC_MinorSkipT(MC_TriFrame f)
+{
+    return _MC_DistShadeOff.w > 0.5 ? 0.0 : MC_ProjectionSkipT(f, 0.15);
+}
+
 // One layer, triplanar with the sharpened weights, near and far scale
 // blended over _TerrainLayerFar.yz of camera distance; projections with
 // weight < 0.02 skipped (albedo renormalised), near/far fetches skipped at
@@ -155,10 +190,12 @@ MC_LayerSample MC_SampleLayer(MC_TriFrame f, int layer, half normalStrength)
     float invS = _TerrainLayerA[layer].x;
     float invF = invS / max(_TerrainLayerFar.x, 1.0);
     half farT = (half)smoothstep(_TerrainLayerFar.y, _TerrainLayerFar.z, f.camDist);
+    float tSkip = MC_MinorSkipT(f);
+    float3 wk = MC_ProjectionSkip(f.wSharp, tSkip);   // T8: minor projections dropped at range
     float wSum = 0.0;
     [loop] for (int p = 0; p < 3; p++)
     {
-        float wp = p == 0 ? f.wSharp.x : (p == 1 ? f.wSharp.y : f.wSharp.z);
+        float wp = p == 0 ? wk.x : (p == 1 ? wk.y : wk.z);
         if (wp < 0.02) continue;
         float4 org = _TerrainLayerOriginUV[layer * 3 + p];
         float4 cell = _TerrainLayerHexCell[layer * 3 + p];
@@ -173,10 +210,14 @@ MC_LayerSample MC_SampleLayer(MC_TriFrame f, int layer, half normalStrength)
         float sN = 0.0;
         half4 aF = 0;
         half2 nF = 0;
-        [loop] for (int j = 0; j < 4; j++)
+        // distance shading T5: the near taps (j 0..2) only while the near scale still shows (farT < 1), the far
+        // tap (j 3) only once it does (farT > 0) -- as the loop's bounds, so a far pixel runs one iteration
+        // instead of four and a near one three. The gradients are the frame's (top level), and the taps that run
+        // are exactly the ones that ran before.
+        int jFirst = farT < 1.0h ? 0 : 3, jEnd = farT > 0.0h ? 4 : 3;
+        [loop] for (int j = jFirst; j < jEnd; j++)
         {
             bool isFar = j == 3;
-            if ((isFar ? farT : 1.0h - farT) <= 0.0h) continue;
             // vertex j of the triangle and its barycentric weight
             float2 vo = j == 0 ? float2(up, up) : (j == 1 ? float2(1.0 - up, up) : float2(up, 1.0 - up));
             float bw = j == 0 ? abs(1.0 - fN.x - fN.y) : (j == 1 ? lerp(fN.x, 1.0 - fN.x, up) : lerp(fN.y, 1.0 - fN.y, up));
@@ -197,6 +238,11 @@ MC_LayerSample MC_SampleLayer(MC_TriFrame f, int layer, half normalStrength)
         float iN = (1.0 - farT) / max(sN, 1e-12);
         half4 a = (half4)(aN * iN) + aF * farT;
         half2 nxy = (half2)(nN * iN) + nF * farT;
+        // the callers blend the tangent normals with the UNskipped wSharp (SandTerrain's wN, Rock's
+        // MC_LayerWorldNormal): fade a skipped projection's detail by wk / wSharp so the normal follows the skip
+        // and the cut below (wp < 0.02) is the pre-T8 step again, not a ~17 % one (fix round 1). 1 while t = 0.
+        float wSh = p == 0 ? f.wSharp.x : (p == 1 ? f.wSharp.y : f.wSharp.z);
+        nxy *= tSkip > 0.0 ? (half)saturate(wp / max(wSh, 1e-4)) : 1.0h;
         half3 tn = half3(nxy * normalStrength, sqrt(saturate(1.0h - dot(nxy, nxy))));
         o.albedo += a.rgb * (half)wp;
         o.height += a.a * (half)wp;
@@ -311,6 +357,29 @@ float MC_Footprint(MC_TriFrame f)
 half MC_DetailFade(MC_TriFrame f, float metres)
 {
     return (half)(1.0 - smoothstep(0.25, 1.0, MC_Footprint(f) / max(metres, 1e-4)));
+}
+
+// ---- distance shading T6 (docs/perf-research/2026-12-19-terrain-shader-cost-lod-priming.md R3) ----
+
+// Compare knob for the look pass (menu Marching Cubes/Debug/Distance Shading): a GLOBAL (Shader.SetGlobalFloat),
+// never a material property and no keyword. Unset = 0 = the band limit on; 1 = every FbmNBL/VNoiseBL gets
+// footprint 0, which is exactly FbmN/VNoise. In its own cbuffer, not $Globals: a variant that never reads it (Sulfur)
+// drops the whole buffer, and the $Globals layout (every other global's offset) stays as it was.
+CBUFFER_START(MC_DistanceShading)
+    float _MC_DistShadeOffNoise;
+CBUFFER_END
+
+// Metres per pixel for noise over the horizontal plane (positionWS.xz): the xz part of the frame's top-level
+// derivatives (smaller than the 3D footprint on walls, where xz noise is stretched along y).
+float MC_NoiseFootprintXZ(MC_TriFrame f)
+{
+    return max(length(f.drx.xz), length(f.dry.xz)) * (_MC_DistShadeOffNoise > 0.5 ? 0.0 : 1.0);
+}
+
+// For noise over other or warped domains: the 3D footprint, which no plane's footprint exceeds.
+float MC_NoiseFootprint(MC_TriFrame f)
+{
+    return MC_Footprint(f) * (_MC_DistShadeOffNoise > 0.5 ? 0.0 : 1.0);
 }
 
 // Chroma of a colour at unit luminance: biome palette colours tint layer

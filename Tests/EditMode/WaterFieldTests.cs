@@ -457,6 +457,64 @@ namespace TerrainGen.Tests
         }
 
         // Perf_FillBasinAndEdit_Ms: timing for perf Task 4 (rect-sized depth reads and writes). Run on demand.
+        // Final review minor 1: an applied edit drops the query data (pre-edit depths on the old layers), so a query says
+        // "no data" until the next readback instead of pairing them with the new columns.
+        [Test, Category("GPU")]
+        public void Edit_DropsQueryData()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            var p = new Vector3(32.5f, 0.5f, 32.5f);
+            w.FillBasin(new Vector3(32f, 0.2f, 32f), 1f);
+            w.RefreshNow();
+            Assert.IsTrue(w.HasQueryData(p), "query data after RefreshNow");
+            int rebuilds = w.Rebuilds;
+            w.OnTerrainEdited(new Bounds(new Vector3(32f, 0f, 32f), new Vector3(8f, 8f, 8f)));
+            w.BuildAllNow();
+            Assert.AreEqual(rebuilds + 1, w.Rebuilds, "the edit was applied");
+            Assert.IsFalse(w.HasQueryData(p), "the edit dropped the pre-edit query data");
+            Assert.IsFalse(w.HasColumnData(p));
+            w.RefreshNow();
+            Assert.IsTrue(w.Sample(p).valid, "fresh data after the next readback");
+        }
+
+        // Final review minor 2: a whole CPU tile whose BuildCpu throws on the worker goes through TileFailed, as GPU and
+        // patch failures do: retried once on the CPU (then equal to a clean build), and a second throw leaves it a wall
+        // that no longer holds Ready. Before, it was logged and landed as Built with whatever columns it had.
+        [Test, Category("GPU")]
+        public void TileBuildThrows_RetriedOnce_ThenWall()
+        {
+            var f = Field<BowlField>();
+            var centre = new Vector3(32f, 0f, 32f);
+            var clean = Host(f, 64f, centre, 6f);
+            var cleanFloor = (float[])clean.Grid.Floor.Clone();
+            var cleanFlags = (uint[])clean.Grid.Flags.Clone();
+
+            var w = Host(f, 64f, centre, 6f, build: false);
+            Assert.AreEqual(1, w.TileCount);
+            int calls = 0;
+            w.FailTileBuildForTests = t => System.Threading.Interlocked.Increment(ref calls) == 1;   // the first build only
+            LogAssert.Expect(LogType.Error, new System.Text.RegularExpressions.Regex(@"\[WaterField\] tile 0 failed to build, retrying on the CPU"));
+            w.Begin(centre);   // the worker takes the hook when it starts
+            w.BuildAllNow();
+            Assert.IsTrue(w.Ready, "Ready after the retry");
+            Assert.AreEqual(0, w.FailedTiles, "the retry succeeded");
+            Assert.AreEqual(2, calls, "built twice");
+            CollectionAssert.AreEqual(cleanFloor, w.Grid.Floor, "the retry is a whole clean build");
+            CollectionAssert.AreEqual(cleanFlags, w.Grid.Flags);
+
+            w.FailTileBuildForTests = t => true;
+            LogAssert.Expect(LogType.Error, new System.Text.RegularExpressions.Regex(@"\[WaterField\] tile 0 failed to build, retrying on the CPU"));
+            LogAssert.Expect(LogType.Error, new System.Text.RegularExpressions.Regex(@"\[WaterField\] tile 0 failed to build twice; it stays a wall"));
+            w.Begin(centre);
+            w.BuildAllNow();
+            Assert.IsTrue(w.Ready, "a wall does not hold Ready");
+            Assert.AreEqual(1, w.FailedTiles);
+            int valid = 0;
+            foreach (var fl in w.Grid.Flags) if ((fl & WaterColumns.FlagValid) != 0) valid++;
+            Assert.AreEqual(0, valid, "the failed tile is a wall");
+        }
+
         [Test, Explicit, Category("GPU")]
         public void Perf_FillBasinAndEdit_Ms()
         {
@@ -1785,7 +1843,7 @@ namespace TerrainGen.Tests
             var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
             const float level = 1f;
             Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), level), 100.0);
-            w.RefreshNow();   // the query readback (the camera's per-frame Sample keeps it live in play)
+            w.RefreshNow();   // the query readback, which the view's column queries fall back to (in play the probe answers)
             var uw = w.gameObject.AddComponent<WaterFieldUnderwater>();
             float before = Shader.GetGlobalFloat("_UnderwaterActive");
             try
@@ -1809,6 +1867,36 @@ namespace TerrainGen.Tests
                 Assert.IsTrue(v.active, "within the near plane's margin: the near plane dips into the water");
             }
             finally { Shader.SetGlobalFloat("_UnderwaterActive", before); }
+        }
+
+        // Final review Important 2: the underwater view asks the column probe, not the query gather. An idle scene (nobody
+        // else queries) with the view running every frame never stamps the 129 x 129 gather, and the probe's readback,
+        // a few frames behind, answers the view on its own. Ripples landing on that water do not stamp it either.
+        [Test, Category("GPU")]
+        public void Underwater_IdleScene_DoesNotStampGather()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 1f;
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), level), 100.0);
+            var uw = w.gameObject.AddComponent<WaterFieldUnderwater>();
+            var cam = new Vector3(32.5f, level - 0.5f, 32.5f);
+            int gathers = w.GatherRequests, probes = w.ProbeRequests;
+            for (int k = 0; k < 8; k++)
+            {
+                uw.UpdateFor(cam, 0.05f, 0.02f * k);
+                w.Tick(0.02f);
+                w.WaitReadbacksForTests();   // the next Tick lands it
+                WaterRipples.OnWater(cam + Vector3.up);
+            }
+            Assert.AreEqual(gathers, w.GatherRequests, "the underwater view never stamps the query gather");
+            Assert.Greater(w.ProbeRequests, probes, "it asks the column probe");
+            Assert.IsFalse(w.HasQueryData(cam), "no query gather data: only the probe has it");
+            Assert.IsTrue(w.HasColumnData(cam), "the probe covers the camera's column");
+            var v = uw.UpdateFor(cam, 0.05f, 0.2f);
+            Assert.IsTrue(v.active, "0.5 m under the surface, answered by the probe");
+            Assert.AreEqual(level, v.level, 0.02f);
+            Assert.AreEqual(gathers, w.GatherRequests);
         }
 
         // W4: the gather's restart gap (no query data for 1-2 frames) keeps the last answer for holdSeconds, then clears.

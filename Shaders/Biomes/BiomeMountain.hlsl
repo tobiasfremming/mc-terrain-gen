@@ -72,16 +72,19 @@ void MC_ComposeZonesSnow(MC_LayerPick p, MC_LayerSample s1, MC_LayerSample s2, h
 
 // Pick: the zone masks (as before Task 5), the two strongest zones' layers,
 // and the snow cover from the climate (Task 9). data0 = (tone, upness, snow, snowSlot).
-MC_LayerPick PickMountain(float3 positionWS, float3 n, float3 up, float localHeight,
+MC_LayerPick PickMountain(MC_TriFrame f, float3 positionWS, float3 n, float3 up, float localHeight,
                           half rockSlope, half rockSlopeWidth, float bandSpacing,
                           float grassLine, float grassBlend, float snowBlend, float4 layerSet,
                           MC_Climate clim, half ridge)
 {
     MC_LayerPick p = MC_PickNone();
     half upness = (half)saturate(dot(n, up));
+    // distance shading T6: noise band-limited by the pixel footprint where it would fade within ~2 m per pixel
+    // (the slow octaves -- the 2-octave jitter here, the strata undulation -- start at 2.5 m+: left as FbmN)
+    float fxz = MC_NoiseFootprintXZ(f);
     // wander the grass/rock boundary with two scales of noise
     half jitter = (half)(FbmN(positionWS.xz * 0.05 + 3.7, 2) - 0.5) * 0.18h
-                + (half)(VNoise(positionWS.xz * 0.6 + 9.1) - 0.5) * 0.08h;
+                + (half)(VNoiseBL(positionWS.xz * 0.6 + 9.1, fxz, 0.6) - 0.5) * 0.08h;
     half slopeU = upness + jitter;
     // steep -> rock; the band just gentler than rock -> scree; gentler still -> ground
     half rockMask = 1.0h - (half)smoothstep(rockSlope - rockSlopeWidth, rockSlope + rockSlopeWidth, slopeU);
@@ -106,7 +109,7 @@ MC_LayerPick PickMountain(float3 positionWS, float3 n, float3 up, float localHei
     MC_PickTop2(p, wRock, wScree, wGround, layerSet);
 
     // snow: the climate's cover, with the old noisy edge (metres) as degrees
-    half snowEdge = (half)(FbmN(positionWS.xz * 0.04 + 5.5, 3) - 0.5) * (half)max(snowBlend, 1.0) * 1.2h;
+    half snowEdge = (half)(FbmNBL(positionWS.xz * 0.04 + 5.5, 3, fxz, 0.04) - 0.5) * (half)max(snowBlend, 1.0) * 1.2h;
     MC_Climate c = clim;
     c.temperature -= _TerrainClimate.y * snowEdge;
     half snow = MC_SnowCover(c, upness, ridge, _TerrainClimate.w);
@@ -126,6 +129,12 @@ void ShadeMountain(MC_TriFrame f, MC_LayerPick p, MC_LayerSample s1, MC_LayerSam
     bool snowSlot = p.data0.w > 0.5;
     half3 rockBand = lerp(half3(1, 1, 1), rockColor2 / max(rockColor, 1e-3h), tone * bandContrast);
     half fine = MC_DetailFade(f, 1.0);    // the ~1 m mottles fade out below a pixel
+    float fxz = MC_NoiseFootprintXZ(f);   // distance shading T6
+    // the scree zone's ~1 m mottle, once for both sampled zones. Distance shading T5: lerp(1, ., fine) is exactly
+    // 1 once faded, so it is not computed then (nor where neither sampled zone is scree)
+    half screeMott = 1.0h;
+    [branch] if (fine > 0.0h && (p.z1 == 1 || p.z2 == 1))
+        screeMott = lerp(1.0h, lerp(0.88h, 1.12h, (half)VNoise(positionWS.xz * 1.1)), fine);
     int zl2 = MC_ZoneLayer(p.z2, layerSet), l3 = MC_ZoneLayer(p.z3, layerSet);
 
     // per-zone colour: layer albedo x macro x palette chroma (35 %) x zone variation
@@ -136,8 +145,8 @@ void ShadeMountain(MC_TriFrame f, MC_LayerPick p, MC_LayerSample s1, MC_LayerSam
         int layer = k == 0 ? p.layer1 : zl2;
         half3 c = (k == 0 ? s1.albedo : s2.albedo) * MC_LayerMacro(positionWS, layer);
         if (z == 0) c *= rockBand * lerp(half3(1, 1, 1), MC_HueTint(rockColor), 0.35h);
-        else if (z == 1) c *= lerp(1.0h, lerp(0.88h, 1.12h, (half)VNoise(positionWS.xz * 1.1)), fine) * lerp(half3(1, 1, 1), MC_HueTint(screeColor), 0.35h);
-        else c *= lerp(0.85h, 1.15h, (half)FbmN(positionWS.xz * 0.12, 2)) * lerp(half3(1, 1, 1), MC_HueTint(grassColor), 0.35h);
+        else if (z == 1) c *= screeMott * lerp(half3(1, 1, 1), MC_HueTint(screeColor), 0.35h);
+        else c *= lerp(0.85h, 1.15h, (half)FbmNBL(positionWS.xz * 0.12, 2, fxz, 0.12)) * lerp(half3(1, 1, 1), MC_HueTint(grassColor), 0.35h);
         if (k == 0) c1 = c; else c2 = c;
     }
     half3 c2tint = (half3)_TerrainLayerTint[zl2].rgb * (p.z2 == 0 ? rockColor : (p.z2 == 1 ? screeColor : grassColor));

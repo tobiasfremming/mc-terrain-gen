@@ -42,11 +42,13 @@ half ContourLinesAA(float value, float freq, half width, float contoursPerPixel)
 }
 
 // Domain-warped fbm: gives the crack network an organic, non-grid-aligned
-// wiggle instead of following raw Perlin contours.
-float FrostField(float2 p, float warpStrength)
+// wiggle instead of following raw Perlin contours. fpm, scale: the pixel footprint
+// in metres and p's frequency per metre (distance shading T6, BiomeCommon.hlsl
+// FbmNBL; fpm 0 = exactly the unlimited field).
+float FrostField(float2 p, float warpStrength, float fpm, float scale)
 {
-    float2 warp = float2(FbmN(p * 0.5 + 17.3, 3), FbmN(p * 0.5 + 91.7, 3)) - 0.5;
-    return FbmN(p + warp * warpStrength, 4);
+    float2 warp = float2(FbmNBL(p * 0.5 + 17.3, 3, fpm, scale * 0.5), FbmNBL(p * 0.5 + 91.7, 3, fpm, scale * 0.5)) - 0.5;
+    return FbmNBL(p + warp * warpStrength, 4, fpm, scale);
 }
 
 void EvaluateFrost(MC_TriFrame frame, float3 positionWS, float3 w, half steep,
@@ -66,8 +68,23 @@ void EvaluateFrost(MC_TriFrame frame, float3 positionWS, float3 w, half steep,
     // one FrostField body for the three projections (a loop, not three inlined copies)
     float2 uvs[3] = { uvX, uvY, uvZ };
     float f[3];
+    float nb = _MC_DistShadeOffNoise > 0.5 ? 0.0 : 1.0;   // distance shading T6: each projection's plane footprint
+    // distance shading T8: at range the field runs only on the projections that still matter -- the minor ones
+    // drop out (weights renormalised) as t rises to 0.3 over 0.05 .. 0.2 m per pixel, which leaves the dominant
+    // projection alone except in a narrow two-plane band around 45 degrees (no seam); knob z off: the generic
+    // 0.15 skip. Up close (t 0) all three, as before.
+    float tF = _MC_DistShadeOff.z > 0.5 ? MC_MinorSkipT(frame) : MC_ProjectionSkipT(frame, 0.3);
+    float3 wk = MC_ProjectionSkip(w, tF);
+    // a projection is evaluated 2 px past its weight's support (fix round 1), so the ddx/ddy below never difference
+    // a pixel's field against a neighbour's placeholder 0
+    float3 wReach = w - tF + 2.0 * fwidth(w);
     [loop] for (int k = 0; k < 3; k++)
-        f[k] = FrostField(uvs[k], warpStrength);
+    {
+        float wkk = k == 0 ? wReach.x : (k == 1 ? wReach.y : wReach.z);
+        f[k] = 0.0;
+        [branch] if (wkk > 0.0 || tF <= 0.0)
+            f[k] = FrostField(uvs[k], warpStrength, max(length(MC_Plane(frame.drx, k)), length(MC_Plane(frame.dry, k))) * nb, invS);
+    }
     float fX = f[0], fY = f[1], fZ = f[2];
 
     // contour spacings per pixel, per projection (screen-space derivatives of
@@ -79,7 +96,7 @@ void EvaluateFrost(MC_TriFrame frame, float3 positionWS, float3 w, half steep,
     half crackX = ContourLinesAA(fX, crackFreq, crackWidth, cpX);
     half crackY = ContourLinesAA(fY, crackFreq, crackWidth, cpY);
     half crackZ = ContourLinesAA(fZ, crackFreq, crackWidth, cpZ);
-    half crack = crackX * (half)w.x + crackY * (half)w.y + crackZ * (half)w.z;
+    half crack = crackX * (half)wk.x + crackY * (half)wk.y + crackZ * (half)wk.z;
 
     half3 ice = lerp(colorFlat, colorSteep, steep);
     half3 iceAlb = lerp(ice, crackColor, crack);
@@ -105,6 +122,9 @@ void EvaluateFrost(MC_TriFrame frame, float3 positionWS, float3 w, half steep,
     half2 gX = (half2)dX * bumpStrength * (half)(1.0 - smoothstep(0.2, 0.6, cpX));
     half2 gY = (half2)dY * bumpStrength * (half)(1.0 - smoothstep(0.2, 0.6, cpY));
     half2 gZ = (half2)dZ * bumpStrength * (half)(1.0 - smoothstep(0.2, 0.6, cpZ));
+    // the bump is blended downstream with the unskipped weights: fade it with the skip, like the crack (1 at t = 0)
+    half3 bk = tF > 0.0 ? (half3)saturate(wk / max(w, 1e-4)) : 1.0h;
+    gX *= bk.x; gY *= bk.y; gZ *= bk.z;
     tnX += half3(gX, 1.0h) * weight;
     tnY += half3(gY, 1.0h) * weight;
     tnZ += half3(gZ, 1.0h) * weight;

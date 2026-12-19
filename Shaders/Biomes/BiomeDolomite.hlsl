@@ -81,7 +81,13 @@ void ShadeDolomite(MC_TriFrame f, MC_LayerPick p, MC_LayerSample s1, MC_LayerSam
         int layer = k == 0 ? p.layer1 : zl2;
         half3 c = (k == 0 ? s1.albedo : s2.albedo) * MC_LayerMacro(positionWS, layer);
         if (z == 0) c *= wallTint;
-        else if (z == 1) c *= lerp(1.0h, lerp(0.85h, 1.15h, (half)VNoise(positionWS.xz * 0.9)), fine) * lerp(half3(1, 1, 1), MC_HueTint(screeColor), 0.4h);
+        else if (z == 1)
+        {
+            // distance shading T5: lerp(1, ., fine) is exactly 1 once faded, so the mottle is not computed then
+            half mott = 1.0h;
+            [branch] if (fine > 0.0h) mott = lerp(1.0h, lerp(0.85h, 1.15h, (half)VNoise(positionWS.xz * 0.9)), fine);
+            c *= mott * lerp(half3(1, 1, 1), MC_HueTint(screeColor), 0.4h);
+        }
         else c *= meadowMott * lerp(half3(1, 1, 1), MC_HueTint(meadowColor), 0.5h);
         if (k == 0) c1 = c; else c2 = c;
     }

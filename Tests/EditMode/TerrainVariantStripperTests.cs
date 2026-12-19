@@ -40,10 +40,12 @@ namespace TerrainGen.Tests
         {
             var kept = new List<string>();
             int total = 0;
+            bool cluster = TerrainVariantPolicy.SnippetHasClusterLoop(ForwardLitProduct());
+            Assert.IsTrue(cluster, "the full product varies over _CLUSTER_LIGHT_LOOP");
             foreach (var k in ForwardLitProduct())
             {
                 total++;
-                if (!TerrainVariantPolicy.ShouldStrip("ForwardLit", k, Project)) kept.Add(string.Join(" ", k));
+                if (!TerrainVariantPolicy.ShouldStrip("ForwardLit", k, Project, cluster)) kept.Add(string.Join(" ", k));
             }
             Assert.AreEqual(16, total);
             CollectionAssert.AreEquivalent(new[]
@@ -54,27 +56,54 @@ namespace TerrainGen.Tests
             }, kept);
         }
 
+        // Final review Important 1: the cluster rule strips on the keyword's absence, so a snippet in which no variant has
+        // _CLUSTER_LIGHT_LOOP (a vertex stage under multi_compile_fragment, a third shader) must keep every variant the
+        // other rules keep, instead of losing all of them.
+        [Test]
+        public void Policy_SnippetWithoutClusterKeyword_KeepsEverything()
+        {
+            var snippet = new List<string[]>();
+            foreach (var k in ForwardLitProduct())
+                if (System.Array.IndexOf(k, TerrainVariantPolicy.ClusterLoop) < 0) snippet.Add(k);
+            Assert.AreEqual(8, snippet.Count);
+            bool cluster = TerrainVariantPolicy.SnippetHasClusterLoop(snippet);
+            Assert.IsFalse(cluster);
+            int kept = 0;
+            foreach (var k in snippet)
+            {
+                bool screen = System.Array.IndexOf(k, TerrainVariantPolicy.ShadowsScreen) >= 0;
+                // only the keyword-PRESENT rule (screen-space shadows, absent from this project) may still strip here
+                Assert.AreEqual(screen, TerrainVariantPolicy.ShouldStrip("ForwardLit", k, Project, cluster), string.Join(" ", k));
+                if (!screen) kept++;
+            }
+            Assert.AreEqual(6, kept, "every non-screen-shadow variant of a cluster-less snippet survives");
+            // the vertex stage in the minimal form: one keyword-less variant
+            var bare = new List<string[]> { new string[0] };
+            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", bare[0], Project, TerrainVariantPolicy.SnippetHasClusterLoop(bare)));
+            Assert.IsFalse(TerrainVariantPolicy.SnippetHasClusterLoop(null));
+        }
+
         [Test]
         public void Policy_DepthNormals_KeepsOneOfTwo()
         {
-            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("DepthNormals", new string[0], Project));
-            Assert.IsTrue(TerrainVariantPolicy.ShouldStrip("DepthNormals", new[] { "_GBUFFER_NORMALS_OCT" }, Project));
+            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("DepthNormals", new string[0], Project, true));
+            Assert.IsTrue(TerrainVariantPolicy.ShouldStrip("DepthNormals", new[] { "_GBUFFER_NORMALS_OCT" }, Project, true));
         }
 
         [Test]
         public void Policy_NeverStripsAKeptGroupValue()
         {
             var ss = new TerrainRenderFacts(true, false, true, true);
-            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", new[] { "_MAIN_LIGHT_SHADOWS_SCREEN", "_CLUSTER_LIGHT_LOOP" }, ss));
+            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", new[] { "_MAIN_LIGHT_SHADOWS_SCREEN", "_CLUSTER_LIGHT_LOOP" }, ss, true));
             var notFp = new TerrainRenderFacts(false, false, false, true);
-            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", new string[0], notFp));
+            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", new string[0], notFp, true));
             var hard = new TerrainRenderFacts(true, false, false, false);
-            Assert.IsTrue(TerrainVariantPolicy.ShouldStrip("ForwardLit", new[] { "_SHADOWS_SOFT", "_CLUSTER_LIGHT_LOOP" }, hard));
+            Assert.IsTrue(TerrainVariantPolicy.ShouldStrip("ForwardLit", new[] { "_SHADOWS_SOFT", "_CLUSTER_LIGHT_LOOP" }, hard, true));
             var def = new TerrainRenderFacts(true, true, false, true);
-            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("DepthNormals", new[] { "_GBUFFER_NORMALS_OCT" }, def));
+            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("DepthNormals", new[] { "_GBUFFER_NORMALS_OCT" }, def, true));
             Assert.IsFalse(TerrainRenderFacts.Conservative.allForwardPlus);
             foreach (var k in ForwardLitProduct())
-                Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", k, TerrainRenderFacts.Conservative));
+                Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", k, TerrainRenderFacts.Conservative, true));
         }
 
         [Test]
@@ -83,14 +112,14 @@ namespace TerrainGen.Tests
             var extras = new[] { "MC_STYLE_SAND", "MC_STYLE_SULFUR", "FOG_LINEAR", "FOG_EXP", "FOG_EXP2", "INSTANCING_ON", "MC_TERRAIN_TILE_DEBUG" };
             foreach (var k in ForwardLitProduct())
             {
-                bool bare = TerrainVariantPolicy.ShouldStrip("ForwardLit", k, Project);
+                bool bare = TerrainVariantPolicy.ShouldStrip("ForwardLit", k, Project, true);
                 var withExtras = new List<string>(k); withExtras.AddRange(extras);
-                Assert.AreEqual(bare, TerrainVariantPolicy.ShouldStrip("ForwardLit", withExtras, Project));
+                Assert.AreEqual(bare, TerrainVariantPolicy.ShouldStrip("ForwardLit", withExtras, Project, true));
             }
             // the all-modules fallback (no style keywords) in its lit configurations is kept
-            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", new[] { "_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT", "_CLUSTER_LIGHT_LOOP" }, Project));
+            Assert.IsFalse(TerrainVariantPolicy.ShouldStrip("ForwardLit", new[] { "_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT", "_CLUSTER_LIGHT_LOOP" }, Project, true));
             foreach (var pass in new[] { "ShadowCaster", "DepthOnly", "Meta" })
-                Assert.IsFalse(TerrainVariantPolicy.ShouldStrip(pass, new[] { "_SHADOWS_SOFT", "_MAIN_LIGHT_SHADOWS_SCREEN" }, Project));
+                Assert.IsFalse(TerrainVariantPolicy.ShouldStrip(pass, new[] { "_SHADOWS_SOFT", "_MAIN_LIGHT_SHADOWS_SCREEN" }, Project, true));
         }
 
         // Drift guard: the policy's keyword names must appear in a multi_compile pragma of each shader's source

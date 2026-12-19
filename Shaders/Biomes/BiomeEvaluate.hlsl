@@ -17,6 +17,9 @@
 //    Task 6: layered styles shade in Pick -> shared sample -> Shade, so the
 //    whole loop holds ONE inlined MC_SampleLayer (TerrainLayers.hlsl).
 //    Task 9: also reads ridge (vertex colour R) and vao (vertex colour A).
+//    Distance shading T8: also reads sandNrmFade (the sand detail normals' far fade, BiomeSand.hlsl
+//    MC_SandNormalFade; 1 = exactly the full sand normals) and sandNX/sandNY/sandNZ (those normals at strength 1,
+//    sampled once per pixel before the loop: MC_SandNormals).
 //
 // 2. MC_BiomeAlbedoAt / MC_BiomeEvaluateAt / MC_BiomeTableColoursAt: for callers
 //    without the terrain's locals. Compiled only when the includer defines
@@ -104,10 +107,10 @@
                     else if (MC_HAS_DOLOMITE && _style == 4) \
                         _pick = PickDolomite(n, up, steep, localHeight, _DoloScreeStart, _DoloScreeEnd, (LINES).x, (LINES).y, _layers, clim, ridge); \
                     else if (MC_HAS_MOUNTAIN && _style == 5) \
-                        _pick = PickMountain(i.positionWS, n, up, localHeight, _MtnRockSlope, _MtnRockSlopeWidth, _MtnBandSpacing, \
+                        _pick = PickMountain(frame, i.positionWS, n, up, localHeight, _MtnRockSlope, _MtnRockSlopeWidth, _MtnBandSpacing, \
                                              (LINES).z, (LINES).w, (LINES).y, _layers, clim, ridge); \
                     else if (MC_HAS_DESERTMTN && _style == 6) \
-                        _pick = PickDesertMountain(i.positionWS, n, up, localHeight, _DsrtSandSlope, _DsrtSandSlopeWidth, \
+                        _pick = PickDesertMountain(frame, i.positionWS, n, up, localHeight, _DsrtSandSlope, _DsrtSandSlopeWidth, \
                                                    (LINES).x, (LINES).y, _layers); \
                     /* 2. the ONE shared layer-sampling site */ \
                     MC_LayerSample _s1 = (MC_LayerSample)0, _s2 = (MC_LayerSample)0; \
@@ -119,10 +122,10 @@
                     } \
                     /* 3. shade */ \
                     if (MC_HAS_SAND && _style == 0) \
-                        EvaluateSand(uvX, uvY, uvZ, mX, mY, mZ, texAlb, FLATCOL, STEEPCOL, steep, _NormalStrength, \
+                        EvaluateSand(sandNX, sandNY, sandNZ, texAlb, FLATCOL, STEEPCOL, steep, _NormalStrength, sandNrmFade, \
                                      CHW, albedo, tnX, tnY, tnZ, surf); \
                     else if (MC_HAS_CANYON && _style == 1) \
-                        ShadeCanyon(_pick, _s1, i.positionWS, texAlb, _CanyonFloorColor.rgb, \
+                        ShadeCanyon(frame, _pick, _s1, i.positionWS, texAlb, _CanyonFloorColor.rgb, \
                                     _Layer1Color.rgb, _Layer2Color.rgb, _Layer3Color.rgb, _Layer4Color.rgb, \
                                     _LayerScale, _LayerDistortion, _LayerSharpness, _LayerNoiseScale, \
                                     _SubLayerScale, _SubLayerIntensity, steep, localHeight, clim, ridge, \
@@ -142,10 +145,10 @@
                                       _MtnBandContrast, _layers, clim, ridge, vao, \
                                       CHW, albedo, tnX, tnY, tnZ, surf); \
                     else if (MC_HAS_DESERTMTN && _style == 6) \
-                        ShadeDesertMountain(_pick, _s1, i.positionWS, localHeight, uvX, uvY, uvZ, mX, mY, mZ, texAlb, \
+                        ShadeDesertMountain(frame, _pick, _s1, i.positionWS, localHeight, sandNX, sandNY, sandNZ, texAlb, \
                                             FLATCOL, STEEPCOL, _DsrtBandColor.rgb, _DsrtVarnishColor.rgb, \
                                             _DsrtBandSpacing, _DsrtBandContrast, _DsrtVarnish, (LINES).x, \
-                                            _NormalStrength, clim, ridge, \
+                                            _NormalStrength, sandNrmFade, clim, ridge, \
                                             CHW, albedo, tnX, tnY, tnZ, surf); \
                     else if (MC_HAS_PEBBLE && _style == 7) \
                         ShadePebbleCanyon(i.positionWS, n, localHeight, CHW, albedo, tnX, tnY, tnZ); \
@@ -255,6 +258,9 @@ void MC_BiomeEvaluateAt(float3 posWS, float3 nrmWS, half steepOverride, out half
     MC_Climate clim = MC_ClimateAt(posWS, up, localHeight, bw, biomeCount);
     MC_SurfaceProps surf = MC_SurfaceInit();   // discarded: no lighting here
     half ridge = 0.0h, vao = 1.0h;             // no terrain vertex here: no ridge, unoccluded
+    half sandNrmFade = 1.0h;                   // the detail normals are discarded here: no far fade needed
+    half3 sandNX, sandNY, sandNZ;
+    MC_SandNormals(frame, invS, uvX, uvY, uvZ, mX, mY, mZ, sandNrmFade, sandNX, sandNY, sandNZ);
 
     albedo = 0;
     emissive = 0;

@@ -3,7 +3,8 @@ using UnityEngine;
 // The underwater view for the live water field (2026-12-19 caustics/underwater diagnosis, part 1). The old view was
 // built on WaterSystem's registered bodies, and field water registers none, so since the labs switched to the field the
 // camera never went "under water". This feeds the same machinery from the field:
-//   every frame, WaterField.Sample(camera) (which also keeps the field's query gather live: queries keep it awake) says
+//   every frame, WaterField.SampleColumn(camera) (the field's small column probe around the camera's column, NOT the
+//   129 x 129 query gather, which this no longer keeps alive: final review Important 2) says
 //   whether the camera is under the water of its own layer (a cave layer under a lake column answers for the cave);
 //   under = within the near plane's half-height of the surface or below it, as WaterSystem.FindUnderwaterBody.
 //   The answer publishes the globals WaterSystem/WaterUnderwater use (_UnderwaterActive, _UnderwaterPlane = flat plane
@@ -11,8 +12,8 @@ using UnityEngine;
 //   cave ambient), so the existing fog quad (WaterUnderwater.shader) and the surface's underside (WaterFieldSurface
 //   FragBelow) work unchanged. With a WaterSystem in the scene, WaterSystem.UpdateUnderwater publishes it (it runs after
 //   this and owns the camera's fog component); without one, this component does both.
-//   The query data has a gap of 1-2 frames when the gather restarts (after idle, after a new window): the last answer
-//   is held for holdSeconds, so the fog does not drop out and come back.
+//   The probe answers 1-3 frames behind the camera and has a gap when it (re)starts or the camera leaves the probed
+//   columns: the last answer is held for holdSeconds, so the fog does not drop out and come back.
 // Caveat: the fog's plane is one flat level for the whole screen (the surface at the camera's column), while field water
 // is a height field (rivers slope); fine within a few metres of one surface.
 [DefaultExecutionOrder(9990)]   // after camera controllers, before WaterSystem (10000) and WaterUnderwater (10010)
@@ -80,18 +81,19 @@ public sealed class WaterFieldUnderwater : MonoBehaviour
         else if (_fog != null) _fog.enabled = false;
     }
 
-    // The camera test for one frame at `now` (s): samples the field (keeping its gather live) and decides with Decide.
+    // The camera test for one frame at `now` (s): asks the field's column probe for the camera's column (never the query
+    // gather) and decides with Decide.
     public View UpdateFor(Vector3 camPos, float nearMargin, float now)
     {
         var f = Field;
         if (f == null || f.Sim == null) { _view = default; _lastDataAt = float.NegativeInfinity; return _view; }
-        var s = f.Sample(camPos);
-        _view = Decide(_view, f.HasQueryData(camPos), s, camPos.y, nearMargin, now, ref _lastDataAt, holdSeconds);
+        var s = f.SampleColumn(camPos);
+        _view = Decide(_view, f.HasColumnData(camPos), s, camPos.y, nearMargin, now, ref _lastDataAt, holdSeconds);
         return _view;
     }
 
     // The decision, pure (tests): with query data, under = the camera's layer has water whose surface is at most
-    // nearMargin under the camera; without data (the gather's restart gap) the previous answer stands for holdSeconds.
+    // nearMargin under the camera; without data (the probe's restart gap) the previous answer stands for holdSeconds.
     public static View Decide(View prev, bool hasData, WaterField.WaterSample s, float camY, float nearMargin, float now,
                               ref float lastDataAt, float holdSeconds)
     {

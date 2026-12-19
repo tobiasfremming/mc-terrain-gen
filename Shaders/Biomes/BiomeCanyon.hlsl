@@ -26,7 +26,7 @@ MC_LayerPick PickCanyon(half steep, float4 layerSet)
     return p;
 }
 
-void ShadeCanyon(MC_LayerPick pick, MC_LayerSample s1, float3 positionWS, half3 texAlb, half3 canyonFloorColor,
+void ShadeCanyon(MC_TriFrame f, MC_LayerPick pick, MC_LayerSample s1, float3 positionWS, half3 texAlb, half3 canyonFloorColor,
                  half3 layer1, half3 layer2, half3 layer3, half3 layer4,
                  float layerScale, float layerDistortion, float layerSharpness,
                  float layerNoiseScale, float subLayerScale, half subLayerIntensity,
@@ -54,19 +54,23 @@ void ShadeCanyon(MC_LayerPick pick, MC_LayerSample s1, float3 positionWS, half3 
     // cutting flat planes through it. On a flat world localHeight == positionWS.y
     // exactly (see SandTerrain.shader's Frag), so this is a no-op there.
     float height = localHeight;
+    // distance shading T6: the noise band-limited by the pixel footprint where it would fade within ~2 m per
+    // pixel -- xz noise by the xz footprint, the warped (height, z) domain by the 3D one (no plane's footprint
+    // exceeds it). The large warp and the tectonic shift start fading only past 6 m per pixel: FbmN.
+    float fxz = MC_NoiseFootprintXZ(f), f3 = MC_NoiseFootprint(f);
     float2 largeUV = positionWS.xz * 0.005;
     float lwx = FbmN(largeUV + float2(100, 200), 4) * 2.0 - 1.0;
     float lwy = FbmN(largeUV + float2(300, 400), 4) * 2.0 - 1.0;
     float2 warpedPos = float2(localHeight, positionWS.z) + float2(lwx, lwy) * layerDistortion * 20.0;
     float tectonic = FbmN(float2(localHeight, positionWS.x) * 0.02, 2) * layerDistortion * 15.0;
     height += tectonic;
-    float distortion = FbmN(warpedPos * layerNoiseScale * 0.01, 3) * 2.0 - 1.0;
+    float distortion = FbmNBL(warpedPos * layerNoiseScale * 0.01, 3, f3, layerNoiseScale * 0.01) * 2.0 - 1.0;
     float dh = height + distortion * layerDistortion;
 
     float cycle = dh * layerScale * 0.1;
     float layerValue = frac(cycle);
     float layerIndex = floor(frac(cycle + 0.00001) * 4.0);
-    float edgeNoise = FbmN(warpedPos * layerNoiseScale * 0.05, 2) * 0.5;
+    float edgeNoise = FbmNBL(warpedPos * layerNoiseScale * 0.05, 2, f3, layerNoiseScale * 0.05) * 0.5;
     layerValue = saturate(layerValue + edgeNoise * 0.2);
     layerValue = pow(layerValue, layerSharpness);
 
@@ -79,12 +83,24 @@ void ShadeCanyon(MC_LayerPick pick, MC_LayerSample s1, float3 positionWS, half3 
     // thin sub-layer striations
     if (subLayerScale > 0.0)
     {
-        float2 subUV = positionWS.xz * subLayerScale * 0.01;
-        subUV += float2(FbmN(subUV * 0.5 + float2(700, 800), 2),
-                        FbmN(subUV * 0.5 + float2(900, 1000), 2)) * 0.5;
-        float sp = FbmN(subUV, 4);
-        sp = sin(sp * 20.0 + dh * subLayerScale * 0.5) * 0.5 + 0.5;
-        rock = lerp(rock, rock * 0.7h, (half)step(0.6, sp) * subLayerIntensity);
+        // distance shading T8: the stripe period is ~2 pi / (0.6 subLayerScale) m (the phase gradient's p90 on a
+        // wall, fbm_bandlimit_model.py section 4); over footprint / period in [0.25, 1] the lines turn into their
+        // coverage, 0.436 = the share of a period with sin >= 0.2, and past 1 they are not computed. Up close
+        // (tc 0) exactly the lines.
+        float period = 6.2831853 / (0.6 * subLayerScale);
+        half tc = _MC_DistShadeOff.y > 0.5 ? 0.0h : (half)smoothstep(0.25, 1.0, MC_Footprint(f) / period);
+        half lines = 0.0h;
+        [branch] if (tc < 1.0h)
+        {
+            float2 subUV = positionWS.xz * subLayerScale * 0.01;
+            float sub = subLayerScale * 0.01;
+            subUV += float2(FbmNBL(subUV * 0.5 + float2(700, 800), 2, fxz, sub * 0.5),
+                            FbmNBL(subUV * 0.5 + float2(900, 1000), 2, fxz, sub * 0.5)) * 0.5;
+            float sp = FbmNBL(subUV, 4, fxz, sub);
+            sp = sin(sp * 20.0 + dh * subLayerScale * 0.5) * 0.5 + 0.5;
+            lines = (half)step(0.6, sp);
+        }
+        rock = lerp(rock, rock * 0.7h, lerp(lines, 0.436h, tc) * subLayerIntensity);
     }
 
     // sediment colors modulated by the rock texture on walls; sandy floors &

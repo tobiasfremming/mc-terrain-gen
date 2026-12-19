@@ -4,11 +4,88 @@ using UnityEngine;
 
 // GPU column extraction for the water field (Shaders/Water/Field/WaterColumns.compute): the same intervals as
 // WaterGrid.BuildCpu, but the density comes from TerrainGpuSampler on the GPU. Unedited terrain only: the GPU sampler
-// does not see terrain edits (TerrainGpuMesher.CanMesh), so a tile an edit touches takes BuildCpu (ColumnsEdited).
+// does not see terrain edits (TerrainGpuMesher.CanMesh). An edited tile is still built on the GPU, and the CPU then
+// redoes only its edited columns (EditedColumnRect, RectScratch + BuildCpu on a worker, CopyRect; WaterField.FinishTile),
+// or the whole tile when they are over kPatchMaxFraction of it (perf Task 8).
 // The tile build itself is WaterColumnsGpuBuilder; it stays on the GPU (perf Task 7).
 public static class WaterColumnsGpu
 {
     public const int TileSize = 64;
+    // An edited rect over this fraction of the tile's columns rebuilds the whole tile on the CPU (BuildCpu), as before.
+    public const float kPatchMaxFraction = 0.5f;
+
+    // Tile (tileI, tileJ) of an n x n window, in columns (the last row/column of tiles may be partial).
+    public static RectInt TileRect(int n, int tileI, int tileJ)
+    {
+        int i0 = tileI * TileSize, j0 = tileJ * TileSize;
+        return new RectInt(i0, j0, Mathf.Max(0, Mathf.Min(TileSize, n - i0)), Mathf.Max(0, Mathf.Min(TileSize, n - j0)));
+    }
+
+    // True when rect covers more than kPatchMaxFraction of the tile's columns.
+    public static bool PatchTooLarge(RectInt rect, RectInt tile) =>
+        (long)rect.width * rect.height > kPatchMaxFraction * ((long)tile.width * tile.height);
+
+    [ThreadStatic] static List<Bounds> s_regions;
+
+    // The columns of tile (tileI, tileJ) that terrain edits can have changed: over the physical and visual caches (the same
+    // caches as ColumnsEdited), every occupied edit region overlapping the tile's box (CollectRegionBounds, so each region
+    // grown by one voxel), as columns floor((min - Origin) / Cell) - 1 .. floor((max - Origin) / Cell) + 1 (the padding
+    // OnTerrainEdited uses), unioned and clipped to the tile. Conservative: outside the rect every sample BuildCpu takes
+    // has zero edit delta, so there the modified field's columns are the base field's. False when no region overlaps.
+    public static bool EditedColumnRect(TerrainModificationSystem mods, WaterGrid g, int tileI, int tileJ, out RectInt rect)
+    {
+        rect = default;
+        if (mods == null || g == null) return false;
+        if (tileI < 0 || tileJ < 0 || tileI * TileSize >= g.N || tileJ * TileSize >= g.N) return false;
+        var tile = TileRect(g.N, tileI, tileJ);
+        // y: the whole scan; BuildCpu's last sample can lie up to one ScanStep above ScanTop
+        var min = new Vector3(g.Origin.x + tile.x * g.Cell, g.Origin.y, g.Origin.z + tile.y * g.Cell);
+        var max = new Vector3(min.x + tile.width * g.Cell, g.ScanTop + g.ScanStep, min.z + tile.height * g.Cell);
+        var boxes = s_regions ??= new List<Bounds>();
+        boxes.Clear();
+        mods.physical?.CollectRegionBounds(min, max, boxes);
+        mods.visual?.CollectRegionBounds(min, max, boxes);
+        if (boxes.Count == 0) return false;
+        int i0 = int.MaxValue, j0 = int.MaxValue, i1 = int.MinValue, j1 = int.MinValue;
+        foreach (var b in boxes)
+        {
+            i0 = Mathf.Min(i0, Mathf.FloorToInt((b.min.x - g.Origin.x) / g.Cell) - 1);
+            i1 = Mathf.Max(i1, Mathf.FloorToInt((b.max.x - g.Origin.x) / g.Cell) + 1);
+            j0 = Mathf.Min(j0, Mathf.FloorToInt((b.min.z - g.Origin.z) / g.Cell) - 1);
+            j1 = Mathf.Max(j1, Mathf.FloorToInt((b.max.z - g.Origin.z) / g.Cell) + 1);
+        }
+        boxes.Clear();
+        i0 = Mathf.Max(i0, tile.x); j0 = Mathf.Max(j0, tile.y);
+        i1 = Mathf.Min(i1, tile.xMax - 1); j1 = Mathf.Min(j1, tile.yMax - 1);
+        if (i1 < i0 || j1 < j0) return false;
+        rect = new RectInt(i0, j0, i1 - i0 + 1, j1 - j0 + 1);
+        return true;
+    }
+
+    // A scratch grid standing for rect r of g, to rebuild it on the CPU with BuildCpu(f, 0, 0, r.width - 1, r.height - 1):
+    // its (0, 0) column is g's column (r.x, r.y), and only g's real border gets the drain flag (EdgeI/EdgeJ/EdgeN).
+    public static WaterGrid RectScratch(WaterGrid g, RectInt r) =>
+        new WaterGrid(new Vector3(g.Origin.x + r.x * g.Cell, g.Origin.y, g.Origin.z + r.y * g.Cell), Mathf.Max(r.width, r.height), g.Cell, g.ScanTop)
+        { ScanStep = g.ScanStep, EdgeI = r.x, EdgeJ = r.y, EdgeN = g.N };
+
+    // Copies a RectScratch's columns (Floor/Ceil/Flags, RawCounts, Manning) into rect r of g. Links are left alone: the
+    // caller relinks r grown by 1.
+    public static void CopyRect(WaterGrid sc, WaterGrid g, RectInt r)
+    {
+        int L = WaterColumns.Layers;
+        for (int j = r.y; j < r.yMax; j++)
+            for (int i = r.x; i < r.xMax; i++)
+            {
+                int dst = g.Index(i, j, 0), src = sc.Index(i - r.x, j - r.y, 0);
+                for (int l = 0; l < L; l++)
+                {
+                    g.Floor[dst + l] = sc.Floor[src + l]; g.Ceil[dst + l] = sc.Ceil[src + l]; g.Flags[dst + l] = sc.Flags[src + l];
+                }
+                int gc = j * g.N + i, sc0 = (j - r.y) * sc.N + (i - r.x);
+                g.RawCounts[gc] = sc.RawCounts[sc0];
+                g.Manning[gc] = sc.Manning[sc0];
+            }
+    }
 
     // The Manning of the tile's columns from the CPU field (the GPU build's fallback when it cannot weigh the biomes
     // itself): WaterGrid.ManningFor of the surface hardness at the topmost kept floor, 0.035 for a column without

@@ -134,12 +134,25 @@ namespace TerrainGen.Editor
             return missing;
         }
 
+        // Whether some variant of one snippet (one pass + stage) lists _CLUSTER_LIGHT_LOOP. The cluster rule is the one
+        // rule that strips on a keyword's ABSENCE, so it may only act where the snippet varies over the keyword: a stage
+        // whose keyword sets never carry it (a multi_compile_fragment pragma seen from the vertex stage, a third shader,
+        // a stage Unity hands a reduced set) would otherwise lose every variant.
+        public static bool SnippetHasClusterLoop(IEnumerable<IReadOnlyCollection<string>> variants)
+        {
+            if (variants == null) return false;
+            foreach (var v in variants)
+                if (v != null) foreach (var x in v) if (x == ClusterLoop) return true;
+            return false;
+        }
+
         // Strip rules (4):
         //  ForwardLit : _MAIN_LIGHT_SHADOWS_SCREEN while no renderer has the ScreenSpaceShadows feature
         //  ForwardLit : _SHADOWS_SOFT while no asset supports soft shadows
-        //  ForwardLit : the variant WITHOUT _CLUSTER_LIGHT_LOOP while every renderer is Forward+
+        //  ForwardLit : the variant WITHOUT _CLUSTER_LIGHT_LOOP while every renderer is Forward+, and only in a snippet
+        //               where some variant has it (snippetHasClusterLoop, from SnippetHasClusterLoop over the snippet)
         //  DepthNormals: _GBUFFER_NORMALS_OCT while no renderer is deferred
-        public static bool ShouldStrip(string passName, IReadOnlyCollection<string> keywords, in TerrainRenderFacts facts)
+        public static bool ShouldStrip(string passName, IReadOnlyCollection<string> keywords, in TerrainRenderFacts facts, bool snippetHasClusterLoop)
         {
             if (keywords == null) return false;
             bool Has(string k) { foreach (var x in keywords) if (x == k) return true; return false; }
@@ -148,7 +161,7 @@ namespace TerrainGen.Editor
             {
                 if (!facts.anyScreenSpaceShadows && Has(ShadowsScreen)) return true;
                 if (!facts.anySoftShadows && Has(ShadowsSoft)) return true;
-                if (facts.allForwardPlus && !Has(ClusterLoop)) return true;
+                if (facts.allForwardPlus && snippetHasClusterLoop && !Has(ClusterLoop)) return true;
                 return false;
             }
             if (passName == "DepthNormals")
@@ -184,8 +197,11 @@ namespace TerrainGen.Editor
             }
 
             int before = data.Count;
+            var names = new List<List<string>>(data.Count);
+            for (int i = 0; i < data.Count; i++) names.Add(Names(data[i].shaderKeywordSet));
+            bool cluster = TerrainVariantPolicy.SnippetHasClusterLoop(names);
             for (int i = data.Count - 1; i >= 0; i--)
-                if (TerrainVariantPolicy.ShouldStrip(snippet.passName, Names(data[i].shaderKeywordSet), s_facts))
+                if (TerrainVariantPolicy.ShouldStrip(snippet.passName, names[i], s_facts, cluster))
                     data.RemoveAt(i);
 
             if (shader.name == SandTerrainShader && snippet.passName == "ForwardLit" && snippet.shaderType == ShaderType.Fragment)

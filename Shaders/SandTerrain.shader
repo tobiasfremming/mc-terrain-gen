@@ -366,6 +366,13 @@ Shader "MarchingCubes/Sand Terrain"
                 bw[4] = i.bw1.x; bw[5] = i.bw1.y; bw[6] = i.bw1.z; bw[7] = i.bw1.w;
             #endif
 
+                // distance shading T8 (sand): the detail normals fade by the normal map's texel footprint (1 up
+                // close: exactly as before). The albedo keeps its three implicit taps at every distance, unbranched:
+                // skipping its minor projections would put explicit gradients on all six taps, the near ones too,
+                // for ~1.3 taps saved at range (fix round 1).
+                half sandNrmFade = MC_SandNormalFade(frame, _TexScale);
+                half3 sandNX, sandNY, sandNZ;   // at strength 1, before the biome loop (BiomeSand.hlsl MC_SandNormals)
+                MC_SandNormals(frame, invS, uvX, uvY, uvZ, mX, mY, mZ, sandNrmFade, sandNX, sandNY, sandNZ);
                 half3 texAlb = SandDetailAlbedo(uvX, uvY, uvZ, mX, mY, mZ, w);
                 MC_Climate clim = MC_ClimateAt(i.positionWS, up, localHeight, bw, biomeCount);
                 MC_SurfaceProps surf = MC_SurfaceInit();   // consumed by the lighting from Task 7

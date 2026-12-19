@@ -11,9 +11,12 @@ using UnityEngine.Rendering;
 // puts settled tiles to sleep, holds springs and the rain hook, and answers water queries.
 //
 // Building. Begin(centre) sets the vertical scan band from the window's surface height range (a coarse surface scan)
-// and the cave band, then builds tiles nearest-first: at most one GPU tile per frame on the main thread (unedited
-// tiles, WaterColumnsGpuBuilder: density, extraction, Manning and links stay on the GPU, nothing is read back), and
-// BuildCpu on a dedicated worker thread for the rest (edited tiles, or no GPU world).
+// and the cave band, then builds tiles nearest-first: at most one GPU tile per frame on the main thread
+// (WaterColumnsGpuBuilder: density, extraction, Manning and links stay on the GPU, nothing is read back), and BuildCpu
+// on a dedicated worker thread for the rest (no GPU world, or a tile whose edits cover over kPatchMaxFraction of it).
+// The GPU ignores terrain edits, so when a GPU tile lands with edit regions in its box (EditedColumnRect, read then),
+// the same worker rebuilds only those columns (a patch job); they are copied in, uploaded and relinked (rect + 1), and
+// the tile counts as built when that copy lands.
 // A tile that is not built yet is all-invalid columns, i.e. a wall; it wakes when it arrives. BuildAllNow finishes
 // every pending tile synchronously (tests, loading screens). With columnsShader's CSLink, links are computed only on
 // the GPU (WaterColumnsMirror): a CPU-built tile's columns are uploaded, a GPU tile's are extracted in place; either is
@@ -98,6 +101,9 @@ public sealed class WaterField : MonoBehaviour
     public DensityField field;
     [Tooltip("Optional: the camera/player for near tiles and queries. Default: Camera.main, else the window centre.")]
     public Transform viewer;
+    // Optional (tests, labs): the terrain edits whose columns a GPU tile redoes on the CPU (EditedColumnRect). Default:
+    // MCChunkManager.Modifications. Edit notifications (OnTerrainEdited) are not subscribed from it.
+    [System.NonSerialized] public TerrainModificationSystem modifications;
 
     [Header("Terrain edits")]
     [Tooltip("Seconds between the first terrain edit and the rebuild of the touched columns (later edits join it).")]
@@ -131,6 +137,13 @@ public sealed class WaterField : MonoBehaviour
     // Tiles of this window built on the GPU (WaterColumnsGpuBuilder), and the main-thread ms of the last one.
     public int GpuTiles { get; private set; }
     public float LastGpuTileMs => _builder != null ? _builder.LastDispatchMs : 0f;
+    // GPU tiles whose edited columns were redone on the CPU (patch jobs applied), and the worker ms of the last one's BuildCpu.
+    public int PatchedTiles { get; private set; }
+    public float LastPatchMs { get; private set; }
+    // Tests: the patch job of a tile this returns true for throws on the worker (WaterColumnsGpuTests.HybridTile_PatchThrows_*).
+    internal Func<int, bool> FailPatchForTests;
+    // Tests: the whole-tile CPU build of a tile this returns true for throws on the worker (TileBuildThrows_*).
+    internal Func<int, bool> FailTileBuildForTests;
     public Vector3 Centre => _centre;
     public int SpringCount { get { int n = 0; foreach (var sp in _springs) if (sp != null) n++; return n; } }
 
@@ -158,6 +171,12 @@ public sealed class WaterField : MonoBehaviour
     TileState[] _state;
     byte[] _failures;     // build/landing failures per tile (one retry, then Failed)
     bool[] _cpuManning;   // a GPU tile in flight whose Manning the CPU fills in when it lands (FinishTile)
+    bool[] _gpuBuilt;     // the tile's columns came from the GPU, which ignores edits: it reads the edit regions when it lands
+    // A GPU tile's patch: None (not started), Running (job on the worker), Applied (columns copied in; its relink's copy
+    // is in flight, and the tile is built when it lands).
+    enum PatchState : byte { None, Running, Applied }
+    PatchState[] _patch;
+    sealed class PatchJob { public int tile; public RectInt rect; public WaterGrid scratch; public Exception error; public double ms; }
     bool[] _isAwake;
     readonly List<int> _awake = new List<int>();
     sealed class AwakeCmp : IComparer<int>
@@ -175,7 +194,11 @@ public sealed class WaterField : MonoBehaviour
 
     readonly List<int> _gpuQueue = new List<int>();
     readonly ConcurrentQueue<int> _cpuTodo = new ConcurrentQueue<int>();
-    readonly ConcurrentQueue<int> _cpuDone = new ConcurrentQueue<int>();
+    // a whole tile back from the worker; error: its BuildCpu threw (the main thread routes it through TileFailed)
+    struct CpuTileDone { public int tile; public Exception error; }
+    readonly ConcurrentQueue<CpuTileDone> _cpuDone = new ConcurrentQueue<CpuTileDone>();
+    readonly ConcurrentQueue<PatchJob> _patchTodo = new ConcurrentQueue<PatchJob>();   // served by the same worker
+    readonly ConcurrentQueue<PatchJob> _patchDone = new ConcurrentQueue<PatchJob>();
     Thread _cpuThread;
     volatile bool _stop;
 
@@ -210,11 +233,26 @@ public sealed class WaterField : MonoBehaviour
     // async readbacks; _gen invalidates requests made before a synchronous pass or a new Begin
     int _gen;
     struct Pending { public bool on; public int gen; public AsyncGPUReadbackRequest a, b, c; public int[] tiles; public double span, spring; public RectInt rect; }
-    Pending _act, _sums, _gather;
+    Pending _act, _sums, _gather, _probe;
     RectInt _gRect;   // columns of the last gather readback
     Vector4[] _gData;
     bool _gValid;
     float _queriedAt = float.NegativeInfinity;   // realtimeSinceStartup of the last Sample / TryGetWaterSurface
+
+    // The column probe (final review Important 2): a gather of at most ProbeMaxSide^2 columns around the columns
+    // SampleColumn was asked for since the last one was recorded (grown by ProbeRing), read back asynchronously. A caller
+    // that needs a column or two every frame (the underwater view) asks it, so it does not keep the 129 x 129 query
+    // gather (~1 MB per frame) alive. Same layout as the gather: ((j - r.y) * r.width + (i - r.x)) * Layers + l.
+    public const int ProbeRing = 2, ProbeMaxSide = 16;
+    const float kProbeIdleSeconds = 0.25f;   // no ask for this long: the probe's data is dropped (it would go stale)
+    ComputeBuffer _bProbe;
+    Vector4[] _pData;
+    RectInt _pRect;   // columns of the last probe readback
+    bool _pValid, _pHas;
+    int _pI0, _pJ0, _pI1, _pJ1;   // columns asked for since the last probe was recorded (inclusive)
+    float _pAskedAt = float.NegativeInfinity;
+    // Probe dispatches recorded by Tick (counter for tests and measurements).
+    public int ProbeRequests { get; private set; }
 
     [Tooltip("Query data (the 129 x 129 column gather and its ~1 MB readback) is only refreshed per frame while Sample / TryGetWaterSurface was called within this many seconds.")]
     public float gatherIdleSeconds = 2f;
@@ -252,7 +290,7 @@ public sealed class WaterField : MonoBehaviour
             _sampler = new TerrainGpuSampler(densityShader);
             _sampler.RefreshWorldParams(gpuBase);
             if (!_sampler.IsWorldGpuCapable) { _sampler.Dispose(); _sampler = null; }
-            else if (mcm != null) _mods = mcm.Modifications;   // edited tiles take BuildCpu (ColumnsEdited)
+            else _mods = modifications != null ? modifications : (mcm != null ? mcm.Modifications : null);   // GPU tiles patch these
         }
 
         float cell = Mathf.Max(0.25f, cellSize);
@@ -274,25 +312,30 @@ public sealed class WaterField : MonoBehaviour
             _builder = new WaterColumnsGpuBuilder(columnsShader, _sim, _mirror);
             if (!_builder.Available) { _builder.Dispose(); _builder = null; }
         }
-        GpuTiles = 0; FailedTiles = 0;
+        GpuTiles = 0; FailedTiles = 0; PatchedTiles = 0; LastPatchMs = 0f;
         _tiles = _sim.Tiles;
         int T = _sim.TileCount;
         _state = new TileState[T]; _failures = new byte[T]; _cpuManning = new bool[T]; _isAwake = new bool[T]; _quiet = new float[T]; _border = new uint[T];
+        _gpuBuilt = new bool[T]; _patch = new PatchState[T];
         _framesStepped = new int[T]; _ids = new uint[T]; _scale = new float[T];
         _owed = new int[T]; _waterTime = new double[T]; _gainRate = new float[T];
         _bAwake = new ComputeBuffer(T, 4); _bReset = new ComputeBuffer(T, 4);
         int side = Mathf.Min(n, 2 * Mathf.CeilToInt(QueryRadius / cell) + 1);
         _bGather = new ComputeBuffer(side * side * WaterColumns.Layers, 16);
         _gData = new Vector4[side * side * WaterColumns.Layers];
+        _bProbe = new ComputeBuffer(ProbeMaxSide * ProbeMaxSide * WaterColumns.Layers, 16);
+        _pData = new Vector4[ProbeMaxSide * ProbeMaxSide * WaterColumns.Layers];
         _pendingTiles = T;
         _waterClock = _lastPass = 0; _acc = 0; _gen++;
 
         var order = new List<int>(T);
         for (int t = 0; t < T; t++) order.Add(t);
         order.Sort((a, b) => TileDist2(a, centre).CompareTo(TileDist2(b, centre)));
+        // every tile to the GPU (an edited one patches its edited columns when it lands), except one whose edits already
+        // cover over kPatchMaxFraction of it: its GPU build would be thrown away
         foreach (int t in order)
         {
-            if (_builder != null && !WaterColumnsGpu.ColumnsEdited(_mods, _grid, t % _tiles, t / _tiles)) _gpuQueue.Add(t);
+            if (_builder != null && !(EditedRect(t, out _, out bool full) && full)) _gpuQueue.Add(t);
             else _cpuTodo.Enqueue(t);
         }
         EnsureCpuWorker();
@@ -312,17 +355,19 @@ public sealed class WaterField : MonoBehaviour
         _subMods = null; _onRegion = null;
         while (_cpuTodo.TryDequeue(out _)) { }
         while (_cpuDone.TryDequeue(out _)) { }
+        while (_patchTodo.TryDequeue(out _)) { }
+        while (_patchDone.TryDequeue(out _)) { }
         _gpuQueue.Clear(); _awake.Clear(); _woke.Clear(); _springs.Clear();
         _wetness?.Dispose(); _wetness = null; _wetAcc = 0f;
         _mirror?.Dispose(); _mirror = null; _mirrorTags.Clear();
         _builder?.Dispose(); _builder = null;
         _sim?.Dispose(); _sim = null;
         _sampler?.Dispose(); _sampler = null;
-        _bAwake?.Release(); _bReset?.Release(); _bGather?.Release();
-        _bAwake = _bReset = _bGather = null;
+        _bAwake?.Release(); _bReset?.Release(); _bGather?.Release(); _bProbe?.Release();
+        _bAwake = _bReset = _bGather = _bProbe = null;
         _cb?.Release(); _cb = null;
-        _queriedAt = float.NegativeInfinity;
-        _grid = null; _gValid = false; _act.on = _sums.on = _gather.on = false;
+        _queriedAt = _pAskedAt = float.NegativeInfinity;
+        _grid = null; _gValid = _pValid = _pHas = false; _act.on = _sums.on = _gather.on = _probe.on = false;
         _pendingTiles = 0;
         Volume = Drained = Lost = Sourced = 0;
         if (Instance == this) Instance = null;
@@ -378,8 +423,9 @@ public sealed class WaterField : MonoBehaviour
 
     // ------------------------------------------------------------------ tile building
 
-    // The worker's "queue empty -> exit" and EnsureCpuWorker's "queue non-empty -> start a worker unless one runs" meet
-    // under _cpuLock, so a tile enqueued while the worker is leaving always gets a (new) worker.
+    // The worker's "queues empty -> exit" and EnsureCpuWorker's "a queue non-empty -> start a worker unless one runs"
+    // meet under _cpuLock, so a tile or patch enqueued while the worker is leaving always gets a (new) worker.
+    // The worker serves patch jobs first (small, and each holds a tile that is otherwise done), then whole tiles.
     readonly object _cpuLock = new object();
     bool _cpuRunning;
 
@@ -387,25 +433,41 @@ public sealed class WaterField : MonoBehaviour
     {
         lock (_cpuLock)
         {
-            if (_cpuRunning || _cpuTodo.IsEmpty) return;
+            if (_cpuRunning || (_cpuTodo.IsEmpty && _patchTodo.IsEmpty)) return;
             _cpuRunning = true;
-            var grid = _grid; var f = _field;
+            var grid = _grid; var f = _field; var failPatch = FailPatchForTests; var failTile = FailTileBuildForTests;
             _cpuThread = new Thread(() =>
             {
                 for (;;)
                 {
-                    int t;
+                    int t = -1; PatchJob job = null;
                     lock (_cpuLock)
                     {
-                        if (_stop || !_cpuTodo.TryDequeue(out t)) { _cpuRunning = false; return; }
+                        if (_stop || (!_patchTodo.TryDequeue(out job) && !_cpuTodo.TryDequeue(out t))) { _cpuRunning = false; return; }
                     }
+                    if (job != null)
+                    {
+                        // the tile's edited columns from the modified field, into the job's scratch (PatchDone copies them in)
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        try
+                        {
+                            if (failPatch != null && failPatch(job.tile)) throw new InvalidOperationException("test: patch failure");
+                            job.scratch.BuildCpu(f, 0, 0, job.rect.width - 1, job.rect.height - 1, 6, false);
+                        }
+                        catch (Exception e) { job.error = e; }   // reported on the main thread (PatchDone -> TileFailed)
+                        job.ms = sw.Elapsed.TotalMilliseconds;
+                        _patchDone.Enqueue(job);
+                        continue;
+                    }
+                    Exception err = null;
                     try
                     {
+                        if (failTile != null && failTile(t)) throw new InvalidOperationException("test: tile build failure");
                         int s = WaterColumnsGpu.TileSize;
                         grid.BuildCpu(f, (t % _tiles) * s, (t / _tiles) * s, (t % _tiles) * s + s - 1, (t / _tiles) * s + s - 1, 6, false);
                     }
-                    catch (Exception e) { Debug.LogException(e); }
-                    _cpuDone.Enqueue(t);
+                    catch (Exception e) { err = e; }   // reported on the main thread (TileFailed: retried once, then a wall)
+                    _cpuDone.Enqueue(new CpuTileDone { tile = t, error = err });
                 }
             }) { IsBackground = true, Name = "WaterField.build" };
             _cpuThread.Start();
@@ -423,12 +485,14 @@ public sealed class WaterField : MonoBehaviour
             {
                 // the columns are in the sim's buffers already; the tile lands with its mirror request (FinishTile)
                 _cpuManning[t] = cpuManning;
+                _gpuBuilt[t] = true;
                 _state[t] = TileState.InFlight;
                 GpuTiles++;
             }
             else { _cpuTodo.Enqueue(t); EnsureCpuWorker(); }
         }
-        while (_cpuDone.TryDequeue(out int d)) IntegrateSafe(d);
+        while (_cpuDone.TryDequeue(out CpuTileDone d)) CpuTileLanded(d);
+        while (_patchDone.TryDequeue(out PatchJob job)) PatchDone(job);
         if (_mirror != null)
         {
             bool any = false;
@@ -449,6 +513,14 @@ public sealed class WaterField : MonoBehaviour
         catch (Exception e) { TileFailed(t, e); }
     }
 
+    // A whole tile back from the worker: a build that threw goes through TileFailed (as a patch job's does), not on
+    // into Integrate with partial columns.
+    void CpuTileLanded(CpuTileDone d)
+    {
+        if (d.error != null) TileFailed(d.tile, d.error);
+        else IntegrateSafe(d.tile);
+    }
+
     void LandTile(int t)
     {
         try { FinishTile(t); }
@@ -462,6 +534,7 @@ public sealed class WaterField : MonoBehaviour
     {
         if (_state[t] == TileState.Built || _state[t] == TileState.Failed) { Debug.LogError($"[WaterField] tile {t}: {e}"); return; }
         _cpuManning[t] = false;
+        _gpuBuilt[t] = false; _patch[t] = PatchState.None;   // the retry builds the whole tile from the modified field
         if (++_failures[t] < 2)
         {
             Debug.LogError($"[WaterField] tile {t} failed to build, retrying on the CPU: {e}");
@@ -536,11 +609,13 @@ public sealed class WaterField : MonoBehaviour
         for (;;)   // a failed tile is queued again once (TileFailed), so this ends
         {
             if (_cpuThread != null) { _cpuThread.Join(); _cpuThread = null; }
-            while (_cpuDone.TryDequeue(out int d)) IntegrateSafe(d);
+            while (_cpuDone.TryDequeue(out CpuTileDone d)) CpuTileLanded(d);
+            while (_patchDone.TryDequeue(out PatchJob job)) PatchDone(job);
             ApplyMirrorNow();
-            // a retry re-queued above may already be on a new worker (_cpuThread set again); a wall's relink is pending
-            if (_cpuThread == null && _cpuTodo.IsEmpty && _cpuDone.IsEmpty && _gpuQueue.Count == 0
-                && (_mirror == null || _mirror.Pending == 0)) break;
+            // a retry or a patch queued above may already be on a new worker (_cpuThread set again); a wall's relink or a
+            // patch's copy is pending
+            if (_cpuThread == null && _cpuTodo.IsEmpty && _cpuDone.IsEmpty && _patchTodo.IsEmpty && _patchDone.IsEmpty
+                && _gpuQueue.Count == 0 && (_mirror == null || _mirror.Pending == 0)) break;
             PumpBuilds(int.MaxValue);
         }
         PumpEdits(true);
@@ -569,6 +644,8 @@ public sealed class WaterField : MonoBehaviour
 
     // The tile's data is on the GPU and in the CPU grid: it counts as built, its springs resolve, it and its neighbours wake.
     // A GPU tile that could not weigh its biomes on the GPU gets its Manning from the CPU field here, and uploads it.
+    // A GPU tile with edit regions in its box does not count as built yet: its edited columns are redone first (StartPatch),
+    // and it lands again, built, when the patch's copy does.
     void FinishTile(int t)
     {
         if (_state[t] == TileState.Built) return;
@@ -579,11 +656,67 @@ public sealed class WaterField : MonoBehaviour
             WaterColumnsGpu.CpuManning(_grid, _field, new RectInt(i0, j0, s, s));
             _sim.Upload(i0, j0, i0 + s - 1, j0 + s - 1, links: false);
         }
+        if (_gpuBuilt[t] && _patch[t] == PatchState.None && StartPatch(t)) return;
+        _gpuBuilt[t] = false; _patch[t] = PatchState.None;
         _state[t] = TileState.Built;
         _pendingTiles--;
         ResolvePendingSprings(t);
         Wake(t);
         for (int d = 0; d < 4; d++) { int u = Neighbour(t, d); if (u >= 0) Wake(u); }
+    }
+
+    // Tile t's edited columns (EditedColumnRect against _mods); full: they cover over kPatchMaxFraction of the tile.
+    bool EditedRect(int t, out RectInt rect, out bool full)
+    {
+        full = false;
+        if (!WaterColumnsGpu.EditedColumnRect(_mods, _grid, t % _tiles, t / _tiles, out rect)) return false;
+        full = WaterColumnsGpu.PatchTooLarge(rect, WaterColumnsGpu.TileRect(_grid.N, t % _tiles, t / _tiles));
+        return true;
+    }
+
+    // A GPU tile landing: true when it is not built yet because edits touch it. Its edited columns go to the CPU worker as
+    // a patch job (PatchDone), or, over kPatchMaxFraction of the tile, the whole tile goes to the worker's tile queue
+    // (BuildCpu, then Integrate, as a CPU tile).
+    bool StartPatch(int t)
+    {
+        if (!EditedRect(t, out RectInt r, out bool full)) return false;
+        if (full)
+        {
+            _gpuBuilt[t] = false;
+            _state[t] = TileState.Unbuilt;
+            _cpuTodo.Enqueue(t);
+        }
+        else
+        {
+            _patch[t] = PatchState.Running;
+            _patchTodo.Enqueue(new PatchJob { tile = t, rect = r, scratch = WaterColumnsGpu.RectScratch(_grid, r) });
+        }
+        EnsureCpuWorker();
+        return true;
+    }
+
+    // A patch job back from the worker (main thread): its columns go into the rect of the CPU grid, the rect is uploaded,
+    // linked grown by 1 on the GPU (neighbouring columns link into it) and copied back in FIFO order (links only; the CPU
+    // holds the columns). The tile lands, built, with that copy (FinishTile). A job that threw, or a throw here, goes
+    // through TileFailed (retried once as a whole CPU tile), so the tile is never stranded in flight.
+    void PatchDone(PatchJob job)
+    {
+        int t = job.tile;
+        if (_state == null || t < 0 || t >= _state.Length || _state[t] != TileState.InFlight || _patch[t] != PatchState.Running) return;
+        LastPatchMs = (float)job.ms;
+        if (job.error != null) { TileFailed(t, job.error); return; }
+        try
+        {
+            var r = job.rect;
+            WaterColumnsGpu.CopyRect(job.scratch, _grid, r);
+            _sim.Upload(r.x, r.y, r.xMax - 1, r.yMax - 1, links: false);
+            var grown = new RectInt(r.x - 1, r.y - 1, r.width + 2, r.height + 2);
+            _mirror.Link(_sim, grown);
+            _patch[t] = PatchState.Applied;
+            _mirror.Request(_sim, null, grown, default, t);
+            PatchedTiles++;
+        }
+        catch (Exception e) { TileFailed(t, e); }
     }
 
     // ------------------------------------------------------------------ terrain edits
@@ -624,20 +757,10 @@ public sealed class WaterField : MonoBehaviour
 
     void StartEdit()
     {
-        int s = WaterColumnsGpu.TileSize;
         var r = new RectInt(_eI0, _eJ0, _eI1 - _eI0 + 1, _eJ1 - _eJ0 + 1);
         _editHas = false;
-        // a GPU tile still queued would be built from the unedited field: build it on the CPU instead
-        for (int tj = r.y / s; tj <= (r.yMax - 1) / s; tj++)
-            for (int ti = r.x / s; ti <= (r.xMax - 1) / s; ti++)
-            {
-                int t = tj * _tiles + ti;
-                if (_gpuQueue.Remove(t)) _cpuTodo.Enqueue(t);
-            }
-        EnsureCpuWorker();
-        var g = _grid;
-        var sc = new WaterGrid(new Vector3(g.Origin.x + r.x * g.Cell, g.Origin.y, g.Origin.z + r.y * g.Cell), Mathf.Max(r.width, r.height), g.Cell, g.ScanTop)
-        { ScanStep = g.ScanStep, EdgeI = r.x, EdgeJ = r.y, EdgeN = g.N };
+        // a GPU tile still queued or in flight stays on the GPU: it reads the edit regions when it lands (StartPatch)
+        var sc = WaterColumnsGpu.RectScratch(_grid, r);
         _editScratch = sc; _editRect = r; _editExc = null; _editDone = false; _editBusy = true;
         var f = _field; int w = r.width, h = r.height;
         _editThread = new Thread(() =>
@@ -733,21 +856,27 @@ public sealed class WaterField : MonoBehaviour
             }
         if (_mirror != null)
         {
-            // links on the GPU, copied back at once (blocking, but rect-sized; every tile is built by now)
+            // links on the GPU, copied back at once (blocking, but rect-sized; every tile is built by now). Relinked grown
+            // by 1: r's outer ring is rebuilt too, and where it was GPU-built its floors can differ in the low bits, which
+            // can flip a neighbour's link into it
+            var grown = new RectInt(r.x - 1, r.y - 1, r.width + 2, r.height + 2);
             _sim.Upload(r.x, r.y, r.xMax - 1, r.yMax - 1, links: false);
-            _mirror.Link(_sim, r);
-            _mirror.Request(_sim, null, r, default, -1);
+            _mirror.Link(_sim, grown);
+            _mirror.Request(_sim, null, grown, default, -1);
             ApplyMirrorNow();
         }
         else
         {
-            WaterColumns.Link(g, r.x, r.y, r.xMax - 1, r.yMax - 1);
-            _sim.Upload(r.x, r.y, r.xMax - 1, r.yMax - 1);
+            WaterColumns.Link(g, r.x - 1, r.y - 1, r.xMax, r.yMax);
+            _sim.Upload(r.x - 1, r.y - 1, r.xMax, r.yMax);
         }
         _sim.UploadDepthRect(nd, r);
         _editLost += lostDepth * g.Cell * g.Cell;
-        // drop in-flight async results: a pre-edit activity snapshot must not put the woken tiles back to sleep
-        _gen++; _act.on = _sums.on = _gather.on = false;
+        // drop in-flight async results: a pre-edit activity snapshot must not put the woken tiles back to sleep. The query
+        // data too: its depths are indexed by the old layers, and Peek/Sample would pair them with the new geometry
+        // (callers hold their last answer through HasQueryData / HasColumnData until the next readback lands)
+        _gen++; _act.on = _sums.on = _gather.on = _probe.on = false;
+        _gValid = _pValid = false;
         if (tI1 < 0) return;
         for (int tj = tJ0; tj <= tJ1; tj++)
             for (int ti = tI0; ti <= tI1; ti++)
@@ -1323,6 +1452,9 @@ public sealed class WaterField : MonoBehaviour
         if (!gather && !_gather.on) _gValid = false;   // nobody asked lately: query data would go stale, so Sample says invalid
         if (gather) GatherRequests++;
         RectInt gRect = gather ? RecordGather() : default;
+        bool probe = !_probe.on && _pHas;
+        if (!_probe.on && !_pHas && Time.realtimeSinceStartup - _pAskedAt > kProbeIdleSeconds) _pValid = false;
+        RectInt pRect = probe ? RecordProbe() : default;
         _cb.EndSample(_gpuSampler);
         Graphics.ExecuteCommandBuffer(_cb);
         _wetAcc += Mathf.Max(0f, dt);
@@ -1341,6 +1473,8 @@ public sealed class WaterField : MonoBehaviour
             _sums = new Pending { on = true, gen = _gen, spring = _sim.SpringSourced, a = AsyncGPUReadback.Request(_sim.TileSumsBuffer) };
         }
         if (gather) _gather = new Pending { on = true, gen = _gen, rect = gRect, a = AsyncGPUReadback.Request(_bGather) };
+        if (probe) _probe = new Pending { on = true, gen = _gen, rect = pRect,
+                                          a = AsyncGPUReadback.Request(_bProbe, pRect.width * pRect.height * WaterColumns.Layers * 16, 0) };
     }
 
     // Records `steps` substeps over the awake tiles into _cb. budget: apply the maxAwakeTiles half rate.
@@ -1407,6 +1541,32 @@ public sealed class WaterField : MonoBehaviour
         return new RectInt(i0, j0, side, side);
     }
 
+    // The asked columns grown by ProbeRing, clamped to the window (AskProbe keeps the side <= ProbeMaxSide).
+    RectInt RecordProbe()
+    {
+        _pHas = false;
+        int n = _grid.N;
+        int i0 = Mathf.Clamp(_pI0 - ProbeRing, 0, n - 1), j0 = Mathf.Clamp(_pJ0 - ProbeRing, 0, n - 1);
+        int i1 = Mathf.Clamp(_pI1 + ProbeRing, 0, n - 1), j1 = Mathf.Clamp(_pJ1 + ProbeRing, 0, n - 1);
+        var r = new RectInt(i0, j0, i1 - i0 + 1, j1 - j0 + 1);
+        _sim.Gather(_cb, r.x, r.y, r.width, r.height, _bProbe);
+        ProbeRequests++;
+        return r;
+    }
+
+    // Adds column (i, j) to what the next probe gathers. A column that would make the asked box wider than the probe
+    // holds is left out (answered from the query gather only, if that is live).
+    void AskProbe(int i, int j)
+    {
+        _pAskedAt = Time.realtimeSinceStartup;
+        if (i < 0 || j < 0 || i >= _grid.N || j >= _grid.N) return;   // outside the window: no water here
+        if (!_pHas) { _pI0 = _pI1 = i; _pJ0 = _pJ1 = j; _pHas = true; return; }
+        int a0 = Mathf.Min(_pI0, i), a1 = Mathf.Max(_pI1, i), b0 = Mathf.Min(_pJ0, j), b1 = Mathf.Max(_pJ1, j);
+        int max = ProbeMaxSide - 2 * ProbeRing;
+        if (a1 - a0 + 1 > max || b1 - b0 + 1 > max) return;
+        _pI0 = a0; _pI1 = a1; _pJ0 = b0; _pJ1 = b1;
+    }
+
     void PollReadbacks()
     {
         if (_act.on && _act.a.done && _act.b.done && _act.c.done)
@@ -1430,6 +1590,26 @@ public sealed class WaterField : MonoBehaviour
                 _gRect = _gather.rect; _gValid = true;
             }
         }
+        if (_probe.on && _probe.a.done)
+        {
+            _probe.on = false;
+            if (_probe.gen == _gen && !_probe.a.hasError)
+            {
+                var src = _probe.a.GetData<Vector4>();
+                int n = Mathf.Min(src.Length, _pData.Length);
+                for (int k = 0; k < n; k++) _pData[k] = src[k];
+                _pRect = _probe.rect; _pValid = true;
+            }
+        }
+    }
+
+    // Tests: waits for every async readback in flight (the next Tick lands them).
+    internal void WaitReadbacksForTests()
+    {
+        if (_act.on) { _act.a.WaitForCompletion(); _act.b.WaitForCompletion(); _act.c.WaitForCompletion(); }
+        if (_sums.on) _sums.a.WaitForCompletion();
+        if (_gather.on) _gather.a.WaitForCompletion();
+        if (_probe.on) _probe.a.WaitForCompletion();
     }
 
 
@@ -1448,7 +1628,7 @@ public sealed class WaterField : MonoBehaviour
         BuildAllNow();
         _sim.RainAt = RainAt;
         _gen++;   // drop in-flight async results; the passes below reset the activity snapshot
-        _act.on = _sums.on = _gather.on = false;
+        _act.on = _sums.on = _gather.on = _probe.on = false;
         int total = Mathf.RoundToInt(waterSeconds / _sim.Dt), perPass = Mathf.Max(1, Mathf.RoundToInt(1f / _sim.Dt));
         while (total > 0)
         {
@@ -1487,6 +1667,7 @@ public sealed class WaterField : MonoBehaviour
         ApplySums(sums, _sim.SpringSourced);
         _bGather.GetData(_gData);
         _gRect = rect; _gValid = true;
+        _pValid = false;   // older than this: the column queries answer from the fresh gather until the next probe lands
     }
 
     // ------------------------------------------------------------------ queries
@@ -1503,13 +1684,53 @@ public sealed class WaterField : MonoBehaviour
     // creature wakes, must not keep the GPU readback running in a dry area). Invalid with no data.
     public WaterSample Peek(Vector3 p)
     {
+        if (_sim == null || !_gValid) return new WaterSample();
+        return Decode(_gData, _gRect, p);
+    }
+
+    // One column for a caller that asks every frame (the underwater view): asks the column probe (at most ProbeMaxSide^2
+    // columns, ~16 KB, read back asynchronously) instead of the query gather, so it never keeps that gather alive.
+    // Answers like PeekColumn: 1-3 frames behind the asking; invalid with no data (HasColumnData tells "no data" from "dry").
+    public WaterSample SampleColumn(Vector3 p)
+    {
+        if (_sim == null) return new WaterSample();
+        ColumnOf(p, out int i, out int j);
+        AskProbe(i, j);
+        return PeekColumn(p);
+    }
+
+    // Asks for nothing: the probe's last readback where it covers p's column, else the query gather (Peek) where something
+    // else keeps it live.
+    public WaterSample PeekColumn(Vector3 p)
+    {
+        if (_sim == null) return new WaterSample();
+        ColumnOf(p, out int i, out int j);
+        if (_pValid && _pRect.Contains(new Vector2Int(i, j))) return Decode(_pData, _pRect, p);
+        return Peek(p);
+    }
+
+    // Whether PeekColumn has data for p's column (the probe's or the query gather's).
+    public bool HasColumnData(Vector3 p)
+    {
+        if (_sim == null) return false;
+        ColumnOf(p, out int i, out int j);
+        return (_pValid && _pRect.Contains(new Vector2Int(i, j))) || HasQueryData(p);
+    }
+
+    void ColumnOf(Vector3 p, out int i, out int j)
+    {
+        i = Mathf.FloorToInt((p.x - _grid.Origin.x) / _grid.Cell); j = Mathf.FloorToInt((p.z - _grid.Origin.z) / _grid.Cell);
+    }
+
+    // p's sample from a readback of `rect` (the gather's or the probe's layout).
+    WaterSample Decode(Vector4[] data, RectInt rect, Vector3 p)
+    {
         var r = new WaterSample();
-        if (_sim == null || !_gValid) return r;
-        int i = Mathf.FloorToInt((p.x - _grid.Origin.x) / _grid.Cell), j = Mathf.FloorToInt((p.z - _grid.Origin.z) / _grid.Cell);
-        if (!_gRect.Contains(new Vector2Int(i, j))) return r;
+        ColumnOf(p, out int i, out int j);
+        if (!rect.Contains(new Vector2Int(i, j))) return r;
         int l = _grid.CellLayerAt(p);
         if (l < 0) return r;
-        var v = _gData[((j - _gRect.y) * _gRect.width + (i - _gRect.x)) * WaterColumns.Layers + l];
+        var v = data[((j - rect.y) * rect.width + (i - rect.x)) * WaterColumns.Layers + l];
         if (!(v.x > Wet)) return r;
         int idx = _grid.Index(i, j, l);
         r.valid = true;
