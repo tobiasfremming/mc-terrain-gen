@@ -1,8 +1,11 @@
-// Cloak (generic, every creature shader's Forward pass only): the body dissolves by a per-instance
-// `cloak` 0..1 through a blue-noise-like screen dither mixed with a surface noise, so it breaks up into
-// drifting patches rather than a uniform screen-door. A thin band just above the dissolve threshold glints.
-// ShadowCaster, DepthOnly and DepthNormals do NOT call this: the body vanishes, its shadow and its contact
-// AO remain (the queued "shadow-only" look).
+// Cloak (generic, every creature shader): the body dissolves by a per-instance `cloak` 0..1 through a
+// blue-noise-like screen dither mixed with a surface noise, so it breaks up into drifting patches rather
+// than a uniform screen-door. A thin band just above the dissolve threshold glints.
+// Forward, DepthOnly and DepthNormals call it with the same inputs (depth priming: the DepthNormals prepass
+// must cut exactly the pixels Forward cuts, or a cut pixel shows a hole; Tools~/ShaderParity checks it).
+// The ShadowCaster does NOT call it: the body vanishes, its shadow remains (the "shadow-only" cloak).
+// Not `precise`: FXC already emits the same DXBC in every pass, and precise here spreads back into the
+// shared surface point and cost the Creature Forward pass +319 instruction slots.
 #ifndef CREATURE_CLOAK_INCLUDED
 #define CREATURE_CLOAK_INCLUDED
 

@@ -15,7 +15,8 @@ using UnityEngine;
 //
 // Anyone makes ripples through the statics: WaterRipples.Emit(worldPos, gain) (a click, a drip) or
 // WaterRipples.TryEmit(ref state, ...) (a paced contact: WaterRippleEmitter on the player or a creature). Safe
-// with no WaterRipples alive (nothing happens).
+// with no WaterRipples alive (nothing happens). Over the live water field a source is moved onto the field's surface
+// under it (within FieldSnap m: OnWater), since the field's shader keeps each ripple to the layer it was born on.
 //
 // Globals (every LateUpdate; positions relative to _WaterRippleOrigin, the follow camera's position, so the
 // shader's floats stay small on the 1e5 m planet):
@@ -67,6 +68,7 @@ public class WaterRipples : MonoBehaviour
     static readonly int ID_Origin = Shader.PropertyToID("_WaterRippleOrigin");
     static readonly int ID_Wave = Shader.PropertyToID("_WaterRippleWave");
     static readonly int ID_Shape = Shader.PropertyToID("_WaterRippleShape");
+    static readonly int ID_SteadyCount = Shader.PropertyToID("_WaterFieldRippleCount");
     static readonly int ID_Short = Shader.PropertyToID("_WaterRippleShort");
 
     public WaterRippleEmitters Emitters => _emitters;
@@ -79,15 +81,28 @@ public class WaterRipples : MonoBehaviour
     {
         var r = Instance;
         if (r == null || !IsFinite(worldPos) || !(gain > 0f)) return;
-        r._emitters.Emit(worldPos, Now, gain);
+        r._emitters.Emit(OnWater(worldPos), Now, gain);
     }
 
     // A paced ripple (by interval or distance moved, per source state). False when none was born.
     public static bool TryEmit(ref WaterRippleEmitters.EmitState state, Vector3 worldPos, float gain, float minInterval, float minDistance)
     {
         var r = Instance;
-        if (r == null || !IsFinite(worldPos)) return false;
-        return r._emitters.TryEmit(ref state, worldPos, Now, gain, minInterval, minDistance);
+        if (r == null || !IsFinite(worldPos) || !(gain > 0f)) return false;
+        return r._emitters.TryEmit(ref state, OnWater(worldPos), Now, gain, minInterval, minDistance);
+    }
+
+    // How far (m) a source may be moved up or down onto the water field's surface.
+    public const float FieldSnap = 1.5f;
+
+    // p on the live water field's surface under it (the layer p is in) when that is within FieldSnap; else p.
+    public static Vector3 OnWater(Vector3 p)
+    {
+        var f = WaterField.Instance;
+        if (f == null) return p;   // Instance is cleared when the field ends
+        var s = f.Sample(p);
+        if (s.valid && Mathf.Abs(s.surface - p.y) <= FieldSnap) p.y = s.surface;
+        return p;
     }
 
     // Kept from the wave-equation sim's API (the cave plan's drips call it): `strength` in metres of the old
@@ -118,6 +133,7 @@ public class WaterRipples : MonoBehaviour
     public void Publish(Vector3 origin)
     {
         float now = Now;
+        bool anyLive = Shader.GetGlobalFloat(ID_SteadyCount) > 0f;   // the field's steady sources use the same switch
         for (int i = 0; i < Slots; i++)
         {
             Vector4 s = _emitters.Slot(i);
@@ -125,13 +141,14 @@ public class WaterRipples : MonoBehaviour
             if (g > 0f && now - s.w > life) g = 0f;   // expired: the shader skips it early
             _upload[i] = new Vector4(s.x - origin.x, s.y - origin.y, s.z - origin.z, s.w);
             _uploadGain[i] = g;
+            if (g > 0f) anyLive = true;
         }
         Shader.SetGlobalVectorArray(ID_Ripples, _upload);
         Shader.SetGlobalFloatArray(ID_Gain, _uploadGain);
         Shader.SetGlobalFloat(ID_Now, now);
         Shader.SetGlobalVector(ID_Origin, origin);
         Shader.SetGlobalVector(ID_Wave, new Vector4(Mathf.Max(0.01f, wavelength), Mathf.Max(0f, speed), Mathf.Max(0.01f, reach), Mathf.Max(0.001f, core)));
-        Shader.SetGlobalVector(ID_Shape, new Vector4(Mathf.Max(0.01f, life), Mathf.Max(0f, height), normalStrength, 1f));
+        Shader.SetGlobalVector(ID_Shape, new Vector4(Mathf.Max(0.01f, life), Mathf.Max(0f, height), normalStrength, anyLive ? 1f : 0f));
         Shader.SetGlobalVector(ID_Short, new Vector4(shortWavelengthScale, shortSpeedScale, shortAmplitudeScale, 0f));
     }
 

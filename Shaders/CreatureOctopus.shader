@@ -7,7 +7,8 @@
 // web, Voronoi chromatophores that expand with the per-instance `chroma` (0 pale .. 1 dark mottled), coarse
 // camouflage mottling, passing-cloud bands driven by `cloudPhase`, papillae bumps, two staggered sucker rows
 // with rim, cup and occlusion, counter-shading, golden eyes with a horizontal pupil, a deimatic `flash`, and
-// the generic cloak (Forward only: the shadow and the depth/normals - contact AO - remain).
+// the generic cloak (Forward, DepthOnly and DepthNormals alike, for depth priming; the ShadowCaster keeps the body:
+// the shadow remains).
 Shader "MarchingCubes/CreatureOctopus"
 {
     Properties
@@ -39,6 +40,8 @@ Shader "MarchingCubes/CreatureOctopus"
         #define CREATURE_FOUR_BONES 1
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Creature/CreatureSkin.hlsl"
+        #include "Creature/CreaturePattern.hlsl"   // CreatureValueNoise (the cloak's surface noise)
+        #include "Creature/CreatureCloak.hlsl"     // OctoCloak below; every pass but the ShadowCaster calls it
 
         CBUFFER_START(UnityPerMaterial)
         half _Wrap;
@@ -71,6 +74,33 @@ Shader "MarchingCubes/CreatureOctopus"
         float4 _OctoParams;     // chromatophores per metre, papillae, sucker size (x arm radius), cloud speed
         float4 _OctoParams2;    // wetness, cloak glint, arm root radius, arm length
         float4 _OctoParams3;    // arm bands per metre (0 = none: the octopus), band contrast, 0, 0
+
+        #define OCTO_PART_EYE 3
+        #define OCTO_PART_ARM 4
+        #define OCTO_PART_WEB 5
+        #define OCTO_PART_MANTLE 6
+        #define OCTO_PART_SIPHON 7
+
+        // Surface coordinates in metres: along the part, and around it (circumference from the rest radius; the web
+        // and shell use a nominal one); z separates the individuals and the parts. Shared by Forward and the depth
+        // passes: the cloak's clip must match bit for bit (depth priming).
+        float3 OctoSurfacePoint(float2 uv0, float2 uv1, float restRadius, float seed)
+        {
+            int part = (int)(uv1.x + 0.5);
+            float radius = max(restRadius, 0.004);
+            float circ = 6.2831853 * (part == OCTO_PART_ARM ? radius : 0.12);
+            return float3(uv0.x, uv0.y * circ, 0.37 * seed + 7.1 * part);
+        }
+
+        // The cloak (CreatureCloak.hlsl): coarse surface patches (P x 2: hand-sized at scale 1) so a
+        // partial cloak reads as deliberate camouflage blotches riding on the skin, not a fine speckle. Clips; returns
+        // the edge glint. Not called by the ShadowCaster (the shadow-only cloak).
+        float OctoCloak(float cloak, float2 pixel, float3 P)
+        {
+            float glint = 0.0;
+            if (cloak > 0.0) glint = CreatureCloak(cloak, pixel, CreatureValueNoise(P * 2.0, 0x2545F491u));
+            return glint;
+        }
         ENDHLSL
 
         Pass
@@ -91,12 +121,6 @@ Shader "MarchingCubes/CreatureOctopus"
             #include "Creature/CreatureLighting.hlsl"
             #include "Creature/CreatureCloak.hlsl"
 
-            #define OCTO_PART_EYE 3
-            #define OCTO_PART_ARM 4
-            #define OCTO_PART_WEB 5
-            #define OCTO_PART_MANTLE 6
-            #define OCTO_PART_SIPHON 7
-
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
@@ -111,7 +135,10 @@ Shader "MarchingCubes/CreatureOctopus"
             {
                 CreatureSkinned s = CreatureSkin(v, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(s.posWS);
+                // precise: the same clip position bit for bit in every pass (depth priming; without it FXC ordered the
+                // DepthOnly pass' dot products differently, Tools~/ShaderParity)
+                precise float3 pws = s.posWS; precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 o.positionWS = float4(s.posWS, s.radius);
                 o.normalWS = float4(s.normalWS, ComputeFogFactor(o.positionCS.z));
                 o.uv = float4(v.uv0, v.uv1);
@@ -172,18 +199,13 @@ Shader "MarchingCubes/CreatureOctopus"
                 float chroma = i.inst2.x, flash = i.inst2.y, cloudPhase = i.inst2.z;
                 bool arm = part == OCTO_PART_ARM, web = part == OCTO_PART_WEB, eye = part == OCTO_PART_EYE;
 
-                // surface coordinates in metres: along the part, and around it (circumference from the rest
-                // radius; the web and shell use a nominal one)
+                // surface coordinates in metres (OctoSurfacePoint)
                 float radius = max(i.positionWS.w, 0.004);
-                float circ = 6.2831853 * (arm ? radius : 0.12);
-                float2 sp = float2(uv0.x, uv0.y * circ);
-                float3 P = float3(sp, 0.37 * seed + 7.1 * part);
+                float3 P = OctoSurfacePoint(uv0, uv1, i.positionWS.w, seed);
+                float2 sp = P.xy;
 
                 // cloak first: survivors only pay for the rest
-                float glint = 0.0;
-                // coarse surface patches (P x 2: hand-sized at scale 1) so a partial cloak reads as deliberate camouflage
-                // blotches riding on the skin, not a fine speckle
-                if (i.inst.w > 0.0) glint = CreatureCloak(i.inst.w, i.positionCS.xy, CreatureValueNoise(P * 2.0, 0x2545F491u));
+                float glint = OctoCloak(i.inst.w, i.positionCS.xy, P);
 
                 // --- counter-shaded base: pale oral side, warm flanks, dark aboral side
                 float dorsal = uv1.y + 0.25 * (CreatureValueNoise(P * 7.0, 0x7FEB352Du) - 0.5) * 2.0;
@@ -365,17 +387,32 @@ Shader "MarchingCubes/CreatureOctopus"
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
 
-            struct Varyings { float4 positionCS : SV_POSITION; };
+            // the cloak's inputs as the Forward pass interpolates them (uv, the rest radius, seed and cloak)
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float4 uv : TEXCOORD0;                       // uv0.xy, uv1.xy
+                float radius : TEXCOORD1;                    // rest radius from the bone axis
+                nointerpolation float2 inst : TEXCOORD2;     // seed, cloak
+            };
 
             Varyings DepthVert(CreatureVertexIn v, uint iid : SV_InstanceID)
             {
                 CreatureSkinned s = CreatureSkin(v, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(s.posWS);
+                precise float3 pws = s.posWS; precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
+                o.uv = float4(v.uv0, v.uv1);
+                o.radius = s.radius;
+                o.inst = float2(s.inst.seed, s.inst.cloak);
                 return o;
             }
 
-            half DepthFrag(Varyings i) : SV_Target { return 0; }
+            half DepthFrag(Varyings i) : SV_Target
+            {
+                OctoCloak(i.inst.y, i.positionCS.xy, OctoSurfacePoint(i.uv.xy, i.uv.zw, i.radius, i.inst.x));
+                return 0;
+            }
             ENDHLSL
         }
 
@@ -391,23 +428,33 @@ Shader "MarchingCubes/CreatureOctopus"
             #pragma fragment DepthNormalsFrag
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
 
+            // depth priming: Forward draws with ZTest Equal against this pass, so the position and the cloak's clip
+            // match Forward's exactly (Tools~/ShaderParity)
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
                 float3 normalWS : TEXCOORD0;
+                float4 uv : TEXCOORD1;                       // uv0.xy, uv1.xy
+                float radius : TEXCOORD2;                    // rest radius from the bone axis
+                nointerpolation float2 inst : TEXCOORD3;     // seed, cloak
             };
 
             Varyings DepthNormalsVert(CreatureVertexIn v, uint iid : SV_InstanceID)
             {
                 CreatureSkinned s = CreatureSkin(v, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(s.posWS);
+                precise float3 pws = s.posWS; precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 o.normalWS = s.normalWS;
+                o.uv = float4(v.uv0, v.uv1);
+                o.radius = s.radius;
+                o.inst = float2(s.inst.seed, s.inst.cloak);
                 return o;
             }
 
             half4 DepthNormalsFrag(Varyings i) : SV_Target
             {
+                OctoCloak(i.inst.y, i.positionCS.xy, OctoSurfacePoint(i.uv.xy, i.uv.zw, i.radius, i.inst.x));
             #if defined(_GBUFFER_NORMALS_OCT)
                 float3 n = normalize(i.normalWS);
                 float2 oct = PackNormalOctQuadEncode(n);

@@ -19,6 +19,10 @@
 //             strength, roughness, glint and whitewater) uses the velocity times WFFlowing: a sloped surface AND moving
 //             water. Standing water (a lake, a pool, its through-flow jet) has a flat surface, so it never takes the
 //             stream look; only the calm drift (_FlowSpeed) moves its normals (2026-12-19 stream-look diagnosis 1.1-1.2).
+//   ripples   WaterRipples.hlsl, the bodies' ripples (Water.shader): the 32 transient WaterRipples sources (a wader, a drip,
+//             a dig) and the field's steady sources (WaterFieldRipples: where a stream enters standing water, where a
+//             fall lands in a pool) bend the normal, in caves and under the sky, from above and below; each source only
+//             on the layer it was born on (within MC_RIPPLE_LAYER_DY of its surface), faded out with the pixel footprint.
 //   caves     layers without the Sky flag get no sky, probe, sun or glint: only WaterPointLights (the lantern) and a
 //             dim ambient (_CaveAmbient).
 //   from below Cull Off; the quads wind clockwise seen from BELOW (corner 0 -> 1 -> 2 is +x then +z: the front face is the
@@ -167,6 +171,8 @@ Shader "MarchingCubes/Water/FieldSurface"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareOpaqueTexture.hlsl"
             #include "../WaterCommon.hlsl"
             #include "../WaterLight.hlsl"
+            #define MC_RIPPLE_LAYER_DY 0.75   // a ripple source this far above / below the pixel is on another layer
+            #include "../WaterRipples.hlsl"
 
             float4 _Absorption, _ScatterColor, _Turbidity, _ShallowTint, _LanternScatter;
             float _NormalStrength, _NormalTiling, _FlowSpeed, _FlowCycle, _ReflectionStrength, _RefractionStrength;
@@ -274,6 +280,13 @@ Shader "MarchingCubes/Water/FieldSurface"
                 float strength = _NormalStrength * (1.0 + 0.6 * saturate(speed / 2.0));
                 float foamNoise;
                 float3 N = FlowNormal(xz, vel, strength * keepD, nGeo, t, b, foamNoise);
+                // ripples: the transient sources and the field's inflows / fall feet (none once a crest is under ~2 pixels)
+                float keepR = WaterNormalKeep(max(_WaterRippleWave.x, 0.01), fwPx);
+                if (_WaterRippleShape.w > 0.0 && keepR > 0.0)
+                {
+                    float3 rg = WaterRippleGrad(i.positionWS, nGeo) + WaterSteadyRippleGrad(i.positionWS);
+                    N = normalize(N - rg * (_WaterRippleShape.z * keepR));
+                }
                 // from below: the front face (the underside), with the camera on the normal's far side (the guard keeps
                 // the surface's own look if the winding were ever flipped)
                 if (IS_FRONT_VFACE(face, true, false) && dot(_WorldSpaceCameraPos - i.positionWS, nGeo) < 0.0)

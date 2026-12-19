@@ -1,0 +1,89 @@
+// Inflow mouths of the water field (WaterFieldRipples.cs): where flowing water enters standing water, the field's
+// steady ripple sources (WaterRipples.hlsl WaterSteadyRippleGrad). One thread per cell-layer of the whole window; a
+// RECEIVER cell writes one record (counter _InflowCount, at most _Cap kept) when
+//   - it holds standing water: at least _PondDepth deep with a free surface, and the water beyond it (the linked
+//     neighbour opposite the donor) level with it within _FlatSlope * cell (a pond's surface; the stream look's
+//     "standing", WFFlowing ~ 0), and
+//   - a DONOR neighbour pours into it: the donor's outflow toward it (its _Flux component) at least _MinQ m^3/s and
+//     the donor's surface above it by at least _FlowSlope * cell (a sloped, flowing surface: WFFlowing ~ 1); a donor
+//     with a fall bit that way is skipped (WaterFieldFalls lands it: its ripples come from the lip's landing).
+// The record: the cell, the strongest donor's direction, the summed inflow (m^3/s) and the receiver's surface (m). The
+// CPU chains neighbouring receivers into mouths (WaterFieldRipples.FindMouths). A few hundred records every 0.5 s are
+// read back, never the whole window.
+#pragma kernel CSInflow
+
+#define WF_NONE 0xffffffffu
+
+struct InflowCell
+{
+    uint cell;       // the receiver's cell-layer
+    uint dir;        // the strongest donor's direction from the receiver (0 +x, 1 -x, 2 +z, 3 -z)
+    float q;         // m^3/s poured in (all donors)
+    float surface;   // the receiver's water surface, m
+};
+
+StructuredBuffer<float> _Floor;
+StructuredBuffer<float> _Ceil;
+StructuredBuffer<uint> _Flags;      // 1 valid
+StructuredBuffer<uint> _Links;      // per direction the neighbour column's layer, 8 bits; 255 none
+StructuredBuffer<uint> _FallMask;   // bit d: a fall toward neighbour d
+StructuredBuffer<float> _Depth;
+StructuredBuffer<float4> _Flux;     // outflow m^3/s per direction (+x, -x, +z, -z)
+RWStructuredBuffer<InflowCell> _Inflow;
+RWStructuredBuffer<uint> _InflowCount;
+
+uint _N, _L, _Cap;
+float _Cell, _WetDepth, _PondDepth, _FlatSlope, _FlowSlope, _MinQ;
+
+static const int2 OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+
+uint Nb(uint idx, uint dir)
+{
+    uint l = (_Links[idx] >> (dir * 8)) & 255u;
+    if (l == 255u) return WF_NONE;
+    uint col = idx / _L;
+    int2 p = int2(col % _N, col / _N) + OFF[dir];
+    if (p.x < 0 || p.y < 0 || p.x >= (int)_N || p.y >= (int)_N) return WF_NONE;
+    return ((uint)p.y * _N + (uint)p.x) * _L + l;
+}
+
+float Comp(float4 v, uint d) { return d == 0 ? v.x : d == 1 ? v.y : d == 2 ? v.z : v.w; }
+float DepthOf(uint idx) { return clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0)); }
+
+[numthreads(64, 1, 1)]
+void CSInflow(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    if (idx >= _N * _N * _L) return;
+    if ((_Flags[idx] & 1u) == 0) return;
+    float room = _Ceil[idx] - _Floor[idx];
+    float d = DepthOf(idx);
+    if (d < _PondDepth || d > room - 0.05) return;   // too shallow to be standing water / full to its roof (no free surface)
+    float s = _Floor[idx] + d;
+    float q = 0.0, bestQ = 0.0;
+    uint best = 0;
+    [unroll] for (uint dir = 0; dir < 4; dir++)
+    {
+        uint D = Nb(idx, dir);
+        if (D == WF_NONE || (_Flags[D] & 1u) == 0) continue;
+        uint back = dir ^ 1u;
+        float qd = Comp(_Flux[D], back);   // the donor's outflow toward this cell
+        if (qd < _MinQ) continue;
+        if (((_FallMask[D] >> back) & 1u) != 0) continue;   // a fall: its landing makes the ripples
+        float dD = DepthOf(D);
+        if (dD < _WetDepth || _Floor[D] + dD - s < _FlowSlope * _Cell) continue;   // not pouring down into this cell
+        uint O = Nb(idx, back);   // the water beyond the receiver
+        if (O == WF_NONE || (_Flags[O] & 1u) == 0) continue;
+        float dO = DepthOf(O);
+        if (dO < _WetDepth || abs(_Floor[O] + dO - s) > _FlatSlope * _Cell) continue;   // not standing water
+        q += qd;
+        if (qd > bestQ) { bestQ = qd; best = dir; }
+    }
+    if (q < _MinQ) return;
+    uint slot;
+    InterlockedAdd(_InflowCount[0], 1u, slot);
+    if (slot >= _Cap) return;
+    InflowCell r;
+    r.cell = idx; r.dir = best; r.q = q; r.surface = s;
+    _Inflow[slot] = r;
+}

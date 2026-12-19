@@ -112,7 +112,15 @@ Shader "MarchingCubes/Cave Crystal"
                 half along = (half)saturate(i.uv.y);
 
                 float4 shadowCoord = TransformWorldToShadowCoord(i.positionWS);
+            #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
                 Light mainLight = GetMainLight(shadowCoord);
+            #else
+                // URP returns 1.0 beyond the shadow distance only after the soft filter (BEYOND_SHADOW_FAR,
+                // same coord): test first, identical output (as SandTerrain.shader)
+                Light mainLight = GetMainLight();
+                [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
+                    mainLight.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
+            #endif
                 half3 sun = mainLight.color * (mainLight.shadowAttenuation * saturate((dot(N, mainLight.direction) + _Wrap) / (1.0h + _Wrap)))
                           * MC_CaveSun(_CaveV);
 

@@ -29,11 +29,11 @@ namespace TerrainGen.Tests
             yield return new TestCaseData("MarchingCubes/Grass", Passes(("Forward", VF), ("ShadowCaster", VF), ("DepthNormals", VF), ("MotionVectors", VF))).SetName("Compile_Grass");
             yield return new TestCaseData("MarchingCubes/Plant", Passes(("Forward", VF))).SetName("Compile_Plant");
             yield return new TestCaseData("MarchingCubes/Plant Impostor", Passes(("Forward", F), ("DepthOnly", F), ("DepthNormals", F))).SetName("Compile_PlantImpostor");
-            yield return new TestCaseData("MarchingCubes/Rock", Passes(("ForwardLit", F))).SetName("Compile_Rock");
-            yield return new TestCaseData("MarchingCubes/Creature", Passes(("Forward", F))).SetName("Compile_Creature");
-            yield return new TestCaseData("MarchingCubes/CreatureOctopus", Passes(("Forward", F))).SetName("Compile_CreatureOctopus");
-            yield return new TestCaseData("MarchingCubes/CreatureFurShell", Passes(("Forward", F))).SetName("Compile_CreatureFurShell");
-            yield return new TestCaseData("MarchingCubes/CreatureFurStrands", Passes(("Forward", F), ("ShadowCaster", F))).SetName("Compile_CreatureFurStrands");
+            yield return new TestCaseData("MarchingCubes/Rock", Passes(("ForwardLit", VF))).SetName("Compile_Rock");
+            yield return new TestCaseData("MarchingCubes/Creature", Passes(("Forward", F), ("DepthOnly", VF), ("DepthNormals", VF))).SetName("Compile_Creature");
+            yield return new TestCaseData("MarchingCubes/CreatureOctopus", Passes(("Forward", F), ("DepthOnly", VF), ("DepthNormals", VF))).SetName("Compile_CreatureOctopus");
+            yield return new TestCaseData("MarchingCubes/CreatureFurShell", Passes(("Forward", VF), ("DepthOnly", VF), ("DepthNormals", VF))).SetName("Compile_CreatureFurShell");
+            yield return new TestCaseData("MarchingCubes/CreatureFurStrands", Passes(("Forward", F), ("ShadowCaster", F), ("DepthOnly", VF), ("DepthNormals", VF))).SetName("Compile_CreatureFurStrands");
             yield return new TestCaseData("Hidden/TerrainGen/CreatureLegacyReference", Passes(("Forward", F))).SetName("Compile_CreatureLegacyReference");
         }
 

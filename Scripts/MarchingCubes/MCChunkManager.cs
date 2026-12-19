@@ -153,53 +153,55 @@ public class MCChunkManager : MonoBehaviour
 
     // Staged LOD swap: chunks replaced by a different level are NOT released
     // immediately (that would show a hole until the replacement streams in).
-    // They keep rendering while their replacements generate hidden; when a
-    // retiring chunk's whole covering set is ready, it is released and the
-    // replacements are shown in the same frame.
+    // They keep rendering while their replacements generate hidden, and leave
+    // in the commit that reveals the replacements.
     class RetiringChunk
     {
         public ChunkKey key;
         public uint needsMask;
         public MarchingChunk chunk;
-        public readonly List<ChunkKey> required = new();     // replacements: generated hidden, revealed on release
-        public readonly List<ChunkKey> participants = new(); // already-visible neighbours whose mesh must change WITH the swap
     }
 
-    // THE TRANSIENT-CRACK FIX.
+    // THE LOD-SWAP COMMIT (seam fix, 2026-12-19 -- see LodSwapPlanner and
+    // docs/perf-research/2026-12-19-vertex-pulling-lod-seams.md).
     //
-    // ChunkMesher.ApplySecondaryOffset pulls a chunk's boundary vertices
-    // INWARD by a quarter cell, but only on faces bordering a finer region
-    // (Lengyel Eq. 4.2) -- that is what makes room for the transition sheet.
-    // ComputeNeeds flips that flag from _boxMin the instant the clipmap moves.
+    // A chunk's transition faces, secondary offset (Lengyel Eq. 4.2: boundary
+    // vertices pulled a quarter cell inward on faces bordering a finer region)
+    // and band-limit patch all come from ComputeNeeds, i.e. from the TARGET
+    // clipmap, the instant the boxes move. What is drawn around it follows the
+    // swap. Any frame that draws a mesh next to neighbours it was not built for
+    // has a crack: 0.1 m at LOD0, 1-4 m at levels 3-5.
     //
-    // The staged swap is atomic for REPLACEMENTS: new fine chunks are built
-    // hidden and revealed the same frame their retiring chunk is released. But
-    // a neighbouring chunk whose needs mask merely CHANGED belongs to no swap
-    // group. It rebuilds asynchronously and ApplyBuildResult swaps its mesh in
-    // the moment it lands -- so its boundary vertices move inward while the
-    // volume on the far side of that face is still being drawn by the RETIRING
-    // chunk's old, un-offset geometry. A gap of up to 0.25 * step, lasting
-    // until the swap completes.
-    //
-    // Fix: park such a rebuild instead of applying it, and apply it in the
-    // same frame SweepRetiring releases the chunk it is offsetting for. The
-    // chunk stays visible with its previous mesh the whole time -- parking
-    // NEVER hides anything, so the worst failure here is a mesh that updates
-    // slightly late, never a hole.
-    readonly Dictionary<ChunkKey, int> _heldKeys = new();        // key -> #retiring chunks that still need it held
-    readonly Dictionary<ChunkKey, InFlight> _heldBuilds = new(); // completed builds waiting for their swap
-    readonly Dictionary<ChunkKey, float> _heldSince = new();
+    // So nothing changes on screen one chunk at a time. Every box move rebuilds
+    // the change set (adds, removes, remasks), LodSwapPlanner groups it by
+    // touching volumes, and SweepRetiring commits a group in ONE frame once all
+    // its builds are current. Until then:
+    //   * a new chunk is built hidden (adds);
+    //   * a retiring chunk keeps rendering (removes);
+    //   * a drawn chunk whose mask changed keeps its old mesh and the rebuild is
+    //     PARKED here (remasks) -- see LodSwapPlanner.MustHold for the rule.
+    // Parking never hides anything and nothing times out: a late swap shows
+    // stale terrain, never a hole or a crack.
+    readonly Dictionary<ChunkKey, InFlight> _heldBuilds = new(); // completed remask builds waiting for their commit
     readonly List<ChunkKey> _heldScratch = new();
 
-    // A parked build must not be stranded if its swap never completes.
-    const float kMaxHoldSeconds = 1.5f;
-    readonly List<RetiringChunk> _retiring = new();
-    readonly Dictionary<ChunkKey, int> _showBlockers = new(); // key -> #retiring chunks waiting on it
+    readonly Dictionary<ChunkKey, RetiringChunk> _retiring = new();
+    readonly List<RetiringChunk> _retireScratch = new();
+    readonly LodSwapPlanner _swap = new();
+    bool _swapPlanDirty; // the change set no longer describes the state (a commit-time failure, a hold outside any group): rebuild it before the next sweep
+    LodSwapPlanner.Readiness _swapReady;
+    readonly List<LodSwapPlanner.Member> _swapReleases = new(), _swapReveals = new(), _swapApplies = new();
+    readonly List<LodSwapPlanner.Stall> _swapStalls = new();
+    // A group that waits this long logs one diagnostic. It does not commit
+    // early: a partial commit brings the cracks back.
+    const float kSwapStallSeconds = 2f;
 
-    // Replacement chunks for retiring chunks near the player. These jump the
-    // job queue: until they generate, the player is looking at (and leaving
-    // footprints "under") a stale retired mesh that never remeshes.
-    readonly HashSet<ChunkKey> _priorityKeys = new();
+    // Apply failures (NaN bounds, a null vertex buffer): the job is requeued
+    // at the front and meshed on the CPU, so it is never lost. After this many
+    // in a row the key keeps whatever it shows so its group can still commit.
+    const int kMaxApplyFailures = 3;
+    readonly Dictionary<ChunkKey, int> _applyFailures = new();
+    readonly HashSet<ChunkKey> _forceCpuMesh = new();
 
     // Chunks with an off-thread PhysX cook outstanding (see MarchingChunk's
     // _bakeTask). Pumped once per frame from Update -- deliberately a manager-
@@ -417,7 +419,7 @@ public class MCChunkManager : MonoBehaviour
     void RebindTerrainMaterial()
     {
         foreach (var chunk in _chunks.Values) ApplyTerrainMaterial(chunk);
-        foreach (var e in _retiring) if (e.chunk != null) ApplyTerrainMaterial(e.chunk);
+        foreach (var e in _retiring.Values) if (e.chunk != null) ApplyTerrainMaterial(e.chunk);
     }
 
     void DestroyRuntimeMaterial()
@@ -785,12 +787,28 @@ public class MCChunkManager : MonoBehaviour
         if (isActiveAndEnabled) _pendingRefresh = true;
     }
 
+    // Rebuilds every chunk in place. It used to clear _generatedNeeds, but
+    // that now means "no current mesh": every drawn chunk would turn into a
+    // remask and the whole world into one swap group, held until all of it
+    // had rebuilt. Dirty keeps the recorded masks, so each rebuild applies the
+    // moment it lands, as before; _dirtyPhysics re-cooks the colliders the way
+    // a structural rebuild did.
+    void MarkAllForRebuild()
+    {
+        foreach (var key in _chunks.Keys)
+        {
+            _dirtyPhysics.Add(key);
+            _dirtyNotBefore[key] = 0f;
+            if (_dirty.Add(key)) _dirtyJobs.Add(key);
+        }
+    }
+
     // Full-regen path shared by OnValidate/TerrainTuning changes. Everything
     // here is idempotent, so it is safe to call speculatively.
     void ApplyPendingRefresh()
     {
         _pendingRefresh = false;
-        _generatedNeeds.Clear(); // settings may have changed: regenerate all (streamed)
+        MarkAllForRebuild(); // settings may have changed: regenerate all (streamed)
         _boxesValid = false;
         RefreshGpuParams(); // keep GPU tunables in sync with whatever triggered this
         RefreshTerrainMaterial(); // ditto for the shader-side biome palette / planet params
@@ -1001,7 +1019,7 @@ public class MCChunkManager : MonoBehaviour
                     }
 
         // Retire chunks that fell out of the target set. They stay visible
-        // until their replacements are generated (see SweepRetiring).
+        // until the commit that reveals what covers them (see SweepRetiring).
         _removeScratch.Clear();
         foreach (var kv in _chunks)
             if (!_needed.Contains(kv.Key)) _removeScratch.Add(kv.Key);
@@ -1009,7 +1027,7 @@ public class MCChunkManager : MonoBehaviour
         {
             var e = new RetiringChunk { key = key, chunk = _chunks[key] };
             _generatedNeeds.TryGetValue(key, out e.needsMask);
-            _retiring.Add(e);
+            _retiring[key] = e;
             _chunks.Remove(key);
             _generatedNeeds.Remove(key);
             _dirty.Remove(key);
@@ -1019,69 +1037,94 @@ public class MCChunkManager : MonoBehaviour
         }
 
         // Resurrect retiring chunks whose key became desired again (fast
-        // back-and-forth movement): they still hold valid geometry.
-        for (int i = _retiring.Count - 1; i >= 0; i--)
+        // back-and-forth movement): they still hold valid geometry. Visibility
+        // is NOT touched (task 1.6.3). A drawn one is drawn already -- if its
+        // mask is stale it becomes a remask like any other; a hidden one stays
+        // hidden until a commit shows it. Showing it here drew it on top of
+        // the chunk it was about to replace whenever that one still waited on
+        // other replacements: a real overlap.
+        _retireScratch.Clear();
+        foreach (var e in _retiring.Values)
+            if (_needed.Contains(e.key) && !_chunks.ContainsKey(e.key)) _retireScratch.Add(e);
+        foreach (var e in _retireScratch)
         {
-            var e = _retiring[i];
-            if (!_needed.Contains(e.key) || _chunks.ContainsKey(e.key)) continue;
             _chunks[e.key] = e.chunk;
             _generatedNeeds[e.key] = e.needsMask;
-            e.chunk.SetVisible(true);
-            _retiring.RemoveAt(i);
+            _retiring.Remove(e.key);
         }
 
-        // Re-resolve each retiring chunk's covering set against the new boxes
-        // (a previous recompute's requirements may no longer be desired).
-        _showBlockers.Clear();
-        foreach (var e in _retiring)
-        {
-            e.required.Clear();
-            ResolveCovering(e.key.level, e.key.coord, e.required);
-            foreach (var k in e.required)
-                _showBlockers[k] = _showBlockers.TryGetValue(k, out int b) ? b + 1 : 1;
-        }
+        // A retiring chunk that was never shown is drawn by nothing and waits
+        // for nothing.
+        _retireScratch.Clear();
+        foreach (var e in _retiring.Values)
+            if (e.chunk == null || !e.chunk.IsVisible) _retireScratch.Add(e);
+        foreach (var e in _retireScratch) ReleaseRetired(e);
 
-        CollectSwapParticipants();
+        DropStaleHeldBuilds();
+        RebuildSwapPlan();
 
-        // Rescue anything the rebuild above just orphaned. Clearing and
-        // recomputing _showBlockers can drop the entry that was holding a
-        // chunk hidden, and resurrection (just above) removes a retiring chunk
-        // without ever running its reveal -- both leave a hidden chunk with
-        // nothing left to show it. Reveal-only, so it cannot hide anything;
-        // and this is the one place orphaning happens, so checking right after
-        // it covers the case exactly.
-        foreach (var kv in _chunks) RevealIfAllowed(kv.Key, kv.Value);
-
-        // Swap groups the player can see up close must finish first: collect
-        // the replacement keys of retiring chunks near the player.
+        // Groups the player can see up close finish first, then the nearest
+        // group, then the nearest chunk. Ordering affects latency only.
         Vector3 p = target.position;
-        _priorityKeys.Clear();
-        float prioDist = ChunkWorldSize * 1.5f;
-        foreach (var e in _retiring)
-        {
-            float S = LevelChunkSize(e.key.level);
-            Vector3 mn = (Vector3)e.key.coord * S;
-            Vector3 closest = Vector3.Max(mn, Vector3.Min(p, mn + Vector3.one * S));
-            if ((closest - p).sqrMagnitude <= prioDist * prioDist)
-                foreach (var k in e.required) _priorityKeys.Add(k);
-        }
-
-        // Queue chunks whose desired state differs from what they have:
-        // player-adjacent swap completions first, then nearest first.
         _jobs.Clear();
         _jobCursor = 0;
         foreach (var key in _needed)
             if (NeedsWork(key)) _jobs.Add(key);
         _jobs.Sort((a, b) =>
         {
-            bool pa = _priorityKeys.Contains(a), pb = _priorityKeys.Contains(b);
+            bool pa = _swap.IsPriority(a), pb = _swap.IsPriority(b);
             if (pa != pb) return pa ? -1 : 1;
+            int c = _swap.ComponentDistSq(a).CompareTo(_swap.ComponentDistSq(b));
+            if (c != 0) return c;
             return ChunkDistSq(a, p).CompareTo(ChunkDistSq(b, p));
         });
 
         // dirty jobs get folded into the regular queue on recompute
         _dirtyJobs.Clear();
         _dirtyCursor = 0;
+    }
+
+    // The change set: what is drawn versus the target. Adds are desired keys
+    // without a drawn chunk, removes are drawn retiring chunks, remasks are
+    // drawn desired chunks whose mesh was built for another mask.
+    void RebuildSwapPlan()
+    {
+        _swapPlanDirty = false;
+        _swap.Begin();
+        foreach (var key in _needed)
+        {
+            uint want = ComputeNeeds(key).Mask;
+            if (!_chunks.TryGetValue(key, out var c) || c == null || !c.IsVisible)
+                _swap.Add(key, LodSwapPlanner.Kind.Add, want);
+            else if (!_generatedNeeds.TryGetValue(key, out uint have) || have != want)
+                _swap.Add(key, LodSwapPlanner.Kind.Remask, want);
+        }
+        foreach (var e in _retiring.Values)
+            _swap.Add(e.key, LodSwapPlanner.Kind.Remove, 0);
+        Vector3 viewer = target ? target.position / ChunkWorldSize : Vector3.zero;
+        _swap.Build(viewer, Time.realtimeSinceStartup);
+    }
+
+    // A parked build whose key retired, or whose mask is no longer the target
+    // (the boxes moved again), can never commit. Drop it; NeedsWork queues the
+    // key again with fresh inputs.
+    void DropStaleHeldBuilds()
+    {
+        if (_heldBuilds.Count == 0) return;
+        _heldScratch.Clear();
+        foreach (var kv in _heldBuilds)
+        {
+            var key = kv.Key;
+            if (!IsDesired(key) || !_chunks.TryGetValue(key, out var c) || c == null || !c.IsVisible ||
+                kv.Value.needsMask != ComputeNeeds(key).Mask)
+                _heldScratch.Add(key);
+        }
+        foreach (var key in _heldScratch)
+        {
+            var f = _heldBuilds[key];
+            _heldBuilds.Remove(key);
+            RecycleJob(f.job);
+        }
     }
 
     float ChunkDistSq(ChunkKey key, Vector3 p)
@@ -1100,186 +1143,94 @@ public class MCChunkManager : MonoBehaviour
         return prev != ComputeNeeds(key).Mask;
     }
 
-    // Which desired chunks cover the volume of cell (level, q)? Either the cell
-    // itself, its finer children (recursively, if that region was refined), or
-    // a coarser ancestor (if it left this level's box). An empty result means
-    // nothing will cover it (fell off the world's far edge) -> release at once.
-    // Recursion is bounded: downward descent only happens inside CoveredByFiner
-    // regions, which are capped by each level's hole size.
-    void ResolveCovering(int level, Vector3Int q, List<ChunkKey> output)
-    {
-        if (level >= Levels || level < 0) return;
+    // Generated for the CURRENT mask -- not merely generated at some point
+    // (task 1.6.2). A hidden replacement built under an earlier box move used
+    // to count as ready and was revealed with that older mask.
+    bool IsReady(ChunkKey key) =>
+        _chunks.ContainsKey(key) && _generatedNeeds.TryGetValue(key, out uint m) && m == ComputeNeeds(key).Mask;
 
-        if (InBox(level, q))
-        {
-            if (!CoveredByFiner(level, q))
-            {
-                output.Add(new ChunkKey { level = level, coord = q });
-                return;
-            }
-            for (int dz = 0; dz <= 1; dz++)
-                for (int dy = 0; dy <= 1; dy++)
-                    for (int dx = 0; dx <= 1; dx++)
-                        ResolveCovering(level - 1, q * 2 + new Vector3Int(dx, dy, dz), output);
-        }
-        else
-        {
-            // outside this level's box: a coarser chunk covers this volume
-            // (arithmetic shift floors correctly for negative coords)
-            ResolveCovering(level + 1, new Vector3Int(q.x >> 1, q.y >> 1, q.z >> 1), output);
-        }
+    // Would a build of `key` for `mask` be parked on arrival? Decided here, at
+    // dispatch, too: such a build must take the readback path (NeedsReadback),
+    // because a parked direct-upload build would pin a GPU output slot.
+    bool WouldHold(ChunkKey key, uint mask)
+    {
+        bool visible = _chunks.TryGetValue(key, out var c) && c != null && c.IsVisible;
+        bool hasMesh = _generatedNeeds.TryGetValue(key, out uint have);
+        return LodSwapPlanner.MustHold(visible, hasMesh, have, mask);
     }
 
-    bool IsReady(ChunkKey key) => _chunks.ContainsKey(key) && _generatedNeeds.ContainsKey(key);
-
-    // Safety valve: a swap that never completes must not strand a rebuild
-    // forever. Late-but-applied beats permanently stale.
-    void ExpireHeldBuilds()
+    bool SwapMemberReady(ChunkKey key, LodSwapPlanner.Kind kind, uint targetMask)
     {
-        if (_heldBuilds.Count == 0) return;
-        _heldScratch.Clear();
-        foreach (var kv in _heldSince)
-            if (Time.time - kv.Value >= kMaxHoldSeconds) _heldScratch.Add(kv.Key);
-        foreach (var k in _heldScratch)
+        bool exists = _chunks.TryGetValue(key, out var c) && c != null;
+        bool hasMesh = _generatedNeeds.TryGetValue(key, out uint have);
+        switch (kind)
         {
-            _heldKeys.Remove(k);
-            ApplyHeldBuild(k);
+            case LodSwapPlanner.Kind.Add:
+                return LodSwapPlanner.AddReady(exists, exists && c.IsVisible, hasMesh, have, targetMask);
+            case LodSwapPlanner.Kind.Remask:
+                bool parked = _heldBuilds.TryGetValue(key, out var f);
+                return LodSwapPlanner.RemaskReady(parked, parked ? f.needsMask : 0u, hasMesh, have, targetMask);
+            default:
+                return true;
         }
-    }
-
-    bool IsShowBlocked(ChunkKey key) => _showBlockers.TryGetValue(key, out int b) && b > 0;
-
-    bool IsHeldKey(ChunkKey key) => _heldKeys.ContainsKey(key);
-
-    readonly List<ChunkKey> _coverScratch = new();
-    readonly HashSet<ChunkKey> _participantScratch = new();
-
-    // Which already-visible chunks must change their mesh AT THE SAME MOMENT
-    // as each pending swap -- see the _heldKeys comment for why.
-    //
-    // Resolved through ResolveCovering rather than by scanning same-level
-    // neighbours, because the mirror case matters too: when a region COARSENS,
-    // the chunk whose mask changes sits at a different level from the chunks
-    // retiring. ResolveCovering answers "who covers this neighbouring volume
-    // now" in both directions.
-    //
-    // Recomputed wholesale each recompute, like _showBlockers. Any build parked
-    // for a key that is no longer held is released immediately, so a stale hold
-    // cannot survive a box move.
-    void CollectSwapParticipants()
-    {
-        _heldKeys.Clear();
-        foreach (var e in _retiring)
-        {
-            e.participants.Clear();
-            _participantScratch.Clear();
-
-            for (int dz = -1; dz <= 1; dz++)
-                for (int dy = -1; dy <= 1; dy++)
-                    for (int dx = -1; dx <= 1; dx++)
-                    {
-                        if (dx == 0 && dy == 0 && dz == 0) continue;
-                        _coverScratch.Clear();
-                        ResolveCovering(e.key.level, e.key.coord + new Vector3Int(dx, dy, dz), _coverScratch);
-                        foreach (var nk in _coverScratch)
-                        {
-                            if (!_participantScratch.Add(nk)) continue;       // reachable from several offsets
-                            if (!_chunks.TryGetValue(nk, out var c) || c == null || !c.IsVisible) continue;
-                            uint want = ComputeNeeds(nk).Mask;
-                            if (_generatedNeeds.TryGetValue(nk, out uint have) && have == want) continue; // mesh already matches
-                            e.participants.Add(nk);
-                        }
-                    }
-
-            foreach (var k in e.participants)
-                _heldKeys[k] = _heldKeys.TryGetValue(k, out int h) ? h + 1 : 1;
-        }
-
-        ReleaseUnheldBuilds();
-    }
-
-    // Applies any parked build whose key stopped being held (its swap
-    // completed, or a box move dropped it from every participant list).
-    void ReleaseUnheldBuilds()
-    {
-        if (_heldBuilds.Count == 0) return;
-        _heldScratch.Clear();
-        foreach (var kv in _heldBuilds)
-            if (!IsHeldKey(kv.Key)) _heldScratch.Add(kv.Key);
-        foreach (var k in _heldScratch) ApplyHeldBuild(k);
     }
 
     void ApplyHeldBuild(ChunkKey key)
     {
         if (!_heldBuilds.TryGetValue(key, out var f)) return;
         _heldBuilds.Remove(key);
-        _heldSince.Remove(key);
         ApplyBuildResult(f, allowHold: false);
     }
 
-    // Chunk visibility is MONOTONE: hidden -> visible, never the reverse. The
-    // only place it is lowered is CreateChunk, before the chunk has a mesh.
-    //
-    // _showBlockers exists to delay a freshly generated chunk's FIRST
-    // appearance so the chunk it replaces can retire in the same frame -- it
-    // was never meant to take an on-screen chunk away. But ApplyBuildResult
-    // used to evaluate SetVisible(!IsShowBlocked(key)) unconditionally, so an
-    // EXISTING, already-visible chunk that happened to be blocked when it got
-    // rebuilt was hidden too. Only SweepRetiring's release could bring it
-    // back, and that release is not guaranteed to come: a retiring chunk can
-    // be resurrected (removed from _retiring without ever releasing), and
-    // RecomputeTargets clears and rebuilds _showBlockers from scratch, which
-    // silently drops entries. Either way the chunk stayed generated, present,
-    // and invisible for good.
-    void RevealIfAllowed(ChunkKey key, MarchingChunk chunk)
+    // A retiring chunk is gone for good (not just retired-but-resurrectable).
+    void ReleaseRetired(RetiringChunk e)
     {
-        if (chunk == null || chunk.IsVisible) return;
-        if (!IsShowBlocked(key)) chunk.SetVisible(true);
+        _retiring.Remove(e.key);
+        ReleaseChunk(e.chunk);
+        _densityCache.Remove(e.key); // stop holding its cached density
     }
 
-    // Release retiring chunks whose replacements are all generated, and reveal
-    // those replacements in the same frame — no visible hole, no overlap.
+    // Commits every group of the change set whose builds are all current, each
+    // in this one frame: its parked remasks are applied, its adds are shown and
+    // its removes released. Pure-add groups (nothing drawn changes) fill in
+    // chunk by chunk.
     void SweepRetiring()
     {
-        ExpireHeldBuilds();
-        if (_retiring.Count == 0) return;
+        if (_swapPlanDirty && _boxesValid && target) RebuildSwapPlan();
+        if (_swap.PendingComponents == 0) return;
 
-        for (int i = _retiring.Count - 1; i >= 0; i--)
+        _swapReady ??= SwapMemberReady;
+        _swapReleases.Clear();
+        _swapReveals.Clear();
+        _swapApplies.Clear();
+        _swapStalls.Clear();
+        _swap.Sweep(_swapReady, Time.realtimeSinceStartup, kSwapStallSeconds,
+                    _swapReleases, _swapReveals, _swapApplies, _swapStalls);
+
+        foreach (var m in _swapApplies)
         {
-            var e = _retiring[i];
-
-            bool ready = true;
-            for (int r = 0; r < e.required.Count && ready; r++)
-                ready = IsReady(e.required[r]);
-            if (!ready) continue;
-
-            ReleaseChunk(e.chunk);
-            _retiring.RemoveAt(i);
-
-            // The whole point: this chunk's replacements become visible below,
-            // so every neighbour that was offsetting itself for them applies
-            // its new mesh in the SAME frame.
-            foreach (var k in e.participants)
+            if (!_heldBuilds.ContainsKey(m.key)) continue; // already current (a give-up recorded it)
+            ApplyHeldBuild(m.key);
+            // Applied, or failed and requeued: either way the key must end up
+            // current, and a failure means this group committed without it.
+            if (!IsReady(m.key))
             {
-                if (!_heldKeys.TryGetValue(k, out int h)) continue;
-                if (h > 1) { _heldKeys[k] = h - 1; continue; }
-                _heldKeys.Remove(k);
-                ApplyHeldBuild(k);
-            }
-            _densityCache.Remove(e.key); // chunk is truly gone (not just retired-but-resurrectable); stop holding its cached density
-
-            foreach (var k in e.required)
-            {
-                if (!_showBlockers.TryGetValue(k, out int b)) continue;
-                if (b <= 1)
-                {
-                    _showBlockers.Remove(k);
-                    if (_chunks.TryGetValue(k, out var c) && c) c.SetVisible(true);
-                }
-                else _showBlockers[k] = b - 1;
+                Debug.LogWarning($"[MCChunkManager] LOD swap commit: the parked build of {Describe(m.key)} failed to apply; its group committed without it and it rebuilds now (a crack until it lands).");
+                _swapPlanDirty = true;
             }
         }
+        foreach (var m in _swapReveals)
+            if (_chunks.TryGetValue(m.key, out var c) && c != null) c.SetVisible(true);
+        foreach (var m in _swapReleases)
+            if (_retiring.TryGetValue(m.key, out var e)) ReleaseRetired(e);
+
+        foreach (var st in _swapStalls)
+            Debug.Log($"[MCChunkManager] LOD swap group of {st.members} chunks has waited {st.waited:F1}s: " +
+                      $"{st.notReady} not built for the current mask yet (e.g. {Describe(st.example)}). " +
+                      $"The old terrain stays drawn until all of them are; queue {_jobs.Count - _jobCursor} jobs.");
     }
+
+    static string Describe(ChunkKey k) => $"L{k.level} ({k.coord.x},{k.coord.y},{k.coord.z})";
 
     public TransitionNeeds ComputeNeeds(ChunkKey key)
     {
@@ -1431,7 +1382,7 @@ public class MCChunkManager : MonoBehaviour
                 ApplyDensityCache(inflight.job, cached);
                 _readyForMeshing.Add(inflight);
             }
-            else if (UseGpuMeshing && TerrainGpuMesher.CanMesh(inflight.job))
+            else if (UseGpuMeshing && !_forceCpuMesh.Contains(key) && TerrainGpuMesher.CanMesh(inflight.job))
             {
                 // Skips the density readback AND ChunkMesher entirely.
                 _gpuMeshPending.Add(inflight);
@@ -1870,40 +1821,38 @@ public class MCChunkManager : MonoBehaviour
         }
     }
 
+    // Every finished build ends here exactly once. Whatever happens -- applied,
+    // parked, stale, failed, or an exception -- the job either moves into
+    // _heldBuilds or is recycled (which releases its GPU output slot), and a
+    // key that still needs work is requeued. Nothing escapes into Update.
     void ApplyBuildResult(InFlight f, bool allowHold = true)
     {
-        // Park it: this chunk's new mesh is offset for fine chunks that are
-        // not on screen yet. Applying now would open the very seam the hold
-        // exists to prevent. It keeps rendering its previous mesh meanwhile.
-        // gpuMeshOwner != null means the geometry is still sitting in a GPU
-        // output slot, which parking would pin for the whole hold -- one of
-        // only three, so the mesher would stall. Batches are normally routed
-        // to readback for held keys (see NeedsReadback); this covers the race
-        // where a chunk was already dispatched when the hold appeared. It just
-        // applies as it used to, keeping the old brief seam for that one chunk.
-        if (allowHold && IsHeldKey(f.key) && f.job.error == null && f.job.gpuMeshOwner == null &&
-            _chunks.TryGetValue(f.key, out var held) && held != null && held.IsVisible)
-        {
-            if (f.countedInFlightDirty) _inFlightDirty = Mathf.Max(0, _inFlightDirty - 1);
-            f.countedInFlightDirty = false;
-            if (_heldBuilds.TryGetValue(f.key, out var prev) && prev != f)
-            {
-                // A newer build superseded one already parked for this key.
-                ClearGpuRaw(prev.job);
-                prev.job.ResetOutputs();
-                _meshJobPool.Push(prev.job);
-            }
-            _heldBuilds[f.key] = f;
-            _heldSince[f.key] = Time.time;
-            return;
-        }
-
         // NOT f.fromDirty: jobs that finished via the hoisted empty-chunk
         // skip (FinishEmptyBuild) never went through PumpMeshingQueue's
         // promotion, so _inFlightDirty was never incremented for them --
         // decrementing based on fromDirty alone would corrupt the count.
         if (f.countedInFlightDirty) _inFlightDirty = Mathf.Max(0, _inFlightDirty - 1);
+        f.countedInFlightDirty = false;
 
+        bool parked = false;
+        try
+        {
+            parked = ApplyOrPark(f, allowHold);
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            try { OnApplyFailed(f, "exception"); } catch (Exception e2) { Debug.LogException(e2); }
+        }
+        finally
+        {
+            if (!parked) RecycleJob(f.job);
+        }
+    }
+
+    // True when the job was parked (ownership moved to _heldBuilds).
+    bool ApplyOrPark(InFlight f, bool allowHold)
+    {
         var job = f.job;
         bool ok = job.error == null;
         if (!ok) Debug.LogException(job.error);
@@ -1911,6 +1860,37 @@ public class MCChunkManager : MonoBehaviour
         // Stale? (boxes moved or needs changed while building) -> drop; the
         // queue rebuild / NeedsWork picks it up again with fresh inputs.
         bool stale = !_boxesValid || !IsDesired(f.key) || ComputeNeeds(f.key).Mask != f.needsMask;
+
+        // Park it: its chunk is drawn and this mesh is built for a mask the
+        // drawn neighbours do not show yet. The chunk keeps its previous mesh
+        // until the commit of its group applies this one (ApplyHeldBuild).
+        if (ok && !stale && allowHold && WouldHold(f.key, f.needsMask))
+        {
+            if (job.gpuMeshOwner != null)
+            {
+                // Direct-upload race (task 1.6.6): the hold appeared after
+                // dispatch, so the geometry still sits in a GPU output slot,
+                // and parking would pin one of only three for the whole hold.
+                // Applying it would open the seam the hold prevents. Drop it
+                // and rebuild at the front: NeedsReadback routes the retry
+                // through readback, which parks for free.
+                RequeueFront(f.key);
+                return false;
+            }
+            if (!HasUsableBounds(job))
+            {
+                OnApplyFailed(f, "non-finite bounds");
+                return false;
+            }
+            if (_heldBuilds.TryGetValue(f.key, out var prev) && prev != f)
+                RecycleJob(prev.job); // a newer build superseded one already parked for this key
+            _heldBuilds[f.key] = f;
+            // Parked outside every pending group: the change set is out of
+            // date (the group already committed). Re-plan so it still commits.
+            if (!_swap.TryGetMember(f.key, out var m) || m.done) _swapPlanDirty = true;
+            return true;
+        }
+
         if (ok && !stale)
         {
             if (!_chunks.TryGetValue(f.key, out var chunk) || chunk == null)
@@ -1923,14 +1903,21 @@ public class MCChunkManager : MonoBehaviour
             // collision to be live the moment it returns, and edit mode never
             // reaches Update() to pump the bakes anyway.
             job.deferColliderBake = !_applyingSync && Application.isPlaying;
-            chunk.ApplyBuild(job);
+            if (!HasUsableBounds(job) || !chunk.ApplyBuild(job))
+            {
+                OnApplyFailed(f, "mesh upload failed");
+                return false;
+            }
             if (chunk.ColliderBakePending && !chunk.bakeTracked)
             {
                 chunk.bakeTracked = true;
                 _pendingBakes.Add(chunk);
             }
             _generatedNeeds[f.key] = f.needsMask;
-            RevealIfAllowed(f.key, chunk);
+            _applyFailures.Remove(f.key);
+            _forceCpuMesh.Remove(f.key);
+            // No reveal here: a hidden chunk is shown only by a commit
+            // (SweepRetiring), together with whatever it replaces.
         }
         else if (!ok && IsDesired(f.key))
         {
@@ -1941,15 +1928,62 @@ public class MCChunkManager : MonoBehaviour
         }
         else if (ok && stale && IsDesired(f.key) && NeedsWork(f.key))
         {
-            // Rebuild with fresh inputs — at the FRONT of the remaining queue.
+            // Rebuild with fresh inputs -- at the FRONT of the remaining queue.
             // These are usually swap-critical chunks near LOD boundaries;
             // appending at the end would park them behind far-away work.
-            _jobs.Insert(Mathf.Min(_jobCursor, _jobs.Count), f.key);
+            RequeueFront(f.key);
         }
+        return false;
+    }
 
+    void RequeueFront(ChunkKey key) => _jobs.Insert(Mathf.Min(_jobCursor, _jobs.Count), key);
+
+    // Returns the job to the pool. ClearGpuRaw releases its GPU output slot
+    // reference, if it still holds one.
+    void RecycleJob(ChunkMeshJob job)
+    {
         ClearGpuRaw(job); // insurance: normally already null (one-shot-consumed inside ChunkMesher.Build), but Build() can exit early on an exception
         job.ResetOutputs();
         _meshJobPool.Push(job);
+    }
+
+    // NaN or infinite bounds (seen from the GPU mesher's counts right after a
+    // shader-compiler restart) make Unity refuse the mesh's buffers, which is
+    // the "vertex buffer #0 is null" exception in ApplyBuild. Rejected before
+    // anything is uploaded. Empty meshes have no bounds to check.
+    static bool HasUsableBounds(ChunkMeshJob job) =>
+        job.vertexCount <= 0 || job.indexCount <= 0 || MarchingChunk.IsFinite(job.bounds);
+
+    // The job is never lost (task 1.6.7): the key goes back to the front of
+    // the queue, meshed on the CPU next time (the GPU result is what failed).
+    // After kMaxApplyFailures in a row it keeps whatever it shows (nothing, if
+    // it is new) and is recorded as current, so the group it belongs to can
+    // still commit instead of holding the old terrain forever.
+    void OnApplyFailed(InFlight f, string reason)
+    {
+        var key = f.key;
+        if (!IsDesired(key)) return;
+        int n = _applyFailures.TryGetValue(key, out int prev) ? prev + 1 : 1;
+        if (n >= kMaxApplyFailures)
+        {
+            _applyFailures.Remove(key);
+            _forceCpuMesh.Remove(key);
+            Debug.LogError($"[MCChunkManager] {Describe(key)}: {reason}, {n} times in a row; giving up on this build. " +
+                           "It keeps its current mesh until it is rebuilt.");
+            if (!_chunks.TryGetValue(key, out var c) || c == null)
+            {
+                c = CreateChunk(key);
+                _chunks[key] = c;
+            }
+            _generatedNeeds[key] = f.needsMask;
+            return;
+        }
+        _applyFailures[key] = n;
+        _forceCpuMesh.Add(key);
+        Debug.LogWarning($"[MCChunkManager] {Describe(key)}: {reason}; requeued on the CPU mesher (attempt {n + 1}).");
+        if (f.job.refreshCollider) _dirtyPhysics.Add(key);
+        _dirty.Add(key); // PrepareBuild skips a key whose mask did not change unless it is dirty
+        RequeueFront(key);
     }
 
     // Synchronous build+apply for a batch of chunks -- the initial ground
@@ -2002,7 +2036,7 @@ public class MCChunkManager : MonoBehaviour
             // Chunks the GPU can take end to end skip BOTH the density
             // readback and ChunkMesher. Everything else keeps the existing
             // "GPU fills the grid, CPU marches it" path.
-            if (UseGpuMeshing && TerrainGpuMesher.CanMesh(f.job)) toGpuMesh.Add(f);
+            if (UseGpuMeshing && !_forceCpuMesh.Contains(key) && TerrainGpuMesher.CanMesh(f.job)) toGpuMesh.Add(f);
             else toGpu.Add(f);
         }
 
@@ -2049,10 +2083,11 @@ public class MCChunkManager : MonoBehaviour
     // Two reasons a chunk needs readback:
     //  * it builds a COLLIDER -- PhysX cooks from CPU-side data, which a
     //    compute-written mesh does not have.
-    //  * it is a SWAP PARTICIPANT -- its build gets parked until the swap
-    //    completes (see _heldKeys), and a parked job holding a slot would pin
-    //    one of only three for as long as the hold lasts, stalling the mesher.
-    //    Read back, its data sits in packedVerts and parking is free.
+    //  * it will be PARKED on arrival (WouldHold: a drawn chunk whose mask
+    //    changes waits for its group's commit, see _heldBuilds), and a parked
+    //    job holding a slot would pin one of only three for as long as the
+    //    hold lasts, stalling the mesher. Read back, its data sits in
+    //    packedVerts and parking is free.
     // GATHERS one batch of entries sharing the head's readback requirement,
     // scanning the whole queue, and reports their indices in `into` (ascending).
     //
@@ -2061,8 +2096,8 @@ public class MCChunkManager : MonoBehaviour
     // which clusters -- colliders are LOD0-only and admission is nearest-first
     // -- so a contiguous run reliably returned a full batch. Keying it on
     // NeedsReadback broke that: held keys are scattered through the queue by
-    // construction, because CollectSwapParticipants marks the neighbours of
-    // every retiring chunk, so held and unheld interleave. A run stopping at
+    // construction (every drawn chunk whose mask changes around a swap is
+    // one), so held and unheld interleave. A run stopping at
     // the first mismatch then returns 1 whenever anything is retiring -- the
     // entire time the player moves -- and since StageGpuMeshBatch dispatches
     // exactly one batch per Update, GPU meshing collapsed from 4 chunks/frame
@@ -2108,7 +2143,7 @@ public class MCChunkManager : MonoBehaviour
     readonly List<int> _batchIdxScratch = new();
     readonly List<InFlight> _batchPickScratch = new();
 
-    bool NeedsReadback(InFlight f) => f.job.buildCollider || IsHeldKey(f.key);
+    bool NeedsReadback(InFlight f) => f.job.buildCollider || WouldHold(f.key, f.needsMask);
 
     // Scratch for RunGpuMeshSync -- this runs in a loop over hundreds of
     // chunks during a bulk regen, so it does not allocate per batch.
@@ -2233,8 +2268,8 @@ public class MCChunkManager : MonoBehaviour
         go.gameObject.hideFlags = HideFlags.DontSaveInEditor;
         go.autoRegenerate = false;
         // A pooled chunk carries whatever renderer state it was released with,
-        // and visibility is only ever raised after this point (see
-        // RevealIfAllowed) -- so this is the one place it gets lowered, while
+        // and visibility is only ever raised after this point (by a commit in
+        // SweepRetiring) -- so this is the one place it gets lowered, while
         // the chunk still has no mesh to show.
         go.SetVisible(false);
         ApplyLevelSettings(go, key);
@@ -2252,7 +2287,7 @@ public class MCChunkManager : MonoBehaviour
             return;
         }
         SnapTargetToPlanetSurfaceIfStranded(); // same globe trap as GenerateAllChunks -- see its comment
-        _generatedNeeds.Clear();
+        MarkAllForRebuild();
         _boxesValid = false;
         if (BoxesChanged()) { }
         RecomputeTargets();
@@ -2342,8 +2377,10 @@ public class MCChunkManager : MonoBehaviour
         _readyToApply.Clear();
         foreach (var kv in _heldBuilds) kv.Value.job.ReleaseGpuMesh();
         _heldBuilds.Clear();
-        _heldSince.Clear();
-        _heldKeys.Clear();
+        _swap.Clear();
+        _swapPlanDirty = false;
+        _applyFailures.Clear();
+        _forceCpuMesh.Clear();
         // Anything still holding an output slot is gone now; force them free
         // rather than wait for reference counts that will never be decremented.
         _gpuMesher?.ResetSlots();
@@ -2356,11 +2393,10 @@ public class MCChunkManager : MonoBehaviour
 
         foreach (var chunk in _chunks.Values)
             if (chunk != null) ReleaseChunk(chunk);
-        foreach (var e in _retiring)
+        foreach (var e in _retiring.Values)
             if (e.chunk != null) ReleaseChunk(e.chunk);
         _chunks.Clear();
         _retiring.Clear();
-        _showBlockers.Clear();
         _generatedNeeds.Clear();
         _dirty.Clear();
         _dirtyPhysics.Clear();

@@ -472,6 +472,7 @@ public sealed class WaterField : MonoBehaviour
     public void OnTerrainEdited(Bounds b)
     {
         if (_sim == null) return;
+        WaterFieldRipples.EmitForEdit(this, b);   // the dig disturbs the water it touches
         float c = _grid.Cell;
         int i0 = Mathf.FloorToInt((b.min.x - _grid.Origin.x) / c) - 1, i1 = Mathf.FloorToInt((b.max.x - _grid.Origin.x) / c) + 1;
         int j0 = Mathf.FloorToInt((b.min.z - _grid.Origin.z) / c) - 1, j1 = Mathf.FloorToInt((b.max.z - _grid.Origin.z) / c) + 1;
@@ -1370,8 +1371,15 @@ public sealed class WaterField : MonoBehaviour
     // valid = false outside the readback (columns within 64 m of the viewer), in rock, or where the cell is dry.
     public WaterSample Sample(Vector3 p)
     {
-        var r = new WaterSample();
         _queriedAt = Time.realtimeSinceStartup;
+        return Peek(p);
+    }
+
+    // Sample that does not ask for the gather: only answers where the gather is already live (a polling scan, such as the
+    // creature wakes, must not keep the GPU readback running in a dry area). Invalid with no data.
+    public WaterSample Peek(Vector3 p)
+    {
+        var r = new WaterSample();
         if (_sim == null || !_gValid) return r;
         int i = Mathf.FloorToInt((p.x - _grid.Origin.x) / _grid.Cell), j = Mathf.FloorToInt((p.z - _grid.Origin.z) / _grid.Cell);
         if (!_gRect.Contains(new Vector2Int(i, j))) return r;

@@ -121,7 +121,9 @@ Shader "MarchingCubes/Creature"
             {
                 CreatureSkinned s = CreatureSkin(v, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(s.posWS);
+                // precise: the same clip position bit for bit in every pass (depth priming, Tools~/ShaderParity)
+                precise float3 pws = s.posWS; precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 o.positionWS = float4(s.posWS, s.radius);
                 o.normalWS = float4(s.normalWS, ComputeFogFactor(o.positionCS.z));
                 o.uv = float4(v.uv0, v.uv1);
@@ -189,7 +191,7 @@ Shader "MarchingCubes/Creature"
 
                 // --- base colour: belly -> flank -> back, the boundaries wobbling a little
                 float3 P = CreatureSurfacePoint(uv0, uv1, i.positionWS.w, seed);
-                // cloak: Forward only (the shadow and depth passes keep the body); a no-op at 0
+                // cloak: Forward, DepthOnly and DepthNormals alike (not the ShadowCaster: the shadow stays); a no-op at 0
                 float glint = 0.0;
                 if (i.inst.w > 0.0) glint = CreatureCloak(i.inst.w, i.positionCS.xy, CreatureValueNoise(P * 6.0, 0x2545F491u));
                 float dorsal = uv1.y + _GradientWarp * (CreatureValueNoise(P * 9.0, 0x7FEB352Du) - 0.5) * 2.0;
@@ -333,24 +335,49 @@ Shader "MarchingCubes/Creature"
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
             #pragma multi_compile_local_vertex _ _CREATURE_FOUR_BONES
+            #include "Creature/CreaturePattern.hlsl"
+            #include "Creature/CreatureCloak.hlsl"
+            #include "Creature/CreatureLayers.hlsl"
 
-            struct Varyings { float4 positionCS : SV_POSITION; };
+            // the cloak's inputs as the Forward pass interpolates them (uv, the rest radius, seed and cloak)
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float4 uv : TEXCOORD0;                       // uv0.xy, uv1.xy
+                float radius : TEXCOORD1;                    // rest radius (pattern space)
+                nointerpolation float2 inst : TEXCOORD2;     // seed, cloak
+            };
 
             Varyings DepthVert(CreatureVertexIn v, uint iid : SV_InstanceID)
             {
                 CreatureSkinned s = CreatureSkin(v, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(s.posWS);
+                precise float3 pws = s.posWS; precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
+                o.uv = float4(v.uv0, v.uv1);
+                o.radius = s.radius;
+                o.inst = float2(s.inst.seed, s.inst.cloak);
                 return o;
             }
 
-            half DepthFrag(Varyings i) : SV_Target { return 0; }
+            half DepthFrag(Varyings i) : SV_Target
+            {
+                // the cloak cuts the prepass as it cuts Forward (depth priming). Wing membranes: Forward returns before its
+                // cloak (they stay), so they return before it here too.
+                CreatureLayer layer = CreatureLayerOf((int)(i.uv.z + 0.5), 0.0, 0.0, 0.0, 0.0, 0.0);
+                if (layer.model == CREATURE_MODEL_MEMBRANE) return 0;
+                float3 P = CreatureSurfacePoint(i.uv.xy, i.uv.zw, i.radius, i.inst.x);
+                if (i.inst.y > 0.0) CreatureCloak(i.inst.y, i.positionCS.xy, CreatureValueNoise(P * 6.0, 0x2545F491u));
+                return 0;
+            }
             ENDHLSL
         }
 
         // The project's renderer runs SSAO from depth + normals, so URP's depth prepass uses this
         // pass instead of DepthOnly: without it the creature would be missing from the depth and
         // normals textures (no contact AO under it, and the terrain's AO would show through it).
+        // Depth priming: the Forward pass then draws with ZTest Equal against this pass' depth, so the
+        // position and the cloak's clip match Forward's exactly (Tools~/ShaderParity).
         Pass
         {
             Name "DepthNormals"
@@ -363,31 +390,51 @@ Shader "MarchingCubes/Creature"
             #pragma fragment DepthNormalsFrag
             #pragma multi_compile_local_vertex _ _CREATURE_FOUR_BONES
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #include "Creature/CreaturePattern.hlsl"
+            #include "Creature/CreatureCloak.hlsl"
+            #include "Creature/CreatureLayers.hlsl"
 
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
                 float3 normalWS : TEXCOORD0;
+                float4 uv : TEXCOORD1;                       // uv0.xy, uv1.xy (the cloak, as in Forward)
+                float radius : TEXCOORD2;                    // rest radius (pattern space)
+                nointerpolation float2 inst : TEXCOORD3;     // seed, cloak
             };
 
             Varyings DepthNormalsVert(CreatureVertexIn v, uint iid : SV_InstanceID)
             {
                 CreatureSkinned s = CreatureSkin(v, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(s.posWS);
+                precise float3 pws = s.posWS; precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 o.normalWS = s.normalWS;
+                o.uv = float4(v.uv0, v.uv1);
+                o.radius = s.radius;
+                o.inst = float2(s.inst.seed, s.inst.cloak);
                 return o;
+            }
+
+            half4 NormalsOut(float3 normalWS)
+            {
+            #if defined(_GBUFFER_NORMALS_OCT)
+                float3 n = normalize(normalWS);
+                float2 oct = PackNormalOctQuadEncode(n);
+                return half4(PackFloat2To888(saturate(oct * 0.5 + 0.5)), 0.0);
+            #else
+                return half4(NormalizeNormalPerPixel(normalWS), 0.0);
+            #endif
             }
 
             half4 DepthNormalsFrag(Varyings i) : SV_Target
             {
-            #if defined(_GBUFFER_NORMALS_OCT)
-                float3 n = normalize(i.normalWS);
-                float2 oct = PackNormalOctQuadEncode(n);
-                return half4(PackFloat2To888(saturate(oct * 0.5 + 0.5)), 0.0);
-            #else
-                return half4(NormalizeNormalPerPixel(i.normalWS), 0.0);
-            #endif
+                // the cloak as in Forward (wing membranes return before it there: they never dissolve)
+                CreatureLayer layer = CreatureLayerOf((int)(i.uv.z + 0.5), 0.0, 0.0, 0.0, 0.0, 0.0);
+                if (layer.model == CREATURE_MODEL_MEMBRANE) return NormalsOut(i.normalWS);
+                float3 P = CreatureSurfacePoint(i.uv.xy, i.uv.zw, i.radius, i.inst.x);
+                if (i.inst.y > 0.0) CreatureCloak(i.inst.y, i.positionCS.xy, CreatureValueNoise(P * 6.0, 0x2545F491u));
+                return NormalsOut(i.normalWS);
             }
             ENDHLSL
         }

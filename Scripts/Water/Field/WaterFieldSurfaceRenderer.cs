@@ -70,6 +70,8 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
     {
         _field = GetComponent<WaterField>();
         if (GetComponent<WaterFieldUnderwater>() == null) gameObject.AddComponent<WaterFieldUnderwater>();   // the view from under this water
+        if (GetComponent<WaterFieldRipples>() == null) gameObject.AddComponent<WaterFieldRipples>();         // inflow and fall ripples
+        if (GetComponent<WaterFieldCaveDrips>() == null) gameObject.AddComponent<WaterFieldCaveDrips>();       // drips from cave ceilings
     }
 
     void OnDisable()
@@ -148,7 +150,7 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
         _mat.SetInt("_I0", i0); _mat.SetInt("_J0", j0); _mat.SetInt("_W", side);
         _mat.SetFloat("_Cell", c); _mat.SetFloat("_WetDepth", WaterFieldCorners.WetDepth);
         _mat.SetVector("_Origin", g.Origin);
-        _mat.SetVector("_DrawSquare", DrawSquare(vp, side, c));
+        _mat.SetVector("_DrawSquare", DrawSquare(vp, new Vector2(g.Origin.x + (i0 + 0.5f * side) * c, g.Origin.z + (j0 + 0.5f * side) * c), side, c));
         SetLook();
 
         float y0 = g.Origin.y, y1 = g.ScanTop;
@@ -160,10 +162,14 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
 
     public const float EdgeFadeWidth = 16f;
 
-    // The edge fade's square: centred on the camera's xz (smooth as it moves; the drawn square snaps to cells), its half
-    // side one cell inside the drawn square's, so the fade always ends inside what is drawn.
-    public static Vector4 DrawSquare(Vector3 cam, int side, float cell)
-        => new Vector4(cam.x, cam.z, Mathf.Max(cell, 0.5f * side * cell - cell), EdgeFadeWidth);
+    // The edge fade's square: centred on the camera's xz (smooth as it moves; the drawn square snaps to cells), clamped
+    // to within one cell of the drawn square's centre `drawn` (xz), its half side one cell inside the drawn square's, so
+    // the fade always ends inside what is drawn. While the drawn square follows the camera the clamp never bites (the
+    // camera is within a cell of its centre); where the square is clamped to the window's edge, the fade stays at the
+    // drawn edge instead of following the camera out of the grid (water at the window's border fades, no hard line).
+    public static Vector4 DrawSquare(Vector3 cam, Vector2 drawn, int side, float cell)
+        => new Vector4(Mathf.Clamp(cam.x, drawn.x - cell, drawn.x + cell), Mathf.Clamp(cam.z, drawn.y - cell, drawn.y + cell),
+                       Mathf.Max(cell, 0.5f * side * cell - cell), EdgeFadeWidth);
 
     // CPU mirrors of the shader's alpha factors (WFCoverAlpha, WFEdgeFade).
     static float Smooth(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3f - 2f * t); }

@@ -6,6 +6,9 @@
 // so the survivors stay uniform), the survivors widen to keep the coverage.
 // Anti-aliasing (AntiAliasing.hlsl): once a lock's hairs are thinner than a pixel the cut between them fades out
 // (the lock draws solid instead of a flickering comb), and the Kajiya-Kay lobes widen with the tangent's variance.
+// Depth priming (PC_Renderer): DepthNormals and DepthOnly passes build the strand and cut the lock's hairs with the
+// very code Forward uses (BuildStrand with a precise position, FurLockClip), so the prepass holds exactly the pixels Forward keeps
+// and Forward's ZTest Equal finds them; Tools~/ShaderParity checks it.
 Shader "MarchingCubes/CreatureFurStrands"
 {
     Properties
@@ -79,7 +82,7 @@ Shader "MarchingCubes/CreatureFurStrands"
             float3 p0 = s.p0.xyz, p1 = s.p1.xyz, p2 = s.p2.xyz;
             float3 c = 2.0 * p1 - 0.5 * (p0 + p2);          // the quadratic passes through p1 at t = 0.5
             float u = 1.0 - t;
-            float3 pos = u * u * p0 + 2.0 * u * t * c + t * t * p2;
+            precise float3 pos = u * u * p0 + 2.0 * u * t * c + t * t * p2;   // precise: the same in every pass
             float3 tan = FurSafeNormalize(2.0 * u * (c - p0) + 2.0 * t * (p2 - c), FurSafeNormalize(p2 - p0, float3(0, 1, 0)));
             float3 V = FurSafeNormalize(_WorldSpaceCameraPos - pos, float3(0, 0, 1));
             float3 nSkin = FurUnpackNormal(s.v1.w);
@@ -126,6 +129,15 @@ Shader "MarchingCubes/CreatureFurStrands"
             float hairsPerPixel = MC_Footprint1(across) * 0.5 * _HairsPerLock;
             return smoothstep(0.35, 0.8, hairsPerPixel);
         }
+
+        // The lock's clip, every pass: t, across, seedF as BuildStrand made them (derivatives first, inside). One function
+        // for all four passes: the mask then compiles to the same DXBC in each (the ShadowCaster's former inline copy
+        // did not: FXC ordered its terms differently).
+        void FurLockClip(float t, float across, float seedF)
+        {
+            float solid = FurLockSolid(across);
+            clip(FurLockMask(across, t, seedF, solid) - 0.5);
+        }
         ENDHLSL
 
         Pass
@@ -159,7 +171,8 @@ Shader "MarchingCubes/CreatureFurStrands"
                 StrandVertex b = BuildStrand(vid);
                 Varyings o = (Varyings)0;
                 if (!b.valid) { o.positionCS = FurCullPosition(); return o; }
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS);
+                o.positionCS = pcs;
                 o.positionWS = b.posWS;
                 o.tangentWS = b.tangentWS;
                 o.normalWS = b.normalWS;
@@ -170,10 +183,9 @@ Shader "MarchingCubes/CreatureFurStrands"
 
             half4 Frag(Varyings i) : SV_Target
             {
-                float solid = FurLockSolid(i.misc.y);
                 float3 T = normalize(i.tangentWS);
-                float specVar = MC_NormalVariance(T);
-                clip(FurLockMask(i.misc.y, i.misc.x, i.misc.z, solid) - 0.5);
+                float specVar = MC_NormalVariance(T);   // derivatives before the clip
+                FurLockClip(i.misc.x, i.misc.y, i.misc.z);
                 float3 N = normalize(i.normalWS);
                 half3 rgb = FurShade(i.positionWS, T, N, i.albedo, (half)i.misc.x, GetNormalizedScreenSpaceUV(i.positionCS), specVar);
                 rgb = MixFog(rgb, (half)i.misc.w);
@@ -225,7 +237,77 @@ Shader "MarchingCubes/CreatureFurStrands"
 
             half4 ShadowFrag(Varyings i) : SV_Target
             {
-                clip(FurLockMask(i.misc.y, i.misc.x, i.misc.z, FurLockSolid(i.misc.y)) - 0.5);
+                FurLockClip(i.misc.x, i.misc.y, i.misc.z);
+                return 0;
+            }
+            ENDHLSL
+        }
+
+        // Depth priming (PC_Renderer): URP draws every opaque object into this prepass first (SSAO's depth + normals),
+        // then runs Forward with ZTest Equal. The same strand and the same lock clip as Forward.
+        Pass
+        {
+            Name "DepthNormals"
+            Tags { "LightMode" = "DepthNormals" }
+            ZWrite On
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex DepthNormalsVert
+            #pragma fragment DepthNormalsFrag
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #include "../../Shaders/DepthNormalsOut.hlsl"
+
+            struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; float3 misc : TEXCOORD1; };
+
+            Varyings DepthNormalsVert(uint vid : SV_VertexID)
+            {
+                StrandVertex b = BuildStrand(vid);
+                Varyings o = (Varyings)0;
+                if (!b.valid) { o.positionCS = FurCullPosition(); return o; }
+                precise float4 pcs = TransformWorldToHClip(b.posWS);
+                o.positionCS = pcs;
+                o.normalWS = b.normalWS;
+                o.misc = float3(b.t, b.across, b.seedF);
+                return o;
+            }
+
+            half4 DepthNormalsFrag(Varyings i) : SV_Target
+            {
+                FurLockClip(i.misc.x, i.misc.y, i.misc.z);
+                return MC_DepthNormalsOut(i.normalWS);
+            }
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "DepthOnly"
+            Tags { "LightMode" = "DepthOnly" }
+            ZWrite On
+            ColorMask R
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex DepthVert
+            #pragma fragment DepthFrag
+
+            struct Varyings { float4 positionCS : SV_POSITION; float3 misc : TEXCOORD0; };
+
+            Varyings DepthVert(uint vid : SV_VertexID)
+            {
+                StrandVertex b = BuildStrand(vid);
+                Varyings o = (Varyings)0;
+                if (!b.valid) { o.positionCS = FurCullPosition(); return o; }
+                precise float4 pcs = TransformWorldToHClip(b.posWS);
+                o.positionCS = pcs;
+                o.misc = float3(b.t, b.across, b.seedF);
+                return o;
+            }
+
+            half DepthFrag(Varyings i) : SV_Target
+            {
+                FurLockClip(i.misc.x, i.misc.y, i.misc.z);
                 return 0;
             }
             ENDHLSL

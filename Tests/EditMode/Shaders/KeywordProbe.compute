@@ -1,11 +1,11 @@
 // Task 9 probe: how does Unity 6 define keyword macros in a compute shader?
-//   bit0 defined(MC_PROBE_A)               multi_compile keyword: expected 1 only when enabled
+//   bit0 defined(MC_PROBE_A)               multi_compile_local keyword: expected 1 only when enabled
 //   bit1 defined(MC_PROBE_A_KEYWORD_DECLARED)   expected always 1
-//   bit2 defined(MC_PROBE_D)               dynamic_branch keyword: expected always 1 (a runtime bool)
+//   bit2 defined(MC_PROBE_D)               dynamic_branch_local keyword: expected always 1 (a runtime bool)
 //   bit3 MC_PROBE_D tested with if         follows EnableKeyword with ONE compiled variant
 #pragma kernel CSProbe
-#pragma multi_compile _ MC_PROBE_A
-#pragma dynamic_branch _ MC_PROBE_D
+#pragma multi_compile_local _ MC_PROBE_A
+#pragma dynamic_branch_local _ MC_PROBE_D
 
 RWStructuredBuffer<uint> _Out;
 

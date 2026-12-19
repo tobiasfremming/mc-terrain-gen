@@ -57,6 +57,37 @@ half3 CreatureHueShift(half3 c, half turns)
     return (half3)max(r, 0.0);
 }
 
+// = GetMainLight(shadowCoord, positionWS, half4(1, 1, 1, 1)) of URP 17.2 (RealtimeLights.hlsl, Shadows.hlsl
+// MainLightShadow), except that the realtime shadow is sampled only where its BEYOND_SHADOW_FAR test passes:
+// beyond it URP's SampleShadowmap returns 1.0, but only after the whole soft filter. Identical output.
+// Screen-space shadows (shadowCoord z = 0 would trip the test) keep URP's call.
+Light CreatureMainLight(float4 shadowCoord, float3 positionWS)
+{
+#if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
+    return GetMainLight(shadowCoord, positionWS, half4(1.0h, 1.0h, 1.0h, 1.0h));
+#else
+    Light light = GetMainLight();
+    half realtimeShadow = 1.0h;
+    [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
+        realtimeShadow = MainLightRealtimeShadow(shadowCoord);
+    #ifdef CALCULATE_BAKED_SHADOWS
+        half bakedShadow = BakedShadow(half4(1.0h, 1.0h, 1.0h, 1.0h), _MainLightOcclusionProbes, GetMainLightShadowParams());
+    #else
+        half bakedShadow = 1.0h;
+    #endif
+    #ifdef MAIN_LIGHT_CALCULATE_SHADOWS
+        half shadowFade = GetMainLightShadowFade(positionWS);
+    #else
+        half shadowFade = 1.0h;
+    #endif
+    light.shadowAttenuation = MixRealtimeAndBakedShadows(realtimeShadow, bakedShadow, shadowFade);
+    #if defined(_LIGHT_COOKIES)
+        light.color *= SampleMainLightCookie(positionWS);
+    #endif
+    return light;
+#endif
+}
+
 half3 CreatureShade(CreatureSurface s, CreatureLightParams p, float3 positionWS, float2 screenUV)
 {
 #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
@@ -64,7 +95,7 @@ half3 CreatureShade(CreatureSurface s, CreatureLightParams p, float3 positionWS,
 #else
     float4 shadowCoord = TransformWorldToShadowCoord(positionWS);
 #endif
-    Light light = GetMainLight(shadowCoord, positionWS, half4(1.0h, 1.0h, 1.0h, 1.0h));
+    Light light = CreatureMainLight(shadowCoord, positionWS);
     AmbientOcclusionFactor ao = GetScreenSpaceAmbientOcclusion(screenUV);
 
     float3 N = s.normalWS;

@@ -191,6 +191,9 @@ Shader "MarchingCubes/Rock"
     // Distance fade for pebbles and stones (all four passes): the rock's pivot distance to the camera against
     // _RockFadeEnd, fading over its last 15 %, as a screen-door (interleaved-gradient noise) clip. The same pixel
     // pattern in every pass, so the depth, normals and shadow of a fading rock go with its colour. 1 = whole.
+    // Every pass computes the fade per vertex (nointerpolation) with the same expression, so the clip is bit-identical
+    // across the passes: depth priming draws Forward with ZTest Equal against the DepthNormals prepass, and a pixel
+    // the prepass kept but Forward cut would be a hole (Tools~/ShaderParity).
     // _RockFadeEnd and _RockFadeEye are the cull distance and the viewer PlantScatter culls from (set per draw), so
     // the last dithered pixels vanish exactly as the scatter culls, whatever camera renders.
     float RockFadeAt(float3 pivotWS)
@@ -258,6 +261,7 @@ Shader "MarchingCubes/Rock"
                 float3 positionOS : TEXCOORD2;
                 nointerpolation float3 pivotWS : TEXCOORD3;
                 half   fogFactor  : TEXCOORD4;
+                nointerpolation float fade : TEXCOORD11;          // RockFadeAt per vertex, as the depth passes
                 // biome table colours at the pivot (constant per instance), from MC_BiomeTableColoursAt
                 nointerpolation float4 tabMixFlat  : TEXCOORD5;   // w = dominant biome's Biome.rockCover
                 nointerpolation float3 tabMixSteep : TEXCOORD6;
@@ -347,12 +351,16 @@ Shader "MarchingCubes/Rock"
                 Varyings o = (Varyings)0;
                 UNITY_SETUP_INSTANCE_ID(v);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
-                o.positionWS = TransformObjectToWorld(v.positionOS.xyz);
-                o.positionCS = TransformWorldToHClip(o.positionWS);
+                // precise: the same clip position bit for bit in every pass (depth priming)
+                precise float3 pws = TransformObjectToWorld(v.positionOS.xyz);
+                precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionWS = pws;
+                o.positionCS = pcs;
                 o.normalWS = TransformObjectToWorldNormal(v.normalOS);
                 o.positionOS = v.positionOS.xyz;
                 float4x4 m = GetObjectToWorldMatrix();
                 o.pivotWS = m._m03_m13_m23;
+                o.fade = RockFadeAt(GetObjectToWorldMatrix()._m03_m13_m23);
                 o.fogFactor = ComputeFogFactor(o.positionCS.z);
 
                 // biome weights once per vertex, table colours only (no style loop)
@@ -371,7 +379,7 @@ Shader "MarchingCubes/Rock"
 
             half4 Frag(Varyings i) : SV_Target
             {
-                RockFadeClip(RockFadeAt(i.pivotWS), i.positionCS.xy);
+                RockFadeClip(i.fade, i.positionCS.xy);
                 float3 n = normalize(i.normalWS);
                 float3 pivot = i.pivotWS;
                 float3 pOS = i.positionOS;
@@ -500,7 +508,15 @@ Shader "MarchingCubes/Rock"
 
                 // --- lighting: the terrain's model (main light + shadows + SH with the warm shadow pull) ---
                 float4 shadowCoord = TransformWorldToShadowCoord(i.positionWS);
+            #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
                 Light mainLight = GetMainLight(shadowCoord);
+            #else
+                // URP returns 1.0 beyond the shadow distance only after the soft filter (BEYOND_SHADOW_FAR,
+                // same coord): test first, identical output (as SandTerrain.shader)
+                Light mainLight = GetMainLight();
+                [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
+                    mainLight.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
+            #endif
                 mainLight.color *= MC_CaveSun(_CaveV);   // caves: dark underground (CaveLight.hlsl)
                 half ndotl = saturate(dot(n, mainLight.direction));
                 ndotl = ndotl * 0.85h + 0.15h * sqrt(ndotl);
@@ -612,7 +628,9 @@ Shader "MarchingCubes/Rock"
             {
                 Varyings o;
                 UNITY_SETUP_INSTANCE_ID(v);
-                o.positionCS = TransformObjectToHClip(v.positionOS.xyz);
+                precise float3 pws = TransformObjectToWorld(v.positionOS.xyz);
+                precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 o.fade = RockFadeAt(GetObjectToWorldMatrix()._m03_m13_m23);
                 return o;
             }
@@ -650,7 +668,9 @@ Shader "MarchingCubes/Rock"
             {
                 Varyings o;
                 UNITY_SETUP_INSTANCE_ID(v);
-                o.positionCS = TransformObjectToHClip(v.positionOS.xyz);
+                precise float3 pws = TransformObjectToWorld(v.positionOS.xyz);
+                precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 o.normalWS = TransformObjectToWorldNormal(v.normalOS);
                 o.fade = RockFadeAt(GetObjectToWorldMatrix()._m03_m13_m23);
                 return o;

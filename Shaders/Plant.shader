@@ -97,8 +97,10 @@ Shader "MarchingCubes/Plant"
                 Varyings o;
                 UNITY_SETUP_INSTANCE_ID(input);
                 UNITY_TRANSFER_INSTANCE_ID(input, o);
-                float3 posWS = TransformObjectToWorld(input.positionOS);
-                o.positionCS = TransformWorldToHClip(posWS);
+                // precise: the same clip position bit for bit in every pass (depth priming, Tools~/ShaderParity)
+                precise float3 posWS = TransformObjectToWorld(input.positionOS);
+                precise float4 pcs = TransformWorldToHClip(posWS);
+                o.positionCS = pcs;
                 o.normalWS = TransformObjectToWorldNormal(input.normalOS);
                 o.color = input.color;
                 o.fog = ComputeFogFactor(o.positionCS.z);
@@ -230,7 +232,9 @@ Shader "MarchingCubes/Plant"
             {
                 Varyings o;
                 UNITY_SETUP_INSTANCE_ID(input);
-                o.positionCS = TransformObjectToHClip(input.positionOS);
+                precise float3 pws = TransformObjectToWorld(input.positionOS);
+                precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 return o;
             }
 
@@ -273,7 +277,9 @@ Shader "MarchingCubes/Plant"
             {
                 Varyings o;
                 UNITY_SETUP_INSTANCE_ID(input);
-                o.positionCS = TransformObjectToHClip(input.positionOS);
+                precise float3 pws = TransformObjectToWorld(input.positionOS);
+                precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 o.normalWS = TransformObjectToWorldNormal(input.normalOS);
                 return o;
             }

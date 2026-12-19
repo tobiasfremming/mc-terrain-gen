@@ -322,6 +322,7 @@ public sealed class CreatureWorld : MonoBehaviour
     {
         RebindIfStale();
         TickAll(Time.deltaTime);
+        wakes.Frame(Time.deltaTime, sims);   // ripples where bodies touch field water (CreatureWakes)
         // digging creatures' terrain edits, a budget a frame, into the terrain's runtime density edits
         CreatureKit.CreatureDigging.Frame++;
         if (CreatureKit.CreatureDigging.Pending > 0) CreatureKit.CreatureDigging.Drain(carver, Mathf.Max(0, maxCarvesPerFrame));
@@ -339,6 +340,7 @@ public sealed class CreatureWorld : MonoBehaviour
         }
     }
     readonly TerrainCarver carver = new TerrainCarver();
+    readonly CreatureWakes wakes = new CreatureWakes();
 
     internal void TickAll(float dt)
     {

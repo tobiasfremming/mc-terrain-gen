@@ -193,53 +193,15 @@ Shader "MarchingCubes/Water"
             }
         #endif
 
-            // WaterRipples globals (WaterRipples.cs): 32 world-anchored sources, positions relative to
-            // _WaterRippleOrigin; each an analytic travelling wave train (Fly's RippleGradient, in metres).
-            #define MC_WATER_RIPPLES 32
-            float4 _WaterRipples[MC_WATER_RIPPLES];      // xyz = source - origin, w = birth time
-            float  _WaterRippleGain[MC_WATER_RIPPLES];   // 0 = empty or expired
-            float  _WaterRippleNow;
-            float4 _WaterRippleOrigin;
-            float4 _WaterRippleWave;    // x wavelength, y speed, z reach, w core
-            float4 _WaterRippleShape;   // x life, y height, z normal strength, w 1 = alive
-            float4 _WaterRippleShort;   // x wavelength scale, y speed scale, z amplitude scale
+            // WaterRipples globals and trains (WaterRipples.hlsl, shared with the water field's surface): 32
+            // world-anchored sources, each an analytic travelling wave train (Fly's RippleGradient, in metres).
+            #include "WaterRipples.hlsl"
 
-            // Slope (dh/dr) of one train: A k cos(k (r - front)), faded in behind its front.
-            float RippleTrainSlope(float r, float age, float lambda, float speed, float amp)
-            {
-                float k = 6.2831853 / lambda;
-                float front = age * speed;
-                float lead = saturate((front - r) / lambda);
-                return amp * lead * k * cos(k * (r - front));
-            }
-
-            // The summed ripple gradient (in the surface plane) bends N. rel = pixel - origin.
+            // The summed ripple gradient (in the surface plane) bends N.
             float3 ApplyRipples(float3 N, float3 nGeo, float3 posWS, float keep)
             {
                 if (_WaterRippleShape.w <= 0.0 || keep <= 0.0) return N;
-                float3 rel = posWS - _WaterRippleOrigin.xyz;
-                float lambda = max(_WaterRippleWave.x, 0.01);
-                float speed = _WaterRippleWave.y;
-                float reachR = max(_WaterRippleWave.z, 0.01);
-                float coreR = max(_WaterRippleWave.w, 0.001);
-                float lifeT = max(_WaterRippleShape.x, 0.01);
-                float3 grad = 0.0;
-                [loop] for (int i = 0; i < MC_WATER_RIPPLES; i++)
-                {
-                    float gain = _WaterRippleGain[i];
-                    if (gain <= 0.0) continue;
-                    float age = _WaterRippleNow - _WaterRipples[i].w;
-                    if (age < 0.0 || age > lifeT) continue;
-                    float3 d = rel - _WaterRipples[i].xyz;
-                    d -= nGeo * dot(d, nGeo);                  // in the surface plane
-                    float r = length(d);
-                    if (r >= reachR) continue;
-                    float reach = 1.0 - r / reachR;
-                    float env = gain * _WaterRippleShape.y * smoothstep(0.0, coreR, r) * reach * reach * (1.0 - age / lifeT);
-                    float slope = RippleTrainSlope(r, age, lambda, speed, env)
-                                + RippleTrainSlope(r, age, lambda * _WaterRippleShort.x, speed * _WaterRippleShort.y, env * _WaterRippleShort.z);
-                    grad += slope * (d / max(r, 1e-4));
-                }
+                float3 grad = WaterRippleGrad(posWS, nGeo);
                 return normalize(N - grad * (_WaterRippleShape.z * keep));
             }
 

@@ -38,10 +38,11 @@
 //   underwater  WaterCausticTerm also takes the field water over the pixel's own column (open-sky layers only: no sun
 //               underground), the same response and pattern as a registered body
 //   reflected   WaterReflectedCaustics: light bouncing off the water surface onto rock ABOVE or BESIDE it (overhangs,
-//               cave ceilings, walls and banks). The water is looked for in the pixel's own column and the columns in
-//               front of its face (along the horizontal normal, 0.5 / 1.5 / 3 m); gated by depth (none under 0.3 m, full
-//               from 0.8 m), facing (none on faces pointing up), height above the surface and horizontal distance
-//               (WaterFieldReflectGate, mirrored in WaterFieldWetness.ReflectGate). Lit by the sun (its incidence, and
+//               cave ceilings, walls and banks). The water is the nearest deep-enough column within MC_REFLECT_NEAR_END m
+//               (_WaterFieldNear, one fetch: a dry pixel stops there); gated by depth (none under 0.05 m, full from
+//               0.3 m), facing (none on faces pointing up, none on faces turned away from the water), height above the
+//               surface and the TRUE horizontal distance to the column (WaterFieldReflectGate, mirrored in
+//               WaterFieldWetness.ReflectGate). Lit by the sun (its incidence, and
 //               the shadow at the water) on Sky layers, by the point lights (the lantern) on cave layers. ADDED light:
 //               callers add albedo * it to the lit colour.
 #ifndef MC_WATER_CAUSTICS_INCLUDED
@@ -68,6 +69,8 @@ TEXTURE2D(_WaterFieldSurf);   // RGBAHalf: each layer's water surface relative t
 TEXTURE2D(_WaterFieldFlow);   // RGBAHalf: (Sky ? 1 : -1) * (1 + speed m/s); 0 = no layer
 float4 _WaterFieldCaustics;   // x reflected strength, y height fade (m), z distance fade (m), w pattern scale
 float4 _WaterFieldCaustics2;  // x fast-water frame, y underwater strength on field water, zw reflected depth gate (min, full) m (0 = 0.3 / 0.8)
+TEXTURE2D(_WaterFieldNear);   // RGHalf: the offset in cells (x, z) from this column to the nearest column with deep-enough water (any layer) within MC_REFLECT_NEAR_END m; x over 1e3 = none (WaterFieldWet.compute CSNearCol)
+float4 _WaterFieldNearInfo;   // x cell size (m), y cells per side, z 1 when _WaterFieldNear is bound, w 1 / cells per side
 float4 _WaterFieldCaustics3;  // x underwater fade-in depth from the waterline (m; 0 = 0.45), y underwater strength in CAVE water (lit by the lamps; 0 = off), z 1 when the window has any cave (non-sky) water layer
 TEXTURE2D_ARRAY(_WaterCausticTex);
 SAMPLER(sampler_WaterCausticTex);
@@ -149,6 +152,11 @@ float3 WaterCausticPattern(float2 pm, float depth, float lod1, float chroma)
 // A pixel more than this under its column's floor belongs to another cavity (a cave floor under a lake's column);
 // within it, a wall or cliff face seen from the water (its column's floor is the rock over it) still gets the pattern.
 #define MC_FIELD_CAUSTIC_WALL 4.0
+// ...unless the column has another layer floored more than MC_FIELD_CAUSTIC_LOWER m under that one and the pixel is
+// over MC_FIELD_CAUSTIC_UNDER m under the floor: then it is in the lower cavity (a cave under a lake), not in the water
+// (WaterFieldWetness.UnderwaterReaches mirrors the channel test)
+#define MC_FIELD_CAUSTIC_LOWER 0.5
+#define MC_FIELD_CAUSTIC_UNDER 1.0
 float WaterFieldDepthResponse(float depth, float ramp, float bodyFade)
 {
     float fade = _WaterFieldCaustics3.w > 0.0 ? _WaterFieldCaustics3.w : bodyFade;
@@ -169,7 +177,11 @@ float WaterFieldUnderwater(float3 posWS, float depthFade, out float depth)
     float4 fv = SAMPLE_TEXTURE2D_LOD(_WaterFieldFlow, sampler_PointClamp, uv, 0);
     float py = posWS.y - _WaterFieldWetRect.w;
     float4 d = sf - py;
-    float4 ok = step(1e-4, d) * step(fl - MC_FIELD_CAUSTIC_WALL, py) * step(1e-4, fv);
+    // a pixel over MC_FIELD_CAUSTIC_UNDER m under a layer's floor, in a column with another layer floored under that one,
+    // is in the lower cavity (or the rock between), never in the upper water: a cave passage under a lake stays dark
+    float minFl = min(min(fl.x, fl.y), min(fl.z, fl.w));
+    float4 cut = step(minFl, fl - MC_FIELD_CAUSTIC_LOWER) * step(py, fl - MC_FIELD_CAUSTIC_UNDER);
+    float4 ok = step(1e-4, d) * step(fl - MC_FIELD_CAUSTIC_WALL, py) * step(1e-4, fv) * (1.0 - cut);
     float4 dd = lerp(float4(1e5, 1e5, 1e5, 1e5), d, ok);
     depth = min(min(dd.x, dd.y), min(dd.z, dd.w));
     if (depth >= 1e4) { depth = 0.0; return 0.0; }
@@ -241,7 +253,7 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
     if (lod1 > 7.0) return 0.0;   // a texel is far below a pixel: the mean
 
     float3 pattern = WaterCausticPattern(pm, bestDepth, lod1, chroma);
-    float facing = 0.35 + 0.65 * saturate(dot(n, upB));
+    float facing = 0.5 + 0.5 * saturate(dot(n, upB));   // walls get half a floor's
     return pattern * (MC_CAUSTIC_CONTRAST * best * sun * facing * _WaterCausticParams.z);
 }
 
@@ -249,9 +261,12 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
 // the water surface and `dist` m horizontally from the water column, its normal's y `ny`. Mirrored on the CPU by
 // WaterFieldWetness.ReflectGate (keep the two identical): none under _WaterFieldCaustics2.z (0.05 m) of water, full from .w (0.3 m); none on faces
 // pointing straight up (ny over 0.97: flat shores stay plain), full from 0.5 down (slopes, walls, overhangs, ceilings);
-// gone `heightFade` m above the surface; e-folding over `distFade` m horizontally.
+// gone `heightFade` m above the surface; e-folding over `distFade` m horizontally, tapered to 0 from
+// MC_REFLECT_NEAR_TAPER to MC_REFLECT_NEAR_END m (the near texture's reach: no hard cut where it ends).
 #define MC_REFLECT_FACING_FULL 0.5
 #define MC_REFLECT_FACING_NONE 0.97
+#define MC_REFLECT_NEAR_TAPER 7.25
+#define MC_REFLECT_NEAR_END 8.5
 float WaterFieldReflectGate(float depth, float h, float dist, float ny, float heightFade, float distFade)
 {
     if (h <= 0.0) return 0.0;
@@ -259,7 +274,7 @@ float WaterFieldReflectGate(float depth, float h, float dist, float ny, float he
     float deep = smoothstep(dg.x, max(dg.y, dg.x + 1e-3), depth);
     float facing = 1.0 - smoothstep(MC_REFLECT_FACING_FULL, MC_REFLECT_FACING_NONE, ny);
     float height = 1.0 - smoothstep(0.0, max(heightFade, 0.01), h);
-    float graze = exp(-dist / max(distFade, 0.01));
+    float graze = exp(-dist / max(distFade, 0.01)) * (1.0 - smoothstep(MC_REFLECT_NEAR_TAPER, MC_REFLECT_NEAR_END, dist));
     return deep * facing * height * graze;
 }
 
@@ -290,10 +305,12 @@ half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
             float2 dg0 = _WaterFieldCaustics2.w > 0.0 ? _WaterFieldCaustics2.zw : float2(0.3, 0.8);
             float ramp = _WaterFieldCaustics3.x > 0.0 ? _WaterFieldCaustics3.x : 0.45;
             float depthFade = max(_WaterCausticParams.w, 1e-3);
+            float minFl0 = min(min(fl0.x, fl0.y), min(fl0.z, fl0.w));   // a lower cavity in the column (WaterFieldUnderwater)
             [unroll] for (int c = 0; c < 4; c++)
             {
                 float d = sf0[c] - py;   // under the surface
                 if (fv0[c] >= 0.0 || d <= 1e-4 || py < fl0[c] - MC_FIELD_CAUSTIC_WALL) continue;
+                if (minFl0 <= fl0[c] - MC_FIELD_CAUSTIC_LOWER && py <= fl0[c] - MC_FIELD_CAUSTIC_UNDER) continue;
                 float g = smoothstep(dg0.x, max(dg0.y, dg0.x + 1e-3), sf0[c] - fl0[c])   // the column's depth, as the reflected gate
                         * WaterFieldDepthResponse(d, ramp, depthFade);
                 if (g > uwBest) { uwBest = g; uwS = sf0[c]; uwUV = uv0; uwCh = c; }
@@ -301,22 +318,30 @@ half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
         }
     }
     bool underwater = uwBest > 0.001;
-    if (!underwater && (n.y >= MC_REFLECT_FACING_NONE || _WaterFieldCaustics.x <= 0.0)) return 0.0;   // faces pointing up catch none (the gate's facing term is 0 there)
-    float lenH = length(n.xz);
-    float2 dir = lenH > 0.15 ? n.xz / lenH : float2(0.0, 0.0);
-    int steps = underwater ? 0 : (lenH > 0.15 ? 5 : 1);   // a face pointing down: only its own column
+    if (!underwater && (n.y >= MC_REFLECT_FACING_NONE || _WaterFieldCaustics.x <= 0.0 || _WaterFieldNearInfo.z < 0.5)) return 0.0;   // faces pointing up catch none (the gate's facing term is 0 there)
 
     float best = 0.0, bestS = 0.0, bestH = 0.0;
     float2 bestXZ = 0.0, bestUV = 0.0;
     int bestCh = 0;
-    [loop] for (int k = 0; k < steps; k++)
+    if (underwater) { best = uwBest; bestS = uwS; bestH = py - uwS; bestXZ = posWS.xz; bestUV = uwUV; bestCh = uwCh; }
+    else
     {
-        // the water is searched along the face's normal out to 7 m (a wall or bank that far from the water still catches
-        // the light; Reach's e-fold does the fading, not the probe's end)
-        float dk = k == 0 ? 0.0 : (k == 1 ? 0.75 : (k == 2 ? 2.0 : (k == 3 ? 4.0 : 7.0)));
-        float2 xz = posWS.xz + dir * dk;
-        float2 uv = (xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
-        if (any(uv <= 0.0) || any(uv >= 1.0)) continue;
+        // the nearest column with deep-enough water within MC_REFLECT_NEAR_END m (any direction, any layer): ONE fetch,
+        // and a pixel with none in reach (most dry terrain) stops here
+        float2 uvP = (posWS.xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
+        if (any(uvP <= 0.0) || any(uvP >= 1.0)) return 0.0;
+        float2 off = SAMPLE_TEXTURE2D_LOD(_WaterFieldNear, sampler_PointClamp, uvP, 0).xy;
+        if (off.x > 1e3) return 0.0;
+        float cell = _WaterFieldNearInfo.x, nCells = _WaterFieldNearInfo.y, invN = _WaterFieldNearInfo.w;
+        float2 colW = floor(uvP * nCells) + off;   // the water's column
+        float2 uv = (colW + 0.5) * invN;
+        float2 xz = _WaterFieldWetRect.xy + (colW + 0.5) * cell;
+        float2 to = xz - posWS.xz;
+        float dist = length(max(abs(to) - 0.5 * cell, 0.0));   // the true horizontal distance to the column (no probe bands)
+        // a face turned away from the water sees none of it (faces pointing down, and the water's own column: all)
+        float lenH = length(n.xz);
+        float tl = length(to);
+        float aim = (lenH > 0.15 && dist > 0.0) ? smoothstep(-0.25, 0.5, dot(to, n.xz) / max(tl * lenH, 1e-4)) : 1.0;
         float4 fl = SAMPLE_TEXTURE2D_LOD(_WaterFieldFloor, sampler_PointClamp, uv, 0);
         float4 sf = SAMPLE_TEXTURE2D_LOD(_WaterFieldSurf, sampler_PointClamp, uv, 0);
         [unroll] for (int c = 0; c < 4; c++)
@@ -326,11 +351,12 @@ half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
             float4 above = lerp(float4(6e4, 6e4, 6e4, 6e4), fl, step(s + 0.05, fl));
             float nextFloor = min(min(above.x, above.y), min(above.z, above.w));
             if (py > nextFloor) continue;
-            float g = WaterFieldReflectGate(s - fl[c], py - s, dk, n.y, _WaterFieldCaustics.y, _WaterFieldCaustics.z);
-            if (g > best) { best = g; bestS = s; bestH = py - s; bestXZ = xz; bestUV = uv; bestCh = c; }
+            float g = WaterFieldReflectGate(s - fl[c], py - s, dist, n.y, _WaterFieldCaustics.y, _WaterFieldCaustics.z);
+            if (g > best) { best = g; bestS = s; bestH = py - s; bestCh = c; }
         }
+        best *= aim;
+        bestXZ = xz; bestUV = uv;
     }
-    if (underwater) { best = uwBest; bestS = uwS; bestH = py - uwS; bestXZ = posWS.xz; bestUV = uwUV; bestCh = uwCh; }
     if (best <= 0.001) return 0.0;
 
     float4 fvAll = SAMPLE_TEXTURE2D_LOD(_WaterFieldFlow, sampler_PointClamp, bestUV, 0);

@@ -13,6 +13,11 @@ using UnityEngine;
 // reads them for the underwater caustics on field water and the caustics the water reflects onto rock above and beside
 // it (WaterReflectedCaustics). PublishCaustics (every frame, from WaterField.Tick) sets their tunables and, with no
 // WaterSystem in the scene, the caustic flipbook and the shore/caustic parameters WaterSystem would publish.
+//
+// Water nearby (2026-12-19): two more passes (CSNearRow, CSNearCol) write _WaterFieldNear, per column the offset in cells
+// to the nearest column with deep-enough water within NearEnd m (an exact Euclidean nearest, in two separable passes).
+// WaterReflectedCaustics fetches it once: dry terrain stops there, and the gate gets the true distance to the water (no
+// contour bands at probe distances).
 public sealed class WaterFieldWetness : IDisposable
 {
     public const float WetDepth = 0.01f;
@@ -26,6 +31,8 @@ public sealed class WaterFieldWetness : IDisposable
     static readonly int CausticsId = Shader.PropertyToID("_WaterFieldCaustics");
     static readonly int Caustics2Id = Shader.PropertyToID("_WaterFieldCaustics2");
     static readonly int Caustics3Id = Shader.PropertyToID("_WaterFieldCaustics3");
+    static readonly int NearId = Shader.PropertyToID("_WaterFieldNear");
+    static readonly int NearInfoId = Shader.PropertyToID("_WaterFieldNearInfo");
     static readonly int CausticTexId = Shader.PropertyToID("_WaterCausticTex");
     static readonly int CausticInfoId = Shader.PropertyToID("_WaterCausticInfo");
     static readonly int CausticInfo2Id = Shader.PropertyToID("_WaterCausticInfo2");
@@ -37,17 +44,27 @@ public sealed class WaterFieldWetness : IDisposable
     // straight up (normal y over 0.97: flat shores stay plain), full from y 0.5 down (MC_REFLECT_FACING_*: slopes catch some).
     public const float DeepMin = 0.05f, DeepFull = 0.3f, UnderwaterRamp = 0.15f, CaveUnderwaterStrength = 0.5f;   // defaults; published each frame (WaterField), the shader falls back to 0.3 / 0.8 / 0.45 when unset
     public const float FacingFull = 0.5f, FacingNone = 0.97f;
+    // The near texture's reach and the gate's taper to it (MC_REFLECT_NEAR_TAPER / _END): the distance weight goes to 0
+    // from NearTaper to NearEnd m, so the reach ends without a hard cut.
+    public const float NearTaper = 7.25f, NearEnd = 8.5f;
+    public const float NearNone = 1e4f;   // the near texture's "no deep water in reach" (x)
+    const int NearMaxCells = 40;
+    // The near passes' radius in cells: every column within NearEnd m (to its nearest edge) of the pixel's column.
+    public static int NearRadiusCells(float cell) => Mathf.Clamp(Mathf.CeilToInt(NearEnd / Mathf.Max(cell, 1e-3f) + 0.5f), 1, NearMaxCells);
     // The field water's underwater caustics with depth (mirror of WaterFieldDepthResponse): full from the ramp down to
     // UnderwaterFullDepth (MC_FIELD_CAUSTIC_FULL), then e-folding over UnderwaterDepthFade (_WaterFieldCaustics3.w).
     public const float UnderwaterFullDepth = 2.5f, UnderwaterDepthFade = 6f;
     // A pixel more than this under its column's floor is in another cavity (MC_FIELD_CAUSTIC_WALL); within it, an underwater wall.
     public const float UnderwaterWallReach = 4f;
+    // ...unless the column has a layer floored over UnderwaterLowerGap m under this one and the pixel is over
+    // UnderwaterBelowFloor m under this floor: it is in that lower cavity (MC_FIELD_CAUSTIC_LOWER / _UNDER).
+    public const float UnderwaterLowerGap = 0.5f, UnderwaterBelowFloor = 1f;
     static readonly float[] BakedDepths = WaterCausticsBake.Settings.Default.depths;   // the flipbook's layout (no per-frame allocation)
     static readonly int WaterCountId = Shader.PropertyToID("_WaterCount");
 
     readonly ComputeShader _cs;
-    readonly int _k;
-    RenderTexture _a, _b, _floor, _surf, _flow;
+    readonly int _k, _kRow, _kCol;
+    RenderTexture _a, _b, _floor, _surf, _flow, _row, _near;
     bool _flip;
     int _n;
 
@@ -55,6 +72,7 @@ public sealed class WaterFieldWetness : IDisposable
     public RenderTexture Floor => _floor;
     public RenderTexture Surf => _surf;
     public RenderTexture Flow => _flow;
+    public RenderTexture Near => _near;
 
     // Smoothstep as HLSL's.
     static float Smooth(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3f - 2f * t); }
@@ -69,8 +87,75 @@ public sealed class WaterFieldWetness : IDisposable
         float deep = Smooth(deepMin, deepFull, depth);
         float facing = 1f - Smooth(FacingFull, FacingNone, ny);
         float height = 1f - Smooth(0f, Mathf.Max(heightFade, 0.01f), h);
-        float graze = Mathf.Exp(-dist / Mathf.Max(distFade, 0.01f));
+        float graze = Mathf.Exp(-dist / Mathf.Max(distFade, 0.01f)) * (1f - Smooth(NearTaper, NearEnd, dist));
         return deep * facing * height * graze;
+    }
+
+    // Whether a pixel `py` (relative to the window's origin y) can be in a layer's water by height: at most
+    // UnderwaterWallReach under its floor `floorC`, and not in a lower cavity of the column (`minFloor` the column's lowest
+    // layer floor, 6e4 = none). CPU mirror of the channel test in WaterFieldUnderwater / WaterReflectedCaustics.
+    public static bool UnderwaterReaches(float py, float floorC, float minFloor)
+        => py >= floorC - UnderwaterWallReach && !(minFloor <= floorC - UnderwaterLowerGap && py <= floorC - UnderwaterBelowFloor);
+
+    // CPU mirror of CSNearRow + CSNearCol: per column (row-major, j * n + i) the offset in cells to the nearest column
+    // with a layer of surface - floor >= deepMin within `radius` cells, (NearNone, NearNone) where none. `surf` / `floor`
+    // as the textures (channel = layer).
+    public static Vector2[] NearestDeepReference(Color[] surf, Color[] floor, int n, int radius, float deepMin)
+    {
+        var deep = new bool[n * n];
+        for (int q = 0; q < n * n; q++)
+            for (int c = 0; c < 4; c++)
+                if (surf[q][c] - floor[q][c] >= deepMin) { deep[q] = true; break; }
+        var row = new float[n * n];
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++)
+            {
+                float best = NearNone;
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    int x = i + dx;
+                    if (x < 0 || x >= n) continue;
+                    if (Mathf.Abs(dx) < Mathf.Abs(best) && deep[j * n + x]) best = dx;
+                }
+                row[j * n + i] = best;
+            }
+        var near = new Vector2[n * n];
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++)
+            {
+                var best = new Vector2(NearNone, NearNone);
+                float bestD2 = radius * radius + 0.5f;
+                for (int dz = -radius; dz <= radius; dz++)
+                {
+                    int z = j + dz;
+                    if (z < 0 || z >= n) continue;
+                    float dx = row[z * n + i];
+                    if (dx > 1e3f) continue;
+                    float d2 = dx * dx + dz * dz;
+                    if (d2 < bestD2) { bestD2 = d2; best = new Vector2(dx, dz); }
+                }
+                near[j * n + i] = best;
+            }
+        return near;
+    }
+
+    // 0..1: how much of the water a face sees by its horizontal direction (mirror of the shader's `aim`): `toWater` from
+    // the pixel to the water column's centre (xz), `normalXZ` the face normal's xz, `dist` the distance to the column.
+    // Faces pointing (nearly) down and pixels over the water's own column: all; a face turned away from the water: none.
+    public static float AimAtWater(Vector2 toWater, Vector2 normalXZ, float dist)
+    {
+        float lenH = normalXZ.magnitude;
+        if (lenH <= 0.15f || dist <= 0f) return 1f;
+        return Smooth(-0.25f, 0.5f, Vector2.Dot(toWater, normalXZ) / Mathf.Max(toWater.magnitude * lenH, 1e-4f));
+    }
+
+    // The reflected caustics' true horizontal distance (m) from a point `p` (xz, relative to the window's origin) to
+    // column (ci, cj)'s square (mirror of the shader's `dist`).
+    public static float DistanceToColumn(Vector2 p, int ci, int cj, float cell)
+    {
+        float dx = Mathf.Max(Mathf.Abs((ci + 0.5f) * cell - p.x) - 0.5f * cell, 0f);
+        float dz = Mathf.Max(Mathf.Abs((cj + 0.5f) * cell - p.y) - 0.5f * cell, 0f);
+        return Mathf.Sqrt(dx * dx + dz * dz);
     }
 
     // 0..1: the weight of the lamp-lit caustics under CAVE water (mirror of the underwater gate in WaterReflectedCaustics):
@@ -92,6 +177,8 @@ public sealed class WaterFieldWetness : IDisposable
     {
         _cs = cs;
         _k = cs.FindKernel("CSWet");
+        _kRow = cs.FindKernel("CSNearRow");
+        _kCol = cs.FindKernel("CSNearCol");
     }
 
     static RenderTexture Make(int n, RenderTextureFormat f)
@@ -119,6 +206,10 @@ public sealed class WaterFieldWetness : IDisposable
             _surf.filterMode = FilterMode.Point;
             _flow = Make(n, RenderTextureFormat.ARGBHalf);
             _flow.filterMode = FilterMode.Point;
+            _row = Make(n, RenderTextureFormat.RFloat);
+            _row.filterMode = FilterMode.Point;
+            _near = Make(n, RenderTextureFormat.RGHalf);
+            _near.filterMode = FilterMode.Point;
             _n = n; _flip = false;
             Clear(_a); Clear(_b);
         }
@@ -139,11 +230,26 @@ public sealed class WaterFieldWetness : IDisposable
         _cs.SetFloat("_Decay", Mathf.Max(0f, dt) / DrySeconds);
         _cs.SetFloat("_OriginY", g.Origin.y);
         _cs.Dispatch(_k, (n + 7) / 8, (n + 7) / 8, 1);
+
+        // water nearby: the reflected gate's depth minimum (published by PublishCaustics; the shader's 0.3 when unset)
+        var c2 = Shader.GetGlobalVector(Caustics2Id);
+        int radius = NearRadiusCells(g.Cell);
+        _cs.SetInt("_NearR", radius);
+        _cs.SetFloat("_DeepMin", c2.w > 0f ? c2.z : 0.3f);
+        _cs.SetTexture(_kRow, "_SurfIn", _surf);
+        _cs.SetTexture(_kRow, "_FloorIn", _floor);
+        _cs.SetTexture(_kRow, "_RowOut", _row);
+        _cs.Dispatch(_kRow, (n + 7) / 8, (n + 7) / 8, 1);
+        _cs.SetTexture(_kCol, "_RowIn", _row);
+        _cs.SetTexture(_kCol, "_NearOut", _near);
+        _cs.Dispatch(_kCol, (n + 7) / 8, (n + 7) / 8, 1);
         _flip = !_flip;
         Shader.SetGlobalTexture(WetId, next);
         Shader.SetGlobalTexture(FloorId, _floor);
         Shader.SetGlobalTexture(SurfId, _surf);
         Shader.SetGlobalTexture(FlowId, _flow);
+        Shader.SetGlobalTexture(NearId, _near);
+        Shader.SetGlobalVector(NearInfoId, new Vector4(g.Cell, n, 1f, 1f / n));
         Shader.SetGlobalVector(RectId, new Vector4(g.Origin.x, g.Origin.z, n * g.Cell, g.Origin.y));
     }
 
@@ -161,6 +267,8 @@ public sealed class WaterFieldWetness : IDisposable
     public Color[] ReadSurfNow() => Read(_surf, TextureFormat.RGBAFloat).GetPixels();
     public Color[] ReadFloorNow() => Read(_floor, TextureFormat.RGBAFloat).GetPixels();
     public Color[] ReadFlowNow() => Read(_flow, TextureFormat.RGBAHalf).GetPixels();
+    // Tests: the near texture (r, g = the offset in cells to the nearest deep column; r = NearNone where none).
+    public Color[] ReadNearNow() => Read(_near, TextureFormat.RGBAFloat).GetPixels();
 
     // The caustics' globals, every frame (WaterField.Tick). `strength` the reflected caustics' (0 = off), `heightFade` m
     // above the water by which they are gone, `distFade` m (e-folding) horizontally from the water, `scale` the pattern's
@@ -214,8 +322,8 @@ public sealed class WaterFieldWetness : IDisposable
 
     void ReleaseTextures()
     {
-        foreach (var rt in new[] { _a, _b, _floor, _surf, _flow }) if (rt != null) { rt.Release(); UnityEngine.Object.DestroyImmediate(rt); }
-        _a = _b = _floor = _surf = _flow = null;
+        foreach (var rt in new[] { _a, _b, _floor, _surf, _flow, _row, _near }) if (rt != null) { rt.Release(); UnityEngine.Object.DestroyImmediate(rt); }
+        _a = _b = _floor = _surf = _flow = _row = _near = null;
     }
 
     public void Dispose()
@@ -224,5 +332,6 @@ public sealed class WaterFieldWetness : IDisposable
         Shader.SetGlobalVector(RectId, Vector4.zero);   // the terrain shader's branch off
         Shader.SetGlobalVector(CausticsId, Vector4.zero);
         Shader.SetGlobalVector(Caustics2Id, Vector4.zero);
+        Shader.SetGlobalVector(NearInfoId, Vector4.zero);
     }
 }

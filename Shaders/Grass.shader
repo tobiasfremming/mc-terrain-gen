@@ -144,7 +144,10 @@ Shader "MarchingCubes/Grass"
             float3 tangent = up * (height * (1.0 - 1.05 * k2 * t * t)) + k * (2.0 * height * t);
             float3 faceN = normalize(cross(tangent, sideDir));
 
-            float3 posWS = b.pos + curve;
+            // precise (depth priming): every pass must rebuild the blade bit for bit, or the Forward pass' ZTest Equal
+            // against the DepthNormals prepass speckles. Without it FXC reassociated the tangent (1.05 k2 t t), which
+            // feeds faceN -> widen -> the position, differently per pass (Tools~/ShaderParity).
+            precise float3 posWS = b.pos + curve;
             float3 V = normalize(_WorldSpaceCameraPos - posWS);
 
             // Edge-on blades thin to nothing; widen them as the view grazes the
@@ -209,7 +212,7 @@ Shader "MarchingCubes/Grass"
                 BladeVertex b = BuildBlade(vid, iid);
                 Varyings o;
                 o.positionWS = b.posWS;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.normalWS = b.normalWS;
                 half farFlat = b.far * _FarFlatten;
                 o.color = half4(lerp(b.albedo, b.meanAlbedo, farFlat), b.t);
@@ -228,7 +231,15 @@ Shader "MarchingCubes/Grass"
                 half3 albedo = i.color.rgb;
 
                 float4 shadowCoord = TransformWorldToShadowCoord(i.positionWS);
+            #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
                 Light L = GetMainLight(shadowCoord);
+            #else
+                // URP returns 1.0 beyond the shadow distance only after the soft filter (BEYOND_SHADOW_FAR,
+                // same coord): test first, identical output (as SandTerrain.shader)
+                Light L = GetMainLight();
+                [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
+                    L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
+            #endif
                 half3 V = (half3)normalize(_WorldSpaceCameraPos - i.positionWS);
 
                 half ndl = dot(n, (half3)L.direction);
@@ -319,7 +330,7 @@ Shader "MarchingCubes/Grass"
             {
                 BladeVertex b = BuildBlade(vid, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 return o;
             }
 
@@ -347,7 +358,7 @@ Shader "MarchingCubes/Grass"
             {
                 BladeVertex b = BuildBlade(vid, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.normalWS = b.normalWS;
                 return o;
             }
@@ -383,7 +394,7 @@ Shader "MarchingCubes/Grass"
                 BladeVertex b = BuildBladeAt(vid, iid, _Time.y);
                 BladeVertex p = BuildBladeAt(vid, iid, _LastTimeParameters.x);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.curCS = mul(_NonJitteredViewProjMatrix, float4(b.posWS, 1.0));
                 o.prevCS = mul(_PrevViewProjMatrix, float4(p.posWS, 1.0));
                 return o;
@@ -414,7 +425,7 @@ Shader "MarchingCubes/Grass"
             {
                 BladeVertex b = BuildBlade(vid, iid);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.albedo = b.albedo;
                 return o;
             }

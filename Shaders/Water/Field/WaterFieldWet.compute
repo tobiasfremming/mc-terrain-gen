@@ -5,7 +5,15 @@
 //   _WaterFieldSurf  RGBAHalf: the layer's water surface relative to _OriginY where it holds over _WetDepth of water, else
 //                    -6e4 (the caustics: depth = surface - floor; WaterCaustics.hlsl)
 //   _WaterFieldFlow  RGBAHalf: (Sky layer ? 1 : -1) * (1 + speed m/s); 0 = no layer (the caustics' light and pace)
+//   _WaterFieldNear  RGHalf: the offset in cells (x, z) to the nearest column with deep-enough water (a layer with
+//                    surface - floor >= _DeepMin) within _NearR cells, x = 1e4 where none (the reflected caustics' one-fetch
+//                    "water nearby" test and their true distance). Two separable passes over _SurfTex/_FloorTex, after CSWet:
+//                    CSNearRow the nearest deep column along x (signed dx), CSNearCol the least dx^2 + dz^2 along z: the exact
+//                    Euclidean nearest within the radius (ties: the lowest dz; along x the negative dx). CPU mirror:
+//                    WaterFieldWetness.NearestDeepReference (keep the two identical).
 #pragma kernel CSWet
+#pragma kernel CSNearRow
+#pragma kernel CSNearCol
 
 StructuredBuffer<float> _Floor;
 StructuredBuffer<float> _Ceil;
@@ -46,4 +54,53 @@ void CSWet(uint3 tid : SV_DispatchThreadID)
     _FloorTex[tid.xy] = float4(f[0], f[1], f[2], f[3]);
     _SurfTex[tid.xy] = float4(s[0], s[1], s[2], s[3]);
     _FlowTex[tid.xy] = float4(v[0], v[1], v[2], v[3]);
+}
+
+#define WN_NONE 1e4
+Texture2D<float4> _SurfIn;
+Texture2D<float4> _FloorIn;
+Texture2D<float> _RowIn;
+RWTexture2D<float> _RowOut;
+RWTexture2D<float2> _NearOut;
+int _NearR;
+float _DeepMin;
+
+bool WNDeep(int2 p)
+{
+    float4 d = _SurfIn[p] - _FloorIn[p];   // no surface: -6e4 - floor, never deep
+    return any(d >= _DeepMin);
+}
+
+[numthreads(8, 8, 1)]
+void CSNearRow(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= _N || tid.y >= _N) return;
+    int2 p = int2(tid.xy);
+    float best = WN_NONE;
+    for (int dx = -_NearR; dx <= _NearR; dx++)
+    {
+        int x = p.x + dx;
+        if (x < 0 || x >= (int)_N) continue;
+        if (abs(dx) < abs(best) && WNDeep(int2(x, p.y))) best = (float)dx;
+    }
+    _RowOut[p] = best;
+}
+
+[numthreads(8, 8, 1)]
+void CSNearCol(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= _N || tid.y >= _N) return;
+    int2 p = int2(tid.xy);
+    float2 best = float2(WN_NONE, WN_NONE);
+    float bestD2 = (float)(_NearR * _NearR) + 0.5;   // within the radius only
+    for (int dz = -_NearR; dz <= _NearR; dz++)
+    {
+        int z = p.y + dz;
+        if (z < 0 || z >= (int)_N) continue;
+        float dx = _RowIn[int2(p.x, z)];
+        if (dx > 1e3) continue;
+        float d2 = dx * dx + (float)(dz * dz);
+        if (d2 < bestD2) { bestD2 = d2; best = float2(dx, (float)dz); }
+    }
+    _NearOut[p] = best;
 }

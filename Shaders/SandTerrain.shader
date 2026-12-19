@@ -416,7 +416,20 @@ Shader "MarchingCubes/Sand Terrain"
 
                 // lighting with the detail normal: main light + shadows + SH
                 float4 shadowCoord = TransformWorldToShadowCoord(i.positionWS);
+                // beyond the shadow distance URP's SampleShadowmap still runs the
+                // whole soft filter and only then returns 1.0 (its BEYOND_SHADOW_FAR
+                // test, on the same coord). Branch on that test first: identical
+                // output, and pixels it rejects skip the 16-tap filter. Past the last
+                // cascade URP's no-op matrix gives z = world z (reversed Z), so a slab
+                // with world z in (0, 1) still filters, as before. Screen-space shadows
+                // have no such test (z = 0 would trip it): they keep the plain call.
+            #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
                 Light mainLight = GetMainLight(shadowCoord);
+            #else
+                Light mainLight = GetMainLight();                      // shadowAttenuation 1.0
+                [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
+                    mainLight.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
+            #endif
                 mainLight.color *= MC_CaveSun(MC_CaveSkyV(i.vcol.g));   // caves: dark underground (CaveLight.hlsl)
                 // diffuse by surface (material stack Task 7): the sand wrap that
                 // softens the terminator, a wider wrap for snow and ice with a blue

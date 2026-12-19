@@ -183,9 +183,22 @@ public class MarchingChunk : MonoBehaviour
         }
     }
 
+    public static bool IsFinite(Bounds b) =>
+        float.IsFinite(b.center.x) && float.IsFinite(b.center.y) && float.IsFinite(b.center.z) &&
+        float.IsFinite(b.extents.x) && float.IsFinite(b.extents.y) && float.IsFinite(b.extents.z);
+
     // Main-thread half: upload the built mesh data and update the collider.
-    public void ApplyBuild(ChunkMeshJob job)
+    // False means the render mesh could not be filled; the manager requeues
+    // the build. A rejected build (non-finite bounds) leaves the previous mesh
+    // and collider exactly as they were.
+    public bool ApplyBuild(ChunkMeshJob job)
     {
+        bool hasGeometry = job.vertexCount > 0 && job.indexCount > 0;
+        // NaN bounds (GPU counts decoded garbage) make Unity log "abnormal
+        // mesh bounds" and then refuse the buffers: GetVertexBuffer threw
+        // "vertex buffer #0 is null" below, out through the manager's Update.
+        if (hasGeometry && !IsFinite(job.bounds)) return false;
+
         EnsureMesh();
 
         // Two memcpys into buffers whose sizes we already know, instead of
@@ -193,7 +206,8 @@ public class MarchingChunk : MonoBehaviour
         // format conversions, one full index validation) plus a
         // RecalculateBounds pass. The interleaving and the bounds were done on
         // the worker thread -- see ChunkMesher.PackForUpload.
-        if (job.vertexCount > 0 && job.indexCount > 0)
+        bool filled = true;
+        if (hasGeometry)
         {
             _mesh.SetVertexBufferParams(job.vertexCount, kVertexLayout);
             _mesh.SetIndexBufferParams(job.indexCount, IndexFormat.UInt32);
@@ -212,17 +226,30 @@ public class MarchingChunk : MonoBehaviour
             }, kUploadFlags);
             _mesh.bounds = job.bounds;
 
-            bool filled;
             if (job.gpuMeshOwner != null)
             {
                 // The geometry is already in video memory; hand the mesh's own
                 // buffers to a compute shader rather than pulling it down and
-                // pushing it straight back up.
-                var vb = _mesh.GetVertexBuffer(0);
-                var ib = _mesh.GetIndexBuffer();
-                filled = vb != null && ib != null && job.gpuMeshOwner.CopyInto(job, vb, ib);
-                vb?.Dispose();
-                ib?.Dispose();
+                // pushing it straight back up. GetVertexBuffer throws rather
+                // than returning null when Unity refused the buffers; caught,
+                // so the caller still releases the GPU slot and requeues.
+                GraphicsBuffer vb = null, ib = null;
+                try
+                {
+                    vb = _mesh.GetVertexBuffer(0);
+                    ib = _mesh.GetIndexBuffer();
+                    filled = vb != null && ib != null && job.gpuMeshOwner.CopyInto(job, vb, ib);
+                }
+                catch (System.Exception e)
+                {
+                    Debug.LogException(e);
+                    filled = false;
+                }
+                finally
+                {
+                    vb?.Dispose();
+                    ib?.Dispose();
+                }
             }
             else if (job.packedVerts != null && job.packedIndices != null &&
                      job.packedVerts.Length >= job.vertexCount && job.packedIndices.Length >= job.indexCount)
@@ -252,13 +279,14 @@ public class MarchingChunk : MonoBehaviour
             _mesh.Clear(); // empty chunk: no buffers to size
         }
         MeshVersion++;
+        if (!filled) return false; // keep the cooked collider; the rebuild re-cooks it
 
         if (!generateCollider)
         {
             DisableCollider();
-            return;
+            return true;
         }
-        if (!job.refreshCollider) return; // visual-only edit: keep the cooked collider
+        if (!job.refreshCollider) return true; // visual-only edit: keep the cooked collider
 
         if (_collider == null)
         {
@@ -312,7 +340,7 @@ public class MarchingChunk : MonoBehaviour
             _collider.enabled = false;
             _pendingColliderMesh = null;
             ColliderChanged?.Invoke(this);
-            return;
+            return true;
         }
 
         if (!job.deferColliderBake)
@@ -322,7 +350,7 @@ public class MarchingChunk : MonoBehaviour
             _collider.enabled = true;
             _pendingColliderMesh = null;
             ColliderChanged?.Invoke(this);
-            return;
+            return true;
         }
 
         // Deliberately NOT clearing sharedMesh here. Clearing is what forces
@@ -348,6 +376,7 @@ public class MarchingChunk : MonoBehaviour
         _bakeTask = (prev == null || prev.IsCompleted)
             ? Task.Run(() => Physics.BakeMesh(meshId, false))
             : prev.ContinueWith(_ => Physics.BakeMesh(meshId, false));
+        return true;
     }
 
     // Main thread, pumped by MCChunkManager. Returns true once no bake is

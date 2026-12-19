@@ -1189,7 +1189,7 @@ namespace TerrainGen.Tests
         }
 
         // W3 (2026-12-19): the caustics travel farther. Under water: full to 2.5 m, then e-folding over 6 m (was 1.5 m and
-        // 2.5 m: gone by ~6 m). Above water: a wall 7 m from the water still catches some (the probe reaches 7 m, Reach 6 m
+        // 2.5 m: gone by ~6 m). Above water: a wall 7 m from the water still catches some (the near texture reaches 8.5 m, Reach 6 m
         // fades it), up to 16 m above the surface, and sloped banks catch some (only faces within ~14 deg of up are left out).
         [Test]
         public void Caustics_Reach_W3()
@@ -1210,6 +1210,115 @@ namespace TerrainGen.Tests
                 Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(1f, 1f, 2f, 0.98f, h, r), "a flat shore stays plain");
             }
             finally { Object.DestroyImmediate(w.gameObject); }
+        }
+
+        // Water nearby (2026-12-19 review fix): the near texture's CPU mirror is the exact Euclidean nearest deep column
+        // within the radius (brute force over a random mask), and none outside it.
+        [Test]
+        public void Caustics_NearReference_IsExactNearest()
+        {
+            const int n = 40, radius = 9;
+            var rng = new System.Random(7);
+            var surf = new Color[n * n];
+            var floor = new Color[n * n];
+            for (int q = 0; q < n * n; q++)
+            {
+                floor[q] = new Color(1f, 6e4f, 6e4f, 6e4f);
+                bool deep = rng.NextDouble() < 0.01;
+                surf[q] = new Color(deep ? 1.5f : (rng.NextDouble() < 0.05 ? 1.02f : -6e4f), -6e4f, -6e4f, -6e4f);   // deep / thin / dry
+            }
+            var near = WaterFieldWetness.NearestDeepReference(surf, floor, n, radius, WaterFieldWetness.DeepMin);
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++)
+                {
+                    int bestD2 = int.MaxValue;
+                    for (int z = 0; z < n; z++)
+                        for (int x = 0; x < n; x++)
+                        {
+                            if (surf[z * n + x].r - floor[z * n + x].r < WaterFieldWetness.DeepMin) continue;
+                            int d2 = (x - i) * (x - i) + (z - j) * (z - j);
+                            if (d2 <= radius * radius && d2 < bestD2) bestD2 = d2;
+                        }
+                    var o = near[j * n + i];
+                    if (bestD2 == int.MaxValue) { Assert.AreEqual(WaterFieldWetness.NearNone, o.x, $"({i},{j}) has none in reach"); continue; }
+                    Assert.AreEqual(bestD2, o.x * o.x + o.y * o.y, 1e-3f, $"({i},{j}) nearest");
+                    int ti = i + (int)o.x, tj = j + (int)o.y;
+                    Assert.GreaterOrEqual(surf[tj * n + ti].r - floor[tj * n + ti].r, WaterFieldWetness.DeepMin, $"({i},{j}) points at deep water");
+                }
+        }
+
+        // The near texture on the GPU (CSNearRow + CSNearCol) matches its CPU mirror: one deep column in the bowl.
+        [Test, Category("GPU")]
+        public void Caustics_NearTexture_MatchesReference()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            var g = w.Grid;
+            w.wetnessShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(WaterField.WetnessPath);
+            int ai = 32, aj = 32, a = g.Index(ai, aj, 0);
+            Assert.AreNotEqual(0u, g.Flags[a] & WaterColumns.FlagValid);
+            var d = w.Sim.ReadDepthNow();
+            for (int q = 0; q < d.Length; q++) d[q] = 0f;
+            d[a] = 1f;
+            w.Sim.UploadDepth(d, 0, 0, g.N - 1, g.N - 1);
+            w.UpdateWetnessNow(0.5f);
+            var c2 = Shader.GetGlobalVector("_WaterFieldCaustics2");
+            float deepMin = c2.w > 0f ? c2.z : 0.3f;   // as Run
+            int radius = WaterFieldWetness.NearRadiusCells(g.Cell);
+            var cpu = WaterFieldWetness.NearestDeepReference(w.Wetness.ReadSurfNow(), w.Wetness.ReadFloorNow(), g.N, radius, deepMin);
+            var gpu = w.Wetness.ReadNearNow();
+            for (int q = 0; q < cpu.Length; q++)
+            {
+                if (cpu[q].x > 1e3f) { Assert.Greater(gpu[q].r, 1e3f, $"texel {q}: none"); continue; }
+                Assert.AreEqual(cpu[q].x, gpu[q].r, 1e-3f, $"texel {q} dx");
+                Assert.AreEqual(cpu[q].y, gpu[q].g, 1e-3f, $"texel {q} dz");
+            }
+            Assert.AreEqual(-3f, gpu[aj * g.N + ai + 3].r, 1e-3f, "3 cells east of the water: 3 back west");
+            Assert.AreEqual(0f, gpu[aj * g.N + ai + 3].g, 1e-3f);
+            Assert.Greater(gpu[aj * g.N + ai + 12].r, 1e3f, "12 m away: no water in reach");
+            Assert.AreEqual(new Vector4(g.Cell, g.N, 1f, 1f / g.N), Shader.GetGlobalVector("_WaterFieldNearInfo"));
+        }
+
+        // The reflected caustics' distance is the true distance to the water's column (no steps at the old probe distances
+        // 0.75 / 2 / 4 / 7 m) and tapers out to the near texture's reach instead of cutting at it.
+        [Test]
+        public void Caustics_TrueDistance_NoBands()
+        {
+            const float h = 16f, r = 6f;
+            float prev = WaterFieldWetness.ReflectGate(1f, 1f, 0f, 0f, h, r), maxStep = 0f;
+            for (float x = 0.05f; x <= WaterFieldWetness.NearEnd + 1e-4f; x += 0.05f)
+            {
+                float g = WaterFieldWetness.ReflectGate(1f, 1f, x, 0f, h, r);
+                maxStep = Mathf.Max(maxStep, Mathf.Abs(g - prev));
+                prev = g;
+            }
+            Assert.Less(maxStep, 0.02f, "smooth in distance");
+            Assert.AreEqual(0f, prev, 1e-4f, "gone at the reach's end");
+            Assert.Greater(WaterFieldWetness.ReflectGate(1f, 1f, 7f, 0f, h, r), 0.25f, "a wall 7 m from the water");
+            // the distance to the column's square: continuous across a texel, 0 over the column itself
+            Assert.AreEqual(0f, WaterFieldWetness.DistanceToColumn(new Vector2(10.3f, 5.9f), 10, 5, 1f), 1e-5f);
+            Assert.AreEqual(2.25f, WaterFieldWetness.DistanceToColumn(new Vector2(13.25f, 5.5f), 10, 5, 1f), 1e-5f);
+            Assert.AreEqual(5f, WaterFieldWetness.DistanceToColumn(new Vector2(14f, 10f), 10, 5, 1f), 1e-5f, "3-4-5 to the corner");
+            Assert.GreaterOrEqual(WaterFieldWetness.NearRadiusCells(1f) - 0.5f, WaterFieldWetness.NearEnd, "the texture reaches the taper's end");
+            // a face sees the water it faces: all facing it, none turned away, a little side-on; a roof sees all of it
+            Assert.AreEqual(1f, WaterFieldWetness.AimAtWater(new Vector2(3f, 0f), new Vector2(1f, 0f), 2.5f), 1e-5f);
+            Assert.AreEqual(0f, WaterFieldWetness.AimAtWater(new Vector2(3f, 0f), new Vector2(-1f, 0f), 2.5f), 1e-5f);
+            Assert.That(WaterFieldWetness.AimAtWater(new Vector2(3f, 0f), new Vector2(0f, 1f), 2.5f), Is.InRange(0.2f, 0.3f));
+            Assert.AreEqual(1f, WaterFieldWetness.AimAtWater(new Vector2(3f, 0f), new Vector2(0.1f, 0f), 2.5f), 1e-5f);
+        }
+
+        // Review Minor 3: a dry cave passage just under an open-sky lake's bed gets none of the lake's caustics (it was lit
+        // through the 4 m wall guard); the lake's own sloped bed and a wall under its column's floor still do.
+        [Test]
+        public void Caustics_CaveUnderLake_NoLeak()
+        {
+            // the lake's floor at 0, a cave floored at -3.5 under it (two layers); the pixel on the cave floor
+            Assert.IsFalse(WaterFieldWetness.UnderwaterReaches(-3.4f, 0f, -3.5f), "cave floor under the lake");
+            Assert.IsFalse(WaterFieldWetness.UnderwaterReaches(-1.5f, 0f, -3.5f), "cave wall under the lake");
+            Assert.IsTrue(WaterFieldWetness.UnderwaterReaches(-0.4f, 0f, -3.5f), "the lake bed, sloping under its texel's floor");
+            Assert.IsTrue(WaterFieldWetness.UnderwaterReaches(-2f, 0f, 0f), "a wall under a single-layer column's floor");
+            Assert.IsFalse(WaterFieldWetness.UnderwaterReaches(-4.5f, 0f, 0f), "beyond the wall guard");
+            Assert.IsTrue(WaterFieldWetness.UnderwaterReaches(-3.4f, -3.5f, -3.5f), "the cave's own water still lights its floor");
         }
 
         // Fix round 1: cave pools get lamp-lit underwater caustics; none in a stream, none at the surface, off at strength 0.
@@ -1586,13 +1695,20 @@ namespace TerrainGen.Tests
         [Test]
         public void Surface_DrawSquare_CentredOnCamera()
         {
-            var a = WaterFieldSurfaceRenderer.DrawSquare(new Vector3(100.3f, 7f, 50.7f), 320, 1f);
+            // the drawn square follows the camera (its centre within a cell): the fade is centred on the camera
+            var a = WaterFieldSurfaceRenderer.DrawSquare(new Vector3(100.3f, 7f, 50.7f), new Vector2(100f, 50f), 320, 1f);
             Assert.AreEqual(100.3f, a.x, 1e-4f);
             Assert.AreEqual(50.7f, a.y, 1e-4f);
             Assert.AreEqual(159f, a.z, 1e-4f);
             Assert.AreEqual(WaterFieldSurfaceRenderer.EdgeFadeWidth, a.w, 1e-4f);
-            var b = WaterFieldSurfaceRenderer.DrawSquare(new Vector3(100.8f, 7f, 50.7f), 320, 1f);
+            var b = WaterFieldSurfaceRenderer.DrawSquare(new Vector3(100.8f, 7f, 50.7f), new Vector2(100f, 50f), 320, 1f);
             Assert.AreEqual(0.5f, b.x - a.x, 1e-4f, "moves with the camera, not by whole cells");
+            // the drawn square clamped to the window's edge (camera 140 m off its centre in x): the fade stays at the
+            // drawn edge, ending inside what is drawn (no hard line at the window's border)
+            var cc = WaterFieldSurfaceRenderer.DrawSquare(new Vector3(300.4f, 7f, 50.7f), new Vector2(160f, 50f), 320, 1f);
+            Assert.AreEqual(161f, cc.x, 1e-4f, "clamped to a cell from the drawn centre");
+            Assert.AreEqual(50.7f, cc.y, 1e-4f, "the unclamped axis still follows the camera");
+            Assert.LessOrEqual(cc.x + cc.z, 160f + 160f + 1e-4f, "the fade ends inside the drawn square");
         }
 
         // W4 (2026-12-19): the underwater view from the field. A camera 0.5 m under the bowl pond's surface publishes the
@@ -1703,6 +1819,146 @@ namespace TerrainGen.Tests
             falls.ScanNow(); falls.ApplyNow();
             Assert.AreEqual(1, falls.SheetCount);
             Assert.AreEqual(built, falls.Rebuilt, "unchanged lip is not rebuilt");
+        }
+
+        // ------------------------------------------------------------------ W5: ripples on the field
+
+        // The bowl with a channel cut down its west side: a stream from a spring at the channel's top runs into the pond.
+        class InletBowlField : DensityField
+        {
+            public Vector2 c = new Vector2(32f, 32f);
+            public float SurfaceY(float x, float z)
+            {
+                float dx = x - c.x, dz = z - c.y;
+                float y = Mathf.Min(0.01f * (dx * dx + dz * dz), 4f);
+                if (dx < -6f && Mathf.Abs(dz) < 1.5f) y = Mathf.Min(y, 0.6f + 0.08f * (-dx - 6f));
+                return y;
+            }
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // Neighbouring receivers are one mouth (summed inflow, centred on the mouth line, half a cell toward the donors);
+        // a lone receiver elsewhere is its own.
+        [Test]
+        public void Ripples_FindMouths_ChainsReceivers()
+        {
+            var g = new WaterGrid(Vector3.zero, 64, 1f, 10f);
+            int L = WaterColumns.Layers;
+            uint Cell(int i, int j) => (uint)((j * 64 + i) * L);
+            var cells = new[]
+            {
+                new WaterFieldRipples.InflowCell { cell = Cell(10, 5), dir = 1, q = 0.01f, surface = 1f },
+                new WaterFieldRipples.InflowCell { cell = Cell(10, 6), dir = 1, q = 0.01f, surface = 1f },
+                new WaterFieldRipples.InflowCell { cell = Cell(10, 7), dir = 1, q = 0.01f, surface = 1.02f },
+                new WaterFieldRipples.InflowCell { cell = Cell(30, 30), dir = 2, q = 0.001f, surface = 0.5f },
+            };
+            var mouths = new List<WaterFieldRipples.Mouth>();
+            WaterFieldRipples.FindMouths(cells, cells.Length, g, mouths);
+            Assert.AreEqual(2, mouths.Count);
+            var a = mouths[0].cells == 3 ? mouths[0] : mouths[1];
+            var b = mouths[0].cells == 3 ? mouths[1] : mouths[0];
+            Assert.AreEqual(0.03f, a.flow, 1e-5f);
+            Assert.AreEqual(10f, a.position.x, 1e-4f, "the mouth line: half a cell toward the -x donors");
+            Assert.AreEqual(6.5f, a.position.z, 1e-4f);
+            Assert.AreEqual(1.5f, a.halfWidth, 1e-4f);
+            Assert.AreEqual(0.001f, b.flow, 1e-6f);
+            Assert.AreEqual(31f, b.position.z, 1e-4f, "half a cell toward the +z donor");
+        }
+
+        // "Lots of ripples" for a real stream, few for a trickle: the gain grows with the discharge, and a trickle's
+        // pulses are brief rings where a stream's are a near-continuous train that also reaches further.
+        [Test]
+        public void Ripples_SteadyGain_TrickleVsStream()
+        {
+            float trickle = WaterFieldRipples.SteadyGain(0.001f, 0.05f), stream = WaterFieldRipples.SteadyGain(0.05f, 0.05f);
+            Assert.AreEqual(Mathf.Sqrt(0.02f), trickle, 1e-5f);
+            Assert.AreEqual(1f, stream, 1e-5f);
+            Assert.AreEqual(0f, WaterFieldRipples.SteadyGain(0f, 0.05f));
+            float OnShare(float g)
+            {
+                int on = 0;
+                float peak = 0f;
+                var e = new float[200];
+                for (int k = 0; k < 200; k++) { e[k] = WaterFieldRipples.SteadyEnvelope(1f, k / 200f, g, 0.3f, 1f, 0.75f, 3.5f, 0.12f, 0.012f) / g; peak = Mathf.Max(peak, e[k]); }
+                for (int k = 0; k < 200; k++) if (e[k] > 0.5f * peak) on++;
+                return on / 200f;
+            }
+            Assert.Less(OnShare(trickle), 0.35f, "a trickle: a ring now and then");
+            Assert.Greater(OnShare(stream), 0.6f, "a stream: a dense train");
+            Assert.AreEqual(0f, WaterFieldRipples.SteadyEnvelope(3.0f, 0.5f, trickle, 0f, 1f, 0.75f, 3.5f, 0.12f, 0.012f), "a trickle's rings die out sooner");
+            Assert.Greater(WaterFieldRipples.PulseRate(stream), 2f * WaterFieldRipples.PulseRate(trickle) - 0.5f);
+            // no field: a ripple stays where it was asked for
+            if (WaterField.Instance == null) Assert.AreEqual(new Vector3(1f, 2f, 3f), WaterRipples.OnWater(new Vector3(1f, 2f, 3f)));
+        }
+
+        // A still pond has no inflow mouth: nothing pours into it.
+        [Test, Category("GPU")]
+        public void Ripples_StillPond_NoInflow()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), 0.58f), 20.0, "the pond");
+            w.SettleNow(5f);
+            var rip = w.gameObject.AddComponent<WaterFieldRipples>();
+            rip.ScanNow();
+            Assert.AreEqual(0, rip.InflowCellCount, "no receiver cells");
+            Assert.AreEqual(0, rip.Mouths.Count);
+        }
+
+        // A stream entering the pond: one mouth at the inlet (where the channel's water meets the pond's level), carrying
+        // most of the spring's flow, published as a steady source; no mouths elsewhere on the pond.
+        [Test, Category("GPU")]
+        public void Ripples_StreamIntoPond_MouthAtInlet()
+        {
+            var f = Field<InletBowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 0.58f, rate = 0.03f;
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), level), 20.0, "the pond");
+            Assert.GreaterOrEqual(w.AddSpring(new Vector3(10.5f, 1.95f, 32.5f), rate), 0);
+            w.SettleNow(60f);
+            var rip = w.gameObject.AddComponent<WaterFieldRipples>();
+            rip.ScanNow();
+            var inlet = new Vector2(f.c.x - Mathf.Sqrt(level / 0.01f), f.c.y + 0.5f);   // the pond's shore on the channel
+            WaterFieldRipples.Mouth best = default;
+            float bestD = float.MaxValue, far = 0f;
+            foreach (var m in rip.Mouths)
+            {
+                float d = (new Vector2(m.position.x, m.position.z) - inlet).magnitude;
+                Debug.Log($"[WaterFieldTests] mouth at {m.position} ({d:F1} m from the inlet), {m.flow * 1000f:F1} l/s, {m.cells} cells");
+                if (d < bestD) { bestD = d; best = m; }
+                if (d > 4f) far += m.flow;
+            }
+            Assert.Greater(rip.Mouths.Count, 0, "a mouth");
+            Assert.Less(bestD, 3f, "at the inlet");
+            Assert.Greater(best.flow, 0.25f * rate, "carrying the stream");
+            Assert.Less(far, 0.1f * best.flow, "no mouths elsewhere on the pond");
+            rip.StepForTest(2f);
+            var origin = new Vector3(inlet.x, level, inlet.y);
+            rip.Publish(origin);
+            Assert.GreaterOrEqual(rip.PublishedCount, 1, "published as a steady source");
+            float g = 0f;
+            for (int k = 0; k < rip.PublishedCount; k++) g = Mathf.Max(g, rip.PublishedSource(k, origin).w);
+            Assert.Greater(g, 0.3f, "a stream's gain");
+        }
+
+        // The player's wake and every WaterRipples.Emit land on field water: a contact 0.2 m over the pond finds the
+        // surface under it, and a ripple asked for 1 m off the surface is moved onto it.
+        [Test, Category("GPU")]
+        public void Ripples_FieldContact_FindsSurface()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), 0.58f), 20.0, "the pond");
+            w.RefreshNow();
+            Assert.AreSame(w, WaterField.Instance);
+            var p = new Vector3(32.5f, 0.78f, 32.5f);
+            Assert.IsTrue(WaterRippleEmitter.FieldSurfacePoint(p, 0.5f, 1.5f, out var surface, out float depth), "a contact over the pond");
+            Assert.AreEqual(0.58f, surface.y, 0.03f);
+            Assert.AreEqual(-0.2f, depth, 0.03f, "0.2 m above the surface");
+            Assert.IsFalse(WaterRippleEmitter.FieldSurfacePoint(p + Vector3.up, 0.5f, 1.5f, out _, out _), "1.2 m up: no contact");
+            Assert.AreEqual(0.58f, WaterRipples.OnWater(new Vector3(32.5f, 1.4f, 32.5f)).y, 0.03f, "moved onto the surface");
+            Assert.AreEqual(4f, WaterRipples.OnWater(new Vector3(20f, 4f, 20f)).y, 1e-5f, "dry ground: unchanged");
         }
     }
 }
