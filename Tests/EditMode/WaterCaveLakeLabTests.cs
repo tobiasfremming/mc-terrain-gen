@@ -23,7 +23,7 @@ namespace TerrainGen.Tests
             var jobs = CaveLab.LakeJobs(net, lists, null);
             Assert.Greater(jobs.Count, 0, "the lab has no cave lakes");
 
-            var queue = new WaterCaveLakeQueue(world) { startRange = float.MaxValue };
+            var queue = new WaterCaveLakeQueue(world) { startRange = float.MaxValue, onePourPerLake = true };   // as CaveLab.PourLakes
             foreach (var (q, fb) in jobs) queue.Add(q, fb);
             const double limitS = 120.0;
             var total = System.Diagnostics.Stopwatch.StartNew();
@@ -31,7 +31,7 @@ namespace TerrainGen.Tests
             int maxTickAt = -1, maxTickGc = 0, ticks = 0;
             string worst = "";
             var meshes = new List<Mesh>();
-            int poured = 0, failed = 0, spilled = 0, excluded = 0;
+            int poured = 0, failed = 0, spilled = 0, excluded = 0, covered = 0;
             long work = 0, alloc = 0, maxAlloc = 0, samples = 0;
             // settle the Editor's own garbage first (a domain reload leaves some: one GC on the first run after it, not ours)
             System.GC.Collect();
@@ -49,7 +49,7 @@ namespace TerrainGen.Tests
                     var r = job.result;
                     work += r != null ? r.ms : 0;
                     if (r != null) { alloc += r.allocBytes; maxAlloc = System.Math.Max(maxAlloc, r.allocBytes); samples += r.samples; }
-                    string what = r == null ? "no result" : r.ok ? $"level {r.desc.level:F2} (design {job.request.targetLevel:F2}{(r.spilled ? ", spilled" : "")}), {r.desc.footprint.wetCount} cells" : (r.excluded ? "EXCLUDED: " : "FAILED: ") + r.why;
+                    string what = r == null ? "no result" : r.covered ? "covered" : r.ok ? $"level {r.desc.level:F2} (design {job.request.targetLevel:F2}{(r.spilled ? ", spilled" : "")}), {r.desc.footprint.wetCount} cells" : (r.excluded ? "EXCLUDED: " : "FAILED: ") + r.why;
                     if (r != null && r.ok)
                     {
                         poured++; if (r.spilled) spilled++;
@@ -59,11 +59,12 @@ namespace TerrainGen.Tests
                         maxMeshMs = System.Math.Max(maxMeshMs, m.Elapsed.TotalMilliseconds);
                         meshes.Add(mesh);   // destroyed after the run: a DestroyImmediate here is test cost, not the lab's
                     }
+                    else if (r != null && r.covered) covered++;   // one lake, one pour: a seed in a lake already poured
                     else if (r != null && r.excluded) excluded++;
                     else failed++;
                     string line = $"\n  {job.request.seed} box {job.request.boxSize:F0} m cell {job.request.cell} depth {job.request.depthBelow:F1}: {what}; {r?.samples} samples, {r?.attempts} depths, {r?.ms} ms, {(r != null ? r.allocBytes / 1024 : 0)} KB allocated";
                     log.Append(line);
-                    if (r == null || !r.ok) fails.Append(line);
+                    if (r == null || (!r.ok && !r.covered)) fails.Append(line);
                 });
                 double ms = tick.Elapsed.TotalMilliseconds;
                 if (ticks == 0) firstTickMs = ms;
@@ -74,7 +75,7 @@ namespace TerrainGen.Tests
             bool done = queue.AllApplied;
             foreach (var m in meshes) Object.DestroyImmediate(m);
             queue.Cancel();
-            Debug.Log($"[WaterCaveLakeLabTests] {jobs.Count} lakes: {poured} poured ({spilled} spilled), {excluded} excluded (no basin), {failed} failed, " +
+            Debug.Log($"[WaterCaveLakeLabTests] {jobs.Count} lakes: {poured} poured ({spilled} spilled), {covered} covered (in a lake already poured), {excluded} excluded (no basin), {failed} failed, " +
                       $"{total.Elapsed.TotalSeconds:F1} s wall, {work} ms of worker time; ticks {ticks}: first {firstTickMs:F2} ms (JIT, thread start), " +
                       $"max after it {maxTickMs:F2} ms at tick {maxTickAt} ({maxTickGc} GCs in it: {worst}), max mesh hand-over {maxMeshMs:F2} ms; " +
                       $"{System.GC.CollectionCount(0) - gcRun0} GCs over the run; allocated {alloc / (1024 * 1024)} MB on the workers (max {maxAlloc / 1024} KB a lake, " +
@@ -85,7 +86,8 @@ namespace TerrainGen.Tests
             Assert.Less(maxTickMs, 5.0, "main-thread work per frame (after the first): " + worst);
             Assert.AreEqual(0, failed, "ellipse fallbacks:" + fails);
             Assert.AreEqual(0, System.GC.CollectionCount(0) - gcRun0, "GCs over the run");
-            Assert.GreaterOrEqual(poured, Mathf.CeilToInt(0.9f * jobs.Count), "at least 90 % poured:" + fails);
+            // a covered seed's water is the lake that covers it (a Cavernic hall: ~25 seeds, one lake)
+            Assert.GreaterOrEqual(poured + covered, Mathf.CeilToInt(0.9f * jobs.Count), "at least 90 % poured or covered:" + fails);
         }
     }
 }

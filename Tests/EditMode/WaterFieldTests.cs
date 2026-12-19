@@ -858,6 +858,58 @@ namespace TerrainGen.Tests
             Assert.LessOrEqual(added, Mathf.PI * R * R * level);
         }
 
+        // 2026-12-19 round 2: a seed outside the window is reported as skipped (the start-lakes log said "leaks at X, capped
+        // at X (spill at (0, 0, 0))" and counted it as capped); a searched one has skipped == null.
+        [Test, Category("GPU")]
+        public void FillBasin_SeedOutsideWindow_Skipped()
+        {
+            var f = Field<SquareHallField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            Assert.AreEqual(0.0, w.FillBasin(new Vector3(500f, 0.2f, 32f), 3f, out _, 26f));
+            Assert.AreEqual("outside the window", w.LastFill.skipped);
+            Assert.IsFalse(w.LastFill.holds);
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), 3f, out _, 26f), 0.0);
+            Assert.IsNull(w.LastFill.skipped, "a searched basin is not skipped");
+        }
+
+        // A square hall 48 x 48 m (x, z in [8, 56), floor 0) in ground at 6: closed, so a design level of 3 holds.
+        class SquareHallField : DensityField
+        {
+            public static bool In(float x, float z) => x >= 8f && x < 56f && z >= 8f && z < 56f;
+            public override float Sample(Vector3 p, float filterWidth) => (In(p.x, p.z) ? 0f : 6f) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // 2026-12-19 "lakes won't fill in" (.superpowers/sdd/water-look-fixes/lake-fill-report.md): the labs pass the design's
+        // box as its half side (CaveLab: WaterCaveLakes.Request.boxSize / 2, an axis-aligned square round the seed, as Pour's
+        // lattice). FillBasin took it for a circle's radius, so a hall whose corners lie past the inscribed circle "leaked" at
+        // its own floor and was capped under it: nothing filled (in the Editor log, 14 cavern and Cavernic lakes 0.6-8.8 m
+        // under their design). The box half 26 holds the hall (its corners are 33 m from the seed).
+        [Test, Category("GPU")]
+        public void FillBasin_BoxIsTheDesignsSquare_HallCornersFill()
+        {
+            var f = Field<SquareHallField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            double added = w.FillBasin(new Vector3(32f, 0.2f, 32f), 3f, out float used, 26f);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int full = 0, cornerFull = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float x = i + 0.5f, z = j + 0.5f;
+                    if (!SquareHallField.In(x, z) || Mathf.Abs(d[g.Index(i, j, 0)] - 3f) > 0.01f) continue;
+                    full++;
+                    if (Mathf.Abs(x - 32f) > 18f && Mathf.Abs(z - 32f) > 18f) cornerFull++;   // past the 26 m circle
+                }
+            var rep = w.LastFill;
+            Debug.Log($"[WaterFieldTests] square hall: used {used:F3}, escape {rep.escape:F3}, holds {rep.holds}, added {added:F0} m3, full {full}, corners {cornerFull}");
+            Assert.IsTrue(rep.holds, "the hall is closed inside its box");
+            Assert.AreEqual(3f, used, 1e-6f);
+            Assert.AreEqual(48 * 48, full);
+            Assert.AreEqual(4 * 6 * 6, cornerFull);
+            Assert.AreEqual(48.0 * 48.0 * 3.0, added, 1.0);
+        }
+
         // 2026-12-19 bug 1 ("lakes too shallow"): a design level that holds in its basin is filled whole. The seed sits in
         // the shallow lobe (pit A, floor 0) of a lake whose deep lobe (pit B, floor -1) lies past a submerged ridge (1.0);
         // the old crest rule took the ridge for the spill (B is > 0.2 m under it) and capped a 1.5 m design at 0.98.
@@ -970,6 +1022,39 @@ namespace TerrainGen.Tests
             Assert.AreEqual(60, slabCols);
             Assert.AreEqual(60, top, "the slab's top is under the lake");
             Assert.AreEqual(60, under, "the layer under the slab is full");
+        }
+
+        // 2026-12-19 round 2 (lake-fill-report.md): the sim's rest state in a cell-layer under rock below the level is a
+        // pressure head (head = floor + depth, uncapped). FillBasin filled it only to its ceiling, so the lake drained into
+        // it: here 60 cells x 2 m under the slab over ~900 m2 of lake, ~0.13 m (a Cavernic hall: 0.36 m). Filled to the
+        // level, the lake stands still.
+        [Test, Category("GPU")]
+        public void FillBasin_SubmergedLedge_LakeStaysAtLevel()
+        {
+            var f = Field<LedgeField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 3.5f;
+            Assert.Greater(w.FillBasin(new Vector3(15f, 0.2f, 15f), level), 1000.0);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int under = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    if (!LedgeField.Slab(i + 0.5f, j + 0.5f)) continue;
+                    for (int l = 0; l < L; l++)
+                    {
+                        int k = g.Index(i, j, l);
+                        if ((g.Flags[k] & WaterColumns.FlagValid) != 0 && g.Floor[k] < 1f && Mathf.Abs(g.Floor[k] + d[k] - level) < 0.01f) under++;
+                    }
+                }
+            w.RefreshNow();
+            float before = w.Sample(new Vector3(15f, level + 0.1f, 15f)).surface;
+            w.SettleNow(20f);
+            var after = w.Sample(new Vector3(15f, level + 0.1f, 15f));
+            Debug.Log($"[WaterFieldTests] submerged ledge: under the slab at the lake's head {under} of 60; surface {before:F3} -> {after.surface:F3} after 20 s");
+            Assert.AreEqual(60, under, "the layer under the slab holds the lake's head");
+            Assert.IsTrue(after.valid);
+            Assert.AreEqual(level, after.surface, 0.02f, "the lake does not drain into the pressurised layer");
         }
 
         // A full (pressurised) layer has no free surface: the layer under the slab draws no quad, and the lake's corners
@@ -1263,6 +1348,7 @@ namespace TerrainGen.Tests
             int a = g.Index(ai, aj, 0), b = g.Index(bi, bj, 0), c = g.Index(ci, cj, 0);
             Assert.AreNotEqual(0u, g.Flags[a] & WaterColumns.FlagValid);
             Assert.AreNotEqual(0u, g.Flags[b] & WaterColumns.FlagValid);
+            Assert.AreNotEqual(0u, g.Flags[c] & WaterColumns.FlagValid, "the dry fixture column is a valid (dry) layer");
             var d = w.Sim.ReadDepthNow();
             d[a] = 1f; d[b] = 0.1f; d[c] = 0f;
             w.Sim.UploadDepth(d, 0, 0, g.N - 1, g.N - 1);
@@ -1276,10 +1362,7 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0.1f, depthB, 0.01f, "shallow column: surface - floor");
             // a dry layer's surface is its floor (depth 0; the caustics fade it out by depth, not by a -6e4 sentinel per
             // column, which made the bed and roof caustics switch per cell); -6e4 is left for "no layer"
-            if ((g.Flags[c] & WaterColumns.FlagValid) != 0)
-                Assert.AreEqual(0f, surf[pc].r - floor[pc].r, 1e-3f, "dry column: surface = floor (depth 0)");
-            else
-                Assert.Less(surf[pc].r, -1e4f, "no layer: no surface");
+            Assert.AreEqual(0f, surf[pc].r - floor[pc].r, 1e-3f, "dry column: surface = floor (depth 0)");
             Assert.GreaterOrEqual(flow[pa].r, 1f, "open-sky layer: flow channel positive (sun-lit caustics)");
 
             const float fade = 4f, reach = 2.5f;
@@ -1587,15 +1670,16 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0, bad);
         }
 
-        // The alpha factors beside the depth alpha: coverage (the plate ends halfway between wet and dry) and the draw-square edge.
+        // The alpha factors: the depth alpha on the quad's bilinear depth (0 at the 1 mm foot, 1 from 6 mm: a carved stream's
+        // 8 - 12 cm is fully drawn) and the draw-square edge. (The wet/dry coverage fade is gone: 2026-12-19 grid fix.)
         [Test]
-        public void Surface_CoverAndEdgeFade()
+        public void Surface_DepthAndEdgeFade()
         {
-            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.CoverAlpha(1f), 1e-5f);
-            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.CoverAlpha(0f), 1e-5f);
-            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.CoverAlpha(0.3f), 1e-5f);
-            Assert.AreEqual(0.5f, WaterFieldSurfaceRenderer.CoverAlpha(0.5f), 1e-5f);
-            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.CoverAlpha(0.7f), 1e-5f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.DepthAlpha(0f), 1e-5f);
+            Assert.AreEqual(0f, WaterFieldSurfaceRenderer.DepthAlpha(WaterFieldCorners.DepthFoot), 1e-5f);
+            Assert.AreEqual(0.5f, WaterFieldSurfaceRenderer.DepthAlpha(0.0035f), 1e-5f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.DepthAlpha(0.006f), 1e-5f);
+            Assert.AreEqual(1f, WaterFieldSurfaceRenderer.DepthAlpha(0.08f), 1e-5f);
             Assert.AreEqual(1f, WaterFieldSurfaceRenderer.EdgeFade(100f, 160f), 1e-5f);
             Assert.AreEqual(1f, WaterFieldSurfaceRenderer.EdgeFade(144f, 160f), 1e-5f);
             Assert.AreEqual(0.5f, WaterFieldSurfaceRenderer.EdgeFade(152f, 160f), 1e-5f);
@@ -1792,6 +1876,43 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0, edgeBad, "its rim corners are wet and shallower");
         }
 
+        // Round 1: a corner's depth is continuous in its cells' depths. A sheet at 4.9 mm (every cell under the weight's
+        // 5 mm foot) and at 5.1 mm give nearly the same corners; before, 5.1 mm switched every vertex on at its full mean.
+        [Test, Category("GPU")]
+        public void Corners_DepthContinuousAtWeightFoot()
+        {
+            var f = Field<SlopeField>();
+            var w = Host(f, 64f, new Vector3(32f, -4.8f, 32f), 6f);
+            var g = w.Grid;
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
+            using var corners = new WaterFieldCorners(cs);
+            WaterFieldCorners.Corner[] Run(float film)
+            {
+                var d = w.Sim.ReadDepthNow();
+                for (int j = 20; j < 40; j++)
+                    for (int i = 20; i < 40; i++)
+                        d[g.Index(i, j, 0)] = film;
+                w.Sim.UploadDepth(d, 0, 0, g.N - 1, g.N - 1);
+                corners.Run(w.Sim, g, 0, 0, g.N);
+                return corners.ReadNow();
+            }
+            var lo = Run(0.0049f);
+            var hi = Run(0.0051f);
+            float worst = 0f;
+            int n = 0;
+            for (int j = 20; j < 40; j++)
+                for (int i = 20; i < 40; i++)
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int e = g.Index(i, j, 0) * 4 + k;
+                        worst = Mathf.Max(worst, Mathf.Abs(hi[e].depth - lo[e].depth));
+                        n++;
+                    }
+            Debug.Log($"[WaterFieldTests] 4.9 vs 5.1 mm sheet: {n} corners, max corner depth change {worst * 1000f:F3} mm");
+            Assert.Less(worst, 0.001f, "no vertex switches on at the weight's foot");
+            Assert.Less(WaterFieldSurfaceRenderer.DepthAlpha(worst), 0.01f, "so no alpha pops either");
+        }
+
         // W2 (2026-12-19 edge skips): a sheet running down a 0.15 plane. Every grid vertex has ONE height across the drawn
         // quads that share it - the dry ones too (they were clamped per quad, each to its own lowest wet corner: steps of
         // 5-20 cm between neighbouring quads) - so no step above 1 mm anywhere along the edges.
@@ -1827,7 +1948,7 @@ namespace TerrainGen.Tests
                         {
                             int q = (j * g.N + i) * L;
                             float dMax = Mathf.Max(Mathf.Max(c[q * 4].depth, c[q * 4 + 1].depth), Mathf.Max(c[q * 4 + 2].depth, c[q * 4 + 3].depth));
-                            if (dMax <= 0.001f) continue;   // not drawn (the surface shader's cull: WF_DEPTH_FOOT)
+                            if (dMax <= WaterFieldCorners.DepthFoot) continue;   // not drawn (the shader's cull and CSShareDry's rule)
                             var co = c[q * 4 + (vi - i) + 2 * (vj - j)];
                             if (co.depth > 0f) { wet++; wlo = Mathf.Min(wlo, co.height); whi = Mathf.Max(whi, co.height); }
                             else { dry++; lo = Mathf.Min(lo, co.height); hi = Mathf.Max(hi, co.height); }

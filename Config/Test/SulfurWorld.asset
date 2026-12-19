@@ -21,6 +21,8 @@ MonoBehaviour:
   edgeHeight: 0
   edgeBand: 0.2
   terrainMaterial: {fileID: 2100000, guid: 807e0005cdd47957e4e7a74a4dacd136, type: 2}
+  styleVariantCarriers:
+  - {fileID: 2100000, guid: a67f1dbb919d5f24c89804c4dae8cad3, type: 2}
   labTiles:
     enabled: 0
     tileSize: 0

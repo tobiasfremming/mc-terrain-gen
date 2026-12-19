@@ -7,12 +7,15 @@
 //   height = weighted mean surface of the wet ones within _FallDrop of the reference surface (the cell's own if wet, else
 //            the lowest wet one), clamped to their lowest ceiling: across a fall each side keeps its own level (the gap
 //            is the fall sheet's), and a cave layer never pokes through its roof.
-//   depth  = mean depth of ALL the sheet's cells around the vertex (the same rules; dry ones count their ~0): the
-//            shader interpolates it bilinearly and fades the shore on it, a contour of the water, not a cell edge.
+//   depth  = mean depth of ALL the sheet's cells around the vertex (the same rules; dry ones count their ~0), faded in
+//            with the summed weight (WC_N_FADE): the shader interpolates it bilinearly and fades the shore on it, a
+//            contour of the water, not a cell edge; continuous in every cell's depth (no switch at the weight's foot).
 //   none wet: height = lowest floor around - _Sink, depth = 0 (sinks under the terrain: the contact line).
 //   dry corner of a quad that has a wet corner: height clamped to [lowest wet corner - _Sink, lowest wet corner], so the
 //            quad's dry half never skirts down to a low floor nor climbs a bank (the shader's coverage fade ends the plate).
-//   gradient = central difference over the 2 x 2 block (each cell's surface by its weight, else the corner height).
+//   gradient = central difference over the 2 x 2 block (each cell's surface by its weight times its depth over the
+//            deepest one's, else the corner height); velocity = the mean by the same weights (round 1: a bank's film no
+//            longer tilts a pond's rim nor lends it its speed).
 //   thin lift (wet corners of FLOWING thin water: mirror WaterFieldSurfaceRenderer.ThinLift) is added here, BEFORE the
 //            dry-corner clamp, so a shore quad's dry edge rises with its lifted water instead of drooping under it.
 // Second pass, CSShareDry (2026-12-19 edge skips): the clamp above is per quad, so one grid vertex that is dry got a
@@ -30,6 +33,12 @@
 // Index: corner k (k = sx + 2 sz, 1 = the +x / +z side) of local cell-layer q is q * 4 + k.
 #pragma kernel CSCorners
 #pragma kernel CSShareDry
+
+#include "WaterFieldDraw.hlsl"   // WF_DEPTH_FOOT: the shader's drawn-quad rule, shared
+// A corner's depth fades in with its cells' summed weight n over 0 .. WC_N_FADE (round 1): with n > 0 alone, four cells
+// just under the weight's foot (5 mm) read depth 0 and one of them just over it read their full ~5 mm mean - a vertex
+// switching between alpha 0 and ~0.8 (dots and blinking in thin water). Now continuous in every cell's depth.
+#define WC_N_FADE 0.1
 
 #define WF_NONE 0xffffffffu
 
@@ -131,12 +140,13 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
         // vertex, dry ones counting their real (~0) depth, so the shader's bilinear depth fades to the shore along a
         // contour of the water, not along cell edges (2026-12-19 grid fix)
         float floorMin = 1e30, ceilMin = 1e30, sumH = 0.0, sumD = 0.0, n = 0.0, nAll = 0.0;
-        float2 sumV = 0.0;
         float use[4];
         float surf[4];
+        float dm[4];
+        float2 vm[4];
         [unroll] for (int m = 0; m < 4; m++)
         {
-            use[m] = 0.0; surf[m] = 0.0;
+            use[m] = 0.0; surf[m] = 0.0; dm[m] = 0.0; vm[m] = 0.0;
             uint id = cs[m];
             if (id == WF_NONE || (_Flags[id] & 1u) == 0) continue;
             floorMin = min(floorMin, _Floor[id]);
@@ -147,17 +157,30 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
             nAll += 1.0; sumD += d;
             float wgt = WCWeight(d);
             if (wgt <= 0.0) continue;
-            use[m] = wgt; surf[m] = s;
-            sumH += wgt * s; sumV += wgt * _Vel[id]; n += wgt;
+            use[m] = wgt; surf[m] = s; dm[m] = d; vm[m] = _Vel[id];
+            sumH += wgt * s; n += wgt;
             ceilMin = min(ceilMin, _Ceil[id]);
+        }
+        // velocity and gradient: each cell also by its depth against the deepest one around (round 1): a film of a few mm on
+        // a pond's bank (it weighs in from 5 mm now) tilted the rim's gradient and lent it the film's speed - a still pond's
+        // rim read as flowing (the stream look). Continuous: the ratio goes to 0 with the film.
+        float dRef = 0.0;
+        [unroll] for (int r3 = 0; r3 < 4; r3++) if (use[r3] > 0.0) dRef = max(dRef, dm[r3]);
+        float mw[4];
+        float2 sumV = 0.0;
+        float sumW = 0.0;
+        [unroll] for (int r4 = 0; r4 < 4; r4++)
+        {
+            mw[r4] = use[r4] * saturate(dm[r4] / max(dRef, 1e-6));
+            sumV += mw[r4] * vm[r4]; sumW += mw[r4];
         }
         Corner o;
         float2 vMean = 0.0;
         if (n > 0.0)
         {
-            vMean = sumV / n;
+            vMean = sumV / max(sumW, 1e-6);
             o.height = min(sumH / n, ceilMin);
-            o.depth = sumD / nAll;
+            o.depth = sumD / nAll * saturate(n / WC_N_FADE);
             o.vel = WCPack(vMean);
         }
         else
@@ -167,7 +190,7 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
             o.vel = 0;
         }
         float2 g = 0.0;
-        [unroll] for (int e = 0; e < 4; e++) g += side[e] * lerp(o.height, surf[e], use[e]);
+        [unroll] for (int e = 0; e < 4; e++) g += side[e] * lerp(o.height, surf[e], mw[e]);
         float2 gc = n > 0.0 ? g / (2.0 * _Cell) : float2(0.0, 0.0);
         o.grad = WCPack(gc);
         // before the dry clamp; faded in with the corner's water (saturate(n)), so it does not pop on when a cell does
@@ -194,11 +217,12 @@ uint WCLocal(uint idx)
     return ((cj - _J0) * _W + (ci - _I0)) * _L + l;
 }
 
-// A quad is drawn when one of its corners has water (WaterFieldSurface.shader: dMax > _WetDepth).
+// A quad is drawn when one of its corners is over the depth foot: the SAME rule as WaterFieldSurface.shader's cull
+// (WF_DEPTH_FOOT, WaterFieldDraw.hlsl; round 1: this was still 1 cm, so 1 mm .. 1 cm quads kept per-quad dry heights).
 bool WCDrawn(uint lq)
 {
     float m = max(max(_CornersRaw[lq * 4].depth, _CornersRaw[lq * 4 + 1].depth), max(_CornersRaw[lq * 4 + 2].depth, _CornersRaw[lq * 4 + 3].depth));
-    return m > _WetDepth;
+    return m > WF_DEPTH_FOOT;
 }
 
 [numthreads(64, 1, 1)]

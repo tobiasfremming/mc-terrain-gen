@@ -345,7 +345,8 @@ public class CaveLab : MonoBehaviour
         var seenFalls = new HashSet<Vector3>();
         foreach (var f in falls)
         {
-            if (!seenFalls.Add(f.top)) continue;
+            // terrace flows carry a default (empty) fall at the origin: not a waterfall (it was the first F9 site, d = 0)
+            if (f.width <= 0f || !seenFalls.Add(f.top)) continue;
             float d = Vector2.Distance(new Vector2(f.bottom.x, f.bottom.z), centre);
             if (d <= radius) into[(int)CaveSiteKind.Waterfall].Add(new CaveSite { kind = CaveSiteKind.Waterfall, fall = f, distance = d, node = new CaveNode { pos = f.bottom, floorAlt = f.bottom.y } });
         }
@@ -906,6 +907,13 @@ public class CaveLab : MonoBehaviour
 
     // The lab's lake pours: great-cavern lakes (1 m lattice, 0.5 m layers) and lake caverns (0.5 m), with the old
     // ellipses as fallbacks. Shared with the tests.
+    // A Cavernic lake seed's box half side less the 10 m margin (LakeJobs: boxSize = 2 (reach + 10)): the hall's inner
+    // half-extent from the seed plus the edge it closes in over, since the water reaches up to ~22 m into that edge
+    // (CavernicMath.HallAir). Without the edge FillBasin met the box inside the hall and capped the whole lake metres
+    // under its level (.superpowers/sdd/water-look-fixes/lake-fill-report.md).
+    internal static float CavernicLakeReach(Vector3 seed, in GreatCavern g) =>
+        Mathf.Max(Mathf.Abs(seed.x - g.cavernicOrigin.x) + g.cavernicHalf.x, Mathf.Abs(seed.z - g.cavernicOrigin.z) + g.cavernicHalf.z) + g.cavernicEdge;
+
     public static List<(WaterCaveLakes.Request q, WaterBodyDesc fallback)> LakeJobs(CaveNetwork net, List<CaveSite>[] sites, WaterPreset preset,
                                                                                   Vector2 centre = default, float radius = 1500f)
     {
@@ -959,7 +967,7 @@ public class CaveLab : MonoBehaviour
             float level = g.cavernicOrigin.y;
             foreach (var s in seeds)
             {
-                float reach = Mathf.Max(Mathf.Abs(s.x - g.cavernicOrigin.x) + g.cavernicHalf.x, Mathf.Abs(s.z - g.cavernicOrigin.z) + g.cavernicHalf.z);
+                float reach = CavernicLakeReach(s, g);
                 jobs.Add((new WaterCaveLakes.Request
                 {
                     seed = s, targetLevel = level, depthBelow = 0.4f * g.cavernicScale + 2f,
@@ -1025,7 +1033,7 @@ public class CaveLab : MonoBehaviour
             foreach (var (_, fb) in jobs) _lakeIds.Add(ws.Register(fb));
             yield break;
         }
-        _lakeQueue = new WaterCaveLakeQueue(field);
+        _lakeQueue = new WaterCaveLakeQueue(field) { onePourPerLake = true };   // a Cavernic hall: ~25 seeds, one lake
         foreach (var (q, fb) in jobs) _lakeQueue.Add(q, fb);
         int poured = 0, failed = 0, excluded = 0;
         long ms = 0;

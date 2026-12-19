@@ -117,7 +117,7 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
 
     // Fills queued lakes in order, always at least one, until budgetMs has passed; true once the queue is empty (the
     // summary line is logged then). Nothing happens before the window is Ready.
-    int _fillN, _fillCapped;
+    int _fillN, _fillCapped, _fillSkipped;
     double _fillTotal;
     readonly System.Text.StringBuilder _fillLog = new System.Text.StringBuilder();
     internal bool FillQueuedStep(float budgetMs)
@@ -125,7 +125,7 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
         var f = _field != null ? _field : Field;
         if (_fills.Count == 0) return true;
         if (f == null || !f.Ready) return false;
-        if (_fillTotalCount == 0) { _fillTotalCount = _fills.Count; _fillN = _fillCapped = 0; _fillTotal = 0; _fillLog.Clear(); _filled.Clear(); }
+        if (_fillTotalCount == 0) { _fillTotalCount = _fills.Count; _fillN = _fillCapped = _fillSkipped = 0; _fillTotal = 0; _fillLog.Clear(); _filled.Clear(); }
         var sw = System.Diagnostics.Stopwatch.StartNew();
         do
         {
@@ -134,13 +134,17 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
             double a = f.FillBasin(seed, level, radius);   // islands and rock seeds are handled by FillBasin's own 5 x 5 search
             var rep = f.LastFill;
             if (a > 0) { _fillTotal += a; _fillN++; }
-            if (!rep.holds) _fillCapped++;
+            // a seed outside the window (or with no cell) was not searched: skipped, not capped (it read "leaks at X, capped
+            // at X (spill at (0, 0, 0))" before, and counted as capped)
+            if (rep.skipped != null) _fillSkipped++;
+            else if (!rep.holds) _fillCapped++;
             if (rep.startCell >= 0) _filled.Add(rep);
-            _fillLog.Append($"\n  seed {seed} r {radius:F0}: requested {rep.requested:F2}, " + (rep.holds ? "holds" : $"leaks at {rep.escape:F2}, capped at {rep.used:F2} (spill at {rep.spillAt})") +
+            _fillLog.Append($"\n  seed {seed} r {radius:F0}: requested {rep.requested:F2}, " +
+                            (rep.skipped != null ? $"skipped ({rep.skipped})" : rep.holds ? "holds" : $"leaks at {rep.escape:F2}, capped at {rep.used:F2} (spill at {rep.spillAt})") +
                             $", {a:F0} m3");
         } while (_fills.Count > 0 && sw.Elapsed.TotalMilliseconds < budgetMs);
         if (_fills.Count > 0) return false;
-        Debug.Log($"[WaterField] start lakes: {_fillN} of {_fillTotalCount} filled, {_fillCapped} capped under their design level, {_fillTotal:F0} m3{_fillLog}");
+        Debug.Log($"[WaterField] start lakes: {_fillN} of {_fillTotalCount} filled, {_fillCapped} capped under their design level, {_fillSkipped} skipped (outside the window, or no open cell at the seed), {_fillTotal:F0} m3{_fillLog}");
         _fillTotalCount = 0;
         return true;
     }

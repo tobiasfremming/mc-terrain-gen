@@ -50,7 +50,9 @@ namespace TerrainGen.Tests
             var oldVertices = arena.Vertices;
             int token = arena.ReadbackIssued();
             uint cap = arena.Allocator.VertexCapacity;
-            Assert.IsTrue(arena.TryAllocate(cap, cap * 3, out _));   // forces a grow
+            // One block past the vertex space forces a grow. (cap, cap * 3)
+            // fits: the index space holds 3.75 indices per vertex.
+            Assert.IsTrue(arena.TryAllocate(cap + TerrainArenaAllocator.VertexGranularity, 3, out _));
             Assert.AreEqual(1, arena.Epoch);
             Assert.AreNotSame(oldVertices, arena.Vertices);
             Assert.AreEqual(1, arena.RetiredCount);
@@ -71,7 +73,7 @@ namespace TerrainGen.Tests
             arena.FrameSource = () => frame;
             var oldVertices = arena.Vertices;
             uint cap = arena.Allocator.VertexCapacity;
-            Assert.IsTrue(arena.TryAllocate(cap, cap * 3, out _));
+            Assert.IsTrue(arena.TryAllocate(cap + TerrainArenaAllocator.VertexGranularity, 3, out _));   // grows (see above)
             int t = arena.ReadbackIssued();                 // epoch 1, still outstanding
             Assert.AreEqual(1, t);
             for (int i = 0; i < 5; i++) { frame++; arena.BeginFrame(); }

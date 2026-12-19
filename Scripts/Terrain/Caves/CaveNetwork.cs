@@ -68,6 +68,7 @@ public struct GreatCavern
     public Vector3 cavernicOrigin;   // the hall's water level on the lane under the abyss (centre of the hall along x)
     public Vector3 cavernicHalf;     // the hall's inner half-extent along x, height above the water, half-extent along z (m)
     public float cavernicScale;      // metres per Cavernic unit
+    public float cavernicEdge;       // metres past cavernicHalf over which the hall closes in to rock (its air and water reach into it)
 }
 
 // Feedback C9: a terrace cavern's rimstone pool (CaveNetwork.TerracesNear), world space.
@@ -1170,6 +1171,7 @@ public sealed partial class CaveNetwork
             g.cavernicOrigin = hall.a;
             g.cavernicHalf = hall.radii;
             g.cavernicScale = hall.lake.x;
+            g.cavernicEdge = hall.lake.y;
         }
         return true;
     }

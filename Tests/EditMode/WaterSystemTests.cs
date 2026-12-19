@@ -71,7 +71,8 @@ namespace TerrainGen.Tests
             // the terrain gets the caustics through WaterCaustics.hlsl (its compile is covered by RockShaderTests)
             string terrainSource = System.IO.File.ReadAllText(System.IO.Path.Combine(Application.dataPath, "TerrainGen/Shaders/SandTerrain.shader"));
             StringAssert.Contains("Water/WaterCaustics.hlsl", terrainSource);
-            StringAssert.Contains("WaterApplyCaustics(", terrainSource);
+            // the caustics and the wetness in one call (85dff9b: one WaterWetness per terrain pixel)
+            StringAssert.Contains("WaterApplyCausticsWet(", terrainSource);
         }
 
         static void AssertShaderCompiles(string name)

@@ -104,9 +104,13 @@ namespace TerrainGen.Tests
 
             var rnd = new System.Random(7);
             var noise = new float[H * H * H];
-            for (int i = 0; i < noise.Length; i++) noise[i] = rnd.NextDouble() < 0.3 ? 1f : -1f;
+            // 15 %, not 30 %: 18-way, the site-percolation threshold is ~0.137,
+            // so at 30 % nearly everything joins the edge-attached rock (12 of
+            // 16335 removed). At 15 % (seed 7) 873 of 10615 go, with corner
+            // and edge contacts everywhere (offline replay of RemoveFloaters).
+            for (int i = 0; i < noise.Length; i++) noise[i] = rnd.NextDouble() < 0.15 ? 1f : -1f;
             for (int z = 0; z < H; z++) for (int x = 0; x < H; x++) for (int y = 0; y <= 3; y++) noise[I(x, y, z)] = 1f;
-            AssertSameMask(cs, noise, "random 30 % grid", out removed);
+            AssertSameMask(cs, noise, "random 15 % grid", out removed);
             Assert.Greater(removed, 100, "random grid: too few removals to compare");
 
             var cave = CaveChunk(out string where);

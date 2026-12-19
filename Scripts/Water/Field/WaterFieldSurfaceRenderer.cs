@@ -171,9 +171,11 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
         => new Vector4(Mathf.Clamp(cam.x, drawn.x - cell, drawn.x + cell), Mathf.Clamp(cam.z, drawn.y - cell, drawn.y + cell),
                        Mathf.Max(cell, 0.5f * side * cell - cell), EdgeFadeWidth);
 
-    // CPU mirrors of the shader's alpha factors (WFCoverAlpha, WFEdgeFade).
+    // CPU mirrors of the shader's alpha factors (WFDepthAlpha, WFEdgeFade).
     static float Smooth(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3f - 2f * t); }
-    public static float CoverAlpha(float cover) => Smooth(0.35f, 0.65f, cover);
+    // WFDepthAlpha on the quad's bilinear depth: 0 at the depth foot (1 mm), 1 from 6 mm.
+    public const float DepthFull = 0.006f;
+    public static float DepthAlpha(float depth) => Smooth(WaterFieldCorners.DepthFoot, DepthFull, depth);
     // dist = max(|dx|, |dz|) from the draw square's centre, half = its half side.
     public static float EdgeFade(float dist, float half) => 1f - Smooth(half - EdgeFadeWidth, half, dist);
 

@@ -106,12 +106,18 @@ namespace TerrainGen.Tests
         }
 
         // A 3 m carve at the cave site, through the skylight's floor: the edits and the modified world (base + physical edits).
+        // The carve sits ON the floor under basePt: basePt is the skylight's base on the cavern's axis level (TrySkylight),
+        // in the cavern's air, where a 3 m sphere removed no rock (2026-12-19 Editor batch: "the carve removed rock").
+        // The floor is searched down to 18 m under basePt, inside the 20 m the tests scan under it.
         ModifiedDensityField CarvedCaveSite(BiomeDensityField world, Vector3 basePt, out TerrainModificationSystem mods, out Vector3 centre)
         {
             mods = new TerrainModificationSystem(0.5f, 10f) { baseField = world };
             var mf = ModifiedDensityField.Create(world, mods.physical);
             _made.Add(mf);
-            centre = new Vector3(Mathf.Floor(basePt.x), basePt.y, Mathf.Floor(basePt.z));
+            float cx = Mathf.Floor(basePt.x), cz = Mathf.Floor(basePt.z);
+            float floorY = TopSurface(world, cx, cz, basePt.y - 18f, basePt.y);
+            Assert.IsFalse(float.IsNaN(floorY), "a cavern floor under the skylight's base");
+            centre = new Vector3(cx, floorY, cz);
             mods.CarveSphere(centre, 3f, true);
             Assert.IsFalse(mods.physical.IsEmpty, "the carve removed rock");
             return mf;
@@ -482,6 +488,75 @@ namespace TerrainGen.Tests
             Assert.GreaterOrEqual(bothOk / (float)intervals, 0.99f, "floor/ceil within 1e-3 m");
             Assert.GreaterOrEqual(linkFrac, 0.99f, "links");
             Assert.AreEqual(cols, manningOk, "Manning");
+        }
+
+        // 2026-12-19 round 2 (the keep rule: the lowest two intervals and the topmost two, WaterColumns.KeepIndex /
+        // CSExtract WF_KEEP_LOW): a 64 x 64 tile over a Cavernic hall under its fault rift - the abyss lane above the
+        // hall, arches and pillars in it, many columns with more intervals than layers - GPU against CPU, bit for bit.
+        // Also logs how many of the hall's lake columns keep the interval their water lies in.
+        [Test, Category("GPU")]
+        public void GpuColumns_MatchCpu_CavernicHallUnderRift()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            var world = CaveSiteWorld(out _);
+            var net = world.caves.Network(CaveFrame.Flat, world);
+            var greats = new List<GreatCavern>();
+            net.GreatCavernsNear(Vector2.zero, 3000f, greats);
+            int gi = greats.FindIndex(x => x.style == 1 && x.cavernic);
+            Assert.GreaterOrEqual(gi, 0, "no Cavernic hall under a rift within 3 km");
+            var hall = greats[gi];
+            Vector3 o = hall.cavernicOrigin;
+            float bottom = o.y - 0.4f * hall.cavernicScale - 12f, scanTop = o.y + 360f;   // the hall's floor to over the surface
+            var origin = new Vector3(Mathf.Floor(o.x) - 32f, bottom, Mathf.Floor(o.z) - 32f);
+            var cpu = new WaterGrid(origin, 64, 1f, scanTop);
+            var gpu = new WaterGrid(origin, 64, 1f, scanTop);
+            cpu.BuildCpu(world, 0, 0, 63, 63);
+            using (var sampler = new TerrainGpuSampler(Load(kComputePath)))
+            using (var sim = new WaterFieldSim(Load(kSimPath), gpu, uploadGrid: false))
+            using (var mirror = new WaterColumnsMirror(Load(kExtractPath)))
+            using (var builder = new WaterColumnsGpuBuilder(Load(kExtractPath), sim, mirror))
+            {
+                sampler.RefreshWorldParams(world);
+                Assert.IsTrue(sampler.IsWorldGpuCapable, "the world did not resolve to GPU leaves");
+                Assert.IsTrue(builder.Dispatch(sampler, gpu, 0, 0, world, out _), "Dispatch failed");
+                mirror.ApplyAllNow(gpu, null);
+            }
+            const int cols = 64 * 64, L = WaterColumns.Layers;
+            int sameRaw = 0, over = 0, intervals = 0, same = 0, linkSame = 0, linkTotal = 0, lake = 0, lakeOver = 0, lakeKept = 0;
+            for (int c = 0; c < cols; c++)
+            {
+                if (cpu.RawCounts[c] == gpu.RawCounts[c]) sameRaw++;
+                if (cpu.RawCounts[c] > L) over++;
+                for (int l = 0; l < L; l++)
+                {
+                    int k = c * L + l;
+                    if ((cpu.Flags[k] & WaterColumns.FlagValid) == 0 && (gpu.Flags[k] & WaterColumns.FlagValid) == 0) continue;
+                    intervals++;
+                    float dc = cpu.Ceil[k] > 1e5f && gpu.Ceil[k] > 1e5f ? 0f : Mathf.Abs(cpu.Ceil[k] - gpu.Ceil[k]);
+                    if (Mathf.Abs(cpu.Floor[k] - gpu.Floor[k]) <= 1e-3f && dc <= 1e-3f && cpu.Flags[k] == gpu.Flags[k]) same++;
+                    linkTotal++;
+                    if (cpu.Links[k] == gpu.Links[k]) linkSame++;
+                }
+                // the hall's water here (air 0.3 m under its level): does a kept layer hold it?
+                float x = origin.x + (c % 64) + 0.5f, z = origin.z + (c / 64) + 0.5f, y = o.y - 0.3f;
+                if (!(world.Sample(new Vector3(x, y, z), 1f) < world.isoLevel)) continue;
+                lake++;
+                bool kept = false;
+                for (int l = 0; l < L; l++)
+                {
+                    int k = c * L + l;
+                    if ((cpu.Flags[k] & WaterColumns.FlagValid) != 0 && cpu.Floor[k] <= y && cpu.Ceil[k] >= y) kept = true;
+                }
+                if (cpu.RawCounts[c] > L) lakeOver++;
+                if (kept) lakeKept++;
+            }
+            UnityEngine.Debug.Log($"[WaterColumnsGpuTests] Cavernic hall at {o}: scan {bottom:F0}..{scanTop:F0} m; {over} columns with > {L} intervals; " +
+                $"equal raw counts {sameRaw}/{cols}; intervals {intervals}, floor+ceil+flags equal {same}; links equal {linkSame}/{linkTotal}; " +
+                $"lake columns {lake} ({lakeOver} with > {L} intervals), the water's interval kept in {lakeKept}");
+            Assert.Greater(over, 0, "columns with more intervals than layers: the keep rule is exercised");
+            Assert.GreaterOrEqual(sameRaw / (float)cols, 0.995f, "equal raw counts");
+            Assert.GreaterOrEqual(same / (float)intervals, 0.99f, "floor/ceil within 1e-3 m, flags equal");
+            Assert.GreaterOrEqual(linkSame / (float)linkTotal, 0.99f, "links");
         }
 
         // ------------------------------------------------------------------ perf Task 6: links on the GPU, async mirror

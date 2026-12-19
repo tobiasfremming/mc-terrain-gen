@@ -19,6 +19,18 @@ using UnityEngine;
 //            ground never rises above the filled surface the cut below the ground is at most the depth. A natural
 //            source tapers in over its first kSourceTaper metres.
 //   falls    stretches where the bed drops more than fallDrop over less than fallRun.
+//
+// Discharge sizing (carve at generation, Task 3; docs/water-research/2026-12-18-carve-proto-findings.md), when
+// sizeFromDischarge: Q = runoff * catchment; width w = widthCoef * Q^0.5; the carve depth from the Manning normal
+// depth h_n of the channel's own cut profile (CaveNetwork.EvalChannel: d * smootherstep(r / 1.6 hw)), solved
+// self-consistently with d = clamp(depthFactor * h_n), then d = max(incise * clamp(depthFactor * h_n), h_n / 0.85) so
+// the water stays under 0.85 d on steep incised reaches. Meander and width variation are then functions of world
+// position (not of the river's own source or arc), so two overlapping region solves swing a shared river alike.
+// With sizeFromDischarge false the solver runs exactly as before (the legacy sizing, meander and width variation).
+//
+// Regions (Tasks 7/8): a Grid may carry edge inflow (catchment entering from outside, added before accumulation),
+// coarse fill seeds and forced sinks (the coarse boundary), and a core (the cells the region owns; see
+// RegionHydrology.FromResult). A solve's output does not depend on the core.
 public static class HydrologySolver
 {
     [Serializable]
@@ -36,12 +48,20 @@ public static class HydrologySolver
         public float meander;        // lateral swing on flat ground, in widths (0 = none)
         public float widthVariation; // pools and riffles: +- this fraction of the width along the course
         public float rockSpacing;    // m between rock candidates along a river (0 = no rocks)
+        // discharge sizing (Task 3; kw, kd and flat resolution settled by the Task 2 prototypes)
+        public float runoff;         // m/s of rain that runs off: Q = runoff * catchment (5e-6: 0.3 m^3/s at minCatchment)
+        public float manningN;       // Manning roughness of the bed
+        public float widthCoef;      // kw: w = kw * Q^0.5 (m, Q in m^3/s), clamped to widthRange
+        public float depthFactor;    // kd: carve depth = kd * the normal depth (1.5: a third of the cut is freeboard)
+        public bool sizeFromDischarge;   // false: the legacy sizing by catchment and the legacy meander / width variation
+        public bool flatResolution;  // Barnes 2014 flat resolution instead of epsilon: NOT adopted by Task 2, not implemented (Solve throws)
 
         public static Settings Default => new Settings
         {
             minCatchment = 60000f, baseWidth = 5f, baseDepth = 0.6f, widthRange = new Vector2(3.5f, 40f), depthRange = new Vector2(0.4f, 4f),
             minSlope = 5e-4f, minLakeDepth = 0.5f, minLakeArea = 1500f, maxLakeDepth = 15f, maxLakeArea = 250000f, fallDrop = 2.5f, fallRun = 6f, smoothing = 2,
             meander = 1.2f, widthVariation = 0.3f, rockSpacing = 6f,
+            runoff = 5e-6f, manningN = 0.035f, widthCoef = 8.6f, depthFactor = 1.5f, sizeFromDischarge = true, flatResolution = false,
         };
     }
 
@@ -52,13 +72,23 @@ public static class HydrologySolver
         public float cell;
         public int nx, nz;
         public float[] h;
+        public float[] inflowArea;   // m^2 per cell draining in from outside the grid (null = none), added to the cell's own area before accumulation
+        public RectInt core;         // the cells this solve owns (RegionHydrology.FromResult); empty (the default) = the whole grid
+        public float[] fillSeed;     // coarse boundary (Tasks 7/8): per cell, the fill starts at max(h, seed) (null or NaN = the ground)
+        public bool[] forceSink;     // coarse boundary: a wet component touching a true cell is a closed basin (null = none)
         public Vector3 Centre(int i, float y) => new Vector3(origin.x + (i % nx + 0.5f) * cell, y, origin.y + (i / nx + 0.5f) * cell);
+        public RectInt CoreCells => core.width > 0 && core.height > 0 ? core : new RectInt(0, 0, nx, nz);
+        public Rect CoreXZ { get { var c = CoreCells; return new Rect(origin.x + c.x * cell, origin.y + c.y * cell, c.width * cell, c.height * cell); } }
     }
 
     public sealed class River
     {
         public Vector3[] points;   // xz on the smoothed path, y = the bed
-        public float[] width, depth, ground, surface;   // surface: bed + 0.75 depth (the water level)
+        public float[] width, depth, ground, surface;   // surface: bed + 0.85 of the sized depth (the water level)
+        public float[] discharge;  // m^3/s = runoff * area
+        public float[] area;       // m^2 of catchment (Chaikin-interpolated along the path)
+        public float[] slope;      // the local fall of the filled surface per metre that sized the channel
+        public bool entersGrid;    // its source is an inflow cell (the river comes from outside the grid)
         public int fromLake = -1;  // the lake it drains (-1: a natural source)
         public int toLake = -1;    // the lake it ends in (-1: none)
         public int toRiver = -1;   // the river it joins (-1: none)
@@ -103,12 +133,19 @@ public static class HydrologySolver
     const int kMinCells = 4;         // a natural river runs at least this many cells
     const float kFallSlope = 1.5f;   // drop per metre of run of a waterfall (steeper than ~56 degrees)
     const float kSteepIncision = 0.25f;   // on slopes of ~0.4 and steeper the channel is cut only this share of its depth
+    public const float kSurfaceShare = 0.85f;   // the water surface stays at most this share of the carve depth over the bed
+    public const int kSinkNoLake = int.MaxValue;   // sinkOf of a forced closed basin that holds no kept lake
     static readonly int[] kDx = { 0, -1, 1, 0, -1, 1, -1, 1 };
     static readonly int[] kDz = { -1, 0, 0, 1, -1, -1, 1, 1 };
     static readonly float[] kDist = { 1f, 1f, 1f, 1f, 1.41421356f, 1.41421356f, 1.41421356f, 1.41421356f };
 
     public static Result Solve(Grid g, Settings s)
     {
+        if (s.flatResolution) throw new NotSupportedException("HydrologySolver: flatResolution was not adopted (Task 2 findings) and is not implemented");
+        int cells = g.nx * g.nz;
+        if (g.inflowArea != null && g.inflowArea.Length != cells) throw new ArgumentException("HydrologySolver: inflowArea length != nx * nz");
+        if (g.fillSeed != null && g.fillSeed.Length != cells) throw new ArgumentException("HydrologySolver: fillSeed length != nx * nz");
+        if (g.forceSink != null && g.forceSink.Length != cells) throw new ArgumentException("HydrologySolver: forceSink length != nx * nz");
         var r = new Result();
         Fill(g, r);
         Receivers(g, r);
@@ -131,6 +168,7 @@ public static class HydrologySolver
         for (int i = 0; i < n; i++)
         {
             f[i] = float.IsNaN(g.h[i]) ? float.NegativeInfinity : g.h[i];
+            if (g.fillSeed != null && !float.IsNegativeInfinity(f[i]) && g.fillSeed[i] > f[i]) f[i] = g.fillSeed[i];   // NaN seeds compare false
             int x = i % g.nx, z = i / g.nx;
             if (x == 0 || z == 0 || x == g.nx - 1 || z == g.nz - 1 || float.IsNegativeInfinity(f[i]))
             {
@@ -196,6 +234,9 @@ public static class HydrologySolver
         var acc = new float[n];
         float a0 = g.cell * g.cell;
         for (int i = 0; i < n; i++) acc[i] = float.IsNegativeInfinity(f[i]) ? 0f : a0;
+        if (g.inflowArea != null)
+            for (int i = 0; i < n; i++)
+                if (!float.IsNegativeInfinity(f[i]) && g.inflowArea[i] > 0f) acc[i] += g.inflowArea[i];
         // process strictly by descending filled height: receivers are always lower (by >= kEps / sqrt 2), so any
         // order with that property gives the same sums
         for (int j = 0; j < n; j++)
@@ -280,7 +321,7 @@ public static class HydrologySolver
                 sx += p.x; sz += p.z; sw += 1;
             }
             float area = below.Count * a0;
-            if (depth < s.minLakeDepth || area < s.minLakeArea || sw == 0) continue;
+            if (depth < s.minLakeDepth || area < s.minLakeArea || sw == 0) { ForceSink(g, cells, -1, r, sinkOf); continue; }
             double mx = sx / sw, mz = sz / sw, cxx = 0, czz = 0, cxz = 0;
             foreach (int c in below)
             {
@@ -301,9 +342,22 @@ public static class HydrologySolver
             });
             foreach (int c in below) lakeOf[c] = li;
             if (!full) foreach (int c in cells) sinkOf[c] = li;
+            ForceSink(g, cells, li, r, sinkOf);
         }
         r.lakeOf = lakeOf;
         r.sinkOf = sinkOf;
+    }
+
+    // The coarse boundary's forced sinks (hydro_core.find_lakes force_sink): a wet component touching a forced cell is a
+    // closed basin; its lake (if one was kept) is no longer full, so it has no outlet river.
+    static void ForceSink(Grid g, List<int> cells, int lake, Result r, int[] sinkOf)
+    {
+        if (g.forceSink == null) return;
+        bool touches = false, allSink = true;
+        foreach (int c in cells) { if (g.forceSink[c]) touches = true; if (sinkOf[c] < 0) allSink = false; }
+        if (!touches || allSink) return;
+        if (lake >= 0) r.lakes[lake].full = false;
+        foreach (int c in cells) sinkOf[c] = lake >= 0 ? lake : kSinkNoLake;
     }
 
     // The cells of the marked component under `level`, 8-connected to the pit.
@@ -334,6 +388,7 @@ public static class HydrologySolver
 
     static void FindRivers(Grid g, Settings s, Result r)
     {
+        if (s.sizeFromDischarge) { FindRiversWorld(g, s, r); return; }
         int n = g.nx * g.nz;
         var acc = r.accumulation;
         var rec = r.receiver;
@@ -370,13 +425,79 @@ public static class HydrologySolver
                 int next = rec[c];
                 if (next < 0) { river.leavesGrid = true; break; }
                 if (r.lakeOf[next] >= 0) { path.Add(next); river.toLake = r.lakeOf[next]; break; }
-                if (r.sinkOf[next] >= 0) { river.toLake = r.sinkOf[next]; break; }   // into a closed basin: ends on its rim
+                if (r.sinkOf[next] >= 0) { river.toLake = r.sinkOf[next] < r.lakes.Count ? r.sinkOf[next] : -1; break; }   // into a closed basin: ends on its rim
                 if (riverAt[next] >= 0) { path.Add(next); river.toRiver = riverAt[next]; break; }
                 c = next;
             }
             if (path.Count < 2 || (river.fromLake < 0 && path.Count < kMinCells)) continue;   // a cell or two of seep: no river
             BuildRiver(g, s, r, river, path);
             r.rivers.Add(river);
+        }
+    }
+
+    // The discharge mode's rivers: as FindRivers, but at a confluence the main stem is world data, not trace order:
+    // the river donor with the larger catchment continues through the confluence (ties: the lower cell index, which
+    // on windows aligned to the world cell lattice is the lower world cell index); every other donor's river ends
+    // there and joins it. So two overlapping region solves end the same branch at the same confluence, and the
+    // meander's end taper and the running-min bed upstream of it do not depend on where each window found its sources.
+    static void FindRiversWorld(Grid g, Settings s, Result r)
+    {
+        int n = g.nx * g.nz;
+        var acc = r.accumulation;
+        var rec = r.receiver;
+        bool IsRiver(int i) => acc[i] >= s.minCatchment && r.lakeOf[i] < 0 && r.sinkOf[i] < 0 && !float.IsNaN(g.h[i]);
+        var fed = new bool[n];
+        var main = new int[n];         // the main river donor of each cell (-1 none)
+        for (int i = 0; i < n; i++) main[i] = -1;
+        for (int i = 0; i < n; i++)
+        {
+            if (!IsRiver(i) || rec[i] < 0) continue;
+            int m = rec[i];
+            fed[m] = true;
+            int b = main[m];
+            if (b < 0 || acc[i] > acc[b] || (acc[i] == acc[b] && i < b)) main[m] = i;
+        }
+        var ownerPath = new int[n];    // the traced path a cell lies on (not as its end cell), -1 none
+        for (int i = 0; i < n; i++) ownerPath[i] = -1;
+        var pathRiver = new List<int>();   // traced path -> river index (-1: too short, no river)
+        var joins = new List<(int river, int cell)>();
+        var path = new List<int>();
+        for (int src = 0; src < n; src++)
+        {
+            if (!IsRiver(src) || fed[src]) continue;
+            int pi = pathRiver.Count;
+            var river = new River();
+            int cx0 = src % g.nx, cz0 = src / g.nx;
+            for (int k = 0; k < 8 && river.fromLake < 0; k++)
+            {
+                int x = cx0 + kDx[k], z = cz0 + kDz[k];
+                if (x < 0 || z < 0 || x >= g.nx || z >= g.nz) continue;
+                int m = z * g.nx + x;
+                if (r.lakeOf[m] >= 0 && rec[m] == src && r.lakes[r.lakeOf[m]].full) river.fromLake = r.lakeOf[m];
+            }
+            path.Clear();
+            int c = src, joinCell = -1;
+            while (true)
+            {
+                path.Add(c);
+                ownerPath[c] = pi;
+                int next = rec[c];
+                if (next < 0) { river.leavesGrid = true; break; }
+                if (r.lakeOf[next] >= 0) { path.Add(next); river.toLake = r.lakeOf[next]; break; }
+                if (r.sinkOf[next] >= 0) { river.toLake = r.sinkOf[next] < r.lakes.Count ? r.sinkOf[next] : -1; break; }   // into a closed basin: ends on its rim
+                if (main[next] >= 0 && main[next] != c) { path.Add(next); joinCell = next; break; }   // a side branch: joins the main stem
+                c = next;
+            }
+            if (path.Count < 2 || (river.fromLake < 0 && path.Count < kMinCells)) { pathRiver.Add(-1); continue; }
+            pathRiver.Add(r.rivers.Count);
+            if (joinCell >= 0) joins.Add((r.rivers.Count, joinCell));
+            BuildRiver(g, s, r, river, path);
+            r.rivers.Add(river);
+        }
+        foreach (var (ri, cell) in joins)
+        {
+            int op = ownerPath[cell];
+            r.rivers[ri].toRiver = op >= 0 ? pathRiver[op] : -1;
         }
     }
 
@@ -396,13 +517,21 @@ public static class HydrologySolver
             gr.Add(float.IsNaN(g.h[c]) ? r.filled[c] : g.h[c]);
         }
         for (int pass = 0; pass < s.smoothing; pass++) Chaikin(xz, fill, area, gr);
-        Meander(g, s, xz, fill, area);
+        bool world = s.sizeFromDischarge;
+        river.entersGrid = g.inflowArea != null && g.inflowArea[path[0]] > 0f;
+        // a natural source tapers in; a river entering from outside the grid (edge inflow) is already full size there
+        bool natural = river.fromLake < 0 && !(world && river.entersGrid);
+        if (world) MeanderWorld(g, s, xz, fill, area, !river.entersGrid, !river.leavesGrid);
+        else Meander(g, s, xz, fill, area);
         int k = xz.Count;
         river.points = new Vector3[k];
         river.width = new float[k];
         river.depth = new float[k];
         river.ground = new float[k];
         river.surface = new float[k];
+        river.discharge = new float[k];
+        river.area = new float[k];
+        river.slope = new float[k];
         float arc = 0f, prevBed = float.MaxValue;
         for (int i = 0; i < k; i++)
         {
@@ -413,19 +542,30 @@ public static class HydrologySolver
             for (int t = ia; t < ib; t++) runAB += Vector2.Distance(xz[t], xz[t + 1]);
             float slopeHere = runAB > 1e-4f ? Mathf.Max(0f, fill[ia] - fill[ib]) / runAB : 0f;
             float incise = Mathf.Lerp(1f, kSteepIncision, Mathf.Clamp01((slopeHere - 0.05f) / 0.35f));
-            float q = Mathf.Max(area[i], 1f) / Mathf.Max(1f, s.minCatchment);
-            float w = Mathf.Clamp(s.baseWidth * Mathf.Pow(q, 0.5f), s.widthRange.x, s.widthRange.y);
-            float d = Mathf.Clamp(s.baseDepth * Mathf.Pow(q, 0.4f), s.depthRange.x, s.depthRange.y) * incise;
-            if (river.fromLake < 0)
+            float w, d;
+            if (world) ChannelSize(s, s.runoff * Mathf.Max(area[i], 1f), slopeHere, incise, out w, out d, out _);
+            else
+            {
+                float q = Mathf.Max(area[i], 1f) / Mathf.Max(1f, s.minCatchment);
+                w = Mathf.Clamp(s.baseWidth * Mathf.Pow(q, 0.5f), s.widthRange.x, s.widthRange.y);
+                d = Mathf.Clamp(s.baseDepth * Mathf.Pow(q, 0.4f), s.depthRange.x, s.depthRange.y) * incise;
+            }
+            if (natural)
             {
                 float taper = Mathf.Clamp01(arc / kSourceTaper);
                 taper = taper * taper * (3f - 2f * taper);
                 w = Mathf.Lerp(0.5f * w, w, taper);
                 d *= taper;
             }
-            // pools and riffles: the width swells and narrows along the course (deterministic, by arc length)
+            // pools and riffles: the width swells and narrows along the course (deterministic: by world position in
+            // the discharge mode, by arc length from the source in the legacy mode)
             if (s.widthVariation > 0f)
-                w *= 1f + s.widthVariation * (Noise1(arc / (5f * w) + path[0] * 0.013f) * 2f - 1f);
+            {
+                if (world) w *= 1f + s.widthVariation * Mathf.Clamp(kWidthNoiseGain * WorldNoise(xz[i], 5f * w, kSeedWidth), -1f, 1f);
+                else w *= 1f + s.widthVariation * (Noise1(arc / (5f * w) + path[0] * 0.013f) * 2f - 1f);
+            }
+            // never narrower than the range (the water field's 1 m cells alias a narrower channel into squares)
+            if (world) w = Mathf.Clamp(w, s.widthRange.x, s.widthRange.y);
             float bed = fill[i] - d;
             if (i > 0) bed = Mathf.Min(bed, prevBed - s.minSlope * Vector2.Distance(xz[i], xz[i - 1]));
             prevBed = bed;
@@ -433,8 +573,166 @@ public static class HydrologySolver
             river.width[i] = w;
             river.depth[i] = fill[i] - bed;   // the actual depth below the filled surface after the running min
             river.ground[i] = gr[i];
-            river.surface[i] = bed + 0.85f * d;   // near the bank top: small streams are not trenches
+            river.surface[i] = bed + kSurfaceShare * d;   // near the bank top: small streams are not trenches
+            river.area[i] = area[i];
+            river.discharge[i] = s.runoff * area[i];
+            river.slope[i] = slopeHere;
         }
+    }
+
+    // ---- discharge sizing: Manning on the carve's own cross-section (channel_section.py, Task 2) ----
+
+    // Width, carve depth and normal depth of the channel carrying Q (m^3/s) on a fall of `slope` per metre, incised by
+    // `incise` (BuildRiver's steep-slope share): w = clamp(kw Q^0.5); h_n self-consistent with d = clamp(kd h_n) at
+    // S = max(slope, minSlope); d = max(incise clamp(kd h_n), h_n / 0.85).
+    public static void ChannelSize(Settings s, float Q, float slope, float incise, out float width, out float depth, out float normalDepth)
+    {
+        width = Mathf.Clamp(s.widthCoef * Mathf.Sqrt(Mathf.Max(Q, 0f)), s.widthRange.x, s.widthRange.y);
+        normalDepth = NormalDepth(s, Q, Mathf.Max(slope, s.minSlope), width);
+        depth = Mathf.Max(incise * Mathf.Clamp(s.depthFactor * normalDepth, s.depthRange.x, s.depthRange.y), normalDepth / kSurfaceShare);
+    }
+
+    const double kNormalLo = 0.005, kNormalHi = 4.0;   // m: the bisection's bracket (the carve depth is at most 4 m)
+    const int kNormalSteps = 12;
+
+    // The self-consistent Manning normal depth (m) of a channel of width w whose carve depth follows the water,
+    // d = clamp(kd h): a fixed 12-step bisection on log h (0.08 % at the end). Water above the bank top (h > d) spills
+    // onto the floodplain, so h never exceeds d.
+    public static float NormalDepth(Settings s, float Q, float slope, float width)
+    {
+        double lo = Math.Log(kNormalLo), hi = Math.Log(kNormalHi);
+        for (int it = 0; it < kNormalSteps; it++)
+        {
+            double mid = 0.5 * (lo + hi), h = Math.Exp(mid);
+            double d = Math.Min(Math.Max(s.depthFactor * h, s.depthRange.x), s.depthRange.y);
+            if (ManningQ(h, width, d, slope, s.manningN) > Q) hi = mid; else lo = mid;
+        }
+        return (float)Math.Exp(0.5 * (lo + hi));
+    }
+
+    // Manning discharge (m^3/s) at axis depth h in the cut d * smootherstep(r / 1.6 hw) of width w: area exact, wetted
+    // perimeter by 16-point Gauss-Legendre over the bank (channel_section.section). h > d: +infinity (bank full).
+    public static double ManningQ(double h, double width, double d, double slope, double n)
+    {
+        if (h <= 0.0) return 0.0;
+        if (h > d) return double.PositiveInfinity;
+        double L = 0.8 * width;                 // 1.6 hw
+        double us = InvSmootherstep(h / d);     // the waterline, in units of L
+        double A = 2.0 * L * (h * us - d * IntSmootherstep(us));
+        double P = 0.0, half = 0.5 * us;
+        for (int q = 0; q < kGLx.Length; q++)
+        {
+            double u = half * (kGLx[q] + 1.0);
+            double ds = d * DSmootherstep(u) / L;
+            P += kGLw[q] * Math.Sqrt(1.0 + ds * ds);
+        }
+        P *= 2.0 * L * half;
+        if (A <= 0.0 || P <= 0.0) return 0.0;
+        double R = A / P;
+        return A * Math.Pow(R, 2.0 / 3.0) * Math.Sqrt(Math.Max(slope, 0.0)) / n;
+    }
+
+    static double Smootherstep(double u) => u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    static double DSmootherstep(double u) => 30.0 * u * u * (1.0 - u) * (1.0 - u);
+    static double IntSmootherstep(double u) => u * u * u * u * (u * (u - 3.0) + 2.5);   // the integral of smootherstep over [0, u]
+
+    static double InvSmootherstep(double y)
+    {
+        if (y <= 0.0) return 0.0;
+        if (y >= 1.0) return 1.0;
+        double lo = 0.0, hi = 1.0;
+        for (int it = 0; it < 40; it++) { double mid = 0.5 * (lo + hi); if (Smootherstep(mid) < y) lo = mid; else hi = mid; }
+        return 0.5 * (lo + hi);
+    }
+
+    static readonly double[] kGLx, kGLw;   // 16-point Gauss-Legendre on [-1, 1]
+
+    static HydrologySolver()
+    {
+        const int N = 16;
+        kGLx = new double[N]; kGLw = new double[N];
+        for (int i = 0; i < N; i++)
+        {
+            double x = Math.Cos(Math.PI * (i + 0.75) / (N + 0.5)), dp = 0.0;
+            for (int it = 0; it < 100; it++)
+            {
+                double p0 = 1.0, p1 = x;
+                for (int k = 2; k <= N; k++) { double p2 = ((2 * k - 1) * x * p1 - (k - 1) * p0) / k; p0 = p1; p1 = p2; }
+                dp = N * (x * p1 - p0) / (x * x - 1.0);
+                double dx = p1 / dp;
+                x -= dx;
+                if (Math.Abs(dx) < 1e-15) break;
+            }
+            kGLx[i] = x; kGLw[i] = 2.0 / ((1.0 - x * x) * dp * dp);
+        }
+    }
+
+    // ---- world-anchored noise (meander and width variation in the discharge mode) ----
+
+    const float kMeanderGain = 1.64f;    // the world noise's RMS (0.43) to today's two sines' (0.75) (world_meander.py)
+    const float kWidthNoiseGain = 1.17f; // to the RMS of the legacy 1-D noise (0.50)
+    const uint kSeedMeander1 = 101u, kSeedMeander2 = 202u, kSeedWidth = 303u;
+
+    // Zero-mean value noise of world xz at lattice `spacing` (m), two octaves blended by log2(spacing) so it changes
+    // continuously with the spacing (a river's width, hence its meander wavelength, differs a little between two
+    // region solves). Managed and pure: safe on any thread.
+    public static float WorldNoise(Vector2 p, float spacing, uint seed)
+    {
+        double lg = Math.Log(Math.Max(spacing, 1e-3f), 2.0), k = Math.Floor(lg), t = lg - k;
+        double sa = Math.Pow(2.0, k), sb = 2.0 * sa;
+        uint ko = unchecked((uint)(int)k);
+        double na = 2.0 * ValueNoise2(p.x / sa, p.y / sa, unchecked(seed + ko)) - 1.0;
+        double nb = 2.0 * ValueNoise2(p.x / sb, p.y / sb, unchecked(seed + ko + 1u)) - 1.0;
+        return (float)(((1.0 - t) * na + t * nb) / Math.Sqrt((1.0 - t) * (1.0 - t) + t * t));
+    }
+
+    static double ValueNoise2(double x, double z, uint seed)
+    {
+        double fx = Math.Floor(x), fz = Math.Floor(z);
+        long ix = (long)fx, iz = (long)fz;
+        double tx = x - fx, tz = z - fz;
+        double u = tx * tx * (3.0 - 2.0 * tx), v = tz * tz * (3.0 - 2.0 * tz);
+        double a = Lattice(ix, iz, seed), b = Lattice(ix + 1, iz, seed), c = Lattice(ix, iz + 1, seed), dd = Lattice(ix + 1, iz + 1, seed);
+        return (a + (b - a) * u) * (1.0 - v) + (c + (dd - c) * u) * v;
+    }
+
+    static double Lattice(long ix, long iz, uint seed) => (Hash(Hash(unchecked((uint)ix), unchecked((uint)iz)), seed) & 0xFFFF) / 65535.0;
+
+    // The discharge mode's meander: as Meander, but the swing is world noise sampled at the unmeandered point (so it
+    // does not depend on where the solve found the river's source), and the ends taper only at true ends: not where
+    // the river enters from outside the grid (taperStart false) nor where it leaves it (taperEnd false).
+    static void MeanderWorld(Grid g, Settings s, List<Vector2> xz, List<float> fill, List<float> area, bool taperStart, bool taperEnd)
+    {
+        int n = xz.Count;
+        if (s.meander <= 0f || n < 6) return;
+        var arcs = new float[n];
+        for (int i = 1; i < n; i++) arcs[i] = arcs[i - 1] + Vector2.Distance(xz[i], xz[i - 1]);
+        float total = arcs[n - 1];
+        var outp = new Vector2[n];
+        for (int i = 0; i < n; i++)
+        {
+            int a = Mathf.Max(0, i - 2), b = Mathf.Min(n - 1, i + 2);
+            Vector2 dir = (xz[b] - xz[a]);
+            dir = dir.sqrMagnitude > 1e-8f ? dir.normalized : Vector2.right;
+            Vector2 side = new Vector2(-dir.y, dir.x);
+            float run = arcs[b] - arcs[a];
+            float slope = run > 1e-4f ? Mathf.Max(0f, fill[a] - fill[b]) / run : 0f;
+            float flat = 1f - Mathf.Clamp01((slope - 0.004f) / 0.03f);
+            float w = Mathf.Clamp(s.widthCoef * Mathf.Sqrt(s.runoff * Mathf.Max(area[i], 1f)), s.widthRange.x, s.widthRange.y);
+            float lambda = 11f * w;
+            float ends = (taperStart ? Mathf.Clamp01(arcs[i] / lambda) : 1f) * (taperEnd ? Mathf.Clamp01((total - arcs[i]) / lambda) : 1f);
+            float amp = Mathf.Min(s.meander * w, 15f) * flat * ends;
+            float o = amp * kMeanderGain * (WorldNoise(xz[i], 0.25f * lambda, kSeedMeander1) + 0.35f * WorldNoise(xz[i], 0.25f * 0.43f * lambda, kSeedMeander2));
+            for (int k = 0; k < 4 && o != 0f; k++)
+            {
+                float hg = SampleH(g, xz[i] + side * o);
+                if (float.IsNaN(hg) || hg <= fill[i] + 0.25f) break;
+                o *= 0.5f;
+                if (k == 3) o = 0f;
+            }
+            outp[i] = xz[i] + side * o;
+        }
+        for (int i = 0; i < n; i++) xz[i] = outp[i];
     }
 
     // Meanders: the centreline swings sideways on flat ground (amplitude ~ meander widths, wavelength ~ 11

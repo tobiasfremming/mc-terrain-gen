@@ -15,6 +15,7 @@ public class HydrologyAsset : ScriptableObject
     {
         public Vector3[] points;   // xz on the path, y = the bed
         public float[] width, depth, surface;
+        [SerializeField] public float[] discharge;   // m^3/s per point (HydrologySolver: runoff * catchment); null or empty on bakes before Task 3
         public int fromLake = -1, toLake = -1, toRiver = -1;
         public bool leavesRegion;
         [System.NonSerialized] public bool endsInWater;   // runtime: known to end in water not (yet) registered (a cave fall into a great-cavern lake)
@@ -75,7 +76,7 @@ public class HydrologyAsset : ScriptableObject
         foreach (var v in r.rivers)
             rivers.Add(new RiverData
             {
-                points = v.points, width = v.width, depth = v.depth, surface = v.surface,
+                points = v.points, width = v.width, depth = v.depth, surface = v.surface, discharge = v.discharge,
                 fromLake = v.fromLake, toLake = v.toLake, toRiver = v.toRiver, leavesRegion = v.leavesGrid,
             });
         foreach (var l in r.lakes)
@@ -83,11 +84,17 @@ public class HydrologyAsset : ScriptableObject
         foreach (var f in r.falls)
         {
             falls.Add(new FallData { river = f.river, from = f.from, to = f.to, top = f.top, foot = f.foot, drop = f.drop });
-            // the plunge pool: as wide as the river, a third of the drop deep (at most 2.5 m), under the foot's bed
-            var rv = r.rivers[f.river];
-            float w = rv.width[Mathf.Clamp(f.to, 0, rv.width.Length - 1)];
-            float d = Mathf.Min(2.5f, f.drop / 3f);
-            pools.Add(new PoolData { floor = f.foot - Vector3.up * d, radius = Mathf.Max(1.5f, 0.9f * w), depth = d + rv.depth[Mathf.Clamp(f.to, 0, rv.depth.Length - 1)], kind = "plunge" });
+            pools.Add(PlungePool(r, f));
         }
+    }
+
+    // A waterfall's plunge pool: as wide as the river, a third of the drop deep (at most 2.5 m), under the foot's bed.
+    // Pure (no Unity object): RegionHydrology builds the same pools on a worker.
+    public static PoolData PlungePool(HydrologySolver.Result r, HydrologySolver.Fall f)
+    {
+        var rv = r.rivers[f.river];
+        float w = rv.width[Mathf.Clamp(f.to, 0, rv.width.Length - 1)];
+        float d = Mathf.Min(2.5f, f.drop / 3f);
+        return new PoolData { floor = f.foot - Vector3.up * d, radius = Mathf.Max(1.5f, 0.9f * w), depth = d + rv.depth[Mathf.Clamp(f.to, 0, rv.depth.Length - 1)], kind = "plunge" };
     }
 }

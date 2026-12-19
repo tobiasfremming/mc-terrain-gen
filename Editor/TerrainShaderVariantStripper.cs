@@ -109,13 +109,34 @@ namespace TerrainGen.Editor
         public static bool StripKeywordlessForward = true;
 
         // The style mask a variant's keyword set enables. MC_STYLE_* are shader_feature_local, so they are
-        // local keywords and Names() cannot see them: look each up against the shader's own keyword space.
+        // local keywords and Names() cannot see them: each is looked up in the shader's own keyword space
+        // (LocalKeyword) and tested against `set`, which must be a set OF THAT SHADER (the stripper's
+        // ShaderCompilerData.shaderKeywordSet). A hand-made ShaderKeywordSet belongs to no shader and
+        // throws "keyword that comes from a different shader". A style keyword the shader does not
+        // declare is skipped.
         public static uint StyleMaskOf(Shader shader, ShaderKeywordSet set)
         {
             uint mask = 0u;
+            var space = shader.keywordSpace;
             var kws = BiomeStyleMask.StyleKeywords;
             for (int s = 0; s < kws.Length; s++)
-                if (set.IsEnabled(new ShaderKeyword(shader, kws[s]))) mask |= 1u << s;
+            {
+                LocalKeyword kw = space.FindKeyword(kws[s]);
+                if (kw.isValid && set.IsEnabled(kw)) mask |= 1u << s;
+            }
+            return mask;
+        }
+
+        // The same mask from keyword names (tests, tools): bit s = StyleKeywords[s] is in `names`.
+        public static uint StyleMaskOfNames(IEnumerable<string> names)
+        {
+            uint mask = 0u;
+            var kws = BiomeStyleMask.StyleKeywords;
+            foreach (var n in names)
+            {
+                int s = Array.IndexOf(kws, n);
+                if (s >= 0) mask |= 1u << s;
+            }
             return mask;
         }
 
@@ -210,7 +231,14 @@ namespace TerrainGen.Editor
                 SeenAnySandTerrain = true;
                 for (int i = data.Count - 1; i >= 0; i--)
                 {
-                    uint mask = TerrainVariantPolicy.StyleMaskOf(shader, data[i].shaderKeywordSet);
+                    uint mask;
+                    try { mask = TerrainVariantPolicy.StyleMaskOf(shader, data[i].shaderKeywordSet); }
+                    catch (Exception e)
+                    {
+                        // Fail safe: an unreadable variant is kept, never stripped as keyword-less.
+                        if (s_logged.Add("stylemask|" + e.Message)) Debug.LogWarning("[TerrainVariantStripper] style mask unreadable, variant kept: " + e.Message);
+                        continue;
+                    }
                     if (mask == 0u && TerrainVariantPolicy.StripKeywordlessForward) { data.RemoveAt(i); continue; }
                     SeenStyleMasks.Add(mask);
                 }

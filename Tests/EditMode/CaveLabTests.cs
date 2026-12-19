@@ -277,5 +277,33 @@ namespace TerrainGen.Tests
             int poolJobs = jobs.FindAll(j => Mathf.Abs(j.q.depthBelow - 6f) < 1e-3f && j.q.cell == 0.25f).Count;
             Assert.Greater(poolJobs, 0, "the terrace's pools are not among the lab's pours");
         }
+
+        // 2026-12-19 "lakes won't fill in" (.superpowers/sdd/water-look-fixes/lake-fill-report.md): a Cavernic hall's water
+        // reaches up to ~22 m into the edge the hall closes in over (CavernicMath.HallAir, CaveSettings defaults). The box
+        // each lake seed gets (LakeJobs: boxSize = 2 (CavernicLakeReach + 10); FillBasin's square of half boxSize / 2) must
+        // hold all of it: water past the box is a leak, and FillBasin then caps the whole hall under its level.
+        [Test]
+        public void CavernicLakeBox_HoldsTheHallsWater()
+        {
+            const float S = 30f, W = 40f, top = 90f, hx = 200f, hz = 150f;
+            var g = new GreatCavern { cavernic = true, cavernicOrigin = Vector3.zero, cavernicHalf = new Vector3(hx, top, hz), cavernicScale = S, cavernicEdge = W };
+            var seeds = new[] { new Vector3(0f, -1f, 0f), new Vector3(-150f, -1f, -100f), new Vector3(180f, -1f, 120f), new Vector3(-190f, -1f, 140f) };
+            int water = 0, outside = 0; float worst = 0f;
+            foreach (float phase in new[] { 1.3f, 2.7f, 7.9f })
+                for (float x = -hx - W; x <= hx + W; x += 2f)
+                    for (float z = -hz - W; z <= hz + W; z += 2f)
+                    {
+                        if (CavernicMath.HallAir(x, -0.3f, z, 1f, S, hx, top, hz, W, phase) >= 0f) continue;   // water 0.3 m under the level
+                        water++;
+                        foreach (var s in seeds)
+                        {
+                            float over = Mathf.Max(Mathf.Abs(x - s.x), Mathf.Abs(z - s.z)) - (CaveLab.CavernicLakeReach(s, g) + 10f);
+                            if (over > 0f) { outside++; worst = Mathf.Max(worst, over); }
+                        }
+                    }
+            Debug.Log($"[CaveLabTests] Cavernic lake box: {water} water samples, {outside} outside a seed's box (worst {worst:F1} m)");
+            Assert.Greater(water, 10000, "the hall holds water");
+            Assert.AreEqual(0, outside, $"water up to {worst:F1} m outside a seed's box");
+        }
 }
 }

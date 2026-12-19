@@ -1,0 +1,118 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: SandTerrain_ALIEN+MOUNTAIN
+  m_Shader: {fileID: 4800000, guid: 327e2bf6d6fb49d5b638b22b28178984, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords:
+  - MC_STYLE_ALIEN
+  - MC_STYLE_MOUNTAIN
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: -1
+  stringTagMap: {}
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _MainTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _NormalTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _PebbleNormal:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _PebbleTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _RockNormal:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _RockTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _BackfaceDarken: 0.55
+    - _DoloBandContrast: 0.6
+    - _DoloBandDistortion: 3
+    - _DoloBandSpacing: 6
+    - _DoloScreeEnd: 0.75
+    - _DoloScreeStart: 0.25
+    - _DoloSnowBlend: 25
+    - _DoloSnowLine: 1e+9
+    - _DsrtBandContrast: 0.45
+    - _DsrtBandSpacing: 7
+    - _DsrtSandSlope: 0.86
+    - _DsrtSandSlopeWidth: 0.12
+    - _DsrtVarnish: 0.45
+    - _FrostBumpStrength: 1.5
+    - _FrostCrackFreq: 6
+    - _FrostCrackWidth: 0.08
+    - _FrostGlowStrength: 0.6
+    - _FrostScale: 9
+    - _FrostSparkleStrength: 0.35
+    - _FrostWarpStrength: 1.2
+    - _GlitterStrength: 0.25
+    - _LayerDistortion: 1.5
+    - _LayerNoiseScale: 15
+    - _LayerScale: 0.6
+    - _LayerSharpness: 1.6
+    - _MtnBandContrast: 0.35
+    - _MtnBandSpacing: 9
+    - _MtnRockSlope: 0.8
+    - _MtnRockSlopeWidth: 0.14
+    - _NormalStrength: 1
+    - _PebbleTexScale: 1.7
+    - _RockNormalStrength: 1.4
+    - _RockTexScale: 6
+    - _ShadowWarmth: 0.55
+    - _SheenPower: 3.5
+    - _SheenStrength: 0.18
+    - _SlopeEnd: 33
+    - _SlopeStart: 21
+    - _SubLayerIntensity: 0.25
+    - _SubLayerScale: 30
+    - _TexBrightness: 1.22
+    - _TexScale: 3.5
+    - _TintScale: 13
+    - _TintStrength: 0.06
+    - _UseSphericalUp: 0
+    - _VertexAO: 0.75
+    m_Colors:
+    - _CanyonFloorColor: {r: 0.8399999, g: 0.58, b: 0.33999997, a: 1}
+    - _DoloBandColor: {r: 0.86, g: 0.8, b: 0.72, a: 1}
+    - _DoloScreeColor: {r: 0.58, g: 0.56, b: 0.53, a: 1}
+    - _DsrtBandColor: {r: 0.62, g: 0.35999998, b: 0.21999997, a: 1}
+    - _DsrtVarnishColor: {r: 0.29999998, g: 0.19999996, b: 0.15999997, a: 1}
+    - _FrostCrackColor: {r: 0.13999996, g: 0.23999995, b: 0.31999996, a: 1}
+    - _FrostGlowColor: {r: 0.34999996, g: 0.75, b: 1, a: 1}
+    - _Layer1Color: {r: 0.6, g: 0.29999998, b: 0.19999996, a: 1}
+    - _Layer2Color: {r: 0.7, g: 0.5, b: 0.29999998, a: 1}
+    - _Layer3Color: {r: 0.8, g: 0.6, b: 0.39999998, a: 1}
+    - _Layer4Color: {r: 0.9, g: 0.8, b: 0.7, a: 1}
+    - _MtnRockColor2: {r: 0.41999996, g: 0.39999998, b: 0.37999994, a: 1}
+    - _MtnScreeColor: {r: 0.5, g: 0.4699999, b: 0.42999998, a: 1}
+    - _MtnSnowColor: {r: 0.93, g: 0.95, b: 0.97999996, a: 1}
+    - _PlanetCenter: {r: 0, g: 0, b: 0, a: 0}
+    - _SheenColor: {r: 1, g: 0.8, b: 0.54999995, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

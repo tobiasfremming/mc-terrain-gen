@@ -48,20 +48,106 @@ namespace TerrainGen.Tests
             Assert.AreEqual(1u, RunCompute(true, false) & 1u, "enabled multi_compile keyword must be defined");
         }
 
+        // Measured in the Editor (batch 2026-12-19, 6000.2.6f2): a COMPUTE shader gets no
+        // <KW>_KEYWORD_DECLARED macro for a multi_compile_local keyword. The probe used to assert the
+        // opposite (the manual's "for each keyword in a set" is about graphics shaders); that also left
+        // its dynamic-branch bit, which sat under the guard, permanently 0. No project compute shader
+        // relies on the macro. The graphics-shader facts are KeywordProbe_Graphics_* below.
         [Test, Category("GPU")]
-        public void KeywordProbe_DeclaredMacro_Defined()
+        public void KeywordProbe_Compute_NoDeclaredMacro()
         {
-            Assert.AreNotEqual(0u, RunCompute(false, false) & 2u, "_KEYWORD_DECLARED when off");
-            Assert.AreNotEqual(0u, RunCompute(true, false) & 2u, "_KEYWORD_DECLARED when on");
+            Assert.AreEqual(0u, RunCompute(false, false) & 2u, "compute: no _KEYWORD_DECLARED when off");
+            TestContext.WriteLine($"compute _KEYWORD_DECLARED when on: {(RunCompute(true, false) & 2u) != 0}");
         }
 
-        [Test, Category("GPU")]
-        public void KeywordProbe_DynamicBranch_IsRuntimeBool()
+        const string kDynamicCompute = "Assets/TerrainGen/Tests/EditMode/Shaders/KeywordProbeDynamic.compute";
+        const string kDynamicShader = "Hidden/TerrainGen/KeywordProbeDynamic";
+
+        static uint RunDynamicCompute(ComputeShader cs, bool on)
         {
-            // one compiled variant: the keyword is a runtime bool that follows EnableKeyword
-            Assert.AreEqual(0u, RunCompute(false, false) & 8u, "dynamic_branch off");
-            Assert.AreNotEqual(0u, RunCompute(false, true) & 8u, "dynamic_branch on");
-            Assert.AreNotEqual(0u, RunCompute(false, false) & 4u, "defined(dynamic keyword) is true even when off");
+            var kw = new UnityEngine.Rendering.LocalKeyword(cs, "MC_PROBE_D");
+            var buf = new ComputeBuffer(1, sizeof(uint));
+            try
+            {
+                cs.SetKeyword(kw, on);
+                int k = cs.FindKernel("CSProbe");
+                cs.SetBuffer(k, "_Out", buf);
+                cs.Dispatch(k, 1, 1, 1);
+                var r = new uint[1];
+                buf.GetData(r);
+                return r[0];
+            }
+            finally
+            {
+                buf.Release();
+                cs.SetKeyword(kw, false);
+            }
+        }
+
+        // dynamic_branch in a compute shader, without the guard: one compiled variant whose bool
+        // follows the keyword.
+        [Test, Category("GPU")]
+        public void KeywordProbe_Compute_DynamicBranch_IsRuntimeBool()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kDynamicCompute);
+            Assert.IsNotNull(cs, kDynamicCompute + " not found");
+            Assert.IsTrue(cs.HasKernel("CSProbe"), "CSProbe missing: dynamic_branch_local did not compile in a compute shader");
+            var kw = new UnityEngine.Rendering.LocalKeyword(cs, "MC_PROBE_D");
+            Assert.IsTrue(kw.isValid, "MC_PROBE_D is not a local keyword of the probe");
+            Assert.IsTrue(kw.isDynamic, "MC_PROBE_D is not dynamic");
+            uint off = RunDynamicCompute(cs, false), on = RunDynamicCompute(cs, true);
+            TestContext.WriteLine($"compute dynamic_branch bits: off {off}, on {on}");
+            Assert.AreEqual(0u, off & 1u, "dynamic_branch off");
+            Assert.AreEqual(1u, on & 1u, "dynamic_branch on");
+            Assert.AreNotEqual(0u, off & 2u, "defined(dynamic keyword) is true even when off");
+        }
+
+        // The facts in a graphics shader, where D1 (MC_TERRAIN_PULLED, multi_compile_local_vertex) and
+        // URP's fog (dynamic_branch, gated on FOG_LINEAR_KEYWORD_DECLARED) depend on them.
+        [Test, Category("GPU")]
+        public void KeywordProbe_Graphics_DeclaredMacro_AndDynamicBranch()
+        {
+            var sh = Shader.Find(kDynamicShader);
+            Assert.IsNotNull(sh, kDynamicShader + " not found");
+            var mat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave };
+            var m = new UnityEngine.Rendering.LocalKeyword(sh, "MC_PROBE_M");
+            var g = new UnityEngine.Rendering.LocalKeyword(sh, "MC_PROBE_G");
+            Assert.IsTrue(m.isValid && !m.isDynamic, "MC_PROBE_M: a local multi_compile keyword");
+            Assert.IsTrue(g.isValid && g.isDynamic, "MC_PROBE_G: a local dynamic keyword");
+            var rt = RenderTexture.GetTemporary(1, 1, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            var prev = RenderTexture.active;
+            try
+            {
+                Color32 off = Pixel(mat, rt, m, false, g, false), mOn = Pixel(mat, rt, m, true, g, false), gOn = Pixel(mat, rt, m, false, g, true);
+                TestContext.WriteLine($"graphics probe rgba: off {off}, M on {mOn}, G on {gOn}");
+                Assert.AreEqual(0, off.r, "multi_compile_local_vertex off: undefined (D1)");
+                Assert.AreEqual(255, mOn.r, "multi_compile_local_vertex on: defined (D1)");
+                Assert.AreEqual(255, off.g, "multi_compile _KEYWORD_DECLARED");
+                Assert.AreEqual(255, off.b, "dynamic_branch _KEYWORD_DECLARED (URP fog is gated on it)");
+                Assert.AreEqual(0, off.a, "dynamic_branch off");
+                Assert.AreEqual(255, gOn.a, "dynamic_branch on");
+            }
+            finally
+            {
+                RenderTexture.active = prev;
+                RenderTexture.ReleaseTemporary(rt);
+                Object.DestroyImmediate(mat);
+            }
+        }
+
+        static Color32 Pixel(Material mat, RenderTexture rt, UnityEngine.Rendering.LocalKeyword m, bool mOn,
+                             UnityEngine.Rendering.LocalKeyword g, bool gOn)
+        {
+            mat.SetKeyword(m, mOn);
+            mat.SetKeyword(g, gOn);
+            Graphics.Blit(null, rt, mat);
+            RenderTexture.active = rt;
+            var t = new Texture2D(1, 1, TextureFormat.ARGB32, false, true);
+            t.ReadPixels(new Rect(0, 0, 1, 1), 0, 0);
+            Color32 c = t.GetPixel(0, 0);
+            Object.DestroyImmediate(t);
+            return c;
         }
 
         [Test, Category("GPU")]

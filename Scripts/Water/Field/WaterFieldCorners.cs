@@ -10,14 +10,18 @@ using UnityEngine;
 // terrain cuts the water at the contact line. Wet = drawn depth (clamped to the ceiling) > WetDepth, and not full (a
 // layer filled to its ceiling is pressurised: no free surface, no quad).
 // Corner k of cell-layer q (q = local column * Layers + layer, local column = (j - j0) * side + (i - i0)) is entry
-// q * 4 + k, k = sx + 2 sz (sx, sz = 1 on the +x / +z side). Per corner: height, depth (average wet depth; -Sink when
-// sunk), velocity and surface gradient packed as two halves each.
+// q * 4 + k, k = sx + 2 sz (sx, sz = 1 on the +x / +z side). Per corner: height, depth (the mean over its cells, dry
+// ones 0, faded in with their summed weight; 0 when none is wet), velocity and surface gradient packed as two halves each.
+// (2026-12-19 grid fix: cells weigh in over 0.5 .. 1.5 WetDepth instead of switching at WetDepth.)
 // Wet corners of flowing thin water carry the thin lift (ThinLift etc. below, set by WaterFieldSurfaceRenderer; mirror
 // WaterFieldSurfaceRenderer.ThinLift), added before the dry clamp. A second pass (CSShareDry) gives every dry grid vertex
 // one height across the drawn quads that share it - the minimum of their clamped heights - so the shore has no steps.
 public sealed class WaterFieldCorners : IDisposable
 {
     public const float WetDepth = 0.01f, Sink = 0.05f;
+    // WF_DEPTH_FOOT (Shaders/Water/Field/WaterFieldDraw.hlsl): a quad with every corner at or under it is not drawn, and
+    // CSShareDry uses the same rule. Keep the two identical.
+    public const float DepthFoot = 0.001f;
     // A cell-layer with water within FullTol of its ceiling is full (pressurised): no free surface, not drawn, not in its
     // neighbours' corners. A neighbour whose ceiling is RoofTol or more under a corner's reference surface is left out of it.
     public const float FullTol = 0.01f, RoofTol = 0.05f;

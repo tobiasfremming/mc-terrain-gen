@@ -2,8 +2,10 @@
 // One thread per column. _Density holds the terrain's raw density (positive = solid) for every column of the tile,
 // one column after another, _Count samples each, bottom to top at _Step -- the order TerrainGpuSampler.DispatchGrids
 // writes when each column is its own 1 x _Count x 1 request. Includes nothing from the density HLSL.
-// Streams the column: the last four kept open-air intervals live in a small ring (the topmost four are the ones
-// that are kept), intervals thinner than _MinGap are dropped before they are counted, exactly as Extract does.
+// Streams the column: the last four open-air intervals live in a small ring and the first three in lo[] (intervals
+// thinner than _MinGap are dropped before they are counted, exactly as Extract does). Kept, as WaterColumns.KeepIndex:
+// up to four intervals all; more, the lowest WF_KEEP_LOW (from the second when the lowest drains at the scan's bottom)
+// and the topmost 4 - WF_KEEP_LOW.
 // CSExtract writes straight into the sim's own buffers (perf Task 7): _Floor/_Ceil/_Flags at (j*_GridN + i)*4 + l,
 // _Raw[gc] (the builder's N x N raw counts) and _Manning[gc], gc = j*_GridN + i. Manning: with _GpuManning, the
 // hardness is the biome weights from the sampler's flat column cache (one cell per column, so cell == column c)
@@ -41,6 +43,7 @@ uint _HardnessCount;  // biomes summed (min(biomes.Length, 8))
 static const uint WF_COLUMN_STRIDE_FLAT = 24u, WF_COLUMN_W = 0u;   // DensityColumnCache.hlsl's MC_COLUMN_STRIDE_FLAT / MC_COLUMN_W
 
 static const uint WF_VALID = 1u, WF_DRAIN = 2u, WF_SKY = 4u;
+#define WF_KEEP_LOW 2   // WaterColumns.KeepLow
 
 [numthreads(64, 1, 1)]
 void CSExtract(uint3 tid : SV_DispatchThreadID)
@@ -55,6 +58,9 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
     float fl[4] = { 0, 0, 0, 0 };
     float ce[4] = { 0, 0, 0, 0 };
     bool dr[4] = { false, false, false, false };
+    float lf[3] = { 0, 0, 0 };   // the first three intervals, bottom up (WF_KEEP_LOW <= 2, plus one for the drain skip)
+    float lc[3] = { 0, 0, 0 };
+    bool ld0 = false;            // the first one drains (only it can: its floor is the scan's bottom)
     int cnt = 0;
 
     float prev = _Density[baseIdx] - _Iso;
@@ -75,6 +81,9 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
                 fl[0] = fl[1]; fl[1] = fl[2]; fl[2] = fl[3]; fl[3] = pf;
                 ce[0] = ce[1]; ce[1] = ce[2]; ce[2] = ce[3]; ce[3] = y;
                 dr[0] = dr[1]; dr[1] = dr[2]; dr[2] = dr[3]; dr[3] = pd;
+                if (cnt == 0) { lf[0] = pf; lc[0] = y; ld0 = pd; }
+                else if (cnt == 1) { lf[1] = pf; lc[1] = y; }
+                else if (cnt == 2) { lf[2] = pf; lc[2] = y; }
                 cnt++;
             }
             air = nowAir;
@@ -86,6 +95,9 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
         fl[0] = fl[1]; fl[1] = fl[2]; fl[2] = fl[3]; fl[3] = pf;
         ce[0] = ce[1]; ce[1] = ce[2]; ce[2] = ce[3]; ce[3] = 1e6;
         dr[0] = dr[1]; dr[1] = dr[2]; dr[2] = dr[3]; dr[3] = pd;
+        if (cnt == 0) { lf[0] = pf; lc[0] = 1e6; ld0 = pd; }
+        else if (cnt == 1) { lf[1] = pf; lc[1] = 1e6; }
+        else if (cnt == 2) { lf[2] = pf; lc[2] = 1e6; }
         cnt++;
     }
 
@@ -99,11 +111,23 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
         uint f = 0; float fo = 0.0, co = 0.0;
         if (l < n)
         {
-            int s = l + 4 - n;
+            bool d;
+            if (cnt > 4 && l < WF_KEEP_LOW)
+            {
+                // one of the lowest intervals (WaterColumns.KeepIndex); never a drain: a draining lowest one is skipped
+                int s = (ld0 ? 1 : 0) + l;
+                fo = s == 0 ? lf[0] : (s == 1 ? lf[1] : lf[2]);
+                co = s == 0 ? lc[0] : (s == 1 ? lc[1] : lc[2]);
+                d = false;
+            }
+            else
+            {
+                int s = l + 4 - n;   // the ring: interval cnt - 4 + l when cnt > 4
+                fo = fl[s]; co = ce[s]; d = dr[s];
+            }
             f = WF_VALID;
-            if (dr[s] || edge) f |= WF_DRAIN;
-            if (ce[s] > 1e5) f |= WF_SKY;
-            fo = fl[s]; co = ce[s];
+            if (d || edge) f |= WF_DRAIN;
+            if (co > 1e5) f |= WF_SKY;
         }
         _Flags[o] = f; _Floor[o] = fo; _Ceil[o] = co;
     }

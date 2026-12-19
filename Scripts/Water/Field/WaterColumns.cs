@@ -3,7 +3,11 @@ using UnityEngine;
 // Column extraction and neighbour links for the unified water field (docs/superpowers/specs/2026-12-18-unified-water-sim-design.md).
 // Water is simulated per (x,z) column on up to `Layers` stacked open-air intervals: the surface and cave levels.
 // Extract turns one column of density samples into intervals (floor = solid->air going up, ceiling = air->solid,
-// both by linear interpolation of the iso crossing); gaps under MinGap are dropped; the topmost Layers are kept.
+// both by linear interpolation of the iso crossing); gaps under MinGap are dropped. A column with more than Layers
+// intervals keeps its lowest KeepLow and its topmost Layers - KeepLow (KeepIndex), dropping from the middle: water
+// collects at the bottom, in the lakes and halls (and a tunnel may run under a hall), and the top holds the sky and
+// the ground under it. (It kept the topmost Layers: a hall under arches lost the interval its lake lies in, a
+// permanent 1 m dry hole - .superpowers/sdd/water-look-fixes/lake-fill-report.md, round 2.)
 // Link picks, per direction, which layer of the neighbour column each layer exchanges water with. Pure functions
 // over arrays so a worker thread can run them and the GPU kernels can mirror them.
 public static class WaterColumns
@@ -18,7 +22,18 @@ public static class WaterColumns
 
     static readonly int[] DX = { 1, -1, 0, 0 }, DZ = { 0, 0, 1, -1 };
 
-    // Writes the topmost `Layers` intervals into dst..dst+Layers-1 (unused slots: flags 0); returns how many.
+    // Which interval (bottom up, of cnt) slot l of Layers keeps. Up to Layers: all, in order. More: slots below KeepLow
+    // the lowest intervals - from the second when the lowest is open at the scan's bottom (a drain: its water leaves
+    // anyway) - and the rest the topmost. CSExtract keeps the same intervals (WF_KEEP_LOW, at most 2).
+    public const int KeepLow = 2;
+    public static int KeepIndex(int l, int cnt, bool lowestDrains)
+    {
+        if (cnt <= Layers) return l;
+        if (l < KeepLow) return (lowestDrains ? 1 : 0) + l;
+        return cnt - Layers + l;
+    }
+
+    // Writes the kept intervals (KeepIndex) into dst..dst+Layers-1, bottom up (unused slots: flags 0); returns how many.
     // rawCount is the interval count before truncation (after dropping thin gaps).
     public static int Extract(float[] density, int offset, int count, float iso, float yBottom, float step,
                               float[] floors, float[] ceils, uint[] flags, int dst, bool edgeColumn, out int rawCount)
@@ -45,10 +60,10 @@ public static class WaterColumns
             if (ce[k] - fl[k] >= MinGap) { fl[cnt] = fl[k]; ce[cnt] = ce[k]; dr[cnt] = dr[k]; cnt++; }
         rawCount = cnt;
 
-        int first = Mathf.Max(0, cnt - Layers);
+        bool lowestDrains = cnt > 0 && dr[0];
         for (int l = 0; l < Layers; l++)
         {
-            int src = first + l, idx = dst + l;
+            int src = KeepIndex(l, cnt, lowestDrains), idx = dst + l;
             if (src >= cnt) { flags[idx] = 0; floors[idx] = 0f; ceils[idx] = 0f; continue; }
             floors[idx] = fl[src]; ceils[idx] = ce[src];
             uint f = FlagValid;

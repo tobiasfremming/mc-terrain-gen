@@ -45,6 +45,8 @@ public sealed class WaterFieldFalls : MonoBehaviour
         public Vector3 lip, lipDir, landing;
         public bool cave;
         public int[] cellIds;   // sorted
+        public int steps;       // lips chained into this fall (ChainCascades); 1 for a single lip
+        public Vector3[] spine; // a chained fall's fall line, lip to landing (null: the ballistic Arc of one lip)
     }
 
     public ComputeShader lipsShader;
@@ -269,6 +271,7 @@ public sealed class WaterFieldFalls : MonoBehaviour
             if (!groups.TryGetValue(root, out var lst)) groups[root] = lst = new List<int>();
             lst.Add(r);
         }
+        var all = new List<Lip>(groups.Count);
         foreach (var grp in groups.Values)
         {
             int dir = cells[grp[0]].Dir;
@@ -313,10 +316,156 @@ public sealed class WaterFieldFalls : MonoBehaviour
             lip.landing = lip.lip + lip.lipDir * ld;
             lip.landing.y = ly;
             lip.drop = y - ly;
-            if (lip.flow < minFlow || lip.drop < minDrop) continue;
-            dst.Add(lip);
+            lip.steps = 1;
+            all.Add(lip);
         }
+        ChainCascades(all, c);
+        foreach (var lip in all)
+            if (lip.flow >= minFlow && lip.drop >= minDrop) dst.Add(lip);
         return holes;
+    }
+
+    // Cascades are one fall. The field's columns turn a steep chute (CaveNetwork's cave waterfalls: a straight 56-75
+    // degree tunnel from the river's knee down to the plunge pool) into a staircase: the water leaves a lip, lands on
+    // the chute floor a cell or two on, runs down "fed" steps (no lip bit: the sim's lip rule) and leaves the next lip
+    // 1.5-4 m lower. Drawn one by one, a 40-90 m fall was a dozen 2 m sheets hugging the floor - no waterfall
+    // (2026-12-19 waterfall-rooms report). Lip B continues lip A when B's lip is under A's lip and at or under A's
+    // landing (half a cell of slack), and the run from A's landing to B's lip is steeper than 45 degrees beyond two
+    // cells (h <= 2 cells + drop, and at most kChainReach cells): a pool or a flat stretch between two falls keeps them
+    // apart. Each lip continues at most one (the nearest), so chains never fork or loop. A chain is one Lip: the top
+    // lip's place and direction, the last landing, the largest width and flow (the same water passes every step), and
+    // a spine through every step's arc for the sheet.
+    const float kChainReach = 16f;   // cells
+
+    public static void ChainCascades(List<Lip> lips, float cell)
+    {
+        int n = lips.Count;
+        if (n < 2) return;
+        var order = new int[n];
+        for (int k = 0; k < n; k++) order[k] = k;
+        Array.Sort(order, (a, b) => lips[b].lip.y.CompareTo(lips[a].lip.y));
+        var next = new int[n];
+        var taken = new bool[n];
+        for (int k = 0; k < n; k++) next[k] = -1;
+        // the next lip is at most kChainReach cells from the landing: lips bucketed by their lip's column
+        float bucket = kChainReach * cell;
+        long Key(float x, float z) => ((long)Mathf.FloorToInt(x / bucket) << 32) ^ (uint)Mathf.FloorToInt(z / bucket);
+        var byBucket = new Dictionary<long, List<int>>(n);
+        for (int b = 0; b < n; b++)
+        {
+            long k = Key(lips[b].lip.x, lips[b].lip.z);
+            if (!byBucket.TryGetValue(k, out var lst)) byBucket[k] = lst = new List<int>(2);
+            lst.Add(b);
+        }
+        bool any = false;
+        foreach (int a in order)
+        {
+            var A = lips[a];
+            int best = -1; float bestD = float.MaxValue;
+            for (int bz = -1; bz <= 1; bz++)
+                for (int bx = -1; bx <= 1; bx++)
+                {
+                    if (!byBucket.TryGetValue(Key(A.landing.x + bx * bucket, A.landing.z + bz * bucket), out var near)) continue;
+                    foreach (int b in near)
+                    {
+                        if (b == a || taken[b]) continue;
+                        var B = lips[b];
+                        if (B.lip.y > A.lip.y - 0.25f * cell || B.lip.y > A.landing.y + 0.5f * cell) continue;
+                        float h = Vector2.Distance(new Vector2(A.landing.x, A.landing.z), new Vector2(B.lip.x, B.lip.z));
+                        float v = A.landing.y - B.lip.y;
+                        if (h > 2f * cell + v || h > bucket) continue;
+                        float d = h * h + v * v;
+                        if (d < bestD) { bestD = d; best = b; }
+                    }
+                }
+            if (best >= 0) { next[a] = best; taken[best] = true; any = true; }
+        }
+        if (!any) return;
+        var merged = new List<Lip>(n);
+        for (int a = 0; a < n; a++)
+        {
+            if (taken[a]) continue;
+            if (next[a] < 0) { merged.Add(lips[a]); continue; }
+            var head = lips[a];
+            var spine = new List<Vector3>();
+            var ids = new HashSet<int>();
+            var m = head;
+            m.flow = 0f; m.width = 0f; m.steps = 0;
+            for (int k = a; k >= 0; k = next[k])
+            {
+                var s = lips[k];
+                float run = Vector2.Distance(new Vector2(s.lip.x, s.lip.z), new Vector2(s.landing.x, s.landing.z));
+                foreach (var q in Arc(s.lip, s.lipDir, s.speed, s.landing.y, run))
+                {
+                    var p = q;
+                    if (spine.Count > 0) p.y = Mathf.Min(p.y, spine[spine.Count - 1].y - 0.01f);   // the fall line only goes down
+                    spine.Add(p);
+                }
+                foreach (int id in s.cellIds) ids.Add(id);
+                m.flow = Mathf.Max(m.flow, s.flow);
+                m.width = Mathf.Max(m.width, s.width);
+                m.cave |= s.cave;
+                m.landing = s.landing; m.landDepth = s.landDepth;
+                m.steps++;
+            }
+            m.landing.y = Mathf.Min(m.landing.y, spine[spine.Count - 1].y);
+            m.drop = head.lip.y - m.landing.y;
+            m.cellIds = new int[ids.Count];
+            ids.CopyTo(m.cellIds);
+            Array.Sort(m.cellIds);
+            m.cells = m.cellIds.Length;
+            Vector3 runDir = m.landing - head.lip; runDir.y = 0f;
+            if (runDir.magnitude > cell) m.lipDir = runDir.normalized;   // the sheet faces down the chute
+            m.spine = spine.ToArray();
+            merged.Add(m);
+        }
+        // A chute two to five cells wide carries parallel chains (the water spreads across the floor). A chained fall
+        // whose top lies on a bigger chained fall's line (within the two half widths and 1.5 cells, at that height) is
+        // part of it, and so is a single lip there: one sheet, its width and flow added.
+        merged.Sort((a, b) => b.drop.CompareTo(a.drop));
+        var kept = new List<Lip>(merged.Count);
+        var keptIds = new List<HashSet<int>>(merged.Count);
+        foreach (var b in merged)
+        {
+            int into = -1;
+            for (int k = 0; k < kept.Count && into < 0; k++)
+            {
+                var a = kept[k];
+                if (a.spine == null || b.lip.y > a.lip.y + 0.5f * cell || b.lip.y < a.landing.y) continue;
+                Vector3 on = LineAt(a.spine, b.lip.y);
+                float h = Vector2.Distance(new Vector2(on.x, on.z), new Vector2(b.lip.x, b.lip.z));
+                if (h <= 0.5f * (a.width + b.width) + 1.5f * cell) into = k;
+            }
+            if (into < 0) { kept.Add(b); keptIds.Add(new HashSet<int>(b.cellIds)); continue; }
+            var t = kept[into];
+            t.flow += b.flow;
+            t.width = Mathf.Max(t.width, b.width);
+            t.cave |= b.cave;
+            t.steps += b.steps;
+            foreach (int id in b.cellIds) keptIds[into].Add(id);
+            kept[into] = t;
+        }
+        for (int k = 0; k < kept.Count; k++)
+        {
+            var t = kept[k];
+            if (keptIds[k].Count == t.cellIds.Length) continue;
+            t.cellIds = new int[keptIds[k].Count];
+            keptIds[k].CopyTo(t.cellIds);
+            Array.Sort(t.cellIds);
+            t.cells = t.cellIds.Length;
+            kept[k] = t;
+        }
+        lips.Clear();
+        lips.AddRange(kept);
+    }
+
+    // The point of a fall line at height y (its top above, its foot below).
+    static Vector3 LineAt(Vector3[] spine, float y)
+    {
+        if (y >= spine[0].y) return spine[0];
+        for (int i = 0; i + 1 < spine.Length; i++)
+            if (spine[i + 1].y <= y) return Vector3.Lerp(spine[i], spine[i + 1], Mathf.InverseLerp(spine[i].y, spine[i + 1].y, y));
+        return spine[spine.Length - 1];
     }
 
     // Speed (m/s) of water leaving a lip carrying qm m^2/s at depth d (mirrors the compute's LipSpeed): at least
@@ -467,7 +616,7 @@ public sealed class WaterFieldFalls : MonoBehaviour
         if (mat == null) return null;
         float v0 = Mathf.Clamp(l.speed, 0.6f, 6f);
         float landDist = Vector2.Distance(new Vector2(l.lip.x, l.lip.z), new Vector2(l.landing.x, l.landing.z));
-        var spine = Arc(l.lip, l.lipDir, l.speed, l.landing.y, landDist);
+        var spine = l.spine != null && l.spine.Length >= 2 ? new List<Vector3>(l.spine) : Arc(l.lip, l.lipDir, l.speed, l.landing.y, landDist);
         uint seed = (uint)(l.cellIds[0] * 131 + l.dir);
         var s = new Sheet { lip = l };
         s.go = new GameObject($"Fall sheet {l.width:F0} m x {l.drop:F0} m");

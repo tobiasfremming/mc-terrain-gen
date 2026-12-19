@@ -1086,10 +1086,14 @@ public sealed class WaterField : MonoBehaviour
     public event Action PrefilledChanged;
 
     // Floods from the cell-layer at `seed` across links (both ways, see Adjacent) to every connected cell-layer with
-    // floor < level, and sets its depth to min(level, ceil) - floor (never lowering existing water). The level is the
+    // floor < level, and sets its depth to level - floor (never lowering existing water): in a cell-layer under rock below
+    // the level that is past its ceiling, the pressure head the sim's own rest state stores there (head = floor + depth,
+    // uncapped: WaterFieldSim.compute's ceiling rule). Filled only to the ceiling, those cells drew the lake down until
+    // their heads matched it (a Cavernic hall: 0.36 m, the pockets in the Editor 0.14-0.70 m within 70 s; round 2 of
+    // .superpowers/sdd/water-look-fixes/lake-fill-report.md). Drawn surfaces and queries clamp to the ceiling. The level is the
     // design's unless the water would really leave the basin (2026-12-19, bug 1 "lakes too shallow"):
     //  1. Holds? A priority flood from the seed (keyed on the highest floor along the path) looks for a way out below
-    //     the level: a drain cell (the window's edge, the scan's bottom) or a cell past maxRadius (the design's box; the
+    //     the level: a drain cell (the window's edge, the scan's bottom) or a cell outside the design's box (maxRadius: its half side; the
     //     labs' lake pours also call a flood that reaches the box a leak, WaterCaveLakes.Pour). None: the design level
     //     is filled whole, every sub-basin and pothole of the lake included.
     //  2. Leaks: the level is capped 0.02 m under the spill: the way out found in 1, or a rim found first - a crest
@@ -1104,10 +1108,13 @@ public sealed class WaterField : MonoBehaviour
 
     // What the last FillBasin did: the requested level, the lowest way out below it (= requested when it holds), the
     // level filled to, where the cap was found (the spill cell's centre at its floor), the start cell-layer, m^3 added.
+    // skipped: why nothing was looked at (the seed outside the window, its tile not built, no open cell under the level
+    // at it); null when the basin was searched (holds / escape / used are then meaningful).
     public struct FillReport
     {
         public float requested, escape, used;
         public bool holds;
+        public string skipped;
         public Vector3 spillAt, start;
         public int startCell;
         public double added;
@@ -1121,15 +1128,22 @@ public sealed class WaterField : MonoBehaviour
     const float RimBand = 0.4f;
 
     // As above; usedLevel is the level actually filled to (the requested level, or the spill minus 0.02 when lower).
-    // Cells farther than maxRadius (horizontal, from the seed) are neither searched nor filled; reaching one below the
-    // level is a way out.
+    // maxRadius is the design's box: HALF THE SIDE of an axis-aligned square round the seed, as the callers mean it
+    // (CaveLab passes WaterCaveLakes.Request.boxSize / 2, Pour's lattice; WaterLab a radius the square contains). Cells
+    // outside it are neither searched nor filled; reaching one below the level is a way out. (It was a circle of that
+    // radius: a hall whose corners lie past the inscribed circle leaked at its own floor and was capped under it, and
+    // whole lakes stayed empty - .superpowers/sdd/water-look-fixes/lake-fill-report.md.)
     public double FillBasin(Vector3 seed, float level, out float usedLevel, float maxRadius = float.PositiveInfinity)
     {
         usedLevel = level;
-        LastFill = new FillReport { requested = level, escape = level, used = level, startCell = -1 };
+        LastFill = new FillReport { requested = level, escape = level, used = level, startCell = -1, skipped = "no sim" };
         if (_sim == null) return 0;
         int t0 = TileOf(seed);
-        if (t0 < 0 || _state[t0] != TileState.Built) return 0;
+        if (t0 < 0 || _state[t0] != TileState.Built)
+        {
+            LastFill = new FillReport { requested = level, escape = level, used = level, startCell = -1, skipped = t0 < 0 ? "outside the window" : "its tile is not built" };
+            return 0;
+        }
         int start = CellFor(seed);
         var g = _grid; int L = WaterColumns.Layers, n = g.N, ts = WaterColumnsGpu.TileSize;
         if (start < 0 || !(g.Floor[start] < level))
@@ -1149,15 +1163,18 @@ public sealed class WaterField : MonoBehaviour
                         if (best < 0 || g.Floor[k] < g.Floor[best]) best = k;
                     }
                 }
-            if (best < 0) return 0;
+            if (best < 0)
+            {
+                LastFill = new FillReport { requested = level, escape = level, used = level, startCell = -1, skipped = "no open cell under the level at the seed" };
+                return 0;
+            }
             start = best;
         }
-        float r2 = maxRadius * maxRadius;
         bool Within(int ni, int nj)
         {
             if (float.IsPositiveInfinity(maxRadius)) return true;
             float dx = g.Origin.x + (ni + 0.5f) * g.Cell - seed.x, dz = g.Origin.z + (nj + 0.5f) * g.Cell - seed.z;
-            return dx * dx + dz * dz <= r2;
+            return Mathf.Abs(dx) <= maxRadius && Mathf.Abs(dz) <= maxRadius;
         }
         var rep = new FillReport { requested = level, startCell = start, start = CellCentre(start) };
         float escape = SpillHeight(start, level, Within, 0f, out int escAt);
@@ -1190,7 +1207,7 @@ public sealed class WaterField : MonoBehaviour
             int col = idx / L, i = col % n, j = col / n;
             if ((fl & WaterColumns.FlagValid) != 0 && (fl & WaterColumns.FlagDrain) == 0)
             {
-                fills.Add((idx, Mathf.Min(level, g.Ceil[idx]) - g.Floor[idx]));
+                fills.Add((idx, level - g.Floor[idx]));   // past the ceiling: the pressure head (see above)
                 i0 = Mathf.Min(i0, i); i1 = Mathf.Max(i1, i); j0 = Mathf.Min(j0, j); j1 = Mathf.Max(j1, j);
             }
             if ((fl & WaterColumns.FlagValid) == 0) continue;

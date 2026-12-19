@@ -79,7 +79,7 @@ Shader "MarchingCubes/Water/FieldSurface"
         float _ThinSlopeLo, _ThinSlopeHi;                          // the surface slope over which water counts as flowing
         float _ThinLift;                                           // the corner pass's thin lift (WaterFieldCorners.ThinLift)
 
-        #define WF_DEPTH_FOOT 0.001   // depth (m) under which nothing is drawn: WFDepthAlpha's foot and the quad cull
+        #include "WaterFieldDraw.hlsl"   // WF_DEPTH_FOOT (m): WFDepthAlpha's foot and the quad cull, shared with CSShareDry
         float2 WFUnpack(uint u) { return float2(f16tof32(u & 0xffffu), f16tof32(u >> 16)); }
 
         // "Flowing": a sloped surface AND moving water, 0..1 (mirror: WaterFieldSurfaceRenderer.ThinFlow). Standing water
@@ -390,7 +390,9 @@ Shader "MarchingCubes/Water/FieldSurface"
                 float3 glint = sky * sun.color * pow(saturate(dot(N, H)), glintPow) * 3.0 * _ReflectionStrength * step(0.0, dot(nGeo, sun.direction));
 
                 float3 col = lerp(water, refl, F) + (glint + plSpec) * shore;
-                float contact = saturate(path0 * cosView / WF_CONTACT_FADE);   // the ground through the sheet: soft
+                // the ground through the sheet: soft. Kept on the ray gap (round 1, model): on the shore fade's blended
+                // thickness it multiplies that term's lattice in twice (sheet alpha cell-lattice x4.4 -> x9.7)
+                float contact = saturate(path0 * cosView / WF_CONTACT_FADE);
 
                 // whitewater from the Froude number: calm below 0.5, rapids above 1 (and denser with speed)
                 float Fr = speed / sqrt(9.81 * max(depth, 0.01));

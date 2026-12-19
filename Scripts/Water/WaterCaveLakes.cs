@@ -38,6 +38,7 @@ public static class WaterCaveLakes
         public WaterBodyDesc desc;
         public bool spilled;        // the design level leaked: the level was lowered to the spill
         public bool excluded;       // no lake can stand here (no air under the design level, or the basin drains): no water, not an error
+        public bool covered;        // (with excluded) not poured: the seed lies in a lake already poured at its level (WaterCaveLakeQueue)
         public int attempts;
         public long allocBytes;
         public List<Vector4> rocks;
@@ -327,6 +328,12 @@ public static class WaterCaveLakes
 // most `maxWorkers` worker threads at once; finished pours are handed to `apply` on the main thread, nearest first,
 // while the frame's budget lasts (at least one per Tick). Tick does no pouring itself. Not thread-safe: Tick from one
 // thread (the main thread).
+// With onePourPerLake (the lab's start lakes; not WaterRepour, which re-pours a body it poured before): one body, one
+// pour. A job whose seed lies in a lake already poured at its design level is not poured (Result
+// covered + excluded), and it waits while a pour at its level whose box holds its seed runs. A Cavernic hall has a
+// seed per patch of water (CaveNetwork.CavernicLakeSeeds, ~25 a hall) and they are all one lake at the hall's level:
+// each poured the whole hall again (8-16 s of worker time each, 2026-12-19 Editor batch: the lab's lakes did not
+// finish within 120 s) and the duplicates were drawn over each other.
 public sealed class WaterCaveLakeQueue
 {
     public sealed class Job
@@ -346,6 +353,7 @@ public sealed class WaterCaveLakeQueue
     Job _uploading;
     public int maxWorkers = Mathf.Clamp(System.Environment.ProcessorCount - 2, 1, 4);
     public float startRange = 400f;
+    public bool onePourPerLake;
 
     readonly System.Func<bool> _cancelled;   // cached: no allocation per start
 
@@ -387,12 +395,13 @@ public sealed class WaterCaveLakeQueue
     {
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         lastUploadMs = lastApplyMs = 0; lastUploadSteps = lastApplied = 0;
-        // start the nearest pending pours within range
+        // start the nearest pending pours within range (none in a lake poured at its level, none behind a running pour)
         while (_running < maxWorkers)
         {
             Job best = null; float bd = startRange * startRange;
-            foreach (var j in _jobs) if (j.state == 0) { float d = Dist2(j, viewer); if (d <= bd) { bd = d; best = j; } }
+            foreach (var j in _jobs) if (j.state == 0 && !(onePourPerLake && Waits(j))) { float d = Dist2(j, viewer); if (d <= bd) { bd = d; best = j; } }
             if (best == null) break;
+            if (onePourPerLake && Covered(best)) { best.result = s_covered; best.state = 2; continue; }
             Start(best);
         }
         lastStartMs = Ms(t0, System.Diagnostics.Stopwatch.GetTimestamp());
@@ -423,6 +432,36 @@ public sealed class WaterCaveLakeQueue
             apply?.Invoke(best);
             lastApplyMs += Ms(u1, System.Diagnostics.Stopwatch.GetTimestamp()); lastApplied++;
         }
+    }
+
+    static readonly WaterCaveLakes.Result s_covered = new WaterCaveLakes.Result
+    {
+        excluded = true, covered = true, why = "its seed is in a lake already poured at its level",
+    };
+    const float kSameLevel = 0.05f;   // m: design levels this close are one lake's
+
+    // A pour at j's design level is running and its box holds j's seed: j may be in that lake (Covered, once it lands).
+    bool Waits(Job j)
+    {
+        foreach (var o in _jobs)
+        {
+            if (o.state != 1 || Mathf.Abs(o.request.targetLevel - j.request.targetLevel) > kSameLevel) continue;
+            float h = 0.5f * o.request.boxSize;
+            if (Mathf.Abs(o.request.seed.x - j.request.seed.x) <= h && Mathf.Abs(o.request.seed.z - j.request.seed.z) <= h) return true;
+        }
+        return false;
+    }
+
+    // j's seed lies in the water of a lake poured (and landed) from the same design level.
+    bool Covered(Job j)
+    {
+        foreach (var o in _jobs)
+        {
+            if (o == j || o.state < 2 || o.result == null || !o.result.ok || o.result.desc.footprint == null) continue;
+            if (Mathf.Abs(o.request.targetLevel - j.request.targetLevel) > kSameLevel) continue;
+            if (o.result.desc.footprint.Contains(j.request.seed)) return true;
+        }
+        return false;
     }
 
     void Start(Job j)

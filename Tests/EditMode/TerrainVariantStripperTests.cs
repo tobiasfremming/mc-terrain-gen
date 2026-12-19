@@ -146,16 +146,24 @@ namespace TerrainGen.Tests
             }
         }
 
-        // Per-chunk biome materials Task 5. MC_STYLE_* are local keywords: StyleMaskOf reads them by shader.
+        // Per-chunk biome materials Task 5. MC_STYLE_* are local keywords: StyleMaskOf reads them through
+        // the shader's keyword space. A ShaderKeywordSet bound to SandTerrain only exists inside a build's
+        // stripper callback (a hand-made one belongs to no shader and throws "keyword that comes from a
+        // different shader", Editor batch 2026-12-19), so this checks the two halves it relies on: every
+        // style keyword is a static local keyword of SandTerrain, and the bit order.
         [Test]
         public void Policy_StyleMaskOf_ReadsLocalKeywords()
         {
             var sh = Shader.Find("MarchingCubes/Sand Terrain");
             Assert.IsNotNull(sh);
-            var set = new UnityEngine.Rendering.ShaderKeywordSet();
-            set.Enable(new UnityEngine.Rendering.ShaderKeyword(sh, "MC_STYLE_SAND"));
-            set.Enable(new UnityEngine.Rendering.ShaderKeyword(sh, "MC_STYLE_FROST"));
-            Assert.AreEqual(0x09u, TerrainVariantPolicy.StyleMaskOf(sh, set));
+            foreach (var name in BiomeStyleMask.StyleKeywords)
+            {
+                var kw = sh.keywordSpace.FindKeyword(name);
+                Assert.IsTrue(kw.isValid, name + " is not a local keyword of SandTerrain");
+                Assert.IsFalse(kw.isDynamic, name + " must be a variant keyword (shader_feature_local)");
+            }
+            Assert.AreEqual(0x09u, TerrainVariantPolicy.StyleMaskOfNames(new[] { "MC_STYLE_SAND", "MC_STYLE_FROST", "FOG_LINEAR" }));
+            Assert.AreEqual(0u, TerrainVariantPolicy.StyleMaskOfNames(new string[0]));
         }
 
         [Test]

@@ -64,15 +64,88 @@ namespace TerrainGen.Tests
             Assert.Greater(fl[0], 19f);
         }
 
+        // More than Layers intervals: the lowest KeepLow (2) and the topmost two are kept, the middle dropped (2026-12-19
+        // round 2: the topmost four were kept, and a lake in a hall under arches lost its interval - a dry 1 m hole).
         [Test]
-        public void Extract_SixGaps_KeepsTopFour_RawCountSix()
+        public void Extract_SixGaps_KeepsLowestTwoAndTopTwo_RawCountSix()
         {
             // Solid with 6 air gaps of 2 m, every 5 m starting at y=0.
             var col = Column(y => (y >= 0f && y < 30f && Mathf.Repeat(y, 5f) < 2f) ? -1f : 1f, -5f, 40f);
             int n = Run(col, -5f, out var fl, out var ce, out var fg, out int raw);
             Assert.AreEqual(4, n);
             Assert.AreEqual(6, raw);
-            Assert.AreEqual(10f, fl[0], 0.6f); // the topmost four of floors at 0,5,10,..,25
+            Assert.AreEqual(2, WaterColumns.KeepLow);
+            // of floors at 0, 5, 10, .., 25: 0 and 5 (the lowest two), 20 and 25 (the topmost two), bottom up
+            Assert.AreEqual(0f, fl[0], 0.6f); Assert.AreEqual(5f, fl[1], 0.6f);
+            Assert.AreEqual(20f, fl[2], 0.6f); Assert.AreEqual(25f, fl[3], 0.6f);
+            for (int l = 0; l < 4; l++) Assert.AreEqual(WaterColumns.FlagValid, fg[l], $"slot {l}: valid, no drain, no sky");
+        }
+
+        // The lowest interval open at the scan's bottom is a drain: it is skipped and the two over it are kept.
+        [Test]
+        public void Extract_SixGaps_AirAtBottom_SkipsTheDrain()
+        {
+            // air from the scan's bottom to 2, then gaps at 5, 10, .., 25 (6 intervals), sky over 32
+            var col = Column(y => y < 2f || (y >= 5f && y < 30f && Mathf.Repeat(y, 5f) < 2f) || y >= 32f ? -1f : 1f, -5f, 40f);
+            int n = Run(col, -5f, out var fl, out var ce, out var fg, out int raw);
+            Assert.AreEqual(4, n);
+            Assert.AreEqual(7, raw);
+            // intervals: drain [-5,2], 5, 10, 15, 20, 25, sky 32: kept 5, 10 (the lowest two over the drain), 25, 32
+            Assert.AreEqual(5f, fl[0], 0.6f); Assert.AreEqual(10f, fl[1], 0.6f);
+            Assert.AreEqual(25f, fl[2], 0.6f); Assert.AreEqual(32f, fl[3], 0.6f);
+            Assert.AreEqual(0u, fg[0] & WaterColumns.FlagDrain);
+            Assert.AreNotEqual(0u, fg[3] & WaterColumns.FlagSky);
+        }
+
+        // A Cavernic hall (CavernicMath.HallAir, CaveSettings defaults) under 40 m of rock with a fault rift (a 12 m slot from
+        // the surface into the hall's roof) over it and a tunnel 25 m under its water. Of the lake columns (design water 0.3 m
+        // under the hall's level) with more intervals than layers, at most 5 % lose the water's interval (the old rule, the
+        // topmost four: 163 of 197; this one: 4, each with the tunnel and a submerged pocket under the water - 3 intervals
+        // below it). Offline on the real Extract: .superpowers/sdd/water-look-fixes/lake-fill-report.md, round 2.
+        sealed class RiftHallField : DensityField
+        {
+            public override float Sample(Vector3 p, float fw)
+            {
+                float x = p.x - 32f, z = p.z - 32f;
+                float d = Mathf.Min(CavernicMath.HallAir(x + 100f, p.y, z + 60f, 1f, 30f, 160f, 90f, 110f, 40f, 1.3f), 130f - p.y);
+                d = Mathf.Min(d, Mathf.Max(Mathf.Max(Mathf.Abs(x) - 6f, Mathf.Abs(z) - 20f), 10f - p.y));   // the rift
+                float ty = p.y + 25f;
+                return Mathf.Min(d, Mathf.Sqrt(ty * ty + (z - 8f) * (z - 8f)) - 3f);                        // the tunnel
+            }
+            protected override void OnValidate() { }
+        }
+
+        [Test]
+        public void Extract_HallUnderRift_KeepsTheWatersInterval()
+        {
+            var f = ScriptableObject.CreateInstance<RiftHallField>();
+            var g = Built(f, 64, -40f, 140f);
+            int lake = 0, kept = 0, over = 0, overLake = 0, lostOver = 0;
+            const float y = -0.3f;   // the hall's level is 0
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    int c = j * g.N + i;
+                    if (g.RawCounts[c] > WaterColumns.Layers) over++;
+                    // design water here, in an interval thick enough to keep (air 0.6 m over and under the point)
+                    float px = i + 0.5f, pz = j + 0.5f;
+                    if (!(f.Sample(new Vector3(px, y, pz), 1f) < 0f && f.Sample(new Vector3(px, y + 0.6f, pz), 1f) < 0f
+                          && f.Sample(new Vector3(px, y - 0.6f, pz), 1f) < 0f)) continue;
+                    lake++;
+                    bool has = false;
+                    for (int l = 0; l < WaterColumns.Layers; l++)
+                    {
+                        int k = g.Index(i, j, l);
+                        if ((g.Flags[k] & WaterColumns.FlagValid) != 0 && g.Floor[k] <= y && g.Ceil[k] >= y) { has = true; break; }
+                    }
+                    if (has) kept++;
+                    if (g.RawCounts[c] > WaterColumns.Layers) { overLake++; if (!has) lostOver++; }
+                }
+            Object.DestroyImmediate(f);
+            Debug.Log($"[WaterColumnsTests] rift hall: {lake} lake columns ({overLake} with > {WaterColumns.Layers} intervals, {lostOver} of them lost the water's interval), the water's interval kept in {kept}; {over} columns with > {WaterColumns.Layers}");
+            Assert.Greater(lake, 1000, "the hall holds water in the tile");
+            Assert.Greater(overLake, 20, "lake columns with more intervals than layers: the keep rule is exercised");
+            Assert.LessOrEqual(lostOver * 20, overLake, "at most 5 % of them lose the interval their water lies in");
         }
 
         [Test]

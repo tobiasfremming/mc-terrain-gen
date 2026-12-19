@@ -27,6 +27,36 @@ MonoBehaviour:
   edgeHeight: 0
   edgeBand: 0.2
   terrainMaterial: {fileID: 2100000, guid: 18c6bc84e3bc488bb08862a1ca3ff129, type: 2}
+  styleVariantCarriers:
+  - {fileID: 2100000, guid: f20cc20922a5e1c4a8ebb3ca39afac20, type: 2}
+  - {fileID: 2100000, guid: 3adc307c777236740a9b6e790f2aef78, type: 2}
+  - {fileID: 2100000, guid: e501972e43be58549a6e765014e1ed2b, type: 2}
+  - {fileID: 2100000, guid: 90cdd472fbe0ecc4fb8a4256ba01bcea, type: 2}
+  - {fileID: 2100000, guid: a532425c628415741a548e9eb969c84a, type: 2}
+  - {fileID: 2100000, guid: 6c61568f81b3f6a418fd6bf132b9c625, type: 2}
+  - {fileID: 2100000, guid: 7c458a2eecbf95f4987fd0ee50c4fbb3, type: 2}
+  - {fileID: 2100000, guid: 81bffee44059252459d2e3fed3cfd9c4, type: 2}
+  - {fileID: 2100000, guid: e95e6ba71e8706c429b27825269bcc42, type: 2}
+  - {fileID: 2100000, guid: 58779d21d60157d4fadf7f75ba637194, type: 2}
+  - {fileID: 2100000, guid: 4f8773dd9b778d046bb49df1eff02277, type: 2}
+  - {fileID: 2100000, guid: c8d5b5631ff9ccf4a81603e2912bcbcb, type: 2}
+  - {fileID: 2100000, guid: 01574d4b14b6fef46b5b8e3849a309c1, type: 2}
+  - {fileID: 2100000, guid: 209fb4c191b8af14fa7cd5b16bbf9956, type: 2}
+  - {fileID: 2100000, guid: 58a11c0c900217142877a5bf8e84e513, type: 2}
+  - {fileID: 2100000, guid: 55c1d9b66528e9d45bd586cc3bb661bd, type: 2}
+  - {fileID: 2100000, guid: eed770fb0421e6845a87aa69cb196577, type: 2}
+  - {fileID: 2100000, guid: 42ffba0ab86c1b6488bc61f081469462, type: 2}
+  - {fileID: 2100000, guid: 2184476544a878644aff26f002fa5733, type: 2}
+  - {fileID: 2100000, guid: 9fbf6c317dc6e2344a6ec25ecb80ef0d, type: 2}
+  - {fileID: 2100000, guid: d63be0a92d92a8a42b59d1c014bb9330, type: 2}
+  - {fileID: 2100000, guid: 22c5fb1f7755af044a615c8cbe936b92, type: 2}
+  - {fileID: 2100000, guid: 479a6c1e5ddd4404ab307118bd8b6b4a, type: 2}
+  - {fileID: 2100000, guid: b67be8161a9c6ec41a9a3edc03f3841e, type: 2}
+  - {fileID: 2100000, guid: 90fe60759cdce494785e574b8dece069, type: 2}
+  - {fileID: 2100000, guid: c29beeb9dc0f42a4fb9a3a0379c0952b, type: 2}
+  - {fileID: 2100000, guid: e9c53ca422fea964e8de8054ad2661a8, type: 2}
+  - {fileID: 2100000, guid: 1b9f1f80c8b37e9469c587dbf183d090, type: 2}
+  - {fileID: 2100000, guid: 5bd25478ad19ad545a659bc4b3d7034a, type: 2}
   labTiles:
     enabled: 1
     tileSize: 400

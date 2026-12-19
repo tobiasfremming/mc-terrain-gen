@@ -70,7 +70,10 @@ namespace TerrainGen.Tests
 
         // Meshes the chunks at the given (x, z) sites in one direct-upload
         // batch and hands the jobs to `apply` while the mesher (whose output
-        // slot ApplyBuild copies from) is alive. Every job's slot is released
+        // slot ApplyBuild copies from) is alive. Assert "still in flight"
+        // INSIDE `apply`: the mesher's Dispose runs
+        // AsyncGPUReadback.WaitAllRequests, which lands every collider
+        // readback before this returns (editor batch 2026-12-19, run 1). Every job's slot is released
         // afterwards, as MCChunkManager.RecycleJob does.
         static void MeshDirect(Vector2[] sites, System.Action<List<ChunkMeshJob>> apply)
         {
@@ -163,10 +166,10 @@ namespace TerrainGen.Tests
             MeshDirect(new[] { new Vector2(0f, 0f) }, jobs =>
             {
                 Assert.IsTrue(c.ApplyBuild(jobs[0]), "direct LOD0 apply");
+                Assert.Greater(c.RenderMesh.GetIndexCount(0), 0u, "drawn before its collider");
+                Assert.IsTrue(c.ColliderPending, "collider readback in flight");
+                Assert.IsNull(c.ColliderMesh, "no collider until the readback lands");
             });
-            Assert.Greater(c.RenderMesh.GetIndexCount(0), 0u, "drawn before its collider");
-            Assert.IsTrue(c.ColliderPending, "collider readback in flight");
-            Assert.IsNull(c.ColliderMesh, "no collider until the readback lands");
 
             AsyncGPUReadback.WaitAllRequests();
             Assert.IsFalse(c.ColliderReadbackFailed, "readback failed");
@@ -208,14 +211,14 @@ namespace TerrainGen.Tests
             {
                 Assert.IsTrue(c.ApplyBuild(jobs[0]), "apply A direct");
                 a = ReadRender(c.RenderMesh);
-            });
-            Assert.IsTrue(c.ColliderPending, "A's readback in flight");
-            Assert.IsTrue(c.ApplyBuild(b), "apply B on the CPU: collider bound inline");
-            Assert.IsFalse(c.ColliderPending, "B's collider decision supersedes A's readback");
+                Assert.IsTrue(c.ColliderPending, "A's readback in flight");
+                Assert.IsTrue(c.ApplyBuild(b), "apply B on the CPU: collider bound inline");
+                Assert.IsFalse(c.ColliderPending, "B's collider decision supersedes A's readback");
+            }); // the mesher's Dispose waits on every readback: A lands here, after B
             var gb = ReadCollider(c.RenderMesh);
             Assert.IsFalse(SameGeometry(a, gb), "the two sites must give different geometry");
 
-            AsyncGPUReadback.WaitAllRequests(); // A lands now, after B
+            AsyncGPUReadback.WaitAllRequests();
             Assert.IsTrue(c.FinishColliderBake());
             Assert.IsFalse(c.ColliderPending);
             Assert.AreSame(c.RenderMesh, c.ColliderMesh, "collider still B's shared render mesh");
@@ -227,9 +230,13 @@ namespace TerrainGen.Tests
         public void ColliderReadback_CancelledIsDropped()
         {
             var c = NewLod0Chunk();
-            MeshDirect(new[] { new Vector2(0f, 0f) }, jobs => Assert.IsTrue(c.ApplyBuild(jobs[0])));
-            c.CancelPendingColliderBake();
-            Assert.IsFalse(c.ColliderPending, "a released chunk waits for nothing");
+            MeshDirect(new[] { new Vector2(0f, 0f) }, jobs =>
+            {
+                Assert.IsTrue(c.ApplyBuild(jobs[0]));
+                Assert.IsTrue(c.ColliderPending, "readback in flight");
+                c.CancelPendingColliderBake();
+                Assert.IsFalse(c.ColliderPending, "a released chunk waits for nothing");
+            }); // the readback lands in the mesher's Dispose, after the cancel
             AsyncGPUReadback.WaitAllRequests();
             Assert.IsNull(c.ColliderMesh, "the cancelled readback never binds");
             Assert.IsFalse(c.ColliderPending);
@@ -300,10 +307,13 @@ namespace TerrainGen.Tests
         public void IsLevel0ColliderReady_FalseWhileReadbackPending()
         {
             var c = NewLod0Chunk();
-            MeshDirect(new[] { new Vector2(0f, 0f) }, jobs => Assert.IsTrue(c.ApplyBuild(jobs[0])));
-            Assert.IsTrue(c.ColliderPending, "pending until the readback lands");
-            Assert.IsFalse(c.FinishColliderBake(), "the pump must keep a chunk whose readback is in flight");
-            Assert.IsTrue(c.ColliderPending);
+            MeshDirect(new[] { new Vector2(0f, 0f) }, jobs =>
+            {
+                Assert.IsTrue(c.ApplyBuild(jobs[0]));
+                Assert.IsTrue(c.ColliderPending, "pending until the readback lands");
+                Assert.IsFalse(c.FinishColliderBake(), "the pump must keep a chunk whose readback is in flight");
+                Assert.IsTrue(c.ColliderPending);
+            });
 
             AsyncGPUReadback.WaitAllRequests();
             Assert.IsTrue(c.FinishColliderBake());
