@@ -46,6 +46,12 @@ public class TerrainDigger : MonoBehaviour
 
         if (!Physics.Raycast(aimSource.position, aimSource.forward, out RaycastHit hit, maxDistance))
             return;
+        // A cave crystal (its capsule): dig at its root in the rock, so the dig takes it out (CaveCrystals).
+        if (CaveCrystals.TryCrystalDigPoint(hit.collider, out Vector3 root))
+        {
+            _terrain.Modifications.CarveSphere(root, digRadius, affectsPhysics);
+            return;
+        }
         if (hit.collider.GetComponentInParent<MarchingChunk>() == null)
             return; // only dig terrain
 

@@ -1,0 +1,79 @@
+// Per-chunk biome style mask (BiomeStyleMask.hlsl; C# twin BiomeStyleMask.Compute).
+//
+// Its own asset, not a kernel of TerrainMesh.compute, on purpose: Unity
+// recompiles every kernel of a .compute when any include changes, and
+// TerrainMesh.compute's CSTransition alone takes ~8 minutes of fxc. These two
+// kernels compile in ~2 s, so tuning a mask constant costs that, not a stall.
+//
+// TerrainGpuMesher dispatches CSStyleMask right after TerrainMesh.compute's
+// CSTransition, in the same order on the same device: the counters it reads
+// (vertex count, bounds) are then final, and the bounds hold every vertex
+// AFTER the secondary offset (MC_AccumulateBounds takes pLocal), which is what
+// the mask must cover. It writes one uint per chunk into the SAME counts
+// buffer, in a region after every chunk's counters (_StyleMaskBase + chunk),
+// so the mask rides the one counts readback and TerrainMesh.compute's layout
+// (MC_COUNTS_PER_CHUNK) is untouched. An empty chunk gets 0 (no draw; the
+// union material).
+
+#pragma kernel CSStyleMask
+#pragma kernel CSStyleMaskTest
+
+#include "DensityPlanet.hlsl"     // _PlanetBuf, _BiomeBlendBuf, _BiomeBias, MC_BiomeSelectFromBuffers
+#include "BiomeStyleMask.hlsl"
+
+// TerrainMesh.compute's MeshChunkDesc (TerrainGpuMesher.MeshChunkDesc), read
+// for its origin only: 64 bytes, `float3 origin; float step;` first. Declared
+// as four float4 so this file depends on nothing but that size and that order.
+struct MCSmChunkDesc
+{
+    float4 originStep;   // xyz = chunk world origin, w = step
+    float4 pad0, pad1, pad2;
+};
+
+StructuredBuffer<MCSmChunkDesc> _Desc;
+RWStructuredBuffer<uint> _Counts;
+uint _ChunkCount;
+uint _CountsStride;     // TerrainMesh.compute MC_COUNTS_PER_CHUNK (TerrainGpuMesher.kCountsPerChunk)
+uint _StyleMaskBase;    // first mask element of _Counts (TerrainGpuMesher.kStyleMaskBase)
+
+// The counters are staged through groupshared memory behind a barrier: FXC
+// rejects a barrier (inside MC_StyleMaskGroup) under flow control that depends
+// on a UAV read (X4026), and accepts it once the deciding values come from
+// groupshared memory read after a sync, as TerrainMesh.compute CSFloaters does.
+groupshared uint gSmCounts[7];   // vertex count, bounds min xyz, bounds max xyz
+
+[numthreads(64, 1, 1)]
+void CSStyleMask(uint3 groupId : SV_GroupID, uint gti : SV_GroupIndex)
+{
+    uint chunkIdx = groupId.x;
+    if (chunkIdx >= _ChunkCount) return;                                  // group-uniform
+    uint cbase = chunkIdx * _CountsStride;
+    // slots 0 (vertex count) and 3..8 (local bounds min xyz, max xyz)
+    if (gti < 7u) gSmCounts[gti] = _Counts[cbase + (gti == 0u ? 0u : gti + 2u)];
+    GroupMemoryBarrierWithGroupSync();
+    uint outIdx = _StyleMaskBase + chunkIdx;
+    if (gSmCounts[0] == 0u) { if (gti == 0u) _Counts[outIdx] = 0u; return; }   // empty: no draw
+    float3 o = _Desc[chunkIdx].originStep.xyz;
+    float3 bmin = o + asfloat(uint3(gSmCounts[1], gSmCounts[2], gSmCounts[3]));
+    float3 bmax = o + asfloat(uint3(gSmCounts[4], gSmCounts[5], gSmCounts[6]));
+    uint mask;
+    MC_StyleMaskGroup(bmin, bmax, gti, mask);
+    if (gti == 0u) _Counts[outIdx] = mask;
+}
+
+// Tests only (TerrainGpuStyleMaskTests): the same mask for world boxes given
+// directly. One group per box; _ChunkCount = the number of boxes.
+StructuredBuffer<float4> _StyleMaskTestBoxes;   // 2 per box: min.xyz, max.xyz
+RWStructuredBuffer<uint> _StyleMaskTestOut;     // 1 per box
+
+[numthreads(64, 1, 1)]
+void CSStyleMaskTest(uint3 groupId : SV_GroupID, uint gti : SV_GroupIndex)
+{
+    uint box = groupId.x;
+    if (box >= _ChunkCount) return;                                       // group-uniform
+    float3 bmin = _StyleMaskTestBoxes[2u * box + 0u].xyz;
+    float3 bmax = _StyleMaskTestBoxes[2u * box + 1u].xyz;
+    uint mask;
+    MC_StyleMaskGroup(bmin, bmax, gti, mask);
+    if (gti == 0u) _StyleMaskTestOut[box] = mask;
+}

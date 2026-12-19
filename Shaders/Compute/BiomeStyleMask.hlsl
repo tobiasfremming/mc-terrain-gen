@@ -9,8 +9,10 @@
 // over-inclusion only costs registers. Each function names the C# function it
 // mirrors.
 //
-// Included by TerrainMesh.compute ONLY. Never include it from SandTerrain or
-// anything SandTerrain includes: that is a full terrain recompile for the user.
+// Included by BiomeStyleMask.compute ONLY (its own asset, so tuning a constant
+// here recompiles two small kernels, ~2 s of fxc, not TerrainMesh.compute's
+// CSTransition, ~8 min). Never include it from SandTerrain, TerrainMesh.compute
+// or anything they include.
 // Needs DensityPlanet.hlsl first (_PlanetBuf, _BiomeBlendBuf, _BiomeBias and
 // MC_BiomeSelectFromBuffers).
 //
@@ -33,8 +35,33 @@
 // Flat nodes: 4 ulp of the largest |coordinate| covers a reciprocal-for-divide
 // and a fused or unfused mad in the node position (<= 2 ulp).
 #define MC_SM_GPU_POS_ULPS 4.7683716e-7   // 4 * 2^-23, times max |x|, |z|
-// MC_Fbm / MC_Fbm3 vs TerrainNoise.Fbm / Fbm3: float-level drift (~1e-6).
+// MC_Fbm / MC_Fbm3 vs TerrainNoise.Fbm / Fbm3 once both have the SAME noise
+// input: gradient trig and interpolation drift (~1e-6), absolute.
 #define MC_SM_GPU_RAW 1e-5
+// Noise-INPUT rounding (fix round 1; MC_SmInputSlack). The score line feeds
+// X = w / rs + i * 13.7 (and - i * 7.3, + i * 5.1 on the sphere) to the noise.
+// C# rounds the divide, the product and the add separately; the GPU may use a
+// reciprocal for the divide (D3D11: <= 2.5 ulp) and fuse product and add into
+// one mad. Per axis, with t = |w| / rs and c = the offset magnitude, the two
+// inputs then differ by at most
+//     3 ulp(t) (divide) + 1/2 ulp(c) (product) + 1 ulp(X) (both final roundings, |X| <= t + c)
+//   <= 2^-23 (4 t + 1.5 c).
+// This error is ABSOLUTE in noise units, so near the origin (t ~ 0) it is not
+// covered by MC_SM_GPU_POS_ULPS * max|x|.
+// The octave-1 input inside the noise, Y = X * f + o (Fbm: f = 2, o = 19.19 /
+// -7.77; Fbm3: f = 2.02, o = 13.1 / 7.7 / -5.3), is computed again on both
+// sides from their (already different) X: the product, not exact for f = 2.02,
+// may be fused (1/2 ulp(f X)), and the two final roundings of DIFFERENT values
+// add up to 1 ulp(Y), |Y| <= f (t + c) + |o|. With f <= 2.02 that is, per axis,
+//   <= 2^-23 (3.03 (t + c) + |o|),   sum_axes |o| <= 27 (19.19 + 7.77; 26.1).
+// Octave 0 is X * 1 + 0, exact on both sides. Both stages go through the full
+// noise Lipschitz constant (octave 1's own share is ~1/3 of it: conservative),
+// summed over axes (>= the Euclidean norm):
+//   raw slack = LIP * 2^-23 * (7.03 sum_axes t + 4.53 sum_axes c + 27).
+#define MC_SM_ULP 1.1920929e-7            // 2^-23
+#define MC_SM_OFFSETS_FLAT 21.0           // 13.7 + 7.3, per biome index
+#define MC_SM_OFFSETS_SPHERE 26.1         // 13.7 + 7.3 + 5.1, per biome index
+#define MC_SM_OCTAVE_OFFSETS 27.0         // sum_axes |octave-1 offset|, max of Fbm (26.96) and Fbm3 (26.1)
 // Lab tiles: smoothstep and product drift over up to 8 tiles per slot
 // (BiomeStyleMask's kTileSlack is 1e-6).
 #define MC_SM_GPU_TILE_SLACK 5e-6
@@ -58,6 +85,15 @@
 float4 _BiomeMaskShade[MC_MAX_BIOMES];
 
 groupshared uint gSmMask;
+
+// Raw-score slack for the noise-input rounding above. `tSum` = the sum over
+// axes of the largest |w| / rs, `offSum` = the per-index offset sum, n biomes.
+float MC_SmInputSlack(float lip, float tSum, float offSum, int n)
+{
+    float cSum = offSum * (float)max(n - 1, 0);
+    // stage 1 (call-site input) + stage 2 (octave-1 input), see the derivation above
+    return lip * MC_SM_ULP * ((4.0 + 3.03) * tSum + (1.5 + 3.03) * cSum + MC_SM_OCTAVE_OFFSETS);
+}
 
 // x^e for x >= 0, e > 0 (0^e = 0). exp2/log2 directly: pow() on a value FXC
 // cannot prove non-negative warns (X3571), and log2(0) = -inf gives 0 here.
@@ -295,8 +331,11 @@ MCSmBox MC_SmSetup(float3 bminIn, float3 bmaxIn, BiomeSelectParams P)
             float dn = R + dot(d, nrm);             // (corner - C) . n
             dnMin = min(dnMin, dn);
             if (!(dn > 0.01 * R)) ok = false;       // box reaches far round the sphere (or through the centre)
-            // gnomonic image g = p R / dn; (g - T) . t = (d . t) R / dn + (R / dn - 1) (T . t),
-            // and T . t ~ R * 1e-7 (inside the float budget), so that term is dropped
+            // gnomonic image g = p R / dn; (g - T) . t = (d . t) R / dn + (R / dn - 1) (T . t).
+            // T . t ~ R * 1e-7 and |R / dn - 1| ~ |d . n| / R, so the dropped term is
+            // ~1e-7 |d . n|: millimetres for chunk-sized boxes near the surface (inside
+            // MC_SM_GPU_PLANET_FERR), NOT for boxes large against R (R / dn reaches 100
+            // at the 0.01 R cut-off), which no chunk is
             float sc = R / dn;
             float u = dot(d, t1) * sc, v = dot(d, t2) * sc;
             u0 = min(u0, u); u1 = max(u1, u);
@@ -308,7 +347,9 @@ MCSmBox MC_SmSetup(float3 bminIn, float3 bmaxIn, BiomeSelectParams P)
             // a point moved by d moves its selection point by at most d R / dnMin
             // (MaskPlanet); the float error is on the node's selection point
             float r = 0.5 * sqrt(du * du + dv * dv) + MC_SM_EPS_POS * R / dnMin + MC_SM_GPU_PLANET_FERR * R;
-            B.M = MC_SM_LIP3 / P.regionScale * r + MC_SM_EPS_RAW + MC_SM_GPU_RAW;
+            // selection points have |pos| = R, so sum_axes |pos_i| / rs <= sqrt(3) R / rs
+            B.M = MC_SM_LIP3 / P.regionScale * r + MC_SM_EPS_RAW + MC_SM_GPU_RAW +
+                  MC_SmInputSlack(MC_SM_LIP3, 1.7320508 * R / P.regionScale, MC_SM_OFFSETS_SPHERE, n);
             B.T = T; B.t1 = t1; B.t2 = t2;
             B.u0 = u0; B.u1 = u1; B.v0 = v0; B.v1 = v1;
             B.mode = 3u;
@@ -330,7 +371,8 @@ MCSmBox MC_SmSetup(float3 bminIn, float3 bmaxIn, BiomeSelectParams P)
         else
         {
             float r = 0.5 * sqrt(dx * dx + dz * dz) + MC_SM_EPS_POS + slack;
-            B.M = MC_SM_LIP2 / P.regionScale * r + MC_SM_EPS_RAW + MC_SM_GPU_RAW;
+            B.M = MC_SM_LIP2 / P.regionScale * r + MC_SM_EPS_RAW + MC_SM_GPU_RAW +
+                  MC_SmInputSlack(MC_SM_LIP2, 2.0 * big / P.regionScale, MC_SM_OFFSETS_FLAT, n);
             B.mode = 1u;
         }
     }

@@ -62,6 +62,18 @@ public class MarchingChunk : MonoBehaviour
     // are Raw-addressable, see EnsureMesh.
     public Mesh RenderMesh => _mesh;
 
+    // Biome style mask of the DRAWN mesh (BiomeStyleMask bits) and the style
+    // params version it was computed under (MCChunkManager._styleParamsVersion;
+    // -1 = none). MCChunkManager picks this chunk's material from the pair
+    // (StyleMaterialFor), so it changes exactly when the drawn mesh does: set
+    // by ApplyBuild, and by CommitStaged from the staged build's own mask. A
+    // staged build's mask waits beside the staged mesh until then.
+    // NonSerialized: the manager's version counter restarts on a domain reload.
+    [System.NonSerialized] public uint StyleMask;
+    [System.NonSerialized] public int StyleMaskVersion = -1;
+    uint _stagedStyleMask;
+    int _stagedStyleMaskVersion = -1;
+
     void OnEnable() { Active.Add(this); }
 
     void OnDisable()
@@ -211,6 +223,8 @@ public class MarchingChunk : MonoBehaviour
         if (_staged == null) _staged = NewRenderMesh();
         if (!FillRenderMesh(_staged, job)) return false;
         _hasStaged = true;
+        _stagedStyleMask = job.styleMask;
+        _stagedStyleMaskVersion = job.styleParamsVersion;
         return true;
     }
 
@@ -223,6 +237,10 @@ public class MarchingChunk : MonoBehaviour
         GetComponent<MeshFilter>().sharedMesh = _mesh;
         _staged.Clear(); // the old geometry: free its buffers until the next stage
         _hasStaged = false;
+        StyleMask = _stagedStyleMask; // the mask travels with its mesh
+        StyleMaskVersion = _stagedStyleMaskVersion;
+        _stagedStyleMask = 0u;
+        _stagedStyleMaskVersion = -1;
         MeshVersion++;
         if (!generateCollider) DisableCollider();
         return true;
@@ -232,6 +250,8 @@ public class MarchingChunk : MonoBehaviour
     {
         if (!_hasStaged) return;
         _hasStaged = false;
+        _stagedStyleMask = 0u;
+        _stagedStyleMaskVersion = -1;
         if (_staged != null) _staged.Clear();
     }
 
@@ -264,6 +284,8 @@ public class MarchingChunk : MonoBehaviour
         bool filled = FillRenderMesh(_mesh, job);
         MeshVersion++; // changed either way: a failed fill leaves it empty
         if (!filled) return false; // keep the cooked collider; the rebuild re-cooks it
+        StyleMask = job.styleMask;
+        StyleMaskVersion = job.styleParamsVersion;
         return ApplyCollider(job);
     }
 

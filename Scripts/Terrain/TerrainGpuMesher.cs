@@ -45,15 +45,23 @@ public class TerrainGpuMesher : IDisposable
     const int kSlots = 3;
 
     // Counters per chunk, mirroring MC_COUNTS_PER_CHUNK in the shader:
-    // vertexCount, indexCount, overflow, boundsMin xyz, boundsMax xyz, style
-    // mask (CSStyleMask; 0 = empty chunk or no usable params).
-    const int kCountsPerChunk = 10;
+    // vertexCount, indexCount, overflow, boundsMin xyz, boundsMax xyz.
+    const int kCountsPerChunk = 9;
+    // The counts buffer carries one more region after every chunk's counters:
+    // the style mask of chunk i at kStyleMaskBase + i, written by
+    // BiomeStyleMask.compute CSStyleMask (0 = empty chunk). It rides the same
+    // readback, and TerrainMesh.compute's own layout stays as it was.
+    const int kStyleMaskBase = MaxChunksPerBatch * kCountsPerChunk;
+    const int kCountsLength = kStyleMaskBase + MaxChunksPerBatch;
 
     readonly ComputeShader _shader;
     readonly TerrainGpuSampler _sampler;
     int _kClear = -1, _kPatch = -1, _kVertices = -1, _kTriangles = -1, _kTransition = -1, _kCopyOut = -1;
     int _kFloaters = -1;   // optional: CSFloaters (floating pieces); meshing works without it
-    int _kStyleMask = -1;  // optional: CSStyleMask (counts slot 9); without it every mask is 0, the union material
+    // Optional: BiomeStyleMask.compute (its own asset, so mask tuning never
+    // recompiles TerrainMesh.compute). Without it every mask is 0, the union material.
+    readonly ComputeShader _styleShader;
+    int _kStyleMask = -1;
     // Remove floating pieces (rock wholly inside a chunk, touching nothing) before marching. ChunkMesher.RemoveFloaters is the CPU twin.
     public bool removeFloaters = true;
 
@@ -81,9 +89,11 @@ public class TerrainGpuMesher : IDisposable
         // `generation` invalidates any reference that outlives a forced reset.
         public int outstanding;
         public uint generation;
-        // _styleParamsVersion when this slot's batch was dispatched: what its
-        // counts slot 9 belongs to.
+        // _styleParamsVersion when this slot's batch was dispatched, and
+        // whether CSStyleMask ran for it: the mask region of `counts` is only
+        // meaningful then (CSClear never touches it).
         public int styleVersion;
+        public bool styleRan;
     }
 
     // Persistent, world-independent lookup tables.
@@ -129,14 +139,16 @@ public class TerrainGpuMesher : IDisposable
     readonly List<TerrainGpuSampler.Request> _gridRequests = new();
     readonly List<ChunkMesher.PlannedRequest> _planScratch = new();
     readonly MeshChunkDesc[] _descScratch = new MeshChunkDesc[MaxChunksPerBatch];
-    readonly uint[] _countsScratch = new uint[MaxChunksPerBatch * kCountsPerChunk];
+    readonly uint[] _countsScratch = new uint[kCountsLength];
 
     public bool IsAvailable => _kClear >= 0 && _sampler != null && _sampler.IsWorldGpuCapable;
 
-    public TerrainGpuMesher(ComputeShader shader, TerrainGpuSampler sampler)
+    // `styleMaskShader` = Shaders/Compute/BiomeStyleMask.compute (optional).
+    public TerrainGpuMesher(ComputeShader shader, TerrainGpuSampler sampler, ComputeShader styleMaskShader = null)
     {
         _shader = shader;
         _sampler = sampler;
+        _styleShader = styleMaskShader;
         if (_shader == null || sampler == null || !TerrainGpuSampler.SupportsCompute) return;
 
         // Same defensive binding as TerrainGpuSampler's constructor: a shader
@@ -157,7 +169,9 @@ public class TerrainGpuMesher : IDisposable
         }
 
         if (!TryBindKernel("CSFloaters", out _kFloaters, out _)) _kFloaters = -1;   // optional
-        if (!TryBindKernel("CSStyleMask", out _kStyleMask, out _)) _kStyleMask = -1; // optional
+        if (_styleShader == null || !TryBindKernel(_styleShader, "CSStyleMask", out _kStyleMask, out _,
+                "No per-chunk style masks: every chunk uses the union material; GPU meshing is unaffected."))
+            _kStyleMask = -1; // optional
 
         BuildTables();
     }
@@ -170,30 +184,33 @@ public class TerrainGpuMesher : IDisposable
     // like a nonsense bounds error and says nothing about which kernel or why.
     // Binding one at a time turns that into the kernel's name, and the real
     // compile error is then in the console just above.
-    bool TryBindKernel(string name, out int kernel, out uint groupSize)
+    bool TryBindKernel(string name, out int kernel, out uint groupSize) =>
+        TryBindKernel(_shader, name, out kernel, out groupSize, "GPU meshing disabled; the CPU mesher is unaffected.");
+
+    // `consequence` ends the warning: what failing to bind this kernel costs.
+    bool TryBindKernel(ComputeShader shader, string name, out int kernel, out uint groupSize, string consequence)
     {
         kernel = -1;
         groupSize = 64;
         try
         {
-            if (!_shader.HasKernel(name))
+            if (!shader.HasKernel(name))
             {
-                Debug.LogWarning($"[TerrainGpuMesher] '{_shader.name}' has no kernel '{name}'. " +
-                                 "GPU meshing disabled; the CPU mesher is unaffected.");
+                Debug.LogWarning($"[TerrainGpuMesher] '{shader.name}' has no kernel '{name}'. " + consequence);
                 return false;
             }
-            int k = _shader.FindKernel(name);
+            int k = shader.FindKernel(name);
             if (k < 0) return false;
-            _shader.GetKernelThreadGroupSizes(k, out groupSize, out _, out _);
+            shader.GetKernelThreadGroupSizes(k, out groupSize, out _, out _);
             kernel = k;
             return true;
         }
         catch (Exception e)
         {
-            Debug.LogWarning($"[TerrainGpuMesher] kernel '{name}' in '{_shader.name}' did not compile " +
+            Debug.LogWarning($"[TerrainGpuMesher] kernel '{name}' in '{shader.name}' did not compile " +
                              $"({e.GetType().Name}: {e.Message}). Look for the shader compile error above this " +
                              "line -- a timeout usually means that kernel inlines too much field evaluation. " +
-                             "GPU meshing disabled; the CPU mesher is unaffected.");
+                             consequence);
             return false;
         }
     }
@@ -320,11 +337,11 @@ public class TerrainGpuMesher : IDisposable
         bool holdSlot = false;
         try
         {
-            slot.counts.GetData(_countsScratch, 0, 0, jobs.Count * kCountsPerChunk); // blocking
+            slot.counts.GetData(_countsScratch, 0, 0, kCountsLength); // blocking; 160 bytes, mask region included
             int refs = 0;
             for (int i = 0; i < jobs.Count; i++)
             {
-                if (!DecodeCounts(jobs[i], i, !directUpload, slot.styleVersion, out int vcount, out int icount)) { meshed[i] = false; continue; }
+                if (!DecodeCounts(jobs[i], i, !directUpload, slot.styleVersion, slot.styleRan, out int vcount, out int icount)) { meshed[i] = false; continue; }
                 meshed[i] = true;
                 if (vcount <= 0 || icount <= 0) continue; // legitimately empty
 
@@ -373,6 +390,7 @@ public class TerrainGpuMesher : IDisposable
         public int pendingReads;
         public bool directUpload;
         public int styleVersion;   // the slot's dispatch-time style params version
+        public bool styleRan;      // CSStyleMask ran for this batch
         public Action<bool[]> onComplete;
     }
 
@@ -401,6 +419,7 @@ public class TerrainGpuMesher : IDisposable
             meshed = new bool[jobs.Count],
             directUpload = directUpload,
             styleVersion = slot.styleVersion,
+            styleRan = slot.styleRan,
             onComplete = onComplete,
         };
         for (int i = 0; i < jobs.Count; i++) batch.jobs[i] = jobs[i];
@@ -427,7 +446,7 @@ public class TerrainGpuMesher : IDisposable
         }
 
         NativeArray<uint> data = req.GetData<uint>();
-        int need = batch.count * kCountsPerChunk;
+        int need = kCountsLength;   // every chunk's counters plus the style-mask region
         if (data.Length < need) { FinishBatch(batch); return; }
         NativeArray<uint>.Copy(data, 0, _countsScratch, 0, need);
 
@@ -440,7 +459,7 @@ public class TerrainGpuMesher : IDisposable
         int reads = 0;
         for (int i = 0; i < batch.count; i++)
         {
-            if (!DecodeCounts(batch.jobs[i], i, !batch.directUpload, batch.styleVersion, out vcounts[i], out icounts[i])) continue;
+            if (!DecodeCounts(batch.jobs[i], i, !batch.directUpload, batch.styleVersion, batch.styleRan, out vcounts[i], out icounts[i])) continue;
             if (vcounts[i] > 0 && icounts[i] > 0) reads += 2;
             else batch.meshed[i] = true; // legitimately empty chunk: nothing to read back
         }
@@ -726,16 +745,21 @@ public class TerrainGpuMesher : IDisposable
             _sampler.BindWorldBuffers(_shader, _kTransition);
             DispatchFlat(_kTransition, jobs.Count * faceCellsPerChunk, _transitionGroupSize);
 
-            // After CSTransition: the bounds are final (every vertex, after the
-            // secondary offset). One group per chunk writes counts slot 9. With
-            // no usable params (or no kernel) slot 9 keeps CSClear's 0.
+            // Right after CSTransition, in dispatch order: the bounds are then
+            // final (every vertex, after the secondary offset). One group per
+            // chunk writes its mask into the counts buffer's mask region. With
+            // no usable params (or no kernel) nothing runs and every mask is 0.
             slot.styleVersion = _styleParamsVersion;
-            if (_kStyleMask >= 0 && _styleParams.valid)
+            slot.styleRan = false;
+            // A failed world bind would make Unity skip the dispatch silently,
+            // leaving another batch's masks in the region: skip it ourselves
+            // and leave styleRan false (masks 0, the union).
+            if (_kStyleMask >= 0 && _styleParams.valid && BindStyleMask(_kStyleMask, jobs.Count))
             {
-                _shader.SetVectorArray("_BiomeMaskShade", _styleShade);
-                BindAll(_kStyleMask, slot);
-                _sampler.BindWorldBuffers(_shader, _kStyleMask); // selection params: _BiomeBlendBuf, _BiomeBias, _PlanetBuf
-                _shader.Dispatch(_kStyleMask, jobs.Count, 1, 1);
+                _styleShader.SetBuffer(_kStyleMask, "_Desc", _desc);
+                _styleShader.SetBuffer(_kStyleMask, "_Counts", slot.counts);
+                _styleShader.Dispatch(_kStyleMask, jobs.Count, 1, 1);
+                slot.styleRan = true;
             }
             return slot;
         }
@@ -750,8 +774,8 @@ public class TerrainGpuMesher : IDisposable
     // Reads one chunk's counters out of _countsScratch and prepares the job to
     // receive its data. False means "leave this one to ChunkMesher" (which
     // then computes the style mask itself, from job.styleParams).
-    // `styleVersion` is the batch's dispatch-time version (Slot.styleVersion).
-    bool DecodeCounts(ChunkMeshJob job, int i, bool needPackedArrays, int styleVersion, out int vcount, out int icount)
+    // `styleVersion` / `styleRan` are the batch's (Slot.styleVersion, Slot.styleRan).
+    bool DecodeCounts(ChunkMeshJob job, int i, bool needPackedArrays, int styleVersion, bool styleRan, out int vcount, out int icount)
     {
         int b = i * kCountsPerChunk;
         vcount = icount = 0;
@@ -804,7 +828,7 @@ public class TerrainGpuMesher : IDisposable
         job.bounds = bounds;
         // Stamped only on success: a chunk sent back to ChunkMesher keeps the
         // version its own job.styleParams belong to.
-        job.styleMask = _countsScratch[b + 9];
+        job.styleMask = styleRan ? _countsScratch[kStyleMaskBase + i] : 0u;
         job.styleParamsVersion = styleVersion;
         return true;
     }
@@ -830,6 +854,19 @@ public class TerrainGpuMesher : IDisposable
         _shader.SetBuffer(kernel, "_Verts", slot.verts);
         _shader.SetBuffer(kernel, "_Indices", slot.indices);
         _shader.SetBuffer(kernel, "_Counts", slot.counts);
+    }
+
+    // The style-mask kernel's parameters: world selection buffers (from the
+    // sampler, the same ones the density kernels read), the per-slot shaded
+    // style and exponent, and the counts layout.
+    // False if the world buffers could not be bound: do not dispatch then.
+    bool BindStyleMask(int kernel, int chunkCount)
+    {
+        _styleShader.SetVectorArray("_BiomeMaskShade", _styleShade);
+        _styleShader.SetInt("_ChunkCount", chunkCount);
+        _styleShader.SetInt("_CountsStride", kCountsPerChunk);
+        _styleShader.SetInt("_StyleMaskBase", kStyleMaskBase);
+        return _sampler.BindWorldBuffers(_styleShader, kernel); // _BiomeBlendBuf, _BiomeBias, _PlanetBuf
     }
 
     // Same 65535-groups-per-axis spreading TerrainDensity.compute needs; the
@@ -879,7 +916,7 @@ public class TerrainGpuMesher : IDisposable
                 id = i,
                 verts = new ComputeBuffer(MaxChunksPerBatch * VertexCapacity, Marshal.SizeOf<ChunkMeshJob.PackedVertex>()),
                 indices = new ComputeBuffer(MaxChunksPerBatch * IndexCapacity, sizeof(int)),
-                counts = new ComputeBuffer(MaxChunksPerBatch * kCountsPerChunk, sizeof(uint)),
+                counts = new ComputeBuffer(kCountsLength, sizeof(uint)),
             };
         }
 
@@ -946,11 +983,11 @@ public class TerrainGpuMesher : IDisposable
     // kernel or the world is unavailable. For tests.
     internal bool RunStyleMaskForTest(IReadOnlyList<Vector3> mins, IReadOnlyList<Vector3> maxs, uint[] masks)
     {
-        if (!IsAvailable || mins == null || maxs == null || masks == null) return false;
+        if (!IsAvailable || _styleShader == null || mins == null || maxs == null || masks == null) return false;
         int n = mins.Count;
         if (n == 0 || maxs.Count != n || masks.Length < n || n > kMaxGroupsPerAxis) return false;
-        if (!_shader.HasKernel("CSStyleMaskTest")) return false;
-        int k = _shader.FindKernel("CSStyleMaskTest");
+        if (!_styleShader.HasKernel("CSStyleMaskTest")) return false;
+        int k = _styleShader.FindKernel("CSStyleMaskTest");
         var boxes = new Vector4[2 * n];
         for (int i = 0; i < n; i++)
         {
@@ -960,13 +997,12 @@ public class TerrainGpuMesher : IDisposable
         using var boxBuf = new ComputeBuffer(2 * n, sizeof(float) * 4);
         using var outBuf = new ComputeBuffer(n, sizeof(uint));
         boxBuf.SetData(boxes);
-        _shader.SetVectorArray("_BiomeMaskShade", _styleShade);
-        _shader.SetInt("_ChunkCount", n);
-        _shader.SetBuffer(k, "_StyleMaskTestBoxes", boxBuf);
-        _shader.SetBuffer(k, "_StyleMaskTestOut", outBuf);
-        if (!_sampler.BindWorldBuffers(_shader, k)) return false;
-        _shader.Dispatch(k, n, 1, 1);
+        if (!BindStyleMask(k, n)) return false;
+        _styleShader.SetBuffer(k, "_StyleMaskTestBoxes", boxBuf);
+        _styleShader.SetBuffer(k, "_StyleMaskTestOut", outBuf);
+        _styleShader.Dispatch(k, n, 1, 1);
         outBuf.GetData(masks, 0, 0, n);
         return true;
     }
+
 }

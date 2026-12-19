@@ -33,7 +33,9 @@ public class MeteorImpact : MonoBehaviour
     void OnCollisionEnter(Collision collision)
     {
         if (_hasImpacted || _terrain == null) return;
-        if (collision.collider.GetComponentInParent<MarchingChunk>() == null) return; // only craters terrain
+        // a cave crystal (its capsule) counts as terrain: the crater centres on its root in the rock (CaveCrystals)
+        bool crystal = CaveCrystals.TryCrystalDigPoint(collision.collider, out Vector3 root);
+        if (!crystal && collision.collider.GetComponentInParent<MarchingChunk>() == null) return; // only craters terrain
 
         float speed = collision.relativeVelocity.magnitude;
         if (speed < minImpactSpeed) return;
@@ -42,7 +44,7 @@ public class MeteorImpact : MonoBehaviour
 
         float radius = Mathf.Min(maxRadius, baseRadius + (speed - minImpactSpeed) * radiusPerSpeed);
         ContactPoint contact = collision.GetContact(0);
-        Vector3 center = contact.point - contact.normal * (radius * bite);
+        Vector3 center = crystal ? root : contact.point - contact.normal * (radius * bite);
 
         _terrain.Modifications.CarveSphere(center, radius, affectsPhysics: true);
 

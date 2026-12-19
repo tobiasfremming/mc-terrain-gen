@@ -44,6 +44,12 @@ public class BiomeDensityField : DensityField, ICaveGround
     [Header("Rendering")]
     [Tooltip("Material every chunk in this world renders with (e.g. SandTerrain.mat). All biomes here are shaded by ONE material/shader, cross-faded by vertex-baked weights -- swap this to point the whole world at a different terrain shader. Leave unset to fall back to whatever material is on the chunk prefab.")]
     public Material terrainMaterial;
+    // Written only by Marching Cubes/Terrain/Build Style Variant Carriers. Hidden because an Inspector
+    // object field draws a material's thumbnail, and each carrier's thumbnail compiles its own SandTerrain
+    // variant (31-137 s of fxc). The Debug Inspector still shows the array.
+    [HideInInspector]
+    [Tooltip("Build-only: one SandTerrain material per shipped style mask, so player builds include those variants (TerrainStyleVariantCarriers). Never rendered.")]
+    public Material[] styleVariantCarriers;
 
     // A lab-only layout (RockLab): biomes laid out as a grid of square tiles
     // instead of region noise. Tile k sits at column k % columns, row

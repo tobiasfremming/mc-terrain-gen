@@ -749,5 +749,545 @@ namespace TerrainGen.Tests
             Assert.IsTrue(sawPit, "(3,-1,-3), the pit chamber, is not among the chambers checked");
             Assert.Greater(deep, 0, "no lane column over a pit: the test proves nothing about the carved floor");
         }
+
+        // ---- Task 3: the mesh ----
+
+        static CaveCrystal MeshCrystal(Vector3 axis, uint faces, float twist = 0.3f)
+            => new CaveCrystal { surface = Vector3.zero, axis = axis.normalized, length = 3f, radius = 0.4f, embed = 0.5f, twist = twist, milk = 0.8f, faces = faces, cluster = 0 };
+
+        [Test]
+        public void Mesh_PrismCountsAndTip()
+        {
+            var c = MeshCrystal(Vector3.up, 12345u);
+            var b = new CaveCrystalMesh.Buffers();
+            CaveCrystalMesh.Append(c, Vector3.zero, b);
+            Assert.AreEqual(42, b.v.Count);
+            Assert.AreEqual(18 * 3, b.t.Count);
+            Assert.AreEqual(b.v.Count, b.n.Count); Assert.AreEqual(b.v.Count, b.c.Count); Assert.AreEqual(b.v.Count, b.uv.Count);
+            float max = float.MinValue, min = float.MaxValue;
+            for (int i = 0; i < b.v.Count; i++)
+            {
+                float h = Vector3.Dot(b.v[i], c.axis);
+                max = Mathf.Max(max, h); min = Mathf.Min(min, h);
+                if (Mathf.Abs(h - 3f) < 1e-4f) Assert.AreEqual(0f, b.uv[i].x, 1e-6f, "apex thickness");
+            }
+            Assert.AreEqual(3f, max, 1e-4f); Assert.AreEqual(-0.5f, min, 1e-4f);
+            float topRing = 3f - 1.1f * 0.4f; int ring = 0;
+            for (int i = 0; i < b.v.Count; i++) if (Mathf.Abs(Vector3.Dot(b.v[i], c.axis) - topRing) < 1e-4f) ring++;
+            Assert.AreEqual(24, ring, "the top ring: 2 quad corners + 1 tip-triangle corner per corner... 6 x (2 + 2)");
+            // uv.y: 0 at and below the surface, 1 at the apex; uv.x = 2 x mean apothem
+            for (int i = 0; i < b.v.Count; i++)
+            {
+                float h = Vector3.Dot(b.v[i], c.axis);
+                Assert.AreEqual(Mathf.Clamp01(h / 3f), b.uv[i].y, 1e-4f);
+                Assert.AreEqual(0.8f, b.c[i].r, 1e-6f);
+            }
+        }
+
+        [Test]
+        public void Mesh_FlatNormalsFaceOutward()
+        {
+            foreach (var axis in new[] { Vector3.up, new Vector3(0.3f, -0.8f, 0.5f), Vector3.back, Vector3.down })
+            {
+                var c = MeshCrystal(axis, 777u);
+                var b = new CaveCrystalMesh.Buffers();
+                CaveCrystalMesh.Append(c, new Vector3(5f, 6f, 7f), b);
+                for (int i = 0; i < b.t.Count; i += 3)
+                {
+                    int a = b.t[i], p = b.t[i + 1], q = b.t[i + 2];
+                    Assert.AreEqual(0f, (b.n[a] - b.n[p]).magnitude, 1e-5f); Assert.AreEqual(0f, (b.n[a] - b.n[q]).magnitude, 1e-5f);
+                    Vector3 cen = (b.v[a] + b.v[p] + b.v[q]) / 3f + new Vector3(5f, 6f, 7f);   // back to the crystal's frame
+                    Vector3 rel = cen - Vector3.Dot(cen, c.axis) * c.axis;   // the axis passes through the origin
+                    Assert.Greater(Vector3.Dot(b.n[a], rel), 0f, "normal points out");
+                    Vector3 wind = Vector3.Cross(b.v[p] - b.v[a], b.v[q] - b.v[a]).normalized;   // Unity front faces are clockwise
+                    Assert.Greater(Vector3.Dot(wind, b.n[a]), 0.999f, "winding agrees with the normal");
+                }
+            }
+        }
+
+        [Test]
+        public void Mesh_IrregularFacesStayConvex()
+        {
+            var ap = new float[6];
+            for (uint seed = 1; seed <= 50; seed++)
+            {
+                var c = MeshCrystal(Vector3.up, seed * 2654435761u, seed * 0.1f);
+                CaveCrystalMesh.Apothems(c, ap);
+                for (int i = 0; i < 6; i++)
+                {
+                    Assert.LessOrEqual(ap[i], 0.866f * 0.4f + 1e-5f, "never wider than the placer's bound");
+                    Assert.GreaterOrEqual(ap[i], 0.85f * 0.866f * 0.4f - 1e-5f);
+                }
+                var q = new Vector2[6];
+                for (int i = 0; i < 6; i++) { q[i] = CaveCrystalMesh.Corner(ap, i); Assert.LessOrEqual(q[i].magnitude, 0.4f + 1e-5f, "corner inside the radius bound"); }
+                float sign = 0f;
+                for (int i = 0; i < 6; i++)
+                {
+                    Vector2 e0 = q[(i + 1) % 6] - q[i], e1 = q[(i + 2) % 6] - q[(i + 1) % 6];
+                    Assert.Greater(e0.magnitude, 0.2f * 0.4f, "face width");
+                    float cr = e0.x * e1.y - e0.y * e1.x;
+                    if (sign == 0f) sign = Mathf.Sign(cr);
+                    Assert.AreEqual(sign, Mathf.Sign(cr), "convex");
+                }
+            }
+        }
+
+        [Test]
+        public void Mesh_BoundedByRadiusAndWatertightSides()
+        {
+            for (uint seed = 1; seed <= 20; seed++)
+            {
+                var c = MeshCrystal(new Vector3(0.2f, 1f, -0.4f), seed * 40503u);
+                var b = new CaveCrystalMesh.Buffers();
+                CaveCrystalMesh.Append(c, Vector3.zero, b);
+                var edges = new Dictionary<(long, long), int>();
+                long K(Vector3 v) => ((long)Mathf.RoundToInt(v.x * 1000f) * 73856093L) ^ ((long)Mathf.RoundToInt(v.y * 1000f) * 19349663L) ^ ((long)Mathf.RoundToInt(v.z * 1000f) * 83492791L);
+                for (int i = 0; i < b.v.Count; i++)
+                {
+                    Vector3 v = b.v[i];
+                    float r = (v - Vector3.Dot(v, c.axis) * c.axis).magnitude;
+                    Assert.LessOrEqual(r, c.radius + 1e-4f, "inside the placer's outer bound");
+                }
+                for (int i = 0; i < b.t.Count; i += 3)
+                    for (int k = 0; k < 3; k++)
+                    {
+                        long a = K(b.v[b.t[i + k]]), d = K(b.v[b.t[i + (k + 1) % 3]]);
+                        var key = a < d ? (a, d) : (d, a);
+                        edges[key] = edges.TryGetValue(key, out int n) ? n + 1 : 1;
+                    }
+                int open = 0;
+                foreach (var kv in edges) if (kv.Value == 1) open++;
+                Assert.AreEqual(6, open, "only the six bottom edges are open (no base cap, buried)");
+            }
+        }
+
+        // ---- Task 5: the runtime (CaveCrystals) ----
+        // Each test: the lab world with pCrystal 1, its first buried crystal node n, a CaveCrystals on a
+        // HideAndDontSave GameObject at n (Init with that world and network). ShutdownForTest (OnDisable's body, which
+        // edit mode does not call) stops its worker before the GameObject goes.
+
+        CaveCrystals CrystalRuntime(out BiomeDensityField world, out CaveNetwork net, out CaveNode n)
+        {
+            world = LabWorldCopy(1f, out net);
+            Assert.IsTrue(FirstBuriedCrystal(world, net, 20, out n), "no buried crystal cave within 20 cells");
+            var go = new GameObject("CaveCrystalsTest") { hideFlags = HideFlags.HideAndDontSave };
+            go.transform.position = n.pos;
+            _made.Add(go);
+            var cc = go.AddComponent<CaveCrystals>();
+            cc.Init(world, net, go.transform);
+            return cc;
+        }
+
+        static int SiteMeshes(in CaveNode n)
+        {
+            int k = 0;
+            foreach (var m in Resources.FindObjectsOfTypeAll<Mesh>()) if (m.name == "Cave crystals " + n.cell) k++;
+            return k;
+        }
+
+        [Test]
+        public void Site_CollidersMatchCrystals()
+        {
+            var cc = CrystalRuntime(out _, out _, out var n);
+            try
+            {
+                cc.BuildSiteNowForTest(n);
+                var list = cc.SiteCrystalsForTest(n);
+                Assert.Greater(cc.CrystalCount, 0, "no crystals built");
+                Assert.AreEqual(list.Count, cc.CrystalCount);
+                Assert.AreEqual(cc.CrystalCount, cc.ColliderCount, "a capsule per crystal");
+                var caps = cc.GetComponentsInChildren<CapsuleCollider>(true);
+                Assert.AreEqual(list.Count, caps.Length, "capsules under the component");
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var c = list[i];
+                    var k = caps[i];
+                    Assert.AreEqual(1, k.direction, $"capsule {i}: not along Y");
+                    Assert.Greater(Vector3.Dot(k.transform.up, c.axis), 0.999f, $"capsule {i}: not along the crystal's axis");
+                    Vector3 mid = 0.5f * (c.Base + c.Apex);
+                    Assert.Less((k.transform.TransformPoint(k.center) - mid).magnitude, 1e-3f, $"capsule {i}: centre off Base->Apex's mid point");
+                    Assert.AreEqual(c.embed + c.length, k.height, 1e-3f, $"capsule {i}: height");
+                    Assert.AreEqual(0.9f * c.radius, k.radius, 1e-4f, $"capsule {i}: radius");
+                }
+                Assert.AreEqual(0, cc.GetComponentsInChildren<Light>(true).Length, "no Light for the glow");
+                Debug.Log($"[CaveCrystalTests] {n.cell}: {cc.CrystalCount} crystals, {cc.ColliderCount} capsules");
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        [Test]
+        public void Site_OneMeshOneDrawPerPass()
+        {
+            var cc = CrystalRuntime(out _, out _, out var n);
+            try
+            {
+                cc.BuildSiteNowForTest(n);
+                Assert.AreEqual(1, SiteMeshes(n), "one Mesh for the site");
+                Assert.AreEqual(cc.CrystalCount * 18, cc.TriangleCount, "18 triangles per crystal");
+                Assert.AreEqual(0, cc.GetComponentsInChildren<MeshRenderer>(true).Length, "drawn with Graphics.RenderMesh, no renderers");
+                Debug.Log($"[CaveCrystalTests] {n.cell}: one mesh, {cc.TriangleCount} triangles, one draw per pass");
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        [Test]
+        public void RemoveDugOut_DropsCrystalsWhoseBaseWasDug()
+        {
+            var three = new List<CaveCrystal>
+            {
+                new CaveCrystal { surface = new Vector3(0f, 0f, 0f), axis = Vector3.up, length = 2f, radius = 0.3f, embed = 0.5f, faces = 1u },
+                new CaveCrystal { surface = new Vector3(10f, 0f, 0f), axis = Vector3.up, length = 2f, radius = 0.3f, embed = 0.5f, faces = 2u },
+                new CaveCrystal { surface = new Vector3(0f, 10f, 0f), axis = Vector3.right, length = 2f, radius = 0.3f, embed = 0.5f, faces = 3u },
+            };
+            var keep1 = three[1]; var keep2 = three[2];
+            Assert.AreEqual(1, CaveCrystals.RemoveDugOut(three, new Bounds(three[0].Base, Vector3.one)));
+            Assert.AreEqual(2, three.Count);
+            Assert.IsTrue(SameCrystal(keep1, three[0]) && SameCrystal(keep2, three[1]), "the other two kept, in order");
+
+            // through the component (fix round 1 ruling: a crystal goes only if the physical edit reached it): a real
+            // 1.1 m carve at the first crystal's Base, through the edit cache and RegionModified
+            var cc = EditedCrystalRuntime(out var mods, out var n);
+            try
+            {
+                cc.BuildSiteNowForTest(n);
+                int crystals = cc.CrystalCount, capsules = cc.ColliderCount;
+                var first = cc.SiteCrystalsForTest(n)[0];
+                cc.OnTerrainEdited(new Bounds(first.Base, Vector3.one), true);
+                Assert.AreEqual(crystals, cc.CrystalCount, "an edit event with no carve behind it removes nothing");
+                mods.CarveSphere(first.Base, 1.1f, false);
+                Assert.AreEqual(crystals, cc.CrystalCount, "a visual-only carve removes nothing");
+                mods.CarveSphere(first.Base, 1.1f, true);
+                int removed = crystals - cc.CrystalCount;
+                Assert.GreaterOrEqual(removed, 1, "the carve at its Base removed nothing");
+                foreach (var c in cc.SiteCrystalsForTest(n)) Assert.IsFalse(SameCrystal(c, first), "the carved crystal survived");
+                Assert.AreEqual(capsules - removed, cc.ColliderCount, "capsules after the dig");
+                Assert.AreEqual(cc.CrystalCount, cc.GetComponentsInChildren<CapsuleCollider>(false).Length, "dug capsules released (inactive in the pool)");
+                Assert.AreEqual(cc.CrystalCount * 18, cc.TriangleCount, "mesh re-baked");
+                Assert.AreEqual(1, SiteMeshes(n), "still one Mesh for the site");
+                // rebuilt (dropped and come back): the same list, still without the dug ones
+                var dug = new List<CaveCrystal>(cc.SiteCrystalsForTest(n));
+                cc.DropAllForTest();
+                cc.BuildSiteNowForTest(n);
+                var again = cc.SiteCrystalsForTest(n);
+                Assert.AreEqual(dug.Count, again.Count, "a dug crystal came back on rebuild");
+                for (int i = 0; i < dug.Count; i++) Assert.IsTrue(SameCrystal(dug[i], again[i]), $"crystal {i} differs after the rebuild");
+                Debug.Log($"[CaveCrystalTests] {n.cell}: 1.1 m carve at crystal 0 removed {removed} of {crystals}");
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        [Test]
+        public void Site_DropAndRebuild_SameCrystals_NoLeakedColliders()
+        {
+            var cc = CrystalRuntime(out _, out _, out var n);
+            try
+            {
+                cc.BuildSiteNowForTest(n);
+                var before = new List<CaveCrystal>(cc.SiteCrystalsForTest(n));
+                Assert.Greater(before.Count, 0);
+                cc.DropAllForTest();
+                Assert.AreEqual(0, cc.ColliderCount);
+                Assert.AreEqual(0, cc.SiteCount);
+                foreach (Transform t in cc.transform) Assert.IsFalse(t.name.StartsWith("Crystal colliders"), "leaked " + t.name);
+                Assert.AreEqual(0, SiteMeshes(n), "leaked mesh");
+                cc.BuildSiteNowForTest(n);
+                var after = cc.SiteCrystalsForTest(n);
+                Assert.AreEqual(before.Count, after.Count);
+                for (int i = 0; i < before.Count; i++) Assert.IsTrue(SameCrystal(before[i], after[i]), $"crystal {i} differs after the rebuild");
+                Assert.AreEqual(after.Count, cc.ColliderCount);
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        [Test]
+        public void Component_ReEnable_RestartsWorker()
+        {
+            var cc = CrystalRuntime(out var world, out var net, out var n);
+            try
+            {
+                cc.radius = 20f;          // this node only (pCrystal 1: every cavern is a crystal cave)
+                cc.enabled = false;
+                cc.ShutdownForTest();     // OnDisable's body: the job queue completes
+                cc.enabled = true;
+                cc.Init(world, net, cc.transform);
+                cc.ScanForTest(n.pos);
+                Assert.AreEqual(1, cc.SiteCount);
+                var t0 = DateTime.UtcNow;
+                while (cc.CrystalCount == 0 && (DateTime.UtcNow - t0).TotalSeconds < 10.0)
+                {
+                    cc.Tick();
+                    System.Threading.Thread.Sleep(10);
+                }
+                Assert.Greater(cc.CrystalCount, 0, "the site did not become ready within 10 s: the worker did not restart");
+                Debug.Log($"[CaveCrystalTests] {n.cell}: worker restarted, ready in {(DateTime.UtcNow - t0).TotalSeconds:F1} s");
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        // ---- Task 5, fix round 1: digs read the edit cache; capsules budgeted near the viewer ----
+
+        // The lab world (pCrystal 1) under a physical edit cache, wired as the manager wires it: the component gets the
+        // physics field (base + physical edits) and hears RegionModified.
+        CaveCrystals EditedCrystalRuntime(out TerrainModificationSystem mods, out CaveNode n)
+        {
+            var world = LabWorldCopy(1f, out var net);
+            Assert.IsTrue(FirstBuriedCrystal(world, net, 20, out n), "no buried crystal cave within 20 cells");
+            mods = new TerrainModificationSystem(0.5f, 10f) { baseField = world };
+            var physics = ModifiedDensityField.Create(world, mods.physical);
+            _made.Add(physics);
+            var go = new GameObject("CaveCrystalsTest") { hideFlags = HideFlags.HideAndDontSave };
+            go.transform.position = n.pos;
+            _made.Add(go);
+            var cc = go.AddComponent<CaveCrystals>();
+            cc.Init(physics, net, go.transform);
+            mods.RegionModified += cc.OnTerrainEdited;
+            return cc;
+        }
+
+        static bool InBox(Bounds b, Vector3 p)
+            => p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z;
+
+        // A small dig (TerrainDigger's 1.1 m) at one crystal of a cluster removes the crystals it reached - a probe
+        // (Base, buried middle) within the carve - and none of the neighbours whose probes it missed, though the
+        // padded RegionModified box holds their bases (the brief's bounds rule would have taken them).
+        [Test]
+        public void Dig_SmallCarveNextToCluster_RemovesOnlyTheTouchedCrystals()
+        {
+            const float r = 1.1f;
+            var cc = EditedCrystalRuntime(out var mods, out var n);
+            try
+            {
+                cc.BuildSiteNowForTest(n);
+                var before = new List<CaveCrystal>(cc.SiteCrystalsForTest(n));
+                Bounds box = default;
+                mods.RegionModified += (b, physics) => { if (physics) box = b; };
+                // the target: a crystal with a neighbour in the box whose probes are 1.85 m+ from the carve
+                int target = -1;
+                var spared = new List<CaveCrystal>();
+                for (int i = 0; i < before.Count && target < 0; i++)
+                {
+                    Vector3 at = before[i].Base;
+                    var e = new Bounds(at, Vector3.one * 2f * (r + 2f * 0.5f));   // TerrainModificationSystem.Notify's box for this carve
+                    e.Expand(1f);
+                    spared.Clear();
+                    for (int j = 0; j < before.Count; j++)
+                        if (j != i && InBox(e, before[j].Base) && (before[j].Base - at).magnitude > r + 0.75f
+                            && (CaveCrystals.BuriedMid(before[j]) - at).magnitude > r + 0.75f) spared.Add(before[j]);
+                    if (spared.Count > 0) target = i;
+                }
+                Assert.GreaterOrEqual(target, 0, "no crystal with an untouched neighbour in its box: the test proves nothing");
+                Vector3 c0 = before[target].Base;
+                mods.CarveSphere(c0, r, true);
+                var after = cc.SiteCrystalsForTest(n);
+                var boxRule = new List<CaveCrystal>(before);
+                int boxCount = CaveCrystals.RemoveDugOut(boxRule, box);
+                int removed = before.Count - after.Count;
+                Assert.GreaterOrEqual(removed, 1, "the dig removed nothing");
+                foreach (var c in after) Assert.IsFalse(SameCrystal(c, before[target]), "the crystal whose base was dug survived");
+                foreach (var s in spared)
+                {
+                    bool kept = false;
+                    foreach (var c in after) if (SameCrystal(c, s)) { kept = true; break; }
+                    Assert.IsTrue(kept, "an untouched neighbour in the edit's box was removed");
+                }
+                foreach (var c in before)
+                {
+                    bool kept = false;
+                    foreach (var k in after) if (SameCrystal(k, c)) { kept = true; break; }
+                    float d = Mathf.Min((c.Base - c0).magnitude, (CaveCrystals.BuriedMid(c) - c0).magnitude);
+                    if (!kept) Assert.LessOrEqual(d, r + 0.5f, "a crystal the carve did not reach was removed");
+                    if (d > r + 0.75f) Assert.IsTrue(kept, $"a crystal {d:F2} m from the carve was removed");
+                }
+                Assert.AreEqual(after.Count, cc.ColliderCount, "a capsule per remaining crystal");
+                Assert.Less(removed, boxCount, "no fewer than the bounds rule: the test proves nothing");
+                Debug.Log($"[CaveCrystalTests] {n.cell}: 1.1 m carve removed {removed} (the box rule: {boxCount}); {spared.Count} neighbours in the box kept");
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        // Capsules only near the viewer and at most maxCapsulesPerTick a frame; released (pooled) past physicsRadius +
+        // physicsHysteresis, kept in between, reused from the pool when the viewer comes back.
+        [Test]
+        public void Colliders_BudgetAndPhysicsRadius()
+        {
+            var cc = CrystalRuntime(out _, out _, out var n);
+            try
+            {
+                cc.maxCapsulesPerTick = 32; cc.physicsRadius = 48f; cc.physicsHysteresis = 16f;
+                cc.BuildSiteNowForTest(n, false);
+                Assert.AreEqual(0, cc.ColliderCount, "no capsules before the collider step");
+                var list = new List<CaveCrystal>(cc.SiteCrystalsForTest(n));
+                var b = CaveCrystals.CrystalBounds(list, n.pos);
+                Vector3 top = new Vector3(b.center.x, b.max.y, b.center.z);
+                cc.CollidersForTest(top + Vector3.up * 70f);
+                Assert.AreEqual(0, cc.ColliderCount, "capsules for a site 70 m away");
+                cc.CollidersForTest(top + Vector3.up * 56f);
+                Assert.AreEqual(0, cc.ColliderCount, "the hysteresis band does not start a site");
+                int total = cc.CrystalCount, prev = 0, ticks = 0;
+                while (cc.ColliderCount < total && ticks < 1000)
+                {
+                    cc.CollidersForTest(top + Vector3.up * 40f);
+                    int made = cc.ColliderCount - prev;
+                    Assert.That(made, Is.InRange(1, 32), $"tick {ticks}: {made} new capsules");
+                    prev = cc.ColliderCount;
+                    ticks++;
+                }
+                Assert.AreEqual(total, cc.ColliderCount);
+                Assert.AreEqual((total + 31) / 32, ticks, "ticks to build the site");
+                var caps = cc.SiteCapsulesForTest(n);
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var k = caps[i].GetComponent<CapsuleCollider>();
+                    Assert.Greater(Vector3.Dot(k.transform.up, list[i].axis), 0.999f, $"capsule {i}: axis");
+                    Assert.Less((k.transform.position - 0.5f * (list[i].Base + list[i].Apex)).magnitude, 1e-3f, $"capsule {i}: centre");
+                }
+                cc.CollidersForTest(top + Vector3.up * 56f);
+                Assert.AreEqual(total, cc.ColliderCount, "kept inside the hysteresis band");
+                cc.CollidersForTest(top + Vector3.up * 70f);
+                Assert.AreEqual(0, cc.ColliderCount, "released past physicsRadius + hysteresis");
+                foreach (Transform t in cc.transform) Assert.IsFalse(t.name.StartsWith("Crystal colliders"), "leaked " + t.name);
+                Assert.AreEqual(Mathf.Min(total, cc.maxPooledCapsules), cc.PooledCapsulesForTest, "released capsules pooled");
+                cc.CollidersForTest(top + Vector3.up * 40f);
+                Assert.AreEqual(Mathf.Min(32, total), cc.ColliderCount, "back in range: one budget's worth");
+                Assert.AreEqual(Mathf.Min(total, cc.maxPooledCapsules) - Mathf.Min(32, total), cc.PooledCapsulesForTest, "reused from the pool");
+                Debug.Log($"[CaveCrystalTests] {n.cell}: {total} capsules in {ticks} ticks of 32");
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        // ---- Task 5, fix round 2: teardown destroys (never pools); aiming at a crystal digs it ----
+
+        // Shutdown (OnDisable's body) destroys the sites' capsules with their roots and the pool with its root: no
+        // reparenting and no new pool root during teardown (Unity refuses both while deactivating or unloading).
+        [Test]
+        public void Shutdown_DestroysCapsules_NoPoolDuringTeardown()
+        {
+            var cc = CrystalRuntime(out _, out _, out var n);
+            try
+            {
+                cc.BuildSiteNowForTest(n);
+                Assert.Greater(cc.ColliderCount, 0);
+                int releases = cc.ReleasesForTest;
+                cc.ShutdownForTest();
+                Assert.AreEqual(releases, cc.ReleasesForTest, "teardown went through the pool (reparenting during OnDisable)");
+                Assert.AreEqual(0, cc.transform.childCount, "teardown left (or made) a child: " + (cc.transform.childCount > 0 ? cc.transform.GetChild(0).name : ""));
+                Assert.AreEqual(0, cc.PooledCapsulesForTest, "teardown pooled capsules");
+                // with a pool already holding capsules (a range release), teardown destroys it too
+                cc.Init(LabWorldCopy(1f, out var net2), net2, cc.transform);
+                cc.BuildSiteNowForTest(n);
+                int caps = cc.ColliderCount;
+                cc.CollidersForTest(n.pos + Vector3.up * 500f);
+                Assert.AreEqual(caps, cc.PooledCapsulesForTest, "range release pools");
+                cc.BuildSiteNowForTest(n);
+                releases = cc.ReleasesForTest;
+                cc.ShutdownForTest();
+                Assert.AreEqual(releases, cc.ReleasesForTest, "teardown went through the pool");
+                Assert.AreEqual(0, cc.transform.childCount, "teardown left the pool or a site root");
+                Assert.AreEqual(0, cc.PooledCapsulesForTest);
+                Assert.AreEqual(0, cc.GetComponentsInChildren<CapsuleCollider>(true).Length);
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        // A crystal's capsule maps to its Base (TerrainDigger / MeteorImpact dig there); other colliders do not map;
+        // and a carve at the mapped point takes that crystal out through RegionModified.
+        [Test]
+        public void CrystalHit_DigsAtTheCrystalsBase()
+        {
+            var cc = EditedCrystalRuntime(out var mods, out var n);
+            var other = new GameObject("NotACrystal") { hideFlags = HideFlags.HideAndDontSave };
+            _made.Add(other);
+            try
+            {
+                cc.BuildSiteNowForTest(n);
+                var list = new List<CaveCrystal>(cc.SiteCrystalsForTest(n));
+                var caps = cc.SiteCapsulesForTest(n);
+                for (int i = 0; i < list.Count; i++)
+                {
+                    Assert.IsTrue(CaveCrystals.TryCrystalDigPoint(caps[i].GetComponent<CapsuleCollider>(), out Vector3 root), $"capsule {i} not recognised");
+                    Assert.Less((root - list[i].Base).magnitude, 1e-3f, $"capsule {i}: dig point off the crystal's Base");
+                }
+                Assert.IsFalse(CaveCrystals.TryCrystalDigPoint(other.AddComponent<CapsuleCollider>(), out _), "a capsule outside CaveCrystals mapped");
+                var box = new GameObject("Box") { hideFlags = HideFlags.HideAndDontSave };
+                box.transform.SetParent(cc.transform, false);
+                Assert.IsFalse(CaveCrystals.TryCrystalDigPoint(box.AddComponent<BoxCollider>(), out _), "a non-capsule mapped");
+                UnityEngine.Object.DestroyImmediate(box);
+                // the digger's carve (TerrainDigger.digRadius 1.1) at the mapped point removes the crystal
+                CaveCrystals.TryCrystalDigPoint(caps[0].GetComponent<CapsuleCollider>(), out Vector3 at);
+                mods.CarveSphere(at, 1.1f, true);
+                foreach (var c in cc.SiteCrystalsForTest(n)) Assert.IsFalse(SameCrystal(c, list[0]), "the aimed-at crystal survived its dig");
+                Debug.Log($"[CaveCrystalTests] {n.cell}: dig at crystal 0's capsule root removed {list.Count - cc.CrystalCount}");
+            }
+            finally { cc.ShutdownForTest(); }
+        }
+
+        // ---- Task 6: CaveLab F2 ----
+
+        // The lab lists the crystal caves (the lab world's pCrystal gives a few within its 1500 m), nearest first, and
+        // F2's own teleport path (FindStandPoint, MakeStandable, IsStandable) lands in the first one: in air, inside the
+        // chamber, not in a pool. A search with none in range falls back to the single nearest within CrystalSearchRadius.
+        [Test]
+        public void Lab_FindsACrystalSite()
+        {
+            var world = LabWorld();
+            var net = world.caves.Network(CaveFrame.Flat, world);
+            var lists = new List<CaveSite>();
+            CaveLab.FindCrystalSites(net, Vector2.zero, 1500f, lists);
+            Assert.GreaterOrEqual(lists.Count, 1, "no crystal cave listed");
+            for (int i = 0; i < lists.Count; i++)
+            {
+                Assert.AreEqual(CaveSiteKind.Crystal, lists[i].kind);
+                Assert.IsTrue(lists[i].node.crystal);
+                if (i > 0) Assert.LessOrEqual(lists[i - 1].distance, lists[i].distance);
+            }
+            var n = lists[0].node;
+            Assert.IsFalse(n.lake, "a crystal cave has no pool");
+            Assert.IsTrue(CaveLab.FindStandPoint(world, n, out Vector3 p), "FindStandPoint found no spot");
+            Assert.IsTrue(CaveLab.MakeStandable(world, ref p), "MakeStandable failed");
+            Assert.IsTrue(CaveLab.IsStandable(world, p), "landing point is not standable (air at feet, middle, head)");
+            Assert.Less(new Vector2(p.x - n.pos.x, p.z - n.pos.z).magnitude, CaveNetwork.CrystalRadii.x * 1.1f, "landing outside the chamber (plan)");
+            Assert.Greater(p.y, n.floorAlt, "landing below the chamber floor");
+            Assert.Less(p.y, n.floorAlt + 9.1f, "landing above the chamber ceiling");
+
+            // the 6 km fallback: 100 m from the node, a 10 m radius holds none -> exactly one site, within the search radius
+            var far = new List<CaveSite>();
+            var centre = new Vector2(n.pos.x + 100f, n.pos.z);
+            CaveLab.FindCrystalSites(net, centre, 10f, far);
+            Assert.AreEqual(1, far.Count, "fallback should list exactly the nearest crystal cave");
+            Assert.AreEqual(CaveSiteKind.Crystal, far[0].kind);
+            Assert.LessOrEqual(far[0].distance, CaveLab.CrystalSearchRadius);
+        }
+
+        // ---- Task 7: perf report ----
+
+        // First three crystal caves of the lab world: Place and Append timed, counts logged. Asserts only the caps.
+        [Test]
+        public void Perf_CrystalSiteReport()
+        {
+            var world = LabWorldCopy(1f, out var net);
+            world.Sample(Vector3.zero, 0.5f);   // the network's first build outside the timing
+            int site = 0;
+            foreach (var n in CaveOpeningTests.Nodes(net, 30))
+            {
+                if (!n.crystal) continue;
+                var list = new List<CaveCrystal>();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                int samples = CaveCrystalPlacer.Place(world, net, n, list);
+                double placeMs = sw.Elapsed.TotalMilliseconds;
+                sw.Restart();
+                var b = new CaveCrystalMesh.Buffers();
+                foreach (var c in list) CaveCrystalMesh.Append(c, n.pos, b);
+                double bakeMs = sw.Elapsed.TotalMilliseconds;
+                int giants = 0;
+                foreach (var c in list) if (c.giant) giants++;
+                int tris = b.t.Count / 3;
+                Debug.Log($"[CaveCrystals] site {site}: {list.Count} crystals ({giants} giants), {tris} tris, {b.v.Count} verts, {list.Count} capsules, {samples} field samples, place {placeMs:F1} ms, bake {bakeMs:F1} ms, draws/site: 1 forward + 1 depth-normals + shadow casters");
+                Assert.LessOrEqual(list.Count, 400, "crystal cap");
+                Assert.LessOrEqual(tris, 400 * CaveCrystalMesh.kTrisPerCrystal, "triangle cap");
+                Assert.LessOrEqual(samples, 120000, "sample cap");
+                if (++site == 3) break;
+            }
+            Assert.Greater(site, 0, "no crystal node within 30 cells");
+        }
     }
 }

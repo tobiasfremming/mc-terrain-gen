@@ -2,7 +2,7 @@ using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 
-public enum CaveSiteKind { Cavern, Entrance, Skylight, Lake, Waterfall }
+public enum CaveSiteKind { Cavern, Entrance, Skylight, Lake, Waterfall, Crystal }
 
 // One thing worth visiting in the cave network: a lattice node and what it is.
 public struct CaveSite
@@ -27,9 +27,10 @@ public struct CaveSite
 //
 //   F5   next cavern             F6  next entrance           F7  next skylight cavern
 //   F8   next lake cavern        F9  next waterfall (the cave falls of CaveNetwork.StreamPaths, from the pool rim)
+//   F2   next crystal cave (a quartz chamber, searched out to 6 km: CaveNetwork.CrystalCavernsNear)
 //   F10  fly to the surface straight above the player
 //   F4   lantern on/off (caves are dark: CaveLight, Task 7A); hold Y brighter, U dimmer (reach follows)
-//   Shift + F5..F9 goes to the previous site of that kind.
+//   Shift + F2, F5..F9 goes to the previous site of that kind.
 // The label at the top left reads "Cavern 3/12 - 140 m below the surface, 78 x 90 m, 28 m high".
 // Keys avoid the player's own (R digs, WASD, Q/E, Space, Shift) and the other labs' brackets.
 //
@@ -56,6 +57,8 @@ public class CaveLab : MonoBehaviour
     public WaterPreset caveLake;
     [Tooltip("Task 7D: the small dripstones' material (Config/Rocks/Rock.mat, GPU instancing on); none: no instanced dripstones.")]
     public Material dripstoneMaterial;
+    [Tooltip("The quartz crystals' material (Config/CaveCrystal.mat). None: CaveCrystals finds the shader by name.")]
+    public Material crystalMaterial;
 
     [Header("Water field (unified water sim, Phase 1)")]
     [Tooltip("Run the live water field instead of the old water (pour lakes, stream ribbons, fall sheets, drips - not built, the code stays). " +
@@ -78,17 +81,22 @@ public class CaveLab : MonoBehaviour
 
     public KeyCode cavernKey = KeyCode.F5, entranceKey = KeyCode.F6, skylightKey = KeyCode.F7, lakeKey = KeyCode.F8,
                    waterfallKey = KeyCode.F9, surfaceKey = KeyCode.F10, lanternKey = KeyCode.F4,
-                   lanternBrighterKey = KeyCode.Y, lanternDimmerKey = KeyCode.U, streamKey = KeyCode.F11;
+                   lanternBrighterKey = KeyCode.Y, lanternDimmerKey = KeyCode.U, streamKey = KeyCode.F11,
+                   crystalKey = KeyCode.F2;   // (F1: the Grass and Rock labs; F3: CreatureDebugView)
     [Tooltip("Lantern brightness change per second while Y/U is held (a factor: 2 = doubles each second).")]
     public float lanternRampPerSecond = 2.5f;
     public float lanternMinIntensity = 0.1f, lanternMaxIntensity = 400f;
 
     public const float SurfaceScanTop = 700f, SurfaceScanStep = 2f;
     public const float TerraceSearchRadius = 6000f;   // feedback C9: F5 reaches the nearest terrace cavern this far out
+    public const float CrystalSearchRadius = 6000f;   // F2 reaches the nearest crystal cave this far out
     public const float StandClearance = 2f;   // the player's centre this far above the floor (CharacterController height 2)
 
-    readonly List<CaveSite>[] _sites = new List<CaveSite>[5];
-    readonly int[] _index = new int[5];
+    readonly List<CaveSite>[] _sites = new List<CaveSite>[6];
+    readonly int[] _index = new int[6];
+    CaveCrystals _crystals;
+    Vector3Int? _crystalCell;   // the crystal cave the label describes (its count lands when its site is built)
+    const string CrystalCountToken = "\u0001";
     DensityField _field;
     string _label = "Caves: searching...";
     GUIStyle _style;
@@ -120,7 +128,7 @@ public class CaveLab : MonoBehaviour
         yield return ListSites(net, ground);
         int greatCount = _sites[0].FindAll(x => x.great).Count;
         Debug.Log($"[CaveLab] Within {searchRadius:F0} m: {greatCount} great caverns, {_sites[0].Count - greatCount} caverns, {_sites[1].Count} entrances, " +
-                  $"{_sites[2].Count} skylights, {_sites[3].Count} lake caverns, {_sites[4].Count} waterfalls.");
+                  $"{_sites[2].Count} skylights, {_sites[3].Count} lake caverns, {_sites[4].Count} waterfalls, {_sites[5].Count} crystal caves.");
         if (_sites[0].Count == 0) { _label = "CaveLab: no cavern within " + searchRadius.ToString("F0") + " m"; yield break; }
 
         // wait for the player (PlayerBootstrap builds it on the first frames)
@@ -172,6 +180,7 @@ public class CaveLab : MonoBehaviour
         }
 
         FindSites(caves, net, searchCentre, searchRadius, _sites);
+        FindCrystalSites(net, searchCentre, searchRadius, _sites[(int)CaveSiteKind.Crystal]);
         // feedback C9: a terrace cavern listed beyond the lab's radius: resolve the cliff mouths round it on the
         // background worker too, so jumping there samples no unresolved mouth on the main thread
         foreach (var site in _sites[(int)CaveSiteKind.Cavern])
@@ -204,6 +213,13 @@ public class CaveLab : MonoBehaviour
             drip.material = dripstoneMaterial;
             var cam = Camera.main;
             drip.Init(_field, net, cam != null ? cam.transform : transform);
+        }
+        {   // the quartz (CaveCrystals): the PHYSICS field (_field), so only real digs take a crystal out; with or without dripstones
+            _crystals = GetComponent<CaveCrystals>();
+            if (_crystals == null) _crystals = gameObject.AddComponent<CaveCrystals>();
+            _crystals.material = crystalMaterial;
+            var cam = Camera.main;
+            _crystals.Init(_field, net, cam != null ? cam.transform : transform);
         }
 
         var entrances = _sites[(int)CaveSiteKind.Entrance];
@@ -244,10 +260,25 @@ public class CaveLab : MonoBehaviour
         return open && inRock > 0 && outside > 0;
     }
 
+    // The crystal caves (CaveNetwork.CrystalCavernsNear, flat worlds only) within `radius` of `centre`, nearest first;
+    // none there: the nearest one within CrystalSearchRadius (so F2 finds one even when the lab's radius holds none).
+    public static void FindCrystalSites(CaveNetwork net, Vector2 centre, float radius, List<CaveSite> into)
+    {
+        var nodes = new List<CaveNode>();
+        net.CrystalCavernsNear(centre, radius, nodes);
+        if (nodes.Count == 0 && CrystalSearchRadius > radius)
+        {
+            net.CrystalCavernsNear(centre, CrystalSearchRadius, nodes);
+            if (nodes.Count > 1) nodes.RemoveRange(1, nodes.Count - 1);   // nearest first
+        }
+        foreach (var n in nodes)
+            into.Add(new CaveSite { kind = CaveSiteKind.Crystal, node = n, distance = Vector2.Distance(new Vector2(n.pos.x, n.pos.z), centre) });
+    }
+
     // ---- enumeration (pure: settings + network in, sites out; used by the tests) --------------------------------
 
     // Appends to into[kind] every site of the flat-frame network within `radius` of `centre`, nearest first. A node
-    // can be in several lists (a skylight cavern is also a cavern). into must hold five lists (CaveSiteKind order).
+    // can be in several lists (a skylight cavern is also a cavern). into must hold five lists (the sixth, crystal caves: FindCrystalSites) (CaveSiteKind order).
     // Entrances: only nodes with a cliff mouth (the network must be the one built with the world's ground).
     public static void FindSites(CaveSettings s, CaveNetwork net, Vector2 centre, float radius, List<CaveSite>[] into)
     {
@@ -445,6 +476,7 @@ public class CaveLab : MonoBehaviour
         if (Input.GetKeyDown(skylightKey)) Cycle(CaveSiteKind.Skylight, dir);
         if (Input.GetKeyDown(lakeKey)) Cycle(CaveSiteKind.Lake, dir);
         if (Input.GetKeyDown(waterfallKey)) Cycle(CaveSiteKind.Waterfall, dir);
+        if (Input.GetKeyDown(crystalKey)) Cycle(CaveSiteKind.Crystal, dir);
         if (Input.GetKeyDown(streamKey)) GoToStream();
         if (Input.GetKeyDown(surfaceKey)) FlyToSurface();
         if (Input.GetKeyDown(lanternKey) && _lamp != null) _lamp.SetActive(!_lamp.activeSelf);
@@ -687,7 +719,9 @@ public class CaveLab : MonoBehaviour
         string size = site.node.cavern
             ? $"{2f * site.node.radii.x:F0} x {2f * site.node.radii.z:F0} m, {2f * site.node.radii.y:F0} m high"
             : "tunnel junction";
-        if (site.cavernicHall)
+        if (kind == CaveSiteKind.Crystal)
+            size = $"Crystal cave, {site.distance:F0} m from the lab centre, {CrystalCountToken} quartz crystals";
+        else if (site.cavernicHall)
             size = $"Cavernic hall (under the fault rift, Leon Denise's cave): {2f * site.greatCavern.cavernicHalf.x:F0} x {2f * site.greatCavern.cavernicHalf.z:F0} m, {site.greatCavern.cavernicHalf.y:F0} m over its water, {site.greatCavern.floorAlt - site.greatCavern.cavernicOrigin.y:F0} m under the ledge";
         else if (site.great && site.greatCavern.style == 3)
             size = $"Terrace cavern: {site.greatCavern.Width:F0} m long, {site.greatCavern.ceilingAlt - site.greatCavern.floorAlt:F0} m down a walkable slope with gour pools to the island lake ({site.greatCavern.LakeArea:F0} m2); {site.distance:F0} m from the lab centre";
@@ -700,8 +734,9 @@ public class CaveLab : MonoBehaviour
         if (kind == CaveSiteKind.Waterfall)
             size = $"Waterfall: {site.fall.top.y - site.fall.bottom.y:F0} m drop, {site.fall.width:F1} m wide" + (site.fall.poolRadius > 0f ? $", plunge pool r {site.fall.poolRadius:F1} m" : ", into a lake");
         string extra = mouth ? ", facing the mouth" : kind == CaveSiteKind.Skylight ? ", look up" : kind == CaveSiteKind.Lake ? ", lake on the floor" : "";
+        _crystalCell = kind == CaveSiteKind.Crystal ? site.node.cell : (Vector3Int?)null;
         return $"{kind} {idx + 1}/{count} - {depth}, {size}{extra}\n" +
-               $"[{cavernKey} cavern, {entranceKey} entrance, {skylightKey} skylight, {lakeKey} lake, {waterfallKey} waterfall, " +
+               $"[{cavernKey} cavern, {entranceKey} entrance, {skylightKey} skylight, {lakeKey} lake, {waterfallKey} waterfall, {crystalKey} crystal cave, " +
                $"Shift = previous, {surfaceKey} surface]";
     }
 
@@ -1115,12 +1150,15 @@ public class CaveLab : MonoBehaviour
     void OnGUI()
     {
         if (_label == null) return;
+        string label = _label;
+        if (_crystalCell.HasValue && label.Contains(CrystalCountToken))
+            label = label.Replace(CrystalCountToken, _crystals != null && _crystals.TryGetSiteCount(_crystalCell.Value, out int cn) ? cn.ToString() : "building...");
         _style ??= new GUIStyle(GUI.skin.label) { fontSize = 14 };
         Color old = GUI.color;
         GUI.color = new Color(0f, 0f, 0f, 0.6f);
-        GUI.Label(new Rect(11, 9, 1400, 44), _label, _style);
+        GUI.Label(new Rect(11, 9, 1400, 44), label, _style);
         GUI.color = old;
-        GUI.Label(new Rect(10, 8, 1400, 44), _label, _style);
+        GUI.Label(new Rect(10, 8, 1400, 44), label, _style);
         if (Time.unscaledTime < _lanternHudUntil && _lamp != null)
         {
             var l = _lamp.GetComponent<Light>();

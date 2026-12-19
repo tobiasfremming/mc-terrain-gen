@@ -34,6 +34,20 @@ public class MCChunkManager : MonoBehaviour
     public bool gpuMeshDirectUpload = true;
     [Tooltip("Remove floating pieces: rock wholly inside one chunk that touches nothing (TerrainMesh.compute CSFloaters, ChunkMesher.RemoveFloaters). Pieces crossing a chunk face are kept.")]
     public bool removeFloaters = true;
+    [Tooltip("Optional. Shaders/Compute/BiomeStyleMask.compute -- computes each GPU-meshed chunk's biome style mask (per-chunk materials). Unset, GPU-meshed chunks get mask 0 and render with the world's union material. In the Editor it is loaded from its default path when unset.")]
+    public ComputeShader styleMaskCompute;
+    public const string StyleMaskComputePath = "Assets/TerrainGen/Shaders/Compute/BiomeStyleMask.compute";
+
+    // Per-chunk biome materials (plan 2026-12-19-per-chunk-biome-materials).
+    public enum StyleMaterialMode { PerChunk, WorldUnion }
+
+    [Header("Terrain Material")]
+    [Tooltip("PerChunk: each chunk compiles/uses only its own biome styles (fewer registers). WorldUnion: one material with every style of the world (one variant; use while iterating on SandTerrain).")]
+    public StyleMaterialMode styleMaterials = StyleMaterialMode.PerChunk;
+    [Tooltip("The same choice for the Editor (Play and edit mode); player builds use the field above. WorldUnion by default: PerChunk compiles up to 22 SandTerrain variants per world in the Editor. Set PerChunk here to profile it.")]
+    public StyleMaterialMode editorStyleMaterials = StyleMaterialMode.WorldUnion;
+
+    public StyleMaterialMode EffectiveStyleMaterials => Application.isEditor ? editorStyleMaterials : styleMaterials;
 
     [Header("Pooling")]
     public bool usePooling = true;
@@ -402,8 +416,24 @@ public class MCChunkManager : MonoBehaviour
     // property: the .mat on disk is never written to, the copy lives and dies
     // with this manager. Since all chunks share this ONE material, the SRP
     // Batcher can now put them in one batch.
+    //
+    // PerChunk style materials (StyleMaterialMode) add up to ShippedMasks
+    // copies of it, one per style mask (_styleMats), still no property blocks:
+    // the batcher then batches per variant. This material stays the union and
+    // every fallback, and is what TerrainMaterial returns.
     Material _runtimeMaterial;
     Material _runtimeMaterialSource; // what _runtimeMaterial was copied from, so a changed source is detected
+
+    // Per-chunk style materials: copies of _runtimeMaterial keyed by shipped
+    // style mask (TerrainStyleMaterials), created and disposed with it. The
+    // union (and every fallback) is _runtimeMaterial itself.
+    TerrainStyleMaterials _styleMats;
+    // The snapshot every job's mask is computed from, and its version. Bumped
+    // when the snapshot changes (WriteBiomeMaterialProps); a chunk whose mask
+    // carries another version renders with the union. default (invalid) in
+    // WorldUnion mode: no mask is computed at all then, on the CPU or the GPU.
+    BiomeStyleMaskParams _styleParams;
+    int _styleParamsVersion;
 
     // The material the chunks render with: the runtime copy, else its source (read-only; caves' CaveDripstones
     // draws its baked dripstone/rock meshes with it so they colour-match the terrain).
@@ -432,7 +462,6 @@ public class MCChunkManager : MonoBehaviour
 
         // The null test also catches the Unity-destroyed case (editor domain
         // reload), which is why OnEnable calls this.
-        bool created = false;
         if (_runtimeMaterial == null || _runtimeMaterialSource != source)
         {
             DestroyRuntimeMaterial();
@@ -442,15 +471,16 @@ public class MCChunkManager : MonoBehaviour
                 hideFlags = HideFlags.DontSave, // never serialized into the scene
             };
             _runtimeMaterialSource = source;
-            created = true;
         }
 
         WriteBiomeMaterialProps(_runtimeMaterial);
 
         // Existing chunks still point at the previous instance (or a destroyed
-        // one, after a domain reload). Rebinding is cheap and only happens on
-        // field (re)creation / enable, never per frame.
-        if (created) RebindTerrainMaterial();
+        // one, after a domain reload), and with per-chunk materials at a cache
+        // that may just have been rebuilt or a mask whose version just went
+        // stale. Rebinding is cheap and only happens on field (re)creation,
+        // enable and tuning refreshes, never per frame.
+        RebindTerrainMaterial();
     }
 
     void RebindTerrainMaterial()
@@ -461,6 +491,7 @@ public class MCChunkManager : MonoBehaviour
 
     void DestroyRuntimeMaterial()
     {
+        DisposeStyleMaterials();
         if (_runtimeMaterial == null) { _runtimeMaterialSource = null; return; }
 #if UNITY_EDITOR
         if (!Application.isPlaying) DestroyImmediate(_runtimeMaterial);
@@ -489,7 +520,14 @@ public class MCChunkManager : MonoBehaviour
     void WriteBiomeMaterialProps(Material m)
     {
         var world = ActiveBiomeWorld;
-        if (m == null || world == null || world.biomes == null) return;
+        if (m == null) return;
+        if (world == null || world.biomes == null)
+        {
+            // No biome list: one material, no masks (as before, untouched keywords).
+            DisposeStyleMaterials();
+            SetStyleParams(default);
+            return;
+        }
 
         // Planet mode: tell the shader to use radial "up" instead of world Y
         // for slope tinting / sediment banding (see SandTerrain.shader's
@@ -532,37 +570,96 @@ public class MCChunkManager : MonoBehaviour
             }
         }
 
-        ApplyStyleKeywords(m, world);
+        uint union = ApplyStyleKeywords(m, world);
         PublishBiomeShadingGlobals(world, planet);
+
+        // Per-chunk materials: copies of `m` with the chunk's own style keywords.
+        // Rebuilt when the union or the source changes, else re-synced with the
+        // property values just written.
+        if (_styleMats == null || _styleMats.Source != m || _styleMats.UnionMask != union)
+        {
+            DisposeStyleMaterials();
+            _styleMats = new TerrainStyleMaterials(m, union);
+        }
+        else _styleMats.SyncFromSource();
+
+        // ORDER: the GPU sampler's world buffers must already describe this
+        // world (RefreshGpuParams runs first in EnsureField and
+        // ApplyPendingRefresh): the mask kernel reads its selection params from
+        // them, and the version pushed here vouches for every later dispatch.
+        SetStyleParams(EffectiveStyleMaterials == StyleMaterialMode.PerChunk
+            ? BiomeStyleMaskParams.From(world, planet) : default);
     }
 
-    // One SandTerrain.shader keyword per Biome.SurfaceStyle, in enum order.
-    static readonly string[] kStyleKeywords =
+    // New mask snapshot: bump the version when it changed (masks from the old
+    // one then render with the union until rebuilt) and push it to the GPU
+    // mesher. Unchanged params keep the version, so the masks already drawn
+    // stay valid (an OnEnable or a tuning refresh that does not touch biome
+    // selection costs nothing).
+    void SetStyleParams(BiomeStyleMaskParams p)
     {
-        "MC_STYLE_SAND", "MC_STYLE_CANYON", "MC_STYLE_ALIEN", "MC_STYLE_FROST", "MC_STYLE_DOLOMITE",
-        "MC_STYLE_MOUNTAIN", "MC_STYLE_DESERTMTN", "MC_STYLE_PEBBLE", "MC_STYLE_SULFUR",
-    };
+        if (!p.Equals(_styleParams))
+        {
+            _styleParams = p;
+            _styleParamsVersion++;
+        }
+        _gpuMesher?.SetStyleMaskParams(_styleParams, _styleParamsVersion);
+    }
+
+    void DisposeStyleMaterials()
+    {
+        _styleMats?.Dispose();
+        _styleMats = null;
+    }
+
+    // The material a chunk renders with, from its drawn mesh's style mask and
+    // the params version that mask was computed under. The union material
+    // (_runtimeMaterial) in WorldUnion mode, without a cache, for mask 0 (empty,
+    // unknown), for a stale version, and for any mask that ships as the union
+    // (more than MaxShippedStyles styles). Null only without a runtime material.
+    internal Material StyleMaterialFor(uint chunkMask, int maskVersion)
+    {
+        if (EffectiveStyleMaterials != StyleMaterialMode.PerChunk || _styleMats == null || _runtimeMaterial == null ||
+            !TerrainStyleMaterials.MaskIsCurrent(chunkMask, maskVersion, _styleParamsVersion))
+            return _runtimeMaterial;
+        uint union = _styleMats.UnionMask;
+        if (BiomeStyleMask.ShippedMask(chunkMask, union) == union) return _runtimeMaterial;
+        var m = _styleMats.Get(chunkMask);
+        return m != null ? m : _runtimeMaterial;
+    }
+
+    // Tests only (TerrainStyleMaterialsTests): the state RefreshTerrainMaterial
+    // would build, without a world. Takes ownership of both materials.
+    internal void SetStyleMaterialsForTest(Material union, TerrainStyleMaterials mats, int version)
+    {
+        _runtimeMaterial = union;
+        _styleMats = mats;
+        _styleParamsVersion = version;
+    }
 
     // Enables, on the runtime material copy, only the shading modules this
     // world's biomes use (Biomes/BiomeEvaluate.hlsl): every terrain variant
     // then compiles a fraction of the uber shader. No biomes = no keywords =
-    // every module (the shader's fallback).
-    static void ApplyStyleKeywords(Material m, BiomeDensityField world)
+    // every module (the shader's fallback). Returns the enabled styles as a
+    // mask: the union the per-chunk materials round up to.
+    static uint ApplyStyleKeywords(Material m, BiomeDensityField world)
     {
-        if (m == null) return;
-        var used = new bool[kStyleKeywords.Length];
+        var kws = BiomeStyleMask.StyleKeywords;
+        uint used = 0u;
         int n = world != null ? world.BiomeCount : 0;
         for (int i = 0; i < n; i++)
         {
             var b = world.biomes[i];
             int s = b != null ? (int)b.surfaceStyle : -1;
-            if (s >= 0 && s < used.Length) used[s] = true;
+            if (s >= 0 && s < kws.Length) used |= 1u << s;
         }
-        for (int s = 0; s < kStyleKeywords.Length; s++)
+        if (m == null) return used;
+        for (int s = 0; s < kws.Length; s++)
         {
-            if (used[s]) m.EnableKeyword(kStyleKeywords[s]);
-            else m.DisableKeyword(kStyleKeywords[s]);
+            if ((used & (1u << s)) != 0u) m.EnableKeyword(kws[s]);
+            else m.DisableKeyword(kws[s]);
         }
+        return used;
     }
 
     // Publishes the selection parameters and the per-biome shading table as
@@ -703,7 +800,10 @@ public class MCChunkManager : MonoBehaviour
         // unconditionally -- a no-op when there is none.
         r.SetPropertyBlock(null);
 
-        if (_runtimeMaterial != null) r.sharedMaterial = _runtimeMaterial;
+        // Per-chunk materials: the chunk's drawn style mask picks it (the union
+        // material in WorldUnion mode, for mask 0 or a stale mask).
+        var mat = StyleMaterialFor(chunk.StyleMask, chunk.StyleMaskVersion);
+        if (mat != null && r.sharedMaterial != mat) r.sharedMaterial = mat;
     }
 
     void EnsureField()
@@ -730,8 +830,11 @@ public class MCChunkManager : MonoBehaviour
         {
             _renderField = ModifiedDensityField.Create(BaseField, _modSystem.visual, _modSystem.physical);
             _physicsField = ModifiedDensityField.Create(BaseField, _modSystem.physical);
-            RefreshTerrainMaterial();
+            // GPU params first: WriteBiomeMaterialProps pushes a new style
+            // version to the mesher, which must find the sampler's world
+            // buffers already refreshed (see SetStyleParams).
             RefreshGpuParams();
+            RefreshTerrainMaterial();
         }
     }
 
@@ -754,7 +857,16 @@ public class MCChunkManager : MonoBehaviour
         // sampler every call, so a world that only becomes GPU-capable later
         // still picks it up.
         if (_gpuMesher == null && meshCompute != null)
-            _gpuMesher = new TerrainGpuMesher(meshCompute, _gpuSampler);
+        {
+#if UNITY_EDITOR
+            if (styleMaskCompute == null)
+                styleMaskCompute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(StyleMaskComputePath);
+#endif
+            _gpuMesher = new TerrainGpuMesher(meshCompute, _gpuSampler, styleMaskCompute);
+            // The current snapshot; the RefreshTerrainMaterial that follows
+            // every call of this pushes (and if need be bumps) it again.
+            _gpuMesher.SetStyleMaskParams(_styleParams, _styleParamsVersion);
+        }
     }
 
     static void DestroyField(ref ModifiedDensityField f)
@@ -1320,6 +1432,9 @@ public class MCChunkManager : MonoBehaviour
                 bool current = staged == ComputeNeeds(m.key).Mask; // guard: readiness checked this, same frame
                 if (current && _chunks.TryGetValue(m.key, out var sc) && sc != null && sc.CommitStaged())
                 {
+                    // Same frame as the mesh swap: CommitStaged moved the staged
+                    // build's style mask onto the chunk with its mesh.
+                    ApplyTerrainMaterial(sc);
                     _generatedNeeds[m.key] = staged;
                     RequeueDirtyEdit(m.key);
                     continue;
@@ -1913,6 +2028,8 @@ public class MCChunkManager : MonoBehaviour
         job.densitySampling = 1;
         job.renderField = _renderField;
         job.physicsField = _physicsField;
+        job.styleParams = _styleParams;               // the CPU mesher computes the mask from these...
+        job.styleParamsVersion = _styleParamsVersion; // ...and the GPU mesher re-stamps it at dispatch
         job.needs = needs;
         job.buildCollider = key.level == 0;
         // Colliders re-cook only when the chunk itself changed (new/LOD/needs)
@@ -2097,6 +2214,8 @@ public class MCChunkManager : MonoBehaviour
                 OnApplyFailed(f, "mesh upload failed");
                 return false;
             }
+            // Same call as the mesh: ApplyBuild set chunk.StyleMask from the job.
+            ApplyTerrainMaterial(chunk);
             if (chunk.ColliderBakePending && !chunk.bakeTracked)
             {
                 chunk.bakeTracked = true;
@@ -2462,6 +2581,8 @@ public class MCChunkManager : MonoBehaviour
         // the chunk still has no mesh to show.
         go.SetVisible(false);
         ApplyLevelSettings(go, key);
+        go.StyleMask = 0u; // a pooled chunk's mask belongs to its previous mesh
+        go.StyleMaskVersion = -1;
         ApplyTerrainMaterial(go);
         go.gameObject.SetActive(true);
         return go;
