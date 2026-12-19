@@ -4,11 +4,13 @@ using UnityEngine;
 // (a ripple, WaterRipples.Emit, which snaps onto the field water) or onto dry floor (a small splash, no ripple).
 //
 // Spot finding reuses the water field's CPU column grid (WaterGrid: per column up to 4 open-air layers with Floor,
-// Ceil and the Sky flag) and WaterField.Sample for "is there water under this ceiling" - no density sampling, no
+// Ceil and the Sky flag) and WaterField.SamplePoint for "is there water under this ceiling" - no density sampling, no
 // CaveNetwork. A column layer with a roof (not Sky) is a candidate when a hash of its world cell passes: a higher
 // chance over water than over dry floor. The hash uses absolute world cell indices, so the same ceiling gives the
 // same drip however the window is positioned. A rescan (default 1 s) keeps the `maxDrips` best candidates (water
 // first, then nearest), so the set follows the camera and is bounded. No per-frame allocation, no worker.
+// The water answers come from the field's point query, 1-3 frames after the rescan asks them: a rescan that found
+// points without an answer is followed by one quick rescan (QuickRescan s later) that finds them landed.
 public sealed class WaterFieldCaveDrips : MonoBehaviour
 {
     public struct Spot
@@ -36,14 +38,17 @@ public sealed class WaterFieldCaveDrips : MonoBehaviour
     public float radius = 30f;
     [Tooltip("The most drips alive at once.")]
     public int maxDrips = 24;
-    [Tooltip("Seconds between rescans.")]
+    [Tooltip("Seconds between rescans (keep it under WaterPointQueries.KeepSeconds, or every rescan waits for its water).")]
     public float rescanInterval = 1f;
+    public const float QuickRescan = 0.2f;   // s: the rescan after one that asked water it had no answer for
     public float rippleGain = 0.7f;
     public bool visibleDrops = true;
 
     Spot[] _spots, _scratch;
     int _count;
     float _nextScan;
+    int _unknown;        // points the current rescan asked that had no answer yet
+    bool _quick;         // the next rescan is the quick one
     WaterQuery _query;
     ParticleSystem _drops, _splash;
     ParticleSystem.EmitParams _ep;
@@ -146,12 +151,20 @@ public sealed class WaterFieldCaveDrips : MonoBehaviour
 
     bool Query(Vector3 p, out bool known, out float surface)
     {
-        surface = 0f;
+        bool wet = FieldQuery(p, out known, out surface);
+        if (!known) _unknown++;
+        return wet;
+    }
+
+    // The live field's answer for a drip spot: the point query (16 B a spot, answered 1-3 frames after the first ask),
+    // never the 129 x 129 query gather, so drips work where nothing else keeps that gather alive.
+    internal static bool FieldQuery(Vector3 p, out bool known, out float surface)
+    {
+        surface = 0f; known = false;
         var f = WaterField.Instance;
-        known = f != null && f.HasQueryData(p);
-        if (!known) return false;
-        var s = f.Peek(p);   // never keeps the gather alive: drips live while something else wants the water data
-        if (!s.valid) return false;
+        if (f == null) return false;
+        known = f.TrySamplePoint(p, out var s);
+        if (!known || !s.valid) return false;
         surface = s.surface;
         return true;
     }
@@ -197,7 +210,13 @@ public sealed class WaterFieldCaveDrips : MonoBehaviour
         Transform v = f.viewer;
         Vector3 cam = v != null ? v.position : (Camera.main != null ? Camera.main.transform.position : Vector3.zero);
         float t = Time.time;
-        if (t >= _nextScan) { _nextScan = t + Mathf.Max(0.1f, rescanInterval); Rescan(f.Grid, cam, t); }
+        if (t >= _nextScan)
+        {
+            _unknown = 0;
+            Rescan(f.Grid, cam, t);
+            _quick = _unknown > 0 && !_quick;   // once: points outside the field's data would never answer
+            _nextScan = t + (_quick ? QuickRescan : Mathf.Max(0.1f, rescanInterval));
+        }
         if (_count == 0) return;
         if (visibleDrops && _drops == null) MakeParticles();
         float r2 = (radius + 4f) * (radius + 4f);

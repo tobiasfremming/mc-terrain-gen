@@ -18,7 +18,7 @@ namespace TerrainGen.Editor
     //   - MC_STYLE_* variants other than the keyword-less one (shader_feature_local): per-chunk materials
     //     (TerrainStyleMaterials) and the carrier materials enable them, and StyleVariantReport checks after
     //     the build that every expected mask was compiled. Only the keyword-less (mask 0) ForwardLit fragment
-    //     variants may be stripped, and only behind TerrainVariantPolicy.StripKeywordlessForward (off).
+    //     variants are stripped, behind TerrainVariantPolicy.StripKeywordlessForward (on since 2026-12-19).
     //     Before this, MCChunkManager.ApplyStyleKeywords enabled them on a runtime
     //     material COPY. A player build keeps only the shader_feature variants some material in the build
     //     enables, and SandTerrain.mat enables none, so the empty-style (all modules) variant is the one a
@@ -101,11 +101,12 @@ namespace TerrainGen.Editor
         public const string ClusterLoop = "_CLUSTER_LIGHT_LOOP";
         public const string GBufferNormalsOct = "_GBUFFER_NORMALS_OCT";
 
-        // Gated (per-chunk biome materials, Task 5 step 3a): true strips the keyword-less ForwardLit fragment
-        // variants of SandTerrain (mask 0), about 1.7 CPU-h per clean build. Stays false until the user says yes:
-        // a keyword-less draw in a player renders pink once strictShaderVariantMatching is on, and falls back
-        // silently while it is off.
-        public static bool StripKeywordlessForward = false;
+        // Per-chunk biome materials, Task 5 step 3a, enabled by the user 2026-12-19: strips the keyword-less
+        // ForwardLit fragment variants of SandTerrain (mask 0, the all-modules variant), about 1.7 CPU-h per
+        // clean build. Every terrain draw in a player carries an MC_STYLE_* keyword (TerrainStyleMaterials,
+        // MCChunkManager.ApplyStyleKeywords); with strictShaderVariantMatching on, a keyword-less draw renders
+        // pink instead of silently falling back, so a missed path shows up at once.
+        public static bool StripKeywordlessForward = true;
 
         // The style mask a variant's keyword set enables. MC_STYLE_* are shader_feature_local, so they are
         // local keywords and Names() cannot see them: look each up against the shader's own keyword space.

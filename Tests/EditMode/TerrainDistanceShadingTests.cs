@@ -8,7 +8,7 @@ namespace TerrainGen.Tests
     // Text checks on the terrain shader source (no shader compile, no GPU): the distance-shading pass
     // (docs/perf-research/2026-12-19-terrain-shader-cost-lod-priming.md T5, T6, T8) keeps its knobs off the
     // material and the keyword space, keeps FbmN-style loops as loops, and leaves the Sulfur style alone.
-    public class TerrainShaderTests
+    public class TerrainDistanceShadingTests
     {
         const string kShaders = "Assets/TerrainGen/Shaders/";
 
@@ -103,7 +103,14 @@ namespace TerrainGen.Tests
             string sandFile = Read("Biomes/BiomeSand.hlsl");
             string once = Function(sandFile, "void MC_SandNormals(");
             StringAssert.Contains("[branch] if (nrmFade > 0.0h)", once);
-            StringAssert.Contains("SandNormalsGrad(f, invS, uvX, uvY, uvZ, mX, mY, mZ, 1.0h, nX, nY, nZ);", once);
+            // round 2: the gradients are the uvs' own ddx / ddy, taken before the branch
+            int deriv = once.IndexOf("float4 gxX = ddx(uvX), gyX = ddy(uvX),", System.StringComparison.Ordinal);
+            Assert.GreaterOrEqual(deriv, 0);
+            Assert.Less(deriv, once.IndexOf("[branch]", System.StringComparison.Ordinal), "no derivative inside the branch");
+            StringAssert.Contains("nX = SandSampleNormalTSGrad(uvX, mX, 1.0h, gxX, gyX);", once);
+            // the else arm reads the gradients (z = 1, xy scaled by 0 downstream): fxc otherwise sinks the derivatives
+            // into the branch
+            StringAssert.Contains("nX = half3((half)dot(gxX, gyX), 0.0h, 1.0h);", once);
             string grad = Function(sandFile, "half3 SandSampleNormalTSGrad(");
             Assert.AreEqual(2, Regex.Matches(grad, @"SAMPLE_TEXTURE2D_GRAD\(_NormalTex").Count, "both detile taps explicit");
             Assert.AreEqual(0, Regex.Matches(grad, @"SAMPLE_TEXTURE2D\(").Count);
@@ -116,7 +123,7 @@ namespace TerrainGen.Tests
                 StringAssert.DoesNotContain("SAMPLE_TEXTURE2D", body);
             }
             string terrain = Read("SandTerrain.shader");
-            int call = terrain.IndexOf("MC_SandNormals(frame, invS, uvX, uvY, uvZ, mX, mY, mZ, sandNrmFade, sandNX, sandNY, sandNZ);",
+            int call = terrain.IndexOf("MC_SandNormals(uvX, uvY, uvZ, mX, mY, mZ, sandNrmFade, sandNX, sandNY, sandNZ);",
                                        System.StringComparison.Ordinal);
             Assert.GreaterOrEqual(call, 0);
             Assert.Less(call, terrain.IndexOf("EVALUATE_STYLE(style", System.StringComparison.Ordinal), "sampled before the biome loop");

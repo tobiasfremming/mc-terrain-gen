@@ -216,6 +216,7 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
         _mat.SetFloat("_ThinMinPath", thinMinPath);
         _mat.SetFloat("_ThinBed", thinBedDarken);
         _mat.SetFloat("_ThinSpeedFull", thinSpeedFull);
+        _mat.SetFloat("_ThinLift", thinLift);   // the shader rebuilds each corner's sim thickness (depth + lift)
         _mat.SetFloat("_ThinSlopeLo", Mathf.Max(0f, thinSlopeLow));
         _mat.SetFloat("_ThinSlopeHi", Mathf.Max(thinSlopeLow + 1e-4f, thinSlopeHigh));
         _mat.SetFloat("_BaseRoughness", baseRoughness);

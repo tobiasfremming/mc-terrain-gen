@@ -8,8 +8,8 @@ using UnityEngine;
 // WaterWetness() in WaterCaustics.hlsl takes max(its own, the field's) while the rect's z > 0. Two wet textures ping-pong
 // (the kernel reads the previous one).
 //
-// Caustics (Task F): the same pass writes each layer's water surface (_WaterFieldSurf, RGBAHalf, relative to origin y,
-// -6e4 where under 1 cm) and its sky flag and speed (_WaterFieldFlow: (Sky ? 1 : -1) * (1 + m/s)). WaterCaustics.hlsl
+// Caustics (Task F): the same pass writes each layer's water surface (_WaterFieldSurf, RGBAFloat, relative to origin y:
+// floor + depth, a dry layer its floor, -6e4 with no layer; read bilinearly over four columns, WaterFieldAt) and its sky flag and speed (_WaterFieldFlow: (Sky ? 1 : -1) * (1 + m/s)). WaterCaustics.hlsl
 // reads them for the underwater caustics on field water and the caustics the water reflects onto rock above and beside
 // it (WaterReflectedCaustics). PublishCaustics (every frame, from WaterField.Tick) sets their tunables and, with no
 // WaterSystem in the scene, the caustic flipbook and the shore/caustic parameters WaterSystem would publish.
@@ -54,11 +54,8 @@ public sealed class WaterFieldWetness : IDisposable
     // The field water's underwater caustics with depth (mirror of WaterFieldDepthResponse): full from the ramp down to
     // UnderwaterFullDepth (MC_FIELD_CAUSTIC_FULL), then e-folding over UnderwaterDepthFade (_WaterFieldCaustics3.w).
     public const float UnderwaterFullDepth = 2.5f, UnderwaterDepthFade = 6f;
-    // A pixel more than this under its column's floor is in another cavity (MC_FIELD_CAUSTIC_WALL); within it, an underwater wall.
-    public const float UnderwaterWallReach = 4f;
-    // ...unless the column has a layer floored over UnderwaterLowerGap m under this one and the pixel is over
-    // UnderwaterBelowFloor m under this floor: it is in that lower cavity (MC_FIELD_CAUSTIC_LOWER / _UNDER).
-    public const float UnderwaterLowerGap = 0.5f, UnderwaterBelowFloor = 1f;
+    // A column's layer for a pixel: the highest floor at most this far over it (MC_FIELD_CAUSTIC_UNDER; UnderwaterLayer).
+    public const float UnderwaterBelowFloor = 1f;
     static readonly float[] BakedDepths = WaterCausticsBake.Settings.Default.depths;   // the flipbook's layout (no per-frame allocation)
     static readonly int WaterCountId = Shader.PropertyToID("_WaterCount");
 
@@ -91,11 +88,16 @@ public sealed class WaterFieldWetness : IDisposable
         return deep * facing * height * graze;
     }
 
-    // Whether a pixel `py` (relative to the window's origin y) can be in a layer's water by height: at most
-    // UnderwaterWallReach under its floor `floorC`, and not in a lower cavity of the column (`minFloor` the column's lowest
-    // layer floor, 6e4 = none). CPU mirror of the channel test in WaterFieldUnderwater / WaterReflectedCaustics.
-    public static bool UnderwaterReaches(float py, float floorC, float minFloor)
-        => py >= floorC - UnderwaterWallReach && !(minFloor <= floorC - UnderwaterLowerGap && py <= floorC - UnderwaterBelowFloor);
+    // The layer one column brings to a pixel at height `py` (relative to the window's origin y): the one with the highest
+    // floor at or under py + UnderwaterBelowFloor; -1 = none (the column takes no part, the others are renormalised).
+    // CPU mirror of WaterFieldAt's channel choice (WaterCaustics.hlsl), per column of its four bilinear taps.
+    public static int UnderwaterLayer(float py, params float[] floors)
+    {
+        int best = -1;
+        for (int c = 0; c < floors.Length; c++)
+            if (floors[c] <= py + UnderwaterBelowFloor && (best < 0 || floors[c] > floors[best])) best = c;
+        return best;
+    }
 
     // CPU mirror of CSNearRow + CSNearCol: per column (row-major, j * n + i) the offset in cells to the nearest column
     // with a layer of surface - floor >= deepMin within `radius` cells, (NearNone, NearNone) where none. `surf` / `floor`

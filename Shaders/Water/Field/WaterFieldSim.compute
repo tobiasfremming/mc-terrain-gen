@@ -39,6 +39,7 @@
 #pragma kernel CSResetFlux
 #pragma kernel CSTileSums
 #pragma kernel CSGather
+#pragma kernel CSPoints
 #pragma kernel CSScatterDepth
 #pragma kernel CSZero1
 #pragma kernel CSZero2
@@ -71,10 +72,12 @@ RWStructuredBuffer<uint> _TileBorder;   // per tile, bit d: a cell on the tile's
 StructuredBuffer<float> _TileScale;     // per tile, dt multiplier (0 = not stepping)
 RWStructuredBuffer<float4> _TileSums;   // per tile: depth sum, drained, lost, rained
 StructuredBuffer<float> _RectDepth;     // CSScatterDepth input: depth per cell-layer of the rect
-RWStructuredBuffer<float4> _Gather;     // CSGather output: depth, vel.x, vel.z, 0 per cell-layer of the rect
+RWStructuredBuffer<float4> _Gather;     // CSGather output: depth, vel.x, vel.z, 0 per cell-layer of the rect (CSPoints: per point)
+StructuredBuffer<uint> _PointCells;     // CSPoints input: the asked cell-layers (WaterGrid.Index)
 
 uint _N, _L, _Tiles, _TileCount, _AwakeCount, _SourceCount, _RainOn;
 uint _GI0, _GJ0, _GW, _GH;
+uint _PointCount;                       // CSPoints: points in _PointCells
 uint _GGroupsX;                         // CSGather / CSScatterDepth: groups along X of the 2D-spread dispatch
 uint _ZeroCount, _ZeroGroupsX;           // CSZero*: item count, groups along X of the 2D-spread dispatch
 float _Dt, _Cell, _G, _HMax, _Theta, _Evap, _Seep, _ThinLoss, _ThinDepth, _FallDrop;
@@ -384,6 +387,18 @@ void CSGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint i = _GI0 + c % _GW, j = _GJ0 + c / _GW;
     if (i >= _N || j >= _N) { _Gather[id] = 0; return; }
     uint idx = (j * _N + i) * _L + l;
+    float2 v = _Vel[idx];
+    _Gather[id] = float4(_Depth[idx], v.x, v.y, 0);
+}
+
+// The batched point query (WaterField.SamplePoint): CSGather's float4 for each asked cell-layer, so a point's answer is
+// the same as the gather's at that cell-layer. One thread per point; at most WaterPointQueries.MaxBatch points.
+[numthreads(64, 1, 1)]
+void CSPoints(uint id : SV_DispatchThreadID)
+{
+    if (id >= _PointCount) return;
+    uint idx = _PointCells[id];
+    if (idx >= _N * _N * _L) { _Gather[id] = 0; return; }
     float2 v = _Vel[idx];
     _Gather[id] = float4(_Depth[idx], v.x, v.y, 0);
 }

@@ -279,12 +279,14 @@ public class TerrainGpuMesher : IDisposable
     //  * densitySampling > 1 -- a reduced-resolution grid changes the lattice
     //    the kernel assumes.
     //
-    // COLLIDER chunks (LOD0) ARE allowed, but they must take the readback path
-    // rather than direct upload: PhysX cooks from CPU-side mesh data, and a
-    // mesh whose buffers were written by a compute shader has none. They still
-    // skip the marching and the per-vertex field evaluations, which is the
-    // expensive half. Batches are kept homogeneous in buildCollider by the
-    // caller so one batch is never half direct and half readback.
+    // COLLIDER chunks (LOD0) ARE allowed. PhysX cooks from CPU-side mesh data,
+    // and a mesh whose buffers were written by a compute shader has none, so
+    // the synchronous path (BuildBatchSync: collision must exist when it
+    // returns) reads the geometry back before applying. The streaming path
+    // uploads them direct and draws them at once; the chunk then reads its
+    // collider back from the drawn mesh (ChunkMeshJob.colliderFromGpu). The
+    // caller keeps batches homogeneous in that choice (MCChunkManager
+    // NeedsReadback) so one batch is never half direct and half readback.
     //
     // Such a chunk can never need its OWN collision mesh, which is what makes
     // this safe: a separate physics mesh is only built when
@@ -790,8 +792,11 @@ public class TerrainGpuMesher : IDisposable
         job.ResetOutputs();
         // ChunkMesher.Build normally decides this; we skip Build entirely, and
         // CanMesh has already guaranteed the only possible answer (see its
-        // comment).
-        job.colliderSharesRenderMesh = job.buildCollider;
+        // comment). A readback batch hands the collider the CPU copy it just
+        // read; a direct-upload one has none, so the chunk reads its collider
+        // back from the drawn mesh instead (MarchingChunk.ApplyBuild).
+        job.colliderFromGpu = job.buildCollider && !needPackedArrays;
+        job.colliderSharesRenderMesh = job.buildCollider && needPackedArrays;
         job.vertexCount = v;
         job.indexCount = n;
         if (v == 0 || n == 0)

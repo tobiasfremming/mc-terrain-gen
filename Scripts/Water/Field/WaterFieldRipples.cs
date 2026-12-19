@@ -421,25 +421,29 @@ public sealed class WaterFieldRipples : MonoBehaviour
     }
     internal static readonly EditPacer Pacer = new EditPacer();
 
-    public static void EmitForEdit(WaterField f, Bounds b)
+    // Returns false when it found no water data for the edit yet (the point query was asked: WaterField retries it from
+    // Tick for a moment as the answers land); true when done (emitted, paced out, or nothing to do).
+    public static bool EmitForEdit(WaterField f, Bounds b)
     {
-        if (f == null || WaterRipples.Instance == null) return;
+        if (f == null || WaterRipples.Instance == null) return true;
         var rip = f.GetComponent<WaterFieldRipples>();
         float gain = rip != null ? rip.editGain : 1f;
-        if (gain <= 0f) return;
+        if (gain <= 0f) return true;
         // pacing: a brush drag fires an edit per frame; at most EditSlots edit ripples alive, and one burst per
         // EditMinInterval s within EditMinDistance of the last, so a drag cannot flush the 32-slot ring
         float now = Time.realtimeSinceStartup, life = WaterRipples.Instance.life;
         int free = Pacer.Free(now, life, b.center);
-        if (free <= 0) return;
+        if (free <= 0) return true;
         Vector3 c = b.center, e = 0.5f * b.extents;
         int made = 0;
+        bool unknown = false;
         Vector3 last = new Vector3(float.NaN, 0f, 0f);
         for (int k = 0; k < 5 && made < 3; k++)
         {
             Vector3 p = c + (k == 1 ? new Vector3(e.x, 0f, 0f) : k == 2 ? new Vector3(-e.x, 0f, 0f) : k == 3 ? new Vector3(0f, 0f, e.z) : k == 4 ? new Vector3(0f, 0f, -e.z) : Vector3.zero);
             p.y = b.max.y;   // the layer the edit reaches up into
-            var s = f.Sample(p);
+            // the point query, not Sample: an edit per frame (a brush drag) must not keep the 129 x 129 gather alive
+            if (!f.TrySamplePoint(p, out var s)) { unknown = true; continue; }
             if (!s.valid || s.surface < b.min.y - 0.5f) continue;   // the edit does not reach this water
             var at = new Vector3(p.x, s.surface, p.z);
             if (made > 0 && (at - last).sqrMagnitude < 0.25f) continue;
@@ -449,5 +453,6 @@ public sealed class WaterFieldRipples : MonoBehaviour
             last = at; made++;
         }
         if (made > 0) Pacer.Done(now, b.center);
+        return made > 0 || !unknown;
     }
 }

@@ -165,11 +165,15 @@ namespace TerrainGen.Tests
             CollectionAssert.AreEqual(new uint[] { 2, 3 }, missing);
         }
 
-        // Step 3a is the user's call: the default must stay off until they say yes.
+        // Step 3a: the user said yes (2026-12-19). Stripping the keyword-less ForwardLit variants is only safe
+        // with strict variant matching on (a missed keyword-less draw then shows pink, not a silent fallback),
+        // so the two settings go together.
         [Test]
-        public void Policy_KeywordlessForward_KeptUnlessAllowed()
+        public void Policy_KeywordlessForward_StrippedWithStrictMatching()
         {
-            Assert.IsFalse(TerrainVariantPolicy.StripKeywordlessForward);
+            Assert.IsTrue(TerrainVariantPolicy.StripKeywordlessForward);
+            string settings = System.IO.File.ReadAllText("ProjectSettings/ProjectSettings.asset");
+            StringAssert.Contains("strictShaderVariantMatching: 1", settings);
         }
     }
 }

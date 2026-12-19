@@ -1274,7 +1274,12 @@ namespace TerrainGen.Tests
             float depthA = surf[pa].r - floor[pa].r, depthB = surf[pb].r - floor[pb].r;
             Assert.AreEqual(1f, depthA, 0.01f, "deep column: surface - floor");
             Assert.AreEqual(0.1f, depthB, 0.01f, "shallow column: surface - floor");
-            Assert.Less(surf[pc].r, -1e4f, "dry column: no surface");
+            // a dry layer's surface is its floor (depth 0; the caustics fade it out by depth, not by a -6e4 sentinel per
+            // column, which made the bed and roof caustics switch per cell); -6e4 is left for "no layer"
+            if ((g.Flags[c] & WaterColumns.FlagValid) != 0)
+                Assert.AreEqual(0f, surf[pc].r - floor[pc].r, 1e-3f, "dry column: surface = floor (depth 0)");
+            else
+                Assert.Less(surf[pc].r, -1e4f, "no layer: no surface");
             Assert.GreaterOrEqual(flow[pa].r, 1f, "open-sky layer: flow channel positive (sun-lit caustics)");
 
             const float fade = 4f, reach = 2.5f;
@@ -1429,18 +1434,19 @@ namespace TerrainGen.Tests
             Assert.AreEqual(1f, WaterFieldWetness.AimAtWater(new Vector2(3f, 0f), new Vector2(0.1f, 0f), 2.5f), 1e-5f);
         }
 
-        // Review Minor 3: a dry cave passage just under an open-sky lake's bed gets none of the lake's caustics (it was lit
-        // through the 4 m wall guard); the lake's own sloped bed and a wall under its column's floor still do.
+        // Review Minor 3: a dry cave passage just under an open-sky lake's bed gets none of the lake's caustics; the lake's
+        // own sloped bed does. 2026-12-19 grid fix: each of the four bilinear columns brings the layer with the highest
+        // floor at most 1 m over the pixel (UnderwaterLayer); a wall under a column's floor is lit through the water
+        // columns beside it, not by a 4 m guard on its own column (which drew the caustics per column).
         [Test]
         public void Caustics_CaveUnderLake_NoLeak()
         {
-            // the lake's floor at 0, a cave floored at -3.5 under it (two layers); the pixel on the cave floor
-            Assert.IsFalse(WaterFieldWetness.UnderwaterReaches(-3.4f, 0f, -3.5f), "cave floor under the lake");
-            Assert.IsFalse(WaterFieldWetness.UnderwaterReaches(-1.5f, 0f, -3.5f), "cave wall under the lake");
-            Assert.IsTrue(WaterFieldWetness.UnderwaterReaches(-0.4f, 0f, -3.5f), "the lake bed, sloping under its texel's floor");
-            Assert.IsTrue(WaterFieldWetness.UnderwaterReaches(-2f, 0f, 0f), "a wall under a single-layer column's floor");
-            Assert.IsFalse(WaterFieldWetness.UnderwaterReaches(-4.5f, 0f, 0f), "beyond the wall guard");
-            Assert.IsTrue(WaterFieldWetness.UnderwaterReaches(-3.4f, -3.5f, -3.5f), "the cave's own water still lights its floor");
+            // a column with the cave's layer (floor -3.5, channel 0) under the lake's (floor 0, channel 1)
+            Assert.AreEqual(0, WaterFieldWetness.UnderwaterLayer(-3.4f, -3.5f, 0f), "cave floor under the lake: the cave's layer");
+            Assert.AreEqual(0, WaterFieldWetness.UnderwaterLayer(-1.5f, -3.5f, 0f), "cave wall under the lake: the cave's layer");
+            Assert.AreEqual(1, WaterFieldWetness.UnderwaterLayer(-0.4f, -3.5f, 0f), "the lake bed, sloping under its texel's floor");
+            Assert.AreEqual(-1, WaterFieldWetness.UnderwaterLayer(-2f, 0f), "2 m under a single-layer column: not its water");
+            Assert.AreEqual(0, WaterFieldWetness.UnderwaterLayer(-0.5f, -0.4f, 6e4f), "no layer (6e4) is never chosen");
         }
 
         // Fix round 1: cave pools get lamp-lit underwater caustics; none in a stream, none at the surface, off at strength 0.
@@ -1740,6 +1746,52 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0f, WaterFieldSurfaceRenderer.ThinLift(0f, 1.5f), 1e-5f);
         }
 
+        // Grid fix (2026-12-19): a sheet thinner than WetDepth (1 cm) is still water. Its corners used to read as dry (depth
+        // -Sink, height under the floor), so a film of 2 - 9 mm drew as cell squares, diamonds and holes. Now a corner's
+        // depth is the mean over its cells (dry ones count as 0) and any cell over 0.5 x WetDepth weighs into its height.
+        [Test, Category("GPU")]
+        public void Corners_SubCentimetreSheet_IsWater()
+        {
+            var f = Field<SlopeField>();
+            var w = Host(f, 64f, new Vector3(32f, -4.8f, 32f), 6f);
+            var g = w.Grid;
+            var d = w.Sim.ReadDepthNow();
+            const float film = 0.007f;
+            for (int j = 20; j < 40; j++)
+                for (int i = 20; i < 40; i++)
+                    d[g.Index(i, j, 0)] = film;
+            w.Sim.UploadDepth(d, 0, 0, g.N - 1, g.N - 1);
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
+            using var corners = new WaterFieldCorners(cs);
+            corners.Run(w.Sim, g, 0, 0, g.N);
+            var c = corners.ReadNow();
+            int inner = 0, bad = 0, edge = 0, edgeBad = 0;
+            for (int j = 20; j < 40; j++)
+                for (int i = 20; i < 40; i++)
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int vi = i + (k & 1), vj = j + (k >> 1);
+                        var co = c[g.Index(i, j, 0) * 4 + k];
+                        if (vi > 20 && vi < 40 && vj > 20 && vj < 40)
+                        {
+                            inner++;
+                            // all four cells 7 mm: depth 7 mm, the surface 7 mm over the plane (no lift: nothing flows)
+                            float lift = co.height - co.depth - f.SurfaceY(g.Origin.x + vi, g.Origin.z + vj);
+                            if (Mathf.Abs(co.depth - film) > 1e-4f || Mathf.Abs(lift) > 0.003f) bad++;
+                        }
+                        else
+                        {
+                            // the sheet's rim: wet, and shallower (the dry cells outside count as 0): the fade is in the depth
+                            edge++;
+                            if (!(co.depth > 0f && co.depth < film)) edgeBad++;
+                        }
+                    }
+            Debug.Log($"[WaterFieldTests] 7 mm sheet: {inner} interior corners ({bad} wrong), {edge} rim corners ({edgeBad} wrong)");
+            Assert.Greater(inner, 1000);
+            Assert.AreEqual(0, bad, "a sub-centimetre sheet's corners are wet, at its depth and surface");
+            Assert.AreEqual(0, edgeBad, "its rim corners are wet and shallower");
+        }
+
         // W2 (2026-12-19 edge skips): a sheet running down a 0.15 plane. Every grid vertex has ONE height across the drawn
         // quads that share it - the dry ones too (they were clamped per quad, each to its own lowest wet corner: steps of
         // 5-20 cm between neighbouring quads) - so no step above 1 mm anywhere along the edges.
@@ -1775,7 +1827,7 @@ namespace TerrainGen.Tests
                         {
                             int q = (j * g.N + i) * L;
                             float dMax = Mathf.Max(Mathf.Max(c[q * 4].depth, c[q * 4 + 1].depth), Mathf.Max(c[q * 4 + 2].depth, c[q * 4 + 3].depth));
-                            if (dMax <= WaterFieldCorners.WetDepth) continue;   // not drawn
+                            if (dMax <= 0.001f) continue;   // not drawn (the surface shader's cull: WF_DEPTH_FOOT)
                             var co = c[q * 4 + (vi - i) + 2 * (vj - j)];
                             if (co.depth > 0f) { wet++; wlo = Mathf.Min(wlo, co.height); whi = Mathf.Max(whi, co.height); }
                             else { dry++; lo = Mathf.Min(lo, co.height); hi = Mathf.Max(hi, co.height); }
@@ -1787,7 +1839,8 @@ namespace TerrainGen.Tests
             // the thin lift is in the corners now (before the clamp), and the C# mirror (ThinLift) matches it: at a vertex
             // with all four cells wet the mean floor is the plane's height there, so height - depth - plane = the lift
             var d = w.Sim.ReadDepthNow();
-            bool WetCell(int i, int j) => i >= 0 && j >= 0 && i < g.N && j < g.N && d[g.Index(i, j, 0)] > WaterFieldCorners.WetDepth;
+            // full weight in the corner pass (WCWeight is 1 from 1.5 x WetDepth): the height is then the plain mean surface
+            bool WetCell(int i, int j) => i >= 0 && j >= 0 && i < g.N && j < g.N && d[g.Index(i, j, 0)] > 1.5f * WaterFieldCorners.WetDepth;
             int parityBad = 0;
             float parityMax = 0f;
             for (int j = 0; j < g.N; j++)
@@ -1897,6 +1950,401 @@ namespace TerrainGen.Tests
             Assert.IsTrue(v.active, "0.5 m under the surface, answered by the probe");
             Assert.AreEqual(level, v.level, 0.02f);
             Assert.AreEqual(gathers, w.GatherRequests);
+        }
+
+        // player-ripple-lookup: the player's ripple contact (WaterRippleEmitter.FieldSurfacePoint), a creature wake
+        // (CreatureWakes' live water query) and a cave drip spot (WaterFieldCaveDrips.FieldQuery) asked every frame in an
+        // idle scene (nobody else queries) never stamp the 129 x 129 gather: they ask the point query, whose answers land
+        // a few frames later and serve all three. The query readback stays at a few points (16 B each) per frame (the
+        // player's contact asks its 3 x 3 columns).
+        [Test, Category("GPU")]
+        public void PointQuery_IdleScene_PlayerWakesDrips_NeverStampGather()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 1f;
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), level), 100.0);
+            Assert.AreSame(w, WaterField.Instance);
+            var feet = new Vector3(32.5f, level - 0.2f, 32.5f);
+            var wake = new Vector3(30.5f, level + 0.05f, 31.5f);
+            var drip = new Vector3(33.5f, 0.3f, 34.5f);   // a drip spot's floor point (floor + 0.05 in Select)
+            var water = CreatureWakes.LiveWaterForTests;
+            w.Tick(0.02f);
+            int gathers = w.GatherRequests, points = w.PointRequests;
+            long bytes = w.QueryBytesRequested;
+            const int frames = 10;
+            for (int k = 0; k < frames; k++)
+            {
+                WaterRippleEmitter.FieldSurfacePoint(feet, 0.5f, 1.5f, out _, out _);
+                water.TrySurface(wake, out _);
+                WaterFieldCaveDrips.FieldQuery(drip, out _, out _);
+                w.Tick(0.02f);
+                w.WaitReadbacksForTests();   // the next Tick lands it
+            }
+            Assert.AreEqual(gathers, w.GatherRequests, "no per-frame consumer stamps the query gather");
+            Assert.Greater(w.PointRequests, points, "they ask the point query");
+            Assert.IsFalse(w.HasQueryData(feet), "no query gather data: only the point answers");
+            long perFrame = (w.QueryBytesRequested - bytes) / frames;
+            Assert.LessOrEqual(perFrame, 11 * 16, "the player's 3 x 3, the wake and the drip: 11 points a frame at most");
+
+            Assert.IsTrue(WaterRippleEmitter.FieldSurfacePoint(feet, 0.5f, 1.5f, out Vector3 surface, out float depth), "the player's contact is in the water");
+            Assert.AreEqual(level, surface.y, 0.02f);
+            Assert.AreEqual(0.2f, depth, 0.02f);
+            Assert.IsTrue(water.TrySurface(wake, out float wakeY), "the wake finds the water");
+            Assert.AreEqual(level, wakeY, 0.02f);
+            Assert.IsTrue(WaterFieldCaveDrips.FieldQuery(drip, out bool known, out float dripY), "the drip lands on water");
+            Assert.IsTrue(known);
+            Assert.AreEqual(level, dripY, 0.02f);
+            var onWater = WaterRipples.OnWater(new Vector3(feet.x, level + 0.4f, feet.z));
+            Assert.AreEqual(level, onWater.y, 0.02f, "a ripple snaps onto the point answer without asking");
+            Assert.AreEqual(gathers, w.GatherRequests);
+        }
+
+        // player-ripple-lookup: a point's answer is the same as Sample's on the same water (CSPoints reads the cell-layer
+        // CSGather does, and both decode through DecodeCell). Tick(0) steps nothing, so the state does not move between
+        // the point batch and the RefreshNow gather it is compared with. Covers wet, dry, rock and outside the window.
+        [Test, Category("GPU")]
+        public void PointQuery_MatchesSample_OnSameState()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 1f;
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), level), 100.0);
+            w.SettleNow(1f);
+            w.Tick(0f);   // nobody stamped the gather: its data is dropped
+            var pts = new[]
+            {
+                new Vector3(32.5f, 0.5f, 32.5f), new Vector3(29.3f, 0.9f, 35.7f), new Vector3(36.1f, 1.4f, 30.2f),   // wet
+                new Vector3(45.5f, 3f, 32.5f), new Vector3(20.5f, 5f, 44.5f),                                       // dry rim
+                new Vector3(32.5f, -4f, 32.5f),                                                                     // rock
+                new Vector3(-20f, 0.5f, 32.5f),                                                                     // outside
+            };
+            Assert.IsFalse(w.HasQueryData(pts[0]));
+            foreach (var p in pts) w.SamplePoint(p);
+            w.Tick(0f);
+            w.WaitReadbacksForTests();
+            w.Tick(0f);
+            var got = new WaterField.WaterSample[pts.Length];
+            for (int k = 0; k < pts.Length; k++)
+            {
+                bool known = w.TrySamplePoint(pts[k], out got[k]);
+                Assert.AreEqual(k < pts.Length - 1, known, $"point {k}: data in the window only");
+            }
+            Assert.IsTrue(got[0].valid && got[1].valid && got[2].valid, "the wet points are wet");
+            w.RefreshNow();   // the gather of the same (unstepped) water
+            for (int k = 0; k < pts.Length; k++)
+            {
+                var s = w.Sample(pts[k]);
+                Assert.AreEqual(s.valid, got[k].valid, $"point {k} valid");
+                Assert.AreEqual(s.sky, got[k].sky, $"point {k} sky");
+                Assert.AreEqual(s.surface, got[k].surface, $"point {k} surface");
+                Assert.AreEqual(s.depth, got[k].depth, $"point {k} depth");
+                Assert.AreEqual(s.velocity, got[k].velocity, $"point {k} velocity");
+            }
+        }
+
+        // player-ripple-lookup: the point query's lifecycle follows the probe's (c3d2529): RefreshNow drops the answers
+        // (the fresh gather answers), an applied edit, SettleNow and End drop answers, asks and the batch in flight.
+        [Test, Category("GPU")]
+        public void PointQuery_Lifecycle_DropsOnRefreshEditSettleEnd()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), 1f), 100.0);
+            var p = new Vector3(32.5f, 0.5f, 32.5f);
+            var q = w.PointsForTests;
+            void Land() { w.Tick(0f); w.SamplePoint(p); w.Tick(0f); w.WaitReadbacksForTests(); w.Tick(0f); }
+
+            Land();
+            Assert.Greater(q.Answers, 0, "an answer landed");
+            Assert.IsTrue(w.HasPointData(p));
+            w.RefreshNow();
+            Assert.AreEqual(0, q.Answers, "RefreshNow: the fresh gather answers, not older points");
+            Assert.AreEqual(0, q.InFlight);
+
+            Land();
+            Assert.IsTrue(w.HasPointData(p));
+            w.OnTerrainEdited(new Bounds(new Vector3(32f, 0f, 32f), new Vector3(8f, 8f, 8f)));
+            w.SamplePoint(p);
+            w.BuildAllNow();
+            Assert.AreEqual(0, q.Answers + q.Queued + q.InFlight, "an applied edit drops answers and asks (old layers)");
+            Assert.IsFalse(w.HasPointData(p));
+
+            Land();
+            Assert.Greater(q.Answers, 0);
+            w.SamplePoint(new Vector3(30.5f, 0.5f, 30.5f));
+            w.SettleNow(0.1f);
+            Assert.AreEqual(0, q.Answers + q.Queued + q.InFlight, "SettleNow drops them");
+
+            w.Tick(0f); w.SamplePoint(p); w.Tick(0f);
+            Assert.Greater(q.InFlight, 0, "a batch in flight");
+            w.End();
+            Assert.AreEqual(0, q.Answers + q.Queued + q.InFlight, "End drops everything");
+            Assert.IsFalse(w.HasPointData(p));
+        }
+
+        // ---- the point query on the CPU (no GPU): WaterPointQueries + WaterField.PointAnswer / PrefetchAround, with the
+        // readback simulated: a batch taken at Tick f lands at Tick f + latency (as WaterField: land, then take).
+        sealed class SimReadback
+        {
+            readonly WaterPointQueries _q; readonly Vector4[] _state; readonly int _latency;
+            readonly int[] _due = new int[WaterPointQueries.Slots], _n = new int[WaterPointQueries.Slots];
+            readonly uint[][] _ids = new uint[WaterPointQueries.Slots][];
+            readonly Vector4[] _vals = new Vector4[WaterPointQueries.MaxBatch];
+            public int MaxInFlightPoints;
+            public SimReadback(WaterPointQueries q, Vector4[] state, int latency)
+            {
+                _q = q; _state = state; _latency = latency;
+                for (int s = 0; s < _due.Length; s++) { _due[s] = -1; _ids[s] = new uint[WaterPointQueries.MaxBatch]; }
+            }
+            public void Tick(int frame, float now)
+            {
+                for (int s = 0; s < _due.Length; s++)
+                    if (_due[s] >= 0 && frame >= _due[s])
+                    {
+                        for (int k = 0; k < _n[s]; k++) _vals[k] = _state[_ids[s][k]];   // CSPoints
+                        _q.Land(s, _vals, _n[s], now); _due[s] = -1;
+                    }
+                for (int s = 0; s < _due.Length; s++)
+                    if (_due[s] < 0 && (_n[s] = _q.TakeBatch(s, _ids[s])) > 0) _due[s] = frame + _latency;
+                MaxInFlightPoints = Mathf.Max(MaxInFlightPoints, _q.InFlight);
+            }
+        }
+
+        // One open-sky layer per column: floor `floor`, water to `surface` (state: depth per cell-layer, CSGather layout).
+        static WaterGrid FlatWater(int n, float floor, float surface, out Vector4[] state)
+        {
+            var g = new WaterGrid(new Vector3(0f, -4f, 0f), n, 1f, 40f);
+            state = new Vector4[n * n * L];
+            for (int c = 0; c < n * n; c++)
+            {
+                int a = c * L;
+                g.Floor[a] = floor; g.Ceil[a] = 40f; g.Flags[a] = WaterColumns.FlagValid | WaterColumns.FlagSky;
+                state[a] = new Vector4(surface - floor, 0.1f, 0f, 0f);
+            }
+            return g;
+        }
+
+        // player-ripple-lookup, no GPU: the gather and the point query decode the same water to the same answer. The
+        // water is a per-cell-layer state array; the gather of an offset, partial rect is built from it the way CSGather
+        // indexes it (id -> i = x0 + (id / L) % w, j = y0 + (id / L) / w, l = id % L), the point answers the way CSPoints
+        // does (state[cell-layer]) through the real PointAnswer and a simulated readback. Wet, dry, pressure head above
+        // the ceiling, two layers, open sky and rock.
+        [Test]
+        public void PointQuery_DecodeMatchesGather_Cpu()
+        {
+            const int n = 8;
+            var g = new WaterGrid(new Vector3(-4f, -2f, 10f), n, 1f, 30f);
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++)
+                {
+                    bool cave = (i + j) % 3 == 0;
+                    int a = g.Index(i, j, 0), b = g.Index(i, j, 1);
+                    g.Floor[a] = -1f + 0.1f * i; g.Ceil[a] = cave ? 3f : 30f;
+                    g.Flags[a] = WaterColumns.FlagValid | (cave ? 0u : WaterColumns.FlagSky);
+                    if (cave) { g.Floor[b] = 7f + 0.2f * j; g.Ceil[b] = 30f; g.Flags[b] = WaterColumns.FlagValid | WaterColumns.FlagSky; }
+                }
+            var state = new Vector4[n * n * L];
+            for (int k = 0; k < state.Length; k++)
+            {
+                int c = k / L;
+                float d = c % 5 == 0 ? 0f : c % 7 == 0 ? 9f : 0.05f * (c % 11);   // dry, above the ceiling, shallow..deep
+                state[k] = new Vector4(d, 0.01f * (k % 13) - 0.06f, 0.02f * (k % 5), 0f);
+            }
+            var rect = new RectInt(2, 1, 5, 6);
+            var gather = new Vector4[rect.width * rect.height * L];
+            for (int id = 0; id < gather.Length; id++)
+            {
+                int l = id % L, c = id / L, i = rect.x + c % rect.width, j = rect.y + c / rect.width;
+                gather[id] = state[(j * n + i) * L + l];   // CSGather
+            }
+            var q = new WaterPointQueries();
+            var sim = new SimReadback(q, state, 2);
+            var pts = new System.Collections.Generic.List<Vector3>();
+            for (int j = rect.y; j < rect.yMax; j++)
+                for (int i = rect.x; i < rect.xMax; i++)
+                    foreach (float y in new[] { -3.5f, 0.5f, 2f, 9f })
+                        pts.Add(new Vector3(g.Origin.x + i + 0.37f, y, g.Origin.z + j + 0.61f));
+            foreach (var p in pts) WaterField.PointAnswer(g, q, p, WaterField.PointAsk.Refresh, 0f, out _);
+            for (int f = 0; f < 4; f++) sim.Tick(f, 0f);
+            int wet = 0, rock = 0;
+            foreach (var p in pts)
+            {
+                var want = WaterField.Decode(g, gather, rect, p);
+                Assert.IsTrue(WaterField.PointAnswer(g, q, p, WaterField.PointAsk.None, 0f, out var got), $"{p} answered");
+                Assert.AreEqual(want.valid, got.valid, $"{p} valid");
+                Assert.AreEqual(want.sky, got.sky, $"{p} sky");
+                Assert.AreEqual(want.surface, got.surface, $"{p} surface");
+                Assert.AreEqual(want.depth, got.depth, $"{p} depth");
+                Assert.AreEqual(want.velocity, got.velocity, $"{p} velocity");
+                if (got.valid) wet++;
+                if (g.CellLayerAt(p) < 0) rock++;
+            }
+            Assert.Greater(wet, 40); Assert.Greater(rock, 0);
+        }
+
+        // Fix round 1, Important 1: a player walking at SimplePlayerController.walkSpeed (6 m/s) across 1 m columns, at
+        // 30 and 60 fps, straight and diagonal, with a 3-frame readback and the emitter running before the field's Tick
+        // (the worst order), never has a frame without a surface once the first answer landed: the 3 x 3 prefetch has
+        // the next column answered before the contact gets there, and the 0.25 s hold covers what it misses.
+        [Test]
+        public void PointQuery_Walk6ms_NoGapAfterFirstAnswer()
+        {
+            foreach (int fps in new[] { 30, 60 })
+                foreach (bool diagonal in new[] { false, true })
+                {
+                    var g = FlatWater(48, 0f, 0.5f, out var state);
+                    var q = new WaterPointQueries();
+                    var sim = new SimReadback(q, state, 3);
+                    var hold = new WaterRippleEmitter.FieldHold();
+                    var start = new Vector3(2.3f, 0.3f, diagonal ? 2.6f : 20.5f);
+                    var vel = diagonal ? new Vector3(6f / Mathf.Sqrt(2f), 0f, 6f / Mathf.Sqrt(2f)) : new Vector3(6f, 0f, 0f);
+                    float dt = 1f / fps;
+                    int frames = Mathf.FloorToInt(6.5f / dt), gaps = 0, noData = 0, first = -1;
+                    for (int f = 0; f < frames; f++)
+                    {
+                        float now = f * dt;
+                        var p = start + vel * now;
+                        WaterField.PrefetchAround(g, q, p);
+                        bool known = WaterField.PointAnswer(g, q, p, WaterField.PointAsk.EveryFrame, now, out var s);
+                        bool ok = WaterRippleEmitter.HeldSurface(ref hold, known, s, p, now, out float sy);
+                        if (ok) { if (first < 0) first = f; Assert.AreEqual(0.5f, sy, 1e-5f); }
+                        else if (first >= 0) gaps++;
+                        if (first >= 0 && !known) noData++;
+                        sim.Tick(f, now);
+                    }
+                    string what = $"{fps} fps {(diagonal ? "diagonal" : "straight")}";
+                    Assert.GreaterOrEqual(first, 0, what + ": answered");
+                    Assert.LessOrEqual(first, 5, what + ": first answer within a few frames");
+                    Assert.AreEqual(0, gaps, what + ": no frame without a surface after the first answer");
+                    if (fps == 60) Assert.AreEqual(0, noData, what + ": the prefetch alone keeps up at 60 fps");
+                }
+        }
+
+        // Fix round 1, Important 2: under creature load (8 creatures x 4 contacts asked at 10 Hz, all moving to new
+        // cell-layers, all re-asked as wet) plus the cave drips' rescan (170 one-off asks a second) plus the player
+        // (contact + 3 x 3 prefetch every frame) at 30 fps with a 2-frame readback, every point the player asks is
+        // answered within 3 frames of its first ask (the readback's 2 + the emitter-before-Tick frame: it never waits
+        // in the queue), nothing is dropped, and the one-off asks drain (the queue stays bounded).
+        [Test]
+        public void PointQuery_CreatureLoad_PlayerLatencyBounded()
+        {
+            var g = FlatWater(64, 0f, 0.5f, out var state);
+            var q = new WaterPointQueries();
+            var sim = new SimReadback(q, state, 2);
+            const int fps = 30;
+            float dt = 1f / fps;
+            var asked = new System.Collections.Generic.Dictionary<int, int>();
+            var done = new System.Collections.Generic.List<int>();
+            int maxLatency = 0, maxQueued = 0, measured = 0;
+            void Track(Vector3 c, int f)
+            {
+                int i = Mathf.FloorToInt(c.x - g.Origin.x), j = Mathf.FloorToInt(c.z - g.Origin.z);
+                if (i < 0 || j < 0 || i >= g.N || j >= g.N) return;
+                int l = g.CellLayerAt(c);
+                if (l < 0) return;
+                int idx = g.Index(i, j, l);
+                if (!asked.ContainsKey(idx) && !q.HasAnswer(idx, f * dt)) asked[idx] = f;
+            }
+            for (int f = 0; f < 10 * fps; f++)
+            {
+                float now = f * dt;
+                // the answers that landed for the player's points
+                done.Clear();
+                foreach (var kv in asked) if (q.HasAnswer(kv.Key, now)) { maxLatency = Mathf.Max(maxLatency, f - kv.Value); measured++; done.Add(kv.Key); }
+                foreach (int k in done) asked.Remove(k);
+                // the player: contact and 3 x 3 prefetch, every frame
+                var p = new Vector3(2.3f + 6f * now, 0.3f, 32.5f);
+                for (int dj = -1; dj <= 1; dj++) for (int di = -1; di <= 1; di++) Track(p + new Vector3(di, 0f, dj), f);
+                WaterField.PrefetchAround(g, q, p);
+                WaterField.PointAnswer(g, q, p, WaterField.PointAsk.EveryFrame, now, out _);
+                // creature wakes at 10 Hz: 8 creatures x 4 contacts, moving 3 m/s, re-asked (wet)
+                if (f % 3 == 0)
+                    for (int c = 0; c < 8; c++)
+                    {
+                        float a = c * 0.785f;
+                        var centre = new Vector3(32f + 20f * Mathf.Cos(a + 0.15f * now), 0.4f, 32f + 20f * Mathf.Sin(a + 0.15f * now));
+                        for (int k = 0; k < 4; k++)
+                            WaterField.PointAnswer(g, q, centre + new Vector3(0.6f * (k & 1), 0f, 0.6f * (k >> 1)), WaterField.PointAsk.Refresh, now, out _);
+                    }
+                // cave drips: a rescan a second, 170 spots (one-off)
+                if (f % fps == 0)
+                    for (int k = 0; k < 170; k++)
+                    {
+                        uint h = TerrainNoise.Hash((uint)k, (uint)(f / fps), 0x5EEDu);
+                        WaterField.PointAnswer(g, q, new Vector3(2f + (h & 63) * 0.95f, 0.05f, 2f + ((h >> 8) & 63) * 0.95f), WaterField.PointAsk.Refresh, now, out _);
+                    }
+                maxQueued = Mathf.Max(maxQueued, q.Queued);
+                sim.Tick(f, now);
+            }
+            Assert.Greater(measured, 100, "the player's points were measured");
+            Assert.LessOrEqual(maxLatency, 3, "the player's asks never wait behind the load");
+            Assert.AreEqual(0, q.Dropped, "no ask dropped");
+            Assert.LessOrEqual(maxQueued, WaterPointQueries.MaxBatch, "the queue drains every batch");
+        }
+
+        // player-ripple-lookup, no GPU: the point query's bookkeeping. Asks dedupe (queued or in flight); every-frame asks
+        // are taken before one-off asks (a queued one-off asked every frame is moved up); a batch takes at most MaxBatch;
+        // each slot holds one batch until it lands or is dropped; answers land in batch order and expire after
+        // KeepSeconds; the queue is capped (Dropped counts); Clear forgets everything.
+        [Test]
+        public void PointQueries_Bookkeeping()
+        {
+            var q = new WaterPointQueries();
+            var ids = new uint[WaterPointQueries.MaxBatch];
+            var vals = new Vector4[WaterPointQueries.MaxBatch];
+            Assert.AreEqual(0, q.TakeBatch(0, ids), "nothing asked");
+            for (int k = 0; k < 300; k++) { q.Ask(1000 + k); q.Ask(1000 + k); }
+            q.Ask(-1);
+            Assert.AreEqual(300, q.Queued, "asks dedupe; a negative cell-layer is never asked");
+            q.Ask(7, true); q.Ask(1299, true);
+            Assert.AreEqual(301, q.Queued, "an every-frame ask of a queued one-off moves it up");
+            int n = q.TakeBatch(0, ids);
+            Assert.AreEqual(WaterPointQueries.MaxBatch, n);
+            Assert.AreEqual(7u, ids[0]); Assert.AreEqual(1299u, ids[1], "every-frame asks first");
+            Assert.AreEqual(1000u, ids[2], "then one-off asks in asking order");
+            Assert.AreEqual(0, q.TakeBatch(0, ids), "slot 0 holds its batch until it lands");
+            Assert.IsFalse(q.SlotFree(0));
+            q.Ask(7, true);
+            Assert.AreEqual(301 - n, q.Queued, "a point in flight is not asked again");
+            var ids1 = new uint[WaterPointQueries.MaxBatch];
+            int n1 = q.TakeBatch(1, ids1);
+            Assert.AreEqual(301 - n, n1, "slot 1 takes the rest");
+            Assert.AreEqual(n + n1, q.InFlight);
+            for (int k = 0; k < n; k++) vals[k] = new Vector4(k, 0f, 0f, 0f);
+            q.Land(0, vals, n, 10f);
+            Assert.IsTrue(q.SlotFree(0)); Assert.IsFalse(q.SlotFree(1));
+            Assert.IsTrue(q.TryGet(1000, 10f + WaterPointQueries.KeepSeconds, out Vector4 v));
+            Assert.AreEqual(2f, v.x, "answers land in batch order");
+            Assert.IsFalse(q.TryGet(1000, 10.01f + WaterPointQueries.KeepSeconds, out _), "expired");
+            Assert.IsFalse(q.TryGet((int)ids1[0], 10f, out _), "slot 1 not landed yet");
+            q.DropFlight(1);
+            Assert.AreEqual(0, q.InFlight);
+            q.Ask((int)ids1[0]);
+            Assert.AreEqual(1, q.Queued, "a dropped batch's point may be asked again");
+
+            q.Clear();
+            Assert.AreEqual(0, q.Queued + q.InFlight + q.Answers);
+            for (int k = 0; k < WaterPointQueries.MaxQueued + 10; k++) q.Ask(k);
+            Assert.AreEqual(WaterPointQueries.MaxQueued, q.Queued, "the queue is capped");
+            Assert.AreEqual(10, q.Dropped);
+        }
+
+        // Fix round 1: the hold bridges a column with no answer for HoldSeconds within HoldRadius, and a dry answer ends it.
+        [Test]
+        public void FieldHold_BridgesNoData_EndsOnDry()
+        {
+            var h = new WaterRippleEmitter.FieldHold();
+            var wet = new WaterField.WaterSample { valid = true, surface = 2f };
+            var p = new Vector3(1f, 1.8f, 1f);
+            Assert.IsFalse(WaterRippleEmitter.HeldSurface(ref h, false, default, p, 0f, out _), "nothing to hold yet");
+            Assert.IsTrue(WaterRippleEmitter.HeldSurface(ref h, true, wet, p, 1f, out float y)); Assert.AreEqual(2f, y);
+            Assert.IsTrue(WaterRippleEmitter.HeldSurface(ref h, false, default, p + new Vector3(1f, 0f, 1f), 1.2f, out y), "held");
+            Assert.AreEqual(2f, y);
+            Assert.IsFalse(WaterRippleEmitter.HeldSurface(ref h, false, default, p, 1f + WaterRippleEmitter.HoldSeconds + 0.01f, out _), "too old");
+            Assert.IsFalse(WaterRippleEmitter.HeldSurface(ref h, false, default, p + new Vector3(2f, 0f, 0f), 1.1f, out _), "too far");
+            Assert.IsFalse(WaterRippleEmitter.HeldSurface(ref h, true, default, p, 1.1f, out _), "a dry answer");
+            Assert.IsFalse(WaterRippleEmitter.HeldSurface(ref h, false, default, p, 1.15f, out _), "ends the hold");
         }
 
         // W4: the gather's restart gap (no query data for 1-2 frames) keeps the last answer for holdSeconds, then clears.

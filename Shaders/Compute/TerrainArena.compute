@@ -1,0 +1,17 @@
+// Copies _CopyWords uint words from _Src to _Dst, starting at word _CopyWordOffset
+// (same offset in both). Used by TerrainArena to carry the contents over when
+// the arena grows. Dispatch in pieces of at most 65535 groups.
+#pragma kernel CSArenaCopy
+
+ByteAddressBuffer _Src;
+RWByteAddressBuffer _Dst;
+uint _CopyWords;
+uint _CopyWordOffset;
+
+[numthreads(64, 1, 1)]
+void CSArenaCopy(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _CopyWords) return;
+    uint addr = (_CopyWordOffset + id.x) << 2;
+    _Dst.Store(addr, _Src.Load(addr));
+}

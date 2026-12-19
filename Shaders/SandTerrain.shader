@@ -372,7 +372,7 @@ Shader "MarchingCubes/Sand Terrain"
                 // for ~1.3 taps saved at range (fix round 1).
                 half sandNrmFade = MC_SandNormalFade(frame, _TexScale);
                 half3 sandNX, sandNY, sandNZ;   // at strength 1, before the biome loop (BiomeSand.hlsl MC_SandNormals)
-                MC_SandNormals(frame, invS, uvX, uvY, uvZ, mX, mY, mZ, sandNrmFade, sandNX, sandNY, sandNZ);
+                MC_SandNormals(uvX, uvY, uvZ, mX, mY, mZ, sandNrmFade, sandNX, sandNY, sandNZ);
                 half3 texAlb = SandDetailAlbedo(uvX, uvY, uvZ, mX, mY, mZ, w);
                 MC_Climate clim = MC_ClimateAt(i.positionWS, up, localHeight, bw, biomeCount);
                 MC_SurfaceProps surf = MC_SurfaceInit();   // consumed by the lighting from Task 7

@@ -2,14 +2,17 @@
 // cell-layer of the drawn square; it writes the four corners of that cell-layer's quad (the cell's own square, corners
 // on the grid vertices):
 //   the 2 x 2 cells around corner k: the cell, its x and z neighbours along the layer links, and the diagonal (via x,
-//   then z; else via z, then x). Wet = drawn depth (stored depth clamped to floor..ceiling) > _WetDepth.
-//   height = mean surface of the wet ones within _FallDrop of the reference surface (the cell's own if wet, else the
-//            lowest wet one), clamped to their lowest ceiling: across a fall each side keeps its own level (the gap is
-//            the fall sheet's), and a cave layer never pokes through its roof.
-//   none wet: height = lowest floor around - _Sink, depth = -_Sink (sinks under the terrain: the contact line).
+//   then z; else via z, then x). A cell's weight WCWeight ramps in with its drawn depth (stored depth clamped to
+//   floor..ceiling) over 0.5 .. 1.5 _WetDepth; wet = weight > 0 (2026-12-19 grid fix: it was a switch at _WetDepth).
+//   height = weighted mean surface of the wet ones within _FallDrop of the reference surface (the cell's own if wet, else
+//            the lowest wet one), clamped to their lowest ceiling: across a fall each side keeps its own level (the gap
+//            is the fall sheet's), and a cave layer never pokes through its roof.
+//   depth  = mean depth of ALL the sheet's cells around the vertex (the same rules; dry ones count their ~0): the
+//            shader interpolates it bilinearly and fades the shore on it, a contour of the water, not a cell edge.
+//   none wet: height = lowest floor around - _Sink, depth = 0 (sinks under the terrain: the contact line).
 //   dry corner of a quad that has a wet corner: height clamped to [lowest wet corner - _Sink, lowest wet corner], so the
 //            quad's dry half never skirts down to a low floor nor climbs a bank (the shader's coverage fade ends the plate).
-//   gradient = central difference over the 2 x 2 block (cells without a surface take the corner height): the normal.
+//   gradient = central difference over the 2 x 2 block (each cell's surface by its weight, else the corner height).
 //   thin lift (wet corners of FLOWING thin water: mirror WaterFieldSurfaceRenderer.ThinLift) is added here, BEFORE the
 //            dry-corner clamp, so a shore quad's dry edge rises with its lifted water instead of drooping under it.
 // Second pass, CSShareDry (2026-12-19 edge skips): the clamp above is per quad, so one grid vertex that is dry got a
@@ -74,8 +77,12 @@ uint WCNb(uint idx, uint dir)
 
 float WCDepth(uint idx) { return clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0)); }
 bool WCFull(uint idx) { return _Depth[idx] >= _Ceil[idx] - _Floor[idx] - _FullTol; }
-// Wet with a free surface (not full): the cells a sheet is drawn over.
-bool WCWet(uint idx) { return idx != WF_NONE && (_Flags[idx] & 1u) != 0 && WCDepth(idx) > _WetDepth && !WCFull(idx); }
+// A cell's say in its corners' surface, velocity and gradient (2026-12-19 grid fix): ramps in over _WetDepth / 2 ..
+// 3 _WetDepth / 2 (0.5 .. 1.5 cm) instead of switching at _WetDepth, so a cell crossing 1 cm no longer flips its
+// corners between "its surface" and "sunk under the floor" (the squares and holes of thin sheets).
+float WCWeight(float d) { return smoothstep(0.5 * _WetDepth, 1.5 * _WetDepth, d); }
+// Wet with a free surface (not full): the cells a sheet is drawn over (any weight at all).
+bool WCWet(uint idx) { return idx != WF_NONE && (_Flags[idx] & 1u) != 0 && WCWeight(WCDepth(idx)) > 0.0 && !WCFull(idx); }
 uint WCPack(float2 v) { return f32tof16(v.x) | (f32tof16(v.y) << 16); }
 
 [numthreads(64, 1, 1)]
@@ -93,7 +100,7 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
         return;
     }
     uint a = (j * _N + i) * _L + l;
-    if ((_Flags[a] & 1u) == 0 || (WCDepth(a) > _WetDepth && WCFull(a)))
+    if ((_Flags[a] & 1u) == 0 || (WCWeight(WCDepth(a)) > 0.0 && WCFull(a)))
     {
         [unroll] for (uint k1 = 0; k1 < 4; k1++) _CornersRaw[q * 4 + k1] = none;
         return;
@@ -120,22 +127,28 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
             ref = 1e30;
             [unroll] for (int r = 1; r < 4; r++) if (WCWet(cs[r])) ref = min(ref, _Floor[cs[r]] + WCDepth(cs[r]));
         }
-        float floorMin = 1e30, ceilMin = 1e30, sumH = 0.0, sumD = 0.0, n = 0.0;
+        // weighted by WCWeight: surface, velocity and gradient; depth: the MEAN over every cell of this sheet around the
+        // vertex, dry ones counting their real (~0) depth, so the shader's bilinear depth fades to the shore along a
+        // contour of the water, not along cell edges (2026-12-19 grid fix)
+        float floorMin = 1e30, ceilMin = 1e30, sumH = 0.0, sumD = 0.0, n = 0.0, nAll = 0.0;
         float2 sumV = 0.0;
-        bool use[4];
+        float use[4];
         float surf[4];
         [unroll] for (int m = 0; m < 4; m++)
         {
-            use[m] = false; surf[m] = 0.0;
+            use[m] = 0.0; surf[m] = 0.0;
             uint id = cs[m];
             if (id == WF_NONE || (_Flags[id] & 1u) == 0) continue;
             floorMin = min(floorMin, _Floor[id]);
-            if (!WCWet(id)) continue;
             float d = WCDepth(id);
             float s = _Floor[id] + d;
+            if (ref > 1e29 || WCFull(id)) continue;
             if (abs(s - ref) > _FallDrop || _Ceil[id] < ref - _RoofTol || s > _Ceil[a] + _RoofTol) continue;
-            use[m] = true; surf[m] = s;
-            sumH += s; sumD += d; sumV += _Vel[id]; n += 1.0;
+            nAll += 1.0; sumD += d;
+            float wgt = WCWeight(d);
+            if (wgt <= 0.0) continue;
+            use[m] = wgt; surf[m] = s;
+            sumH += wgt * s; sumV += wgt * _Vel[id]; n += wgt;
             ceilMin = min(ceilMin, _Ceil[id]);
         }
         Corner o;
@@ -144,20 +157,21 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
         {
             vMean = sumV / n;
             o.height = min(sumH / n, ceilMin);
-            o.depth = sumD / n;
+            o.depth = sumD / nAll;
             o.vel = WCPack(vMean);
         }
         else
         {
             o.height = floorMin - _Sink;
-            o.depth = -_Sink;
+            o.depth = 0.0;   // dry: the shader's depth alpha is 0 here (wet <=> depth > 0)
             o.vel = 0;
         }
         float2 g = 0.0;
-        [unroll] for (int e = 0; e < 4; e++) g += side[e] * (use[e] ? surf[e] : o.height);
+        [unroll] for (int e = 0; e < 4; e++) g += side[e] * lerp(o.height, surf[e], use[e]);
         float2 gc = n > 0.0 ? g / (2.0 * _Cell) : float2(0.0, 0.0);
         o.grad = WCPack(gc);
-        if (n > 0.0) o.height = min(o.height + WCThinLift(o.depth, gc, vMean), ceilMin);   // before the dry clamp
+        // before the dry clamp; faded in with the corner's water (saturate(n)), so it does not pop on when a cell does
+        if (n > 0.0) o.height = min(o.height + WCThinLift(o.depth, gc, vMean) * saturate(n), ceilMin);
         co[k] = o;
     }
     // the dry-corner rule: never more than _Sink below the quad's lowest wet corner, never above it

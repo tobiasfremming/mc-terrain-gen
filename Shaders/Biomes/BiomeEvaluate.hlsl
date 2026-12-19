@@ -260,7 +260,7 @@ void MC_BiomeEvaluateAt(float3 posWS, float3 nrmWS, half steepOverride, out half
     half ridge = 0.0h, vao = 1.0h;             // no terrain vertex here: no ridge, unoccluded
     half sandNrmFade = 1.0h;                   // the detail normals are discarded here: no far fade needed
     half3 sandNX, sandNY, sandNZ;
-    MC_SandNormals(frame, invS, uvX, uvY, uvZ, mX, mY, mZ, sandNrmFade, sandNX, sandNY, sandNZ);
+    MC_SandNormals(uvX, uvY, uvZ, mX, mY, mZ, sandNrmFade, sandNX, sandNY, sandNZ);
 
     albedo = 0;
     emissive = 0;

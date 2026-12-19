@@ -4,8 +4,8 @@ using UnityEngine;
 // Creature wakes: the ripples a creature leaves where its body touches water (water-look-fixes, W6).
 //
 // One central scan, not a component per creature. CreatureWorld hands this class its spine sims every frame; the
-// scan runs at ScanRate Hz, keeps the MaxScanned creatures nearest the camera that are inside GatherRadius (the
-// water field only answers inside its ~64 m gather), tests each one's contact points (feet, then body joints) against
+// scan runs at ScanRate Hz, keeps the MaxScanned creatures nearest the camera that are inside GatherRadius (a bound on
+// the work: the water field's point query answers anywhere in its window), tests each one's contact points (feet, then body joints) against
 // the water surface under them, and emits through WaterRipples.Emit, which snaps onto the field. No raycasts, no
 // per-frame allocation (candidate and contact arrays are reused; a creature's state object is made once, when it is
 // first seen).
@@ -22,7 +22,7 @@ public sealed class CreatureWakes
 {
     // ---- tunables
     public const float ScanRate = 10f;            // scans a second
-    public const float GatherRadius = 60f;        // m from the camera (the field's gather is ~64 m)
+    public const float GatherRadius = 60f;        // m from the camera (the wakes anyone would see)
     public const int MaxScanned = 8;              // creatures tested per scan (nearest first)
     public const int MaxContacts = 8;             // contact points a creature offers
     public const int MaxCreatureSlots = 12;       // of WaterRipples' 32 slots
@@ -35,6 +35,10 @@ public sealed class CreatureWakes
 
     // What the scan asks of the water: the surface height of the layer p is in (false: no water there).
     public interface IWaterQuery { bool TrySurface(Vector3 p, out float surfaceY); }
+    // Optional on an IWaterQuery: told before each creature's contacts whether to renew their answers (a creature last
+    // seen wet, or not seen yet) or only ask where there is none (one last seen dry: its stale "dry" answers are reused,
+    // so dry creatures do not flood the field's point query).
+    public interface IRefreshHint { bool Refresh { set; } }
     // Where a wake ripple goes (the world position is on the water surface).
     public interface ISink { void Emit(Vector3 surfacePoint, float gain); }
 
@@ -145,6 +149,7 @@ public sealed class CreatureWakes
         if (st.init && _scan - st.lastSeenScan > 1) st = _state[c.key] = new State();   // fell out of the nearest few and came back: stale
         st.lastSeenScan = _scan;
 
+        if (water is IRefreshHint hint) hint.Refresh = !st.init || st.wasWet;
         float above = FadeAbove(c.sizeScale), below = FadeBelow(c.sizeScale);
         float wake = 0f;
         int touching = 0;
@@ -227,14 +232,17 @@ public sealed class CreatureWakes
 
     // ---------------------------------------------------------------- the live adapters
 
-    sealed class FieldWater : IWaterQuery
+    sealed class FieldWater : IWaterQuery, IRefreshHint
     {
+        public bool Refresh { get; set; } = true;
         public bool TrySurface(Vector3 p, out float surfaceY)
         {
             var f = WaterField.Instance;
             surfaceY = 0f;
             if (f == null) return false;
-            var s = f.Peek(p);   // never stamps the gather: creatures ripple only where it is already live
+            // the point query (16 B a contact, answered 1-3 frames later): never the 129 x 129 query gather, so the
+            // wakes work in a scene where nothing else keeps that gather alive; a contact without an answer yet is dry
+            var s = f.SamplePoint(p, Refresh ? WaterField.PointAsk.Refresh : WaterField.PointAsk.IfUnknown);
             surfaceY = s.surface;
             return s.valid;
         }
@@ -246,6 +254,7 @@ public sealed class CreatureWakes
     }
 
     static readonly IWaterQuery LiveWater = new FieldWater();
+    internal static IWaterQuery LiveWaterForTests => LiveWater;
     static readonly ISink LiveSink = new RippleSink();
 
     Candidate[] _cands = new Candidate[16];

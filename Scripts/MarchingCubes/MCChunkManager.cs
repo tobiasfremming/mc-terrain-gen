@@ -343,7 +343,10 @@ public class MCChunkManager : MonoBehaviour
     public bool IsLevel0ColliderReady(Vector3Int coord)
     {
         var key = new ChunkKey { level = 0, coord = coord };
-        return IsReady(key) && _chunks.TryGetValue(key, out var ch) && ch != null && !ch.ColliderBakePending;
+        // ColliderPending, not just a bake: a LOD0 chunk is drawn before its
+        // collider readback lands, and the collision tiles must keep covering
+        // it until then.
+        return IsReady(key) && _chunks.TryGetValue(key, out var ch) && ch != null && !ch.ColliderPending;
     }
 
     // Surface hardness at a world position (0 soft .. 1 hard rock); blends
@@ -1933,8 +1936,8 @@ public class MCChunkManager : MonoBehaviour
         _gpuMeshBatches.Add(batch);
         // SubmitBatchAsync copies the job list before returning, so reusing
         // _meshJobsScratch afterwards is safe.
-        // Collider chunks cannot direct-upload: PhysX cooks from CPU-side data,
-        // which a compute-written mesh does not have. See TerrainGpuMesher.CanMesh.
+        // Streaming collider chunks upload direct too: they draw at once and
+        // read their collider back from the drawn mesh (NeedsReadback).
         bool direct = gpuMeshDirectUpload && !needsReadback;
         _gpuMesher.removeFloaters = removeFloaters;
         ChunkMesher.RemoveFloatersEnabled = removeFloaters;
@@ -2096,12 +2099,32 @@ public class MCChunkManager : MonoBehaviour
 
     // Binds finished off-thread collider cooks. Unbudgeted on purpose: the
     // work here is the cheap half (a cache-warm sharedMesh assignment); the
-    // expensive half already happened on a worker thread.
+    // expensive half already happened on a worker thread. Also where a failed
+    // LOD0 collider readback is turned into a collision rebuild.
     void PumpColliderBakes()
     {
         for (int i = _pendingBakes.Count - 1; i >= 0; i--)
         {
             var ch = _pendingBakes[i];
+            if (ch != null && ch.ColliderReadbackFailed)
+            {
+                ch.ColliderReadbackFailed = false;
+                // The chunk's centre, not its corner: a floor of the exact
+                // corner can land one chunk low in float.
+                var key = new ChunkKey { level = 0, coord = Level0Coord(ch.WorldBounds.center) };
+                if (_chunks.TryGetValue(key, out var owner) && owner == ch && IsDesired(key))
+                {
+                    _dirtyPhysics.Add(key);
+                    // Rebuilt on the CPU: its collider then comes from the
+                    // build itself, so a readback that keeps failing cannot
+                    // loop. Forgotten on the next successful apply.
+                    _forceCpuMesh.Add(key);
+                    if (_dirty.Add(key)) _dirtyJobs.Add(key);
+                    Debug.LogWarningFormat("[MCChunkManager] {0}: collider readback failed; rebuilding its collision on the CPU.", Describe(key));
+                }
+                else
+                    Debug.LogWarningFormat("[MCChunkManager] {0}: collider readback failed on a chunk no longer at that key; its collision waits for its next rebuild.", Describe(key));
+            }
             if (ch == null || ch.FinishColliderBake())
             {
                 if (ch != null) ch.bakeTracked = false;
@@ -2180,10 +2203,10 @@ public class MCChunkManager : MonoBehaviour
             }
             if (job.gpuMeshOwner != null)
             {
-                // A collider chunk never meshes direct (NeedsReadback), so
-                // this is only a guard: parking would pin one of three GPU
-                // output slots for the whole hold, applying would open the
-                // seam. Drop it and rebuild at the front.
+                // Only a guard: a level-0 chunk does mesh direct now, but its
+                // transition mask is always 0, so it is never held. Parking
+                // would pin one of three GPU output slots for the whole hold,
+                // applying would open the seam. Drop it and rebuild at the front.
                 directBuildsRequeued++;
                 RequeueFront(f.key);
                 return false;
@@ -2222,7 +2245,9 @@ public class MCChunkManager : MonoBehaviour
             }
             // Same call as the mesh: ApplyBuild set chunk.StyleMask from the job.
             ApplyTerrainMaterial(chunk);
-            if (chunk.ColliderBakePending && !chunk.bakeTracked)
+            // ColliderPending: a direct-upload LOD0 chunk is waiting for its
+            // collider readback (then its bake), not only for a bake.
+            if (chunk.ColliderPending && !chunk.bakeTracked)
             {
                 chunk.bakeTracked = true;
                 _pendingBakes.Add(chunk);
@@ -2396,8 +2421,9 @@ public class MCChunkManager : MonoBehaviour
     // with readback chunks in one batch would mean two different slot
     // lifetimes at once.
     //
-    // A chunk needs readback when it builds a COLLIDER -- PhysX cooks from
-    // CPU-side data, which a compute-written mesh does not have. (Held builds
+    // A chunk needs readback when it builds a COLLIDER synchronously -- PhysX
+    // cooks from CPU-side data, which a compute-written mesh does not have,
+    // and BuildBatchSync cannot wait for an async one (NeedsReadback). (Held builds
     // used to need it too, to park without pinning a GPU slot; since fix
     // round 1 they stage straight from the slot into the chunk's second mesh.)
     // GATHERS one batch of entries sharing the head's readback requirement,
@@ -2455,9 +2481,17 @@ public class MCChunkManager : MonoBehaviour
     readonly List<int> _batchIdxScratch = new();
     readonly List<InFlight> _batchPickScratch = new();
 
-    // Collider chunks need the CPU copy. A build that will be held does not
-    // any more: it stages straight from its GPU slot (fix round 1).
-    bool NeedsReadback(InFlight f) => f.job.buildCollider;
+    // Only a SYNCHRONOUS collider build needs the CPU copy before it applies:
+    // BuildBatchSync's callers (the initial ground under the player, editor
+    // Generate/Refresh) expect collision the moment it returns. A streaming
+    // LOD0 chunk uploads direct and is drawn at once; its collider is read
+    // back from the drawn mesh and bound a few frames later, while
+    // IsLevel0ColliderReady keeps the collision tiles under it (vertex
+    // pulling, Task 1). A build that will be held does not need it either: it
+    // stages straight from its GPU slot (fix round 1).
+    bool NeedsReadback(InFlight f) => NeedsReadbackFor(_applyingSync, f.job.buildCollider);
+
+    internal static bool NeedsReadbackFor(bool applyingSync, bool buildCollider) => applyingSync && buildCollider;
 
     // Scratch for RunGpuMeshSync -- this runs in a loop over hundreds of
     // chunks during a bulk regen, so it does not allocate per batch.

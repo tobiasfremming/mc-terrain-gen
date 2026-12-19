@@ -45,18 +45,8 @@ half3 SandDetailAlbedo(float4 uvX, float4 uvY, float4 uvZ, half mX, half mY, hal
 
 // ---- distance shading T8 ----
 
-// Explicit-gradient sand normal taps, for taps inside a per-pixel [branch] (spec 3.2: an implicit-derivative tap
-// there has undefined mips at the branch's edges). The gradients are the frame's top-level ddx/ddy of the position
-// (MC_TriFrame drx/dry) on the projection's plane x invS -- what the implicit tap differentiates (MC_OriginUV adds a
-// constant) -- and for the detile uv the same rotated and x 1.37 (MC_OriginDetileUV is linear in the position). So
-// nothing inside the branch takes a derivative, and the mip is the implicit tap's to float rounding.
-void MC_SandUVGrad(MC_TriFrame f, int axis, float invS, out float4 gx, out float4 gy)
-{
-    float2 ax = MC_Plane(f.drx, axis) * invS, ay = MC_Plane(f.dry, axis) * invS;
-    gx = float4(ax, float2(DETILE_ROT_C * ax.x - DETILE_ROT_S * ax.y, DETILE_ROT_S * ax.x + DETILE_ROT_C * ax.y) * 1.37);
-    gy = float4(ay, float2(DETILE_ROT_C * ay.x - DETILE_ROT_S * ay.y, DETILE_ROT_S * ay.x + DETILE_ROT_C * ay.y) * 1.37);
-}
-
+// Explicit-gradient sand normal taps, for taps inside a [branch] (spec 3.2: an implicit-derivative tap there has
+// undefined mips wherever the branch diverges). gx / gy: the uv's ddx / ddy, taken outside the branch.
 half3 SandSampleNormalTSGrad(float4 uv, half m, half normalStrength, float4 gx, float4 gy)
 {
     half3 a = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_NormalTex, sampler_NormalTex, uv.xy, gx.xy, gy.xy), normalStrength);
@@ -67,28 +57,32 @@ half3 SandSampleNormalTSGrad(float4 uv, half m, half normalStrength, float4 gx, 
     return lerp(a, b, m);
 }
 
-// The three projections' sand detail normals at strength s (SandSampleNormalTS with explicit gradients).
-void SandNormalsGrad(MC_TriFrame f, float invS, float4 uvX, float4 uvY, float4 uvZ, half mX, half mY, half mZ, half s,
-                     out half3 nX, out half3 nY, out half3 nZ)
-{
-    float4 gx, gy;
-    MC_SandUVGrad(f, 0, invS, gx, gy); nX = SandSampleNormalTSGrad(uvX, mX, s, gx, gy);
-    MC_SandUVGrad(f, 1, invS, gx, gy); nY = SandSampleNormalTSGrad(uvY, mY, s, gx, gy);
-    MC_SandUVGrad(f, 2, invS, gx, gy); nZ = SandSampleNormalTSGrad(uvZ, mZ, s, gx, gy);
-}
-
-// The pixel's three sand detail normals at strength 1, or (0, 0, 1) where the far fade nrmFade is 0 (not sampled).
+// The pixel's three sand detail normals at strength 1; where the far fade nrmFade is 0 they are not sampled (z = 1,
+// and an xy the callers scale by nrmFade = 0).
 // Called ONCE, at the fragment's top level before the biome loop (fix round 1): fxc hoists these loop-invariant
 // taps out of the loop and out of any [branch] around them there, so T8's in-loop skip compiled to unconditional
-// taps. Its condition is the coarse-derivative footprint (quad-uniform); the taps take explicit gradients all the
-// same. A caller scales them to strength s with xy * s: UnpackNormalScale scales only xy, and the detile lerp and
-// counter-rotation are linear in it.
-void MC_SandNormals(MC_TriFrame f, float invS, float4 uvX, float4 uvY, float4 uvZ, half mX, half mY, half mZ,
+// taps. The taps take explicit gradients: the uvs' own ddx / ddy, taken here before the branch (round 2: 6 deriv
+// instructions, the implicit tap's own coarse gradients), so nothing inside the branch differentiates. A caller
+// scales them to strength s with xy * s: UnpackNormalScale scales only xy, and the detile lerp and counter-rotation
+// are linear in it (to float rounding).
+void MC_SandNormals(float4 uvX, float4 uvY, float4 uvZ, half mX, half mY, half mZ,
                     half nrmFade, out half3 nX, out half3 nY, out half3 nZ)
 {
-    nX = half3(0, 0, 1); nY = half3(0, 0, 1); nZ = half3(0, 0, 1);
+    float4 gxX = ddx(uvX), gyX = ddy(uvX), gxY = ddx(uvY), gyY = ddy(uvY), gxZ = ddx(uvZ), gyZ = ddy(uvZ);
     [branch] if (nrmFade > 0.0h)
-        SandNormalsGrad(f, invS, uvX, uvY, uvZ, mX, mY, mZ, 1.0h, nX, nY, nZ);
+    {
+        nX = SandSampleNormalTSGrad(uvX, mX, 1.0h, gxX, gyX);
+        nY = SandSampleNormalTSGrad(uvY, mY, 1.0h, gxY, gyY);
+        nZ = SandSampleNormalTSGrad(uvZ, mZ, 1.0h, gxZ, gyZ);
+    }
+    else
+    {
+        // z = 1 and an xy the caller scales by strength x nrmFade = 0. The xy reads every gradient only so that fxc
+        // keeps the derivatives above the branch: used in the taps alone, it sinks them into it (round 2, asm check).
+        nX = half3((half)dot(gxX, gyX), 0.0h, 1.0h);
+        nY = half3((half)dot(gxY, gyY), 0.0h, 1.0h);
+        nZ = half3((half)dot(gxZ, gyZ), 0.0h, 1.0h);
+    }
 }
 
 half3 MC_SandNormalAt(half3 n1, half s) { return half3(n1.xy * s, n1.z); }

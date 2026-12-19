@@ -4,10 +4,12 @@
 // floor), so neighbouring quads share their corners: a smooth, continuous sheet, not tiles.
 //   shore     a dry corner sinks just under the terrain and the terrain cuts the water at the contact line; inside a
 //             quad the dry corner is clamped to [lowest wet corner - 5 cm, lowest wet corner] (CSCorners), so the sheet
-//             never climbs a bank nor skirts down to a low floor; alpha also fades by wet/dry coverage (the plate ends
-//             halfway between a wet and a dry cell) and over the last 16 m of the draw square.
-//             Alpha by depth (interpolated from the corners): 0 under 1 cm, 1 from 3 cm; times Water.shader's
-//             shoreline fade on the view ray's thickness (depth texture) for a soft contact line.
+//             never climbs a bank nor skirts down to a low floor; alpha also fades over the last 16 m of the draw square.
+//             Alpha by depth: the corners' depths (the mean over the sheet's cells around each vertex, dry ones as 0)
+//             interpolated BILINEARLY over the quad, 0 at a dry corner, 1 from 6 mm: the shore and the edge of a thin
+//             sheet follow a contour of the water, never a cell edge (2026-12-19 grid fix); times Water.shader's
+//             shoreline fade on the view ray's thickness (depth texture), and a 2 cm contact fade on that thickness
+//             that holds even where the thin look or foam keep the alpha up (no hard line where a bump breaks a film).
 //   look      Water.shader's, through its includes (WaterCommon.hlsl, WaterLight.hlsl): Beer-Lambert absorption over
 //             the ray's path below the surface (_CameraDepthTexture), refraction (_CameraOpaqueTexture), scatter,
 //             shallow tint, the reflection probe mixed by the roughness-aware Fresnel (WaterEnvFresnel), sun glint.
@@ -75,7 +77,9 @@ Shader "MarchingCubes/Water/FieldSurface"
 
         float _ThinMinPath, _ThinBed, _ThinSpeedFull;   // thin-water look (tunables on WaterFieldSurfaceRenderer; the lift is the corner pass's)
         float _ThinSlopeLo, _ThinSlopeHi;                          // the surface slope over which water counts as flowing
+        float _ThinLift;                                           // the corner pass's thin lift (WaterFieldCorners.ThinLift)
 
+        #define WF_DEPTH_FOOT 0.001   // depth (m) under which nothing is drawn: WFDepthAlpha's foot and the quad cull
         float2 WFUnpack(uint u) { return float2(f16tof32(u & 0xffffu), f16tof32(u >> 16)); }
 
         // "Flowing": a sloped surface AND moving water, 0..1 (mirror: WaterFieldSurfaceRenderer.ThinFlow). Standing water
@@ -91,7 +95,11 @@ Shader "MarchingCubes/Water/FieldSurface"
             float3 positionWS;
             float4 data;   // depth, sky, velocity xz
             float2 grad;   // surface dh/dx, dh/dz
-            float cover;   // 1 at a wet corner, 0 at a dry one (interpolated: wet/dry coverage of the quad)
+            float4 d4;     // the quad's four corner depths (nointerpolation: the fragment interpolates them BILINEARLY)
+            float4 f4;     // the quad's four corners' WFFlowing (likewise)
+            float4 t4;     // the quad's four corners' sim thickness: depth + the corner pass's thin lift (likewise)
+            float4 h4;     // the quad's four corner heights (likewise: the ray's path is measured from their bilinear surface)
+            float2 uv;     // this vertex's corner in the quad (0 / 1 per axis): the bilinear weights
         };
 
         // Vertex vid of the procedural grid: quad q = vid / 6 (local cell-layer). The quad's diagonal is chosen per quad:
@@ -105,14 +113,16 @@ Shader "MarchingCubes/Water/FieldSurface"
             static const uint CORNER_B[6] = { 0, 1, 3, 0, 3, 2 };
             uint c = q / _L, l = q % _L;
             uint i = _I0 + c % _W, j = _J0 + c / _W;
-            if (i >= _N || j >= _N) return o;
-            uint id = (j * _N + i) * _L + l;
-            uint flags = _Flags[id];
-            if ((flags & 1u) == 0) return o;
+            // one live test, no early returns: fxc then emits a single branch, and the parity check (shader_parity.py) can
+            // follow it (correlated early-return branches read as an unreachable undefined path that differs per pass)
+            bool inside = i < _N && j < _N;
+            uint id = (min(j, _N - 1) * _N + min(i, _N - 1)) * _L + l;
+            uint flags = inside ? _Flags[id] : 0u;
             WFCorner cs[4] = { _Corners[q * 4], _Corners[q * 4 + 1], _Corners[q * 4 + 2], _Corners[q * 4 + 3] };
             float dMax = -1e30;
             [unroll] for (int m = 0; m < 4; m++) dMax = max(dMax, cs[m].depth);
-            if (dMax <= _WetDepth) return o;   // nothing of this quad is drawn as water
+            // a dry quad (no corner over the depth foot) is culled: WFDepthAlpha is 0 on all of it
+            if ((flags & 1u) == 0 || dMax <= WF_DEPTH_FOOT) return o;
             float w03 = (cs[0].depth > 0.0 ? 1.0 : 0.0) + (cs[3].depth > 0.0 ? 1.0 : 0.0);
             float w12 = (cs[1].depth > 0.0 ? 1.0 : 0.0) + (cs[2].depth > 0.0 ? 1.0 : 0.0);
             uint k = w03 > w12 ? CORNER_B[vid % 6] : CORNER_A[vid % 6];
@@ -125,13 +135,31 @@ Shader "MarchingCubes/Water/FieldSurface"
             o.positionWS = float3(xz.x, y, xz.y);
             o.data = float4(me.depth, (flags & 4u) ? 1.0 : 0.0, WFUnpack(me.vel));
             o.grad = g;
-            o.cover = me.depth > 0.0 ? 1.0 : 0.0;
+            o.d4 = float4(cs[0].depth, cs[1].depth, cs[2].depth, cs[3].depth);
+            o.h4 = float4(cs[0].height, cs[1].height, cs[2].height, cs[3].height);
+            [unroll] for (int f = 0; f < 4; f++)
+            {
+                float2 gf = WFUnpack(cs[f].grad);
+                o.f4[f] = WFFlowing(gf, length(WFUnpack(cs[f].vel)));
+                // WCThinLift (WaterFieldCorners.compute) of a wet corner, without its fade-in weight (not stored)
+                float lift = max(_ThinLift, min(0.06 * length(gf), 0.10)) * (1.0 - smoothstep(0.10, 0.30, cs[f].depth)) * o.f4[f];
+                o.t4[f] = cs[f].depth + (cs[f].depth > 0.0 ? lift : 0.0);
+            }
+            o.uv = float2(k & 1u, k >> 1);
             o.live = true;
             return o;
         }
 
-        // 0 under 1 cm of water, 1 from 3 cm.
-        float WFDepthAlpha(float depth) { return saturate((depth - _WetDepth) / 0.02); }
+        // Depth alpha (2026-12-19 grid fix): 0 at a dry corner (depth 0), 1 from 6 mm, on the quad's BILINEAR depth (WFBilerp).
+        // It used to be 0 under 1 cm and 1 from 3 cm, on per-triangle depth, times a wet/dry coverage fade: a thin sheet of
+        // 0.5 - 2 cm cells drew as squares and diamonds with holes where cells read as dry.
+        float WFDepthAlpha(float depth) { return smoothstep(WF_DEPTH_FOOT, 0.006, depth); }
+        // Bilinear in the quad: corners 0 (0,0), 1 (1,0), 2 (0,1), 3 (1,1). Continuous across cell borders (the shared edge
+        // only reads its two corners) and without the triangle diagonal's crease.
+        float WFBilerp(float4 c, float2 uv) { return lerp(lerp(c.x, c.y, uv.x), lerp(c.z, c.w, uv.x), uv.y); }
+        // Where the ground meets the sheet (a bump through a film, a bank): alpha fades in over this much ray thickness,
+        // whatever else holds the alpha up (the thin look, foam), so a terrain intersection is never a hard line.
+        #define WF_CONTACT_FADE 0.02
 
         // Thin-water opacity: a film of 1-4 cm is drawn from its sim depth, not from the gap to the mesh; fades out for
         // deep water, where the shore fade governs (mirror: WaterFieldSurfaceRenderer.ThinAlpha).
@@ -139,9 +167,6 @@ Shader "MarchingCubes/Water/FieldSurface"
         {
             return saturate((depth - 0.01) / 0.03) * (1.0 - smoothstep(0.15, 0.35, depth));
         }
-        // Alpha factors (one function each; Task 4's thin-water opacity multiplies in beside them).
-        // Wet/dry coverage: the plate ends softly halfway between a wet and a dry cell centre (mirror: WaterFieldSurfaceRenderer.CoverAlpha).
-        float WFCoverAlpha(float cover) { return smoothstep(0.35, 0.65, cover); }
         // Draw-square edge: fades over the last 16 m (mirror: WaterFieldSurfaceRenderer.EdgeFade), centred on the camera
         // (not on the cell grid: the band would jump a cell as the camera crosses one).
         float4 _DrawSquare;   // centre xz (the camera), half side (one cell inside the drawn square), fade width
@@ -149,6 +174,37 @@ Shader "MarchingCubes/Water/FieldSurface"
         {
             float d = max(abs(xz.x - _DrawSquare.x), abs(xz.y - _DrawSquare.y));
             return 1.0 - smoothstep(_DrawSquare.z - _DrawSquare.w, _DrawSquare.z, d);
+        }
+
+        // the vertex stage of BOTH passes (Forward, DepthNormals): one function, so the position is the same code in each
+        struct Varyings
+        {
+            float4 positionCS : SV_POSITION;
+            float3 positionWS : TEXCOORD0;
+            float4 data : TEXCOORD1;       // depth, sky, velocity xz
+            float2 grad : TEXCOORD2;
+            float eyeDepth : TEXCOORD3;
+            float fogFactor : TEXCOORD4;
+            nointerpolation float4 d4 : TEXCOORD5;   // corner depths, corner flowing: bilinear in Frag
+            nointerpolation float4 f4 : TEXCOORD6;
+            float2 uv : TEXCOORD7;
+            nointerpolation float4 h4 : TEXCOORD8;   // corner heights: the bilinear surface for the ray's path
+            nointerpolation float4 t4 : TEXCOORD9;   // corner sim thickness (depth + thin lift): the shore fade of flowing water
+        };
+
+        Varyings Vert(uint vid : SV_VertexID)
+        {
+            Varyings o = (Varyings)0;
+            WFVertex v = WFBuild(vid);
+            if (!v.live) { o.positionCS = float4(0, 0, -2, 1); return o; }
+            o.positionWS = v.positionWS;
+            o.data = v.data;
+            o.grad = v.grad;
+            o.d4 = v.d4; o.f4 = v.f4; o.h4 = v.h4; o.t4 = v.t4; o.uv = v.uv;
+            o.positionCS = TransformWorldToHClip(v.positionWS);
+            o.eyeDepth = -TransformWorldToView(v.positionWS).z;
+            o.fogFactor = ComputeFogFactor(o.positionCS.z);
+            return o;
         }
         ENDHLSL
 
@@ -180,31 +236,6 @@ Shader "MarchingCubes/Water/FieldSurface"
             float _UnderwaterActive;   // global (WaterSystem / WaterFieldUnderwater): 1 while the camera is under water, its fog absorbs the path
             TEXTURE2D(_WaterDetailNormal);
 
-            struct Varyings
-            {
-                float4 positionCS : SV_POSITION;
-                float3 positionWS : TEXCOORD0;
-                float4 data : TEXCOORD1;       // depth, sky, velocity xz
-                float2 grad : TEXCOORD2;
-                float eyeDepth : TEXCOORD3;
-                float fogFactor : TEXCOORD4;
-                float cover : TEXCOORD5;
-            };
-
-            Varyings Vert(uint vid : SV_VertexID)
-            {
-                Varyings o = (Varyings)0;
-                WFVertex v = WFBuild(vid);
-                if (!v.live) { o.positionCS = float4(0, 0, -2, 1); return o; }
-                o.positionWS = v.positionWS;
-                o.data = v.data;
-                o.grad = v.grad;
-                o.cover = v.cover;
-                o.positionCS = TransformWorldToHClip(v.positionWS);
-                o.eyeDepth = -TransformWorldToView(v.positionWS).z;
-                o.fogFactor = ComputeFogFactor(o.positionCS.z);
-                return o;
-            }
 
             // Two-phase flow map: the detail normal advected by vel (m/s), phases half a cycle apart, cross-faded so
             // the reset of one is hidden by the other; the phase is offset by noise (no pulse over the whole lake).
@@ -219,8 +250,11 @@ Shader "MarchingCubes/Water/FieldSurface"
                                               _NormalTiling, _FlowSpeed, strength, _Time.y, n, t, b);
                 float3 n1 = WaterDetailNormal(TEXTURE2D_ARGS(_WaterDetailNormal, sampler_LinearRepeat), xz - adv1 + _NormalTiling * 0.5,
                                               _NormalTiling, _FlowSpeed, strength, _Time.y, n, t, b);
-                float f0 = 0.6 * WaterValueNoise((xz - adv0) * 1.7) + 0.4 * WaterValueNoise((xz - adv0) * 4.1);
-                float f1 = 0.6 * WaterValueNoise((xz - adv1) * 1.7 + 7.3) + 0.4 * WaterValueNoise((xz - adv1) * 4.1 + 3.1);
+                // each octave on its own rotated lattice (37 and 74 deg): value noise on the world axes, cut by the foam's
+                // threshold, drew axis-aligned blocks (2026-12-19 grid fix)
+                const float2x2 r1 = float2x2(0.8, -0.6, 0.6, 0.8), r2 = float2x2(0.28, -0.96, 0.96, 0.28);
+                float f0 = 0.6 * WaterValueNoise(mul(r1, xz - adv0) * 1.7) + 0.4 * WaterValueNoise(mul(r2, xz - adv0) * 4.1);
+                float f1 = 0.6 * WaterValueNoise(mul(r1, xz - adv1) * 1.7 + 7.3) + 0.4 * WaterValueNoise(mul(r2, xz - adv1) * 4.1 + 3.1);
                 foamNoise = lerp(f1, f0, w0);
                 return normalize(lerp(n1, n0, w0));
             }
@@ -261,12 +295,14 @@ Shader "MarchingCubes/Water/FieldSurface"
 
             half4 Frag(Varyings i, FRONT_FACE_TYPE face : FRONT_FACE_SEMANTIC) : SV_Target
             {
-                float depth = i.data.x;
-                float wetA = WFDepthAlpha(depth) * WFCoverAlpha(i.cover) * WFEdgeFade(i.positionWS.xz);
+                // depth and flowing bilinear from the quad's corners (not per triangle): every alpha term is continuous
+                // across cell borders and has no diagonal crease
+                float depth = WFBilerp(i.d4, i.uv);
+                float wetA = WFDepthAlpha(depth) * WFEdgeFade(i.positionWS.xz);
                 clip(wetA - 0.002);
                 float sky = i.data.y > 0.5 ? 1.0 : 0.0;
                 // the flow look only where the water flows (a sloped surface): standing water keeps the calm drift
-                float flowing = WFFlowing(i.grad, length(i.data.zw));
+                float flowing = WFBilerp(i.f4, i.uv);
                 float2 vel = i.data.zw * flowing;
                 float speed = length(vel);
 
@@ -305,16 +341,23 @@ Shader "MarchingCubes/Water/FieldSurface"
                 // the ray's thickness under the unrefracted pixel: the soft contact line
                 float2 suv = GetNormalizedScreenSpaceUV(i.positionCS);
                 float sceneEye = LinearEyeDepth(SampleSceneDepth(suv), _ZBufferParams);
-                float path0 = max(sceneEye - i.eyeDepth, 0.0) * rayPerEye;
+                // measured from the quad's BILINEAR surface, not the triangle's (the drawn position is unchanged): over a thin
+                // sheet the shore fade reads this thickness, and the triangles' diagonal creases showed in it as diamonds
+                float bilY = WFBilerp(i.h4, i.uv) - i.positionWS.y;
+                float path0 = max(max(sceneEye - i.eyeDepth, 0.0) * rayPerEye + bilY / max(abs(V.y), 0.05), 0.0);
                 float thinA = WFThinAlpha(depth) * flowing;   // streams only (mirror: ThinAlpha / ThinFlow)
-                float shore = max(WaterShore(path0 * cosView, _ShoreFade), thinA);
+                // the shore fade's thickness: FLOWING water's surface follows the ground, and its gap to the real ground carries
+                // the bilinear surface's interpolation error (cell-periodic, ~1 cm: a lattice of dots over a thin sheet), so it
+                // reads the sim's own thickness there (bilinear from the corners); still water is flat and its gap is exact
+                float thick = lerp(path0 * cosView, WFBilerp(i.t4, i.uv), flowing);
+                float shore = max(WaterShore(thick, _ShoreFade), thinA);
 
                 // refraction: offset by the normal, scaled down in thin water; rejected if it lands in front
                 float2 offs = float2(dot(N, t), dot(N, b)) * _RefractionStrength * saturate(path0);
                 float2 ruv = suv + offs;
                 float refrEye = LinearEyeDepth(SampleSceneDepth(ruv), _ZBufferParams);
                 if (refrEye < i.eyeDepth) { ruv = suv; refrEye = sceneEye; }
-                float path = max(max(refrEye - i.eyeDepth, 0.0) * rayPerEye, _ThinMinPath * thinA);   // thin water: a minimum light path
+                float path = max(max(refrEye - i.eyeDepth, 0.0) * rayPerEye + bilY / max(abs(V.y), 0.05), _ThinMinPath * thinA);   // thin water: a minimum light path
                 float3 refracted = SampleSceneColor(ruv) * lerp(1.0, _ThinBed, thinA);   // thin water darkens its bed like a lake
 
                 // absorption + scatter (open sky: sun + ambient; a cave: the dim ambient only, plus the lantern below)
@@ -347,6 +390,7 @@ Shader "MarchingCubes/Water/FieldSurface"
                 float3 glint = sky * sun.color * pow(saturate(dot(N, H)), glintPow) * 3.0 * _ReflectionStrength * step(0.0, dot(nGeo, sun.direction));
 
                 float3 col = lerp(water, refl, F) + (glint + plSpec) * shore;
+                float contact = saturate(path0 * cosView / WF_CONTACT_FADE);   // the ground through the sheet: soft
 
                 // whitewater from the Froude number: calm below 0.5, rapids above 1 (and denser with speed)
                 float Fr = speed / sqrt(9.81 * max(depth, 0.01));
@@ -356,7 +400,7 @@ Shader "MarchingCubes/Water/FieldSurface"
                 col = lerp(col, foamCol, foam);
 
                 col = MixFogColor(col, unity_FogColor.rgb * sky, i.fogFactor);
-                return half4(col, max(shore, foam) * wetA);
+                return half4(col, max(shore, foam) * wetA * contact);
             }
             ENDHLSL
         }
@@ -371,27 +415,14 @@ Shader "MarchingCubes/Water/FieldSurface"
             Cull Off
 
             HLSLPROGRAM
-            #pragma vertex DNVert
+            #pragma vertex Vert
             #pragma fragment DNFrag
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
             #include "../../DepthNormalsOut.hlsl"
 
-            struct DNVaryings { float4 positionCS : SV_POSITION; float depth : TEXCOORD0; float2 grad : TEXCOORD1; };
-
-            DNVaryings DNVert(uint vid : SV_VertexID)
+            half4 DNFrag(Varyings i) : SV_Target
             {
-                DNVaryings o = (DNVaryings)0;
-                WFVertex v = WFBuild(vid);
-                if (!v.live) { o.positionCS = float4(0, 0, -2, 1); return o; }
-                o.depth = v.data.x;
-                o.grad = v.grad;
-                o.positionCS = TransformWorldToHClip(v.positionWS);
-                return o;
-            }
-
-            half4 DNFrag(DNVaryings i) : SV_Target
-            {
-                clip(WFDepthAlpha(i.depth) - 0.5);
+                clip(WFDepthAlpha(WFBilerp(i.d4, i.uv)) - 0.5);
                 return MC_DepthNormalsOut(normalize(float3(-i.grad.x, 1.0, -i.grad.y)));
             }
             ENDHLSL

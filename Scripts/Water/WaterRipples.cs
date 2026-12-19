@@ -96,14 +96,15 @@ public class WaterRipples : MonoBehaviour
     public const float FieldSnap = 1.5f;
 
     // p on the live water field's surface under it (the layer p is in) when that is within FieldSnap; else p.
-    // PeekColumn, not Sample: a ripple never asks for the query gather. Creature wakes and cave drips find their water
-    // with Peek, and stamping the gather here, on every ripple they emit, would keep it alive for as long as they ripple.
+    // PeekPoint, not Sample: a ripple asks for nothing. The player, creature wakes and cave drips find their water with
+    // SamplePoint, so the point answer for this column is there already (else the gather or the probe, where live);
+    // stamping the gather here, on every ripple, would keep it alive for as long as anything ripples.
     // Where no query data is live, p is left as asked (the callers that need the surface have found it already).
     public static Vector3 OnWater(Vector3 p)
     {
         var f = WaterField.Instance;
         if (f == null) return p;   // Instance is cleared when the field ends
-        var s = f.PeekColumn(p);
+        var s = f.PeekPoint(p);
         if (s.valid && Mathf.Abs(s.surface - p.y) <= FieldSnap) p.y = s.surface;
         return p;
     }

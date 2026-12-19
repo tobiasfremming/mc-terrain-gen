@@ -57,6 +57,12 @@ public class ChunkMeshJob
     public readonly List<Vector3> colVerts = new();
     public readonly List<int> colTris = new();
     public bool colliderSharesRenderMesh;
+    // The collider is NOT built from this job's data: the geometry stays in
+    // GPU memory (direct upload), so MarchingChunk.ApplyBuild draws it at
+    // once and reads the collider back from the drawn mesh with an async
+    // readback. Set by TerrainGpuMesher.DecodeCounts for a direct-upload
+    // collider chunk; colliderSharesRenderMesh is false then.
+    public bool colliderFromGpu;
 
     // Upload-ready form of the above, produced by ChunkMesher.PackForUpload on
     // the WORKER thread so the main thread only has to memcpy. See
@@ -174,6 +180,7 @@ public class ChunkMeshJob
         verts.Clear(); norms.Clear(); colors.Clear(); tris.Clear();
         colVerts.Clear(); colTris.Clear();
         colliderSharesRenderMesh = false;
+        colliderFromGpu = false;
         vertexCount = indexCount = colVertexCount = colIndexCount = 0;
         bounds = colBounds = default;
         styleMask = 0u;

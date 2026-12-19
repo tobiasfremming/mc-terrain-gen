@@ -1,9 +1,11 @@
 // Wet ground from the water field (WaterFieldWetness.cs). One thread per column of the window; one channel per layer.
 //   _WaterFieldWet   RGBA8: wetness = max(saturate(depth / _WetDepth), previous - _Decay)  (thin water darkens the ground,
 //                    and it dries slowly after the water has passed)
-//   _WaterFieldFloor RGBAHalf: the layer's floor relative to _OriginY (the terrain shader picks the layer nearest its pixel)
-//   _WaterFieldSurf  RGBAHalf: the layer's water surface relative to _OriginY where it holds over _WetDepth of water, else
-//                    -6e4 (the caustics: depth = surface - floor; WaterCaustics.hlsl)
+//   _WaterFieldFloor RGBAFloat: the layer's floor relative to _OriginY (the terrain shader picks the layer nearest its pixel)
+//   _WaterFieldSurf  RGBAFloat: the layer's water surface relative to _OriginY, floor + depth for EVERY valid layer (a dry
+//                    one: its floor), -6e4 for no layer (the caustics: depth = surface - floor; WaterCaustics.hlsl
+//                    reconstructs it bilinearly and fades it in over 0.5 .. 1.5 cm; 2026-12-19 grid fix: it was -6e4
+//                    under 1 cm, so a point fetch per column switched the caustics on and off per cell)
 //   _WaterFieldFlow  RGBAHalf: (Sky layer ? 1 : -1) * (1 + speed m/s); 0 = no layer (the caustics' light and pace)
 //   _WaterFieldNear  RGHalf: the offset in cells (x, z) to the nearest column with deep-enough water (a layer with
 //                    surface - floor >= _DeepMin) within _NearR cells, x = 1e4 where none (the reflected caustics' one-fetch
@@ -46,7 +48,7 @@ void CSWet(uint3 tid : SV_DispatchThreadID)
         float d = clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0));
         w[l] = saturate(d / _WetDepth);
         f[l] = _Floor[idx] - _OriginY;
-        if (d >= _WetDepth) s[l] = f[l] + d;
+        s[l] = f[l] + d;
         v[l] = ((_Flags[idx] & 4u) != 0 ? 1.0 : -1.0) * (1.0 + min(length(_Vel[idx]), 60.0));
     }
     float4 cur = float4(w[0], w[1], w[2], w[3]);

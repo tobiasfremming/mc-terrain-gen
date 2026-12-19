@@ -49,7 +49,7 @@ public sealed class WaterFieldSim : IDisposable
     public ComputeBuffer TileSumsBuffer => _bSums;       // per tile float4: depth sum, drained, lost, rained (MeasureSums)
 
     readonly ComputeShader _cs;
-    readonly int _kClear, _kMark, _kFlux, _kDepth, _kSources, _kActivity, _kReset, _kSums, _kGather, _kScatterDepth, _kZero1, _kZero2, _kZero4;
+    readonly int _kClear, _kMark, _kFlux, _kDepth, _kSources, _kActivity, _kReset, _kSums, _kGather, _kPoints, _kScatterDepth, _kZero1, _kZero2, _kZero4;
     readonly int _groupsPerTile;
     ComputeBuffer _bFloor, _bCeil, _bFlags, _bLinks, _bManning, _bRain, _bSources, _bAllTiles, _bTileAwake;
     ComputeBuffer _bDepth, _bFlux, _bFluxNew, _bVel, _bDrained, _bLost, _bRained, _bFall, _bPrev, _bActivity;
@@ -89,6 +89,7 @@ public sealed class WaterFieldSim : IDisposable
         _kFlux = cs.FindKernel("CSFlux"); _kDepth = cs.FindKernel("CSDepth");
         _kSources = cs.FindKernel("CSSources"); _kActivity = cs.FindKernel("CSTileActivity");
         _kReset = cs.FindKernel("CSResetFlux"); _kSums = cs.FindKernel("CSTileSums"); _kGather = cs.FindKernel("CSGather");
+        _kPoints = cs.FindKernel("CSPoints");
         _kScatterDepth = cs.FindKernel("CSScatterDepth");
         _kZero1 = cs.FindKernel("CSZero1"); _kZero2 = cs.FindKernel("CSZero2"); _kZero4 = cs.FindKernel("CSZero4");
 
@@ -405,6 +406,20 @@ public sealed class WaterFieldSim : IDisposable
         DispatchSpread(cb, _kGather, w * h * WaterColumns.Layers);
     }
 
+    // The batched point query: CSGather's float4 (depth, vel.x, vel.z, 0) of each of the first `count` cell-layers in
+    // `cells` (uint, WaterGrid.Index) into dst[k]. dst must hold `count` float4.
+    public void GatherPoints(CommandBuffer cb, ComputeBuffer cells, int count, ComputeBuffer dst)
+    {
+        if (cells == null || dst == null || count <= 0) return;
+        SetGridParams(cb);
+        cb.SetComputeIntParam(_cs, "_PointCount", count);
+        cb.SetComputeBufferParam(_cs, _kPoints, "_PointCells", cells);
+        cb.SetComputeBufferParam(_cs, _kPoints, "_Depth", _bDepth);
+        cb.SetComputeBufferParam(_cs, _kPoints, "_Vel", _bVel);
+        cb.SetComputeBufferParam(_cs, _kPoints, "_Gather", dst);
+        cb.DispatchCompute(_cs, _kPoints, (count + 63) / 64, 1, 1);
+    }
+
     // Blocking: wakes every tile and runs `steps` substeps in batches of up to one second of water time (so rain is
     // refreshed on schedule). For tests and fast-forward settling.
     public void StepAllNow(int steps)
@@ -539,8 +554,9 @@ public sealed class WaterFieldSim : IDisposable
     }
 
     // Water surface for drawing and queries: floor + depth, clamped to the ceiling.
-    public float SurfaceOf(int cellLayer, float depth)
-        => Grid.Floor[cellLayer] + Mathf.Min(Mathf.Max(depth, 0f), Grid.Ceil[cellLayer] - Grid.Floor[cellLayer]);
+    public float SurfaceOf(int cellLayer, float depth) => SurfaceOf(Grid, cellLayer, depth);
+    public static float SurfaceOf(WaterGrid g, int cellLayer, float depth)
+        => g.Floor[cellLayer] + Mathf.Min(Mathf.Max(depth, 0f), g.Ceil[cellLayer] - g.Floor[cellLayer]);
 
     // m^3 stored (stored depth x cell area, including pressure head above ceilings).
     public double VolumeNow() => Sum(ReadDepthNow()) * Grid.Cell * Grid.Cell;

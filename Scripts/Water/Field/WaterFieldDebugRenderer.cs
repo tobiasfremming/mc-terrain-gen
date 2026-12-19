@@ -282,6 +282,7 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
         string build = f.Ready ? "" : $", building {f.TileCount - f.PendingTiles}/{f.TileCount} tiles";
         return $"Water field: {f.AwakeTiles}/{f.TileCount} tiles awake{build}, GPU {f.GpuMsPerFrame:F2} ms/frame ({f.StepsLastFrame} steps), " +
                $"volume {f.Volume:F0} m3, drained {f.Drained:F0}, sourced {f.Sourced:F0}, {f.SpringCount} springs" +
+               (f.PointAsksDropped > 0 ? $", {f.PointAsksDropped} point asks DROPPED" : "") +
                (_raining ? $", rain {rainMmPerHour:F0} mm/h" : "") + (f.FastForward ? (_warming ? ", WARM-UP" : ", FAST") : "") +
                $"   [{springKey} spring, {rainKey} rain, {fastKey} fast, {tilesKey} {(drawTiles ? "surface" : "debug tiles")}, R dig]";
     }

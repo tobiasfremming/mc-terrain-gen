@@ -254,6 +254,44 @@ public sealed class WaterField : MonoBehaviour
     // Probe dispatches recorded by Tick (counter for tests and measurements).
     public int ProbeRequests { get; private set; }
 
+    // The point query (player-ripple-lookup): callers that need a handful of scattered points (the player's ripple
+    // contact, creature wakes, cave drips, edit ripples) ask single cell-layers; Tick gathers up to
+    // WaterPointQueries.MaxBatch of them per batch with CSPoints (CSGather's float4 per point) and reads that back
+    // asynchronously, 16 B a point, <= 4 KB a batch, up to WaterPointQueries.Slots batches in flight (each slot has its own
+    // buffers, never refilled while its readback is pending). Every-frame asks go first. Answers lag 1-3 frames (more
+    // when both slots are busy) and are kept KeepSeconds.
+    readonly WaterPointQueries _pts = new WaterPointQueries();
+    readonly ComputeBuffer[] _bPtCells = new ComputeBuffer[WaterPointQueries.Slots], _bPts = new ComputeBuffer[WaterPointQueries.Slots];
+    readonly uint[][] _ptIds = NewPointIds();
+    readonly Vector4[] _ptVals = new Vector4[WaterPointQueries.MaxBatch];
+    readonly int[] _ptN = new int[WaterPointQueries.Slots];
+    readonly Pending[] _points = new Pending[WaterPointQueries.Slots];
+    static uint[][] NewPointIds()
+    {
+        var a = new uint[WaterPointQueries.Slots][];
+        for (int k = 0; k < a.Length; k++) a[k] = new uint[WaterPointQueries.MaxBatch];
+        return a;
+    }
+    void AbandonPoints() { for (int k = 0; k < _points.Length; k++) _points[k].on = false; }
+    // How the point query is asked: None (PeekPoint: never), IfUnknown (only without a landed answer: a polling scan of
+    // dry things), Refresh (always: the answer is renewed while asked), EveryFrame (always, served before the others:
+    // the player's contact).
+    public enum PointAsk { None, IfUnknown, Refresh, EveryFrame }
+    // Point asks dropped because the queue was full (debug readout; should stay 0).
+    public int PointAsksDropped => _pts.Dropped;
+    // Point batches recorded by Tick, and the points they carried (counters for tests and measurements).
+    public int PointRequests { get; private set; }
+    public int PointsRequested { get; private set; }
+    // Bytes of query readbacks (the gather, the column probe and the point batches) requested so far (measurements).
+    public long QueryBytesRequested { get; private set; }
+    internal WaterPointQueries PointsForTests => _pts;
+
+    // An edit ripple (WaterFieldRipples.EmitForEdit) that found no water data yet: retried for kEditRippleSeconds while
+    // the points it asked land (the edit itself is applied editDebounce later, so the answers are still pre-edit).
+    const float kEditRippleSeconds = 0.3f;
+    Bounds _editRipple;
+    float _editRippleAt = float.NegativeInfinity;
+
     [Tooltip("Query data (the 129 x 129 column gather and its ~1 MB readback) is only refreshed per frame while Sample / TryGetWaterSurface was called within this many seconds.")]
     public float gatherIdleSeconds = 2f;
     [Tooltip("Gather every frame whether anyone asks or not (tests, tools).")]
@@ -325,6 +363,12 @@ public sealed class WaterField : MonoBehaviour
         _gData = new Vector4[side * side * WaterColumns.Layers];
         _bProbe = new ComputeBuffer(ProbeMaxSide * ProbeMaxSide * WaterColumns.Layers, 16);
         _pData = new Vector4[ProbeMaxSide * ProbeMaxSide * WaterColumns.Layers];
+        for (int k = 0; k < WaterPointQueries.Slots; k++)
+        {
+            _bPtCells[k] = new ComputeBuffer(WaterPointQueries.MaxBatch, 4);
+            _bPts[k] = new ComputeBuffer(WaterPointQueries.MaxBatch, 16);
+        }
+        _pts.Clear();
         _pendingTiles = T;
         _waterClock = _lastPass = 0; _acc = 0; _gen++;
 
@@ -365,9 +409,11 @@ public sealed class WaterField : MonoBehaviour
         _sampler?.Dispose(); _sampler = null;
         _bAwake?.Release(); _bReset?.Release(); _bGather?.Release(); _bProbe?.Release();
         _bAwake = _bReset = _bGather = _bProbe = null;
+        for (int k = 0; k < WaterPointQueries.Slots; k++) { _bPtCells[k]?.Release(); _bPts[k]?.Release(); _bPtCells[k] = _bPts[k] = null; }
         _cb?.Release(); _cb = null;
-        _queriedAt = _pAskedAt = float.NegativeInfinity;
+        _queriedAt = _pAskedAt = _editRippleAt = float.NegativeInfinity;
         _grid = null; _gValid = _pValid = _pHas = false; _act.on = _sums.on = _gather.on = _probe.on = false;
+        AbandonPoints(); _pts.Clear();
         _pendingTiles = 0;
         Volume = Drained = Lost = Sourced = 0;
         if (Instance == this) Instance = null;
@@ -729,7 +775,13 @@ public sealed class WaterField : MonoBehaviour
     public void OnTerrainEdited(Bounds b)
     {
         if (_sim == null) return;
-        WaterFieldRipples.EmitForEdit(this, b);   // the dig disturbs the water it touches
+        // the dig disturbs the water it touches; without data for it yet, retried from Tick as the asked points land (a
+        // retry still waiting keeps its edit: the two are merged)
+        if (!WaterFieldRipples.EmitForEdit(this, b))
+        {
+            if (_editRippleAt > float.NegativeInfinity) _editRipple.Encapsulate(b); else _editRipple = b;
+            _editRippleAt = Time.realtimeSinceStartup;
+        }
         float c = _grid.Cell;
         int i0 = Mathf.FloorToInt((b.min.x - _grid.Origin.x) / c) - 1, i1 = Mathf.FloorToInt((b.max.x - _grid.Origin.x) / c) + 1;
         int j0 = Mathf.FloorToInt((b.min.z - _grid.Origin.z) / c) - 1, j1 = Mathf.FloorToInt((b.max.z - _grid.Origin.z) / c) + 1;
@@ -874,9 +926,10 @@ public sealed class WaterField : MonoBehaviour
         _editLost += lostDepth * g.Cell * g.Cell;
         // drop in-flight async results: a pre-edit activity snapshot must not put the woken tiles back to sleep. The query
         // data too: its depths are indexed by the old layers, and Peek/Sample would pair them with the new geometry
-        // (callers hold their last answer through HasQueryData / HasColumnData until the next readback lands)
+        // (callers hold their last answer through HasQueryData / HasColumnData / HasPointData until the next readback lands)
         _gen++; _act.on = _sums.on = _gather.on = _probe.on = false;
         _gValid = _pValid = false;
+        AbandonPoints(); _pts.Clear();
         if (tI1 < 0) return;
         for (int tj = tJ0; tj <= tJ1; tj++)
             for (int ti = tI0; ti <= tI1; ti++)
@@ -1180,6 +1233,7 @@ public sealed class WaterField : MonoBehaviour
         }
         _sim.BookSourced(added);
         Sourced += added;
+        AbandonPoints(); _pts.DropFlights(); _pts.ClearAnswers();   // pre-fill point answers would say "dry" a while
         foreach (int t in touched) { Wake(t); for (int d = 0; d < 4; d++) { int u = Neighbour(t, d); if (u >= 0) Wake(u); } }
         Prefilled = true;
         PrefilledChanged?.Invoke();
@@ -1422,6 +1476,11 @@ public sealed class WaterField : MonoBehaviour
         PumpBuilds(1);
         PumpEdits(false);
         PollReadbacks();
+        if (_editRippleAt > float.NegativeInfinity)
+        {
+            if (Time.realtimeSinceStartup - _editRippleAt > kEditRippleSeconds || WaterFieldRipples.EmitForEdit(this, _editRipple))
+                _editRippleAt = float.NegativeInfinity;
+        }
 
         int steps;
         if (FastForward) steps = Mathf.Max(0, fastStepsPerFrame);
@@ -1455,6 +1514,14 @@ public sealed class WaterField : MonoBehaviour
         bool probe = !_probe.on && _pHas;
         if (!_probe.on && !_pHas && Time.realtimeSinceStartup - _pAskedAt > kProbeIdleSeconds) _pValid = false;
         RectInt pRect = probe ? RecordProbe() : default;
+        for (int k = 0; k < WaterPointQueries.Slots; k++)
+        {
+            int np = _ptN[k] = _points[k].on ? 0 : _pts.TakeBatch(k, _ptIds[k]);
+            if (np <= 0) continue;
+            _cb.SetBufferData(_bPtCells[k], _ptIds[k], 0, 0, np);
+            _sim.GatherPoints(_cb, _bPtCells[k], np, _bPts[k]);
+            PointRequests++; PointsRequested += np;
+        }
         _cb.EndSample(_gpuSampler);
         Graphics.ExecuteCommandBuffer(_cb);
         _wetAcc += Mathf.Max(0f, dt);
@@ -1472,9 +1539,23 @@ public sealed class WaterField : MonoBehaviour
             };
             _sums = new Pending { on = true, gen = _gen, spring = _sim.SpringSourced, a = AsyncGPUReadback.Request(_sim.TileSumsBuffer) };
         }
-        if (gather) _gather = new Pending { on = true, gen = _gen, rect = gRect, a = AsyncGPUReadback.Request(_bGather) };
-        if (probe) _probe = new Pending { on = true, gen = _gen, rect = pRect,
-                                          a = AsyncGPUReadback.Request(_bProbe, pRect.width * pRect.height * WaterColumns.Layers * 16, 0) };
+        if (gather)
+        {
+            _gather = new Pending { on = true, gen = _gen, rect = gRect, a = AsyncGPUReadback.Request(_bGather) };
+            QueryBytesRequested += (long)_bGather.count * 16;
+        }
+        if (probe)
+        {
+            int bytes = pRect.width * pRect.height * WaterColumns.Layers * 16;
+            _probe = new Pending { on = true, gen = _gen, rect = pRect, a = AsyncGPUReadback.Request(_bProbe, bytes, 0) };
+            QueryBytesRequested += bytes;
+        }
+        for (int k = 0; k < WaterPointQueries.Slots; k++)
+        {
+            if (_ptN[k] <= 0) continue;
+            _points[k] = new Pending { on = true, gen = _gen, a = AsyncGPUReadback.Request(_bPts[k], _ptN[k] * 16, 0) };
+            QueryBytesRequested += _ptN[k] * 16;
+        }
     }
 
     // Records `steps` substeps over the awake tiles into _cb. budget: apply the maxAwakeTiles half rate.
@@ -1601,6 +1682,19 @@ public sealed class WaterField : MonoBehaviour
                 _pRect = _probe.rect; _pValid = true;
             }
         }
+        for (int sl = 0; sl < WaterPointQueries.Slots; sl++)
+        {
+            if (!_points[sl].on || !_points[sl].a.done) continue;
+            _points[sl].on = false;
+            if (_points[sl].gen == _gen && !_points[sl].a.hasError)
+            {
+                var src = _points[sl].a.GetData<Vector4>();
+                int n = Mathf.Min(src.Length, _ptVals.Length);
+                for (int k = 0; k < n; k++) _ptVals[k] = src[k];
+                _pts.Land(sl, _ptVals, n, Time.realtimeSinceStartup);
+            }
+            else _pts.DropFlight(sl);
+        }
     }
 
     // Tests: waits for every async readback in flight (the next Tick lands them).
@@ -1610,6 +1704,7 @@ public sealed class WaterField : MonoBehaviour
         if (_sums.on) _sums.a.WaitForCompletion();
         if (_gather.on) _gather.a.WaitForCompletion();
         if (_probe.on) _probe.a.WaitForCompletion();
+        for (int k = 0; k < WaterPointQueries.Slots; k++) if (_points[k].on) _points[k].a.WaitForCompletion();
     }
 
 
@@ -1629,6 +1724,7 @@ public sealed class WaterField : MonoBehaviour
         _sim.RainAt = RainAt;
         _gen++;   // drop in-flight async results; the passes below reset the activity snapshot
         _act.on = _sums.on = _gather.on = _probe.on = false;
+        AbandonPoints(); _pts.Clear();
         int total = Mathf.RoundToInt(waterSeconds / _sim.Dt), perPass = Mathf.Max(1, Mathf.RoundToInt(1f / _sim.Dt));
         while (total > 0)
         {
@@ -1668,6 +1764,8 @@ public sealed class WaterField : MonoBehaviour
         _bGather.GetData(_gData);
         _gRect = rect; _gValid = true;
         _pValid = false;   // older than this: the column queries answer from the fresh gather until the next probe lands
+        // the point answers too (a batch in flight carries pre-refresh water: dropped, its points may be asked again)
+        AbandonPoints(); _pts.DropFlights(); _pts.ClearAnswers();
     }
 
     // ------------------------------------------------------------------ queries
@@ -1680,12 +1778,12 @@ public sealed class WaterField : MonoBehaviour
         return Peek(p);
     }
 
-    // Sample that does not ask for the gather: only answers where the gather is already live (a polling scan, such as the
-    // creature wakes, must not keep the GPU readback running in a dry area). Invalid with no data.
+    // Sample that does not ask for the gather: only answers where the gather is already live (something else keeps it
+    // running). Invalid with no data. Per-frame and polling callers use the point query (SamplePoint) instead.
     public WaterSample Peek(Vector3 p)
     {
         if (_sim == null || !_gValid) return new WaterSample();
-        return Decode(_gData, _gRect, p);
+        return Decode(_grid, _gData, _gRect, p);
     }
 
     // One column for a caller that asks every frame (the underwater view): asks the column probe (at most ProbeMaxSide^2
@@ -1705,7 +1803,7 @@ public sealed class WaterField : MonoBehaviour
     {
         if (_sim == null) return new WaterSample();
         ColumnOf(p, out int i, out int j);
-        if (_pValid && _pRect.Contains(new Vector2Int(i, j))) return Decode(_pData, _pRect, p);
+        if (_pValid && _pRect.Contains(new Vector2Int(i, j))) return Decode(_grid, _pData, _pRect, p);
         return Peek(p);
     }
 
@@ -1717,27 +1815,106 @@ public sealed class WaterField : MonoBehaviour
         return (_pValid && _pRect.Contains(new Vector2Int(i, j))) || HasQueryData(p);
     }
 
-    void ColumnOf(Vector3 p, out int i, out int j)
+    // Water at p for a caller that needs a few scattered points, not a window (the player's ripple contact, creature
+    // wakes, cave drips, edit ripples): asks the point query for p's cell-layer (16 B, read back asynchronously with the
+    // next batch) and never the query gather or the column probe. Answers 1-3 frames behind the first ask, then from
+    // the last landed answer (<= WaterPointQueries.KeepSeconds old, refreshed while asked); where the gather or the
+    // probe is live and covers p, from them, without asking. Invalid with no data: TrySamplePoint / HasPointData tell
+    // "no data" from "dry".
+    public WaterSample SamplePoint(Vector3 p, PointAsk ask = PointAsk.Refresh) { PointLookup(p, ask, out var s); return s; }
+
+    // SamplePoint that says whether it had data for p (true: s is the answer, valid or dry; false: no data yet).
+    public bool TrySamplePoint(Vector3 p, out WaterSample s, PointAsk ask = PointAsk.Refresh) => PointLookup(p, ask, out s);
+
+    // Asks for nothing: the gather, the probe or a landed point answer, where one covers p (as Peek / PeekColumn).
+    public WaterSample PeekPoint(Vector3 p) { PointLookup(p, PointAsk.None, out var s); return s; }
+
+    // Whether PeekPoint has data for p (rock, or no open layer at p, counts as data: there is no water there).
+    public bool HasPointData(Vector3 p) => PointLookup(p, PointAsk.None, out _);
+
+    // Asks the 8 columns around p's (at p's height) every frame, so a contact that walks into a neighbouring column
+    // finds its answer already there (9 points with p's own: 144 B a round trip). Nothing where the gather covers p.
+    public void PrefetchPointsAround(Vector3 p)
     {
-        i = Mathf.FloorToInt((p.x - _grid.Origin.x) / _grid.Cell); j = Mathf.FloorToInt((p.z - _grid.Origin.z) / _grid.Cell);
+        if (_sim == null) return;
+        ColumnOf(p, out int i, out int j);
+        if (_gValid && _gRect.Contains(new Vector2Int(i, j))) return;
+        PrefetchAround(_grid, _pts, p);
+    }
+
+    bool PointLookup(Vector3 p, PointAsk ask, out WaterSample s)
+    {
+        s = new WaterSample();
+        if (_sim == null) return false;
+        ColumnOf(p, out int i, out int j);
+        if (i < 0 || j < 0 || i >= _grid.N || j >= _grid.N) return false;   // outside the window: no data
+        var col = new Vector2Int(i, j);
+        if (_gValid && _gRect.Contains(col)) { s = Decode(_grid, _gData, _gRect, p); return true; }
+        if (_pValid && _pRect.Contains(col)) { s = Decode(_grid, _pData, _pRect, p); return true; }
+        return PointAnswer(_grid, _pts, p, ask, Time.realtimeSinceStartup, out s);
+    }
+
+    // p's answer from the point query alone (the GPU-free part of SamplePoint; the tests drive it with simulated
+    // readbacks): asks per `ask`; true when it had data (rock or no open layer counts: no water there).
+    internal static bool PointAnswer(WaterGrid g, WaterPointQueries q, Vector3 p, PointAsk ask, float now, out WaterSample s)
+    {
+        s = new WaterSample();
+        ColumnOf(g, p, out int i, out int j);
+        if (i < 0 || j < 0 || i >= g.N || j >= g.N) return false;
+        int l = g.CellLayerAt(p);
+        if (l < 0) return true;
+        int idx = g.Index(i, j, l);
+        bool has = q.TryGet(idx, now, out Vector4 v);
+        if (ask == PointAsk.Refresh || ask == PointAsk.EveryFrame || (ask == PointAsk.IfUnknown && !has))
+            q.Ask(idx, ask == PointAsk.EveryFrame);
+        if (!has) return false;
+        s = DecodeCell(g, idx, v);
+        return true;
+    }
+
+    // The every-frame asks for the 8 columns around p's (see PrefetchPointsAround).
+    internal static void PrefetchAround(WaterGrid g, WaterPointQueries q, Vector3 p)
+    {
+        for (int dj = -1; dj <= 1; dj++)
+            for (int di = -1; di <= 1; di++)
+            {
+                if (di == 0 && dj == 0) continue;
+                var c = new Vector3(p.x + di * g.Cell, p.y, p.z + dj * g.Cell);
+                ColumnOf(g, c, out int i, out int j);
+                if (i < 0 || j < 0 || i >= g.N || j >= g.N) continue;
+                int l = g.CellLayerAt(c);
+                if (l >= 0) q.Ask(g.Index(i, j, l), true);
+            }
+    }
+
+    void ColumnOf(Vector3 p, out int i, out int j) => ColumnOf(_grid, p, out i, out j);
+
+    static void ColumnOf(WaterGrid g, Vector3 p, out int i, out int j)
+    {
+        i = Mathf.FloorToInt((p.x - g.Origin.x) / g.Cell); j = Mathf.FloorToInt((p.z - g.Origin.z) / g.Cell);
     }
 
     // p's sample from a readback of `rect` (the gather's or the probe's layout).
-    WaterSample Decode(Vector4[] data, RectInt rect, Vector3 p)
+    internal static WaterSample Decode(WaterGrid g, Vector4[] data, RectInt rect, Vector3 p)
+    {
+        ColumnOf(g, p, out int i, out int j);
+        if (!rect.Contains(new Vector2Int(i, j))) return new WaterSample();
+        int l = g.CellLayerAt(p);
+        if (l < 0) return new WaterSample();
+        return DecodeCell(g, g.Index(i, j, l), data[((j - rect.y) * rect.width + (i - rect.x)) * WaterColumns.Layers + l]);
+    }
+
+    // One cell-layer's sample from its CSGather / CSPoints float4 (depth, vel.x, vel.z, 0): the gather, the probe and the
+    // point query all decode through here, so the same water gives the same answer whichever read it.
+    internal static WaterSample DecodeCell(WaterGrid g, int idx, Vector4 v)
     {
         var r = new WaterSample();
-        ColumnOf(p, out int i, out int j);
-        if (!rect.Contains(new Vector2Int(i, j))) return r;
-        int l = _grid.CellLayerAt(p);
-        if (l < 0) return r;
-        var v = data[((j - rect.y) * rect.width + (i - rect.x)) * WaterColumns.Layers + l];
         if (!(v.x > Wet)) return r;
-        int idx = _grid.Index(i, j, l);
         r.valid = true;
-        r.depth = Mathf.Min(v.x, _grid.Ceil[idx] - _grid.Floor[idx]);
-        r.surface = _sim.SurfaceOf(idx, v.x);
+        r.depth = Mathf.Min(v.x, g.Ceil[idx] - g.Floor[idx]);
+        r.surface = WaterFieldSim.SurfaceOf(g, idx, v.x);
         r.velocity = new Vector2(v.y, v.z);
-        r.sky = (_grid.Flags[idx] & WaterColumns.FlagSky) != 0;
+        r.sky = (g.Flags[idx] & WaterColumns.FlagSky) != 0;
         return r;
     }
 
