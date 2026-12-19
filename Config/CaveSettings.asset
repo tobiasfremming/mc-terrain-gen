@@ -23,6 +23,7 @@ MonoBehaviour:
   pExtraEdge: 0.04
   pRiver: 0.2
   pCavern: 0.35
+  pCrystal: 0.03
   pLake: 0.4
   pEntrance: 1
   pSkylight: 0.12

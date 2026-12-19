@@ -103,10 +103,6 @@ public class WaterCaveStreams : MonoBehaviour
                 }
             }
             _poolIds.Add(ws.Register(desc));
-            var drips = gameObject.AddComponent<WaterCaveDrips>();
-            drips.dripPoints = 6;
-            Vector3 foot = f.bottom; foot.y = level;
-            drips.SetImpact(desc, 0x5100u + (uint)i, foot, Mathf.Max(0.6f, 0.35f * f.width));
             yield return null;
         }
         if (none > 0) Debug.LogWarning($"[WaterCaveStreams] {none} plunge pools hold no water (left dry, no disc):{why}");

@@ -11,8 +11,20 @@ namespace TerrainGen.Tests
         [Test]
         public void Dripstones_DenseOnTheCeiling_WalkwayClear()
         {
-            var world = AssetDatabase.LoadAssetAtPath<BiomeDensityField>(CaveLabSceneBuilder.WorldPath);
-            Assert.IsNotNull(world, CaveLabSceneBuilder.WorldPath + " (run Marching Cubes/Labs/Build CaveLab)");
+            var asset = AssetDatabase.LoadAssetAtPath<BiomeDensityField>(CaveLabSceneBuilder.WorldPath);
+            Assert.IsNotNull(asset, CaveLabSceneBuilder.WorldPath + " (run Marching Cubes/Labs/Build CaveLab)");
+            // copies with no crystal caves (the lab's pCrystal made this test's cavern one): the subject stays
+            // the cavern this test was written for
+            var world = Object.Instantiate(asset);
+            var caves = Object.Instantiate(asset.caves);
+            caves.pCrystal = 0f;
+            world.caves = caves;
+            try { Run(world); }
+            finally { Object.DestroyImmediate(world); Object.DestroyImmediate(caves); }
+        }
+
+        static void Run(BiomeDensityField world)
+        {
             var net = world.caves.Network(CaveFrame.Flat, world);
             CaveNode node = default;
             bool found = false;

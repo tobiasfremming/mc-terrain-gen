@@ -24,9 +24,9 @@ using ChunkKey = MCChunkManager.ChunkKey;
 //                bits (band-limit patch).
 //   commit     = a component swaps in one frame once every add has a hidden
 //                mesh built for the current mask and every remask has a
-//                parked build for it. Removes are always ready. Strict: no
-//                timeout, no partial commit. A late swap shows stale terrain,
-//                never a hole or a crack.
+//                staged (or parked) build for it. Removes are always ready.
+//                Strict: no timeout, no partial commit. A late swap shows
+//                stale terrain, never a hole or a crack.
 // After a commit every drawn chunk's neighbours are either in its own
 // component (now in target state) or untouched by the change (same state drawn
 // and targeted), so every drawn mask matches what is drawn around it.
@@ -34,6 +34,11 @@ using ChunkKey = MCChunkManager.ChunkKey;
 // A component with no removes and no remasks touches nothing that is drawn
 // and changing (start-up, a teleport, new ground at the far edge): its members
 // fill in one by one as they become ready, the way terrain always streamed in.
+//
+// Two adds never join each other directly (fix round 1): neither is drawn, so
+// no seam between them is on screen before either appears. Adds join a group
+// only through a remove or a remask they touch. Without this, the whole
+// start-up world and every band of new ground at the far edge was one group.
 //
 // Membership only changes when the manager rebuilds the change set (box
 // moves) or a component commits, so Build runs per box move, not per frame.
@@ -65,6 +70,7 @@ internal sealed class LodSwapPlanner
         public readonly List<int> members = new();
         public bool pureAdd, done, warned;
         public int remaining;    // pure-add: members not filled in yet
+        public int notReady;     // CountNotReady: members still to build (job order)
         public float minDistSq, since;
     }
 
@@ -81,11 +87,20 @@ internal sealed class LodSwapPlanner
     int[] _parent = Array.Empty<int>();
     int[] _order = Array.Empty<int>();
     int[] _sortKey = Array.Empty<int>();
+    int[] _commitOrder = Array.Empty<int>();   // component indices, nearest first
+    float[] _commitDist = Array.Empty<float>();
     Vector3Int[] _min = Array.Empty<Vector3Int>(), _max = Array.Empty<Vector3Int>();
+
+    // Round-0 behaviour (adds joined adds), kept only so the tests can measure
+    // what fix round 1 changed. Never set in the game.
+    internal bool joinAddsForComparison;
 
     public int MemberCount => _members.Count;
     public int ComponentCount => _components.Count;
     public int PendingComponents { get; private set; }
+    // Groups that swap something drawn (have a remove or a remask) and have
+    // not committed. The manager holds the clipmap still while there are any.
+    public int PendingStrict { get; private set; }
     public IReadOnlyList<Member> Members => _members;
 
     public void Clear()
@@ -93,6 +108,7 @@ internal sealed class LodSwapPlanner
         Begin();
         _since.Clear();
         PendingComponents = 0;
+        PendingStrict = 0;
     }
 
     // Starts a new change set. Build must follow the Adds.
@@ -103,6 +119,7 @@ internal sealed class LodSwapPlanner
         foreach (var c in _components) _componentPool.Push(c);
         _components.Clear();
         PendingComponents = 0;
+        PendingStrict = 0;
     }
 
     public void Add(ChunkKey key, Kind kind, uint targetMask)
@@ -164,14 +181,17 @@ internal sealed class LodSwapPlanner
         }
 
         // Sort and sweep on x: only boxes whose x ranges meet are tested.
+        // Two adds are never joined directly (see the header).
         Array.Sort(_sortKey, _order, 0, n);
         for (int oi = 0; oi < n; oi++)
         {
             int i = _order[oi];
+            bool iAdd = _members[i].kind == Kind.Add && !joinAddsForComparison;
             for (int oj = oi + 1; oj < n; oj++)
             {
                 int j = _order[oj];
                 if (_min[j].x > _max[i].x) break;
+                if (iAdd && _members[j].kind == Kind.Add) continue;
                 if (Touches(_min[i], _max[i], _min[j], _max[j])) Union(i, j);
             }
         }
@@ -190,7 +210,7 @@ internal sealed class LodSwapPlanner
                 c.members.Clear();
                 c.pureAdd = true;
                 c.done = c.warned = false;
-                c.remaining = 0;
+                c.remaining = c.notReady = 0;
                 c.minDistSq = float.MaxValue;
                 c.since = float.MaxValue;
                 _components.Add(c);
@@ -210,7 +230,61 @@ internal sealed class LodSwapPlanner
             c.minDistSq = Mathf.Min(c.minDistSq, (closest - viewerL0).sqrMagnitude);
         }
         PendingComponents = _components.Count;
+        PendingStrict = 0;
+        foreach (var c in _components) if (!c.pureAdd) PendingStrict++;
+
+        // Commit order: nearest group first, so a frame's commit budget goes
+        // to what the viewer is closest to.
+        int nc = _components.Count;
+        if (_commitOrder.Length < nc)
+        {
+            _commitOrder = new int[Math.Max(64, 2 * nc)];
+            _commitDist = new float[_commitOrder.Length];
+        }
+        for (int ci = 0; ci < nc; ci++) { _commitOrder[ci] = ci; _commitDist[ci] = _components[ci].minDistSq; }
+        Array.Sort(_commitDist, _commitOrder, 0, nc);
     }
+
+    // Counts, per group, the members not built for their target yet. Job order
+    // uses it: the group closest to complete builds first, so one group
+    // finishes instead of every group being equally half-built while the
+    // viewer moves. Run after Build, before sorting the jobs.
+    public void CountNotReady(Readiness ready)
+    {
+        foreach (var c in _components) c.notReady = 0;
+        for (int i = 0; i < _members.Count; i++)
+        {
+            var m = _members[i];
+            if (m.done || m.kind == Kind.Remove || ready(m.key, m.kind, m.targetMask)) continue;
+            _components[m.component].notReady++;
+        }
+    }
+
+    // PendingStrict, not counting groups with a pending member `excluded`
+    // picks (the manager: chunks that keep failing to build).
+    public int PendingStrictWithout(Func<ChunkKey, bool> excluded)
+    {
+        int n = 0;
+        foreach (var c in _components)
+        {
+            if (c.done || c.pureAdd) continue;
+            bool skip = false;
+            foreach (int i in c.members)
+                if (!_members[i].done && excluded(_members[i].key)) { skip = true; break; }
+            if (!skip) n++;
+        }
+        return n;
+    }
+
+    // Is the key in a group that swaps drawn terrain (has a remove or a
+    // remask)? Such a group holds stale terrain on screen until it commits.
+    public bool InStrictGroup(ChunkKey key) =>
+        _memberOf.TryGetValue(key, out int i) && !_components[_members[i].component].pureAdd;
+
+    // Members of the key's group still to build (CountNotReady); int.MaxValue
+    // when the key is not in the change set.
+    public int ComponentNotReady(ChunkKey key) =>
+        _memberOf.TryGetValue(key, out int i) ? _components[_members[i].component].notReady : int.MaxValue;
 
     int Find(int a)
     {
@@ -254,16 +328,21 @@ internal sealed class LodSwapPlanner
     // One pass per frame. Appends what to do, all in THIS frame:
     //   releases -- removes to release (drop the retiring chunk)
     //   reveals  -- adds to show (their hidden mesh is current)
-    //   applies  -- remasks whose parked build to apply
+    //   applies  -- remasks whose staged/parked build to swap in
     // stalled gets each component that has waited longer than stallSeconds,
     // once per Build.
+    // commitBudget caps the members of strict groups output in one frame:
+    // whole groups only, nearest first; the first ready group always commits
+    // however large, and a group that does not fit waits for the next frame.
     public void Sweep(Readiness ready, float now, float stallSeconds,
-                      List<Member> releases, List<Member> reveals, List<Member> applies, List<Stall> stalled)
+                      List<Member> releases, List<Member> reveals, List<Member> applies, List<Stall> stalled,
+                      int commitBudget = int.MaxValue)
     {
         if (PendingComponents == 0) return;
-        for (int ci = 0; ci < _components.Count; ci++)
+        int committed = 0, spent = 0;
+        for (int oi = 0; oi < _components.Count; oi++)
         {
-            var c = _components[ci];
+            var c = _components[_commitOrder[oi]];
             if (c.done) continue;
 
             if (c.pureAdd)
@@ -299,6 +378,9 @@ internal sealed class LodSwapPlanner
                 continue;
             }
 
+            if (committed > 0 && spent + c.members.Count > commitBudget) continue; // next frame
+            committed++;
+            spent += c.members.Count;
             foreach (int i in c.members)
             {
                 var kind = _members[i].kind;
@@ -307,6 +389,7 @@ internal sealed class LodSwapPlanner
             c.remaining = 0;
             c.done = true;
             PendingComponents--;
+            PendingStrict--;
         }
     }
 
@@ -322,6 +405,21 @@ internal sealed class LodSwapPlanner
 
     // ---- the per-key rules, shared by MCChunkManager and its tests ----------
 
+    // Keep the clipmap boxes where they are although the viewer crossed a
+    // boundary? While a strict group is pending, its targets must not move
+    // under it, or its hidden adds start over (no progress while moving). But
+    // only for maxWait seconds, and only while the viewer (in level-0 chunks,
+    // relative to the drawn level-0 box min) is still `margin` inside that
+    // box: the ground the player stands on always follows.
+    internal static bool HoldBoxes(int pendingStrict, float waited, float maxWait,
+                                   Vector3 viewerInL0Box, float margin, int extent)
+    {
+        if (pendingStrict == 0 || waited >= maxWait) return false;
+        float lo = margin, hi = extent - margin;
+        var v = viewerInL0Box;
+        return v.x >= lo && v.x <= hi && v.y >= lo && v.y <= hi && v.z >= lo && v.z <= hi;
+    }
+
     // Park a finished build instead of applying it? Exactly when its chunk is
     // drawn and the build changes the mask the drawn mesh was built for: the
     // new mesh is offset for a configuration that is not on screen yet. Every
@@ -335,8 +433,8 @@ internal sealed class LodSwapPlanner
     internal static bool AddReady(bool exists, bool visible, bool hasMesh, uint meshMask, uint targetMask) =>
         exists && !visible && hasMesh && meshMask == targetMask;
 
-    // A remask is ready when a build for the current mask is parked (or, after
-    // a give-up, the drawn mesh is recorded as current).
+    // A remask is ready when a build for the current mask is staged or parked
+    // (or, after a give-up, the drawn mesh is recorded as current).
     internal static bool RemaskReady(bool parked, uint parkedMask, bool hasMesh, uint meshMask, uint targetMask) =>
         (parked && parkedMask == targetMask) || (hasMesh && meshMask == targetMask);
 }

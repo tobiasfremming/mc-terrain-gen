@@ -193,5 +193,38 @@ namespace TerrainGen.Tests
             Debug.Log($"[Lod0FloaterTests] Caves at 0.5 m, shipped CaveSettings: {total} floaters; " + string.Join("; ", report));
             Assert.AreEqual(0, total, string.Join("; ", report));
         }
+
+        // Crystal caves (CaveNetwork.Crystal.cs) with the shipped Config/CaveSettings.asset: every crystal chamber
+        // within the lab's 1500 m, a 40 x 20 x 40 m box round each (the whole 30 x 15 x 9 m chamber, its walls'
+        // detail and the passages' mouths) in deep rock. Offline model: 0 floaters in the 4 shipped chambers. (With
+        // every cavern a crystal cave the model finds 3 one-voxel-to-1.5 m specks on the flat floor and slab ceiling
+        // in 12 chambers, where ordinary caverns in the same boxes have 8 in 16: the wall detail's bedding, not the
+        // chamber.)
+        [Test]
+        public void Caves_Lod0_CrystalChambers()
+        {
+            var asset = AssetDatabase.LoadAssetAtPath<CaveSettings>("Assets/TerrainGen/Config/CaveSettings.asset");
+            Assert.IsNotNull(asset);
+            var s = UnityEngine.Object.Instantiate(asset);
+            _made.Add(s);
+            var net = new CaveNetwork(s, CaveFrame.Flat);
+            Func<Vector3, float> rock = q => 200f - q.y;
+            var chambers = new List<CaveNode>();
+            net.CrystalCavernsNear(Vector2.zero, 1500f, chambers);
+            Assert.Greater(chambers.Count, 0, $"no crystal cave within 1500 m (pCrystal {s.pCrystal})");
+            var size = new Vector3(40f, 20f, 40f);
+            int total = 0;
+            var report = new List<string>();
+            foreach (var n in chambers)
+            {
+                Vector3 c = net.Unwarped(n.pos, 1f);
+                c.y = n.floorAlt + 4.5f;
+                var fl = Floaters(q => net.Carve(q, rock(q), Step, rock, 1f), c - 0.5f * size, Count(size), Step);
+                total += fl.Count;
+                report.Add($"crystal {n.cell}: {fl.Count} ({List(fl)})");
+            }
+            Debug.Log($"[Lod0FloaterTests] Crystal caves at 0.5 m, shipped CaveSettings: {total} floaters in {chambers.Count} chambers; " + string.Join("; ", report));
+            Assert.AreEqual(0, total, string.Join("; ", report));
+        }
     }
 }

@@ -29,6 +29,12 @@ public class ChunkMeshJob
     // under the player, editor Generate/Refresh All Chunks) which need the
     // collider to exist the instant they return. See MarchingChunk.ApplyBuild.
     public bool deferColliderBake;
+    // Per-chunk biome style mask (BiomeStyleMask): the main-thread snapshot the
+    // CPU path computes it from (a plain struct, safe on workers), and the
+    // version that snapshot belongs to. Both are set by the job's creator; the
+    // GPU path re-stamps the version from its batch (TerrainGpuMesher.DecodeCounts).
+    public BiomeStyleMaskParams styleParams;
+    public int styleParamsVersion;
 
     // One render vertex, laid out EXACTLY as MarchingChunk.kVertexLayout
     // declares it to the graphics API -- position, normal, color, tightly
@@ -64,6 +70,10 @@ public class ChunkMeshJob
     // Local-space mesh bounds, computed during packing. Mesh.RecalculateBounds
     // would redo exactly this walk over every vertex, on the main thread.
     public Bounds bounds, colBounds;
+    // Bit s = biome style s may be shaded somewhere in this mesh (counts slot 9
+    // on the GPU path, BiomeStyleMask.Compute on the CPU path). 0 = empty mesh
+    // or no usable params: the union material.
+    public uint styleMask;
 
     // scratch (owned by this job -> thread safe)
     internal float[] samples;
@@ -166,6 +176,7 @@ public class ChunkMeshJob
         colliderSharesRenderMesh = false;
         vertexCount = indexCount = colVertexCount = colIndexCount = 0;
         bounds = colBounds = default;
+        styleMask = 0u;
         error = null;
     }
 }
@@ -238,6 +249,11 @@ public static class ChunkMesher
             }
 
             PackForUpload(job);
+
+            // The C# twin of CSStyleMask, over the packed bounds (every final
+            // vertex: the secondary offset is already applied to job.verts).
+            job.styleMask = job.vertexCount == 0 || !job.styleParams.valid ? 0u
+                : BiomeStyleMask.Compute(job.styleParams, job.origin + job.bounds.min, job.origin + job.bounds.max);
         }
         catch (Exception e)
         {

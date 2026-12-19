@@ -45,15 +45,26 @@ public class TerrainGpuMesher : IDisposable
     const int kSlots = 3;
 
     // Counters per chunk, mirroring MC_COUNTS_PER_CHUNK in the shader:
-    // vertexCount, indexCount, overflow, boundsMin xyz, boundsMax xyz.
-    const int kCountsPerChunk = 9;
+    // vertexCount, indexCount, overflow, boundsMin xyz, boundsMax xyz, style
+    // mask (CSStyleMask; 0 = empty chunk or no usable params).
+    const int kCountsPerChunk = 10;
 
     readonly ComputeShader _shader;
     readonly TerrainGpuSampler _sampler;
     int _kClear = -1, _kPatch = -1, _kVertices = -1, _kTriangles = -1, _kTransition = -1, _kCopyOut = -1;
     int _kFloaters = -1;   // optional: CSFloaters (floating pieces); meshing works without it
+    int _kStyleMask = -1;  // optional: CSStyleMask (counts slot 9); without it every mask is 0, the union material
     // Remove floating pieces (rock wholly inside a chunk, touching nothing) before marching. ChunkMesher.RemoveFloaters is the CPU twin.
     public bool removeFloaters = true;
+
+    // Per-chunk biome style mask (BiomeStyleMask.hlsl, C# twin BiomeStyleMask).
+    // The kernel reads the world's selection params from the sampler's world
+    // buffers and only the per-slot shaded style and exponent from here; the
+    // version is stamped on each batch at DISPATCH time, so a mask computed
+    // before a world change never carries the new version.
+    BiomeStyleMaskParams _styleParams;
+    int _styleParamsVersion;
+    Vector4[] _styleShade = new Vector4[BiomeStyleMaskParams.MaxBiomes];
 
     // OUTPUT buffers are per-slot because their contents have to survive until
     // the readback lands. The INPUT side (density, edge table, descriptors) is
@@ -70,6 +81,9 @@ public class TerrainGpuMesher : IDisposable
         // `generation` invalidates any reference that outlives a forced reset.
         public int outstanding;
         public uint generation;
+        // _styleParamsVersion when this slot's batch was dispatched: what its
+        // counts slot 9 belongs to.
+        public int styleVersion;
     }
 
     // Persistent, world-independent lookup tables.
@@ -143,6 +157,7 @@ public class TerrainGpuMesher : IDisposable
         }
 
         if (!TryBindKernel("CSFloaters", out _kFloaters, out _)) _kFloaters = -1;   // optional
+        if (!TryBindKernel("CSStyleMask", out _kStyleMask, out _)) _kStyleMask = -1; // optional
 
         BuildTables();
     }
@@ -278,6 +293,16 @@ public class TerrainGpuMesher : IDisposable
         }
     }
 
+    // The style-mask params every later batch uses, and the version they
+    // belong to (MCChunkManager bumps it on every world or tuning change).
+    // Main thread. Invalid params skip the kernel: every mask is then 0.
+    public void SetStyleMaskParams(in BiomeStyleMaskParams p, int version)
+    {
+        _styleParams = p;
+        _styleParamsVersion = version;
+        _styleShade = p.ShadeVectors();
+    }
+
     // ---------------------------------------------------------------- sync --
 
     // Meshes a batch of already-admitted jobs, blocking on the result. Used by
@@ -299,7 +324,7 @@ public class TerrainGpuMesher : IDisposable
             int refs = 0;
             for (int i = 0; i < jobs.Count; i++)
             {
-                if (!DecodeCounts(jobs[i], i, !directUpload, out int vcount, out int icount)) { meshed[i] = false; continue; }
+                if (!DecodeCounts(jobs[i], i, !directUpload, slot.styleVersion, out int vcount, out int icount)) { meshed[i] = false; continue; }
                 meshed[i] = true;
                 if (vcount <= 0 || icount <= 0) continue; // legitimately empty
 
@@ -347,6 +372,7 @@ public class TerrainGpuMesher : IDisposable
         public bool[] meshed;
         public int pendingReads;
         public bool directUpload;
+        public int styleVersion;   // the slot's dispatch-time style params version
         public Action<bool[]> onComplete;
     }
 
@@ -374,6 +400,7 @@ public class TerrainGpuMesher : IDisposable
             count = jobs.Count,
             meshed = new bool[jobs.Count],
             directUpload = directUpload,
+            styleVersion = slot.styleVersion,
             onComplete = onComplete,
         };
         for (int i = 0; i < jobs.Count; i++) batch.jobs[i] = jobs[i];
@@ -413,7 +440,7 @@ public class TerrainGpuMesher : IDisposable
         int reads = 0;
         for (int i = 0; i < batch.count; i++)
         {
-            if (!DecodeCounts(batch.jobs[i], i, !batch.directUpload, out vcounts[i], out icounts[i])) continue;
+            if (!DecodeCounts(batch.jobs[i], i, !batch.directUpload, batch.styleVersion, out vcounts[i], out icounts[i])) continue;
             if (vcounts[i] > 0 && icounts[i] > 0) reads += 2;
             else batch.meshed[i] = true; // legitimately empty chunk: nothing to read back
         }
@@ -698,6 +725,18 @@ public class TerrainGpuMesher : IDisposable
             BindAll(_kTransition, slot);
             _sampler.BindWorldBuffers(_shader, _kTransition);
             DispatchFlat(_kTransition, jobs.Count * faceCellsPerChunk, _transitionGroupSize);
+
+            // After CSTransition: the bounds are final (every vertex, after the
+            // secondary offset). One group per chunk writes counts slot 9. With
+            // no usable params (or no kernel) slot 9 keeps CSClear's 0.
+            slot.styleVersion = _styleParamsVersion;
+            if (_kStyleMask >= 0 && _styleParams.valid)
+            {
+                _shader.SetVectorArray("_BiomeMaskShade", _styleShade);
+                BindAll(_kStyleMask, slot);
+                _sampler.BindWorldBuffers(_shader, _kStyleMask); // selection params: _BiomeBlendBuf, _BiomeBias, _PlanetBuf
+                _shader.Dispatch(_kStyleMask, jobs.Count, 1, 1);
+            }
             return slot;
         }
         catch (Exception e)
@@ -709,8 +748,10 @@ public class TerrainGpuMesher : IDisposable
     }
 
     // Reads one chunk's counters out of _countsScratch and prepares the job to
-    // receive its data. False means "leave this one to ChunkMesher".
-    bool DecodeCounts(ChunkMeshJob job, int i, bool needPackedArrays, out int vcount, out int icount)
+    // receive its data. False means "leave this one to ChunkMesher" (which
+    // then computes the style mask itself, from job.styleParams).
+    // `styleVersion` is the batch's dispatch-time version (Slot.styleVersion).
+    bool DecodeCounts(ChunkMeshJob job, int i, bool needPackedArrays, int styleVersion, out int vcount, out int icount)
     {
         int b = i * kCountsPerChunk;
         vcount = icount = 0;
@@ -729,13 +770,11 @@ public class TerrainGpuMesher : IDisposable
         job.colliderSharesRenderMesh = job.buildCollider;
         job.vertexCount = v;
         job.indexCount = n;
-        if (v == 0 || n == 0) return true; // empty chunk; vcount/icount stay 0
-
-        // Skipped for direct upload: nothing ever writes into these there, and
-        // at up to 32k vertices a job they are not small.
-        if (needPackedArrays) ChunkMesher.EnsurePackedCapacity(job, v, n);
-        vcount = v;
-        icount = n;
+        if (v == 0 || n == 0)
+        {
+            job.styleParamsVersion = styleVersion;
+            return true; // empty chunk; vcount/icount stay 0, styleMask 0
+        }
 
         // Bounds were accumulated as InterlockedMin/Max over the float bit
         // patterns; see the _Counts comment in TerrainMesh.compute.
@@ -745,7 +784,28 @@ public class TerrainGpuMesher : IDisposable
         Vector3 max = new(BitConverter.Int32BitsToSingle((int)_countsScratch[b + 6]),
                           BitConverter.Int32BitsToSingle((int)_countsScratch[b + 7]),
                           BitConverter.Int32BitsToSingle((int)_countsScratch[b + 8]));
-        job.bounds = new Bounds((min + max) * 0.5f, max - min);
+        var bounds = new Bounds((min + max) * 0.5f, max - min);
+        // Non-finite bounds (task 1.6.7: seen right after a shader
+        // compiler restart, when the counts buffer holds garbage) mean this
+        // chunk's GPU result cannot be trusted: false sends it to the CPU
+        // mesher, exactly like an overflow. Unity would otherwise log
+        // "abnormal mesh bounds" and refuse the buffers at upload.
+        if (!MarchingChunk.IsFinite(bounds))
+        {
+            job.ResetOutputs();
+            return false; // vcount/icount stay 0
+        }
+
+        // Skipped for direct upload: nothing ever writes into these there, and
+        // at up to 32k vertices a job they are not small.
+        if (needPackedArrays) ChunkMesher.EnsurePackedCapacity(job, v, n);
+        vcount = v;
+        icount = n;
+        job.bounds = bounds;
+        // Stamped only on success: a chunk sent back to ChunkMesher keeps the
+        // version its own job.styleParams belong to.
+        job.styleMask = _countsScratch[b + 9];
+        job.styleParamsVersion = styleVersion;
         return true;
     }
 
@@ -877,6 +937,36 @@ public class TerrainGpuMesher : IDisposable
         shader.SetBuffer(k, "_Density", density);
         shader.Dispatch(k, 1, 1, 1);
         density.GetData(grid, 0, 0, n);
+        return true;
+    }
+
+    // Runs CSStyleMaskTest on world boxes [mins[i], maxs[i]] with the current
+    // world buffers (TerrainGpuSampler.RefreshWorldParams) and style params
+    // (SetStyleMaskParams); masks[i] receives each box's mask. False if the
+    // kernel or the world is unavailable. For tests.
+    internal bool RunStyleMaskForTest(IReadOnlyList<Vector3> mins, IReadOnlyList<Vector3> maxs, uint[] masks)
+    {
+        if (!IsAvailable || mins == null || maxs == null || masks == null) return false;
+        int n = mins.Count;
+        if (n == 0 || maxs.Count != n || masks.Length < n || n > kMaxGroupsPerAxis) return false;
+        if (!_shader.HasKernel("CSStyleMaskTest")) return false;
+        int k = _shader.FindKernel("CSStyleMaskTest");
+        var boxes = new Vector4[2 * n];
+        for (int i = 0; i < n; i++)
+        {
+            boxes[2 * i] = mins[i];
+            boxes[2 * i + 1] = maxs[i];
+        }
+        using var boxBuf = new ComputeBuffer(2 * n, sizeof(float) * 4);
+        using var outBuf = new ComputeBuffer(n, sizeof(uint));
+        boxBuf.SetData(boxes);
+        _shader.SetVectorArray("_BiomeMaskShade", _styleShade);
+        _shader.SetInt("_ChunkCount", n);
+        _shader.SetBuffer(k, "_StyleMaskTestBoxes", boxBuf);
+        _shader.SetBuffer(k, "_StyleMaskTestOut", outBuf);
+        if (!_sampler.BindWorldBuffers(_shader, k)) return false;
+        _shader.Dispatch(k, n, 1, 1);
+        outBuf.GetData(masks, 0, 0, n);
         return true;
     }
 }

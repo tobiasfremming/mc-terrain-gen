@@ -16,6 +16,7 @@ public struct CaveNode
     public bool skylight;    // cavern only
     public bool absorbed;    // Task 7C: inside a great cavern (no cavern of its own; its tunnels open into it)
     public bool sealedOff;   // feedback C9: inside a terrace cavern's bound: no passages at all (they would drain its pools)
+    public bool crystal;     // a crystal cave (CaveNetwork.Crystal.cs; crystals: CaveCrystals)
     public uint hash;
 }
 
@@ -128,7 +129,7 @@ public struct CaveEdge
 // The lattice part of the cave network: one radial layer of shell cells, one
 // hashed node per shell cell, and edges derived per cell with no global state.
 // Immutable after construction (settings are copied) and thread-safe.
-public sealed class CaveNetwork
+public sealed partial class CaveNetwork
 {
     const float kJitter = 0.35f;
 
@@ -177,6 +178,7 @@ public sealed class CaveNetwork
         shellAlt = s.shellAlt;
         levels = (s.levels != null && s.levels.Length > 0) ? (float[])s.levels.Clone() : new[] { s.shellAlt };
         pExtraEdge = s.pExtraEdge; pRiver = s.pRiver; pCavern = s.pCavern;
+        InitCrystal(s);   // before anything builds a node (TryGetNode reads pCrystal)
         pStream = Mathf.Clamp01(s.pStream);
         nodeDropout = Mathf.Clamp(s.nodeDropout, 0f, 0.6f);
         speleoCell = Mathf.Max(2f, s.speleoCell);
@@ -249,6 +251,7 @@ public sealed class CaveNetwork
             n.radii = Vector3.zero;
             n.floorAlt = lvlAlt;
         }
+        if (n.cavern) ApplyCrystal(ref n, h, lvlAlt);
         return true;
     }
 
@@ -2936,6 +2939,7 @@ public sealed class CaveNetwork
         if (s.pExtraEdge != pExtraEdge || s.pRiver != pRiver || s.pCavern != pCavern || s.pLake != pLake
             || s.pEntrance != pEntrance || s.pSkylight != pSkylight) return false;
         if (!GreatSettingsMatch(s)) return false;
+        if (!CrystalSettingsMatch(s)) return false;
         if (s.roofMin != roofMin || Mathf.Max(1e-3f, s.roofBand) != roofBand || s.gateLift != gateLift
             || Mathf.Max(0f, s.carveBlend) != carveBlend || Mathf.Max(0f, s.warpAmp) != warpAmp
             || s.warpFreq != warpFreq || Mathf.Max(0f, s.wallDetailAmp) != wallDetailAmp) return false;
@@ -3133,6 +3137,7 @@ public sealed class CaveNetwork
         p.b = p.a + new Vector3(slabTop, sx, sz);
         p.n1 = Mathf.Floor(U01(Salt(n.hash, 16u, seed)) * 997f);   // Task 6: the speleothem seed (an integer, exact as a float)
         FloorSafeSeed(n, ref p);
+        if (n.crystal) CrystalPrim(n, ref p);
         return p;
     }
 
@@ -3929,7 +3934,7 @@ public sealed class CaveNetwork
         {
             var cv = MakeCavern(n);
             into.Add(cv);
-            AddCavernLobes(n, cv, into);
+            if (!n.crystal) AddCavernLobes(n, cv, into);
         }
         if (n.skylight) into.Add(MakeSkylight(n));
         if (TryMouth(n, out var mouth)) into.AddRange(mouth.segs);

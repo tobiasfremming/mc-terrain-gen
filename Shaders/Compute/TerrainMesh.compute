@@ -38,11 +38,14 @@
 #pragma kernel CSTransition
 #pragma kernel CSCopyOut
 #pragma kernel CSFloaters
+#pragma kernel CSStyleMask
+#pragma kernel CSStyleMaskTest
 
 // vertex colour R = erosion ridge (terrain material stack Task 8): the
 // density headers carry it through per-thread statics, here only
 #define MC_RIDGE_SIGNAL 1
 #include "DensityPlanet.hlsl"
+#include "BiomeStyleMask.hlsl"   // CSStyleMask only; never included by SandTerrain
 
 // Mirrors ChunkMeshJob.PackedVertex and MarchingChunk.kVertexLayout exactly:
 // position, normal, color, tightly packed, 40 bytes. All three -- four, with
@@ -103,7 +106,8 @@ RWStructuredBuffer<MCVertex> _Verts;
 RWStructuredBuffer<uint> _Indices;
 // MC_COUNTS_PER_CHUNK slots per chunk:
 //   0 vertexCount, 1 indexCount, 2 overflow flag,
-//   3..5 local-space bounds min (x,y,z), 6..8 bounds max.
+//   3..5 local-space bounds min (x,y,z), 6..8 bounds max,
+//   9 biome style mask (CSStyleMask; 0 = empty chunk or no usable params).
 //
 // The bounds are accumulated here rather than walked on the CPU afterwards
 // because vertex positions are chunk-LOCAL and therefore non-negative
@@ -112,7 +116,7 @@ RWStructuredBuffer<uint> _Indices;
 // orders them correctly. That saves the readback callback from walking every
 // vertex on the main thread just to reproduce what Mesh.RecalculateBounds
 // would have done.
-#define MC_COUNTS_PER_CHUNK 9u
+#define MC_COUNTS_PER_CHUNK 10u
 RWStructuredBuffer<uint> _Counts;
 
 uint _Cells;           // cells per axis (cubic); same for every chunk in a batch
@@ -838,6 +842,52 @@ void CSTransition(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThre
         if (invert) { _Indices[o + 0u] = i2; _Indices[o + 1u] = i1; _Indices[o + 2u] = i0; }
         else        { _Indices[o + 0u] = i0; _Indices[o + 1u] = i1; _Indices[o + 2u] = i2; }
     }
+}
+
+// Per-chunk biome style mask into counts slot 9 (BiomeStyleMask.hlsl; C# twin
+// BiomeStyleMask.Compute). One group of 64 per chunk. Runs after CSTransition:
+// the bounds in slots 3..8 are then final, and they hold every vertex AFTER
+// the secondary offset (MC_AccumulateBounds takes pLocal), which is what the
+// mask must cover. An empty chunk gets 0 (no draw; the union material).
+//
+// The counters are staged through groupshared memory behind a barrier: FXC
+// rejects a barrier (inside MC_StyleMaskGroup) under flow control that depends
+// on a UAV read (X4026), and accepts it once the deciding values come from
+// groupshared memory read after a sync, as CSFloaters does.
+groupshared uint gSmCounts[7];   // vertex count, bounds min xyz, bounds max xyz
+
+[numthreads(64, 1, 1)]
+void CSStyleMask(uint3 groupId : SV_GroupID, uint gti : SV_GroupIndex)
+{
+    uint chunkIdx = groupId.x;
+    if (chunkIdx >= _ChunkCount) return;                                  // group-uniform
+    uint cbase = chunkIdx * MC_COUNTS_PER_CHUNK;
+    if (gti < 7u) gSmCounts[gti] = _Counts[cbase + (gti == 0u ? 0u : gti + 2u)];
+    GroupMemoryBarrierWithGroupSync();
+    if (gSmCounts[0] == 0u) { if (gti == 0u) _Counts[cbase + 9u] = 0u; return; }   // empty: no draw
+    float3 o = _Desc[chunkIdx].origin;
+    float3 bmin = o + asfloat(uint3(gSmCounts[1], gSmCounts[2], gSmCounts[3]));
+    float3 bmax = o + asfloat(uint3(gSmCounts[4], gSmCounts[5], gSmCounts[6]));
+    uint mask;
+    MC_StyleMaskGroup(bmin, bmax, gti, mask);
+    if (gti == 0u) _Counts[cbase + 9u] = mask;
+}
+
+// Tests only (TerrainGpuStyleMaskTests): the same mask for world boxes given
+// directly. One group per box; _ChunkCount = the number of boxes.
+StructuredBuffer<float4> _StyleMaskTestBoxes;   // 2 per box: min.xyz, max.xyz
+RWStructuredBuffer<uint> _StyleMaskTestOut;     // 1 per box
+
+[numthreads(64, 1, 1)]
+void CSStyleMaskTest(uint3 groupId : SV_GroupID, uint gti : SV_GroupIndex)
+{
+    uint box = groupId.x;
+    if (box >= _ChunkCount) return;                                       // group-uniform
+    float3 bmin = _StyleMaskTestBoxes[2u * box + 0u].xyz;
+    float3 bmax = _StyleMaskTestBoxes[2u * box + 1u].xyz;
+    uint mask;
+    MC_StyleMaskGroup(bmin, bmax, gti, mask);
+    if (gti == 0u) _StyleMaskTestOut[box] = mask;
 }
 
 // Copies one chunk's finished vertices and indices straight into its Mesh's

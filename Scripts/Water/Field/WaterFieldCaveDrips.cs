@@ -115,7 +115,7 @@ public sealed class WaterFieldCaveDrips : MonoBehaviour
             float thick = g.Floor[idx] - ceil;
             return thick >= ((fl & WaterColumns.FlagSky) != 0 ? MinRoofUnderSky : MinRoof);
         }
-        return true;
+        return g.ScanTop - ceil >= MinRoof;   // nothing above: solid to the top of the scan, which must be rock enough
     }
 
     static int Insert(Spot[] r, int count, int cap, in Spot s)

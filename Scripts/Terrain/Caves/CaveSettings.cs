@@ -48,6 +48,8 @@ public class CaveSettings : ScriptableObject
     [Tooltip("Task 8D: chance a drainage passage (a node's link to its lowest neighbour) carries a cave stream: a channel cut into its floor (rivers between levels always do). Rendered by the water track from CaveNetwork.StreamPaths.")]
     [Range(0f, 1f)] public float pStream = 0f;
     [Range(0f, 1f)] public float pCavern = 0.35f;
+    [Tooltip("Chance a cavern is a crystal cave: 30 x 15 m, 9 m high, no lake or formations, lined with quartz (CaveCrystals). 0 = none.")]
+    [Range(0f, 1f)] public float pCrystal = 0f;
     [Range(0f, 1f)] public float pLake = 0.4f;
     [Tooltip("Chance per node to look for a cliff-foot mouth (Task 5): where the uncarved ground within reach of the node drops down a steep face (>= 55 degrees over >= 8 m) onto gentle ground, a short organic tunnel runs from that foot into the cliff and down to the node. Nodes with no cliff in reach get no mouth.")]
     [Range(0f, 1f)] public float pEntrance = 0.15f;

@@ -53,8 +53,9 @@ public class MarchingChunk : MonoBehaviour
         }
     }
 
-    // Bumped every time ApplyBuild changes what _mesh holds. A consumer that
-    // caches derived data per chunk compares this to know it is stale.
+    // Bumped every time ApplyBuild or CommitStaged changes what the render
+    // mesh holds. A consumer that caches derived data per chunk compares this
+    // to know it is stale.
     public int MeshVersion { get; private set; }
 
     // The render mesh (null until the first build). Its vertex/index buffers
@@ -76,6 +77,15 @@ public class MarchingChunk : MonoBehaviour
 
     Mesh _mesh;
     Mesh _colliderMesh;
+
+    // LOD-swap staging (fix round 1). A drawn chunk's rebuild for a new
+    // transition mask must not show before its swap group commits. It is
+    // uploaded here, into a second mesh, when it arrives -- upload cost
+    // spread over arrivals, failures caught before the group counts it as
+    // ready -- and the commit only swaps the two meshes. Collider chunks
+    // (LOD0) never stage: their masks never change while drawn.
+    Mesh _staged;
+    bool _hasStaged;
     MeshCollider _collider;
     MeshRenderer _renderer;
 
@@ -152,35 +162,77 @@ public class MarchingChunk : MonoBehaviour
     {
         if (_mesh == null)
         {
-            // A chunk mesh is derived data, regenerated from the density field
-            // on demand. Without a hide flag the editor serializes one per
-            // chunk into the scene -- 2859 of them and 203 MB, last time.
-            _mesh = new Mesh
-            {
-                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32,
-                name = "MC_Chunk",
-                // DontSaveInEditor rather than DontSave: the latter also implies
-                // DontUnloadUnusedAsset, so a mesh that ever escapes Release()
-                // would be pinned for the life of the process.
-                hideFlags = HideFlags.DontSaveInEditor,
-            };
-            // Deliberately NOT MarkDynamic. It puts the mesh in a CPU-writable
-            // heap that Unity may re-upload from its own system-memory copy,
-            // which for a compute-written mesh means silently wiping what
-            // CSCopyOut just wrote -- uninitialized buffer memory drawn as
-            // terrain. It also bought nothing here any more: the hint is for
-            // repeated CPU writes into an existing buffer, and every rebuild
-            // reallocates via SetVertexBufferParams regardless.
-            // (_colliderMesh below keeps it -- nothing ever computes into it.)
-            //
-            // The Raw targets are what let a compute shader address these
-            // buffers at all, and must be set before SetVertexBufferParams
-            // creates them. They cost nothing for meshes that never take that
-            // path. See TerrainGpuMesher.CopyInto.
-            _mesh.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
-            _mesh.indexBufferTarget |= GraphicsBuffer.Target.Raw;
+            _mesh = NewRenderMesh();
             GetComponent<MeshFilter>().sharedMesh = _mesh;
         }
+    }
+
+    static Mesh NewRenderMesh()
+    {
+        // A chunk mesh is derived data, regenerated from the density field
+        // on demand. Without a hide flag the editor serializes one per
+        // chunk into the scene -- 2859 of them and 203 MB, last time.
+        var mesh = new Mesh
+        {
+            indexFormat = UnityEngine.Rendering.IndexFormat.UInt32,
+            name = "MC_Chunk",
+            // DontSaveInEditor rather than DontSave: the latter also implies
+            // DontUnloadUnusedAsset, so a mesh that ever escapes Release()
+            // would be pinned for the life of the process.
+            hideFlags = HideFlags.DontSaveInEditor,
+        };
+        // Deliberately NOT MarkDynamic. It puts the mesh in a CPU-writable
+        // heap that Unity may re-upload from its own system-memory copy,
+        // which for a compute-written mesh means silently wiping what
+        // CSCopyOut just wrote -- uninitialized buffer memory drawn as
+        // terrain. It also bought nothing here any more: the hint is for
+        // repeated CPU writes into an existing buffer, and every rebuild
+        // reallocates via SetVertexBufferParams regardless.
+        // (_colliderMesh below keeps it -- nothing ever computes into it.)
+        //
+        // The Raw targets are what let a compute shader address these
+        // buffers at all, and must be set before SetVertexBufferParams
+        // creates them. They cost nothing for meshes that never take that
+        // path. See TerrainGpuMesher.CopyInto.
+        mesh.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
+        mesh.indexBufferTarget |= GraphicsBuffer.Target.Raw;
+        return mesh;
+    }
+
+    public bool HasStagedMesh => _hasStaged;
+
+    // Uploads a build into the staging mesh; the drawn mesh is untouched.
+    // False when it could not be filled (nothing is staged then).
+    public bool StageBuild(ChunkMeshJob job)
+    {
+        _hasStaged = false;
+        bool hasGeometry = job.vertexCount > 0 && job.indexCount > 0;
+        if (hasGeometry && !IsFinite(job.bounds)) return false;
+        if (_staged == null) _staged = NewRenderMesh();
+        if (!FillRenderMesh(_staged, job)) return false;
+        _hasStaged = true;
+        return true;
+    }
+
+    // The swap itself: the staged mesh becomes the drawn one. Cannot fail.
+    public bool CommitStaged()
+    {
+        if (!_hasStaged) return false;
+        EnsureMesh();
+        (_mesh, _staged) = (_staged, _mesh);
+        GetComponent<MeshFilter>().sharedMesh = _mesh;
+        _staged.Clear(); // the old geometry: free its buffers until the next stage
+        _hasStaged = false;
+        MeshVersion++;
+        if (!generateCollider) DisableCollider();
+        return true;
+    }
+
+    public void DropStaged()
+    {
+        if (!_hasStaged) return;
+        _hasStaged = false;
+        if (_staged != null) _staged.Clear();
     }
 
     public static bool IsFinite(Bounds b) =>
@@ -190,7 +242,8 @@ public class MarchingChunk : MonoBehaviour
     // Main-thread half: upload the built mesh data and update the collider.
     // False means the render mesh could not be filled; the manager requeues
     // the build. A rejected build (non-finite bounds) leaves the previous mesh
-    // and collider exactly as they were.
+    // and collider exactly as they were; so does any failed upload on a chunk
+    // without a collider.
     public bool ApplyBuild(ChunkMeshJob job)
     {
         bool hasGeometry = job.vertexCount > 0 && job.indexCount > 0;
@@ -199,7 +252,26 @@ public class MarchingChunk : MonoBehaviour
         // "vertex buffer #0 is null" below, out through the manager's Update.
         if (hasGeometry && !IsFinite(job.bounds)) return false;
 
+        // No collider: fill the spare mesh and swap, so a failed upload leaves
+        // the drawn mesh as it was instead of clearing it (a hole until the
+        // retry lands). It also supersedes anything staged.
+        if (!generateCollider) return StageBuild(job) && CommitStaged();
+
+        // Collider chunks fill in place: a MeshCollider may share the render
+        // mesh, and a visual-only edit keeps it bound to that object.
         EnsureMesh();
+        DropStaged();
+        bool filled = FillRenderMesh(_mesh, job);
+        MeshVersion++; // changed either way: a failed fill leaves it empty
+        if (!filled) return false; // keep the cooked collider; the rebuild re-cooks it
+        return ApplyCollider(job);
+    }
+
+    // Uploads the job's render geometry into `mesh`. False when it could not
+    // be filled; the mesh is then left empty, never holding unwritten buffers.
+    bool FillRenderMesh(Mesh mesh, ChunkMeshJob job)
+    {
+        bool hasGeometry = job.vertexCount > 0 && job.indexCount > 0;
 
         // Two memcpys into buffers whose sizes we already know, instead of
         // SetVertices/SetNormals/SetColors/SetTriangles (four walks, three
@@ -209,22 +281,22 @@ public class MarchingChunk : MonoBehaviour
         bool filled = true;
         if (hasGeometry)
         {
-            _mesh.SetVertexBufferParams(job.vertexCount, kVertexLayout);
-            _mesh.SetIndexBufferParams(job.indexCount, IndexFormat.UInt32);
+            mesh.SetVertexBufferParams(job.vertexCount, kVertexLayout);
+            mesh.SetIndexBufferParams(job.indexCount, IndexFormat.UInt32);
 
             // Shape first, bytes second. SetSubMesh is not obviously inert on a
             // mesh that still carries an empty CPU-side copy, and if it ever
             // re-uploads from that copy it would land after a compute write and
             // wipe it. Declaring the shape up front removes the question
             // entirely; the CPU path below does not care about the order.
-            _mesh.subMeshCount = 1;
-            _mesh.SetSubMesh(0, new SubMeshDescriptor(0, job.indexCount, MeshTopology.Triangles)
+            mesh.subMeshCount = 1;
+            mesh.SetSubMesh(0, new SubMeshDescriptor(0, job.indexCount, MeshTopology.Triangles)
             {
                 bounds = job.bounds,
                 firstVertex = 0,
                 vertexCount = job.vertexCount,
             }, kUploadFlags);
-            _mesh.bounds = job.bounds;
+            mesh.bounds = job.bounds;
 
             if (job.gpuMeshOwner != null)
             {
@@ -236,8 +308,8 @@ public class MarchingChunk : MonoBehaviour
                 GraphicsBuffer vb = null, ib = null;
                 try
                 {
-                    vb = _mesh.GetVertexBuffer(0);
-                    ib = _mesh.GetIndexBuffer();
+                    vb = mesh.GetVertexBuffer(0);
+                    ib = mesh.GetIndexBuffer();
                     filled = vb != null && ib != null && job.gpuMeshOwner.CopyInto(job, vb, ib);
                 }
                 catch (System.Exception e)
@@ -254,8 +326,8 @@ public class MarchingChunk : MonoBehaviour
             else if (job.packedVerts != null && job.packedIndices != null &&
                      job.packedVerts.Length >= job.vertexCount && job.packedIndices.Length >= job.indexCount)
             {
-                _mesh.SetVertexBufferData(job.packedVerts, 0, 0, job.vertexCount, 0, kUploadFlags);
-                _mesh.SetIndexBufferData(job.packedIndices, 0, 0, job.indexCount, kUploadFlags);
+                mesh.SetVertexBufferData(job.packedVerts, 0, 0, job.vertexCount, 0, kUploadFlags);
+                mesh.SetIndexBufferData(job.packedIndices, 0, 0, job.indexCount, kUploadFlags);
                 filled = true;
             }
             else
@@ -271,15 +343,18 @@ public class MarchingChunk : MonoBehaviour
                 // Buffers sized but never written -- uninitialized GPU memory
                 // drawn as triangles is the worst possible failure here, so
                 // clear rather than leave it.
-                _mesh.Clear();
+                mesh.Clear();
             }
         }
         else
         {
-            _mesh.Clear(); // empty chunk: no buffers to size
+            mesh.Clear(); // empty chunk: no buffers to size
         }
-        MeshVersion++;
-        if (!filled) return false; // keep the cooked collider; the rebuild re-cooks it
+        return filled;
+    }
+
+    bool ApplyCollider(ChunkMeshJob job)
+    {
 
         if (!generateCollider)
         {
@@ -441,11 +516,13 @@ public class MarchingChunk : MonoBehaviour
         if (Application.isPlaying)
         {
             if (_mesh != null) Destroy(_mesh);
+            if (_staged != null) Destroy(_staged);
             if (_colliderMesh != null) Destroy(_colliderMesh);
         }
         else
         {
             if (_mesh != null) DestroyImmediate(_mesh);
+            if (_staged != null) DestroyImmediate(_staged);
             if (_colliderMesh != null) DestroyImmediate(_colliderMesh);
         }
     }

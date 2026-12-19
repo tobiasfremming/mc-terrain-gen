@@ -122,18 +122,25 @@ namespace TerrainGen.Tests
         [Test]
         public void Select_OutdoorOverhang_NoDrip_EnclosedRoof_Drips()
         {
-            var r = new WaterFieldCaveDrips.Spot[16];
+            var r = new WaterFieldCaveDrips.Spot[256];
+            // only spots under the layer-0 roof (y 5) count: an upper layer's own roof (y 10) is a roof in its own right
+            System.Func<WaterGrid, int> lower = g =>
+            {
+                int n = WaterFieldCaveDrips.Select(g, Dry, Vector3.zero, 12f, Dense, r), c = 0;
+                for (int k = 0; k < n; k++) if (r[k].top.y < 5.5f) c++;
+                return c;
+            };
             var shelf = Cave(32, 5f); AddAbove(shelf, 5f, 1f, sky: true);        // thin shelf, sky right above
-            Assert.AreEqual(0, WaterFieldCaveDrips.Select(shelf, Dry, Vector3.zero, 12f, Dense, r));
+            Assert.AreEqual(0, lower(shelf));
             var thinCave = Cave(32, 5f); AddAbove(thinCave, 5f, 1f, sky: false); // another cave 1 m above: a thin floor
-            Assert.AreEqual(0, WaterFieldCaveDrips.Select(thinCave, Dry, Vector3.zero, 12f, Dense, r));
+            Assert.AreEqual(0, lower(thinCave));
             var skyThick = Cave(32, 5f); AddAbove(skyThick, 5f, 5f, sky: true); // 5 m rock under sky: still an overhang
-            Assert.AreEqual(0, WaterFieldCaveDrips.Select(skyThick, Dry, Vector3.zero, 12f, Dense, r));
+            Assert.AreEqual(0, lower(skyThick));
             var deep = Cave(32, 5f); AddAbove(deep, 5f, 10f, sky: true);        // 10 m of rock
-            Assert.Greater(WaterFieldCaveDrips.Select(deep, Dry, Vector3.zero, 12f, Dense, r), 0);
+            Assert.Greater(lower(deep), 0);
             var stacked = Cave(32, 5f); AddAbove(stacked, 5f, 4f, sky: false);  // 4 m between caves
-            Assert.Greater(WaterFieldCaveDrips.Select(stacked, Dry, Vector3.zero, 12f, Dense, r), 0);
-            Assert.Greater(WaterFieldCaveDrips.Select(Cave(32, 5f), Dry, Vector3.zero, 12f, Dense, r), 0, "solid to the top of the scan");
+            Assert.Greater(lower(stacked), 0);
+            Assert.Greater(lower(Cave(32, 5f)), 0, "solid to the top of the scan");
         }
 
         [Test]

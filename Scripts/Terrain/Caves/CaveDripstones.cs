@@ -285,7 +285,7 @@ public class CaveDripstones : MonoBehaviour
                 {
                     var cell = new Vector3Int(x, y, z);
                     if (!_net.TryGetNode(cell, out var n)) continue;
-                    if (n.cavern && Near(n.pos, p)) Want(Key(0, cell, cell), new Site { kind = 0, node = n, centre = n.pos });
+                    if (n.cavern && !n.crystal && Near(n.pos, p)) Want(Key(0, cell, cell), new Site { kind = 0, node = n, centre = n.pos });
                     _edges.Clear();
                     _net.EdgesOf(cell, _edges);
                     foreach (var e in _edges)
@@ -365,6 +365,42 @@ public class CaveDripstones : MonoBehaviour
 
     float F(Vector3 q) { _samples++; return _field.Sample(q, 0.5f); }
 
+    readonly List<(Vector3 at, uint h, Vector3 along)> _gallery = new List<(Vector3, uint, Vector3)>();
+
+    // A gallery site's cluster centres along the passage's centreline (warped space, as TunnelPath returns it;
+    // Build unwarps each one), with each one's hash and the passage direction. None within
+    // CaveNetwork.CrystalKeepOut of a crystal end node: the crystals have that chamber to themselves.
+    internal static void GalleryCentres(CaveNetwork net, in CaveEdge e, uint seed, float clusterSpacing, float galleryDensity,
+                                        List<Vector3> path, List<(Vector3 at, uint h, Vector3 along)> into)
+    {
+        net.TunnelPath(e, path, out float R, out _, out _);
+        bool crystalEnd = e.a.crystal || e.b.crystal;
+        float run = 0f;
+        float step = Mathf.Max(2f, 0.6f * clusterSpacing);
+        for (int i = 0; i + 1 < path.Count; i++)
+        {
+            Vector3 a = path[i], b = path[i + 1], d = b - a;
+            float len = d.magnitude;
+            if (len < 1e-3f) continue;
+            Vector3 side = Vector3.Cross(Vector3.up, d / len).normalized;
+            for (float t = 0f; t < len; t += step, run += step)
+            {
+                uint h = Hash(seed, (uint)(run * 4f), 7u);
+                if (U(h, 1) >= galleryDensity) continue;
+                Vector3 at = a + d * (t / len) + side * ((U(h, 2) - 0.5f) * R);
+                if (crystalEnd && CaveNetwork.NearCrystalEnd(e, at)) continue;
+                into.Add((at, h, d / len));
+            }
+        }
+    }
+
+    // The seed Build gives a gallery site of edge e (Scan keys it by its two cells, the lesser first).
+    internal static uint GallerySeed(in CaveEdge e)
+    {
+        long key = Less(e.a.cell, e.b.cell) ? Key(2, e.a.cell, e.b.cell) : Key(2, e.b.cell, e.a.cell);
+        return unchecked((uint)key ^ (uint)(key >> 32) ^ 0x9E3779B9u);
+    }
+
     void Build(Site s)
     {
         uint seed = unchecked((uint)s.key ^ (uint)(s.key >> 32) ^ 0x9E3779B9u);
@@ -374,23 +410,10 @@ public class CaveDripstones : MonoBehaviour
         if (s.kind == 2)
         {
             // galleries: small clusters on the ceiling along the passage, no stalagmites
-            _net.TunnelPath(s.edge, _path, out float R, out _, out _);
-            float run = 0f;
-            for (int i = 0; i + 1 < _path.Count && _samples < sampleBudget; i++)
-            {
-                Vector3 a = _path[i], b = _path[i + 1], d = b - a;
-                float len = d.magnitude;
-                if (len < 1e-3f) continue;
-                Vector3 side = Vector3.Cross(Vector3.up, d / len).normalized;
-                float step = Mathf.Max(2f, 0.6f * clusterSpacing);
-                for (float t = 0f; t < len && _samples < sampleBudget; t += step, run += step)
-                {
-                    uint h = Hash(seed, (uint)(run * 4f), 7u);
-                    if (U(h, 1) >= galleryDensity) continue;
-                    Vector3 c = _net.Unwarped(a + d * (t / len) + side * ((U(h, 2) - 0.5f) * R), 1f);
-                    Cluster(s, c, h, 0.5f, false, d / len, true);
-                }
-            }
+            _gallery.Clear();
+            GalleryCentres(_net, s.edge, seed, clusterSpacing, galleryDensity, _path, _gallery);
+            for (int i = 0; i < _gallery.Count && _samples < sampleBudget; i++)
+                Cluster(s, _net.Unwarped(_gallery[i].at, 1f), _gallery[i].h, 0.5f, false, _gallery[i].along, true);
         }
         else
         {

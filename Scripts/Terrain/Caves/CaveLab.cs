@@ -797,7 +797,7 @@ public class CaveLab : MonoBehaviour
     // density (WaterCaveLakes: the outline follows the rock, the level is the design level floorAlt - 0.4 unless
     // the basin spills lower). Pours run on worker threads, nearest the camera first and only within the queue's
     // start range (lazily as you approach); results are registered under a 2 ms budget per frame. A lake whose
-    // pour fails gets the old ellipse and an error in the log (it should not happen). Drip ripples on every lake.
+    // pour fails gets the old ellipse and an error in the log (it should not happen). Ceiling drips come from WaterFieldCaveDrips (field water only).
     void RegisterLakes(CaveNetwork net)
     {
         _net = net;
@@ -990,8 +990,6 @@ public class CaveLab : MonoBehaviour
                 _lakeIds.Add(ws.Register(desc));
                 if (res != null && res.rocks != null && _caveStreams != null && _caveStreams.Rivers != null)
                     _caveStreams.Rivers.AddRocks(res.rocks, (uint)_lakeIds.Count);
-                var drips = gameObject.AddComponent<WaterCaveDrips>();
-                drips.Set(desc, (uint)_lakeIds.Count);
             });
             yield return null;
         }
