@@ -521,6 +521,70 @@ namespace TerrainGen.Tests
             CollectionAssert.AreEqual(copy, g.Links);
         }
 
+        // Perf Task 7 follow-up: a mirror copy that throws no longer strands its tile in flight. Tile 0 fails every time:
+        // retried once on the CPU, then marked failed and walled off (its columns invalid on the CPU and the GPU, the
+        // ring relinked). Tile 1 fails once: its retry lands with the columns of a fresh build and the links of a fresh
+        // build with tile 0 removed.
+        [Test, Category("GPU")]
+        public void MirrorFailure_RetriesOnce_ThenFails()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 128f, new Vector3(64f, 0f, 64f), 6f, build: false);
+            Assert.IsNotNull(w.MirrorForTests, "CSLink / CSPackMirror");
+            int hits1 = 0;
+            w.MirrorForTests.FailApplyForTests = tag => tag == 0 || (tag == 1 && hits1++ == 0);
+            for (int k = 0; k < 3; k++) LogAssert.Expect(LogType.Error, new System.Text.RegularExpressions.Regex(@"\[WaterField\] tile [01] failed to build"));
+            w.BuildAllNow();
+            Assert.IsTrue(w.Ready, "a failing tile no longer holds Ready");
+            Assert.AreEqual(1, w.FailedTiles);
+            Assert.AreEqual(0, w.MirrorForTests.Pending);
+            var g = w.Grid;
+            var fresh = new WaterGrid(g.Origin, g.N, g.Cell, g.ScanTop);
+            fresh.BuildCpu(f, 0, 0, g.N - 1, g.N - 1);
+            for (int j = 0; j < 64; j++)   // the oracle: a fresh build with tile 0 a wall
+                for (int i = 0; i < 64; i++)
+                    for (int l = 0; l < L; l++) fresh.Flags[fresh.Index(i, j, l)] = 0u;
+            WaterColumns.Link(fresh, 0, 0, g.N - 1, g.N - 1);
+            var gpuFlags = new uint[w.Sim.Count]; w.Sim.FlagsBuffer.GetData(gpuFlags);
+            var gpuLinks = new uint[w.Sim.Count]; w.Sim.LinksBuffer.GetData(gpuLinks);
+            int wallBad = 0, bad = 0, intoWall = 0;
+            for (int j = 0; j < 64; j++)
+                for (int i = 0; i < 128; i++)
+                    for (int l = 0; l < L; l++)
+                    {
+                        int k = g.Index(i, j, l);
+                        if (i < 64) { if (g.Flags[k] != 0u || gpuFlags[k] != 0u) wallBad++; continue; }   // tile 0
+                        if (g.Flags[k] != fresh.Flags[k] || g.Floor[k] != fresh.Floor[k] || g.Links[k] != fresh.Links[k] || gpuLinks[k] != g.Links[k]) bad++;
+                        if (i == 64 && (g.Flags[k] & WaterColumns.FlagValid) != 0 && ((g.Links[k] >> 8) & 255u) != 255u) intoWall++;   // -x
+                    }
+            Assert.AreEqual(0, wallBad, "tile 0's columns are invalid on the CPU and the GPU");
+            Assert.AreEqual(0, intoWall, "no link from tile 1 into tile 0");
+            Assert.AreEqual(0, bad, "tile 1 equals a fresh build with tile 0 walled off");
+        }
+
+        // The single-failure case: one tile throws once and nothing else fails. BuildAllNow must wait for its retry.
+        [Test, Category("GPU")]
+        public void MirrorFailure_SingleRetry_BuildAllNowWaits()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 128f, new Vector3(64f, 0f, 64f), 6f, build: false);
+            Assert.IsNotNull(w.MirrorForTests, "CSLink / CSPackMirror");
+            int hits = 0;
+            w.MirrorForTests.FailApplyForTests = tag => tag == 1 && hits++ == 0;
+            LogAssert.Expect(LogType.Error, new System.Text.RegularExpressions.Regex(@"\[WaterField\] tile 1 failed to build, retrying"));
+            w.BuildAllNow();
+            Assert.IsTrue(w.Ready, "BuildAllNow returns with the retried tile built");
+            Assert.AreEqual(0, w.FailedTiles);
+            Assert.AreEqual(2, hits, "tile 1 applied twice: the injected failure, then the retry");
+            var g = w.Grid;
+            var fresh = new WaterGrid(g.Origin, g.N, g.Cell, g.ScanTop);
+            fresh.BuildCpu(f, 0, 0, g.N - 1, g.N - 1);
+            int bad = 0;
+            for (int k = 0; k < g.Floor.Length; k++)
+                if (g.Flags[k] != fresh.Flags[k] || g.Floor[k] != fresh.Floor[k] || g.Ceil[k] != fresh.Ceil[k] || g.Links[k] != fresh.Links[k]) bad++;
+            Assert.AreEqual(0, bad, "the whole window equals a fresh build");
+        }
+
         [Test, Category("GPU")]
         public void FillBasin_FillsToLevel_AndConserves()
         {

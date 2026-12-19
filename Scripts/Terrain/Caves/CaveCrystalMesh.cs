@@ -54,7 +54,9 @@ internal static class CaveCrystalMesh
         return new Vector2((a[p] * n1y - a[i] * n0y) / det, (n0x * a[i] - n1x * a[p]) / det);
     }
 
+    // per thread (the worker bakes, and so does the main thread's re-bake after a dig): no allocation per crystal
     [System.ThreadStatic] static float[] _ap;
+    [System.ThreadStatic] static Vector3[] _lo, _hi;
 
     // Worker-safe: lists only. Positions are relative to `origin` (the site's).
     internal static void Append(in CaveCrystal c, Vector3 origin, Buffers b)
@@ -73,8 +75,8 @@ internal static class CaveCrystalMesh
         float vBase = 0f;   // buried vertices clamp to 0
         float vTop = Mathf.Clamp01((c.length - c.TipHeight) / len);
 
-        var lo = new Vector3[6];
-        var hi = new Vector3[6];
+        Vector3[] lo = _lo ?? (_lo = new Vector3[6]);
+        Vector3[] hi = _hi ?? (_hi = new Vector3[6]);
         for (int i = 0; i < 6; i++)
         {
             Vector2 q = Corner(ap, i);

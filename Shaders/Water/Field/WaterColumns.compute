@@ -4,21 +4,30 @@
 // writes when each column is its own 1 x _Count x 1 request. Includes nothing from the density HLSL.
 // Streams the column: the last four kept open-air intervals live in a small ring (the topmost four are the ones
 // that are kept), intervals thinner than _MinGap are dropped before they are counted, exactly as Extract does.
+// CSExtract writes straight into the sim's own buffers (perf Task 7): _Floor/_Ceil/_Flags at (j*_GridN + i)*4 + l,
+// _Raw[gc] (the builder's N x N raw counts) and _Manning[gc], gc = j*_GridN + i. Manning: with _GpuManning, the
+// hardness is the biome weights from the sampler's flat column cache (one cell per column, so cell == column c)
+// against _BiomeHardness, summed in biome order as BiomeDensityField.SurfaceHardness does; without it, 0.035 (the
+// CPU fills it in, WaterColumnsGpu.CpuManning).
 //
 // CSLink mirrors WaterColumns.Link over a column rect of the sim's own buffers (_Floor/_Ceil/_Flags -> _Links), bit
 // for bit: the same comparisons in the same order, `precise` so fxc does not reassociate them. CSPackMirror packs a
 // rect of the sim's column data into _Mirror for the async CPU mirror (WaterColumnsMirror): 18 uints per column,
-// floor[4], ceil[4], flags[4], links[4] (floats as asuint), manning, raw count. The sim buffers are RW so CSExtract can
-// later write them in place (perf Task 7).
+// floor[4], ceil[4], flags[4], links[4] (floats as asuint), manning, raw count.
 #pragma kernel CSExtract
 #pragma kernel CSLink
 #pragma kernel CSPackMirror
 
 StructuredBuffer<float> _Density;
-RWStructuredBuffer<float> _OutFloor;
-RWStructuredBuffer<float> _OutCeil;
-RWStructuredBuffer<uint> _OutFlags;
-RWStructuredBuffer<int> _OutRaw;
+StructuredBuffer<float> _ColumnCache;    // TerrainGpuSampler's flat column cache: cell c at c * 24 (MC_COLUMN_STRIDE_FLAT)
+StructuredBuffer<float> _BiomeHardness;  // 8: Biome.hardness per slot, 0 for a null slot
+
+RWStructuredBuffer<float> _Floor;     // (j*_GridN + i)*4 + l, the sim's buffers
+RWStructuredBuffer<float> _Ceil;
+RWStructuredBuffer<uint> _Flags;
+RWStructuredBuffer<uint> _Links;
+RWStructuredBuffer<float> _Manning;   // j*_GridN + i
+RWStructuredBuffer<int> _Raw;         // j*_GridN + i; CSPackMirror reads it only when _HasRaw
 
 uint _Count;       // density samples per column
 uint _Columns;     // columns in this tile (width * height)
@@ -26,6 +35,10 @@ uint _TileW;       // columns per row of the tile
 uint _I0, _J0;     // tile's first column in the grid
 uint _GridN;       // grid width and height in columns
 float _Iso, _YBottom, _Step, _MinGap;
+uint _GpuManning;     // 0: Manning 0.035 here, the CPU fills it in
+uint _HardnessCount;  // biomes summed (min(biomes.Length, 8))
+
+static const uint WF_COLUMN_STRIDE_FLAT = 24u, WF_COLUMN_W = 0u;   // DensityColumnCache.hlsl's MC_COLUMN_STRIDE_FLAT / MC_COLUMN_W
 
 static const uint WF_VALID = 1u, WF_DRAIN = 2u, WF_SKY = 4u;
 
@@ -76,12 +89,13 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
         cnt++;
     }
 
-    _OutRaw[c] = cnt;
+    uint gc = j * _GridN + i;
+    _Raw[gc] = cnt;
     int n = min(cnt, 4);
     [unroll]
     for (int l = 0; l < 4; l++)
     {
-        uint o = c * 4 + l;
+        uint o = gc * 4 + l;
         uint f = 0; float fo = 0.0, co = 0.0;
         if (l < n)
         {
@@ -91,18 +105,22 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
             if (ce[s] > 1e5) f |= WF_SKY;
             fo = fl[s]; co = ce[s];
         }
-        _OutFlags[o] = f; _OutFloor[o] = fo; _OutCeil[o] = co;
+        _Flags[o] = f; _Floor[o] = fo; _Ceil[o] = co;
     }
+
+    // WaterGrid.ManningFor of the column's surface hardness; precise: mul then add in biome order, as the CPU sums it
+    precise float h = 0.0;
+    if (_GpuManning != 0u)
+    {
+        uint wb = c * WF_COLUMN_STRIDE_FLAT + WF_COLUMN_W;
+        [loop]
+        for (uint k = 0; k < _HardnessCount; k++) h += _ColumnCache[wb + k] * _BiomeHardness[k];
+    }
+    _Manning[gc] = (_GpuManning != 0u && n > 0) ? (h >= 0.7 ? 0.03 : (h >= 0.3 ? 0.04 : 0.035)) : 0.035;
 }
 
 // ---------------------------------------------------------------- links and the CPU mirror
 
-RWStructuredBuffer<float> _Floor;     // (j*_GridN + i)*4 + l, the sim's buffers
-RWStructuredBuffer<float> _Ceil;
-RWStructuredBuffer<uint> _Flags;
-RWStructuredBuffer<uint> _Links;
-RWStructuredBuffer<float> _Manning;   // j*_GridN + i
-RWStructuredBuffer<int> _Raw;         // j*_GridN + i; read only when _HasRaw
 RWStructuredBuffer<uint> _Mirror;     // ((j - _RJ0)*_RW + (i - _RI0))*18
 uint _RI0, _RJ0, _RW, _RH;            // the rect, clamped to the grid by the caller
 uint _HasRaw;

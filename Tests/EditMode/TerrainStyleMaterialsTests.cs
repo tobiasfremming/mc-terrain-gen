@@ -25,7 +25,13 @@ namespace TerrainGen.Tests
         {
             foreach (var c in _caches) c.Dispose();
             _caches.Clear();
-            foreach (var o in _made) if (o != null) UnityEngine.Object.DestroyImmediate(o);
+            foreach (var o in _made)
+            {
+                if (o == null) continue;
+                if (o is GameObject go && go.TryGetComponent<MeshFilter>(out var mf) && mf.sharedMesh != null)
+                    UnityEngine.Object.DestroyImmediate(mf.sharedMesh); // the chunk's render mesh (no OnDestroy in edit mode)
+                UnityEngine.Object.DestroyImmediate(o);
+            }
             _made.Clear();
         }
 
@@ -150,6 +156,108 @@ namespace TerrainGen.Tests
             Assert.AreSame(union, mgr.StyleMaterialFor(0x01u, 5));
             Assert.AreSame(union, mgr.StyleMaterialFor(0x03u, 5));
             Assert.AreEqual(0, cache.Count, "WorldUnion creates no per-chunk material");
+        }
+
+        // ---- one union (fix round 1): an empty slot shades as Sand, so the
+        // runtime union material and the build carriers both count it.
+
+        // Canyon, an empty slot, Frost: Canyon | Sand | Frost. The old runtime
+        // union skipped the empty slot (0x0A) and was then no carrier.
+        public const uint kEmptySlotUnion = 0x0Bu;
+
+        // Shared with the offline harness, which builds the world without Unity.
+        public static void AssertUnionsAgree(BiomeDensityField w, uint runtimeUnion, IList<uint> carrierMasks)
+        {
+            uint taskOne = BiomeStyleMask.UnionMask(BiomeStyleMaskParams.From(w, null));
+            Assert.AreEqual(kEmptySlotUnion, taskOne, "BiomeStyleMask.UnionMask counts the empty slot as Sand");
+            Assert.AreEqual(taskOne, TerrainStyleMaterials.WorldUnion(w), "TerrainStyleMaterials.WorldUnion");
+            Assert.AreEqual(taskOne, runtimeUnion, "the runtime union material's styles");
+            Assert.IsTrue(carrierMasks.Contains(runtimeUnion), "the runtime union is a build carrier");
+            Assert.AreEqual(runtimeUnion, carrierMasks[carrierMasks.Count - 1], "and the carriers' largest mask");
+        }
+
+        [Test]
+        public void RuntimeUnion_EmptySlotIsSand_SameAsCarriers()
+        {
+            var w = ScriptableObject.CreateInstance<BiomeDensityField>();
+            _made.Add(w);
+            Biome B(Biome.SurfaceStyle s)
+            {
+                var b = ScriptableObject.CreateInstance<Biome>();
+                _made.Add(b);
+                b.surfaceStyle = s;
+                return b;
+            }
+            w.biomes = new[] { B(Biome.SurfaceStyle.Canyon), null, B(Biome.SurfaceStyle.Frost) };
+            w.terrainMaterial = NewSource(); // a SandTerrain world, so the carriers apply
+            AssertUnionsAgree(w, MCChunkManager.ApplyStyleKeywords(null, w), TerrainStyleVariantCarriers.ExpectedMasks(w));
+        }
+
+        // ---- the chunk carries its drawn mesh's mask (fix round 1, review minor 3).
+        // MarchingChunkStagingTests' pattern: CPU packed data, nothing renders.
+
+        static ChunkMeshJob Triangle(float x, uint mask, int version)
+        {
+            var j = new ChunkMeshJob
+            {
+                vertexCount = 3,
+                indexCount = 3,
+                packedVerts = new ChunkMeshJob.PackedVertex[3],
+                packedIndices = new[] { 0, 1, 2 },
+                bounds = new Bounds(new Vector3(x + 0.5f, 0f, 0.5f), new Vector3(1f, 0f, 1f)),
+                styleMask = mask,
+                styleParamsVersion = version,
+            };
+            var p = new[] { new Vector3(x, 0, 0), new Vector3(x, 0, 1), new Vector3(x + 1, 0, 0) };
+            for (int i = 0; i < 3; i++)
+                j.packedVerts[i] = new ChunkMeshJob.PackedVertex { position = p[i], normal = Vector3.up, color = Color.white };
+            return j;
+        }
+
+        MarchingChunk NewChunk(bool collider)
+        {
+            var go = new GameObject("StyleMaskPairingChunk", typeof(MeshFilter), typeof(MeshRenderer)) { hideFlags = HideFlags.HideAndDontSave };
+            _made.Add(go);
+            var c = go.AddComponent<MarchingChunk>();
+            c.generateCollider = collider;
+            return c;
+        }
+
+        static void AssertPair(MarchingChunk c, uint mask, int version, string what)
+        {
+            Assert.AreEqual(mask, c.StyleMask, what + ": mask");
+            Assert.AreEqual(version, c.StyleMaskVersion, what + ": version");
+        }
+
+        [Test]
+        public void ChunkStyleMask_TravelsWithItsMesh()
+        {
+            var c = NewChunk(collider: false);
+            AssertPair(c, 0u, -1, "fresh");
+            Assert.IsTrue(c.ApplyBuild(Triangle(0f, 0x01u, 4)));
+            AssertPair(c, 0x01u, 4, "applied");
+
+            Assert.IsTrue(c.StageBuild(Triangle(5f, 0x03u, 5)));
+            AssertPair(c, 0x01u, 4, "staging leaves the drawn mesh's mask");
+            Assert.IsTrue(c.CommitStaged());
+            AssertPair(c, 0x03u, 5, "the commit moves the staged mask with the mesh");
+
+            Assert.IsTrue(c.StageBuild(Triangle(9f, 0x10u, 6)));
+            c.DropStaged();
+            Assert.IsFalse(c.CommitStaged());
+            AssertPair(c, 0x03u, 5, "a dropped stage leaves nothing behind");
+
+            var nan = Triangle(0f, 0x20u, 7);
+            nan.bounds = new Bounds(new Vector3(float.NaN, 0f, 0f), Vector3.one);
+            Assert.IsFalse(c.StageBuild(nan));
+            Assert.IsFalse(c.ApplyBuild(nan));
+            AssertPair(c, 0x03u, 5, "a rejected build changes neither mesh nor mask");
+
+            var lod0 = NewChunk(collider: true);
+            var j = Triangle(0f, 0x30u, 8);
+            j.refreshCollider = false; // keep PhysX out of it
+            Assert.IsTrue(lod0.ApplyBuild(j));
+            AssertPair(lod0, 0x30u, 8, "the in-place (collider) path");
         }
 
         // ---- pure (no Unity objects; also run by the offline harness)

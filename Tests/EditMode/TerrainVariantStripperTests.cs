@@ -116,5 +116,31 @@ namespace TerrainGen.Tests
                         n + " has no multi_compile pragma declaring " + k);
             }
         }
+
+        // Per-chunk biome materials Task 5. MC_STYLE_* are local keywords: StyleMaskOf reads them by shader.
+        [Test]
+        public void Policy_StyleMaskOf_ReadsLocalKeywords()
+        {
+            var sh = Shader.Find("MarchingCubes/Sand Terrain");
+            Assert.IsNotNull(sh);
+            var set = new UnityEngine.Rendering.ShaderKeywordSet();
+            set.Enable(new UnityEngine.Rendering.ShaderKeyword(sh, "MC_STYLE_SAND"));
+            set.Enable(new UnityEngine.Rendering.ShaderKeyword(sh, "MC_STYLE_FROST"));
+            Assert.AreEqual(0x09u, TerrainVariantPolicy.StyleMaskOf(sh, set));
+        }
+
+        [Test]
+        public void BuildGuard_ListsMissingMasks()
+        {
+            var missing = TerrainVariantPolicy.MissingMasks(new uint[] { 1, 2, 3, 0x7B }, new List<uint> { 1, 0x7B });
+            CollectionAssert.AreEqual(new uint[] { 2, 3 }, missing);
+        }
+
+        // Step 3a is the user's call: the default must stay off until they say yes.
+        [Test]
+        public void Policy_KeywordlessForward_KeptUnlessAllowed()
+        {
+            Assert.IsFalse(TerrainVariantPolicy.StripKeywordlessForward);
+        }
     }
 }

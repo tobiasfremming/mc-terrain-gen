@@ -118,10 +118,23 @@ public sealed class WaterColumnsMirror : IDisposable
         return b;
     }
 
+    // Tests: a request whose tag this returns true for throws while it is applied (WaterFieldTests.MirrorFailure_*).
+    internal Func<int, bool> FailApplyForTests;
+
     // Applies the oldest request if its readback is done; false (nothing applied) otherwise or when none is pending.
+    // An exception while applying is logged; the request is still consumed (use the overload to handle it).
     public bool TryApplyNext(WaterGrid g, out int tag)
     {
-        tag = -1;
+        bool any = TryApplyNext(g, out tag, out Exception e);
+        if (e != null) Debug.LogException(e);
+        return any;
+    }
+
+    // As above; error: the exception applying the request threw (the request is consumed, its tag returned, the CPU
+    // grid may hold part of it), else null.
+    public bool TryApplyNext(WaterGrid g, out int tag, out Exception error)
+    {
+        tag = -1; error = null;
         if (_fifo.Count == 0) return false;
         var h = _fifo.Peek();
         if (h.buf != null && !h.rb.done)
@@ -130,22 +143,31 @@ public sealed class WaterColumnsMirror : IDisposable
             if (!h.rb.done) return false;
         }
         _fifo.Dequeue();
-        Apply(g, h);
         tag = h.tag;
+        error = TryApply(g, h);
         return true;
     }
 
-    // Waits for and applies every pending request, in order; their tags go to `tags` (may be null).
-    public void ApplyAllNow(WaterGrid g, List<int> tags)
+    // Waits for and applies every pending request, in order; their tags go to `tags` (may be null). A request that
+    // throws is still consumed and its tag still listed; the exception goes to onError (tag, exception), else the log.
+    public void ApplyAllNow(WaterGrid g, List<int> tags, Action<int, Exception> onError = null)
     {
         while (_fifo.Count > 0)
         {
             var h = _fifo.Peek();
             if (h.buf != null && !h.rb.done) h.rb.WaitForCompletion();
             _fifo.Dequeue();
-            Apply(g, h);
+            var e = TryApply(g, h);
             tags?.Add(h.tag);
+            if (e == null) continue;
+            if (onError != null) onError(h.tag, e); else Debug.LogException(e);
         }
+    }
+
+    Exception TryApply(WaterGrid g, Req h)
+    {
+        try { Apply(g, h); return null; }
+        catch (Exception e) { return e; }
     }
 
     void Apply(WaterGrid g, Req h)
@@ -155,6 +177,8 @@ public sealed class WaterColumnsMirror : IDisposable
         int count = r.width * r.height * Stride;
         try
         {
+            if (FailApplyForTests != null && FailApplyForTests(h.tag))
+                throw new InvalidOperationException($"[WaterColumnsMirror] injected apply failure, tag {h.tag}");
             if (h.rb.hasError)
             {
                 // the readback failed: the staging buffer still holds the packed data, copy it the slow way

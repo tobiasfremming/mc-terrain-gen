@@ -95,8 +95,11 @@ Shader "MarchingCubes/Cave Crystal"
             Varyings Vert(Attributes v)
             {
                 Varyings o = (Varyings)0;
-                o.positionWS = TransformObjectToWorld(v.positionOS.xyz);
-                o.positionCS = TransformWorldToHClip(o.positionWS);
+                // precise: the same clip position bit for bit in every pass (depth priming, Tools~/ShaderParity)
+                precise float3 pws = TransformObjectToWorld(v.positionOS.xyz);
+                precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionWS = pws;
+                o.positionCS = pcs;
                 o.normalWS = TransformObjectToWorldNormal(v.normalOS);
                 o.uv = v.uv;
                 o.fogFactor = ComputeFogFactor(o.positionCS.z);
@@ -164,9 +167,9 @@ Shader "MarchingCubes/Cave Crystal"
             Varyings ShadowVert(Attributes v)
             {
                 Varyings o;
-                float3 positionWS = TransformObjectToWorld(v.positionOS.xyz);
+                precise float3 positionWS = TransformObjectToWorld(v.positionOS.xyz);
                 float3 normalWS = TransformObjectToWorldNormal(v.normalOS);
-                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(positionWS, normalWS, _LightDirection));
+                precise float4 positionCS = TransformWorldToHClip(ApplyShadowBias(positionWS, normalWS, _LightDirection));
                 #if UNITY_REVERSED_Z
                     positionCS.z = min(positionCS.z, UNITY_NEAR_CLIP_VALUE);
                 #else
@@ -199,7 +202,9 @@ Shader "MarchingCubes/Cave Crystal"
             Varyings DepthVert(Attributes v)
             {
                 Varyings o;
-                o.positionCS = TransformObjectToHClip(v.positionOS.xyz);
+                precise float3 pws = TransformObjectToWorld(v.positionOS.xyz);
+                precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 return o;
             }
 
@@ -228,7 +233,9 @@ Shader "MarchingCubes/Cave Crystal"
             Varyings DepthNormalsVert(Attributes v)
             {
                 Varyings o;
-                o.positionCS = TransformObjectToHClip(v.positionOS.xyz);
+                precise float3 pws = TransformObjectToWorld(v.positionOS.xyz);
+                precise float4 pcs = TransformWorldToHClip(pws);
+                o.positionCS = pcs;
                 o.normalWS = TransformObjectToWorldNormal(v.normalOS);
                 return o;
             }

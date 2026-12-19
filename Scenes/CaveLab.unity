@@ -725,6 +725,7 @@ MonoBehaviour:
   headlampIntensity: 8
   caveLake: {fileID: 11400000, guid: 94a89e80c1cf4464fac2b1e3fd05a93f, type: 2}
   dripstoneMaterial: {fileID: 2100000, guid: ba07aa1f36c604e42b346ab48a1220ea, type: 2}
+  crystalMaterial: {fileID: 2100000, guid: 5d2b9e74f1a84c60a3e7b8c09d146f2a, type: 2}
   useWaterField: 1
   waterFieldSim: {fileID: 7200000, guid: 8b38f859afa8f944aa9f9302b4090316, type: 3}
   waterFieldColumns: {fileID: 7200000, guid: 1a993dec86f3605469bcef87a099cac7, type: 3}

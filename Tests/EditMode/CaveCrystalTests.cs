@@ -1224,8 +1224,9 @@ namespace TerrainGen.Tests
         // ---- Task 6: CaveLab F2 ----
 
         // The lab lists the crystal caves (the lab world's pCrystal gives a few within its 1500 m), nearest first, and
-        // F2's own teleport path (FindStandPoint, MakeStandable, IsStandable) lands in the first one: in air, inside the
-        // chamber, not in a pool. A search with none in range falls back to the single nearest within CrystalSearchRadius.
+        // F2's own teleport path (CaveCrystalStand.Find against the node's crystals, final review I1) lands in the first
+        // one: in air, inside the chamber, not in a pool, looking along the chamber. A search with none in range falls
+        // back to the single nearest within CrystalSearchRadius.
         [Test]
         public void Lab_FindsACrystalSite()
         {
@@ -1242,10 +1243,14 @@ namespace TerrainGen.Tests
             }
             var n = lists[0].node;
             Assert.IsFalse(n.lake, "a crystal cave has no pool");
-            Assert.IsTrue(CaveLab.FindStandPoint(world, n, out Vector3 p), "FindStandPoint found no spot");
-            Assert.IsTrue(CaveLab.MakeStandable(world, ref p), "MakeStandable failed");
+            var crystals = new List<CaveCrystal>();
+            CaveCrystalPlacer.Place(world, net, n, crystals);
+            Assert.IsTrue(CaveCrystalStand.Find(world, net, n, crystals, out Vector3 p, out Vector3 look), "CaveCrystalStand found no spot");
             Assert.IsTrue(CaveLab.IsStandable(world, p), "landing point is not standable (air at feet, middle, head)");
-            Assert.Less(new Vector2(p.x - n.pos.x, p.z - n.pos.z).magnitude, CaveNetwork.CrystalRadii.x * 1.1f, "landing outside the chamber (plan)");
+            Assert.AreEqual(CaveLab.StandClearance, CaveCrystalStand.StandClearance, "the crystal stand's clearance is the lab's");
+            Vector3 c = net.Unwarped(n.pos, 1f);
+            Assert.Less(new Vector2(p.x - c.x, p.z - c.z).magnitude, CaveNetwork.CrystalRadii.x * 1.1f, "landing outside the chamber (plan)");
+            Assert.Greater(new Vector2(look.x - p.x, look.z - p.z).magnitude, 1f, "no look direction");
             Assert.Greater(p.y, n.floorAlt, "landing below the chamber floor");
             Assert.Less(p.y, n.floorAlt + 9.1f, "landing above the chamber ceiling");
 
@@ -1288,6 +1293,58 @@ namespace TerrainGen.Tests
                 if (++site == 3) break;
             }
             Assert.Greater(site, 0, "no crystal node within 30 cells");
+        }
+
+        // ---- Final review I1: the F2 / F5 stand is clear of the crystals ----
+
+        // CaveCrystalStand.Find in every crystal chamber of the shipped lab (pCrystal as the asset, within 1500 m) and
+        // in the first 30 buried chambers with pCrystal 1: no crystal's capsule (CaveCrystals.CapsuleRadius round
+        // Base -> Apex, its ends as round caps: a superset of the collider) comes within 0.5 m (the controller's 0.45,
+        // plus 5 cm) of the controller as it lands (centre at the stand, height 2) or once it has dropped to the floor
+        // under it (marched here, independently of the stand). Before the fix: 1 of 4 and 10 / 15 of 30.
+        [Test]
+        public void Lab_CrystalStand_ClearOfCrystals()
+        {
+            var chambers = new List<(BiomeDensityField w, CaveNetwork net, CaveNode n)>();
+            var shipped = LabWorld();
+            var shippedNet = shipped.caves.Network(CaveFrame.Flat, shipped);
+            var near = new List<CaveNode>();
+            shippedNet.CrystalCavernsNear(Vector2.zero, 1500f, near);
+            Assert.Greater(near.Count, 0, "no crystal cave within the lab's 1500 m");
+            foreach (var n in near) chambers.Add((shipped, shippedNet, n));
+            var all = LabWorldCopy(1f, out var allNet);
+            int buried = 0;
+            foreach (var n in CaveOpeningTests.Nodes(allNet, 10))
+            {
+                if (!n.crystal || all.SampleUncarved(n.pos + Vector3.up * 30f, 0f) <= 0f) continue;
+                chambers.Add((all, allNet, n));
+                if (++buried == 30) break;
+            }
+            Assert.AreEqual(30, buried, "fewer than 30 buried crystal caves within 10 cells");
+            int centre = 0;
+            foreach (var (w, net, n) in chambers)
+            {
+                var list = new List<CaveCrystal>();
+                CaveCrystalPlacer.Place(w, net, n, list);
+                Assert.IsTrue(CaveCrystalStand.Find(w, net, n, list, out Vector3 p, out Vector3 look), $"{n.cell}: no stand clear of the crystals");
+                Assert.IsTrue(CaveCrystalStand.IsStandable(w, p), $"{n.cell}: the stand is not standable");
+                Vector3 c = net.Unwarped(n.pos, 1f);
+                float off = new Vector2(p.x - c.x, p.z - c.z).magnitude;
+                Assert.Less(off, CaveNetwork.CrystalRadii.z, $"{n.cell}: the stand is {off:F1} m off the chamber's centre");
+                if (off < 1e-3f) centre++;
+                Assert.Greater(new Vector2(look.x - p.x, look.z - p.z).magnitude, 1f, $"{n.cell}: no look direction");
+                float fy = p.y - ToRock(q => w.Sample(q), p, Vector3.down, 20f, 0.05f);
+                Vector3 floorCentre = new Vector3(p.x, fy + 1f, p.z);
+                foreach (var cr in list)
+                {
+                    float r = CaveCrystals.CapsuleRadius(cr) + 0.5f;
+                    Assert.GreaterOrEqual(CaveCrystalPlacer.SegmentDistance(cr.Base, cr.Apex, p - Vector3.up * 0.5f, p + Vector3.up * 0.5f), r,
+                        $"{n.cell}: a {cr.length:F1} m crystal overlaps the controller where it lands ({p})");
+                    Assert.GreaterOrEqual(CaveCrystalPlacer.SegmentDistance(cr.Base, cr.Apex, floorCentre - Vector3.up * 0.5f, floorCentre + Vector3.up * 0.5f), r,
+                        $"{n.cell}: a {cr.length:F1} m crystal overlaps the controller on the floor ({floorCentre})");
+                }
+            }
+            Debug.Log($"[CaveCrystalTests] crystal stands: {chambers.Count} chambers ({near.Count} in the lab), {centre} at the centre, the rest on a lane or ring, none in a crystal");
         }
     }
 }

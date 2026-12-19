@@ -50,6 +50,14 @@ public class TerrainGpuSampler : IDisposable
     public bool ColumnCacheAvailable => _kColumns >= 0 && _kColumnMask >= 0 && _kClearMask >= 0;
     uint _lastCachedCells; // cells the last cached dispatch filled (0: the cache did not run)
 
+    // The column cache as the last dispatch left it, when that dispatch
+    // filled it on a flat world (one cell per (x, z) column of each request,
+    // in request order, MC_COLUMN_STRIDE_FLAT floats each, the biome weights
+    // at MC_COLUMN_W); else null (cache off or unavailable, a planet). The
+    // water tile build reads its Manning weights from it
+    // (WaterColumnsGpuBuilder), before the next dispatch overwrites it.
+    public ComputeBuffer LastFlatColumnCache => _lastCachedCells > 0 && !_isPlanet ? _columnCache : null;
+
     // Diagnostics / tests: how many heights the last dispatch's column cache
     // held (set mask bits over its cells). Blocking readback.
     public int CountCachedHeights()

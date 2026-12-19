@@ -112,6 +112,13 @@ public class CaveCrystals : MonoBehaviour
         count = s.crystals.Count;
         return true;
     }
+    // The crystals of the built site at node cell `cell` (dug ones removed), appended to `into`; false until it is built.
+    internal bool TryGetSiteCrystals(Vector3Int cell, List<CaveCrystal> into)
+    {
+        if (!_sites.TryGetValue(cell, out var s) || !s.ready) return false;
+        into.AddRange(s.crystals);
+        return true;
+    }
     public int ColliderCount { get { int n = 0; foreach (var s in _sites.Values) n += s.caps.Count; return n; } }
     public int TriangleCount { get { int n = 0; foreach (var s in _sites.Values) if (s.ready) n += s.triangles; return n; } }
 

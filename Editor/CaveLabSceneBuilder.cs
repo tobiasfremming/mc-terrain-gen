@@ -54,6 +54,7 @@ public static class CaveLabSceneBuilder
         lab.caves = caves;
         WaterAssetBuilder.EnsurePresets(out _, out lab.caveLake);   // Task 7C: the cavern lakes' water
         lab.dripstoneMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/TerrainGen/Config/Rocks/Rock.mat");   // Task 7D
+        lab.crystalMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/TerrainGen/Config/CaveCrystal.mat");   // the crystal cave's tuned quartz
         // the water field (unified water sim, Phase 1): on by default, the old water stays one toggle away
         lab.useWaterField = true;
         lab.waterFieldSim = AssetDatabase.LoadAssetAtPath<ComputeShader>(WaterFieldDebugRenderer.SimPath);

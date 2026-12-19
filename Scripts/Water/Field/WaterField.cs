@@ -12,11 +12,13 @@ using UnityEngine.Rendering;
 //
 // Building. Begin(centre) sets the vertical scan band from the window's surface height range (a coarse surface scan)
 // and the cave band, then builds tiles nearest-first: at most one GPU tile per frame on the main thread (unedited
-// tiles, WaterColumnsGpu), and BuildCpu on a dedicated worker thread for the rest (edited tiles, or no GPU world).
+// tiles, WaterColumnsGpuBuilder: density, extraction, Manning and links stay on the GPU, nothing is read back), and
+// BuildCpu on a dedicated worker thread for the rest (edited tiles, or no GPU world).
 // A tile that is not built yet is all-invalid columns, i.e. a wall; it wakes when it arrives. BuildAllNow finishes
 // every pending tile synchronously (tests, loading screens). With columnsShader's CSLink, links are computed only on
-// the GPU (WaterColumnsMirror): a built tile's columns are uploaded, linked on the GPU (tile + 1 ring), and the tile is
-// in flight until the ordered async copy of its links lands in the CPU grid; then it counts as built and wakes.
+// the GPU (WaterColumnsMirror): a CPU-built tile's columns are uploaded, a GPU tile's are extracted in place; either is
+// linked on the GPU (tile + 1 ring) and in flight until the ordered async copy lands in the CPU grid (the links, and a
+// GPU tile's own columns); then it counts as built and wakes.
 // Without the kernels, the tile is linked on the CPU and uploaded at once (WaterColumns.Link, the tests' oracle).
 //
 // Sleeping. Once per second of water time, CSTileActivity measures each awake tile (max |delta depth|, summed
@@ -122,6 +124,13 @@ public sealed class WaterField : MonoBehaviour
     public int StepsLastFrame { get; private set; }
     public double SimTime => _waterClock;
     public int PendingTiles => _pendingTiles;
+    // Tiles whose build failed twice (walls; they do not hold Ready).
+    public int FailedTiles { get; private set; }
+    // Tests: the window's mirror (inject apply failures); null without the kernels.
+    internal WaterColumnsMirror MirrorForTests => _mirror;
+    // Tiles of this window built on the GPU (WaterColumnsGpuBuilder), and the main-thread ms of the last one.
+    public int GpuTiles { get; private set; }
+    public float LastGpuTileMs => _builder != null ? _builder.LastDispatchMs : 0f;
     public Vector3 Centre => _centre;
     public int SpringCount { get { int n = 0; foreach (var sp in _springs) if (sp != null) n++; return n; } }
 
@@ -131,7 +140,11 @@ public sealed class WaterField : MonoBehaviour
     WaterFieldSim _sim;
     WaterFieldWetness _wetness;
     WaterColumnsMirror _mirror;            // null: the kernels are missing, links on the CPU
+    WaterColumnsGpuBuilder _builder;       // null: no GPU tiles (no GPU world, or no mirror)
     readonly List<int> _mirrorTags = new List<int>();
+    readonly HashSet<int> _mirrorFailed = new HashSet<int>();
+    Exception _mirrorError;
+    Action<int, Exception> _onMirrorError;
     float _wetAcc;
     CommandBuffer _cb;
     DensityField _field;
@@ -140,8 +153,11 @@ public sealed class WaterField : MonoBehaviour
     Vector3 _centre;
     int _tiles;
 
-    enum TileState : byte { Unbuilt, InFlight, Built }
+    // Failed: the tile's build or landing threw twice; it stays a wall and no longer holds Ready (TileFailed).
+    enum TileState : byte { Unbuilt, InFlight, Built, Failed }
     TileState[] _state;
+    byte[] _failures;     // build/landing failures per tile (one retry, then Failed)
+    bool[] _cpuManning;   // a GPU tile in flight whose Manning the CPU fills in when it lands (FinishTile)
     bool[] _isAwake;
     readonly List<int> _awake = new List<int>();
     sealed class AwakeCmp : IComparer<int>
@@ -253,9 +269,15 @@ public sealed class WaterField : MonoBehaviour
             _mirror = new WaterColumnsMirror(columnsShader);
             if (!_mirror.Available) { _mirror.Dispose(); _mirror = null; }
         }
+        if (_sampler != null && _mirror != null)
+        {
+            _builder = new WaterColumnsGpuBuilder(columnsShader, _sim, _mirror);
+            if (!_builder.Available) { _builder.Dispose(); _builder = null; }
+        }
+        GpuTiles = 0; FailedTiles = 0;
         _tiles = _sim.Tiles;
         int T = _sim.TileCount;
-        _state = new TileState[T]; _isAwake = new bool[T]; _quiet = new float[T]; _border = new uint[T];
+        _state = new TileState[T]; _failures = new byte[T]; _cpuManning = new bool[T]; _isAwake = new bool[T]; _quiet = new float[T]; _border = new uint[T];
         _framesStepped = new int[T]; _ids = new uint[T]; _scale = new float[T];
         _owed = new int[T]; _waterTime = new double[T]; _gainRate = new float[T];
         _bAwake = new ComputeBuffer(T, 4); _bReset = new ComputeBuffer(T, 4);
@@ -270,7 +292,7 @@ public sealed class WaterField : MonoBehaviour
         order.Sort((a, b) => TileDist2(a, centre).CompareTo(TileDist2(b, centre)));
         foreach (int t in order)
         {
-            if (_sampler != null && !WaterColumnsGpu.ColumnsEdited(_mods, _grid, t % _tiles, t / _tiles)) _gpuQueue.Add(t);
+            if (_builder != null && !WaterColumnsGpu.ColumnsEdited(_mods, _grid, t % _tiles, t / _tiles)) _gpuQueue.Add(t);
             else _cpuTodo.Enqueue(t);
         }
         EnsureCpuWorker();
@@ -293,6 +315,7 @@ public sealed class WaterField : MonoBehaviour
         _gpuQueue.Clear(); _awake.Clear(); _woke.Clear(); _springs.Clear();
         _wetness?.Dispose(); _wetness = null; _wetAcc = 0f;
         _mirror?.Dispose(); _mirror = null; _mirrorTags.Clear();
+        _builder?.Dispose(); _builder = null;
         _sim?.Dispose(); _sim = null;
         _sampler?.Dispose(); _sampler = null;
         _bAwake?.Release(); _bReset?.Release(); _bGather?.Release();
@@ -395,17 +418,94 @@ public sealed class WaterField : MonoBehaviour
         {
             int t = _gpuQueue[0];
             _gpuQueue.RemoveAt(0);
-            if (WaterColumnsGpu.BuildTile(_sampler, columnsShader, _grid, t % _tiles, t / _tiles, _field)) Integrate(t, false);
+            if (_state[t] != TileState.Unbuilt) continue;
+            if (_builder != null && _builder.Dispatch(_sampler, _grid, t % _tiles, t / _tiles, _field, out bool cpuManning))
+            {
+                // the columns are in the sim's buffers already; the tile lands with its mirror request (FinishTile)
+                _cpuManning[t] = cpuManning;
+                _state[t] = TileState.InFlight;
+                GpuTiles++;
+            }
             else { _cpuTodo.Enqueue(t); EnsureCpuWorker(); }
         }
-        while (_cpuDone.TryDequeue(out int d)) Integrate(d, true);
+        while (_cpuDone.TryDequeue(out int d)) IntegrateSafe(d);
         if (_mirror != null)
         {
             bool any = false;
-            while (_mirror.TryApplyNext(_grid, out int t)) { any = true; if (t >= 0) FinishTile(t); }
+            while (_mirror.TryApplyNext(_grid, out int t, out Exception e))
+            {
+                any = true;
+                if (t < 0) { if (e != null) Debug.LogError("[WaterField] mirror copy failed: " + e); continue; }
+                if (e != null) TileFailed(t, e); else LandTile(t);
+            }
             if (any) _sim.MarkRainDirty();
         }
         EnsureCpuWorker();
+    }
+
+    void IntegrateSafe(int t)
+    {
+        try { Integrate(t, true); }
+        catch (Exception e) { TileFailed(t, e); }
+    }
+
+    void LandTile(int t)
+    {
+        try { FinishTile(t); }
+        catch (Exception e) { TileFailed(t, e); }
+    }
+
+    // A tile whose build, mirror copy or landing threw. Not yet built (a throw after Built changes nothing): the first
+    // time it is logged and built again on the CPU worker; the second time it is logged and marked Failed, so it stays a
+    // wall but no longer holds Ready (nor, through Ready, the terrain edits).
+    void TileFailed(int t, Exception e)
+    {
+        if (_state[t] == TileState.Built || _state[t] == TileState.Failed) { Debug.LogError($"[WaterField] tile {t}: {e}"); return; }
+        _cpuManning[t] = false;
+        if (++_failures[t] < 2)
+        {
+            Debug.LogError($"[WaterField] tile {t} failed to build, retrying on the CPU: {e}");
+            _state[t] = TileState.Unbuilt;
+            _gpuQueue.Remove(t);
+            _cpuTodo.Enqueue(t);
+            EnsureCpuWorker();
+            return;
+        }
+        Debug.LogError($"[WaterField] tile {t} failed to build twice; it stays a wall: {e}");
+        _state[t] = TileState.Failed;
+        _pendingTiles--;
+        FailedTiles++;
+        MakeWall(t);
+    }
+
+    // A Failed tile's columns become invalid on the CPU and the GPU, and the tile + 1 ring is relinked, so no neighbour
+    // keeps a link (and a flux) into cells that are never stepped. With the mirror, the relink is copied back in order.
+    void MakeWall(int t)
+    {
+        int s = WaterColumnsGpu.TileSize, i0 = (t % _tiles) * s, j0 = (t / _tiles) * s, L = WaterColumns.Layers, n = _grid.N;
+        for (int j = j0; j < j0 + s; j++)
+            for (int i = i0; i < i0 + s; i++)
+            {
+                int gc = j * n + i;
+                for (int l = 0; l < L; l++) { int k = gc * L + l; _grid.Floor[k] = 0f; _grid.Ceil[k] = 0f; _grid.Flags[k] = 0u; _grid.Links[k] = 0xffffffffu; }
+                _grid.Manning[gc] = 0f; _grid.RawCounts[gc] = 0;
+            }
+        try
+        {
+            var grown = new RectInt(i0 - 1, j0 - 1, s + 2, s + 2);
+            if (_mirror != null)
+            {
+                _sim.Upload(i0, j0, i0 + s - 1, j0 + s - 1, links: false);
+                _mirror.Link(_sim, grown);
+                _mirror.Request(_sim, null, grown, default, -1);
+            }
+            else
+            {
+                WaterColumns.Link(_grid, i0 - 1, j0 - 1, i0 + s, j0 + s);
+                _sim.Upload(i0 - 1, j0 - 1, i0 + s, j0 + s);
+            }
+        }
+        catch (Exception x) { Debug.LogError($"[WaterField] tile {t}: could not wall it off: {x}"); }
     }
 
     // Waits for every pending mirror copy, in order, and finishes the tiles they belong to.
@@ -413,9 +513,18 @@ public sealed class WaterField : MonoBehaviour
     {
         if (_mirror == null || _mirror.Pending == 0) return;
         _mirrorTags.Clear();
-        _mirror.ApplyAllNow(_grid, _mirrorTags);
-        foreach (int t in _mirrorTags) if (t >= 0) FinishTile(t);
-        _mirrorTags.Clear();
+        _mirrorFailed.Clear();
+        _mirror.ApplyAllNow(_grid, _mirrorTags, _onMirrorError ??= (t, e) =>
+        {
+            if (t >= 0) _mirrorFailed.Add(t); else Debug.LogError("[WaterField] mirror copy failed: " + e);
+            _mirrorError = e;
+        });
+        foreach (int t in _mirrorTags)
+        {
+            if (t < 0) continue;
+            if (_mirrorFailed.Contains(t)) TileFailed(t, _mirrorError); else LandTile(t);
+        }
+        _mirrorTags.Clear(); _mirrorFailed.Clear(); _mirrorError = null;
         _sim.MarkRainDirty();
     }
 
@@ -424,9 +533,16 @@ public sealed class WaterField : MonoBehaviour
     {
         if (_sim == null) return;
         PumpBuilds(int.MaxValue);
-        if (_cpuThread != null) { _cpuThread.Join(); _cpuThread = null; }
-        while (_cpuDone.TryDequeue(out int d)) Integrate(d, true);
-        ApplyMirrorNow();
+        for (;;)   // a failed tile is queued again once (TileFailed), so this ends
+        {
+            if (_cpuThread != null) { _cpuThread.Join(); _cpuThread = null; }
+            while (_cpuDone.TryDequeue(out int d)) IntegrateSafe(d);
+            ApplyMirrorNow();
+            // a retry re-queued above may already be on a new worker (_cpuThread set again); a wall's relink is pending
+            if (_cpuThread == null && _cpuTodo.IsEmpty && _cpuDone.IsEmpty && _gpuQueue.Count == 0
+                && (_mirror == null || _mirror.Pending == 0)) break;
+            PumpBuilds(int.MaxValue);
+        }
         PumpEdits(true);
     }
 
@@ -448,13 +564,21 @@ public sealed class WaterField : MonoBehaviour
         }
         if (relink) WaterColumns.Link(_grid, i0 - 1, j0 - 1, i0 + s, j0 + s);
         _sim.Upload(i0 - 1, j0 - 1, i0 + s, j0 + s);
-        FinishTile(t);
+        LandTile(t);
     }
 
     // The tile's data is on the GPU and in the CPU grid: it counts as built, its springs resolve, it and its neighbours wake.
+    // A GPU tile that could not weigh its biomes on the GPU gets its Manning from the CPU field here, and uploads it.
     void FinishTile(int t)
     {
         if (_state[t] == TileState.Built) return;
+        if (_cpuManning[t])
+        {
+            _cpuManning[t] = false;
+            int s = WaterColumnsGpu.TileSize, i0 = (t % _tiles) * s, j0 = (t / _tiles) * s;
+            WaterColumnsGpu.CpuManning(_grid, _field, new RectInt(i0, j0, s, s));
+            _sim.Upload(i0, j0, i0 + s - 1, j0 + s - 1, links: false);
+        }
         _state[t] = TileState.Built;
         _pendingTiles--;
         ResolvePendingSprings(t);

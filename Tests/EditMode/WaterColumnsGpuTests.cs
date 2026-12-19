@@ -6,8 +6,8 @@ using UnityEngine;
 
 namespace TerrainGen.Tests
 {
-    // Task 2 of the water field: WaterColumnsGpu.BuildTile (GPU extraction from the terrain's GPU density sampler)
-    // against WaterGrid.BuildCpu on the same tile. Same world and caves setup as CaveGpuParityTests.
+    // The water field's GPU column build: WaterColumnsGpuBuilder (GPU extraction from the terrain's GPU density sampler
+    // straight into the sim) against WaterGrid.BuildCpu, the GPU links and the ordered async mirror (WaterColumnsMirror).
     public class WaterColumnsGpuTests
     {
         const string kWorldPath = "Assets/TerrainGen/Config/BiomeWorld.asset";
@@ -16,18 +16,20 @@ namespace TerrainGen.Tests
         const string kSimPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldSim.compute";
 
         readonly List<Object> _made = new List<Object>();
+        readonly List<WaterField> _hosts = new List<WaterField>();
 
         [TearDown]
         public void Cleanup()
         {
+            foreach (var h in _hosts) if (h != null) h.End();
+            _hosts.Clear();
             foreach (var o in _made) if (o != null) Object.DestroyImmediate(o);
             _made.Clear();
         }
 
-        [Test, Category("GPU")]
-        public void GpuColumns_MatchCpu_CaveSite()
+        // BiomeWorld with default caves, and the base of the first skylight of the default seed (the cave site).
+        BiomeDensityField CaveSiteWorld(out Vector3 basePt)
         {
-            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
             var asset = AssetDatabase.LoadAssetAtPath<BiomeDensityField>(kWorldPath);
             Assert.IsNotNull(asset, kWorldPath);
             var world = Object.Instantiate(asset);
@@ -36,42 +38,148 @@ namespace TerrainGen.Tests
             _made.Add(s);
             world.caves = s;
             var net = s.Network(CaveFrame.Flat, world);
-
-            // the first skylight of the default seed
             var sites = new List<CaveSite>[5];
             for (int k = 0; k < 5; k++) sites[k] = new List<CaveSite>();
             CaveLab.FindSites(s, net, Vector2.zero, 1500f, sites);
             var skylights = sites[(int)CaveSiteKind.Skylight];
             Assert.Greater(skylights.Count, 0, "no skylight within 1500 m");
-            CaveSite site = skylights[0];
-            Assert.IsTrue(net.TrySkylight(site.node, out Vector3 basePt, out _, out float top), "skylight geometry");
+            Assert.IsTrue(net.TrySkylight(skylights[0].node, out basePt, out _, out _), "skylight geometry");
+            return world;
+        }
+
+        // A WaterField on `world` with the GPU tile build (densityShader + columnsShader), not begun.
+        WaterField GpuHost(DensityField world, float window, Vector3 centre)
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            var go = new GameObject("WaterColumnsGpuTest");
+            _made.Add(go);
+            var viewer = new GameObject("viewer");
+            _made.Add(viewer);
+            viewer.transform.position = centre;
+            var w = go.AddComponent<WaterField>();
+            _hosts.Add(w);
+            w.simShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(kSimPath);
+            w.columnsShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(kExtractPath);
+            w.densityShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(kComputePath);
+            Assert.IsNotNull(w.simShader, kSimPath);
+            Assert.IsNotNull(w.columnsShader, kExtractPath);
+            Assert.IsNotNull(w.densityShader, kComputePath);
+            w.field = world;
+            w.viewer = viewer.transform;
+            w.windowSize = window;
+            return w;
+        }
+
+        // Perf Task 7: a 512 m BiomeWorld window (64 tiles) at the cave site with the GPU tile build. Begin + BuildAllNow,
+        // then a progressive build through Tick (one GPU tile per frame) with a Stopwatch around every Tick: the worst
+        // single-frame main-thread ms is the hitch a player feels while the window builds. Uses only WaterField's public
+        // API, so it runs on the code before and after the change. Run on demand.
+        [Test, Explicit, Category("GPU")]
+        public void Perf_GpuWindow_Ms()
+        {
+            var world = CaveSiteWorld(out Vector3 basePt);
+            var w = GpuHost(world, 512f, basePt);
+            var sw = Stopwatch.StartNew();
+            w.Begin(basePt);
+            w.BuildAllNow();
+            double allNow = sw.Elapsed.TotalMilliseconds;
+            Assert.IsTrue(w.Ready, "BuildAllNow");
+            w.End();
+
+            w.Begin(basePt);
+            var frames = new List<double>();
+            var total = Stopwatch.StartNew();
+            while (!w.Ready && total.Elapsed.TotalSeconds < 120)
+            {
+                sw.Restart();
+                w.Tick(0.02f);
+                frames.Add(sw.Elapsed.TotalMilliseconds);
+                System.Threading.Thread.Sleep(1);
+            }
+            Assert.IsTrue(w.Ready, "progressive build finished within 120 s");
+            var sorted = new List<double>(frames);
+            sorted.Sort();
+            double worst = sorted[sorted.Count - 1], median = sorted[sorted.Count / 2], sum = 0;
+            foreach (double f in frames) sum += f;
+            UnityEngine.Debug.Log($"[WaterColumnsGpuTests] perf 512 m GPU window ({w.TileCount} tiles): Begin + BuildAllNow {allNow:F0} ms; " +
+                $"progressive {frames.Count} Ticks, worst {worst:F1} ms, median {median:F1} ms, Tick sum {sum:F0} ms, wall {total.Elapsed.TotalMilliseconds:F0} ms");
+        }
+
+        // A 3 m carve at the cave site, through the skylight's floor: the edits and the modified world (base + physical edits).
+        ModifiedDensityField CarvedCaveSite(BiomeDensityField world, Vector3 basePt, out TerrainModificationSystem mods, out Vector3 centre)
+        {
+            mods = new TerrainModificationSystem(0.5f, 10f) { baseField = world };
+            var mf = ModifiedDensityField.Create(world, mods.physical);
+            _made.Add(mf);
+            centre = new Vector3(Mathf.Floor(basePt.x), basePt.y, Mathf.Floor(basePt.z));
+            mods.CarveSphere(centre, 3f, true);
+            Assert.IsFalse(mods.physical.IsEmpty, "the carve removed rock");
+            return mf;
+        }
+
+        // Perf Task 8: an edited 64 x 64 tile at the cave site (a 3 m carve at the tile's centre, 200 m band). Before: the
+        // whole tile is built on the CPU from the modified field (WaterGrid.BuildCpu, as the worker does). Run on demand.
+        [Test, Explicit, Category("GPU")]
+        public void Perf_EditedTile_Ms()
+        {
+            var world = CaveSiteWorld(out Vector3 basePt);
+            var mf = CarvedCaveSite(world, basePt, out _, out Vector3 centre);
+            float bottom = basePt.y - 20f;
+            var g = new WaterGrid(new Vector3(centre.x - 32f, bottom, centre.z - 32f), 64, 1f, bottom + 200f);
+            var full = new List<double>();
+            for (int rep = 0; rep < 3; rep++)
+            {
+                var sw = Stopwatch.StartNew();
+                g.BuildCpu(mf, 0, 0, 63, 63, 6, false);
+                full.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            UnityEngine.Debug.Log($"[WaterColumnsGpuTests] perf edited tile: full-tile BuildCpu x3 ms: {string.Join(", ", full.ConvertAll(x => x.ToString("F1")))}; " +
+                $"scan {bottom:F0}..{bottom + 200f:F0} m");
+        }
+
+        // Perf Task 7: WaterColumnsGpuBuilder (GPU extraction straight into the sim, Manning and links on the GPU, the async
+        // mirror) against WaterGrid.BuildCpu on the same tile. Same world and caves setup as CaveGpuParityTests.
+        [Test, Category("GPU")]
+        public void GpuColumns_MatchCpu_CaveSite()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            var world = CaveSiteWorld(out Vector3 basePt);
 
             float bottom = basePt.y - 20f, scanTop = bottom + 200f;   // a realistic 200 m band, the grid both paths share
             var origin = new Vector3(Mathf.Floor(basePt.x) - 32f, bottom, Mathf.Floor(basePt.z) - 32f);
             var cpu = new WaterGrid(origin, 64, 1f, scanTop);
             var gpu = new WaterGrid(origin, 64, 1f, scanTop);
 
-            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kComputePath);
-            var extract = AssetDatabase.LoadAssetAtPath<ComputeShader>(kExtractPath);
-            Assert.IsNotNull(cs, kComputePath);
-            Assert.IsNotNull(extract, kExtractPath);
+            var cs = Load(kComputePath);
+            var extract = Load(kExtractPath);
 
             cpu.BuildCpu(world, 0, 0, 63, 63);
 
+            var tags = new List<int>();
             using (var sampler = new TerrainGpuSampler(cs))
+            using (var sim = new WaterFieldSim(Load(kSimPath), gpu, uploadGrid: false))
+            using (var mirror = new WaterColumnsMirror(extract))
+            using (var builder = new WaterColumnsGpuBuilder(extract, sim, mirror))
             {
                 sampler.RefreshWorldParams(world);
                 Assert.IsTrue(sampler.IsWorldGpuCapable, "the world did not resolve to GPU leaves");
-                Assert.IsTrue(WaterColumnsGpu.BuildTile(sampler, extract, gpu, 0, 0, world), "BuildTile failed");
-                var times = new List<double>();
+                Assert.IsTrue(builder.Available, "CSExtract / CSLink / CSPackMirror");
+                Assert.IsTrue(builder.Dispatch(sampler, gpu, 0, 0, world, out bool cpuManning), "Dispatch failed");
+                Assert.IsFalse(cpuManning, "a flat biome world weighs its Manning on the GPU");
+                mirror.ApplyAllNow(gpu, tags);
+                CollectionAssert.AreEqual(new[] { 0 }, tags, "one request, tagged with the tile index");
+                var dispatchMs = new List<double>();
+                var withWait = new List<double>();
                 for (int rep = 0; rep < 5; rep++)
                 {
                     var sw = Stopwatch.StartNew();
-                    Assert.IsTrue(WaterColumnsGpu.BuildTile(sampler, extract, gpu, 0, 0, world));
-                    times.Add(sw.Elapsed.TotalMilliseconds);
+                    Assert.IsTrue(builder.Dispatch(sampler, gpu, 0, 0, world, out _));
+                    dispatchMs.Add(builder.LastDispatchMs);
+                    mirror.ApplyAllNow(gpu, null);
+                    withWait.Add(sw.Elapsed.TotalMilliseconds);
                 }
-                string ts = string.Join(", ", times.ConvertAll(x => x.ToString("F0")));
-                UnityEngine.Debug.Log($"[WaterColumnsGpuTests] BuildTile x5 ms: {ts}; last split: density submit {WaterColumnsGpu.LastDensityMs:F1}, extract+readback {WaterColumnsGpu.LastExtractMs:F1}, hardness+link {WaterColumnsGpu.LastTailMs:F1}; scan {bottom:F0}..{scanTop:F0} m");
+                UnityEngine.Debug.Log($"[WaterColumnsGpuTests] Dispatch x5 main-thread ms: {string.Join(", ", dispatchMs.ConvertAll(x => x.ToString("F1")))}; " +
+                    $"dispatch + blocking mirror wait ms: {string.Join(", ", withWait.ConvertAll(x => x.ToString("F0")))}; scan {bottom:F0}..{scanTop:F0} m");
             }
 
             int cols = 64 * 64, sameCount = 0, intervals = 0, floorOk = 0, ceilOk = 0, bothOk = 0, withLayers = 0;
@@ -261,6 +369,141 @@ namespace TerrainGen.Tests
                 Assert.AreEqual(0u, g.Flags[dst], "the later request wins");
                 Assert.AreEqual(0, bad, "A holds the second state");
             }
+        }
+
+        // Task 6 gap: a request whose owned rect lies strictly inside its rect, with a raw-count buffer. Inside owned, every
+        // field (and RawCounts) is taken over; in the rest of the rect only Links; outside the rect nothing.
+        [Test, Category("GPU")]
+        public void Mirror_PartialOwned_TakesRawOnlyInOwned()
+        {
+            var g = LinkCaseGrid(3u);
+            for (int c = 0; c < g.Manning.Length; c++) g.Manning[c] = 0.03f + c * 1e-6f;
+            var oracle = Copy(g);
+            WaterColumns.Link(oracle, 0, 0, 63, 63);
+            var rect = new RectInt(8, 8, 24, 24);
+            var owned = new RectInt(12, 14, 10, 6);
+            var rawData = new int[64 * 64];
+            for (int c = 0; c < rawData.Length; c++) rawData[c] = 1 + (int)(Hash((uint)c) % 7u);
+            var tags = new List<int>();
+            using (var sim = new WaterFieldSim(Load(kSimPath), g, uploadGrid: false))
+            using (var mirror = new WaterColumnsMirror(Load(kExtractPath)))
+            {
+                Assert.IsTrue(mirror.Available);
+                var raw = new ComputeBuffer(64 * 64, sizeof(int));
+                try
+                {
+                    raw.SetData(rawData);
+                    sim.Upload(0, 0, 63, 63, links: false);
+                    mirror.Link(sim, new RectInt(0, 0, 64, 64));
+                    mirror.Request(sim, raw, rect, owned, 5);
+                    // scribble the whole CPU copy
+                    for (int k = 0; k < g.Floor.Length; k++) { g.Floor[k] = -123f; g.Ceil[k] = -456f; g.Flags[k] = 0xffu; g.Links[k] = 0x01020304u; }
+                    for (int c = 0; c < g.Manning.Length; c++) { g.Manning[c] = -1f; g.RawCounts[c] = -7; }
+                    mirror.ApplyAllNow(g, tags);
+                }
+                finally { raw.Release(); }
+            }
+            CollectionAssert.AreEqual(new[] { 5 }, tags);
+            int badLinks = 0, badOwned = 0, badOutside = 0, owned_ = 0;
+            for (int j = 0; j < 64; j++)
+                for (int i = 0; i < 64; i++)
+                {
+                    bool inRect = rect.Contains(new Vector2Int(i, j)), inOwned = owned.Contains(new Vector2Int(i, j));
+                    int c = j * 64 + i;
+                    if (inOwned) owned_++;
+                    for (int l = 0; l < WaterColumns.Layers; l++)
+                    {
+                        int k = g.Index(i, j, l);
+                        if (g.Links[k] != (inRect ? oracle.Links[k] : 0x01020304u)) badLinks++;
+                        bool cols = inOwned
+                            ? g.Floor[k] == oracle.Floor[k] && g.Ceil[k] == oracle.Ceil[k] && g.Flags[k] == oracle.Flags[k]
+                            : g.Floor[k] == -123f && g.Ceil[k] == -456f && g.Flags[k] == 0xffu;
+                        if (!cols) { if (inOwned) badOwned++; else badOutside++; }
+                    }
+                    bool col = inOwned ? g.Manning[c] == oracle.Manning[c] && g.RawCounts[c] == rawData[c]
+                                       : g.Manning[c] == -1f && g.RawCounts[c] == -7;
+                    if (!col) { if (inOwned) badOwned++; else badOutside++; }
+                }
+            Assert.AreEqual(60, owned_);
+            Assert.AreEqual(0, badLinks, "Links over the rect only");
+            Assert.AreEqual(0, badOwned, "Floor/Ceil/Flags/Manning/RawCounts inside owned");
+            Assert.AreEqual(0, badOutside, "nothing but Links outside owned");
+        }
+
+        // Perf Task 7: a WaterField whose tiles are all built on the GPU (BiomeWorld, cave site), progressively through Tick,
+        // ends with CPU links equal to a fresh CPU link of the final arrays, and with its CPU columns equal to the GPU's.
+        [Test, Category("GPU")]
+        public void GpuWindow_LinksEqualFreshLink()
+        {
+            var world = CaveSiteWorld(out Vector3 basePt);
+            var w = GpuHost(world, 128f, basePt);
+            w.Begin(basePt);
+            Assert.IsFalse(w.Ready, "tiles pending after Begin");
+            var sw = Stopwatch.StartNew();
+            while (!w.Ready && sw.Elapsed.TotalSeconds < 60) { w.Tick(0.02f); System.Threading.Thread.Sleep(1); }
+            Assert.IsTrue(w.Ready, "every tile lands through Tick");
+            Assert.AreEqual(w.TileCount, w.GpuTiles, "every tile was built on the GPU");
+            var g = w.Grid;
+            var gpuLinks = new uint[w.Sim.Count]; w.Sim.LinksBuffer.GetData(gpuLinks);
+            var gpuFlags = new uint[w.Sim.Count]; w.Sim.FlagsBuffer.GetData(gpuFlags);
+            var gpuFloor = new float[w.Sim.Count]; w.Sim.FloorBuffer.GetData(gpuFloor);
+            var copy = (uint[])g.Links.Clone();
+            WaterColumns.Link(g, 0, 0, g.N - 1, g.N - 1);
+            int valid = 0;
+            foreach (var fl in g.Flags) if ((fl & WaterColumns.FlagValid) != 0) valid++;
+            UnityEngine.Debug.Log($"[WaterColumnsGpuTests] GPU window {g.N}x{g.N}: {valid} valid cell-layers, last tile {w.LastGpuTileMs:F1} ms main thread");
+            Assert.Greater(valid, g.N * g.N / 2, "the site has open air");
+            CollectionAssert.AreEqual(g.Links, copy, "mirrored links == WaterColumns.Link of the final arrays");
+            CollectionAssert.AreEqual(g.Links, gpuLinks, "CPU links == the sim's");
+            CollectionAssert.AreEqual(g.Flags, gpuFlags, "CPU flags == the sim's");
+            CollectionAssert.AreEqual(g.Floor, gpuFloor, "CPU floors == the sim's");
+        }
+
+        // Perf Task 7: the hardness table the GPU Manning sums against.
+        [Test]
+        public void BiomeHardness_SlotsAndWrappers()
+        {
+            Biome B(float h) { var b = ScriptableObject.CreateInstance<Biome>(); _made.Add(b); b.hardness = h; return b; }
+            var w = ScriptableObject.CreateInstance<BiomeDensityField>(); _made.Add(w);
+            w.biomes = new[] { B(0.8f), null, B(0.2f) };
+            CollectionAssert.AreEqual(new[] { 0.8f, 0f, 0.2f }, WaterColumnsGpuBuilder.BiomeHardness(w));
+            var m = ScriptableObject.CreateInstance<ModifiedDensityField>(); _made.Add(m);
+            m.source = w;
+            CollectionAssert.AreEqual(new[] { 0.8f, 0f, 0.2f }, WaterColumnsGpuBuilder.BiomeHardness(m), "through ModifiedDensityField.source");
+            var mm = ScriptableObject.CreateInstance<ModifiedDensityField>(); _made.Add(mm);
+            mm.source = m;
+            Assert.IsNull(WaterColumnsGpuBuilder.BiomeHardness(mm), "a wrapper of a wrapper is not a biome world");
+            Assert.IsNull(WaterColumnsGpuBuilder.BiomeHardness(null));
+            var nine = new Biome[9];
+            for (int i = 0; i < 9; i++) nine[i] = B(i * 0.1f);
+            w.biomes = nine;
+            Assert.AreEqual(TerrainGpuSampler.MaxBiomes, WaterColumnsGpuBuilder.BiomeHardness(w).Length, "MaxBiomes slots, as the GPU blend");
+        }
+
+        // Perf Task 7: WaterColumnsGpu.CpuManning (the GPU build's fallback) gives BuildCpu's Manning inside its rect and
+        // leaves the rest alone.
+        [Test]
+        public void CpuManning_MatchesBuildCpu_InRect()
+        {
+            var world = CaveSiteWorld(out Vector3 basePt);
+            float bottom = basePt.y - 20f;
+            var g = new WaterGrid(new Vector3(Mathf.Floor(basePt.x) - 16f, bottom, Mathf.Floor(basePt.z) - 16f), 32, 1f, bottom + 200f);
+            g.BuildCpu(world, 0, 0, 31, 31);
+            var want = (float[])g.Manning.Clone();
+            for (int c = 0; c < g.Manning.Length; c++) g.Manning[c] = -1f;
+            var r = new RectInt(8, 4, 16, 20);
+            WaterColumnsGpu.CpuManning(g, world, r);
+            int bad = 0, layered = 0;
+            for (int j = 0; j < 32; j++)
+                for (int i = 0; i < 32; i++)
+                {
+                    int c = j * 32 + i;
+                    bool inside = r.Contains(new Vector2Int(i, j));
+                    if (inside && g.RawCounts[c] > 0) layered++;
+                    if (g.Manning[c] != (inside ? want[c] : -1f)) bad++;
+                }
+            Assert.Greater(layered, 0, "columns with layers in the rect");
+            Assert.AreEqual(0, bad);
         }
     }
 }

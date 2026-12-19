@@ -93,6 +93,13 @@ public sealed class TerrainStyleMaterials : IDisposable
         _byMask.Clear();
     }
 
+    // Every style a world's slots shade: the runtime union material's keywords
+    // (MCChunkManager.ApplyStyleKeywords) and the build carriers' union
+    // (TerrainStyleVariantCarriers.ExpectedMasks), one definition. An empty
+    // slot is Sand (BiomeStyleMaskParams.ShadedStyle). 0 without a world.
+    public static uint WorldUnion(BiomeDensityField world) =>
+        world != null && world.biomes != null ? BiomeStyleMask.UnionMask(BiomeStyleMaskParams.From(world, null)) : 0u;
+
     // True when a chunk's recorded mask may pick its own material: it was
     // computed (non-zero) under the CURRENT style params. Mask 0 (empty chunk,
     // no params, the GPU kernel did not run) or a mask from older params

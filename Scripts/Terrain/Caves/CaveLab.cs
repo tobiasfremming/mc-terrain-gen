@@ -90,7 +90,7 @@ public class CaveLab : MonoBehaviour
     public const float SurfaceScanTop = 700f, SurfaceScanStep = 2f;
     public const float TerraceSearchRadius = 6000f;   // feedback C9: F5 reaches the nearest terrace cavern this far out
     public const float CrystalSearchRadius = 6000f;   // F2 reaches the nearest crystal cave this far out
-    public const float StandClearance = 2f;   // the player's centre this far above the floor (CharacterController height 2)
+    public const float StandClearance = CaveCrystalStand.StandClearance;   // the player's centre this far above the floor (CharacterController height 2)
 
     readonly List<CaveSite>[] _sites = new List<CaveSite>[6];
     readonly int[] _index = new int[6];
@@ -98,6 +98,7 @@ public class CaveLab : MonoBehaviour
     Vector3Int? _crystalCell;   // the crystal cave the label describes (its count lands when its site is built)
     const string CrystalCountToken = "\u0001";
     DensityField _field;
+    CaveNetwork _siteNet;   // the network the sites were listed from (the crystal stand needs it before RegisterLakes)
     string _label = "Caves: searching...";
     GUIStyle _style;
     CaveSiteKind _current = CaveSiteKind.Cavern;
@@ -124,6 +125,7 @@ public class CaveLab : MonoBehaviour
         // the network the world carves with (the same ground, so the same cached instance and its mouths)
         var ground = WorldGround();
         var net = caves.Network(CaveFrame.Flat, ground);
+        _siteNet = net;
         for (int k = 0; k < _sites.Length; k++) _sites[k] = new List<CaveSite>();
         yield return ListSites(net, ground);
         int greatCount = _sites[0].FindAll(x => x.great).Count;
@@ -528,6 +530,13 @@ public class CaveLab : MonoBehaviour
                 float dirX = pos.x < gc.cavernicOrigin.x ? 1f : -1f;
                 look = new Vector3(pos.x + dirX * 80f, gc.cavernicOrigin.y + 0.3f * gc.cavernicScale, gc.cavernicOrigin.z);
             }
+            else if (site.node.crystal)
+            {
+                // a crystal cave (F2, or F5 on one): the crystals are not in the field, so the field-only stand could
+                // land inside one (final review I1). At the chamber's centre or along a walk lane, clear of every
+                // crystal from the landing down to the floor, looking along the chamber's long axis.
+                ok = CaveCrystalStand.Find(_field, _siteNet, site.node, CrystalsOf(site.node), out pos, out look);
+            }
             else
             {
                 ok = FindStandPoint(_field, site.node, out pos) && MakeStandable(_field, ref pos);
@@ -675,8 +684,18 @@ public class CaveLab : MonoBehaviour
     }
 
     // A player centred at p (CharacterController height 2) has air at the feet, the middle and the head.
-    public static bool IsStandable(DensityField f, Vector3 p)
-        => f.Sample(p - Vector3.up * (StandClearance - 0.3f)) < 0f && f.Sample(p) < 0f && f.Sample(p + Vector3.up * 0.8f) < 0f;
+    public static bool IsStandable(DensityField f, Vector3 p) => CaveCrystalStand.IsStandable(f, p);
+
+    // The crystals of crystal node n, for its stand: its built site's (CaveCrystals: the dug ones gone), else placed
+    // now on the main thread (CaveCrystalPlacer.Place on the placement field, tens of ms: the set the site will
+    // build, or a superset if some are dug out).
+    List<CaveCrystal> CrystalsOf(in CaveNode n)
+    {
+        var list = new List<CaveCrystal>();
+        if (_crystals != null && _crystals.TryGetSiteCrystals(n.cell, list)) return list;
+        CaveCrystalPlacer.Place(CaveCrystals.PlacementField(_field, out _), _siteNet, n, list);
+        return list;
+    }
 
     // Makes sure a stand point is in air: as is, else up to 20 m higher, else up to 6 m sideways (and up). False if
     // nothing near is in air: the caller skips the site rather than drop the player into rock.

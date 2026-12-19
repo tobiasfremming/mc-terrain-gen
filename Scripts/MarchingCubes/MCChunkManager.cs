@@ -384,12 +384,23 @@ public class MCChunkManager : MonoBehaviour
         // while the chunks referencing it survive -- they would render with a
         // missing material until something else rebuilt it. Re-create and
         // rebind here, the one callback guaranteed to fire afterwards.
+        // The sampler's world first (when there is one): the material refresh
+        // pushes the style params version that vouches for its buffers.
+        if (_gpuSampler != null) RefreshGpuParams();
         RefreshTerrainMaterial();
     }
 
     void OnDisable()
     {
         TerrainTuning.Changed -= OnTerrainTuningChanged;
+        // The per-chunk materials are DontSave native objects held by a plain
+        // class: a domain reload would orphan them. Free them here (chunks go
+        // back to the union, which survives); OnEnable rebuilds lazily.
+        if (_styleMats != null && _styleMats.Count > 0)
+        {
+            DisposeStyleMaterials();
+            RebindTerrainMaterial();
+        }
         _gpuSampler?.StopBackgroundWork(); // the cave atlas worker; see CaveGpuAtlas.StopWorker
         if (Instance == this) Instance = null;
     }
@@ -458,7 +469,7 @@ public class MCChunkManager : MonoBehaviour
     void RefreshTerrainMaterial()
     {
         Material source = SourceTerrainMaterial;
-        if (source == null) { DestroyRuntimeMaterial(); return; }
+        if (source == null) { DestroyRuntimeMaterial(); SetStyleParams(default); return; }
 
         // The null test also catches the Unity-destroyed case (editor domain
         // reload), which is why OnEnable calls this.
@@ -641,18 +652,13 @@ public class MCChunkManager : MonoBehaviour
     // world's biomes use (Biomes/BiomeEvaluate.hlsl): every terrain variant
     // then compiles a fraction of the uber shader. No biomes = no keywords =
     // every module (the shader's fallback). Returns the enabled styles as a
-    // mask: the union the per-chunk materials round up to.
-    static uint ApplyStyleKeywords(Material m, BiomeDensityField world)
+    // mask: the union the per-chunk materials round up to. One definition,
+    // TerrainStyleMaterials.WorldUnion, shared with the build carriers: an
+    // empty slot counts as Sand, because the shader shades it as style 0.
+    internal static uint ApplyStyleKeywords(Material m, BiomeDensityField world)
     {
         var kws = BiomeStyleMask.StyleKeywords;
-        uint used = 0u;
-        int n = world != null ? world.BiomeCount : 0;
-        for (int i = 0; i < n; i++)
-        {
-            var b = world.biomes[i];
-            int s = b != null ? (int)b.surfaceStyle : -1;
-            if (s >= 0 && s < kws.Length) used |= 1u << s;
-        }
+        uint used = TerrainStyleMaterials.WorldUnion(world);
         if (m == null) return used;
         for (int s = 0; s < kws.Length; s++)
         {

@@ -15,7 +15,11 @@ namespace TerrainGen.Editor
     // shadows off changes the answer by itself). Player builds only: the Editor compiles on demand.
     //
     // Deliberately NOT decided here:
-    //   - MC_STYLE_* (shader_feature_local): MCChunkManager.ApplyStyleKeywords enables them on a runtime
+    //   - MC_STYLE_* variants other than the keyword-less one (shader_feature_local): per-chunk materials
+    //     (TerrainStyleMaterials) and the carrier materials enable them, and StyleVariantReport checks after
+    //     the build that every expected mask was compiled. Only the keyword-less (mask 0) ForwardLit fragment
+    //     variants may be stripped, and only behind TerrainVariantPolicy.StripKeywordlessForward (off).
+    //     Before this, MCChunkManager.ApplyStyleKeywords enabled them on a runtime
     //     material COPY. A player build keeps only the shader_feature variants some material in the build
     //     enables, and SandTerrain.mat enables none, so the empty-style (all modules) variant is the one a
     //     build ships and falls back to. Stripping it would leave the terrain with no variant at all.
@@ -97,6 +101,39 @@ namespace TerrainGen.Editor
         public const string ClusterLoop = "_CLUSTER_LIGHT_LOOP";
         public const string GBufferNormalsOct = "_GBUFFER_NORMALS_OCT";
 
+        // Gated (per-chunk biome materials, Task 5 step 3a): true strips the keyword-less ForwardLit fragment
+        // variants of SandTerrain (mask 0), about 1.7 CPU-h per clean build. Stays false until the user says yes:
+        // a keyword-less draw in a player renders pink once strictShaderVariantMatching is on, and falls back
+        // silently while it is off.
+        public static bool StripKeywordlessForward = false;
+
+        // The style mask a variant's keyword set enables. MC_STYLE_* are shader_feature_local, so they are
+        // local keywords and Names() cannot see them: look each up against the shader's own keyword space.
+        public static uint StyleMaskOf(Shader shader, ShaderKeywordSet set)
+        {
+            uint mask = 0u;
+            var kws = BiomeStyleMask.StyleKeywords;
+            for (int s = 0; s < kws.Length; s++)
+                if (set.IsEnabled(new ShaderKeyword(shader, kws[s]))) mask |= 1u << s;
+            return mask;
+        }
+
+        // Expected masks the build did not compile, ascending.
+        public static List<uint> MissingMasks(IEnumerable<uint> expected, IReadOnlyCollection<uint> seen)
+        {
+            var missing = new List<uint>();
+            var done = new HashSet<uint>();
+            foreach (var m in expected)
+            {
+                if (!done.Add(m)) continue;
+                bool found = false;
+                foreach (var x in seen) if (x == m) { found = true; break; }
+                if (!found) missing.Add(m);
+            }
+            missing.Sort();
+            return missing;
+        }
+
         // Strip rules (4):
         //  ForwardLit : _MAIN_LIGHT_SHADOWS_SCREEN while no renderer has the ScreenSpaceShadows feature
         //  ForwardLit : _SHADOWS_SOFT while no asset supports soft shadows
@@ -125,7 +162,12 @@ namespace TerrainGen.Editor
         public int callbackOrder => 100;
 
         // New facts for every build: the project's render settings may change between builds in one Editor session.
-        public void OnPreprocessBuild(BuildReport report) { s_haveFacts = false; }
+        public void OnPreprocessBuild(BuildReport report) { s_haveFacts = false; SeenStyleMasks.Clear(); SeenAnySandTerrain = false; }
+
+        // Masks of the kept SandTerrain ForwardLit fragment variants; read by StyleVariantReport.
+        internal static readonly HashSet<uint> SeenStyleMasks = new HashSet<uint>();
+        internal static bool SeenAnySandTerrain;
+        internal const string SandTerrainShader = "MarchingCubes/Sand Terrain";
 
         static TerrainRenderFacts s_facts;
         static bool s_haveFacts;
@@ -146,6 +188,17 @@ namespace TerrainGen.Editor
                 if (TerrainVariantPolicy.ShouldStrip(snippet.passName, Names(data[i].shaderKeywordSet), s_facts))
                     data.RemoveAt(i);
 
+            if (shader.name == SandTerrainShader && snippet.passName == "ForwardLit" && snippet.shaderType == ShaderType.Fragment)
+            {
+                SeenAnySandTerrain = true;
+                for (int i = data.Count - 1; i >= 0; i--)
+                {
+                    uint mask = TerrainVariantPolicy.StyleMaskOf(shader, data[i].shaderKeywordSet);
+                    if (mask == 0u && TerrainVariantPolicy.StripKeywordlessForward) { data.RemoveAt(i); continue; }
+                    SeenStyleMasks.Add(mask);
+                }
+            }
+
             if (s_logged.Add(shader.name + "|" + snippet.passName + "|" + snippet.shaderType))
                 Debug.Log($"[TerrainVariantStripper] {shader.name} {snippet.passName} {snippet.shaderType}: in {before}, kept {data.Count} " +
                           $"(forward+ {s_facts.allForwardPlus}, deferred {s_facts.anyDeferred}, ssShadows {s_facts.anyScreenSpaceShadows}, soft {s_facts.anySoftShadows})");
@@ -160,6 +213,68 @@ namespace TerrainGen.Editor
                 try { names.Add(k.name); } catch (Exception) { /* local keyword: not decided here */ }
             }
             return names;
+        }
+    }
+
+    // After the build: every mask a world of the build can request must have been compiled.
+    class StyleVariantReport : IPostprocessBuildWithReport
+    {
+        public int callbackOrder => 100;
+
+        public void OnPostprocessBuild(BuildReport report)
+        {
+            if (!TerrainShaderVariantStripper.SeenAnySandTerrain)
+            {
+                Debug.LogWarning("[StyleVariants] the variant processor saw no SandTerrain ForwardLit fragment variants " +
+                                 "(scripts-only build, shader not in the build, or preprocessing skipped): style masks cannot be verified, report skipped.");
+                return;
+            }
+
+            var worlds = new List<BiomeDensityField>();
+            var have = new HashSet<BiomeDensityField>();
+            if (EditorBuildSettings.scenes.Length == 0)
+                Debug.LogWarning("[StyleVariants] the build scene list is empty: only project worlds are checked.");
+            foreach (var w in WorldsInBuildScenes()) if (have.Add(w)) worlds.Add(w);
+            foreach (var w in TerrainStyleVariantCarriers.ProjectWorlds()) if (have.Add(w)) worlds.Add(w);
+
+            var expected = new SortedSet<uint>();
+            var names = new List<string>();
+            foreach (var w in worlds)
+            {
+                if (!TerrainStyleVariantCarriers.UsesSandTerrain(w)) continue;
+                names.Add(w.name);
+                foreach (var m in BiomeStyleMask.ShippedMasks(TerrainStyleMaterials.WorldUnion(w))) expected.Add(m);
+            }
+            expected.Remove(0u); // keyword-less is the fallback, not a requested style
+
+            var seen = TerrainShaderVariantStripper.SeenStyleMasks;
+            var sorted = new List<uint>(seen); sorted.Sort();
+            Debug.Log($"[StyleVariants] build compiled {sorted.Count} masks: " + string.Join(", ", sorted.ConvertAll(m => "0x" + m.ToString("X"))) +
+                      $". Worlds checked (build scenes + project): {string.Join(", ", names)}.");
+            var missing = TerrainVariantPolicy.MissingMasks(expected, seen);
+            if (missing.Count > 0)
+                Debug.LogError($"[StyleVariants] {missing.Count} expected style masks were not compiled into the build: " +
+                               string.Join(", ", missing.ConvertAll(m => "0x" + m.ToString("X"))) +
+                               ". Run the style variant carriers build (TerrainStyleVariantCarriers) and rebuild.");
+        }
+
+        static IEnumerable<BiomeDensityField> WorldsInBuildScenes()
+        {
+            var seen = new HashSet<BiomeDensityField>();
+            foreach (var sc in EditorBuildSettings.scenes)
+            {
+                if (!sc.enabled) continue;
+                foreach (var dep in AssetDatabase.GetDependencies(sc.path, true))
+                {
+                    if (!(dep.EndsWith(".asset") || dep.EndsWith(".unity") || dep.EndsWith(".prefab"))) continue;
+                    foreach (var o in AssetDatabase.LoadAllAssetsAtPath(dep))
+                    {
+                        BiomeDensityField w = o as BiomeDensityField;
+                        if (w == null && o is PlanetField pf) w = pf.surface as BiomeDensityField;
+                        if (w != null && seen.Add(w)) yield return w;
+                    }
+                }
+            }
         }
     }
 }
