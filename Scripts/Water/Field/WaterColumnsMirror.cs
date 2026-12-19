@@ -14,7 +14,9 @@ using UnityEngine.Rendering;
 // WaterColumns.Link stays the CPU oracle the tests compare against.
 public sealed class WaterColumnsMirror : IDisposable
 {
-    public const int Stride = 18;   // uints per column: floor[4], ceil[4], flags[4], links[4], manning, raw
+    // uints per column: floor[L], ceil[L], flags[L], links[L], manning, raw (L = WaterColumns.Layers; CSPackMirror's
+    // WF_MIRROR_STRIDE)
+    public const int Stride = 4 * WaterColumns.Layers + 2;
 
     readonly ComputeShader _cs;
     readonly int _kLink = -1, _kPack = -1;
@@ -203,16 +205,16 @@ public sealed class WaterColumnsMirror : IDisposable
             for (int i = r.x; i < r.xMax; i++)
             {
                 int s = ((j - r.y) * r.width + (i - r.x)) * Stride, dst = (j * n + i) * L;
-                for (int l = 0; l < L; l++) g.Links[dst + l] = d[s + 12 + l];
+                for (int l = 0; l < L; l++) g.Links[dst + l] = d[s + 3 * L + l];
                 if (!rowOwned || i < o.x || i >= o.xMax) continue;
                 for (int l = 0; l < L; l++)
                 {
                     g.Floor[dst + l] = BitConverter.Int32BitsToSingle((int)d[s + l]);
-                    g.Ceil[dst + l] = BitConverter.Int32BitsToSingle((int)d[s + 4 + l]);
-                    g.Flags[dst + l] = d[s + 8 + l];
+                    g.Ceil[dst + l] = BitConverter.Int32BitsToSingle((int)d[s + L + l]);
+                    g.Flags[dst + l] = d[s + 2 * L + l];
                 }
-                g.Manning[j * n + i] = BitConverter.Int32BitsToSingle((int)d[s + 16]);
-                if (h.raw) g.RawCounts[j * n + i] = (int)d[s + 17];
+                g.Manning[j * n + i] = BitConverter.Int32BitsToSingle((int)d[s + 4 * L]);
+                if (h.raw) g.RawCounts[j * n + i] = (int)d[s + 4 * L + 1];
             }
         }
     }

@@ -474,7 +474,7 @@ public sealed partial class CaveNetwork
         InitBasins(s);
         InitMouths(s);
         InitRivers(s);
-        hasOpen = hasSky || explicitBasins.Length > 0 || pLakeBasin > 0f || mouthsOn || channels.Length > 0;
+        hasOpen = hasSky || explicitBasins.Length > 0 || pLakeBasin > 0f || mouthsOn || ChannelCount > 0 || RuntimeHydrology;
     }
 
     // ---- river channels (water Task 13) ----
@@ -492,79 +492,23 @@ public sealed partial class CaveNetwork
                                          // bank (<= 63 deg) wherever the ground rises across the channel, before the corridor ends (no slot walls up to ~0.75 cross slope)
     const float kChannelTop = 12f;       // open column above the bank top (m)
 
-    Prim[] channels = new Prim[0];
-    readonly Dictionary<long, List<int>> _channelCells = new Dictionary<long, List<int>>();
     HydrologyAsset hydrologyRef;
     int hydrologyVersion;
     bool carveRiversSetting;
 
     static long ChannelCellKey(int x, int z) => ((long)x << 32) ^ (uint)z;
 
+    // Carve at generation (Task 4): the channels live in a copy-on-write table of regions (CaveNetwork.Hydrology.cs).
+    // Baked mode merges the asset as one region here, at construction, and widens the band from its primitives.
     void InitRivers(CaveSettings s)
     {
         hydrologyRef = s.hydrology;
         hydrologyVersion = s.hydrology != null ? s.hydrology.version : 0;
         carveRiversSetting = s.carveRivers;
+        InitHydrology(s);
+        if (hydrologyMode != CaveSettings.HydrologyMode.Baked) return;
         if (s.hydrology == null || !s.carveRivers || frame.planet || s.hydrology.rivers == null) return;
-        var list = new List<Prim>();
-        float lo = float.MaxValue, hi = float.MinValue, lb = 0f;
-        foreach (var river in s.hydrology.rivers)
-        {
-            if (river.points == null || river.points.Length < 2) continue;
-            // the carve needs far fewer segments than the drawn ribbon: keep the points a straight segment cannot
-            // replace within kChannelTol (bed, sideways, width, depth), at most kChannelMaxSeg apart
-            var keep = SimplifyChannel(river);
-            for (int ki = 0; ki + 1 < keep.Count; ki++)
-            {
-                int i = keep[ki], j = keep[ki + 1];
-                var P = MakeChannel(river.points[i], river.points[j], 0.5f * river.width[i], 0.5f * river.width[j],
-                                    river.depth[i], river.depth[j]);
-                if (P.radii.x < 0.25f && P.radii.z < 0.25f) continue;
-                int idx = list.Count;
-                list.Add(P);
-                // the columns (keys) whose points it can reach below airCap
-                float reach = Mathf.Max(P.radii.x, P.radii.z) * P.len + airCap + 1f;
-                float x0 = Mathf.Min(P.a.x, P.b.x) - reach, x1 = Mathf.Max(P.a.x, P.b.x) + reach;
-                float z0 = Mathf.Min(P.a.z, P.b.z) - reach, z1 = Mathf.Max(P.a.z, P.b.z) + reach;
-                for (int cz = Mathf.FloorToInt(z0 / cellSize); cz <= Mathf.FloorToInt(z1 / cellSize); cz++)
-                    for (int cx = Mathf.FloorToInt(x0 / cellSize); cx <= Mathf.FloorToInt(x1 / cellSize); cx++)
-                    {
-                        long key = ChannelCellKey(cx, cz);
-                        if (!_channelCells.TryGetValue(key, out var cell)) _channelCells[key] = cell = new List<int>();
-                        cell.Add(idx);
-                    }
-                float bedLo = Mathf.Min(P.a.y, P.b.y), bedHi = Mathf.Max(P.a.y, P.b.y);
-                lo = Mathf.Min(lo, bedLo - airCap - 2f);
-                // the highest the cut surface gets (the band's end) plus the column above it
-                float cutMax = P.radii.y + P.lake.y * (P.len - P.floorY) * Mathf.Max(P.radii.x, P.radii.z);
-                hi = Mathf.Max(hi, bedHi + cutMax + P.y1 + airCap + 2f);
-                lb = Mathf.Min(lb, -P.y1);
-            }
-        }
-        // pools (plunge pools, geyser vents): a channel of zero length is a round pool with the same banks
-        if (s.hydrology.pools != null)
-            foreach (var pool in s.hydrology.pools)
-            {
-                var P = MakeChannel(pool.floor, pool.floor, pool.radius, pool.radius, pool.depth, pool.depth);
-                int idx = list.Count;
-                list.Add(P);
-                float reach = pool.radius * P.len + airCap + 1f;
-                for (int cz = Mathf.FloorToInt((P.a.z - reach) / cellSize); cz <= Mathf.FloorToInt((P.a.z + reach) / cellSize); cz++)
-                    for (int cx = Mathf.FloorToInt((P.a.x - reach) / cellSize); cx <= Mathf.FloorToInt((P.a.x + reach) / cellSize); cx++)
-                    {
-                        long key = ChannelCellKey(cx, cz);
-                        if (!_channelCells.TryGetValue(key, out var cell)) _channelCells[key] = cell = new List<int>();
-                        cell.Add(idx);
-                    }
-                lo = Mathf.Min(lo, P.a.y - airCap - 2f);
-                hi = Mathf.Max(hi, P.a.y + P.radii.y + P.lake.y * (P.len - P.floorY) * P.radii.x + P.y1 + airCap + 2f);
-                lb = Mathf.Min(lb, -P.y1);
-            }
-        channels = list.ToArray();
-        if (channels.Length == 0) return;
-        bandLo = Mathf.Min(bandLo, lo);
-        skyHi = Mathf.Max(skyHi, hi);
-        lbAll = Mathf.Min(lbAll, lb);
+        MergeRegionAtInit(RegionHydrology.FromAsset(s.hydrology));
     }
 
     const float kChannelTol = 0.2f;      // m: how far a simplified carve segment may stray from the baked path
@@ -650,12 +594,14 @@ public sealed partial class CaveNetwork
     // The channels whose air can reach a point with neighbourhood key `key` (flat: a column).
     void AddRiverChannels(Vector3Int key, List<Prim> into)
     {
-        if (channels.Length == 0) return;
-        if (!_channelCells.TryGetValue(ChannelCellKey(key.x, key.z), out var cell)) return;
-        foreach (int i in cell) into.Add(channels[i]);
+        if (t_excludeHydrology) return;   // ExcludeHydrology: the network without its hydrology
+        var t = Volatile.Read(ref _channelTable);
+        if (t.primCount == 0) return;
+        if (!t.keys.TryGetValue(ChannelCellKey(key.x, key.z), out var cell)) return;
+        into.AddRange(cell.prims);
     }
 
-    internal int ChannelCount => channels.Length;
+    internal int ChannelCount => Volatile.Read(ref _channelTable).primCount;
 
     // ---- lake basins (Task 4c) ----
 
@@ -2958,7 +2904,8 @@ public sealed partial class CaveNetwork
             || s.grottoHeight.x != grottoSettings[3] || s.grottoHeight.y != grottoSettings[4] || s.grottoCavern.x != grottoSettings[5]
             || s.grottoCavern.y != grottoSettings[6] || s.grottoCavernHeight.x != grottoSettings[7] || s.grottoCavernHeight.y != grottoSettings[8]) return false;
         if (ground != null && groundVersion != TerrainTuning.Version) return false;   // the ground may have been edited: re-resolve the rims
-        if (s.hydrology != hydrologyRef || s.carveRivers != carveRiversSetting || (s.hydrology != null && s.hydrology.version != hydrologyVersion)) return false;   // water Task 13
+        if (s.hydrology != hydrologyRef || s.carveRivers != carveRiversSetting || (s.hydrology != null && s.hydrology.version != hydrologyVersion)
+            || s.hydrologyMode != hydrologyModeSetting || s.carveSolverLakes != carveSolverLakesSetting) return false;   // water Task 13; carve at generation Task 4
         if (s.pLakeBasin != pLakeBasinSetting || s.basinRadius != basinRadiusSetting || s.basinDepth != basinDepthSetting
             || s.basinFlatFloor != basinFlatSetting || s.basinFloorNoise != basinNoiseSetting || s.basinWarp != basinWarpSetting) return false;
         int nb = s.lakeBasins != null ? s.lakeBasins.Count : 0;
@@ -3992,6 +3939,8 @@ public sealed partial class CaveNetwork
     {
         public CaveNetwork owner;
         public Vector3Int key;
+        public int epoch;      // ChannelEpoch when built (a merge invalidates it)
+        public bool excl;      // built under ExcludeHydrology
         public Prim[] prims = new Prim[0];
         public int count;
         public readonly KeyFrame frame = new KeyFrame();
@@ -4010,8 +3959,10 @@ public sealed partial class CaveNetwork
             caches = t_cache = new PrimCache[kCacheEntries];
             for (int i = 0; i < kCacheEntries; i++) caches[i] = new PrimCache();
         }
+        int epoch = ChannelEpoch;   // read before the build: a merge during it leaves the entry stale, never wrong
+        bool excl = t_excludeHydrology;
         for (int i = 0; i < kCacheEntries; i++)
-            if (caches[i].owner == this && caches[i].key == key) return caches[i];
+            if (caches[i].owner == this && caches[i].key == key && caches[i].epoch == epoch && caches[i].excl == excl) return caches[i];
 
         var build = t_build ??= new List<Prim>(64);
         build.Clear();
@@ -4023,6 +3974,8 @@ public sealed partial class CaveNetwork
         for (int i = 0; i < build.Count; i++) slot.prims[i] = Rel(build[i], slot.frame.origin);
         slot.count = build.Count;
         slot.key = key;
+        slot.epoch = epoch;
+        slot.excl = excl;
         slot.owner = this;
         return slot;
     }
@@ -4038,6 +3991,8 @@ public sealed partial class CaveNetwork
     {
         public CaveNetwork owner;
         public Vector3Int nkey, bkey;   // the block's prims are copies, valid while (owner, nkey, bkey) match
+        public int epoch;               // ... and the neighbourhood's ChannelEpoch and exclusion
+        public bool excl;
         public Prim[] prims = new Prim[0];
         public int count;
         public readonly KeyFrame frame = new KeyFrame();
@@ -4061,7 +4016,7 @@ public sealed partial class CaveNetwork
         for (int i = 0; i < kBlockEntries; i++)
         {
             var b = blocks[i];
-            if (b.owner == this && b.nkey == nc.key && b.bkey == bkey) return b;
+            if (b.owner == this && b.nkey == nc.key && b.bkey == bkey && b.epoch == nc.epoch && b.excl == nc.excl) return b;
         }
 
         var slot = blocks[t_blockNext];
@@ -4077,6 +4032,8 @@ public sealed partial class CaveNetwork
         slot.owner = this;
         slot.nkey = nc.key;
         slot.bkey = bkey;
+        slot.epoch = nc.epoch;
+        slot.excl = nc.excl;
         return slot;
     }
 

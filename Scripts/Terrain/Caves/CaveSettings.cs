@@ -193,13 +193,23 @@ public class CaveSettings : ScriptableObject
     [Tooltip("Carve the hydrology's river channels (off: the map is still used by the water, nothing is carved).")]
     public bool carveRivers = true;
 
+    // Carve at generation (Task 4): where the carved rivers come from.
+    public enum HydrologyMode { Off, Baked, Runtime }
+    [Tooltip("Off: no river or lake is carved. Baked: the hydrology asset's rivers (with carveRivers), as before. Runtime: hydrology regions solved as the world is discovered are merged in (CaveNetwork.MergeRegion); flat worlds with ground height bounds only.")]
+    public HydrologyMode hydrologyMode = HydrologyMode.Baked;
+    [Tooltip("Carve the solver's lakes as shallow basins inscribed in the lake (at most 1.5 m deeper, never above the water). Always on in Runtime mode.")]
+    public bool carveSolverLakes = false;
+
     // True if lake basins can exist: they need the ground (ICaveGround) to
     // find their rims, so only then does the network depend on it.
     public bool HasBasins => pLakeBasin > 0f || (lakeBasins != null && lakeBasins.Count > 0);
 
     // True if the network depends on the ground: lake basin rims and cliff
-    // mouths (pEntrance) are placed on the uncarved ground.
-    public bool NeedsGround => HasBasins || pEntrance > 0f;
+    // mouths (pEntrance) are placed on the uncarved ground, and the runtime
+    // hydrology (its band, bed guard and solver-lake basins) and baked solver
+    // lakes sample it.
+    public bool NeedsGround => HasBasins || pEntrance > 0f || hydrologyMode == HydrologyMode.Runtime
+                               || (hydrologyMode == HydrologyMode.Baked && carveSolverLakes);
 
     // A few cached networks (frame kind, frame, ground). Rebuilt whenever the
     // settings, the frame or (with basins) the ground no longer match, so

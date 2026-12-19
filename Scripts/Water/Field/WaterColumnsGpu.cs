@@ -217,28 +217,7 @@ public sealed class WaterColumnsGpuBuilder : IDisposable
                 _hardnessBuf.SetData(_hardness);
             }
 
-            int k = _kExtract;
-            _cs.SetBuffer(k, "_Density", _dens);
-            _cs.SetBuffer(k, "_ColumnCache", gpuManning ? cache : _dummyCache);
-            _cs.SetBuffer(k, "_BiomeHardness", _hardnessBuf);
-            _cs.SetBuffer(k, "_Floor", _sim.FloorBuffer);
-            _cs.SetBuffer(k, "_Ceil", _sim.CeilBuffer);
-            _cs.SetBuffer(k, "_Flags", _sim.FlagsBuffer);
-            _cs.SetBuffer(k, "_Manning", _sim.ManningBuffer);
-            _cs.SetBuffer(k, "_Raw", RawBuffer);
-            _cs.SetInt("_Count", count);
-            _cs.SetInt("_Columns", cols);
-            _cs.SetInt("_TileW", tw);
-            _cs.SetInt("_I0", i0);
-            _cs.SetInt("_J0", j0);
-            _cs.SetInt("_GridN", g.N);
-            _cs.SetInt("_GpuManning", gpuManning ? 1 : 0);
-            _cs.SetInt("_HardnessCount", hn);
-            _cs.SetFloat("_Iso", field != null ? field.isoLevel : 0f);
-            _cs.SetFloat("_YBottom", g.Origin.y);
-            _cs.SetFloat("_Step", g.ScanStep);
-            _cs.SetFloat("_MinGap", WaterColumns.MinGap);
-            _cs.Dispatch(k, (cols + 63) / 64, 1, 1);
+            RunExtract(_dens, gpuManning ? cache : null, hn, g, i0, j0, tw, th, count, field != null ? field.isoLevel : 0f);
 
             var tile = new RectInt(i0, j0, tw, th);
             var grown = new RectInt(i0 - 1, j0 - 1, tw + 2, th + 2);
@@ -256,6 +235,45 @@ public sealed class WaterColumnsGpuBuilder : IDisposable
         {
             LastDispatchMs = (float)sw.Elapsed.TotalMilliseconds;
         }
+    }
+
+    // CSExtract over `dens` (tw * th columns of `count` samples, bottom to top at g.ScanStep from g.Origin.y, one column
+    // after another, row by row) into the sim's Floor/Ceil/Flags/Manning at columns (i0.., j0..) and RawBuffer.
+    // cache null: no biome weights, Manning 0.035.
+    void RunExtract(ComputeBuffer dens, ComputeBuffer cache, int hardnessCount, WaterGrid g, int i0, int j0, int tw, int th,
+                    int count, float iso)
+    {
+        int k = _kExtract, cols = tw * th;
+        _cs.SetBuffer(k, "_Density", dens);
+        _cs.SetBuffer(k, "_ColumnCache", cache != null ? cache : _dummyCache);
+        _cs.SetBuffer(k, "_BiomeHardness", _hardnessBuf);
+        _cs.SetBuffer(k, "_Floor", _sim.FloorBuffer);
+        _cs.SetBuffer(k, "_Ceil", _sim.CeilBuffer);
+        _cs.SetBuffer(k, "_Flags", _sim.FlagsBuffer);
+        _cs.SetBuffer(k, "_Manning", _sim.ManningBuffer);
+        _cs.SetBuffer(k, "_Raw", RawBuffer);
+        _cs.SetInt("_Count", count);
+        _cs.SetInt("_Columns", cols);
+        _cs.SetInt("_TileW", tw);
+        _cs.SetInt("_I0", i0);
+        _cs.SetInt("_J0", j0);
+        _cs.SetInt("_GridN", g.N);
+        _cs.SetInt("_GpuManning", cache != null ? 1 : 0);
+        _cs.SetInt("_HardnessCount", cache != null ? hardnessCount : 0);
+        _cs.SetFloat("_Iso", iso);
+        _cs.SetFloat("_YBottom", g.Origin.y);
+        _cs.SetFloat("_Step", g.ScanStep);
+        _cs.SetFloat("_MinGap", WaterColumns.MinGap);
+        _cs.Dispatch(k, (cols + 63) / 64, 1, 1);
+    }
+
+    // Tests: CSExtract alone over density columns the caller wrote into `dens` (RunExtract's layout), no links, no mirror
+    // request. Read the result from the sim's buffers and RawBuffer.
+    internal bool ExtractNow(ComputeBuffer dens, WaterGrid g, int i0, int j0, int tw, int th, int count, float iso)
+    {
+        if (!Available || dens == null || g != _sim.Grid || dens.count < tw * th * count) return false;
+        RunExtract(dens, null, 0, g, i0, j0, tw, th, count, iso);
+        return true;
     }
 
     public void Dispose()

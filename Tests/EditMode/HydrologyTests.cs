@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using NUnit.Framework;
 using UnityEngine;
 
@@ -101,46 +103,54 @@ namespace TerrainGen.Tests
             Assert.That(r2.rivers.Exists(v => v.fromLake == 0), Is.False, "a closed basin has no outlet");
         }
 
-        // FNV-1a over the bits of everything the solver before Task 3 produced (the fields, rivers, lakes, falls, rocks).
-        public static ulong LegacyHash(HydrologySolver.Result r)
+        // A runtime-stable summary of everything the solver before Task 3 produced: the structure (counts, links,
+        // flags) exactly, the values as sums. Mono (the Editor) and .NET round float expressions differently (even
+        // ValleyGrid's heights differ in the last bit), so a bit hash is runtime-specific; the bit-identity guarantee
+        // is HydrologyLegacyParityTests, against a frozen copy of the old solver in the same runtime.
+        public static void LegacyStats(HydrologySolver.Result r, List<double> v, List<bool> exact)
         {
-            ulong h = 14695981039346656037UL;
-            void I(int v) { unchecked { for (int b = 0; b < 4; b++) { h ^= (byte)(v >> (8 * b)); h *= 1099511628211UL; } } }
-            void F(float v) => I(System.BitConverter.SingleToInt32Bits(v));
-            void V2(Vector2 v) { F(v.x); F(v.y); }
-            void V3(Vector3 v) { F(v.x); F(v.y); F(v.z); }
-            void FA(float[] a) { I(a.Length); foreach (var v in a) F(v); }
-            void IA(int[] a) { I(a.Length); foreach (var v in a) I(v); }
-            FA(r.filled); FA(r.accumulation); IA(r.receiver); IA(r.lakeOf); IA(r.sinkOf);
-            I(r.rivers.Count);
-            foreach (var v in r.rivers)
+            void N(double x) { v.Add(x); exact.Add(true); }
+            void F(double x) { v.Add(x); exact.Add(false); }
+            double Sum(float[] a) { double t = 0; foreach (var x in a) t += x; return t; }
+            N(r.rivers.Count); N(r.lakes.Count); N(r.falls.Count); N(r.rocks.Count);
+            F(Sum(r.filled)); F(Sum(r.accumulation));
+            foreach (var rv in r.rivers)
             {
-                I(v.points.Length); foreach (var p in v.points) V3(p);
-                FA(v.width); FA(v.depth); FA(v.ground); FA(v.surface);
-                I(v.fromLake); I(v.toLake); I(v.toRiver); I(v.leavesGrid ? 1 : 0);
+                N(rv.points.Length); N(rv.fromLake); N(rv.toLake); N(rv.toRiver); N(rv.leavesGrid ? 1 : 0);
+                double sx = 0, sy = 0, sz = 0;
+                foreach (var p in rv.points) { sx += p.x; sy += p.y; sz += p.z; }
+                F(sx); F(sy); F(sz); F(Sum(rv.width)); F(Sum(rv.depth)); F(Sum(rv.surface));
             }
-            I(r.lakes.Count);
-            foreach (var l in r.lakes) { V3(l.pit); F(l.spill); F(l.area); F(l.volume); F(l.maxDepth); V2(l.centre); V2(l.axis); V2(l.radii); I(l.full ? 1 : 0); }
-            I(r.falls.Count);
-            foreach (var f in r.falls) { I(f.river); I(f.from); I(f.to); V3(f.top); V3(f.foot); F(f.drop); }
-            I(r.rocks.Count);
-            foreach (var k in r.rocks) { V3(k.position); F(k.size); I((int)k.seed); I(k.river); }
-            return h;
+            foreach (var l in r.lakes) { N(l.full ? 1 : 0); F(l.spill); F(l.area); F(l.volume); F(l.maxDepth); F(l.centre.x); F(l.centre.y); }
+            foreach (var f in r.falls) { N(f.river); N(f.from); N(f.to); F(f.drop); }
+            double rs = 0; foreach (var k in r.rocks) rs += k.position.x + k.position.y + k.position.z + k.size;
+            F(rs);
         }
 
-        // The legacy mode (sizeFromDischarge false) is bit-identical to the solver before Task 3 (3f1031c). The golden
-        // hashes were produced by that solver in the offline .NET harness and match this one there. Mathf rounds its
-        // double-precision transcendentals to float, so the hash should not depend on the runtime; if it fails here but
-        // the harness passes, regenerate the goldens from the pre-Task-3 solver in the Editor before suspecting the code.
+        static void CheckGolden(string name, HydrologySolver.Result r, double[] golden)
+        {
+            var v = new List<double>(); var exact = new List<bool>();
+            LegacyStats(r, v, exact);
+            string dump = name + " = { " + string.Join(", ", v.ConvertAll(x => x.ToString("R", System.Globalization.CultureInfo.InvariantCulture))) + " }";
+            Assert.That(v.Count, Is.EqualTo(golden.Length), "structure changed: " + dump);
+            for (int i = 0; i < v.Count; i++)
+            {
+                double tol = exact[i] ? 0.0 : 1e-5 * Math.Abs(golden[i]) + 1e-3;
+                Assert.That(Math.Abs(v[i] - golden[i]), Is.LessThanOrEqualTo(tol), $"entry {i}: {v[i]} vs {golden[i]}; " + dump);
+            }
+        }
+
+        // The legacy mode (sizeFromDischarge false) against the pre-Task-3 solver's output (3f1031c, produced on Unity's
+        // Mono; .NET 8 agrees within the tolerance): structure exact, values to 1e-5 relative + 1 mm.
         [Test]
-        public void Legacy_GoldenHash()
+        public void Legacy_GoldenStats()
         {
             var s = Mode(false);
-            ulong valley = LegacyHash(HydrologySolver.Solve(ValleyGrid(), s)), basin = LegacyHash(HydrologySolver.Solve(DeepBasinGrid(), s));
-            Assert.That(valley, Is.EqualTo(kGoldenValley), $"valley hash 0x{valley:X16}");
-            Assert.That(basin, Is.EqualTo(kGoldenBasin), $"deep basin hash 0x{basin:X16}");
+            CheckGolden("kGoldenValley", HydrologySolver.Solve(ValleyGrid(), s), kGoldenValley);
+            CheckGolden("kGoldenBasin", HydrologySolver.Solve(DeepBasinGrid(), s), kGoldenBasin);
         }
-        const ulong kGoldenValley = 0x05D9C18D3A67557FUL, kGoldenBasin = 0x64B21080CA153B6BUL;
+        static readonly double[] kGoldenValley = { 2, 1, 0, 41, 1169374.1902017593, 79587180, 80, -1, 0, -1, 0, 23040, 3903.7274055480957, 23757.490142822266, 534.20257520675659, 45.619976043701172, 3942.5043716430664, 496, 0, -1, -1, 1, 410687.12646484375, 12972.968331336975, 147663.69125366211, 6747.7624998092651, 618.6996021270752, 13498.012130737305, 1, 43.824588775634766, 6012, 20644.8828125, 7.7097663879394531, 402.19760131835938, 300.19760131835938, 42285.634214401245 };
+        static readonly double[] kGoldenBasin = { 2, 1, 0, 29, 1168910.4231615067, 47383524, 76, -1, 0, -1, 0, 21660, 3729.9607086181641, 22569.490142822266, 503.84119033813477, 44.08831787109375, 3767.4357719421387, 380, -1, -1, -1, 1, 347699.65869140625, 8742.9579381942749, 112777.49887084961, 3906.3926758766174, 365.4134407043457, 9053.3067350387573, 0, -0.73340606689453125, 2376, 17824.015625, 15, 401.18182373046875, 300, 32468.589745938778 };
 
         [TestCase(true), TestCase(false)]
         public void Hydrology_Deterministic(bool discharge)

@@ -14,6 +14,7 @@ namespace TerrainGen.Tests
         const string kComputePath = "Assets/TerrainGen/Shaders/Compute/TerrainDensity.compute";
         const string kExtractPath = "Assets/TerrainGen/Shaders/Water/Field/WaterColumns.compute";
         const string kSimPath = "Assets/TerrainGen/Shaders/Water/Field/WaterFieldSim.compute";
+        const string kCaveSettingsPath = "Assets/TerrainGen/Config/CaveSettings.asset";
 
         readonly List<Object> _made = new List<Object>();
         readonly List<WaterField> _hosts = new List<WaterField>();
@@ -490,73 +491,199 @@ namespace TerrainGen.Tests
             Assert.AreEqual(cols, manningOk, "Manning");
         }
 
-        // 2026-12-19 round 2 (the keep rule: the lowest two intervals and the topmost two, WaterColumns.KeepIndex /
-        // CSExtract WF_KEEP_LOW): a 64 x 64 tile over a Cavernic hall under its fault rift - the abyss lane above the
-        // hall, arches and pillars in it, many columns with more intervals than layers - GPU against CPU, bit for bit.
-        // Also logs how many of the hall's lake columns keep the interval their water lies in.
+        // 2026-12-19 lake round 3 (six layers; the keep rule: the lowest two intervals and the topmost four,
+        // WaterColumns.KeepIndex / CSExtract WF_KEEP_LOW): CSExtract alone on synthetic density columns against
+        // WaterColumns.Extract, every column. Most columns have far more intervals than layers, a third start in air
+        // (when that air run is kept, 70 % of them, the lowest interval drains and is skipped), the border columns are
+        // edge drains. Density magnitudes are random
+        // but air runs are 1 sample (always under MinGap) or 4 and more (always over it), so a last-bit difference in the
+        // crossing cannot flip a gap: raw counts and flags must be equal, and floors and ceilings equal to 1e-4 m - the
+        // same intervals kept. (The transliteration of this kernel matched Extract bit for bit on 200 000 random
+        // columns offline: lake-fill-report.md, round 3.)
+        [Test, Category("GPU")]
+        public void GpuExtract_MatchesCpuExtract_SyntheticColumns()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            const int n = 64, cols = n * n, count = 240, L = WaterColumns.Layers;
+            var g = new WaterGrid(new Vector3(0f, -40f, 0f), n, 1f, -40f + (count - 1) * 0.5f);
+            Assert.AreEqual(count, Mathf.CeilToInt((g.ScanTop - g.Origin.y) / g.ScanStep) + 1, "the grid's sample count");
+            var dens = new float[cols * count];
+            var drainCol = new bool[cols];   // the lowest kept interval is open at the scan's bottom (an air run of 4+ there)
+            for (int c = 0; c < cols; c++)
+            {
+                uint h = Hash(0xC0FFEEu + (uint)c);
+                bool air = Rand(ref h) < 0.33f, few = Rand(ref h) < 0.2f;
+                int k = 0;
+                while (k < count)
+                {
+                    int run = air ? (Rand(ref h) < 0.3f ? 1 : 4 + (int)(Rand(ref h) * (few ? 60 : 9)))
+                                  : 1 + (int)(Rand(ref h) * (few ? 60 : 8));
+                    if (k == 0 && air && run >= 4) drainCol[c] = true;   // a 1-sample run is under MinGap: dropped, no drain
+                    for (int r = 0; r < run && k < count; r++, k++) dens[c * count + k] = (air ? -1f : 1f) * (0.05f + Rand(ref h));
+                    air = !air;
+                }
+            }
+            var cpuF = new float[cols * L]; var cpuC = new float[cols * L]; var cpuG = new uint[cols * L]; var cpuRaw = new int[cols];
+            var one = new float[count];
+            for (int c = 0; c < cols; c++)
+            {
+                System.Array.Copy(dens, c * count, one, 0, count);
+                int i = c % n, j = c / n;
+                bool edge = i == 0 || j == 0 || i == n - 1 || j == n - 1;
+                WaterColumns.Extract(one, 0, count, 0f, g.Origin.y, g.ScanStep, cpuF, cpuC, cpuG, c * L, edge, out cpuRaw[c]);
+            }
+            var gpuF = new float[cols * L]; var gpuC = new float[cols * L]; var gpuG = new uint[cols * L]; var gpuRaw = new int[cols];
+            var db = new ComputeBuffer(dens.Length, sizeof(float));
+            try
+            {
+                db.SetData(dens);
+                using (var sim = new WaterFieldSim(Load(kSimPath), g, uploadGrid: false))
+                using (var mirror = new WaterColumnsMirror(Load(kExtractPath)))
+                using (var builder = new WaterColumnsGpuBuilder(Load(kExtractPath), sim, mirror))
+                {
+                    Assert.IsTrue(builder.ExtractNow(db, g, 0, 0, n, n, count, 0f), "CSExtract");
+                    sim.FloorBuffer.GetData(gpuF); sim.CeilBuffer.GetData(gpuC); sim.FlagsBuffer.GetData(gpuG);
+                    builder.RawBuffer.GetData(gpuRaw);
+                }
+            }
+            finally { db.Release(); }
+
+            int over = 0, overDrain = 0, badRaw = 0, badCols = 0, badOver = 0, badDrain = 0;
+            float worst = 0f;
+            for (int c = 0; c < cols; c++)
+            {
+                bool isOver = cpuRaw[c] > L, drains = drainCol[c];
+                if (isOver) { over++; if (drains) overDrain++; }
+                bool ok = cpuRaw[c] == gpuRaw[c];
+                if (!ok) badRaw++;
+                for (int l = 0; l < L && ok; l++)
+                {
+                    int k = c * L + l;
+                    float dc = cpuC[k] > 1e5f && gpuC[k] > 1e5f ? 0f : Mathf.Abs(cpuC[k] - gpuC[k]);
+                    float d = Mathf.Max(Mathf.Abs(cpuF[k] - gpuF[k]), dc);
+                    worst = Mathf.Max(worst, d);
+                    ok = cpuG[k] == gpuG[k] && d <= 1e-4f;
+                }
+                if (!ok) { badCols++; if (isOver) badOver++; if (isOver && drains) badDrain++; }
+            }
+            UnityEngine.Debug.Log($"[WaterColumnsGpuTests] synthetic CSExtract: {cols} columns, {over} with > {L} intervals ({overDrain} of them " +
+                $"draining at the bottom); {badRaw} raw counts differ, {badCols} columns differ ({badOver} over, {badDrain} over and draining); worst {worst:E2} m");
+            Assert.Greater(over, cols / 2, "columns with more intervals than layers: the keep rule is exercised");
+            Assert.Greater(overDrain, 100, "of them, columns whose lowest interval drains: the drain skip is exercised");
+            Assert.AreEqual(0, badRaw, "raw counts");
+            Assert.AreEqual(0, badCols, "every column keeps the same intervals with the same flags");
+        }
+
+        // 2026-12-19 round 2/3: a 64 x 64 tile over a Cavernic hall under its fault rift - the abyss lane above the hall,
+        // arches and pillars in it - GPU (the real sampler) against CPU, twice: the scan from the hall's floor, and from
+        // 2 m under the hall's lake level, so the lake's deeper columns open at the scan's bottom (drains: the keep rule
+        // skips them). The density itself differs between CPU and GPU in the last bits, so a few columns may differ in
+        // their raw count; of the columns whose raw counts agree, those with more intervals than layers and those whose
+        // lowest interval drains must keep the same intervals (99.9 %: every slot's floor and ceiling within kSameInterval,
+        // flags equal - a wrong pick is metres off, density noise millimetres). Logs how many lake columns keep their water.
+        const float kSameInterval = 0.05f;
         [Test, Category("GPU")]
         public void GpuColumns_MatchCpu_CavernicHallUnderRift()
         {
             if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
-            var world = CaveSiteWorld(out _);
-            var net = world.caves.Network(CaveFrame.Flat, world);
+            // the world with the game's cave settings (Config/CaveSettings.asset: great caverns on, pGreatCavern 0.3; the
+            // code defaults CaveSiteWorld uses have none - Editor run 3: "no Cavernic hall within 3 km")
+            var asset = AssetDatabase.LoadAssetAtPath<BiomeDensityField>(kWorldPath);
+            Assert.IsNotNull(asset, kWorldPath);
+            var world = Object.Instantiate(asset);
+            _made.Add(world);
+            var caveAsset = AssetDatabase.LoadAssetAtPath<CaveSettings>(kCaveSettingsPath);
+            Assert.IsNotNull(caveAsset, kCaveSettingsPath);
+            var s = Object.Instantiate(caveAsset);
+            _made.Add(s);
+            world.caves = s;
+            var net = s.Network(CaveFrame.Flat, world);
             var greats = new List<GreatCavern>();
             net.GreatCavernsNear(Vector2.zero, 3000f, greats);
-            int gi = greats.FindIndex(x => x.style == 1 && x.cavernic);
-            Assert.GreaterOrEqual(gi, 0, "no Cavernic hall under a rift within 3 km");
-            var hall = greats[gi];
+            int gi = -1;
+            for (int k = 0; k < greats.Count; k++)
+                if (greats[k].style == 1 && greats[k].cavernic
+                    && (gi < 0 || new Vector2(greats[k].cavernicOrigin.x, greats[k].cavernicOrigin.z).sqrMagnitude
+                                < new Vector2(greats[gi].cavernicOrigin.x, greats[gi].cavernicOrigin.z).sqrMagnitude)) gi = k;
+            Assert.GreaterOrEqual(gi, 0, $"no Cavernic hall under a rift within 3 km ({greats.Count} great caverns, pGreatCavern {s.pGreatCavern})");
+            var hall = greats[gi];   // the nearest (offline, flat ground: at (356, -204, 229))
             Vector3 o = hall.cavernicOrigin;
-            float bottom = o.y - 0.4f * hall.cavernicScale - 12f, scanTop = o.y + 360f;   // the hall's floor to over the surface
-            var origin = new Vector3(Mathf.Floor(o.x) - 32f, bottom, Mathf.Floor(o.z) - 32f);
-            var cpu = new WaterGrid(origin, 64, 1f, scanTop);
-            var gpu = new WaterGrid(origin, 64, 1f, scanTop);
-            cpu.BuildCpu(world, 0, 0, 63, 63);
-            using (var sampler = new TerrainGpuSampler(Load(kComputePath)))
-            using (var sim = new WaterFieldSim(Load(kSimPath), gpu, uploadGrid: false))
-            using (var mirror = new WaterColumnsMirror(Load(kExtractPath)))
-            using (var builder = new WaterColumnsGpuBuilder(Load(kExtractPath), sim, mirror))
-            {
-                sampler.RefreshWorldParams(world);
-                Assert.IsTrue(sampler.IsWorldGpuCapable, "the world did not resolve to GPU leaves");
-                Assert.IsTrue(builder.Dispatch(sampler, gpu, 0, 0, world, out _), "Dispatch failed");
-                mirror.ApplyAllNow(gpu, null);
-            }
             const int cols = 64 * 64, L = WaterColumns.Layers;
-            int sameRaw = 0, over = 0, intervals = 0, same = 0, linkSame = 0, linkTotal = 0, lake = 0, lakeOver = 0, lakeKept = 0;
-            for (int c = 0; c < cols; c++)
+            var bottoms = new[] { o.y - 0.4f * hall.cavernicScale - 12f, o.y - 2f };   // offline (flat ground): 157 / 143 columns over 6, 0 / 2198 draining
+            for (int scan = 0; scan < bottoms.Length; scan++)
             {
-                if (cpu.RawCounts[c] == gpu.RawCounts[c]) sameRaw++;
-                if (cpu.RawCounts[c] > L) over++;
-                for (int l = 0; l < L; l++)
+                float bottom = bottoms[scan];
+                float scanTop = o.y + 360f;   // to over the surface
+                var origin = new Vector3(Mathf.Floor(o.x) - 32f, bottom, Mathf.Floor(o.z) - 32f);
+                var cpu = new WaterGrid(origin, 64, 1f, scanTop);
+                var gpu = new WaterGrid(origin, 64, 1f, scanTop);
+                cpu.BuildCpu(world, 0, 0, 63, 63);
+                using (var sampler = new TerrainGpuSampler(Load(kComputePath)))
+                using (var sim = new WaterFieldSim(Load(kSimPath), gpu, uploadGrid: false))
+                using (var mirror = new WaterColumnsMirror(Load(kExtractPath)))
+                using (var builder = new WaterColumnsGpuBuilder(Load(kExtractPath), sim, mirror))
                 {
-                    int k = c * L + l;
-                    if ((cpu.Flags[k] & WaterColumns.FlagValid) == 0 && (gpu.Flags[k] & WaterColumns.FlagValid) == 0) continue;
-                    intervals++;
-                    float dc = cpu.Ceil[k] > 1e5f && gpu.Ceil[k] > 1e5f ? 0f : Mathf.Abs(cpu.Ceil[k] - gpu.Ceil[k]);
-                    if (Mathf.Abs(cpu.Floor[k] - gpu.Floor[k]) <= 1e-3f && dc <= 1e-3f && cpu.Flags[k] == gpu.Flags[k]) same++;
-                    linkTotal++;
-                    if (cpu.Links[k] == gpu.Links[k]) linkSame++;
+                    sampler.RefreshWorldParams(world);
+                    Assert.IsTrue(sampler.IsWorldGpuCapable, "the world did not resolve to GPU leaves");
+                    Assert.IsTrue(builder.Dispatch(sampler, gpu, 0, 0, world, out _), "Dispatch failed");
+                    mirror.ApplyAllNow(gpu, null);
                 }
-                // the hall's water here (air 0.3 m under its level): does a kept layer hold it?
-                float x = origin.x + (c % 64) + 0.5f, z = origin.z + (c / 64) + 0.5f, y = o.y - 0.3f;
-                if (!(world.Sample(new Vector3(x, y, z), 1f) < world.isoLevel)) continue;
-                lake++;
-                bool kept = false;
-                for (int l = 0; l < L; l++)
+                int sameRaw = 0, over = 0, overSame = 0, overOk = 0, drain = 0, drainSame = 0, drainOk = 0;
+                int intervals = 0, same = 0, linkSame = 0, linkTotal = 0, lake = 0, lakeOver = 0, lakeKept = 0;
+                for (int c = 0; c < cols; c++)
                 {
-                    int k = c * L + l;
-                    if ((cpu.Flags[k] & WaterColumns.FlagValid) != 0 && cpu.Floor[k] <= y && cpu.Ceil[k] >= y) kept = true;
+                    bool rawEq = cpu.RawCounts[c] == gpu.RawCounts[c];
+                    if (rawEq) sameRaw++;
+                    bool isOver = cpu.RawCounts[c] > L;
+                    // the lowest interval drains at the scan's bottom when the lowest sample is air (the tile's border
+                    // columns also carry the edge-drain flag on every slot, in both builds alike; `drains` counts only the
+                    // columns open at the bottom)
+                    bool drains = world.Sample(new Vector3(origin.x + (c % 64) + 0.5f, bottom, origin.z + (c / 64) + 0.5f), 1f) <= world.isoLevel;
+                    if (isOver) over++;
+                    if (drains) drain++;
+                    bool colOk = true;
+                    for (int l = 0; l < L; l++)
+                    {
+                        int k = c * L + l;
+                        if ((cpu.Flags[k] & WaterColumns.FlagValid) == 0 && (gpu.Flags[k] & WaterColumns.FlagValid) == 0) continue;
+                        intervals++;
+                        float dc = cpu.Ceil[k] > 1e5f && gpu.Ceil[k] > 1e5f ? 0f : Mathf.Abs(cpu.Ceil[k] - gpu.Ceil[k]);
+                        float df = Mathf.Abs(cpu.Floor[k] - gpu.Floor[k]);
+                        if (df <= 1e-3f && dc <= 1e-3f && cpu.Flags[k] == gpu.Flags[k]) same++;
+                        if (df > kSameInterval || dc > kSameInterval || cpu.Flags[k] != gpu.Flags[k]) colOk = false;
+                        linkTotal++;
+                        if (cpu.Links[k] == gpu.Links[k]) linkSame++;
+                    }
+                    if (rawEq && isOver) { overSame++; if (colOk) overOk++; }
+                    if (rawEq && drains) { drainSame++; if (colOk) drainOk++; }
+                    // the hall's water here (air 0.3 m under its level): does a kept layer hold it?
+                    float x = origin.x + (c % 64) + 0.5f, z = origin.z + (c / 64) + 0.5f, y = o.y - 0.3f;
+                    if (!(world.Sample(new Vector3(x, y, z), 1f) < world.isoLevel)) continue;
+                    lake++;
+                    bool kept = false;
+                    for (int l = 0; l < L; l++)
+                    {
+                        int k = c * L + l;
+                        if ((cpu.Flags[k] & WaterColumns.FlagValid) != 0 && cpu.Floor[k] <= y && cpu.Ceil[k] >= y) kept = true;
+                    }
+                    if (cpu.RawCounts[c] > L) lakeOver++;
+                    if (kept) lakeKept++;
                 }
-                if (cpu.RawCounts[c] > L) lakeOver++;
-                if (kept) lakeKept++;
+                UnityEngine.Debug.Log($"[WaterColumnsGpuTests] Cavernic hall at {o}: scan {bottom:F0}..{scanTop:F0} m; equal raw counts {sameRaw}/{cols}; " +
+                    $"{over} columns with > {L} intervals ({overOk}/{overSame} of those with equal raw counts equal), {drain} draining at the bottom " +
+                    $"({drainOk}/{drainSame} equal); intervals {intervals}, floor+ceil+flags equal {same}; links equal {linkSame}/{linkTotal}; " +
+                    $"lake columns {lake} ({lakeOver} with > {L} intervals), the water's interval kept in {lakeKept}");
+                Assert.GreaterOrEqual(sameRaw / (float)cols, 0.995f, "equal raw counts");
+                Assert.GreaterOrEqual(same / (float)intervals, 0.99f, "floor/ceil within 1e-3 m, flags equal");
+                Assert.GreaterOrEqual(linkSame / (float)linkTotal, 0.99f, "links");
+                Assert.Greater(overSame, 0, "columns with more intervals than layers (and equal raw counts): the keep rule is exercised");
+                Assert.GreaterOrEqual(overOk / (float)overSame, 0.999f, "columns with more intervals than layers: the same kept");
+                if (scan == 1)
+                {
+                    Assert.Greater(drainSame, 0, "columns whose lowest interval drains (the scan from under the lake's level)");
+                    Assert.GreaterOrEqual(drainOk / (float)drainSame, 0.999f, "columns draining at the bottom: the same kept");
+                }
             }
-            UnityEngine.Debug.Log($"[WaterColumnsGpuTests] Cavernic hall at {o}: scan {bottom:F0}..{scanTop:F0} m; {over} columns with > {L} intervals; " +
-                $"equal raw counts {sameRaw}/{cols}; intervals {intervals}, floor+ceil+flags equal {same}; links equal {linkSame}/{linkTotal}; " +
-                $"lake columns {lake} ({lakeOver} with > {L} intervals), the water's interval kept in {lakeKept}");
-            Assert.Greater(over, 0, "columns with more intervals than layers: the keep rule is exercised");
-            Assert.GreaterOrEqual(sameRaw / (float)cols, 0.995f, "equal raw counts");
-            Assert.GreaterOrEqual(same / (float)intervals, 0.99f, "floor/ceil within 1e-3 m, flags equal");
-            Assert.GreaterOrEqual(linkSame / (float)linkTotal, 0.99f, "links");
         }
 
         // ------------------------------------------------------------------ perf Task 6: links on the GPU, async mirror

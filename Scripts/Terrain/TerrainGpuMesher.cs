@@ -141,7 +141,22 @@ public class TerrainGpuMesher : IDisposable
     readonly MeshChunkDesc[] _descScratch = new MeshChunkDesc[MaxChunksPerBatch];
     readonly uint[] _countsScratch = new uint[kCountsLength];
 
+    // Vertex pulling (Task 3). With an arena, a direct batch copies each
+    // chunk's geometry into its own arena range at the counts hop and frees
+    // its output slot right there; null is the mesh path (CopyInto, slot held
+    // until the chunk applies). UploadToArena's staging pair for CPU-packed
+    // data: reused, grown on demand, sized in vertices / indices.
+    TerrainArena _arena;
+    ComputeBuffer _uploadVerts, _uploadIndices;
+
     public bool IsAvailable => _kClear >= 0 && _sampler != null && _sampler.IsWorldGpuCapable;
+
+    // UploadToArena works whenever CSCopyOut bound, whatever the world.
+    internal bool CanUploadToArena => _kCopyOut >= 0;
+
+    // The arena every later direct batch copies into (null: the mesh path).
+    // Main thread. Batches whose counts already landed keep what they got.
+    public void SetArena(TerrainArena arena) => _arena = arena;
 
     // `styleMaskShader` = Shaders/Compute/BiomeStyleMask.compute (optional).
     public TerrainGpuMesher(ComputeShader shader, TerrainGpuSampler sampler, ComputeShader styleMaskShader = null)
@@ -337,6 +352,7 @@ public class TerrainGpuMesher : IDisposable
         Slot slot = BeginBatch(jobs);
         if (slot == null) return false;
         bool holdSlot = false;
+        TerrainArena arena = directUpload && _arena != null && _arena.IsValid ? _arena : null;
         try
         {
             slot.counts.GetData(_countsScratch, 0, 0, kCountsLength); // blocking; 160 bytes, mask region included
@@ -347,7 +363,15 @@ public class TerrainGpuMesher : IDisposable
                 meshed[i] = true;
                 if (vcount <= 0 || icount <= 0) continue; // legitimately empty
 
-                if (directUpload)
+                if (arena != null)
+                {
+                    // Vertex pulling: copied into the job's own arena range
+                    // now; nothing refers to the slot afterwards (refs stays
+                    // 0, so it is released below). A failed allocation sends
+                    // the chunk to ChunkMesher.
+                    meshed[i] = CopySlotToArena(jobs[i], slot, i, vcount, icount, arena);
+                }
+                else if (directUpload)
                 {
                     // The caller applies every chunk before returning, so these
                     // references are all paid back inside this same call.
@@ -370,6 +394,9 @@ public class TerrainGpuMesher : IDisposable
         catch (Exception e)
         {
             Debug.LogException(e);
+            // The caller meshes every job on the CPU now: a range copied
+            // before the throw must not survive next to that build.
+            for (int i = 0; i < jobs.Count; i++) jobs[i].ReleaseArenaRange();
             return false;
         }
         finally
@@ -464,6 +491,26 @@ public class TerrainGpuMesher : IDisposable
             if (!DecodeCounts(batch.jobs[i], i, !batch.directUpload, batch.styleVersion, batch.styleRan, out vcounts[i], out icounts[i])) continue;
             if (vcounts[i] > 0 && icounts[i] > 0) reads += 2;
             else batch.meshed[i] = true; // legitimately empty chunk: nothing to read back
+        }
+
+        TerrainArena arena = batch.directUpload && _arena != null && _arena.IsValid ? _arena : null;
+        if (arena != null)
+        {
+            // Vertex pulling: nothing else comes back, and nothing waits for
+            // the apply. Each chunk with geometry is copied into its own arena
+            // range now (GPU commands run in order, so the copy reads this
+            // batch's output before any later batch can overwrite the slot),
+            // and the slot is free again at once. A failed allocation leaves
+            // meshed[i] false: that chunk falls back to ChunkMesher. Empty
+            // chunks were marked meshed by the decode loop above.
+            for (int i = 0; i < batch.count; i++)
+            {
+                if (vcounts[i] <= 0 || icounts[i] <= 0) continue;
+                batch.meshed[i] = CopySlotToArena(batch.jobs[i], batch.slot, i, vcounts[i], icounts[i], arena);
+            }
+            ReleaseSlot(batch.slot);
+            batch.onComplete?.Invoke(batch.meshed);
+            return;
         }
 
         if (batch.directUpload)
@@ -568,20 +615,120 @@ public class TerrainGpuMesher : IDisposable
         try
         {
             BindAll(_kCopyOut, slot);
-            _shader.SetBuffer(_kCopyOut, "_MeshVerts", vertexBuffer);
-            _shader.SetBuffer(_kCopyOut, "_MeshIndices", indexBuffer);
-            _shader.SetInt("_CopyChunk", job.gpuMeshChunk);
-            _shader.SetInt("_CopyVertexCount", job.vertexCount);
-            _shader.SetInt("_CopyIndexCount", job.indexCount);
-            // One dispatch covers both: threads below the vertex count copy
-            // vertices, the rest copy indices.
-            DispatchFlat(_kCopyOut, job.vertexCount + job.indexCount, _copyGroupSize);
+            // Bases 0: the chunk's own Mesh, byte for byte what it always got.
+            DispatchCopyOut(vertexBuffer, indexBuffer, job.gpuMeshChunk, job.vertexCount, job.indexCount, 0u, 0u);
             return true;
         }
         catch (Exception e)
         {
             Debug.LogException(e);
             return false;
+        }
+    }
+
+    // CSCopyOut for `v` vertices and `n` indices of slot chunk `chunk` (in
+    // whatever _Verts/_Indices are bound) into `dstVerts`/`dstIndices` at
+    // element bases vBase/iBase, every index plus vBase. One dispatch covers
+    // both: threads below the vertex count copy vertices, the rest indices.
+    void DispatchCopyOut(GraphicsBuffer dstVerts, GraphicsBuffer dstIndices, int chunk, int v, int n, uint vBase, uint iBase)
+    {
+        _shader.SetBuffer(_kCopyOut, "_MeshVerts", dstVerts);
+        _shader.SetBuffer(_kCopyOut, "_MeshIndices", dstIndices);
+        _shader.SetInt("_CopyChunk", chunk);
+        _shader.SetInt("_CopyVertexCount", v);
+        _shader.SetInt("_CopyIndexCount", n);
+        _shader.SetInt("_DstVertexBase", (int)vBase);
+        _shader.SetInt("_DstIndexBase", (int)iBase);
+        DispatchFlat(_kCopyOut, v + n, _copyGroupSize);
+    }
+
+    // Copies slot chunk `chunk` (v vertices, n indices) into a fresh arena
+    // range and hands the range to the job (job.arenaRange/arenaOwner). False
+    // when the arena has no room (or the copy could not be issued): nothing is
+    // allocated then, and the job holds no range.
+    bool CopySlotToArena(ChunkMeshJob job, Slot slot, int chunk, int v, int n, TerrainArena arena)
+    {
+        if (_kCopyOut < 0) return false;
+        if (!arena.TryAllocate((uint)v, (uint)n, out ArenaRange r)) return false;
+        try
+        {
+            BindAll(_kCopyOut, slot);
+            // Read after TryAllocate: a grow replaces both buffers.
+            DispatchCopyOut(arena.Vertices, arena.Indices, chunk, v, n, r.vertexStart, r.indexStart);
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            arena.Free(in r);
+            return false;
+        }
+        job.arenaRange = r;
+        job.arenaOwner = arena;
+        return true;
+    }
+
+    // Tests: copies the slot chunk `job` holds a mesh-path reference to into a
+    // fresh arena range, through the CopySlotToArena the pulled counts hop
+    // uses. One dispatch can then feed both a Mesh (CopyInto) and the arena:
+    // vertex order is NOT deterministic across dispatches (CSVertices and
+    // CSTransition take their slots with InterlockedAdd), so two separate
+    // batches of the same chunk are not byte-comparable.
+    internal bool CopyHeldSlotToArenaForTest(ChunkMeshJob job, TerrainArena arena)
+    {
+        if (job == null || arena == null || job.gpuMeshOwner != this) return false;
+        if (_slots == null || job.gpuMeshSlot < 0 || job.gpuMeshSlot >= _slots.Length) return false;
+        Slot slot = _slots[job.gpuMeshSlot];
+        if (slot.generation != job.gpuMeshGeneration) return false;
+        return CopySlotToArena(job, slot, job.gpuMeshChunk, job.vertexCount, job.indexCount, arena);
+    }
+
+    // Uploads a CPU-meshed job (packedVerts/packedIndices, chunk-local
+    // indices) into a fresh range of `arena`, by the same CSCopyOut as a GPU
+    // batch: the packed data goes into a reused staging pair (40-byte
+    // structured vertices, 4-byte indices) bound as slot chunk 0. The caller
+    // owns `r` on success. False, with nothing allocated, when the job has no
+    // geometry or data, the kernel is missing, or the arena has no room.
+    public bool UploadToArena(ChunkMeshJob job, TerrainArena arena, out ArenaRange r)
+    {
+        r = default;
+        if (job == null || arena == null || !arena.IsValid || _kCopyOut < 0) return false;
+        int v = job.vertexCount, n = job.indexCount;
+        if (v <= 0 || n <= 0) return false;
+        if (job.packedVerts == null || job.packedIndices == null ||
+            job.packedVerts.Length < v || job.packedIndices.Length < n) return false;
+        if (!arena.TryAllocate((uint)v, (uint)n, out r)) { r = default; return false; }
+        try
+        {
+            EnsureUploadBuffers(v, n);
+            // ComputeBuffer.SetData is ordered with the dispatches around it,
+            // so one staging pair serves every upload of a frame.
+            _uploadVerts.SetData(job.packedVerts, 0, 0, v);
+            _uploadIndices.SetData(job.packedIndices, 0, 0, n);
+            _shader.SetBuffer(_kCopyOut, "_Verts", _uploadVerts);
+            _shader.SetBuffer(_kCopyOut, "_Indices", _uploadIndices);
+            DispatchCopyOut(arena.Vertices, arena.Indices, 0, v, n, r.vertexStart, r.indexStart);
+            return true;
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            arena.Free(in r);
+            r = default;
+            return false;
+        }
+    }
+
+    void EnsureUploadBuffers(int v, int n)
+    {
+        if (_uploadVerts == null || _uploadVerts.count < v)
+        {
+            _uploadVerts?.Dispose();
+            _uploadVerts = new ComputeBuffer(Mathf.NextPowerOfTwo(Mathf.Max(v, 4096)), Marshal.SizeOf<ChunkMeshJob.PackedVertex>());
+        }
+        if (_uploadIndices == null || _uploadIndices.count < n)
+        {
+            _uploadIndices?.Dispose();
+            _uploadIndices = new ComputeBuffer(Mathf.NextPowerOfTwo(Mathf.Max(n, 12288)), sizeof(int));
         }
     }
 
@@ -959,6 +1106,9 @@ public class TerrainGpuMesher : IDisposable
         _transCellIdx?.Dispose(); _transCellIdx = null;
         _transVertInfo?.Dispose(); _transVertInfo = null;
         _transVertData?.Dispose(); _transVertData = null;
+        _uploadVerts?.Dispose(); _uploadVerts = null;
+        _uploadIndices?.Dispose(); _uploadIndices = null;
+        _arena = null; // the manager owns (and disposes) it
     }
 
     // Runs CSFloaters alone on one halo grid ((cells + 3)^3 samples, x fastest, as ChunkMesher's halo grid) and

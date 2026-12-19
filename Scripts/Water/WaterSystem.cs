@@ -1437,6 +1437,32 @@ public class WaterSystem : MonoBehaviour
         return true;
     }
 
+    // The upload's first use in a process costs milliseconds of its own whatever the mesh (2026-12-19 lab test: a 4180-
+    // vertex step 7 ms, an apply 19 ms): the JIT of the generic SetVertexBufferData / SetIndexBufferData instantiations
+    // and of this path, and the first native mesh setup. WaterCaveLakeQueue warms it once when it is made (main thread,
+    // before any lake lands), on a 4 x 4 footprint through the same bounded steps Tick takes, so no frame pays it.
+    // The learnt per-element costs are kept as they were.
+    static bool s_uploadWarm;
+    public static void WarmFootprintUpload()
+    {
+        if (s_uploadWarm) return;
+        s_uploadWarm = true;
+        double tv = s_ticksPerVertex, ti = s_ticksPerIndex;
+        var f = new WaterFootprint
+        {
+            origin = Vector3.zero, centre = new Vector3(2f, 0f, 2f), tangent = Vector3.right, bitangent = Vector3.forward,
+            up = Vector3.up, cellSize = 1f, width = 4, height = 4, wet = new bool[16],
+        };
+        f.wet[5] = f.wet[6] = f.wet[9] = f.wet[10] = true;
+        f.wetCount = 4;
+        PrecomputeFootprintMesh(f);
+        long far = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency;
+        for (int step = 0; step < 16 && !UploadFootprintMeshStep(f, far); step++) { }
+        var m = BuildFootprintMesh(f);
+        if (m != null) { if (Application.isPlaying) Object.Destroy(m); else Object.DestroyImmediate(m); }
+        s_ticksPerVertex = tv; s_ticksPerIndex = ti;
+    }
+
     public static Mesh BuildFootprintMesh(WaterFootprint f)
     {
         if (f == null || f.wet == null || f.wetCount == 0) return new Mesh { name = "WaterFootprint", hideFlags = HideFlags.DontSave };

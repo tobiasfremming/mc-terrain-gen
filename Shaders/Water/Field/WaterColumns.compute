@@ -2,11 +2,11 @@
 // One thread per column. _Density holds the terrain's raw density (positive = solid) for every column of the tile,
 // one column after another, _Count samples each, bottom to top at _Step -- the order TerrainGpuSampler.DispatchGrids
 // writes when each column is its own 1 x _Count x 1 request. Includes nothing from the density HLSL.
-// Streams the column: the last four open-air intervals live in a small ring and the first three in lo[] (intervals
-// thinner than _MinGap are dropped before they are counted, exactly as Extract does). Kept, as WaterColumns.KeepIndex:
-// up to four intervals all; more, the lowest WF_KEEP_LOW (from the second when the lowest drains at the scan's bottom)
-// and the topmost 4 - WF_KEEP_LOW.
-// CSExtract writes straight into the sim's own buffers (perf Task 7): _Floor/_Ceil/_Flags at (j*_GridN + i)*4 + l,
+// Streams the column: the last WF_L open-air intervals live in a small shift register and the first WF_KEEP_LOW + 1
+// in lf/lc (intervals thinner than _MinGap are dropped before they are counted, exactly as Extract does). Kept, as
+// WaterColumns.KeepIndex: up to WF_L intervals all; more, the lowest WF_KEEP_LOW (from the second when the lowest
+// drains at the scan's bottom) and the topmost WF_L - WF_KEEP_LOW.
+// CSExtract writes straight into the sim's own buffers (perf Task 7): _Floor/_Ceil/_Flags at (j*_GridN + i)*WF_L + l,
 // _Raw[gc] (the builder's N x N raw counts) and _Manning[gc], gc = j*_GridN + i. Manning: with _GpuManning, the
 // hardness is the biome weights from the sampler's flat column cache (one cell per column, so cell == column c)
 // against _BiomeHardness, summed in biome order as BiomeDensityField.SurfaceHardness does; without it, 0.035 (the
@@ -14,8 +14,8 @@
 //
 // CSLink mirrors WaterColumns.Link over a column rect of the sim's own buffers (_Floor/_Ceil/_Flags -> _Links), bit
 // for bit: the same comparisons in the same order, `precise` so fxc does not reassociate them. CSPackMirror packs a
-// rect of the sim's column data into _Mirror for the async CPU mirror (WaterColumnsMirror): 18 uints per column,
-// floor[4], ceil[4], flags[4], links[4] (floats as asuint), manning, raw count.
+// rect of the sim's column data into _Mirror for the async CPU mirror (WaterColumnsMirror): 4 * WF_L + 2 uints per
+// column, floor[WF_L], ceil[WF_L], flags[WF_L], links[WF_L] (floats as asuint), manning, raw count.
 #pragma kernel CSExtract
 #pragma kernel CSLink
 #pragma kernel CSPackMirror
@@ -24,7 +24,7 @@ StructuredBuffer<float> _Density;
 StructuredBuffer<float> _ColumnCache;    // TerrainGpuSampler's flat column cache: cell c at c * 24 (MC_COLUMN_STRIDE_FLAT)
 StructuredBuffer<float> _BiomeHardness;  // 8: Biome.hardness per slot, 0 for a null slot
 
-RWStructuredBuffer<float> _Floor;     // (j*_GridN + i)*4 + l, the sim's buffers
+RWStructuredBuffer<float> _Floor;     // (j*_GridN + i)*WF_L + l, the sim's buffers
 RWStructuredBuffer<float> _Ceil;
 RWStructuredBuffer<uint> _Flags;
 RWStructuredBuffer<uint> _Links;
@@ -43,7 +43,19 @@ uint _HardnessCount;  // biomes summed (min(biomes.Length, 8))
 static const uint WF_COLUMN_STRIDE_FLAT = 24u, WF_COLUMN_W = 0u;   // DensityColumnCache.hlsl's MC_COLUMN_STRIDE_FLAT / MC_COLUMN_W
 
 static const uint WF_VALID = 1u, WF_DRAIN = 2u, WF_SKY = 4u;
-#define WF_KEEP_LOW 2   // WaterColumns.KeepLow
+#define WF_L 6          // WaterColumns.Layers
+#define WF_KEEP_LOW 2   // WaterColumns.KeepLow (lf/lc below hold WF_KEEP_LOW + 1 intervals: written out for 2)
+
+// Pushes interval (pf, y, pd) on the column's record: the shift register of the last WF_L, and the first three.
+#define WF_PUSH(Y)                                                              \
+    {                                                                           \
+        [unroll] for (int q = 0; q < WF_L - 1; q++) { fl[q] = fl[q + 1]; ce[q] = ce[q + 1]; dr[q] = dr[q + 1]; } \
+        fl[WF_L - 1] = pf; ce[WF_L - 1] = (Y); dr[WF_L - 1] = pd;               \
+        if (cnt == 0) { lf[0] = pf; lc[0] = (Y); ld0 = pd; }                    \
+        else if (cnt == 1) { lf[1] = pf; lc[1] = (Y); }                         \
+        else if (cnt == 2) { lf[2] = pf; lc[2] = (Y); }                         \
+        cnt++;                                                                  \
+    }
 
 [numthreads(64, 1, 1)]
 void CSExtract(uint3 tid : SV_DispatchThreadID)
@@ -55,9 +67,9 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
     bool edge = i == 0 || j == 0 || i == _GridN - 1 || j == _GridN - 1;
 
     uint baseIdx = c * _Count;
-    float fl[4] = { 0, 0, 0, 0 };
-    float ce[4] = { 0, 0, 0, 0 };
-    bool dr[4] = { false, false, false, false };
+    float fl[WF_L], ce[WF_L];
+    bool dr[WF_L];
+    [unroll] for (int z = 0; z < WF_L; z++) { fl[z] = 0.0; ce[z] = 0.0; dr[z] = false; }
     float lf[3] = { 0, 0, 0 };   // the first three intervals, bottom up (WF_KEEP_LOW <= 2, plus one for the drain skip)
     float lc[3] = { 0, 0, 0 };
     bool ld0 = false;            // the first one drains (only it can: its floor is the scan's bottom)
@@ -76,43 +88,25 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
         {
             float y = _YBottom + ((float)(k - 1) + prev / (prev - b)) * _Step;
             if (nowAir) { pf = y; pd = false; }
-            else if (y - pf >= _MinGap)
-            {
-                fl[0] = fl[1]; fl[1] = fl[2]; fl[2] = fl[3]; fl[3] = pf;
-                ce[0] = ce[1]; ce[1] = ce[2]; ce[2] = ce[3]; ce[3] = y;
-                dr[0] = dr[1]; dr[1] = dr[2]; dr[2] = dr[3]; dr[3] = pd;
-                if (cnt == 0) { lf[0] = pf; lc[0] = y; ld0 = pd; }
-                else if (cnt == 1) { lf[1] = pf; lc[1] = y; }
-                else if (cnt == 2) { lf[2] = pf; lc[2] = y; }
-                cnt++;
-            }
+            else if (y - pf >= _MinGap) WF_PUSH(y)
             air = nowAir;
         }
         prev = b;
     }
-    if (air && 1e6 - pf >= _MinGap)
-    {
-        fl[0] = fl[1]; fl[1] = fl[2]; fl[2] = fl[3]; fl[3] = pf;
-        ce[0] = ce[1]; ce[1] = ce[2]; ce[2] = ce[3]; ce[3] = 1e6;
-        dr[0] = dr[1]; dr[1] = dr[2]; dr[2] = dr[3]; dr[3] = pd;
-        if (cnt == 0) { lf[0] = pf; lc[0] = 1e6; ld0 = pd; }
-        else if (cnt == 1) { lf[1] = pf; lc[1] = 1e6; }
-        else if (cnt == 2) { lf[2] = pf; lc[2] = 1e6; }
-        cnt++;
-    }
+    if (air && 1e6 - pf >= _MinGap) WF_PUSH(1e6)
 
     uint gc = j * _GridN + i;
     _Raw[gc] = cnt;
-    int n = min(cnt, 4);
+    int n = min(cnt, WF_L);
     [unroll]
-    for (int l = 0; l < 4; l++)
+    for (int l = 0; l < WF_L; l++)
     {
-        uint o = gc * 4 + l;
+        uint o = gc * WF_L + l;
         uint f = 0; float fo = 0.0, co = 0.0;
         if (l < n)
         {
             bool d;
-            if (cnt > 4 && l < WF_KEEP_LOW)
+            if (cnt > WF_L && l < WF_KEEP_LOW)
             {
                 // one of the lowest intervals (WaterColumns.KeepIndex); never a drain: a draining lowest one is skipped
                 int s = (ld0 ? 1 : 0) + l;
@@ -122,7 +116,7 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
             }
             else
             {
-                int s = l + 4 - n;   // the ring: interval cnt - 4 + l when cnt > 4
+                int s = l + WF_L - n;   // the shift register: interval cnt - WF_L + l when cnt > WF_L
                 fo = fl[s]; co = ce[s]; d = dr[s];
             }
             f = WF_VALID;
@@ -145,12 +139,12 @@ void CSExtract(uint3 tid : SV_DispatchThreadID)
 
 // ---------------------------------------------------------------- links and the CPU mirror
 
-RWStructuredBuffer<uint> _Mirror;     // ((j - _RJ0)*_RW + (i - _RI0))*18
+RWStructuredBuffer<uint> _Mirror;     // ((j - _RJ0)*_RW + (i - _RI0))*WF_MIRROR_STRIDE
 uint _RI0, _RJ0, _RW, _RH;            // the rect, clamped to the grid by the caller
 uint _HasRaw;
 float _StepUp;
 
-static const uint WF_MIRROR_STRIDE = 18u;
+static const uint WF_MIRROR_STRIDE = 4u * WF_L + 2u;   // WaterColumnsMirror.Stride
 
 [numthreads(8, 8, 1)]
 void CSLink(uint3 tid : SV_DispatchThreadID)
@@ -160,9 +154,9 @@ void CSLink(uint3 tid : SV_DispatchThreadID)
     int i = (int)(_RI0 + tid.x), j = (int)(_RJ0 + tid.y);
     const float NEG_INF = asfloat(0xff800000u), POS_INF = asfloat(0x7f800000u);
     [loop]
-    for (int l = 0; l < 4; l++)
+    for (int l = 0; l < WF_L; l++)
     {
-        uint idx = (uint)((j * n + i) * 4 + l);
+        uint idx = (uint)((j * n + i) * WF_L + l);
         uint packed = 0xffffffffu;
         if ((_Flags[idx] & WF_VALID) != 0u)
         {
@@ -176,9 +170,9 @@ void CSLink(uint3 tid : SV_DispatchThreadID)
                 {
                     float bestBelow = NEG_INF, lowest = POS_INF;
                     int below = -1, low = -1;
-                    for (int k = 0; k < 4; k++)
+                    for (int k = 0; k < WF_L; k++)
                     {
-                        uint nidx = (uint)((nj * n + ni) * 4 + k);
+                        uint nidx = (uint)((nj * n + ni) * WF_L + k);
                         if ((_Flags[nidx] & WF_VALID) == 0u) continue;
                         float nb = _Floor[nidx], nc = _Ceil[nidx];
                         precise float overlap = min(c, nc) - max(b, nb);
@@ -204,14 +198,14 @@ void CSPackMirror(uint3 tid : SV_DispatchThreadID)
     uint gc = (_RJ0 + tid.y) * _GridN + _RI0 + tid.x;
     uint o = (tid.y * _RW + tid.x) * WF_MIRROR_STRIDE;
     [unroll]
-    for (uint l = 0; l < 4u; l++)
+    for (uint l = 0; l < (uint)WF_L; l++)
     {
-        uint k = gc * 4u + l;
+        uint k = gc * (uint)WF_L + l;
         _Mirror[o + l] = asuint(_Floor[k]);
-        _Mirror[o + 4u + l] = asuint(_Ceil[k]);
-        _Mirror[o + 8u + l] = _Flags[k];
-        _Mirror[o + 12u + l] = _Links[k];
+        _Mirror[o + (uint)WF_L + l] = asuint(_Ceil[k]);
+        _Mirror[o + 2u * WF_L + l] = _Flags[k];
+        _Mirror[o + 3u * WF_L + l] = _Links[k];
     }
-    _Mirror[o + 16u] = asuint(_Manning[gc]);
-    _Mirror[o + 17u] = _HasRaw != 0u ? asuint(_Raw[gc]) : 0u;
+    _Mirror[o + 4u * WF_L] = asuint(_Manning[gc]);
+    _Mirror[o + 4u * WF_L + 1u] = _HasRaw != 0u ? asuint(_Raw[gc]) : 0u;
 }

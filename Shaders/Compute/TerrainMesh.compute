@@ -129,6 +129,12 @@ RWByteAddressBuffer _MeshIndices;
 uint _CopyChunk;        // which chunk slot in _Verts/_Indices to copy from
 uint _CopyVertexCount;
 uint _CopyIndexCount;
+// Destination bases, in elements (vertices / indices), for a copy into one
+// range of the shared terrain arena (TerrainArena, vertex pulling). Indices
+// are rebased by _DstVertexBase so they are absolute arena vertex indices.
+// A copy into a chunk's own Mesh sets both to 0: the same bytes as before.
+uint _DstVertexBase;
+uint _DstIndexBase;
 
 // ---------------------------------------------------------------- indexing --
 
@@ -870,7 +876,7 @@ void CSCopyOut(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadI
     if (gi < _CopyVertexCount)
     {
         MCVertex v = _Verts[_CopyChunk * _VertexCapacity + gi];
-        uint a = gi * MC_VERTEX_STRIDE;
+        uint a = (_DstVertexBase + gi) * MC_VERTEX_STRIDE;
         _MeshVerts.Store3(a, asuint(v.position));
         _MeshVerts.Store3(a + 12u, asuint(v.normal));
         _MeshVerts.Store4(a + 24u, asuint(v.color));
@@ -879,6 +885,6 @@ void CSCopyOut(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadI
     {
         uint k = gi - _CopyVertexCount;
         if (k >= _CopyIndexCount) return;
-        _MeshIndices.Store(k * 4u, _Indices[_CopyChunk * _IndexCapacity + k]);
+        _MeshIndices.Store((_DstIndexBase + k) * 4u, _Indices[_CopyChunk * _IndexCapacity + k] + _DstVertexBase);
     }
 }

@@ -101,5 +101,37 @@ namespace TerrainGen.Tests
             }
             finally { Object.DestroyImmediate(field); }
         }
+
+        // 2026-12-19 lake round 3: one pour per lake (WaterCaveLakeQueue.onePourPerLake). Waits is symmetric - a seed
+        // waits for a running pour when either box holds the other's seed; Covered needs the poured lake to stand at the
+        // seed's design level (a spilled pour, lowered to its spill, does not cover a seed it might have held).
+        [Test]
+        public void LakeQueue_WaitsIsSymmetric_CoveredNeedsTheDesignLevel()
+        {
+            var small = new WaterCaveLakes.Request { seed = new Vector3(0f, 0f, 0f), targetLevel = 2f, boxSize = 20f };
+            var big = new WaterCaveLakes.Request { seed = new Vector3(40f, 0f, 0f), targetLevel = 2f, boxSize = 100f };
+            Assert.IsTrue(WaterCaveLakeQueue.WaitsFor(small, big), "the big box holds the small one's seed");
+            Assert.IsTrue(WaterCaveLakeQueue.WaitsFor(big, small), "symmetric: the big one waits for the small one too");
+            var other = big; other.targetLevel = 2.2f;
+            Assert.IsFalse(WaterCaveLakeQueue.WaitsFor(small, other), "another level: another lake");
+            var far = big; far.seed = new Vector3(60f, 0f, 0f);
+            Assert.IsFalse(WaterCaveLakeQueue.WaitsFor(small, far), "neither box holds the other's seed");
+
+            var fp = new WaterFootprint
+            {
+                origin = new Vector3(-10f, 2f, -10f), centre = new Vector3(0f, 2f, 0f), tangent = Vector3.right, bitangent = Vector3.forward,
+                up = Vector3.up, cellSize = 1f, width = 20, height = 20, wet = new bool[400],
+            };
+            for (int k = 0; k < fp.wet.Length; k++) fp.wet[k] = true;
+            var poured = new WaterCaveLakes.Result { ok = true, desc = new WaterBodyDesc { level = 2f, footprint = fp } };
+            var j = new WaterCaveLakes.Request { seed = new Vector3(3f, 0f, 3f), targetLevel = 2f, boxSize = 20f };
+            Assert.IsTrue(WaterCaveLakeQueue.CoveredBy(j, small, poured), "in the footprint, same level");
+            var spilled = new WaterCaveLakes.Result { ok = true, spilled = true, desc = new WaterBodyDesc { level = 1.2f, footprint = fp } };
+            Assert.IsFalse(WaterCaveLakeQueue.CoveredBy(j, small, spilled), "the pour spilled 0.8 m under the design level: not this lake");
+            spilled.desc.level = 1.98f;
+            Assert.IsTrue(WaterCaveLakeQueue.CoveredBy(j, small, spilled), "a spill within kSameLevel of it: the same lake");
+            var outside = j; outside.seed = new Vector3(30f, 0f, 0f);
+            Assert.IsFalse(WaterCaveLakeQueue.CoveredBy(outside, small, poured), "outside the footprint");
+        }
     }
 }

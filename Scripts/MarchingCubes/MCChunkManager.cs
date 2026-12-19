@@ -38,6 +38,12 @@ public class MCChunkManager : MonoBehaviour
     public ComputeShader styleMaskCompute;
     public const string StyleMaskComputePath = "Assets/TerrainGen/Shaders/Compute/BiomeStyleMask.compute";
 
+    [Tooltip("Draw terrain from GPU buffers (vertex pulling) instead of one Mesh per chunk. Play mode only; edit mode always uses meshes. Switching rebuilds every chunk.")]
+    public bool vertexPulling = false;
+    [Tooltip("Optional. Shaders/Compute/TerrainArena.compute -- grows the shared terrain arena (vertex pulling). In the Editor it is loaded from its default path when unset.")]
+    public ComputeShader arenaCompute;
+    public const string ArenaComputePath = "Assets/TerrainGen/Shaders/Compute/TerrainArena.compute";
+
     // Per-chunk biome materials (plan 2026-12-19-per-chunk-biome-materials).
     public enum StyleMaterialMode { PerChunk, WorldUnion }
 
@@ -136,6 +142,35 @@ public class MCChunkManager : MonoBehaviour
     int _inFlightDirty;
     TerrainGpuSampler _gpuSampler;
     TerrainGpuMesher _gpuMesher;
+
+    // Vertex pulling (Task 3). The shared geometry arena, play mode only
+    // (EnsurePulled), and the mode every current chunk and job was built in.
+    // A chunk's geometry lives in its Mesh or in an arena range, never both,
+    // so the two only change together: ApplyPendingRefresh clears every
+    // chunk when UsePulling stops matching _pulledActive.
+    TerrainArena _arena;
+    bool _pulledActive;
+
+    // Vertex pulling, Task 4: what pulled chunks draw, one record each
+    // (MarchingChunk.DrawList). Created with the first arena and kept for the
+    // manager's life (chunks hold handles into it); its per-camera GPU
+    // buffers go with the arena. Drawn from beginCameraRendering while
+    // _pulledActive (SyncCameraHook); with pulling off it never exists.
+    TerrainDrawList _drawList;
+    [NonSerialized] bool _cameraHooked; // a domain reload drops the subscription; never keep the flag
+    // The pulled union material: _runtimeMaterial with the vertex-only
+    // keyword MC_TERRAIN_PULLED (SandTerrain, Task 5). Synced in
+    // WriteBiomeMaterialProps, destroyed with _runtimeMaterial; the source a
+    // pulled TerrainStyleMaterials is built from (per-chunk biome materials Task 7).
+    Material _pulledRuntimeMaterial;
+    const string kPulledKeyword = "MC_TERRAIN_PULLED";
+    Light _fallbackSun;
+    float _fallbackSunNextSearch;
+
+    // Pulling is wanted and can run: vertexPulling, Play mode, a valid arena
+    // and a mesher that can copy into it.
+    internal bool UsePulling => vertexPulling && Application.isPlaying && _arena != null && _arena.IsValid &&
+                                _gpuMesher != null && _gpuMesher.CanUploadToArena;
 
     // Per-chunk raw (pre-edit) base density, cached across rebuilds so an
     // EDIT-ONLY rebuild (footprints/digging -- the chunk itself didn't move
@@ -391,7 +426,23 @@ public class MCChunkManager : MonoBehaviour
         // pushes the style params version that vouches for its buffers.
         if (_gpuSampler != null) RefreshGpuParams();
         RefreshTerrainMaterial();
+#if UNITY_EDITOR
+        UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
+        UnityEditor.EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+#endif
+        SyncCameraHook();
     }
+
+#if UNITY_EDITOR
+    // The arena is native GPU memory held by a plain class: never let a
+    // domain reload or the end of Play mode orphan it.
+    void OnBeforeAssemblyReload() => DisposeArena();
+
+    void OnPlayModeStateChanged(UnityEditor.PlayModeStateChange change)
+    {
+        if (change == UnityEditor.PlayModeStateChange.ExitingPlayMode) DisposeArena();
+    }
+#endif
 
     void OnDisable()
     {
@@ -405,8 +456,170 @@ public class MCChunkManager : MonoBehaviour
             RebindTerrainMaterial();
         }
         _gpuSampler?.StopBackgroundWork(); // the cave atlas worker; see CaveGpuAtlas.StopWorker
+#if UNITY_EDITOR
+        UnityEditor.AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
+        UnityEditor.EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
+#endif
+        DisposeArena();
+        SetCameraHook(false);
         if (Instance == this) Instance = null;
     }
+
+    // Creates the arena when pulling is wanted (Play mode only; edit mode
+    // always meshes). Cheap when there is nothing to do.
+    void EnsurePulled()
+    {
+        if (!vertexPulling || !Application.isPlaying || _arena != null) return;
+        if (_gpuMesher == null || !_gpuMesher.CanUploadToArena) return;
+#if UNITY_EDITOR
+        if (arenaCompute == null)
+            arenaCompute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(ArenaComputePath);
+#endif
+        if (arenaCompute == null) return;
+        var arena = new TerrainArena(arenaCompute);
+        if (arena.IsValid) _arena = arena;
+        else arena.Dispose();
+        if (_arena != null && _drawList == null)
+            _drawList = new TerrainDrawList { MaterialFor = _ => PulledTerrainMaterial };
+    }
+
+    // Frees the arena once nothing can still read it: every readback lands
+    // first (a collider readback's pinned range, a grown arena's retired
+    // buffers). Chunks built into it then draw nothing, so the world is
+    // rebuilt on the next refresh; their frees into a disposed arena are
+    // ignored.
+    void DisposeArena()
+    {
+        if (_arena == null) return;
+        _gpuMesher?.SetArena(null); // a counts hop landing in the wait below takes the mesh path
+        UnityEngine.Rendering.AsyncGPUReadback.WaitAllRequests();
+        _arena.Dispose();
+        _arena = null;
+        _drawList?.ReleaseBuffers(); // the records stay; ClearAllChunks removes them with their chunks
+        if (_pulledActive)
+        {
+            // Chunks still hold ranges of the disposed arena: rebuild the
+            // world (on the next Update, i.e. once re-enabled) in whatever
+            // mode applies then.
+            _pulledActive = false;
+            if (Application.isPlaying) _pendingRefresh = true;
+        }
+        SyncCameraHook();
+    }
+
+    // ------------------------------------------- vertex pulling: drawing --
+
+    // Registered exactly while pulled chunks exist and the manager is
+    // enabled: with pulling off no camera pays anything.
+    void SyncCameraHook() => SetCameraHook(_pulledActive && isActiveAndEnabled);
+
+    void SetCameraHook(bool on)
+    {
+        if (on == _cameraHooked) return;
+        if (on) UnityEngine.Rendering.RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
+        else UnityEngine.Rendering.RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
+        _cameraHooked = on;
+    }
+
+    // Every camera that should see terrain (TerrainDrawList.ShouldDraw: Game,
+    // Scene view, the water's planar reflection) culls and draws the pulled
+    // chunks for itself, shadow casters included. Gated on _pulledActive (the
+    // mode the chunks were BUILT in), not on UsePulling: between an Inspector
+    // toggle and the rebuild it triggers, the chunks still draw.
+    void OnBeginCameraRendering(UnityEngine.Rendering.ScriptableRenderContext ctx, Camera cam)
+    {
+        if (!_pulledActive || _drawList == null || _arena == null || !_arena.IsValid) return;
+        int layer = worldConfig ? worldConfig.terrainLayer : 0;
+        if (!TerrainDrawList.ShouldDraw(cam, layer)) return;
+        Light sun = TerrainSun();
+        float shadowDistance = ShadowSweepDistance(cam, sun);
+        _drawList.Draw(cam, _arena, layer, shadowDistance > 0f ? sun : null, shadowDistance);
+    }
+
+    // The main light, chosen as PlantScatter.MainLight chooses it:
+    // RenderSettings.sun, else the brightest active directional light,
+    // searched at most once a second while none is cached.
+    Light TerrainSun()
+    {
+        if (RenderSettings.sun != null) return RenderSettings.sun;
+        if (_fallbackSun != null && _fallbackSun.isActiveAndEnabled && _fallbackSun.type == LightType.Directional) return _fallbackSun;
+        if (Time.realtimeSinceStartup < _fallbackSunNextSearch) return null;
+        _fallbackSunNextSearch = Time.realtimeSinceStartup + 1f;
+        _fallbackSun = null;
+        foreach (Light l in FindObjectsByType<Light>(FindObjectsSortMode.None))   // allocates; only while no sun is set
+            if (l.isActiveAndEnabled && l.type == LightType.Directional && (_fallbackSun == null || l.intensity > _fallbackSun.intensity))
+                _fallbackSun = l;
+        return _fallbackSun;
+    }
+
+    // URP's shadow distance when `cam` renders main-light shadows from `sun`,
+    // else 0 (frustum-only cull), as PlantScatter.BuildSweptCullVolume decides.
+    static float ShadowSweepDistance(Camera cam, Light sun)
+    {
+        if (sun == null || !sun.isActiveAndEnabled || sun.type != LightType.Directional || sun.shadows == LightShadows.None) return 0f;
+        if (cam.TryGetComponent(out UnityEngine.Rendering.Universal.UniversalAdditionalCameraData camData) && !camData.renderShadows) return 0f;
+        var rpa = QualitySettings.renderPipeline != null ? QualitySettings.renderPipeline : UnityEngine.Rendering.GraphicsSettings.defaultRenderPipeline;
+        float d = QualitySettings.shadowDistance;
+        if (rpa is UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset urp)
+        {
+            if (!urp.supportsMainLightShadows) return 0f;
+            d = urp.shadowDistance;
+        }
+        return d > 0f ? d : 0f;
+    }
+
+    // The material pulled chunks draw with (TerrainDrawList.MaterialFor):
+    // made from _runtimeMaterial on first use when no refresh has made it yet.
+    internal Material PulledTerrainMaterial
+    {
+        get
+        {
+            if (_pulledRuntimeMaterial == null && _runtimeMaterial != null) SyncPulledMaterial(_runtimeMaterial, force: true);
+            return _pulledRuntimeMaterial;
+        }
+    }
+
+    // Properties (and with them the keywords) from the union material, then
+    // MC_TERRAIN_PULLED. Only once pulling has been used: with pulling off
+    // there is no second material.
+    void SyncPulledMaterial(Material m, bool force = false)
+    {
+        if (m == null || m != _runtimeMaterial) return;
+        if (_pulledRuntimeMaterial == null)
+        {
+            if (!force && !_pulledActive) return;
+            _pulledRuntimeMaterial = new Material(m)
+            {
+                name = m.name.Replace(" (Terrain Runtime)", "") + " (Terrain Pulled)",
+                hideFlags = HideFlags.DontSave, // never serialized into the scene
+            };
+        }
+        else
+        {
+            if (_pulledRuntimeMaterial.shader != m.shader) _pulledRuntimeMaterial.shader = m.shader;
+            _pulledRuntimeMaterial.CopyPropertiesFromMaterial(m); // keywords and render queue too
+        }
+        _pulledRuntimeMaterial.EnableKeyword(kPulledKeyword);
+    }
+
+    void DestroyPulledMaterial()
+    {
+        if (_pulledRuntimeMaterial == null) return;
+#if UNITY_EDITOR
+        if (!Application.isPlaying) DestroyImmediate(_pulledRuntimeMaterial);
+        else Destroy(_pulledRuntimeMaterial);
+#else
+        Destroy(_pulledRuntimeMaterial);
+#endif
+        _pulledRuntimeMaterial = null;
+    }
+
+    // No chunk and no job exists yet (or any more): the build mode can be
+    // chosen without a rebuild.
+    bool NothingBuilt() =>
+        _chunks.Count == 0 && _retiring.Count == 0 && _inFlight.Count == 0 && _gpuPending.Count == 0 &&
+        _readyForMeshing.Count == 0 && _gpuInFlightBatches.Count == 0 && _gpuMeshPending.Count == 0 &&
+        _gpuMeshBatches.Count == 0 && _readyToApply.Count == 0 && _heldBuilds.Count == 0;
 
     // Inspector tweaks to any Biome / density-field asset hot-reload the world.
     void OnTerrainTuningChanged()
@@ -506,6 +719,7 @@ public class MCChunkManager : MonoBehaviour
     void DestroyRuntimeMaterial()
     {
         DisposeStyleMaterials();
+        DestroyPulledMaterial();
         if (_runtimeMaterial == null) { _runtimeMaterialSource = null; return; }
 #if UNITY_EDITOR
         if (!Application.isPlaying) DestroyImmediate(_runtimeMaterial);
@@ -540,6 +754,7 @@ public class MCChunkManager : MonoBehaviour
             // No biome list: one material, no masks (as before, untouched keywords).
             DisposeStyleMaterials();
             SetStyleParams(default);
+            SyncPulledMaterial(m);
             return;
         }
 
@@ -603,6 +818,9 @@ public class MCChunkManager : MonoBehaviour
         // them, and the version pushed here vouches for every later dispatch.
         SetStyleParams(EffectiveStyleMaterials == StyleMaterialMode.PerChunk
             ? BiomeStyleMaskParams.From(world, planet) : default);
+
+        // The pulled union material: these properties, then MC_TERRAIN_PULLED.
+        SyncPulledMaterial(m);
     }
 
     // New mask snapshot: bump the version when it changed (masks from the old
@@ -800,6 +1018,10 @@ public class MCChunkManager : MonoBehaviour
     void ApplyTerrainMaterial(MarchingChunk chunk)
     {
         if (chunk == null) return;
+        // Pulled: the renderer is off and the material is resolved per bucket
+        // at draw time (TerrainDrawList.MaterialFor). A chunk going back to the
+        // mesh path gets its material here again (CreateChunk sets Arena first).
+        if (chunk.Arena != null) return;
         var r = chunk.GetComponent<MeshRenderer>();
         if (r == null) return;
 
@@ -876,6 +1098,14 @@ public class MCChunkManager : MonoBehaviour
             // every call of this pushes (and if need be bumps) it again.
             _gpuMesher.SetStyleMaskParams(_styleParams, _styleParamsVersion);
         }
+
+        // Vertex pulling: the mode is chosen here only while nothing is built
+        // (the first refresh); afterwards a change goes through
+        // ApplyPendingRefresh, which rebuilds the world.
+        EnsurePulled();
+        if (UsePulling != _pulledActive && NothingBuilt()) _pulledActive = UsePulling;
+        _gpuMesher?.SetArena(_pulledActive ? _arena : null);
+        SyncCameraHook();
     }
 
     static void DestroyField(ref ModifiedDensityField f)
@@ -929,6 +1159,9 @@ public class MCChunkManager : MonoBehaviour
         DestroyField(ref _renderField);
         DestroyField(ref _physicsField);
         _gpuMesher?.Dispose();
+        DisposeArena(); // after every readback (it waits on them); OnDisable normally did it already
+        SetCameraHook(false);
+        _drawList?.Dispose();
         _gpuSampler?.Dispose();
     }
 
@@ -967,6 +1200,17 @@ public class MCChunkManager : MonoBehaviour
     void ApplyPendingRefresh()
     {
         _pendingRefresh = false;
+        // Vertex pulling switched (or its arena was lost): every chunk and
+        // job of the old mode goes, and the world streams back in the new
+        // one (Update recomputes the targets: the boxes are invalid now).
+        EnsurePulled();
+        if (UsePulling != _pulledActive)
+        {
+            ClearAllChunks();
+            _pulledActive = UsePulling;
+            if (!_pulledActive) DisposeArena();
+            SyncCameraHook();
+        }
         MarkAllForRebuild(); // settings may have changed: regenerate all (streamed)
         _boxesValid = false;
         RefreshGpuParams(); // keep GPU tunables in sync with whatever triggered this
@@ -977,6 +1221,7 @@ public class MCChunkManager : MonoBehaviour
 
     void Update()
     {
+        _arena?.BeginFrame(); // fenced ranges come back, retired buffers go
         if (!target) return;
         TerrainMaterialStack.UpdateUVOrigin(target.position); // globe-precision texture coordinates
 
@@ -1802,8 +2047,10 @@ public class MCChunkManager : MonoBehaviour
     {
         job.ClearGpuRawFlags();
         // Every completion path routes through here, which is exactly the
-        // property the GPU output slot's reference counting needs.
+        // property the GPU output slot's reference counting needs -- and an
+        // arena range the job still owns (vertex pulling) needs the same.
         job.ReleaseGpuMesh();
+        job.ReleaseArenaRange();
     }
 
     // Shared staleness handling for the two new pre-CPU-meshing gates (GPU
@@ -2184,7 +2431,7 @@ public class MCChunkManager : MonoBehaviour
                 // straight from its GPU slot, which is freed as usual), swapped
                 // in by the commit. A failed upload is caught HERE, before the
                 // group can count the member as ready.
-                if (job.gpuMeshOwner != null) directBuildsStaged++;
+                if (job.gpuMeshOwner != null || job.HoldsArenaRange) directBuildsStaged++;
                 if (!HasUsableBounds(job) || !held.StageBuild(job))
                 {
                     _stagedMasks.Remove(f.key);
@@ -2201,7 +2448,7 @@ public class MCChunkManager : MonoBehaviour
                 if (!_swap.TryGetMember(f.key, out var sm) || sm.done) _swapPlanDirty = true;
                 return false; // the job itself is done
             }
-            if (job.gpuMeshOwner != null)
+            if (job.gpuMeshOwner != null || job.HoldsArenaRange)
             {
                 // Only a guard: a level-0 chunk does mesh direct now, but its
                 // transition mask is always 0, so it is never held. Parking
@@ -2597,6 +2844,10 @@ public class MCChunkManager : MonoBehaviour
         // rings before their region is re-generated at level 0.
         chunk.generateCollider = key.level == 0;
         chunk.gameObject.layer = worldConfig ? worldConfig.terrainLayer : 0;
+        // Vertex pulling: where this chunk's geometry goes (null: its Mesh).
+        chunk.Uploader = _pulledActive ? _gpuMesher : null;
+        chunk.Arena = _pulledActive ? _arena : null;
+        chunk.DrawList = _pulledActive ? _drawList : null; // after Arena: the record needs both
     }
 
     MarchingChunk CreateChunk(ChunkKey key)
@@ -2721,11 +2972,11 @@ public class MCChunkManager : MonoBehaviour
         // Same treatment for the GPU-meshing track: its in-flight readbacks
         // are dropped by the _gpuGeneration bump below, exactly like the
         // density track's.
-        foreach (var f in _readyToApply) f.job.ReleaseGpuMesh();
+        foreach (var f in _readyToApply) { f.job.ReleaseGpuMesh(); f.job.ReleaseArenaRange(); }
         _gpuMeshPending.Clear();
         _gpuMeshBatches.Clear();
         _readyToApply.Clear();
-        foreach (var kv in _heldBuilds) kv.Value.job.ReleaseGpuMesh();
+        foreach (var kv in _heldBuilds) { kv.Value.job.ReleaseGpuMesh(); kv.Value.job.ReleaseArenaRange(); }
         _heldBuilds.Clear();
         _stagedMasks.Clear(); // the chunks themselves are released below
         _swap.Clear();
@@ -2752,6 +3003,9 @@ public class MCChunkManager : MonoBehaviour
             if (e.chunk != null) ReleaseChunk(e.chunk);
         _chunks.Clear();
         _retiring.Clear();
+        // Vertex pulling: every range above was freed; anything that escaped
+        // is fenced here too (a later free of it is ignored, never a throw).
+        _arena?.Reset();
         _generatedNeeds.Clear();
         _dirty.Clear();
         _dirtyPhysics.Clear();
@@ -2804,6 +3058,7 @@ public class MCChunkManager : MonoBehaviour
         // out on its own -- see MarchingChunk.CancelPendingColliderBake).
         ch.CancelPendingColliderBake();
         ch.DropStaged();
+        ch.ReleasePulled(); // its arena ranges (a readback in flight keeps its own until it lands)
 
         if (usePooling && Application.isPlaying && _pool.Count < maxPoolSize)
         {

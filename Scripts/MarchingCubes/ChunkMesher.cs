@@ -165,6 +165,40 @@ public class ChunkMeshJob
         owner.ReleaseChunkSlot(gpuMeshSlot, gpuMeshGeneration);
     }
 
+    // Vertex pulling (Task 3): this job's finished geometry already sits in
+    // one range of the shared terrain arena. A direct GPU batch copies it
+    // there at the counts hop (TerrainGpuMesher.OnCountsReady/MeshBatchSync)
+    // and frees its output slot at once. The job OWNS the range until a chunk
+    // takes it (TakeArenaRange); every other completion path frees it through
+    // ReleaseArenaRange, which MCChunkManager.ClearGpuRaw calls exactly as it
+    // releases a GPU slot. Never touched by ResetOutputs: clearing it there
+    // would leak the range.
+    internal ArenaRange arenaRange;
+    internal TerrainArena arenaOwner;
+
+    internal bool HoldsArenaRange => arenaOwner != null && arenaRange.IsValid;
+
+    // Hands the range to the caller, who then owns it (frees it exactly once).
+    // False (r = default) when the job holds none.
+    internal bool TakeArenaRange(out ArenaRange r)
+    {
+        bool held = HoldsArenaRange;
+        r = held ? arenaRange : default;
+        arenaRange = default;
+        arenaOwner = null;
+        return held;
+    }
+
+    // Frees the range the job still owns, if any. Cleared first, so a second
+    // call (or a re-entrant one) is a no-op, never a double free.
+    internal void ReleaseArenaRange()
+    {
+        var owner = arenaOwner;
+        if (!TakeArenaRange(out ArenaRange r)) return;
+        try { owner.Free(in r); }
+        catch (Exception e) { Debug.LogException(e); }
+    }
+
     // Marks every buffer as holding nothing usable. Keeps the arrays.
     internal void ClearGpuRawFlags()
     {

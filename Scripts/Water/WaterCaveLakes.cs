@@ -362,6 +362,7 @@ public sealed class WaterCaveLakeQueue
         _field = field;
         _cancelled = () => _cancel;
         WaterCaveLakeWorkers.EnsureStarted();
+        WaterSystem.WarmFootprintUpload();   // the upload path's one-time first-use cost, here and not in a frame
     }
 
     // Worker side (WaterCaveLakeWorkers): pour one job.
@@ -401,7 +402,7 @@ public sealed class WaterCaveLakeQueue
             Job best = null; float bd = startRange * startRange;
             foreach (var j in _jobs) if (j.state == 0 && !(onePourPerLake && Waits(j))) { float d = Dist2(j, viewer); if (d <= bd) { bd = d; best = j; } }
             if (best == null) break;
-            if (onePourPerLake && Covered(best)) { best.result = s_covered; best.state = 2; continue; }
+            if (onePourPerLake && Covered(best)) { best.result = CoveredResult(); best.state = 2; continue; }
             Start(best);
         }
         lastStartMs = Ms(t0, System.Diagnostics.Stopwatch.GetTimestamp());
@@ -434,34 +435,50 @@ public sealed class WaterCaveLakeQueue
         }
     }
 
-    static readonly WaterCaveLakes.Result s_covered = new WaterCaveLakes.Result
+    // A result of its own per covered job (a shared instance would let one consumer's edit show in every other's).
+    static WaterCaveLakes.Result CoveredResult() => new WaterCaveLakes.Result
     {
         excluded = true, covered = true, why = "its seed is in a lake already poured at its level",
     };
     const float kSameLevel = 0.05f;   // m: design levels this close are one lake's
 
-    // A pour at j's design level is running and its box holds j's seed: j may be in that lake (Covered, once it lands).
+    // A pour at j's design level is running, and one of the two boxes (each a square of boxSize round its seed) holds
+    // the other's seed: j may be in that lake (Covered, once it lands). Symmetric: a small box beside a big one waits
+    // for it as the big one would for the small.
     bool Waits(Job j)
     {
         foreach (var o in _jobs)
         {
-            if (o.state != 1 || Mathf.Abs(o.request.targetLevel - j.request.targetLevel) > kSameLevel) continue;
-            float h = 0.5f * o.request.boxSize;
-            if (Mathf.Abs(o.request.seed.x - j.request.seed.x) <= h && Mathf.Abs(o.request.seed.z - j.request.seed.z) <= h) return true;
+            if (o.state == 1 && WaitsFor(j.request, o.request)) return true;
         }
         return false;
     }
 
-    // j's seed lies in the water of a lake poured (and landed) from the same design level.
+    internal static bool WaitsFor(in WaterCaveLakes.Request j, in WaterCaveLakes.Request o)
+    {
+        if (Mathf.Abs(o.targetLevel - j.targetLevel) > kSameLevel) return false;
+        float h = 0.5f * Mathf.Max(o.boxSize, j.boxSize);
+        return Mathf.Abs(o.seed.x - j.seed.x) <= h && Mathf.Abs(o.seed.z - j.seed.z) <= h;
+    }
+
+    // j's seed lies in the water of a lake poured (and landed) from the same design level that stands at that level:
+    // a pour that spilled was lowered to its spill, so it is a different (smaller) lake unless the spill is within
+    // kSameLevel of j's level - j's own pour may still hold water there, behind the spill's rim.
     bool Covered(Job j)
     {
         foreach (var o in _jobs)
         {
-            if (o == j || o.state < 2 || o.result == null || !o.result.ok || o.result.desc.footprint == null) continue;
-            if (Mathf.Abs(o.request.targetLevel - j.request.targetLevel) > kSameLevel) continue;
-            if (o.result.desc.footprint.Contains(j.request.seed)) return true;
+            if (o != j && o.state >= 2 && CoveredBy(j.request, o.request, o.result)) return true;
         }
         return false;
+    }
+
+    internal static bool CoveredBy(in WaterCaveLakes.Request j, in WaterCaveLakes.Request o, WaterCaveLakes.Result r)
+    {
+        if (r == null || !r.ok || r.desc.footprint == null) return false;
+        if (Mathf.Abs(o.targetLevel - j.targetLevel) > kSameLevel) return false;
+        if (r.spilled && Mathf.Abs(r.desc.level - j.targetLevel) > kSameLevel) return false;
+        return r.desc.footprint.Contains(j.seed);
     }
 
     void Start(Job j)

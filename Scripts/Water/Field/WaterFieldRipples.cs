@@ -29,7 +29,11 @@ public sealed class WaterFieldRipples : MonoBehaviour
     // The receiver test (CSInflow): standing water at least PondDepth deep, level with the water beyond it within
     // FlatSlope per cell (half the stream look's full slope); the donor's surface above it by FlowSlope per cell (the
     // stream look's full slope, WaterFieldSurfaceRenderer.ThinSlopeHi).
-    public const float PondDepth = 0.2f, MinInflow = 2e-4f;
+    // PondDepth 0.2 -> 0.1 (2026-12-19): a stream's surface drops onto a pond's level where the bank meets the water, a
+    // cell or so in from the shore - on a bank of 0.15 the receiver there is ~16 cm deep, and at 0.2 no receiver was ever
+    // found (Ripples_StreamIntoPond_MouthAtInlet: no mouth; the offline sim port: 0 receivers at 0.2, the inlet's at 0.15
+    // and below, 17 of the spring's 30 l/s, 1.1 m from the shore).
+    public const float PondDepth = 0.1f, MinInflow = 2e-4f;
     public static float FlowSlope => WaterFieldSurfaceRenderer.ThinSlopeHi;
     public static float FlatSlope => 0.5f * WaterFieldSurfaceRenderer.ThinSlopeHi;
 

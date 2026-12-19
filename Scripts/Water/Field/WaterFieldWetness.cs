@@ -2,7 +2,8 @@ using System;
 using UnityEngine;
 
 // Wet ground from the water field (Shaders/Water/Field/WaterFieldWet.compute). Water under 1 cm is not drawn as water: it
-// darkens the terrain. A window-sized RGBA8 texture (one texel per column, one channel per layer) holds
+// darkens the terrain. A window-sized RGBA8 texture (one texel per column, one channel per published layer: up to four
+// of the column's WaterColumns.Layers, in their order - PickLayers; the drying memory follows its layer) holds
 // saturate(depth / 1 cm) with a drying memory (Decay seconds to dry), and an RGBAHalf texture the layers' floors (relative
 // to the window's origin y). Both are bound as globals with _WaterFieldWetRect = (origin x, origin z, size, origin y);
 // WaterWetness() in WaterCaustics.hlsl takes max(its own, the field's) while the rect's z > 0. Two wet textures ping-pong
@@ -62,6 +63,7 @@ public sealed class WaterFieldWetness : IDisposable
     readonly ComputeShader _cs;
     readonly int _k, _kRow, _kCol;
     RenderTexture _a, _b, _floor, _surf, _flow, _row, _near;
+    ComputeBuffer _pick;   // per column: the layers the last pass published (CSWet's _Pick)
     bool _flip;
     int _n;
 
@@ -212,6 +214,8 @@ public sealed class WaterFieldWetness : IDisposable
             _row.filterMode = FilterMode.Point;
             _near = Make(n, RenderTextureFormat.RGHalf);
             _near.filterMode = FilterMode.Point;
+            _pick = new ComputeBuffer(n * n, sizeof(uint));
+            _pick.SetData(new uint[n * n]);   // no previous set: the cleared memory maps to no layer
             _n = n; _flip = false;
             Clear(_a); Clear(_b);
         }
@@ -223,6 +227,7 @@ public sealed class WaterFieldWetness : IDisposable
         _cs.SetBuffer(_k, "_Depth", sim.DepthBuffer);
         _cs.SetBuffer(_k, "_Vel", sim.VelocityBuffer);
         _cs.SetTexture(_k, "_Prev", prev);
+        _cs.SetBuffer(_k, "_Pick", _pick);
         _cs.SetTexture(_k, "_Wet", next);
         _cs.SetTexture(_k, "_FloorTex", _floor);
         _cs.SetTexture(_k, "_SurfTex", _surf);
@@ -263,9 +268,9 @@ public sealed class WaterFieldWetness : IDisposable
         RenderTexture.active = prev;
     }
 
-    // Tests: the current wet texture (channel = layer, 0..255).
+    // Tests: the current wet texture (0..255; channel c = the c-th layer of the column's published set, ReadPickNow).
     public Color32[] ReadWetNow() => Read(Wet, TextureFormat.RGBA32).GetPixels32();
-    // Tests: the surface / floor / flow textures (channel = layer; heights relative to the window's origin y).
+    // Tests: the surface / floor / flow textures (channels as the wet texture's; heights relative to the window's origin y).
     public Color[] ReadSurfNow() => Read(_surf, TextureFormat.RGBAFloat).GetPixels();
     public Color[] ReadFloorNow() => Read(_floor, TextureFormat.RGBAFloat).GetPixels();
     public Color[] ReadFlowNow() => Read(_flow, TextureFormat.RGBAHalf).GetPixels();
@@ -326,7 +331,31 @@ public sealed class WaterFieldWetness : IDisposable
     {
         foreach (var rt in new[] { _a, _b, _floor, _surf, _flow, _row, _near }) if (rt != null) { rt.Release(); UnityEngine.Object.DestroyImmediate(rt); }
         _a = _b = _floor = _surf = _flow = _row = _near = null;
+        _pick?.Release(); _pick = null;
     }
+
+    // Tests: each column's published layers (bit l), as the last pass left them.
+    public uint[] ReadPickNow() { var a = new uint[_n * _n]; _pick.GetData(a); return a; }
+
+    // CPU mirror of CSWet's WFPick (WaterFieldWet.compute; keep the two identical): the layers (bit l) a column with
+    // `valid` layers, `wet` of them wet (water, or drying memory), publishes in the four channels, in layer order. Four
+    // or fewer valid: all. More: the wet ones top down, then the layer just above each published wet one (the cavity
+    // over the water, so its own floor is published), then the rest top down, up to four.
+    public static uint PickLayers(uint valid, uint wet)
+    {
+        int nv = 0;
+        for (int a = 0; a < 32; a++) if ((valid & (1u << a)) != 0) nv++;
+        if (nv <= 4) return valid;
+        uint pick = 0u; int taken = 0;
+        for (int a = kPickMax - 1; a >= 0; a--)
+            if ((wet & valid & (1u << a)) != 0 && taken < 4) { pick |= 1u << a; taken++; }
+        for (int b = kPickMax - 2; b >= 0; b--)
+            if ((pick & (1u << b)) != 0 && (valid & ~pick & (2u << b)) != 0 && taken < 4) { pick |= 2u << b; taken++; }
+        for (int c = kPickMax - 1; c >= 0; c--)
+            if ((valid & ~pick & (1u << c)) != 0 && taken < 4) { pick |= 1u << c; taken++; }
+        return pick;
+    }
+    const int kPickMax = 8;   // WF_LMAX
 
     public void Dispose()
     {

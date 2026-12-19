@@ -1,5 +1,14 @@
-// Wet ground from the water field (WaterFieldWetness.cs). One thread per column of the window; one channel per layer.
-//   _WaterFieldWet   RGBA8: wetness = max(saturate(depth / _WetDepth), previous - _Decay)  (thin water darkens the ground,
+// Wet ground from the water field (WaterFieldWetness.cs). One thread per column of the window; one channel per published
+// layer. A column publishes up to four of its _L (<= WF_LMAX) layers, in their order bottom up (the readers -
+// WaterCaustics.hlsl WaterFieldAt, the terrain's wetness - pick a channel by its floor, so they need the order, not the
+// layer index): all of them when it has four or fewer valid ones (then channel = layer: every column under 5
+// intervals). More (six layers, 2026-12-19 lake round 4), WFPick = WaterFieldWetness.PickLayers (keep the two
+// identical): the wet layers top down, then the layer just above each of them (the cavity over the water: its own floor
+// is published, so the cascade never hands a pixel in it to the water under its rock), then the rest top down. A layer
+// is wet while its water or its drying memory lasts, so the set is stable while the ground dries. _Pick keeps each
+// column's published set (bit l), and the previous pass's wetness (_Prev, in the previous set's channels) is moved back
+// onto its layers before the drying and the new set: the memory follows its floor, never another layer's.
+//   _WaterFieldWet   RGBA8: wetness = max(saturate(depth / _WetDepth), the layer's previous - _Decay)  (thin water darkens the ground,
 //                    and it dries slowly after the water has passed)
 //   _WaterFieldFloor RGBAFloat: the layer's floor relative to _OriginY (the terrain shader picks the layer nearest its pixel)
 //   _WaterFieldSurf  RGBAFloat: the layer's water surface relative to _OriginY, floor + depth for EVERY valid layer (a dry
@@ -30,29 +39,68 @@ RWTexture2D<float4> _FlowTex;
 uint _N, _L;
 float _WetDepth, _Decay, _OriginY;
 
+#define WF_LMAX 8   // the most layers a column is read for (WaterColumns.Layers <= WF_LMAX)
+
+RWStructuredBuffer<uint> _Pick;   // per column: the layers the last pass published (bit l); 0 after a (re)size
+
+// The published layers of a column (bit l) from its valid and wet layers: WaterFieldWetness.PickLayers.
+uint WFPick(uint valid, uint wet)
+{
+    if (countbits(valid) <= 4u) return valid;
+    uint pick = 0u, taken = 0u;
+    [unroll] for (int a = WF_LMAX - 1; a >= 0; a--)
+        if ((wet & valid & (1u << a)) != 0 && taken < 4u) { pick |= 1u << a; taken++; }
+    // the cavity just above each wet layer (only higher bits are added, so the loop never sees its own additions)
+    [unroll] for (int b = WF_LMAX - 2; b >= 0; b--)
+        if ((pick & (1u << b)) != 0 && (valid & ~pick & (2u << b)) != 0 && taken < 4u) { pick |= 2u << b; taken++; }
+    [unroll] for (int c = WF_LMAX - 1; c >= 0; c--)
+        if ((valid & ~pick & (1u << c)) != 0 && taken < 4u) { pick |= 1u << c; taken++; }
+    return pick;
+}
+
 [numthreads(8, 8, 1)]
 void CSWet(uint3 tid : SV_DispatchThreadID)
 {
     if (tid.x >= _N || tid.y >= _N) return;
     uint col = tid.y * _N + tid.x;
     float4 prev = _Prev[tid.xy];
+    uint prevPick = _Pick[col];
     float w[4] = { 0, 0, 0, 0 };
     float f[4] = { 6e4, 6e4, 6e4, 6e4 };
     float s[4] = { -6e4, -6e4, -6e4, -6e4 };
     float v[4] = { 0, 0, 0, 0 };
-    [unroll] for (uint l = 0; l < 4; l++)
+    float wl[WF_LMAX];
+    uint valid = 0u, wet = 0u, pc = 0u;
+    [unroll] for (uint l0 = 0; l0 < WF_LMAX; l0++)
     {
-        if (l >= _L) continue;
-        uint idx = col * _L + l;
+        // the layer's drying memory: its channel in the previous pass's set
+        float mem = 0.0;
+        if ((prevPick & (1u << l0)) != 0) { mem = pc < 4u ? prev[pc] : 0.0; pc++; }
+        wl[l0] = 0.0;
+        if (l0 >= _L) continue;
+        uint idx = col * _L + l0;
         if ((_Flags[idx] & 1u) == 0) continue;
+        valid |= 1u << l0;
         float d = clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0));
-        w[l] = saturate(d / _WetDepth);
-        f[l] = _Floor[idx] - _OriginY;
-        s[l] = f[l] + d;
-        v[l] = ((_Flags[idx] & 4u) != 0 ? 1.0 : -1.0) * (1.0 + min(length(_Vel[idx]), 60.0));
+        wl[l0] = max(saturate(d / _WetDepth), saturate(mem - _Decay));
+        if (wl[l0] > 0.0) wet |= 1u << l0;
+    }
+    uint pick = WFPick(valid, wet);
+    _Pick[col] = pick;
+    uint ch = 0u;
+    [unroll] for (uint l = 0; l < WF_LMAX; l++)
+    {
+        if ((pick & (1u << l)) == 0 || ch >= 4u) continue;
+        uint idx = col * _L + l;
+        float d = clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0));
+        w[ch] = wl[l];
+        f[ch] = _Floor[idx] - _OriginY;
+        s[ch] = f[ch] + d;
+        v[ch] = ((_Flags[idx] & 4u) != 0 ? 1.0 : -1.0) * (1.0 + min(length(_Vel[idx]), 60.0));
+        ch++;
     }
     float4 cur = float4(w[0], w[1], w[2], w[3]);
-    _Wet[tid.xy] = max(cur, saturate(prev - _Decay));
+    _Wet[tid.xy] = cur;
     _FloorTex[tid.xy] = float4(f[0], f[1], f[2], f[3]);
     _SurfTex[tid.xy] = float4(s[0], s[1], s[2], s[3]);
     _FlowTex[tid.xy] = float4(v[0], v[1], v[2], v[3]);

@@ -24,6 +24,10 @@ public class WaterRepour : MonoBehaviour
 
     public int Repours { get; private set; }
 
+    // The queue is made at the first edit, in a gameplay frame: the footprint upload's one-time first-use cost
+    // (WaterSystem.WarmFootprintUpload; the queue would pay it) is paid here, at startup, instead.
+    void Start() => WaterSystem.WarmFootprintUpload();
+
     void OnDisable()
     {
         if (_mods != null) _mods.RegionModified -= OnEdit;

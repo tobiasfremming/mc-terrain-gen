@@ -2,7 +2,7 @@
 // _KEYWORD_DECLARED guard (the first probe, KeywordProbe.compute, showed that guard is never
 // defined in a compute shader, so its dynamic-branch bit could never be set).
 //   bit0 if (MC_PROBE_D)                  the runtime bool: expected to follow the keyword, one variant
-//   bit1 defined(MC_PROBE_D)              expected 1 (the keyword is a declared bool, not a variant macro)
+//   bit1 defined(MC_PROBE_D)              measured 0 when off (Editor run 3, 6000.2.6f2): a runtime bool, not a macro
 //   bit2 defined(MC_PROBE_D_KEYWORD_DECLARED)  reported, not required
 // If this file fails to compile, dynamic_branch_local is not usable in compute shaders.
 #pragma kernel CSProbe

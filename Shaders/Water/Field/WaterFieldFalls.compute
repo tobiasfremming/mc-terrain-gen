@@ -9,6 +9,14 @@
 // A lip into a HOLE IN A POND (the column it falls into has water at the lip's level on at least two of its other three
 // sides: a sinkhole or shaft in a lake bed, or a column gap the mesh does not draw) is a drain, not a fall: its record
 // carries the PondHole bit (1 << 17) and WaterFieldFalls draws no sheet for it (2026-12-19 stream-look diagnosis 1.4).
+// FED STEPS: a cell whose outflow face meets the sim's overfall test but carries no fall bit because it is fed by a
+// fall from upstream (the cells down a fall's face, a steep chute's staircase) gets a record too, with the FedStep bit
+// (1 << 18): WaterFieldFalls.FindLips follows a fall from its lip through these steps to where its water lands
+// (2026-12-19 waterfall-rooms report, fix round 1). Fed steps never draw a sheet of their own.
+// TWO REGIONS (fix round 2): true lips go to _Lips[0, _Cap) (counter _LipCount[0]) and fed steps to
+// _Lips[_Cap, _Cap + _FedCap) (counter _LipCount[1]), so a steep wet face full of fed steps can never push a lip out.
+// The counters run past their caps; the C# side reads them first, reports an overflow and reads back only the
+// records written.
 #pragma kernel CSLips
 
 #define WF_NONE 0xffffffffu
@@ -17,6 +25,7 @@ struct LipCell
 {
     uint cell;       // cell-layer of the lip
     uint info;       // dir (bits 0..7) | landing cell's flags << 8 | 1 << 16 when the arc ran into rock | 1 << 17 hole in a pond
+                     // | 1 << 18 a fed step (no fall bit: fed by the fall above)
     float flow;      // m^3/s over the lip face
     float depth;     // lip depth (drawn, clamped to the ceiling), m
     float surface;   // lip water surface, m
@@ -29,13 +38,14 @@ StructuredBuffer<float> _Floor;
 StructuredBuffer<float> _Ceil;
 StructuredBuffer<uint> _Flags;      // 1 valid, 2 drain, 4 open sky
 StructuredBuffer<uint> _FallMask;
+StructuredBuffer<uint> _Links;      // per cell-layer: the neighbour layer per direction, 8 bits each (255 none)
 StructuredBuffer<float> _Depth;
 StructuredBuffer<float4> _Flux;     // outflow m^3/s per direction (+x, -x, +z, -z)
 RWStructuredBuffer<LipCell> _Lips;
 RWStructuredBuffer<uint> _LipCount;
 
-uint _N, _L, _Cap;
-float _Cell, _G, _MinFlow;
+uint _N, _L, _Cap, _FedCap;
+float _Cell, _G, _MinFlow, _FallDrop;
 
 static const int2 OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
 
@@ -51,6 +61,27 @@ float LipSpeed(float qm, float d)
 float Comp(float4 v, uint d) { return d == 0 ? v.x : d == 1 ? v.y : d == 2 ? v.z : v.w; }
 
 float SurfaceOf(uint idx) { return _Floor[idx] + clamp(_Depth[idx], 0, _Ceil[idx] - _Floor[idx]); }
+
+// The linked neighbour cell-layer of `id` in direction dir, or WF_NONE.
+uint Neighbour(uint id, uint dir)
+{
+    uint l = (_Links[id] >> (dir * 8)) & 255u;
+    if (l == 255u) return WF_NONE;
+    uint col = id / _L;
+    int2 p = int2(col % _N, col / _N) + OFF[dir];
+    if (p.x < 0 || p.y < 0 || p.x >= (int)_N || p.y >= (int)_N) return WF_NONE;
+    return ((uint)p.y * _N + (uint)p.x) * _L + l;
+}
+
+// The sim's overfall test (WaterFieldSim.compute OutDir) without its "fed" exemption: the surface drops more than
+// _FallDrop toward the neighbour, the neighbour's water is under our bed, no pressure head, a shallow cell.
+bool Overfall(uint id, uint dir, float s, float h)
+{
+    uint nb = Neighbour(id, dir);
+    if (nb == WF_NONE) return false;
+    float f0 = _Floor[id], sn = SurfaceOf(nb);
+    return s - sn > _FallDrop && sn < f0 - 0.1 && h - f0 <= _Ceil[id] - f0 + 0.01 && h - f0 <= 0.5 * _FallDrop;
+}
 
 // The cell-layer of column p whose open interval holds y, or WF_NONE (rock, or off the grid).
 uint LayerAt(int2 p, float y)
@@ -143,24 +174,35 @@ void CSLips(uint3 tid : SV_DispatchThreadID)
     for (uint l = 0; l < _L; l++)
     {
         uint id = col * _L + l;
+        // valid, not a drain: a drain or window-edge column takes its water away (fix round 1: no lips there)
+        if ((_Flags[id] & 3u) != 1u) continue;
         uint mask = _FallMask[id];
-        if (mask == 0 || (_Flags[id] & 1u) == 0) continue;
-        float depth = clamp(_Depth[id], 0, _Ceil[id] - _Floor[id]);
-        float s = _Floor[id] + depth;
         float4 f = _Flux[id];
+        if (max(max(f.x, f.y), max(f.z, f.w)) < _MinFlow) continue;
+        float depth = clamp(_Depth[id], 0, _Ceil[id] - _Floor[id]);
+        float s = _Floor[id] + depth, h = _Floor[id] + _Depth[id];
         for (uint d = 0; d < 4; d++)
         {
-            if ((mask & (1u << d)) == 0) continue;
             float q = Comp(f, d);
             if (q < _MinFlow) continue;
+            bool lip = (mask & (1u << d)) != 0;
+            if (!lip && !Overfall(id, d, s, h)) continue;
             LipCell r;
-            r.cell = id; r.info = d | (PondHole(col, d, s) ? 1u << 17 : 0u); r.flow = q; r.depth = depth; r.surface = s;
+            r.cell = id; r.info = d | (PondHole(col, d, s) ? 1u << 17 : 0u) | (lip ? 0u : 1u << 18); r.flow = q; r.depth = depth; r.surface = s;
             r.landY = s; r.landDist = 0; r.landDepth = 0;
             float u = LipSpeed(q / _Cell, depth);
             Trace(id, d, s, u, r);
             uint slot;
-            InterlockedAdd(_LipCount[0], 1u, slot);
-            if (slot < _Cap) _Lips[slot] = r;
+            if (lip)
+            {
+                InterlockedAdd(_LipCount[0], 1u, slot);
+                if (slot < _Cap) _Lips[slot] = r;
+            }
+            else
+            {
+                InterlockedAdd(_LipCount[1], 1u, slot);
+                if (slot < _FedCap) _Lips[_Cap + slot] = r;
+            }
         }
     }
 }

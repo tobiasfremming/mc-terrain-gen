@@ -6,13 +6,17 @@ using UnityEngine;
 // both by linear interpolation of the iso crossing); gaps under MinGap are dropped. A column with more than Layers
 // intervals keeps its lowest KeepLow and its topmost Layers - KeepLow (KeepIndex), dropping from the middle: water
 // collects at the bottom, in the lakes and halls (and a tunnel may run under a hall), and the top holds the sky and
-// the ground under it. (It kept the topmost Layers: a hall under arches lost the interval its lake lies in, a
-// permanent 1 m dry hole - .superpowers/sdd/water-look-fixes/lake-fill-report.md, round 2.)
+// the ground under it. History (.superpowers/sdd/water-look-fixes/lake-fill-report.md): 4 layers, the topmost kept -
+// a hall under arches lost its lake's interval, a permanent 1 m dry hole (round 1); 4 layers, the lowest 2 and the
+// topmost 2 - the holes moved to the middle: a -50 m stream under deeper caves, and a river under a surface arch,
+// lost theirs (round 2); 6 layers, the lowest 2 and the topmost 4 (round 3): on the real cave network 1 stream column
+// in 22280 loses its interval (3 with an arch over every stream; 8 layers would lose none, at 4/3 of this cost).
+// Layers is shared with the GPU: WF_L in WaterColumns.compute must equal it (and the mirror stride follows it).
 // Link picks, per direction, which layer of the neighbour column each layer exchanges water with. Pure functions
 // over arrays so a worker thread can run them and the GPU kernels can mirror them.
 public static class WaterColumns
 {
-    public const int Layers = 4;
+    public const int Layers = 6;   // = WF_L in Shaders/Water/Field/WaterColumns.compute
     public const float MinGap = 1.2f;
     public const float StepUp = 1f;
     public const uint FlagValid = 1u, FlagDrain = 2u, FlagSky = 4u;
@@ -24,8 +28,9 @@ public static class WaterColumns
 
     // Which interval (bottom up, of cnt) slot l of Layers keeps. Up to Layers: all, in order. More: slots below KeepLow
     // the lowest intervals - from the second when the lowest is open at the scan's bottom (a drain: its water leaves
-    // anyway) - and the rest the topmost. CSExtract keeps the same intervals (WF_KEEP_LOW, at most 2).
-    public const int KeepLow = 2;
+    // anyway) - and the rest the topmost. CSExtract keeps the same intervals: KeepLow is WF_KEEP_LOW there, and its
+    // record of the lowest intervals holds KeepLow + 1 of them, so changing KeepLow means changing both files.
+    public const int KeepLow = 2;   // = WF_KEEP_LOW in Shaders/Water/Field/WaterColumns.compute
     public static int KeepIndex(int l, int cnt, bool lowestDrains)
     {
         if (cnt <= Layers) return l;

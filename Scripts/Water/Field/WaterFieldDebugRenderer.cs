@@ -144,7 +144,7 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
                             $", {a:F0} m3");
         } while (_fills.Count > 0 && sw.Elapsed.TotalMilliseconds < budgetMs);
         if (_fills.Count > 0) return false;
-        Debug.Log($"[WaterField] start lakes: {_fillN} of {_fillTotalCount} filled, {_fillCapped} capped under their design level, {_fillSkipped} skipped (outside the window, or no open cell at the seed), {_fillTotal:F0} m3{_fillLog}");
+        Debug.Log($"[WaterField] start lakes: {_fillN} of {_fillTotalCount} filled, {_fillCapped} capped under their design level, {_fillSkipped} skipped (no sim, outside the window, its tile not built, or no open cell at the seed), {_fillTotal:F0} m3 (with the pressure head: cells under rock below the level are filled to it){_fillLog}");
         _fillTotalCount = 0;
         return true;
     }

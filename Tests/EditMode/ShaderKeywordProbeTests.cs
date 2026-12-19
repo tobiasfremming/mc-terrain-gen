@@ -86,6 +86,11 @@ namespace TerrainGen.Tests
 
         // dynamic_branch in a compute shader, without the guard: one compiled variant whose bool
         // follows the keyword.
+        // Measured in the Editor (batch 2026-12-19 run 3, 6000.2.6f2): defined(MC_PROBE_D) is
+        // FALSE when the keyword is off. The keyword is a runtime bool the shader reads as
+        // `if (MC_PROBE_D)`, not a preprocessor macro, so `#if defined(...)` cannot see it. The
+        // probe used to assert the opposite. Nothing in compute tests defined() of a dynamic
+        // keyword; any that does is always false. Bits for the on state and bit 2 are logged.
         [Test, Category("GPU")]
         public void KeywordProbe_Compute_DynamicBranch_IsRuntimeBool()
         {
@@ -100,7 +105,7 @@ namespace TerrainGen.Tests
             TestContext.WriteLine($"compute dynamic_branch bits: off {off}, on {on}");
             Assert.AreEqual(0u, off & 1u, "dynamic_branch off");
             Assert.AreEqual(1u, on & 1u, "dynamic_branch on");
-            Assert.AreNotEqual(0u, off & 2u, "defined(dynamic keyword) is true even when off");
+            Assert.AreEqual(0u, off & 2u, "compute: defined(dynamic keyword) is false when off (measured)");
         }
 
         // The facts in a graphics shader, where D1 (MC_TERRAIN_PULLED, multi_compile_local_vertex) and

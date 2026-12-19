@@ -1376,6 +1376,99 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0f, WaterFieldWetness.ReflectGate(depthA, -0.5f, 0f, -1f, fade, reach), "under the surface: none");
         }
 
+        // 2026-12-19 lake round 4: a column with more layers than the four wet/caustic channels publishes the wet ones,
+        // then the cavity just above each, then the rest top down; four or fewer: all of them.
+        [Test]
+        public void Wetness_PickLayers_WetThenTheCavityAboveThenTop()
+        {
+            Assert.AreEqual(0b1011u, WaterFieldWetness.PickLayers(0b1011u, 0u), "four or fewer valid: all");
+            Assert.AreEqual(0b111100u, WaterFieldWetness.PickLayers(0b111111u, 0u), "six dry: the topmost four");
+            Assert.AreEqual(0b110110u, WaterFieldWetness.PickLayers(0b111111u, 0b10u), "wet 1: 1, its cavity 2, then 5 and 4");
+            Assert.AreEqual(0b011110u, WaterFieldWetness.PickLayers(0b111111u, 0b1010u), "wet 1 and 3: both and the cavities 2 and 4");
+            Assert.AreEqual(0b110011u, WaterFieldWetness.PickLayers(0b111111u, 0b100001u), "wet 0 and 5: both, 0's cavity 1 (none over 5), then 4");
+            Assert.AreEqual(0b111010u, WaterFieldWetness.PickLayers(0b111111u, 0b111010u), "four wet: those four");
+            Assert.AreEqual(0b111100u, WaterFieldWetness.PickLayers(0b111111u, 0b111111u), "six wet: the topmost four");
+        }
+
+        // The six-layer column of a hall under arches (floors 0, 10, .., 50 m) whose wet set changes over passes: the
+        // drying memory stays on its own floor when the published set changes (no wetness on another layer's floor, no
+        // layer dried at once), and the cavity over the water is published (its floor, so the caustic cascade keeps its
+        // pixels out of the water under its rock).
+        [Test, Category("GPU")]
+        public void Wetness_SixLayers_MemoryFollowsItsFloor_CavityAboveWaterPublished()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            Assert.AreEqual(6, WaterColumns.Layers);
+            const int n = 8, L = 6, ci = 3, cj = 3;
+            var g = new WaterGrid(Vector3.zero, n, 1f, 100f);
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++)
+                {
+                    int k = g.Index(i, j, 0);
+                    g.Floor[k] = 0f; g.Ceil[k] = 1e6f; g.Flags[k] = WaterColumns.FlagValid | WaterColumns.FlagSky;
+                }
+            for (int l = 0; l < L; l++)
+            {
+                int k = g.Index(ci, cj, l);
+                g.Floor[k] = 10f * l; g.Ceil[k] = l == L - 1 ? 1e6f : 10f * l + 8f;
+                g.Flags[k] = WaterColumns.FlagValid | (l == L - 1 ? WaterColumns.FlagSky : 0u);
+            }
+            var simCs = AssetDatabase.LoadAssetAtPath<ComputeShader>("Assets/TerrainGen/Shaders/Water/Field/WaterFieldSim.compute");
+            var wetCs = AssetDatabase.LoadAssetAtPath<ComputeShader>(WaterField.WetnessPath);
+            Assert.IsNotNull(simCs); Assert.IsNotNull(wetCs);
+            using (var sim = new WaterFieldSim(simCs, g))
+            using (var wet = new WaterFieldWetness(wetCs))
+            {
+                int q = cj * n + ci;
+                var d = new float[n * n * L];
+                // the wetness (0..255) published on the floor at y, or -1 when that floor is not published
+                int WetOn(float y, out uint pick)
+                {
+                    var px = wet.ReadWetNow(); var fl = wet.ReadFloorNow();
+                    pick = wet.ReadPickNow()[q];
+                    for (int c = 0; c < 4; c++) if (Mathf.Abs(fl[q][c] - y) < 1e-3f) return px[q][c];
+                    return -1;
+                }
+                void Pass(float dt, int wetLayer)
+                {
+                    System.Array.Clear(d, 0, d.Length);
+                    if (wetLayer >= 0) d[g.Index(ci, cj, wetLayer)] = 0.5f;
+                    sim.UploadDepth(d, 0, 0, n - 1, n - 1);
+                    wet.Run(sim, g, dt);
+                }
+
+                Pass(0.5f, 1);
+                Assert.AreEqual(255, WetOn(10f, out uint p1), "pass 1: layer 1 wet");
+                Assert.AreEqual(WaterFieldWetness.PickLayers(0b111111u, 0b10u), p1, "pass 1: the CPU mirror's set");
+                Assert.AreEqual(0, WetOn(20f, out _), "pass 1: the cavity over the water is published, dry");
+                Assert.AreEqual(-1, WetOn(0f, out _), "pass 1: the bottom layer left out");
+
+                Pass(1f, 3);   // the water moves up to layer 3; layer 1 dries for 1 s
+                int w1 = WetOn(10f, out uint p2);
+                Assert.AreEqual(0b011110u, p2, "pass 2: wet 1 (memory) and 3, and their cavities");
+                Assert.That(w1, Is.InRange(245, 253), "pass 2: layer 1 is drying, not dry at once");
+                Assert.AreEqual(255, WetOn(30f, out _), "pass 2: layer 3 wet");
+                Assert.AreEqual(0, WetOn(20f, out _), "pass 2: layer 2's floor has no wetness of another layer");
+                Assert.AreEqual(0, WetOn(40f, out _), "pass 2: layer 4's floor has none");
+
+                Pass(30f, -1);   // all dry: half the drying time
+                Assert.That(WetOn(10f, out uint p3), Is.InRange(116, 130), "pass 3: layer 1 half dry, on its own floor");
+                Assert.AreEqual(p2, p3, "pass 3: the set holds while the memory lasts");
+                Assert.That(WetOn(30f, out _), Is.InRange(120, 132), "pass 3: layer 3 half dry, on its own floor");
+                Assert.AreEqual(0, WetOn(20f, out _), "pass 3: layer 2 still dry");
+                Assert.AreEqual(0, WetOn(40f, out _), "pass 3: layer 4 still dry");
+
+                Pass(40f, -1);   // dry
+                WetOn(50f, out uint p4);
+                Assert.AreEqual(0b111100u, p4, "pass 4: dry, the topmost four");
+                foreach (float y in new[] { 20f, 30f, 40f, 50f }) Assert.AreEqual(0, WetOn(y, out _), $"pass 4: floor {y} dry");
+
+                var fl0 = wet.ReadFloorNow(); var wt0 = wet.ReadWetNow();
+                Assert.AreEqual(0f, fl0[0][0], 1e-4f, "a one-layer column: channel 0 is its layer");
+                Assert.AreEqual(0, wt0[0].r, "a one-layer column: dry");
+            }
+        }
+
         // Task 5: shallow gour pools and high cave roofs now get light; streams, up-facing faces and far water stay dark.
         [Test]
         public void Caustics_ReflectGate_ShallowPoolsAndRoofs()
@@ -1748,7 +1841,12 @@ namespace TerrainGen.Tests
             Assert.Greater(w.FillBasin(new Vector3(32f, 0.2f, 32f), 0.58f), 20.0, "the pond");
             Vector3 spring = new Vector3(26.5f, 0.45f, 32.5f);
             Assert.GreaterOrEqual(w.AddSpring(spring, 0.1f), 0);
-            w.SettleNow(40f);
+            // settled until the pond spills through the notch (2026-12-19): FillBasin caps the level 2 cm under the 0.6
+            // sill, and after 40 s the spring had only lifted the pond to 0.601 - the channel was dry, and the shore was
+            // still climbing the bank 3 - 5 m from the spring at 4 cm/s with a 7 - 16 mm/m tilt (real flow, 9 - 20 corners
+            // "flowing"). The offline sim port matches the Editor (40 s: 20 flowing with round 0's corners, 9 with round
+            // 1's, channel 0) and at 300 s gives a still pool (0 flowing, look 0.03) and a channel at 2 - 3 cm (look 0.6).
+            w.SettleNow(300f);
             var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
             var g = w.Grid;
             using var corners = new WaterFieldCorners(cs);
@@ -1929,7 +2027,11 @@ namespace TerrainGen.Tests
         {
             var f = Field<SlopeField>();
             var w = Host(f, 64f, new Vector3(32f, -4.8f, 32f), 6f);
-            Assert.GreaterOrEqual(w.AddSpring(new Vector3(6.5f, f.SurfaceY(6.5f, 32.5f) + 0.2f, 32.5f), 0.05f), 0);
+            // four springs side by side: a sheet 4 - 6 cells wide. One spring ran a stream ONE cell wide (2 cm, its
+            // neighbours 3 mm), so no vertex had four cells over 1.5 WetDepth and the lift checks below found nothing
+            // (Editor 2026-12-19: 0 lifted; the offline sim port gives 0 too, and 324 with four springs).
+            for (int s = 0; s < 4; s++)
+                Assert.GreaterOrEqual(w.AddSpring(new Vector3(6.5f, f.SurfaceY(6.5f, 30.5f + s) + 0.2f, 30.5f + s), 0.05f), 0);
             w.SettleNow(20f);
             var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
             var g = w.Grid;

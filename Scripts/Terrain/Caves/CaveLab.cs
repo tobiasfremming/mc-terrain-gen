@@ -345,8 +345,9 @@ public class CaveLab : MonoBehaviour
         var seenFalls = new HashSet<Vector3>();
         foreach (var f in falls)
         {
-            // terrace flows carry a default (empty) fall at the origin: not a waterfall (it was the first F9 site, d = 0)
-            if (f.width <= 0f || !seenFalls.Add(f.top)) continue;
+            // terrace flows carry a default (empty) fall at the origin: not a waterfall (it was the first F9 site, d = 0);
+            // a drop under WaterFieldFalls' minDrop (1.5 m) draws no sheet, so it is no waterfall to visit either
+            if (f.width <= 0f || f.top.y - f.bottom.y < WaterFieldFalls.DefaultMinDrop || !seenFalls.Add(f.top)) continue;
             float d = Vector2.Distance(new Vector2(f.bottom.x, f.bottom.z), centre);
             if (d <= radius) into[(int)CaveSiteKind.Waterfall].Add(new CaveSite { kind = CaveSiteKind.Waterfall, fall = f, distance = d, node = new CaveNode { pos = f.bottom, floorAlt = f.bottom.y } });
         }

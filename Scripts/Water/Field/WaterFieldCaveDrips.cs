@@ -3,7 +3,7 @@ using UnityEngine;
 // Cave drips for generated caves (caves + water): drops fall from ceilings near the camera onto the water below
 // (a ripple, WaterRipples.Emit, which snaps onto the field water) or onto dry floor (a small splash, no ripple).
 //
-// Spot finding reuses the water field's CPU column grid (WaterGrid: per column up to 4 open-air layers with Floor,
+// Spot finding reuses the water field's CPU column grid (WaterGrid: per column up to Layers open-air layers with Floor,
 // Ceil and the Sky flag) and WaterField.SamplePoint for "is there water under this ceiling" - no density sampling, no
 // CaveNetwork. A column layer with a roof (not Sky) is a candidate when a hash of its world cell passes: a higher
 // chance over water than over dry floor. The hash uses absolute world cell indices, so the same ceiling gives the

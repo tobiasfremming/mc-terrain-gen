@@ -65,7 +65,7 @@ float4 _WaterShoreParams;   // x wet band height above the level (m), y albedo m
 float4 _WaterFieldWetRect;   // the live water field's wetness window (WaterFieldWetness): xy origin xz, z size (0 = no field), w origin y
 TEXTURE2D(_WaterFieldWet);    // RGBA8, a channel per layer: how wet the ground is (1 = water over 1 cm, drying slowly)
 SAMPLER(sampler_WaterFieldWet);
-TEXTURE2D(_WaterFieldFloor);  // RGBAHalf: each layer's floor height relative to _WaterFieldWetRect.w
+TEXTURE2D(_WaterFieldFloor);  // RGBAFloat: each layer's floor height relative to _WaterFieldWetRect.w
 TEXTURE2D(_WaterFieldSurf);   // RGBAFloat: each layer's water surface relative to _WaterFieldWetRect.w (a dry layer: its floor; -6e4 = no layer)
 TEXTURE2D(_WaterFieldFlow);   // RGBAHalf: (Sky ? 1 : -1) * (1 + speed m/s); 0 = no layer
 float4 _WaterFieldCaustics;   // x reflected strength, y height fade (m), z distance fade (m), w pattern scale
@@ -165,15 +165,29 @@ float WaterFieldDepthResponse(float depth, float ramp, float bodyFade)
 // the surface draws). It was a switch at 1 cm per column.
 float WaterFieldWetW(float depth) { return smoothstep(0.005, 0.015, depth); }
 
+// Soft participation (round 1): a column's layer takes part over MC_FIELD_JOIN m as the pixel rises past its floor
+// (+ tol), and the result fades out with the participating weight over 0 .. MC_FIELD_PART_FULL instead of being
+// renormalised to full: a column joining or leaving never steps (it drew per-column stripes on walls and a staircase of
+// lines on cliffs).
+#define MC_FIELD_JOIN 0.25
+#define MC_FIELD_PART_FULL 0.25
+// The underwater lookup is taken this many cells out along a WALL's normal (xz): a wall's own columns are rock (the
+// sim samples the ground at column centres), the water it faces is beside it. Only on walls (|n.xz| 0.6 .. 0.85,
+// about 37 .. 58 degrees and steeper): on a sloping bed the push would compare the ground with the surface downhill,
+// lower by more than a film's depth.
+#define MC_FIELD_WALL_PUSH 0.5
+
 // The live field's water around xz for the cavity at height py (relative to _WaterFieldWetRect.w), reconstructed
 // BILINEARLY from the four columns around xz (texel centres). 2026-12-19 grid fix: it was one point fetch of the pixel's
 // own column, so every column was a square of its own depth and surface - squares in the caustics on the bed and on
 // roofs and walls over shallow water, a sawtooth on slopes (the column's flat surface against the sloping ground), and
-// no caustics on an underwater wall or bank whose own column is dry or rock. Each column brings its own layer, the one
-// with the highest floor at or under py + tol (the channels are per column: a cave under one column shifts the layer
-// indices of the next); a column without one is left out and the others renormalised. Out: depth (every column, a dry
-// one as 0), surf (over the WET columns only, by WaterFieldWetW: a dry bank never lifts the water's level), fl, fv (sky
-// sign * (1 + speed), blended). Returns the weight of the columns that took part (0: none). 12 fetches.
+// no caustics on an underwater wall or bank whose own column is dry or rock. Each column brings its layers top down
+// (channels are bottom up, per column: a cave under one column shifts the indices of the next): each layer takes
+// saturate((py + tol - floor) / MC_FIELD_JOIN) of what the layers over it left, so the highest floor at or under
+// py + tol dominates and a layer hands over to the one under it smoothly. Out: depth (every taking part, a dry one as 0),
+// surf (over the WET ones only, by WaterFieldWetW: a dry bank never lifts the water's level), fl, fv (sky sign *
+// (1 + speed)), each blended over the weight taking part. Returns that weight (0 .. 1): callers fade by it
+// (WaterFieldPart). 12 fetches.
 float WaterFieldAt(float2 xz, float py, float tol, out float depth, out float surf, out float fl, out float fv)
 {
     depth = 0.0; surf = 0.0; fl = 0.0; fv = 0.0;
@@ -189,37 +203,62 @@ float WaterFieldAt(float2 xz, float py, float tol, out float depth, out float su
         float4 F = LOAD_TEXTURE2D(_WaterFieldFloor, p);
         float4 S = LOAD_TEXTURE2D(_WaterFieldSurf, p);
         float4 V = LOAD_TEXTURE2D(_WaterFieldFlow, p);
-        float best = -1e30, sC = 0.0, vC = 0.0;
-        [unroll] for (int c = 0; c < 4; c++)
-            if (S[c] > -1e4 && F[c] <= py + tol && F[c] > best) { best = F[c]; sC = S[c]; vC = V[c]; }
-        if (best < -1e29) continue;
-        float d = max(sC - best, 0.0);
-        float ww = w * WaterFieldWetW(d);
-        wsum += w; depth += w * d; fl += w * best; fv += w * vC;
-        wwet += ww; surf += ww * sC;
+        float rem = 1.0;
+        [unroll] for (int c = 3; c >= 0; c--)
+        {
+            float take = S[c] > -1e4 ? rem * saturate((py + tol - F[c]) / MC_FIELD_JOIN) : 0.0;
+            rem -= take;
+            float wl = w * take;
+            float d = max(S[c] - F[c], 0.0);
+            float ww = wl * WaterFieldWetW(d);
+            wsum += wl; depth += wl * d; fl += wl * F[c]; fv += wl * V[c];
+            wwet += ww; surf += ww * S[c];
+        }
     }
     if (wsum <= 1e-6) return 0.0;
     depth /= wsum; fl /= wsum; fv /= wsum;
     surf = wwet > 1e-6 ? surf / wwet : fl + depth;
     return wsum;
 }
+float WaterFieldPart(float wsum) { return saturate(wsum / MC_FIELD_PART_FULL); }
 
-// The live field's water over posWS: the weight (as a body's inside * response * strength) and the depth under its
-// surface, from WaterFieldAt (bilinear over the four columns around the pixel). Each column's layer: the highest floor at
-// most MC_FIELD_CAUSTIC_UNDER m over the pixel (a cave under a lake's column has its own floor nearer; a wall or the bed
-// under a column's floor is reached through the water columns beside it). Open-sky water only (no sun underground):
-// the blended sky sign fades it out across a cave mouth.
-float WaterFieldUnderwater(float3 posWS, float depthFade, out float depth)
+// The field water over a pixel, for the underwater caustics (open-sky ones in WaterCausticTerm, cave ones in
+// WaterReflectedCaustics): ONE lookup per fragment, cached (round 1: the two took the same 12 fetches each). x the
+// blended depth, y the surface, z the sky sign * (1 + speed), w the participation fade; all 0 without water.
+static bool g_WaterFieldHave = false;
+static float4 g_WaterField = 0.0;
+void WaterFieldLookUnder(float3 posWS, float3 n)
 {
-    depth = 0.0;
-    if (_WaterFieldWetRect.z <= 0.0 || _WaterFieldCaustics2.y <= 0.0) return 0.0;
-    float2 uv = (posWS.xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
-    if (any(uv <= 0.0) || any(uv >= 1.0)) return 0.0;
+    if (g_WaterFieldHave) return;   // the second caller of a fragment: folded away (statically true there)
+    g_WaterFieldHave = true;
+    g_WaterField = 0.0;
+    if (_WaterFieldWetRect.z <= 0.0) return;
+    float2 xz = posWS.xz + n.xz * (MC_FIELD_WALL_PUSH * _WaterFieldNearInfo.x * smoothstep(0.6, 0.85, length(n.xz)));
+    float2 uv = (xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
+    if (any(uv <= 0.0) || any(uv >= 1.0)) return;
+    // one bilinear fetch of the wetness (same texel centres as WaterFieldAt's taps; wet >= depth / 1 cm): no water in
+    // any of the four columns, nothing to reconstruct - dry terrain stops here
+    float4 wet = SAMPLE_TEXTURE2D_LOD(_WaterFieldWet, sampler_WaterFieldWet, uv, 0);
+    if (dot(wet, 1.0) <= 0.0) return;
     float py = posWS.y - _WaterFieldWetRect.w;
     float wd, sf, fl, fv;
-    if (WaterFieldAt(posWS.xz, py, MC_FIELD_CAUSTIC_UNDER, wd, sf, fl, fv) <= 0.0) return 0.0;
-    float d = sf - py;
-    float wet = WaterFieldWetW(wd) * saturate(fv);
+    float ws = WaterFieldAt(xz, py, MC_FIELD_CAUSTIC_UNDER, wd, sf, fl, fv);
+    if (ws > 0.0) g_WaterField = float4(wd, sf, fv, WaterFieldPart(ws));
+}
+
+// The live field's water over posWS: the weight (as a body's inside * response * strength) and the depth under its
+// surface, from the cached WaterFieldLookUnder (taken by WaterCausticTerm first). Each column's layer: the highest floor
+// at most MC_FIELD_CAUSTIC_UNDER m over the pixel (a cave under a lake's column has its own floor nearer; a wall or the
+// bed under a column's floor is reached through the water columns beside it). Open-sky water only (no sun underground):
+// the blended sky sign fades it out across a cave mouth.
+float WaterFieldUnderwater(float3 posWS, float3 n, float depthFade, out float depth)
+{
+    depth = 0.0;
+    WaterFieldLookUnder(posWS, n);
+    float4 r = g_WaterField;
+    if (_WaterFieldCaustics2.y <= 0.0 || r.w <= 0.0) return 0.0;
+    float d = r.y - (posWS.y - _WaterFieldWetRect.w);
+    float wet = WaterFieldWetW(r.x) * saturate(r.z) * r.w;
     if (d <= 1e-4 || wet <= 0.0) return 0.0;
     depth = d;
     float ramp = _WaterFieldCaustics3.x > 0.0 ? _WaterFieldCaustics3.x : 0.45;
@@ -232,6 +271,7 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
 {
     // the pixel footprint first, outside any branch (derivatives)
     float fw = max(length(ddx(posWS)), length(ddy(posWS)));
+    WaterFieldLookUnder(posWS, n);   // first, unconditionally: WaterReflectedCaustics' cave term reuses it
 
     int count = min((int)_WaterCount, MC_WATER_MAX_CAUSTIC_BODIES);
     if (_WaterCausticInfo2.z < 0.5) return 0.0;
@@ -266,7 +306,7 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
         chroma = _WaterRadii[bestIndex].w;
     }
     float fieldDepth;
-    float fieldW = WaterFieldUnderwater(posWS, depthFade, fieldDepth);
+    float fieldW = WaterFieldUnderwater(posWS, n, depthFade, fieldDepth);
     if (fieldW > best)
     {
         // the field's water: flat, relative to the window's origin
@@ -329,22 +369,19 @@ half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
     // UNDERWATER in cave water (the open-sky layers are WaterCausticTerm's): the pixel under a cave layer's surface
     // (WaterFieldAt, as WaterFieldUnderwater). Lit by the lamps at the surface straight above, through the same light loop below.
     float uwBest = 0.0, uwS = 0.0, uwFv = 0.0;
-    if (_WaterFieldCaustics3.y > 0.0 && _WaterFieldCaustics3.z > 0.5)   // z: the window has cave water at all (C#), else skip the fetches
+    if (_WaterFieldCaustics3.y > 0.0 && _WaterFieldCaustics3.z > 0.5)   // z: the window has cave water at all (C#)
     {
-        float2 uv0 = (posWS.xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
-        float wd0, sf0, fl0, fv0;
-        if (all(uv0 > 0.0) && all(uv0 < 1.0) && WaterFieldAt(posWS.xz, py, MC_FIELD_CAUSTIC_UNDER, wd0, sf0, fl0, fv0) > 0.0)
+        WaterFieldLookUnder(posWS, n);   // WaterCausticTerm's lookup when it ran first (no second fetch)
+        float4 r = g_WaterField;
+        float d = r.y - py;   // under the surface; cave water only (the blended sky sign)
+        if (r.w > 0.0 && d > 1e-4 && r.z < 0.0)
         {
             float2 dg0 = _WaterFieldCaustics2.w > 0.0 ? _WaterFieldCaustics2.zw : float2(0.3, 0.8);
             float ramp = _WaterFieldCaustics3.x > 0.0 ? _WaterFieldCaustics3.x : 0.45;
             float depthFade = max(_WaterCausticParams.w, 1e-3);
-            float d = sf0 - py;   // under the surface; cave water only (the blended sky sign)
-            if (d > 1e-4 && fv0 < 0.0)
-            {
-                uwBest = smoothstep(dg0.x, max(dg0.y, dg0.x + 1e-3), wd0)   // the water's depth, as the reflected gate
-                       * WaterFieldDepthResponse(d, ramp, depthFade) * saturate(-fv0);
-                uwS = sf0; uwFv = fv0;
-            }
+            uwBest = smoothstep(dg0.x, max(dg0.y, dg0.x + 1e-3), r.x)   // the water's depth, as the reflected gate
+                   * WaterFieldDepthResponse(d, ramp, depthFade) * saturate(-r.z) * r.w;
+            uwS = r.y; uwFv = r.z;
         }
     }
     bool underwater = uwBest > 0.001;
@@ -355,29 +392,49 @@ half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
     if (underwater) { best = uwBest; bestS = uwS; bestH = py - uwS; bestXZ = posWS.xz; fv = uwFv; }
     else
     {
-        // the nearest column with deep-enough water within MC_REFLECT_NEAR_END m (any direction, any layer): ONE fetch,
-        // and a pixel with none in reach (most dry terrain) stops here
+        // the nearest column with deep-enough water within MC_REFLECT_NEAR_END m (any direction, any layer): first the
+        // pixel's own column (ONE fetch: a pixel with none in reach, most dry terrain, stops here; the gate is 0 at the
+        // reach's end anyway), then the four columns around the pixel, BLENDED bilinearly (round 1: one column's entry per
+        // pixel switched the water at every cell border - square tabs at the lit patch's rim)
         float2 uvP = (posWS.xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z;
         if (any(uvP <= 0.0) || any(uvP >= 1.0)) return 0.0;
-        float2 off = SAMPLE_TEXTURE2D_LOD(_WaterFieldNear, sampler_PointClamp, uvP, 0).xy;
-        if (off.x > 1e3) return 0.0;
-        float cell = _WaterFieldNearInfo.x, nCells = _WaterFieldNearInfo.y;
-        float2 colW = floor(uvP * nCells) + off;   // the water's column
-        float2 xz = _WaterFieldWetRect.xy + (colW + 0.5) * cell;
-        float2 to = xz - posWS.xz;
-        float dist = length(max(abs(to) - 0.5 * cell, 0.0));   // the true horizontal distance to the column (no probe bands)
-        // the water point: the column's nearest point to the pixel (the pixel itself over its own column), where the water
-        // is reconstructed bilinearly (WaterFieldAt): over the water and along a bank the gate's depth and the water's
-        // level move smoothly with the pixel instead of jumping per column
-        float2 qW = clamp(posWS.xz, xz - 0.5 * cell, xz + 0.5 * cell);
-        // a face turned away from the water sees none of it (faces pointing down, and the water's own column: all)
+        float cell = _WaterFieldNearInfo.x;
+        int nC = max((int)_WaterFieldNearInfo.y, 1);
+        if (LOAD_TEXTURE2D(_WaterFieldNear, clamp((int2)floor(uvP * nC), 0, nC - 1)).x > 1e3) return 0.0;
+        float2 tN = uvP * nC - 0.5;
+        int2 pN = (int2)floor(tN);
+        float2 fN = tN - (float2)pN;
+        float wN = 0.0, dist = 0.0;
+        float2 qW = 0.0, to = 0.0;
+        [unroll] for (int k = 0; k < 4; k++)
+        {
+            int2 p = clamp(pN + int2(k & 1, k >> 1), 0, nC - 1);
+            float2 off = LOAD_TEXTURE2D(_WaterFieldNear, p).xy;
+            if (off.x > 1e3) continue;
+            float w = ((k & 1) ? fN.x : 1.0 - fN.x) * ((k & 2) ? fN.y : 1.0 - fN.y);
+            float2 xz = _WaterFieldWetRect.xy + ((float2)p + off + 0.5) * cell;   // this column's water column
+            float2 toK = xz - posWS.xz;
+            // the true horizontal distance to that column (no probe bands) and its nearest point to the pixel (the pixel
+            // itself over the column), where the water is reconstructed (WaterFieldAt)
+            dist += w * length(max(abs(toK) - 0.5 * cell, 0.0));
+            qW += w * clamp(posWS.xz, xz - 0.5 * cell, xz + 0.5 * cell);
+            to += w * toK;
+            wN += w;
+        }
+        if (wN <= 1e-6) return 0.0;
+        dist /= wN; qW /= wN; to /= wN;
+        // a face turned away from the water sees none of it (faces pointing down, and over the water: all, faded in over
+        // the first 0.25 m so the column's edge is no line)
         float lenH = length(n.xz);
         float tl = length(to);
-        float aim = (lenH > 0.15 && dist > 0.0) ? smoothstep(-0.25, 0.5, dot(to, n.xz) / max(tl * lenH, 1e-4)) : 1.0;
+        float aimDir = lenH > 0.15 ? smoothstep(-0.25, 0.5, dot(to, n.xz) / max(tl * lenH, 1e-4)) : 1.0;
+        float aim = lerp(1.0, aimDir, saturate(dist / 0.25));
         // each column's layer: the highest floor under the pixel (its own cavity: water under another layer's floor is
         // behind rock)
         float wdR, sR, flR, fvR;
-        if (WaterFieldAt(qW, py, 0.0, wdR, sR, flR, fvR) <= 0.0) return 0.0;
+        float wsR = WaterFieldAt(qW, py, 0.0, wdR, sR, flR, fvR);
+        if (wsR <= 0.0) return 0.0;
+        aim *= WaterFieldPart(wsR) * WaterFieldPart(wN);
         best = WaterFieldReflectGate(wdR, py - sR, dist, n.y, _WaterFieldCaustics.y, _WaterFieldCaustics.z) * aim;
         bestS = sR; bestH = py - sR; bestXZ = qW; fv = fvR;
     }

@@ -75,11 +75,18 @@ public class MarchingChunk : MonoBehaviour
     uint _stagedStyleMask;
     int _stagedStyleMaskVersion = -1;
 
-    void OnEnable() { Active.Add(this); }
+    void OnEnable()
+    {
+        Active.Add(this);
+        _drawEnabled = true;
+        SyncDrawRecord();
+    }
 
     void OnDisable()
     {
         Active.Remove(this);
+        _drawEnabled = false;
+        SyncDrawRecord(); // a disabled chunk draws nothing, pulled or not
         if (_collider != null && _collider.enabled) ColliderChanged?.Invoke(this); // collision leaves with the chunk
     }
 
@@ -146,6 +153,108 @@ public class MarchingChunk : MonoBehaviour
     // becomes the spare (_staged). See ApplyBuild, ReleaseHeldRenderMesh.
     Mesh _heldByCollider;
 
+    // Vertex pulling (Task 3, MCChunkManager.vertexPulling). With an arena
+    // the chunk's geometry lives in one range of the shared TerrainArena,
+    // not in _mesh: the drawn range and, for a LOD-swap remask, the staged
+    // one. The chunk OWNS both and frees each exactly once (FreeRange): on a
+    // commit (the old drawn one), a drop, a superseding apply, ReleasePulled
+    // and OnDestroy. The MeshFilter/MeshRenderer stay (decision D2); the
+    // renderer is disabled while pulling, and _mesh is never filled.
+    TerrainArena _arena;
+    ArenaRange _drawnRange, _stagedRange;
+    Bounds _drawnBounds, _stagedBounds;   // local space, from the job (no Mesh to carry them)
+
+    // A range a collider readback in flight reads: the readback snapshots it
+    // in GPU order, but the range must still not be freed (and so never
+    // reused) before it lands. FreeRange hands such a range to its pin
+    // instead, and the readback's completion frees it. The pin also holds
+    // the arena readback token (TerrainArena.ReadbackIssued/Done), which
+    // keeps a grown arena's retired buffers alive until it lands.
+    sealed class ArenaPin
+    {
+        public TerrainArena arena;
+        public ArenaRange range;
+        public int token;
+        public bool freeOnDone;
+    }
+    readonly List<ArenaPin> _pins = new();
+
+    // Vertex pulling, Task 4: this chunk's record in the manager's
+    // TerrainDrawList (DrawList, set with Arena). Exactly one while the chunk
+    // is enabled, visible and has a drawn range; SyncDrawRecord adds, edits or
+    // removes it in the same call that changes any of those (SetVisible,
+    // CommitStaged, a pulled ApplyBuild, ReleasePulled, OnEnable/OnDisable).
+    // On the mesh path DrawList is null and none of this runs.
+    // NonSerialized: an Editor domain reload must not keep a handle whose list is gone.
+    [System.NonSerialized] TerrainDrawList _drawList;        // where the record should be
+    [System.NonSerialized] TerrainDrawList _drawHandleList;  // where DrawHandle lives (differs only mid-switch)
+    [System.NonSerialized] uint _drawShippedMask;
+    [System.NonSerialized] bool _drawEnabled;
+    [System.NonSerialized] int _drawHandle = -1;
+
+    // The record's handle in DrawList; -1: not drawn from the arena.
+    public int DrawHandle => _drawHandle;
+
+    internal TerrainDrawList DrawList
+    {
+        get => _drawList;
+        set
+        {
+            if (value == _drawList) return;
+            _drawList = value;
+            SyncDrawRecord();
+        }
+    }
+
+    // The record's bucket key (TerrainDrawList.Record.shippedMask). Kept on
+    // the chunk, so a record removed while hidden comes back with it. 0 in
+    // this plan; per-chunk biome materials Task 7 sets it at the commit site.
+    internal uint DrawShippedMask
+    {
+        get => _drawShippedMask;
+        set
+        {
+            if (value == _drawShippedMask) return;
+            _drawShippedMask = value;
+            if (_drawHandle >= 0) _drawHandleList?.SetShippedMask(_drawHandle, value);
+        }
+    }
+
+    void SyncDrawRecord()
+    {
+        if (_drawList == null && _drawHandle < 0) return; // the mesh path: nothing, ever
+        bool want = _drawList != null && _arena != null && _drawEnabled && _drawnRange.IsValid && IsVisible;
+        if (_drawHandle >= 0 && (!want || _drawHandleList != _drawList))
+        {
+            _drawHandleList?.Remove(_drawHandle);
+            _drawHandle = -1;
+            _drawHandleList = null;
+        }
+        if (!want) return;
+        Vector3 origin = transform.position;
+        var rec = new TerrainDrawList.Record
+        {
+            firstIndex = _drawnRange.indexStart,
+            indexCount = _drawnRange.indexCount,
+            origin = origin,
+            level = lodLevel,
+            worldBounds = new Bounds(origin + _drawnBounds.center, _drawnBounds.size),
+            shippedMask = _drawShippedMask,
+        };
+        if (_drawHandle >= 0) _drawList.Set(_drawHandle, in rec);
+        else
+        {
+            _drawHandle = _drawList.Add(in rec);
+            _drawHandleList = _drawList;
+        }
+    }
+
+    // Rendering visibility as the manager set it (SetVisible). A field, not
+    // the renderer's state: in pulled mode the renderer is off whatever the
+    // visibility. Resolved from the renderer until the first SetVisible (a
+    // prefab instance, or after a domain reload in edit mode).
+    bool _visible, _visibleKnown;
+
     sealed class ColliderReadback
     {
         public int serial;
@@ -157,6 +266,7 @@ public class MarchingChunk : MonoBehaviour
         public bool vertsDone, indicesDone, failed;
         public ChunkMeshJob.PackedVertex[] vertData; // landed halves, rented from the pools below
         public int[] indexData;
+        public System.Action onDone;           // fired once, on every completion path (RequestColliderReadback's hook)
     }
 
     // Landing arrays, shared by every chunk (main thread only): a readback's
@@ -233,18 +343,62 @@ public class MarchingChunk : MonoBehaviour
     // the chunk they replace can be removed in the same frame.
     public void SetVisible(bool visible)
     {
-        if (_renderer == null) _renderer = GetComponent<MeshRenderer>();
-        if (_renderer != null) _renderer.enabled = visible;
+        _visible = visible;
+        _visibleKnown = true;
+        ApplyRendererState();
+        SyncDrawRecord();
     }
 
     public bool IsVisible
     {
         get
         {
-            if (_renderer == null) _renderer = GetComponent<MeshRenderer>();
-            return _renderer != null && _renderer.enabled;
+            if (!_visibleKnown)
+            {
+                if (_renderer == null) _renderer = GetComponent<MeshRenderer>();
+                _visible = _renderer != null && _renderer.enabled;
+                _visibleKnown = true;
+            }
+            return _visible;
         }
     }
+
+    // The renderer draws only on the mesh path; pulled chunks are drawn from
+    // the arena (Task 4's draw list).
+    void ApplyRendererState()
+    {
+        bool visible = IsVisible;
+        if (_renderer == null) _renderer = GetComponent<MeshRenderer>();
+        if (_renderer != null) _renderer.enabled = visible && _arena == null;
+    }
+
+    // The arena this chunk's geometry goes into (null: the mesh path). Set by
+    // MCChunkManager.ApplyLevelSettings. A change frees whatever the chunk
+    // held in the previous one (the manager clears every chunk on a switch
+    // anyway, so this is only a guard).
+    internal TerrainArena Arena
+    {
+        get => _arena;
+        set
+        {
+            if (value == _arena) return;
+            DropStaged();
+            ReleasePulled();
+            _arena = value;
+            ApplyRendererState();
+        }
+    }
+
+    // Uploads CPU-packed builds into the arena (TerrainGpuMesher.UploadToArena).
+    // Set with Arena; a direct GPU build brings its own range and needs none.
+    internal TerrainGpuMesher Uploader { get; set; }
+
+    // The drawn geometry in pulled mode (default: none, or the mesh path).
+    // Indices in it are absolute arena vertex indices; positions are
+    // chunk-local, so Origin places them.
+    public ArenaRange DrawnRange => _drawnRange;
+    public Bounds DrawnBounds => _drawnBounds; // local space
+    public Vector3 Origin => transform.position;
 
     void EnsureMesh()
     {
@@ -293,6 +447,7 @@ public class MarchingChunk : MonoBehaviour
     // False when it could not be filled (nothing is staged then).
     public bool StageBuild(ChunkMeshJob job)
     {
+        if (_arena != null) return StagePulled(job);
         _hasStaged = false;
         bool hasGeometry = job.vertexCount > 0 && job.indexCount > 0;
         if (hasGeometry && !IsFinite(job.bounds)) return false;
@@ -308,16 +463,31 @@ public class MarchingChunk : MonoBehaviour
     public bool CommitStaged()
     {
         if (!_hasStaged) return false;
-        EnsureMesh();
-        (_mesh, _staged) = (_staged, _mesh);
-        GetComponent<MeshFilter>().sharedMesh = _mesh;
-        _staged.Clear(); // the old geometry: free its buffers until the next stage
+        if (_arena != null)
+        {
+            // Swap the ranges; the old drawn one is freed (fenced, or pinned
+            // by a readback in flight). FreeRange never throws.
+            ArenaRange old = _drawnRange;
+            _drawnRange = _stagedRange;
+            _drawnBounds = _stagedBounds;
+            _stagedRange = default;
+            _stagedBounds = default;
+            FreeRange(old);
+        }
+        else
+        {
+            EnsureMesh();
+            (_mesh, _staged) = (_staged, _mesh);
+            GetComponent<MeshFilter>().sharedMesh = _mesh;
+            _staged.Clear(); // the old geometry: free its buffers until the next stage
+        }
         _hasStaged = false;
         StyleMask = _stagedStyleMask; // the mask travels with its mesh
         StyleMaskVersion = _stagedStyleMaskVersion;
         _stagedStyleMask = 0u;
         _stagedStyleMaskVersion = -1;
         MeshVersion++;
+        SyncDrawRecord(); // the record follows the swap in the same call
         if (!generateCollider) DisableCollider();
         return true;
     }
@@ -328,7 +498,197 @@ public class MarchingChunk : MonoBehaviour
         _hasStaged = false;
         _stagedStyleMask = 0u;
         _stagedStyleMaskVersion = -1;
-        if (_staged != null) _staged.Clear();
+        if (_arena != null)
+        {
+            ArenaRange r = _stagedRange;
+            _stagedRange = default;
+            _stagedBounds = default;
+            FreeRange(r);
+        }
+        else if (_staged != null) _staged.Clear();
+    }
+
+    // ------------------------------------------------- vertex pulling --
+
+    // Pulled StageBuild: the build's range becomes the staged one; the drawn
+    // range is untouched. A previous staged range is freed first.
+    bool StagePulled(ChunkMeshJob job)
+    {
+        DropStaged();
+        bool hasGeometry = job.vertexCount > 0 && job.indexCount > 0;
+        if (hasGeometry && !IsFinite(job.bounds)) return false;
+        ArenaRange r = default;
+        if (hasGeometry && !AcquireRange(job, out r)) return false;
+        _stagedRange = r;
+        _stagedBounds = hasGeometry ? job.bounds : default;
+        _hasStaged = true;
+        _stagedStyleMask = job.styleMask;
+        _stagedStyleMaskVersion = job.styleParamsVersion;
+        return true;
+    }
+
+    // The job's geometry as a range of this chunk's arena, owned by the
+    // caller: the job's own range (a direct GPU build), else its CPU-packed
+    // data uploaded into a fresh one. A range from another arena, or one that
+    // does not match the job's counts, is freed and never drawn.
+    bool AcquireRange(ChunkMeshJob job, out ArenaRange r)
+    {
+        r = default;
+        if (job.HoldsArenaRange)
+        {
+            if (job.arenaOwner == _arena &&
+                job.arenaRange.vertexCount == (uint)job.vertexCount &&
+                job.arenaRange.indexCount == (uint)job.indexCount)
+                return job.TakeArenaRange(out r);
+            // Only a direct GPU build holds a range, and it has no CPU data:
+            // its packed arrays are a pooled job's leftovers from an earlier
+            // build. Fail the apply (the manager re-meshes it) rather than
+            // upload another chunk's geometry.
+            job.ReleaseArenaRange();
+            return false;
+        }
+        // Likewise a direct GPU build on the mesh path's slot (gpuMeshOwner),
+        // or a LOD0 one whose collider was to be read back: neither ever
+        // filled packedVerts for THIS build.
+        if (job.gpuMeshOwner != null || job.colliderFromGpu) return false;
+        return Uploader != null && Uploader.UploadToArena(job, _arena, out r);
+    }
+
+    static bool SameRange(in ArenaRange a, in ArenaRange b) =>
+        a.vertexStart == b.vertexStart && a.indexStart == b.indexStart && a.generation == b.generation;
+
+    // Frees a range this chunk owned, exactly once. A range a collider
+    // readback in flight is reading is handed to its pin instead (freed when
+    // the readback lands). Never throws: a bookkeeping error is logged, so a
+    // commit stays impossible to fail.
+    void FreeRange(ArenaRange r)
+    {
+        if (!r.IsValid || _arena == null) return;
+        for (int i = 0; i < _pins.Count; i++)
+        {
+            var pin = _pins[i];
+            if (pin.freeOnDone || pin.arena != _arena || !SameRange(pin.range, r)) continue;
+            pin.freeOnDone = true;
+            return;
+        }
+        try { _arena.Free(in r); }
+        catch (System.Exception e) { Debug.LogException(e); }
+    }
+
+    // The readback reading pin.range has landed (or failed, or was never
+    // issued): its token is returned and, if the chunk let go of the range
+    // meanwhile, the range is freed now.
+    void Unpin(ArenaPin pin)
+    {
+        _pins.Remove(pin);
+        pin.arena.ReadbackDone(pin.token);
+        if (!pin.freeOnDone) return;
+        pin.freeOnDone = false;
+        try { pin.arena.Free(in pin.range); }
+        catch (System.Exception e) { Debug.LogException(e); }
+    }
+
+    // Frees the drawn and staged ranges (MCChunkManager.ReleaseChunk, a
+    // switch of arena, OnDestroy). The chunk draws nothing afterwards.
+    internal void ReleasePulled()
+    {
+        if (_arena != null && _hasStaged)
+        {
+            _hasStaged = false;
+            _stagedStyleMask = 0u;
+            _stagedStyleMaskVersion = -1;
+        }
+        ArenaRange staged = _stagedRange, drawn = _drawnRange;
+        _stagedRange = _drawnRange = default;
+        _stagedBounds = _drawnBounds = default;
+        SyncDrawRecord(); // no drawn range: the record goes before the range is freed
+        FreeRange(staged);
+        FreeRange(drawn);
+    }
+
+    // Pulled ApplyBuild. L >= 1: stage + commit. A collider chunk takes the
+    // new range, swaps it in and frees the old one in the same call; a
+    // failure leaves the drawn range and the collider as they were.
+    bool ApplyBuildPulled(ChunkMeshJob job)
+    {
+        if (!generateCollider) return StagePulled(job) && CommitStaged();
+
+        DropStaged();
+        bool hasGeometry = job.vertexCount > 0 && job.indexCount > 0;
+        ArenaRange r = default;
+        if (hasGeometry && !AcquireRange(job, out r)) return false;
+        ArenaRange old = _drawnRange;
+        _drawnRange = r;
+        _drawnBounds = hasGeometry ? job.bounds : default;
+        FreeRange(old);
+        MeshVersion++;
+        SyncDrawRecord(); // the record follows the new range in the same call
+        StyleMask = job.styleMask;
+        StyleMaskVersion = job.styleParamsVersion;
+
+        if (!job.refreshCollider) return true; // visual-only edit: keep the cooked collider
+        if (job.colliderFromGpu) { RequestColliderFromArena(job); return true; }
+        if (job.colliderSharesRenderMesh) { ColliderFromPacked(job); return true; }
+        // A separate physics mesh: exactly as on the mesh path. The render
+        // mesh is empty here, so a new collider component must not adopt it.
+        EnsureColliderComponent(adoptRenderMesh: false);
+        return ApplyCollider(job);
+    }
+
+    // Direct GPU LOD0: the collider is read back from the drawn range. The
+    // range is pinned until the readback lands.
+    void RequestColliderFromArena(ChunkMeshJob job)
+    {
+        ArenaRange r = _drawnRange;
+        if (!r.IsValid)
+        {
+            // Empty chunk: no geometry, no collider. Nothing to read back.
+            InvalidateColliderReadback();
+            EnsureColliderComponent(adoptRenderMesh: false);
+            BindColliderMesh(null, job.deferColliderBake);
+            return;
+        }
+        TerrainArena arena = _arena;
+        GraphicsBuffer vb = arena.Vertices, ib = arena.Indices; // re-read: a grow replaces them
+        var pin = new ArenaPin { arena = arena, range = r, token = arena.ReadbackIssued() };
+        _pins.Add(pin);
+        RequestColliderReadback(vb, (int)r.vertexStart, (int)r.vertexCount,
+                                ib, (int)r.indexStart, (int)r.indexCount,
+                                r.vertexStart, job.deferColliderBake, () => Unpin(pin));
+    }
+
+    // CPU-meshed LOD0 whose collider shares the render geometry: there is no
+    // render Mesh to share in pulled mode, so _colliderMesh gets the packed
+    // data itself, in the full kVertexLayout (creatures read its normals).
+    void ColliderFromPacked(ChunkMeshJob job)
+    {
+        InvalidateColliderReadback();
+        EnsureColliderComponent(adoptRenderMesh: false);
+        int v = job.vertexCount, n = job.indexCount;
+        bool hasData = v > 0 && n > 0 && job.packedVerts != null && job.packedIndices != null &&
+                       job.packedVerts.Length >= v && job.packedIndices.Length >= n;
+        if (!hasData)
+        {
+            BindColliderMesh(null, job.deferColliderBake);
+            return;
+        }
+        EnsureColliderMesh();
+        // A chained bake may still be reading _colliderMesh on a worker;
+        // never reallocate it under one (rare, short).
+        if (_bakeTask != null && !_bakeTask.IsCompleted) { try { _bakeTask.Wait(); } catch { /* reported in FinishColliderBake */ } }
+        _colliderMesh.SetVertexBufferParams(v, kVertexLayout);
+        _colliderMesh.SetVertexBufferData(job.packedVerts, 0, 0, v, 0, kUploadFlags);
+        _colliderMesh.SetIndexBufferParams(n, IndexFormat.UInt32);
+        _colliderMesh.SetIndexBufferData(job.packedIndices, 0, 0, n, kUploadFlags);
+        _colliderMesh.subMeshCount = 1;
+        _colliderMesh.SetSubMesh(0, new SubMeshDescriptor(0, n, MeshTopology.Triangles)
+        {
+            bounds = job.bounds,
+            firstVertex = 0,
+            vertexCount = v,
+        }, kUploadFlags);
+        _colliderMesh.bounds = job.bounds;
+        BindColliderMesh(_colliderMesh, job.deferColliderBake);
     }
 
     public static bool IsFinite(Bounds b) =>
@@ -347,6 +707,8 @@ public class MarchingChunk : MonoBehaviour
         // mesh bounds" and then refuse the buffers: GetVertexBuffer threw
         // "vertex buffer #0 is null" below, out through the manager's Update.
         if (hasGeometry && !IsFinite(job.bounds)) return false;
+
+        if (_arena != null) return ApplyBuildPulled(job);
 
         // No collider: fill the spare mesh and swap, so a failed upload leaves
         // the drawn mesh as it was instead of clearing it (a hole until the
@@ -674,24 +1036,34 @@ public class MarchingChunk : MonoBehaviour
     // path defers). A GPU error sets ColliderReadbackFailed.
     //
     // The buffers are the CALLER's: they must stay alive (and the ranges
-    // unchanged) until the readback has landed. Task 3's arena calls this.
+    // unchanged) until the readback has landed. `onDone` (main thread) fires
+    // exactly once when it has -- landed, failed, stale or never issued -- so
+    // the caller knows when it may let go (the arena path: Unpin).
     internal void RequestColliderReadback(GraphicsBuffer verts, int firstVertex, int vertexCount,
                                           GraphicsBuffer indices, int firstIndex, int indexCount,
-                                          uint indexBase, bool deferBake = true)
+                                          uint indexBase, bool deferBake = true, System.Action onDone = null)
     {
         if (verts == null || indices == null || vertexCount <= 0 || indexCount <= 0)
         {
             InvalidateColliderReadback();
             MarkColliderReadbackFailed();
+            InvokeDone(onDone);
             return;
         }
         IssueColliderReadback(verts, firstVertex, vertexCount, indices, firstIndex, indexCount,
-                              indexBase, deferBake, ownsBuffers: false);
+                              indexBase, deferBake, ownsBuffers: false, onDone);
+    }
+
+    static void InvokeDone(System.Action onDone)
+    {
+        if (onDone == null) return;
+        try { onDone(); }
+        catch (System.Exception e) { Debug.LogException(e); }
     }
 
     void IssueColliderReadback(GraphicsBuffer verts, int firstVertex, int vertexCount,
                                GraphicsBuffer indices, int firstIndex, int indexCount,
-                               uint indexBase, bool deferBake, bool ownsBuffers)
+                               uint indexBase, bool deferBake, bool ownsBuffers, System.Action onDone = null)
     {
         InvalidateColliderReadback(); // supersedes anything in flight
         var rb = new ColliderReadback
@@ -704,6 +1076,7 @@ public class MarchingChunk : MonoBehaviour
             verts = verts,
             indices = indices,
             ownsBuffers = ownsBuffers,
+            onDone = onDone,
         };
         _readbackPending = true;
         const int kStride = 40; // kVertexLayout: float3 position, float3 normal, float4 color
@@ -793,6 +1166,9 @@ public class MarchingChunk : MonoBehaviour
             ReturnLanding(s_indexPool, rb.indexData);
             rb.vertData = null;
             rb.indexData = null;
+            var done = rb.onDone;
+            rb.onDone = null;
+            InvokeDone(done);
         }
     }
 
@@ -949,8 +1325,9 @@ public class MarchingChunk : MonoBehaviour
     void OnDestroy()
     {
         // A collider readback still in flight lands as stale and only
-        // disposes its buffer handles.
+        // disposes its buffer handles (an arena one also frees its pinned range).
         InvalidateColliderReadback();
+        if (_arena != null) ReleasePulled(); // a disposed arena ignores the frees
 
         // A background Physics.BakeMesh is reading the mesh we are about to
         // free. It captured only an instance ID, so it cannot be cancelled --
