@@ -32,6 +32,8 @@ public class MCChunkManager : MonoBehaviour
 
     [Tooltip("Lets GPU-meshed chunks write straight into their Mesh's graphics buffers instead of being read back and re-uploaded. Off falls back to the readback path -- same geometry, ~260 KB per chunk across the bus in each direction.")]
     public bool gpuMeshDirectUpload = true;
+    [Tooltip("Remove floating pieces: rock wholly inside one chunk that touches nothing (TerrainMesh.compute CSFloaters, ChunkMesher.RemoveFloaters). Pieces crossing a chunk face are kept.")]
+    public bool removeFloaters = true;
 
     [Header("Pooling")]
     public bool usePooling = true;
@@ -491,7 +493,37 @@ public class MCChunkManager : MonoBehaviour
             }
         }
 
+        ApplyStyleKeywords(m, world);
         PublishBiomeShadingGlobals(world, planet);
+    }
+
+    // One SandTerrain.shader keyword per Biome.SurfaceStyle, in enum order.
+    static readonly string[] kStyleKeywords =
+    {
+        "MC_STYLE_SAND", "MC_STYLE_CANYON", "MC_STYLE_ALIEN", "MC_STYLE_FROST", "MC_STYLE_DOLOMITE",
+        "MC_STYLE_MOUNTAIN", "MC_STYLE_DESERTMTN", "MC_STYLE_PEBBLE", "MC_STYLE_SULFUR",
+    };
+
+    // Enables, on the runtime material copy, only the shading modules this
+    // world's biomes use (Biomes/BiomeEvaluate.hlsl): every terrain variant
+    // then compiles a fraction of the uber shader. No biomes = no keywords =
+    // every module (the shader's fallback).
+    static void ApplyStyleKeywords(Material m, BiomeDensityField world)
+    {
+        if (m == null) return;
+        var used = new bool[kStyleKeywords.Length];
+        int n = world != null ? world.BiomeCount : 0;
+        for (int i = 0; i < n; i++)
+        {
+            var b = world.biomes[i];
+            int s = b != null ? (int)b.surfaceStyle : -1;
+            if (s >= 0 && s < used.Length) used[s] = true;
+        }
+        for (int s = 0; s < kStyleKeywords.Length; s++)
+        {
+            if (used[s]) m.EnableKeyword(kStyleKeywords[s]);
+            else m.DisableKeyword(kStyleKeywords[s]);
+        }
     }
 
     // Publishes the selection parameters and the per-biome shading table as
@@ -565,6 +597,28 @@ public class MCChunkManager : MonoBehaviour
                     var ero = b.terrain as ErodedHeightField;
                     bool sand = ero != null && ero.sandEnabled;
                     lines[i] = new Vector4(sand ? r + ero.sandLevel + ero.sandAmp : -1e9f, sand ? Mathf.Max(1f, ero.sandBlend) : 1f, 0f, 0f);
+                    break;
+                }
+                case Biome.SurfaceStyle.PebbleCanyon:
+                {
+                    // one pebble canyon per world: its texture and scale as globals (BiomePebbleCanyon.hlsl)
+                    var pc = b.terrain as PebbleCanyonField;
+                    float s = pc != null ? Mathf.Max(0.01f, pc.scale) : 3f;
+                    if (b.albedo != null) Shader.SetGlobalTexture("_PCanTex", b.albedo);
+                    if (pc != null && pc.pebbleTexture != null) Shader.SetGlobalTexture("_PCanPebble", pc.pebbleTexture);
+                    if (pc != null && pc.pebbleDerivTexture != null) Shader.SetGlobalTexture("_PCanPebbleD", pc.pebbleDerivTexture);
+                    if (pc != null && pc.organicDerivTexture != null) Shader.SetGlobalTexture("_PCanOrgD", pc.organicDerivTexture);
+                    Shader.SetGlobalVector("_PCanParams", new Vector4(s, r, 1f / (6f * s), 0f));
+                    Shader.SetGlobalVector("_PCanShade", pc != null ? new Vector4(pc.pebbleNormal, pc.organicBump, pc.crevice, 0f) : new Vector4(0.65f, 1f, 1f, 0f));
+                    lines[i] = Vector4.zero;
+                    break;
+                }
+                case Biome.SurfaceStyle.Sulfur:
+                {
+                    // one sulfur field per world: its ground, rock regions, shading and
+                    // colours as globals (BiomeSulfur.hlsl evaluates the field per pixel)
+                    if (b.terrain is SulfurField sf) sf.PublishShaderGlobals();
+                    lines[i] = Vector4.zero;
                     break;
                 }
                 default:
@@ -1644,6 +1698,8 @@ public class MCChunkManager : MonoBehaviour
         // Collider chunks cannot direct-upload: PhysX cooks from CPU-side data,
         // which a compute-written mesh does not have. See TerrainGpuMesher.CanMesh.
         bool direct = gpuMeshDirectUpload && !needsReadback;
+        _gpuMesher.removeFloaters = removeFloaters;
+        ChunkMesher.RemoveFloatersEnabled = removeFloaters;
         if (!_gpuMesher.SubmitBatchAsync(_meshJobsScratch, direct,
                                          meshed => OnGpuMeshBatchDone(batch, meshed)))
         {
@@ -2070,6 +2126,8 @@ public class MCChunkManager : MonoBehaviour
         // Direct upload is safe here even though this path is synchronous: every
         // chunk is applied (and so releases its slot reference) before this
         // method returns.
+        _gpuMesher.removeFloaters = removeFloaters;
+        ChunkMesher.RemoveFloatersEnabled = removeFloaters;
         bool ok = _gpuMesher.MeshBatchSync(_meshJobsScratch, _meshedScratch,
                                            gpuMeshDirectUpload && !needsReadback);
 

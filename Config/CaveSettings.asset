@@ -34,7 +34,10 @@ MonoBehaviour:
   carveBlend: 2
   warpAmp: 9
   warpFreq: 0.012
-  wallDetailAmp: 2
+  wallDetailAmp: 3
+  rockBlocks: 0.33333334
+  rockCell: 7
+  rockBevel: 3.5
   mouthWarp: 0.25
   tunnelRadius: 4.5
   tunnelRadiusSpread: 0.35

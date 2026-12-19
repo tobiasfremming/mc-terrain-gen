@@ -14,6 +14,7 @@ public struct CaveSite
     public bool great;       // Task 7C: a great cavern (node: a stand-in on its dry floor)
     public GreatCavern greatCavern;
     public CaveFall fall;    // Waterfall only: the fall (CaveNetwork.StreamPaths)
+    public bool cavernicHall;   // the Cavernic hall under a rift (greatCavern: that rift): stand on a rock over its water
 }
 
 // The cave look scene's driver (Scenes/CaveLab.unity, built by CaveLabSceneBuilder). The caves are carved into the
@@ -295,6 +296,14 @@ public class CaveLab : MonoBehaviour
                 kind = CaveSiteKind.Cavern, node = n, great = true, greatCavern = g,
                 distance = Vector2.Distance(new Vector2(g.centre.x, g.centre.z), centre),
             });
+            // a rift's Cavernic hall, right after its ledge in the F5 cycle
+            if (g.style == 1 && g.cavernic)
+                into[(int)CaveSiteKind.Cavern].Add(new CaveSite
+                {
+                    kind = CaveSiteKind.Cavern, great = true, greatCavern = g, cavernicHall = true,
+                    node = new CaveNode { cavern = true, pos = g.cavernicOrigin + Vector3.up * (0.5f * g.cavernicScale), radii = new Vector3(4f, 6f, 4f), floorAlt = g.cavernicOrigin.y },
+                    distance = Vector2.Distance(new Vector2(g.centre.x, g.centre.z), centre) + 0.01f,
+                });
         }
         // waterfalls: the cave falls of the stream API (the ones the water track renders), each with its pool
         var streams = new List<CaveStream>();
@@ -338,6 +347,28 @@ public class CaveLab : MonoBehaviour
 
     // Standing point inside the node's carved air: from a few columns around the node, the first one that is air at
     // the node's height, marched down to the floor (first solid). Returns the player-centre position.
+    // A dry rock in a Cavernic hall: the first column (rings round the lane under the abyss) whose first solid
+    // below the open band (0.85 units over the water) stands 0.5 m or more over the water, with head room.
+    public static bool FindCavernicStand(DensityField f, GreatCavern g, out Vector3 pos)
+    {
+        pos = default;
+        Vector3 o = g.cavernicOrigin;
+        float top = o.y + 0.85f * g.cavernicScale;
+        float[] rings = { 0f, 15f, 30f, 50f, 75f, 105f, 140f };
+        foreach (float r in rings)
+            for (int k = 0; k < (r == 0f ? 1 : 16); k++)
+            {
+                float a = k * 0.3926991f;
+                float x = o.x + Mathf.Cos(a) * Mathf.Min(r, g.cavernicHalf.x), z = o.z + Mathf.Sin(a) * Mathf.Min(r, g.cavernicHalf.z);
+                if (f.Sample(new Vector3(x, top, z)) > 0f) continue;
+                if (!SurfaceAt(q => f.Sample(q), x, z, top, o.y - 2f, out float y) || y < o.y + 0.5f) continue;
+                if (f.Sample(new Vector3(x, y + 2.2f, z)) > 0f) continue;
+                pos = new Vector3(x, y + StandClearance, z);
+                return true;
+            }
+        return false;
+    }
+
     public static bool FindStandPoint(DensityField f, CaveNode n, out Vector3 pos)
     {
         // a lake cavern's centre is the deepest part of the basin: take the highest floor on a wider ring instead
@@ -456,6 +487,14 @@ public class CaveLab : MonoBehaviour
                 Vector3 eye = pos + Vector3.up * 0.7f;
                 float run = new Vector2(look.x - eye.x, look.z - eye.z).magnitude;
                 pitch = Mathf.Clamp(Mathf.Atan2(eye.y - look.y, Mathf.Max(run, 1f)) * Mathf.Rad2Deg, -25f, 25f);
+            }
+            else if (site.cavernicHall)
+            {
+                // the Cavernic hall: on a rock over the water, looking along the hall
+                var gc = site.greatCavern;
+                ok = FindCavernicStand(_field, gc, out pos) && MakeStandable(_field, ref pos);
+                float dirX = pos.x < gc.cavernicOrigin.x ? 1f : -1f;
+                look = new Vector3(pos.x + dirX * 80f, gc.cavernicOrigin.y + 0.3f * gc.cavernicScale, gc.cavernicOrigin.z);
             }
             else
             {
@@ -648,7 +687,9 @@ public class CaveLab : MonoBehaviour
         string size = site.node.cavern
             ? $"{2f * site.node.radii.x:F0} x {2f * site.node.radii.z:F0} m, {2f * site.node.radii.y:F0} m high"
             : "tunnel junction";
-        if (site.great && site.greatCavern.style == 3)
+        if (site.cavernicHall)
+            size = $"Cavernic hall (under the fault rift, Leon Denise's cave): {2f * site.greatCavern.cavernicHalf.x:F0} x {2f * site.greatCavern.cavernicHalf.z:F0} m, {site.greatCavern.cavernicHalf.y:F0} m over its water, {site.greatCavern.floorAlt - site.greatCavern.cavernicOrigin.y:F0} m under the ledge";
+        else if (site.great && site.greatCavern.style == 3)
             size = $"Terrace cavern: {site.greatCavern.Width:F0} m long, {site.greatCavern.ceilingAlt - site.greatCavern.floorAlt:F0} m down a walkable slope with gour pools to the island lake ({site.greatCavern.LakeArea:F0} m2); {site.distance:F0} m from the lab centre";
         else if (site.great)
             size = $"{(site.greatCavern.style == 1 ? $"Fault rift (chasm {site.greatCavern.chasmDepth:F0} m under the ledge)" : site.greatCavern.style == 0 ? "Great cavern (low hall)" : "Great cavern")}: {site.greatCavern.Width:F0} x {site.greatCavern.Depth:F0} m, {site.greatCavern.Height:F0} m high" + (site.greatCavern.LakeArea > 0f ? $", lake {site.greatCavern.LakeArea:F0} m2" : "");
@@ -816,7 +857,7 @@ public class CaveLab : MonoBehaviour
     {
         var jobs = new List<(WaterCaveLakes.Request q, WaterBodyDesc fallback)>();
         var greats = new List<GreatCavern>();
-        foreach (var site in sites[(int)CaveSiteKind.Cavern]) if (site.great) greats.Add(site.greatCavern);
+        foreach (var site in sites[(int)CaveSiteKind.Cavern]) if (site.great && !site.cavernicHall) greats.Add(site.greatCavern);
         // terrace caverns (caves C9): every rimstone pool at its level (as the plunge pools: a fine lattice), and the
         // end hall's lake with the other great caverns (once, if the sites did not list it)
         var terraces = new List<CaveTerrace>();
@@ -854,6 +895,27 @@ public class CaveLab : MonoBehaviour
                 centre = new Vector3(g.lakeCentre.x, g.lakeLevel, g.lakeCentre.z), up = Vector3.up, radii = g.lakeRadii,
                 level = g.lakeLevel, preset = preset, darkness = 1f,
             }));
+        }
+        // Cavernic halls under the rifts: one lake per patch of water, all at the hall's level
+        foreach (var g in greats)
+        {
+            if (!g.cavernic) continue;
+            var seeds = new List<Vector3>();
+            net.CavernicLakeSeeds(g, seeds);
+            float level = g.cavernicOrigin.y;
+            foreach (var s in seeds)
+            {
+                float reach = Mathf.Max(Mathf.Abs(s.x - g.cavernicOrigin.x) + g.cavernicHalf.x, Mathf.Abs(s.z - g.cavernicOrigin.z) + g.cavernicHalf.z);
+                jobs.Add((new WaterCaveLakes.Request
+                {
+                    seed = s, targetLevel = level, depthBelow = 0.4f * g.cavernicScale + 2f,
+                    boxSize = 2f * (reach + 10f), cell = 2f, layer = 0.5f, preset = preset, darkness = 1f,
+                }, new WaterBodyDesc
+                {
+                    centre = new Vector3(g.cavernicOrigin.x, level, g.cavernicOrigin.z), up = Vector3.up,
+                    radii = new Vector2(g.cavernicHalf.x, g.cavernicHalf.z), level = level, preset = preset, darkness = 1f,
+                }));
+            }
         }
         // feedback C9: a terrace cavern listed beyond the lab's radius (F5 reaches it): its pools too (the ones
         // within the radius came with the terraces above)

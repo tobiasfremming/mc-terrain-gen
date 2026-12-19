@@ -284,7 +284,7 @@ public partial class PlantScatter : MonoBehaviour
         int hash = PlacementHash(world, field, biomeField, _filterWidth);
         if (hash != _settingsHash || _table.Length == 0) { _settingsHash = hash; BuildTable(world, biomeField); ClearCache(); }
         if (_table.Length == 0) { _status = "no species on the PlantWorld or any Biome"; DisposeGpuPool(); return; }
-        if (_ctx == null || _ctx.generation != _generation) _ctx = BuildContext.Capture(_table, world, field, biomeField, _planet, _cellInv, _filterWidth, _generation);
+        if (_ctx == null || _ctx.generation != _generation) { _ctx = BuildContext.Capture(_table, world, field, biomeField, _planet, _cellInv, _filterWidth, _generation); _ctx.floaters = ChunkFloaterProbe.Create(field, cfg.cellsPerChunk.x, cfg.cellSize, cfg.isoLevel); }
 
         Transform v = ResolveViewer();
         if (v == null) { _status = "no viewer and no target"; return; }
@@ -981,6 +981,7 @@ public partial class PlantScatter : MonoBehaviour
         public int seed;
         public float size, cellInv, filterWidth;
         public DensityField field;
+        public ChunkFloaterProbe floaters;   // null: floater removal off
         public PlanetField planet;      // null on a flat world
         public Vector3 planetCentre;
         public float planetRadius, rLo, rHi;
@@ -1310,7 +1311,7 @@ public partial class PlantScatter : MonoBehaviour
                 if (globe)
                 {
                     Vector3 dir = cand.anchor;
-                    if (!FindSurface(ctx.field, ctx.planetCentre + dir * ctx.rHi, -dir, ctx.rHi - ctx.rLo, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
+                    if (!FindGround(ctx, ctx.planetCentre + dir * ctx.rHi, -dir, ctx.rHi - ctx.rLo, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
                     float rad = ctx.rHi - depth;
                     float height = rad - ctx.planetRadius;
                     if (height < sp.minHeight || height > sp.maxHeight) continue;
@@ -1322,7 +1323,7 @@ public partial class PlantScatter : MonoBehaviour
                 }
                 else
                 {
-                    if (!FindSurface(ctx.field, new Vector3(cand.anchor.x, ctx.flatTop, cand.anchor.z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
+                    if (!FindGround(ctx, new Vector3(cand.anchor.x, ctx.flatTop, cand.anchor.z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
                     float y = ctx.flatTop - depth;
                     if (y < sp.minHeight || y > sp.maxHeight) continue;
                     if (normal.y < sp.minUpness) continue;
@@ -1395,7 +1396,7 @@ public partial class PlantScatter : MonoBehaviour
                         if (accept > bw[sp.biome]) continue;
                     }
                     if (!sp.rock && cover > CoverMask(ctx, source, dir, true)) continue;   // rocks ignore glades
-                    if (!FindSurface(ctx.field, ctx.planetCentre + dir * ctx.rHi, -dir, ctx.rHi - ctx.rLo, ctx.filterWidth,
+                    if (!FindGround(ctx, ctx.planetCentre + dir * ctx.rHi, -dir, ctx.rHi - ctx.rLo, ctx.filterWidth,
                                      out float depth, out Vector3 normal)) continue;
                     float rad = ctx.rHi - depth;
                     float height = rad - ctx.planetRadius;
@@ -1417,7 +1418,7 @@ public partial class PlantScatter : MonoBehaviour
                         if (accept > bw[sp.biome]) continue;
                     }
                     if (!sp.rock && cover > CoverMask(ctx, source, new Vector3(x, 0f, z), false)) continue;   // rocks ignore glades
-                    if (!FindSurface(ctx.field, new Vector3(x, ctx.flatTop, z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth,
+                    if (!FindGround(ctx, new Vector3(x, ctx.flatTop, z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth,
                                      out float depth, out Vector3 normal)) continue;
                     float y = ctx.flatTop - depth;
                     if (y < sp.minHeight || y > sp.maxHeight) continue;
@@ -1498,7 +1499,7 @@ public partial class PlantScatter : MonoBehaviour
             if (globe)
             {
                 Vector3 dir = (anchor * ctx.planetRadius + (t1 * ca + t2 * sa) * dist).normalized;
-                if (!FindSurface(ctx.field, ctx.planetCentre + dir * ctx.rHi, -dir, ctx.rHi - ctx.rLo, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
+                if (!FindGround(ctx, ctx.planetCentre + dir * ctx.rHi, -dir, ctx.rHi - ctx.rLo, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
                 float rad = ctx.rHi - depth;
                 float height = rad - ctx.planetRadius;
                 if (height < sp.minHeight || height > sp.maxHeight) continue;
@@ -1511,7 +1512,7 @@ public partial class PlantScatter : MonoBehaviour
             else
             {
                 float x = anchor.x + ca * dist, z = anchor.z + sa * dist;
-                if (!FindSurface(ctx.field, new Vector3(x, ctx.flatTop, z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
+                if (!FindGround(ctx, new Vector3(x, ctx.flatTop, z), Vector3.down, ctx.flatTop - ctx.flatBottom, ctx.filterWidth, out float depth, out Vector3 normal)) continue;
                 float y = ctx.flatTop - depth;
                 if (y < sp.minHeight || y > sp.maxHeight) continue;
                 if (normal.y < sp.minUpness || (sp.maxUpness < 1f && normal.y > sp.maxUpness)) continue;
@@ -1554,6 +1555,29 @@ public partial class PlantScatter : MonoBehaviour
             for (int i = plot.runStart[s]; i < plot.runStart[s + 1]; i++)
                 result.Add((plot.items[i].trs, plot.items[i].pos, plot.items[i].variant, s));
         return result;
+    }
+
+    // FindSurface, skipping rock the mesher removes as floating
+    // (ChunkFloaterProbe): on a floater the search goes on below it, so the
+    // plant lands on the ground the player actually sees.
+    static bool FindGround(BuildContext ctx, Vector3 origin, Vector3 down, float length, float fw,
+                           out float depth, out Vector3 normal)
+    {
+        float t0 = 0f;
+        for (int pass = 0; pass < 4; pass++)
+        {
+            if (!FindSurface(ctx.field, origin + down * t0, down, length - t0, fw, out float d, out normal)) { depth = 0f; return false; }
+            depth = t0 + d;
+            var probe = ctx.floaters;
+            if (probe == null || !probe.IsFloater(origin + down * (depth + 0.05f))) return true;
+            // Through the floater's rock to the air under it.
+            float t = depth + 0.25f;
+            while (t < length && ctx.field.Sample(origin + down * t, fw) >= 0f) t += 0.25f;
+            if (t >= length) return false;
+            t0 = t;
+        }
+        depth = 0f; normal = -down;
+        return false;
     }
 
     // Walks a ray from open air into the ground and returns how far along it

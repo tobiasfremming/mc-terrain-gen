@@ -48,7 +48,7 @@ public sealed class WaterFieldSim : IDisposable
     public ComputeBuffer TileSumsBuffer => _bSums;       // per tile float4: depth sum, drained, lost, rained (MeasureSums)
 
     readonly ComputeShader _cs;
-    readonly int _kClear, _kMark, _kFlux, _kDepth, _kSources, _kActivity, _kReset, _kSums, _kGather;
+    readonly int _kClear, _kMark, _kFlux, _kDepth, _kSources, _kActivity, _kReset, _kSums, _kGather, _kScatterDepth, _kZero1, _kZero2, _kZero4;
     readonly int _groupsPerTile;
     ComputeBuffer _bFloor, _bCeil, _bFlags, _bLinks, _bManning, _bRain, _bSources, _bAllTiles, _bTileAwake;
     ComputeBuffer _bDepth, _bFlux, _bFluxNew, _bVel, _bDrained, _bLost, _bRained, _bFall, _bPrev, _bActivity;
@@ -56,6 +56,8 @@ public sealed class WaterFieldSim : IDisposable
     readonly float[] _ones;
     bool _scaleIsOnes = true;
     CommandBuffer _cbNow;
+    ComputeBuffer _bRectGather, _bRectDepth;   // pooled, grow-only (ReadDepthRect / UploadDepthRect)
+    Vector4[] _rectGatherCpu;
 
     struct Source { public int cell, tile; public float rate; public bool used; }
     readonly Source[] _sources = new Source[MaxSources];
@@ -71,7 +73,8 @@ public sealed class WaterFieldSim : IDisposable
 
     uint[] _fallMask;
 
-    public WaterFieldSim(ComputeShader cs, WaterGrid g)
+    // uploadGrid false: the buffers are cleared on the GPU and the host fills them itself (WaterField.Begin).
+    public WaterFieldSim(ComputeShader cs, WaterGrid g, bool uploadGrid = true)
     {
         if (cs == null) throw new ArgumentNullException(nameof(cs));
         if (g == null) throw new ArgumentNullException(nameof(g));
@@ -85,35 +88,69 @@ public sealed class WaterFieldSim : IDisposable
         _kFlux = cs.FindKernel("CSFlux"); _kDepth = cs.FindKernel("CSDepth");
         _kSources = cs.FindKernel("CSSources"); _kActivity = cs.FindKernel("CSTileActivity");
         _kReset = cs.FindKernel("CSResetFlux"); _kSums = cs.FindKernel("CSTileSums"); _kGather = cs.FindKernel("CSGather");
+        _kScatterDepth = cs.FindKernel("CSScatterDepth");
+        _kZero1 = cs.FindKernel("CSZero1"); _kZero2 = cs.FindKernel("CSZero2"); _kZero4 = cs.FindKernel("CSZero4");
 
         _bFloor = new ComputeBuffer(Count, 4); _bCeil = new ComputeBuffer(Count, 4);
         _bFlags = new ComputeBuffer(Count, 4); _bLinks = new ComputeBuffer(Count, 4);
         _bManning = new ComputeBuffer(g.N * g.N, 4);
         _bRain = new ComputeBuffer(g.N * g.N, 4);
         _rain = new float[g.N * g.N];
-        _bRain.SetData(_rain);
         _bSources = new ComputeBuffer(MaxSources, 8);
         _bTileAwake = new ComputeBuffer(TileCount, 4);
         _bAllTiles = new ComputeBuffer(TileCount, 4);
         var all = new uint[TileCount];
         for (int t = 0; t < TileCount; t++) all[t] = (uint)t;
         _bAllTiles.SetData(all);
-        _bDepth = Zeroed(Count, 4); _bFlux = Zeroed(Count, 16); _bFluxNew = Zeroed(Count, 16); _bVel = Zeroed(Count, 8);
-        _bDrained = Zeroed(Count, 4); _bLost = Zeroed(Count, 4); _bRained = Zeroed(Count, 4);
-        _bFall = Zeroed(Count, 4); _bPrev = Zeroed(Count, 4); _bActivity = Zeroed(TileCount, 4);
-        _bGain = Zeroed(TileCount, 4); _bBorder = Zeroed(TileCount, 4); _bSums = Zeroed(TileCount, 16);
+        _bDepth = new ComputeBuffer(Count, 4); _bFlux = new ComputeBuffer(Count, 16); _bFluxNew = new ComputeBuffer(Count, 16);
+        _bVel = new ComputeBuffer(Count, 8);
+        _bDrained = new ComputeBuffer(Count, 4); _bLost = new ComputeBuffer(Count, 4); _bRained = new ComputeBuffer(Count, 4);
+        _bFall = new ComputeBuffer(Count, 4); _bPrev = new ComputeBuffer(Count, 4); _bActivity = new ComputeBuffer(TileCount, 4);
+        _bGain = new ComputeBuffer(TileCount, 4); _bBorder = new ComputeBuffer(TileCount, 4); _bSums = new ComputeBuffer(TileCount, 16);
         _ones = new float[TileCount];
         for (int t = 0; t < TileCount; t++) _ones[t] = 1f;
         _bScale = new ComputeBuffer(TileCount, 4);
         _bScale.SetData(_ones);
-        Upload();
+        ClearAll();
+        if (uploadGrid) Upload();
     }
 
-    static ComputeBuffer Zeroed(int count, int stride)
+    // Zeroes every state buffer and Floor/Ceil/Flags/Links/Manning/Rain on the GPU, in one executed command buffer.
+    // Does not touch the CPU copies (Grid arrays, _rain) beyond what the host already holds.
+    public void ClearAll()
     {
-        var b = new ComputeBuffer(count, stride);
-        b.SetData(new byte[count * stride]);
-        return b;
+        var cb = new CommandBuffer { name = "WaterFieldSim.ClearAll" };
+        foreach (var b in new[] { _bFloor, _bCeil, _bFlags, _bLinks, _bManning, _bRain, _bDepth, _bDrained, _bLost, _bRained,
+                                  _bFall, _bPrev, _bActivity, _bGain, _bBorder })
+            ZeroBuffer(cb, b, _kZero1);
+        ZeroBuffer(cb, _bVel, _kZero2);
+        foreach (var b in new[] { _bFlux, _bFluxNew, _bSums }) ZeroBuffer(cb, b, _kZero4);
+        Graphics.ExecuteCommandBuffer(cb);
+        cb.Release();
+        _scaleIsOnes = true;
+    }
+
+    // One thread per item over X and Y (65535 groups per axis); the kernel rebuilds the id from _GGroupsX.
+    void DispatchSpread(CommandBuffer cb, int kernel, int items)
+    {
+        int totalGroups = Mathf.Max(1, (items + 63) / 64);
+        int gx = Mathf.Min(totalGroups, 65535);
+        int gy = Mathf.Min((totalGroups + gx - 1) / gx, 65535);
+        cb.SetComputeIntParam(_cs, "_GGroupsX", gx);
+        cb.DispatchCompute(_cs, kernel, gx, gy, 1);
+    }
+
+    // One thread per item, spread over X and Y as TerrainGpuSampler.DispatchLinear does (65535 groups per axis).
+    void ZeroBuffer(CommandBuffer cb, ComputeBuffer b, int kernel)
+    {
+        string name = kernel == _kZero1 ? "_Zero1" : kernel == _kZero2 ? "_Zero2" : "_Zero4";
+        int totalGroups = Mathf.Max(1, (b.count + 63) / 64);
+        int gx = Mathf.Min(totalGroups, 65535);
+        int gy = Mathf.Min((totalGroups + gx - 1) / gx, 65535);
+        cb.SetComputeIntParam(_cs, "_ZeroCount", b.count);
+        cb.SetComputeIntParam(_cs, "_ZeroGroupsX", gx);
+        cb.SetComputeBufferParam(_cs, kernel, name, b);
+        cb.DispatchCompute(_cs, kernel, gx, gy, 1);
     }
 
     // Grid arrays -> GPU for the column rectangle (inclusive, clamped); the whole grid if no args. Depth is kept.
@@ -199,13 +236,28 @@ public sealed class WaterFieldSim : IDisposable
     {
         var g = Grid; int n = g.N, L = WaterColumns.Layers;
         bool any = false;
+        if (RainAt == null)
+        {
+            // No rain: no column scan. Clear the GPU rain only if it was on.
+            if (_rainOn)
+            {
+                Array.Clear(_rain, 0, _rain.Length);
+                var zc = new CommandBuffer { name = "WaterFieldSim.RainOff" };
+                ZeroBuffer(zc, _bRain, _kZero1);
+                Graphics.ExecuteCommandBuffer(zc);
+                zc.Release();
+            }
+            _rainOn = false;
+            if (_tileRain == null) _tileRain = new bool[TileCount]; else Array.Clear(_tileRain, 0, TileCount);
+            _rainDirty = false; _rainClock = 0;
+            return;
+        }
         if (_tileRain == null) _tileRain = new bool[TileCount]; else Array.Clear(_tileRain, 0, TileCount);
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++)
             {
                 float r = 0f;
-                if (RainAt != null)
-                    for (int l = L - 1; l >= 0; l--)
+                for (int l = L - 1; l >= 0; l--)
                     {
                         int idx = g.Index(i, j, l);
                         if ((g.Flags[idx] & WaterColumns.FlagSky) == 0) continue;
@@ -341,7 +393,7 @@ public sealed class WaterFieldSim : IDisposable
         cb.SetComputeBufferParam(_cs, _kGather, "_Depth", _bDepth);
         cb.SetComputeBufferParam(_cs, _kGather, "_Vel", _bVel);
         cb.SetComputeBufferParam(_cs, _kGather, "_Gather", dst);
-        cb.DispatchCompute(_cs, _kGather, (w * h * WaterColumns.Layers + 63) / 64, 1, 1);
+        DispatchSpread(cb, _kGather, w * h * WaterColumns.Layers);
     }
 
     // Blocking: wakes every tile and runs `steps` substeps in batches of up to one second of water time (so rain is
@@ -412,6 +464,56 @@ public sealed class WaterFieldSim : IDisposable
         }
     }
 
+    // Blocking: depth of the column rect (clamped to the grid; the caller passes an in-grid rect) via CSGather into a pooled
+    // buffer. Index ((j - r.y) * r.width + (i - r.x)) * Layers + l.
+    public float[] ReadDepthRect(RectInt r)
+    {
+        int L = WaterColumns.Layers, n = r.width * r.height * L;
+        var res = new float[Mathf.Max(0, n)];
+        if (n <= 0) return res;
+        if (_bRectGather == null || _bRectGather.count < n)
+        {
+            _bRectGather?.Release();
+            _bRectGather = new ComputeBuffer(Mathf.Max(n, 1024), 16);
+            _rectGatherCpu = new Vector4[_bRectGather.count];
+        }
+        var cb = new CommandBuffer { name = "WaterFieldSim.ReadDepthRect" };
+        Gather(cb, r.x, r.y, r.width, r.height, _bRectGather);
+        Graphics.ExecuteCommandBuffer(cb);
+        cb.Release();
+        _bRectGather.GetData(_rectGatherCpu, 0, 0, n);
+        for (int k = 0; k < n; k++) res[k] = _rectGatherCpu[k].x;
+        return res;
+    }
+
+    // Writes depth for the column rect from a rect-local array (ReadDepthRect's indexing); flux and velocity of the rect
+    // are zeroed, as UploadDepth does. One SetData and one dispatch.
+    public void UploadDepthRect(float[] rectDepth, RectInt r)
+    {
+        int L = WaterColumns.Layers, n = r.width * r.height * L;
+        if (n <= 0) return;
+        if (rectDepth == null || rectDepth.Length < n) throw new ArgumentException("rectDepth must hold width*height*Layers entries");
+        if (r.x < 0 || r.y < 0 || r.xMax > Grid.N || r.yMax > Grid.N) throw new ArgumentException("rect outside the grid");
+        if (_bRectDepth == null || _bRectDepth.count < n)
+        {
+            _bRectDepth?.Release();
+            _bRectDepth = new ComputeBuffer(Mathf.Max(n, 1024), 4);
+        }
+        _bRectDepth.SetData(rectDepth, 0, 0, n);
+        var cb = new CommandBuffer { name = "WaterFieldSim.UploadDepthRect" };
+        SetGridParams(cb);
+        cb.SetComputeIntParam(_cs, "_GI0", r.x); cb.SetComputeIntParam(_cs, "_GJ0", r.y);
+        cb.SetComputeIntParam(_cs, "_GW", r.width); cb.SetComputeIntParam(_cs, "_GH", r.height);
+        var k = _kScatterDepth;
+        cb.SetComputeBufferParam(_cs, k, "_RectDepth", _bRectDepth);
+        cb.SetComputeBufferParam(_cs, k, "_Depth", _bDepth); cb.SetComputeBufferParam(_cs, k, "_DepthPrev", _bPrev);
+        cb.SetComputeBufferParam(_cs, k, "_Flux", _bFlux); cb.SetComputeBufferParam(_cs, k, "_FluxNew", _bFluxNew);
+        cb.SetComputeBufferParam(_cs, k, "_Vel", _bVel);
+        DispatchSpread(cb, k, n);
+        Graphics.ExecuteCommandBuffer(cb);
+        cb.Release();
+    }
+
     public float[] ReadDepthNow() { var d = new float[Count]; _bDepth.GetData(d); return d; }
     public Vector2[] ReadVelocityNow() { var v = new Vector2[Count]; _bVel.GetData(v); return v; }
     public Vector4[] ReadFluxNow() { var f = new Vector4[Count]; _bFlux.GetData(f); return f; }
@@ -451,5 +553,6 @@ public sealed class WaterFieldSim : IDisposable
         _bFloor = _bCeil = _bFlags = _bLinks = _bManning = _bRain = _bSources = _bAllTiles = _bTileAwake = null;
         _bDepth = _bFlux = _bFluxNew = _bVel = _bDrained = _bLost = _bRained = _bFall = _bPrev = _bActivity = null;
         _cbNow?.Release(); _cbNow = null;
+        _bRectGather?.Release(); _bRectGather = null; _bRectDepth?.Release(); _bRectDepth = null;
     }
 }

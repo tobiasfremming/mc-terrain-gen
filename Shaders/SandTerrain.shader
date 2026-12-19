@@ -159,6 +159,17 @@ Shader "MarchingCubes/Sand Terrain"
             // debug view (Marching Cubes/Debug/Terrain Tile Grid): a GLOBAL shader_feature, so builds strip it
             // and the default variant -- the compile budget -- carries none of its code
             #pragma shader_feature_fragment MC_TERRAIN_TILE_DEBUG
+            // biome style keywords: only the active world's shading modules are
+            // compiled (Biomes/BiomeEvaluate.hlsl, MCChunkManager.ApplyStyleKeywords)
+            #pragma shader_feature_local_fragment _ MC_STYLE_SAND
+            #pragma shader_feature_local_fragment _ MC_STYLE_CANYON
+            #pragma shader_feature_local_fragment _ MC_STYLE_ALIEN
+            #pragma shader_feature_local_fragment _ MC_STYLE_FROST
+            #pragma shader_feature_local_fragment _ MC_STYLE_DOLOMITE
+            #pragma shader_feature_local_fragment _ MC_STYLE_MOUNTAIN
+            #pragma shader_feature_local_fragment _ MC_STYLE_DESERTMTN
+            #pragma shader_feature_local_fragment _ MC_STYLE_PEBBLE
+            #pragma shader_feature_local_fragment _ MC_STYLE_SULFUR
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
@@ -173,6 +184,8 @@ Shader "MarchingCubes/Sand Terrain"
             #include "Biomes/BiomeDolomite.hlsl"
             #include "Biomes/BiomeMountain.hlsl"
             #include "Biomes/BiomeDesertMountain.hlsl"
+            #include "Biomes/BiomeSulfur.hlsl"
+            #include "Biomes/BiomePebbleCanyon.hlsl"
             #include "Biomes/TerrainLayers.hlsl"
             #include "Biomes/TerrainClimate.hlsl"
             #include "Biomes/TerrainLighting.hlsl"

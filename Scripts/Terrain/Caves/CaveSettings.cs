@@ -71,6 +71,12 @@ public class CaveSettings : ScriptableObject
     public float warpAmp = 9f;
     public float warpFreq = 0.012f;
     public float wallDetailAmp = 2f;
+    [Tooltip("Share of wallDetailAmp given to rock blocks (2026-12-18): world-anchored Voronoi cells with planar, tilted faces and cracks between them, so walls read as big rock faces and floors as large rocks. The rest keeps the lumps, scallops and bedding. 0 = off (the old detail).")]
+    [Range(0f, 0.6f)] public float rockBlocks = 0f;
+    [Tooltip("Rock block size (m): the Voronoi cell spacing (rounded so a whole number of cells fits the lattice cell).")]
+    public float rockCell = 7f;
+    [Tooltip("Width (m) of the bevel from a crack to a block's face. Keep >= ~3.5 x rockBlocks x wallDetailAmp: steeper bevels can cut a block loose from the wall (floaters).")]
+    public float rockBevel = 3.5f;
 
     // Task 4c. Kept after the original fields so existing assets load with
     // these initialisers, which add nothing: no basins, tunnels on.
@@ -93,6 +99,21 @@ public class CaveSettings : ScriptableObject
     public Vector2 greatLakeFraction = new Vector2(0.35f, 0.6f);
     [Tooltip("Lake depth (m): min, max.")]
     public Vector2 greatLakeDepth = new Vector2(4f, 10f);
+
+    // Cavernic halls: Leon Denise's "Cavernic" (shadertoy, 2023-01-17), a
+    // noise-designed cavern with a water floor, one under each fault rift:
+    // the rift's abyss drops into it (CaveNetwork.CavernicPrim).
+    [Header("Cavernic halls (under fault rifts)")]
+    [Tooltip("Chance that a fault rift's abyss opens into a Cavernic hall (a huge noise cavern with a lake floor) below it. 0: none.")]
+    [Range(0f, 1f)] public float pCavernic = 1f;
+    [Tooltip("Metres per Cavernic shader unit (his camera flies 1 unit above the water). 30: ~45 m from the water to the main ceiling, pillars ~9 m thick.")]
+    [Range(10f, 60f)] public float cavernicScale = 30f;
+    [Tooltip("Height of the hall above its water, in shader units (it is also capped below the rift's ledge).")]
+    [Range(1.5f, 4f)] public float cavernicTop = 3f;
+    [Tooltip("Width (m) of the hall's edge, over which the Cavernic field closes in to rock.")]
+    [Range(15f, 80f)] public float cavernicEdge = 40f;
+    [Tooltip("A slow bend that breaks the field's exact repetition (0: Leon's pure periodic field). The lane under the abyss never bends.")]
+    [Range(0f, 0.6f)] public float cavernicWarp = 0.35f;
 
     [Header("Lake basins (open to the sky, gate g = 1)")]
     [Tooltip("Explicit basins. Each rim follows the uncarved ground at its centre.")]

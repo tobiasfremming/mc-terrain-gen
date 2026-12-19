@@ -45,6 +45,8 @@ public class TerrainGpuSampler : IDisposable
     // Off: CSMain evaluates every voxel without the cache (the reference the
     // parity tests compare against). Same densities either way, to float noise.
     public bool UseColumnCache = true;
+    // true: the old per-voxel linear scan, the reference the lookup parity tests compare against.
+    public bool UseLinearRequestLookup;
     public bool ColumnCacheAvailable => _kColumns >= 0 && _kColumnMask >= 0 && _kClearMask >= 0;
     uint _lastCachedCells; // cells the last cached dispatch filled (0: the cache did not run)
 
@@ -79,6 +81,10 @@ public class TerrainGpuSampler : IDisposable
     // plots the region currently being dispatched can reach.
     // See Shaders/Compute/DensityGrove.hlsl.
     LSystemGroveField _grove;
+    // PebbleCanyonField's pebble texture mip chain (DensityPebbleCanyon.hlsl);
+    // a one-float placeholder when the world has no pebble canyon.
+    ComputeBuffer _pebbleCanyonTex;
+    float[] _pebbleCanyonData;
     ComputeBuffer _groveCapsuleBuffer;
     ComputeBuffer _grovePlotBuffer;
     ComputeBuffer _groveCellStartBuffer;
@@ -166,6 +172,8 @@ public class TerrainGpuSampler : IDisposable
         _groveCellYBuffer = new ComputeBuffer(1, sizeof(float) * 2);
         _groveAtlasBuffer = new ComputeBuffer(1, Marshal.SizeOf<GroveAtlasGpuParams>());
         _groveAtlasBuffer.SetData(new[] { default(GroveAtlasGpuParams) });
+        _pebbleCanyonTex = new ComputeBuffer(1, sizeof(float));
+        _pebbleCanyonTex.SetData(new[] { 0.5f });
 
         // CSMain reads these whether or not the cache runs (_ColumnCacheOn
         // gates the reads, but every buffer a kernel declares must be bound).
@@ -267,6 +275,8 @@ public class TerrainGpuSampler : IDisposable
         // built for the previous set.
         _grove = FindGroveField(baseField);
         _atlasValid = false;
+        UploadPebbleCanyon(baseField);
+        BindGroveBuffers(_shader, _kernel);
 
         IsWorldGpuCapable = true;
     }
@@ -284,8 +294,24 @@ public class TerrainGpuSampler : IDisposable
         return null;
     }
 
+    void UploadPebbleCanyon(DensityField baseField)
+    {
+        var world = baseField as BiomeDensityField;
+        if (world == null && baseField is PlanetField planet) world = planet.surface as BiomeDensityField;
+        float[] data = null;
+        if (world != null)
+            for (int i = 0; i < world.BiomeCount && data == null; i++)
+                if (world.FieldAt(i) is PebbleCanyonField pc) data = pc.MipData;
+        if (data == null || data == _pebbleCanyonData) return;
+        _pebbleCanyonData = data;
+        _pebbleCanyonTex?.Dispose();
+        _pebbleCanyonTex = new ComputeBuffer(data.Length, sizeof(float));
+        _pebbleCanyonTex.SetData(data);
+    }
+
     void BindGroveBuffers(ComputeShader shader, int kernel)
     {
+        shader.SetBuffer(kernel, "_PebbleCanyonTex", _pebbleCanyonTex);
         shader.SetBuffer(kernel, "_GroveCapsules", _groveCapsuleBuffer);
         shader.SetBuffer(kernel, "_GrovePlots", _grovePlotBuffer);
         shader.SetBuffer(kernel, "_GroveCellStart", _groveCellStartBuffer);
@@ -629,6 +655,7 @@ public class TerrainGpuSampler : IDisposable
         reqBuffer.SetData(descriptors);
         _shader.SetInt("_RequestCount", descriptors.Length);
         _shader.SetInt("_TotalVoxels", (int)totalVoxels);
+        _shader.SetInt("_RequestLookupLinear", UseLinearRequestLookup ? 1 : 0);
 
         // Column cache first (see TerrainDensity.compute's header for the
         // order): planet -- clear the masks, mark which heights each line
@@ -747,6 +774,7 @@ public class TerrainGpuSampler : IDisposable
         _groveCellItemBuffer?.Dispose();
         _groveCellYBuffer?.Dispose();
         _groveAtlasBuffer?.Dispose();
+        _pebbleCanyonTex?.Dispose();
         _columnCache?.Dispose();
         _columnMask?.Dispose();
     }

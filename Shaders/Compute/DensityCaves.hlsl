@@ -44,6 +44,7 @@
 #define MC_CAVE_SOLID 8    // rock added back: a rounded box (CaveNetwork.EvalSolid): dams, ledges, islands
 #define MC_CAVE_GOUR 9     // round 7: a gour pool's rim (CaveNetwork.EvalGour), rock
 #define MC_CAVE_FLOORSEG 10 // round 7: a stretch of a terrace's floor height field (CaveNetwork.EvalFloorSeg), rock
+#define MC_CAVE_CAVERNIC 11 // a Cavernic hall under a fault rift (CavernicMath): open air, unwarped, joined like a basin
 #define MC_CAVE_MOUTH_FADE 6.0   // CaveNetwork.kMouthFade
 #define MC_CAVE_CHANS  10  // CaveNetwork.kNoiseChans
 #define MC_CAVE_FAR    1e4
@@ -70,6 +71,9 @@ struct CaveParams
     int basinNoise;
     float warpGain;   // Task 5b: octave gain of the warp
     float speleoCell, speleoDensity, pStalagmite, pBoulder;   // Task 6
+    float rockBlocks, rockCell, rockInv, rockBevel;           // 2026-12-18: rock blocks
+    int rockN;
+    uint rockSeed;
 };
 
 // Mirrors CavePrimGpu.
@@ -79,6 +83,20 @@ struct CavePrim
     float floorY, s0, len, n1, n2, r, y1;
     int kind, groove;
 };
+
+#include "CaveCavernic.hlsl"
+
+float MC_CaveEvalCavernic(CavePrim P, float3 q, float fw)
+{
+    float3 d = q - P.a;
+    return MC_CavHallAir(dot(d, P.e1), dot(d, P.up), dot(d, P.e2), fw, P.lake.x, P.radii.x, P.radii.y, P.radii.z, P.lake.y, P.r, P.lake.z);
+}
+
+float MC_CaveCavernicOuter(CavePrim P, float3 p)
+{
+    float3 d = p - P.a;
+    return MC_CavOuter(dot(d, P.e1), dot(d, P.up), dot(d, P.e2), P.lake.x, P.radii.x, P.radii.y, P.radii.z, P.lake.y);
+}
 
 // Mirrors CaveSlotGpu.
 struct CaveSlot
@@ -533,6 +551,7 @@ float MC_CaveLowerBound(CavePrim P, float3 p, float warpBound, float basinWarp)
     else if (P.kind == MC_CAVE_SOLID) lo = MC_CaveEvalSolid(P, p) - warpBound;
     else if (P.kind == MC_CAVE_GOUR) lo = MC_CaveEvalGour(P, p) - warpBound;
     else if (P.kind == MC_CAVE_FLOORSEG) lo = MC_CaveEvalFloorSeg(P, p) - warpBound;
+    else if (P.kind == MC_CAVE_CAVERNIC) lo = MC_CaveCavernicOuter(P, p);
     else if (P.n2 > 1.5) { float3 d = p - P.a; lo = MC_CaveEvalRift(P, float3(dot(d, P.e1), dot(d, P.up), dot(d, P.e2))) - warpBound; }   // a rift: its wedge (CaveNetwork.LowerBound)
     else
     {
@@ -591,13 +610,66 @@ void MC_CaveWarpDetail(float3 pr, float3 up, float fw, CaveParams C, uint nb, ou
 
 // CaveNetwork.WallDetail (Task 5d): lumps and scallops plus bedding ledges
 // (a sawtooth on the altitude, phase tilted by the lumps).
-float MC_CaveWallDetail(CaveParams C, float dn, float alt)
+// CaveNetwork.RockUnit / RockFeature / RockBlocks (2026-12-18).
+float3 MC_CaveRockUnit(uint h)
+{
+    return float3((float)(h & 1023u), (float)((h >> 10) & 1023u), (float)((h >> 20) & 1023u)) * (1.0 / 1023.0);
+}
+
+float3 MC_CaveRockFeature(int3 k, int3 c, float3 f, uint seed)
+{
+    uint h = MC_Hash((uint)(k.x + c.x), (uint)(k.y + c.y + (k.z + c.z) * 157), seed);
+    float3 j = MC_CaveRockUnit(h);
+    precise float3 r = (float3)c + 0.5 + 0.7 * (j - 0.5) - f;
+    return r;
+}
+
+float MC_CaveRockBlocks(CaveParams C, float3 q, int3 key)
+{
+    float hc = 0.5 * C.cellSize;
+    precise float3 l = (q + hc) * C.rockInv;
+    float3 fl = floor(l);
+    float3 f = l - fl;
+    int3 k = key * C.rockN + (int3)fl;
+
+    float best = 1e9;
+    int3 n = int3(0, 0, 0);
+    float3 mr = float3(0.0, 0.0, 0.0);
+    [loop] for (int i = 0; i < 27; i++)
+    {
+        int3 c = int3(i % 3 - 1, (i / 3) % 3 - 1, i / 9 - 1);
+        float3 r = MC_CaveRockFeature(k, c, f, C.rockSeed);
+        float d2 = r.x * r.x + r.y * r.y + r.z * r.z;
+        if (d2 < best) { best = d2; n = c; mr = r; }
+    }
+    float e = 1e9;
+    [loop] for (int i2 = 0; i2 < 27; i2++)
+    {
+        if (i2 == 13) continue;
+        int3 c2 = n + int3(i2 % 3 - 1, (i2 / 3) % 3 - 1, i2 / 9 - 1);
+        float3 r2 = MC_CaveRockFeature(k, c2, f, C.rockSeed);
+        float3 d = r2 - mr;
+        float l2 = dot(d, d);
+        if (l2 > 1e-6) e = min(e, dot(0.5 * (mr + r2), d) / sqrt(l2));
+    }
+    float cr = saturate(e * C.rockCell / C.rockBevel);
+    uint h2 = MC_Hash((uint)(k.x + n.x), (uint)(k.y + n.y + (k.z + n.z) * 157), C.rockSeed + 1u);
+    float3 g = MC_CaveRockUnit(h2) * 2.0 - 1.0;
+    float tilt = clamp(-dot(mr, g), -1.0, 1.0);
+    float hv = (float)(h2 >> 30) * (1.0 / 3.0);
+    float u = cr * (0.6 + 0.4 * hv + 0.3 * tilt);
+    return clamp(u * 1.5384616 - 1.0, -1.0, 1.0);
+}
+
+float MC_CaveWallDetail(CaveParams C, float dn, float alt, float3 q, int3 key)
 {
     if (C.wallDetailAmp <= 0.0) return 0.0;
     float x = alt * 0.71428573 + 0.3 * dn;
     float t = x - floor(x);
     float st = t < 0.55 ? t * 1.8181819 : (1.0 - t) * 2.2222223;
-    return C.wallDetailAmp * (0.85 * dn + 0.15 * (2.0 * st - 1.0));
+    float n = 0.85 * dn + 0.15 * (2.0 * st - 1.0);
+    if (C.rockBlocks > 0.0) n = (1.0 - C.rockBlocks) * n + C.rockBlocks * MC_CaveRockBlocks(C, q, key);
+    return C.wallDetailAmp * n;
 }
 
 // ---- speleothems (Task 6): CaveNetwork.FormationAt / Spike / Formations ----
@@ -811,7 +883,7 @@ MCCavePre MC_CavePrepare(float3 p, float fw)
     float3 q;
     float dn;
     MC_CaveWarpDetail(pr, up, fw, C, nb, q, dn);
-    float detail = MC_CaveWallDetail(C, dn, alt);
+    float detail = MC_CaveWallDetail(C, dn, alt, q, key);
     precise float3 qb = pr + (q - pr) * C.basinWarp;   // the CPU rounds twice: no mad
     float sMain = MC_CAVE_FAR, sMouth = MC_CAVE_FAR, mouthR = 0.0, sSky = MC_CAVE_FAR, sBasin = MC_CAVE_FAR, sGrotto = MC_CAVE_FAR;
     float hostV = MC_CAVE_FAR, anyV = MC_CAVE_FAR, sCav = MC_CAVE_FAR, sTun = MC_CAVE_FAR;   // Task 6: the main cavern hosting speleothems; any cavern's air
@@ -821,6 +893,7 @@ MCCavePre MC_CavePrepare(float3 p, float fw)
     [loop] for (uint k = 0u; k < count; k++)
     {
         CavePrim P = _CavePrims[_CaveItems[start + k]];
+        if (P.kind == MC_CAVE_CAVERNIC) { sBasin = min(sBasin, MC_CaveEvalCavernic(P, pr, fw)); continue; }   // CaveNetwork.CarveWith: open, unwarped, a plain min
         if (P.kind >= MC_CAVE_SOLID) { if (inBand) sSolidAcc = min(sSolidAcc, MC_CaveEvalRock(P, q, detail)); continue; }   // added rock (CaveNetwork.EvalRock)
         if (P.kind == MC_CAVE_SKY) { float vs = MC_CaveEvalSky(P, q); sSky = min(sSky, vs); sSkyLight = min(sSkyLight, vs); continue; }
         if (P.kind == MC_CAVE_CHANNEL) { sBasin = min(sBasin, MC_CaveEvalChannel(P, pr)); continue; }
@@ -947,13 +1020,14 @@ float MC_CaveAirSdf(float3 p, float fw)
     float3 q;
     float dn;
     MC_CaveWarpDetail(pr, up, fw, C, nb, q, dn);
-    float detail = MC_CaveWallDetail(C, dn, alt);
+    float detail = MC_CaveWallDetail(C, dn, alt, q, key);
     precise float3 qb = pr + (q - pr) * C.basinWarp;   // the CPU rounds twice: no mad
     float s = MC_CAVE_FAR, sb = MC_CAVE_FAR;
     [loop] for (uint i = 0u; i < count; i++)
     {
         CavePrim P = _CavePrims[_CaveItems[start + i]];
         if (!inBand && P.kind < MC_CAVE_SKY) continue;
+        if (P.kind == MC_CAVE_CAVERNIC) { sb = min(sb, MC_CaveEvalCavernic(P, pr, fw)); continue; }
         if (P.kind == MC_CAVE_GROUP || P.kind >= MC_CAVE_SOLID) continue;   // (solids add rock: no air)
         if (P.kind == MC_CAVE_CHANNEL) sb = min(sb, MC_CaveEvalChannel(P, pr));
         else if (P.kind == MC_CAVE_BASIN) { float rb; float vb = MC_CaveEvalBasin(P, qb, rb); sb = min(sb, vb + P.r * dn * (1.0 - MC_Smoothstep(0.85, 1.0, rb))); }

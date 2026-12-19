@@ -30,9 +30,68 @@
 //    textures, which the modules declare themselves). SandTerrain.shader does
 //    not define it, so for the terrain this file is the macro alone.
 
+// Biome style keywords (2026-12-18): SandTerrain.shader's forward pass has one
+// shader_feature per style (MC_STYLE_SAND ... MC_STYLE_SULFUR) and
+// MCChunkManager enables, on its runtime copy of the material, only the
+// styles the active world uses. A disabled style's branch below is
+// "if (0 && ...)", so its module is never compiled into that variant -- the
+// uber shader's compile time scales with the world's biomes, not all nine.
+// No style keyword at all (Rock.shader, a material nobody synced) = every
+// module, exactly as before.
+#if defined(MC_STYLE_SAND) || defined(MC_STYLE_CANYON) || defined(MC_STYLE_ALIEN) || defined(MC_STYLE_FROST) || defined(MC_STYLE_DOLOMITE) || defined(MC_STYLE_MOUNTAIN) || defined(MC_STYLE_DESERTMTN) || defined(MC_STYLE_PEBBLE) || defined(MC_STYLE_SULFUR)
+    #define MC_STYLE_KEYED 1
+#else
+    #define MC_STYLE_KEYED 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_SAND)
+    #define MC_HAS_SAND 1
+#else
+    #define MC_HAS_SAND 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_CANYON)
+    #define MC_HAS_CANYON 1
+#else
+    #define MC_HAS_CANYON 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_ALIEN)
+    #define MC_HAS_ALIEN 1
+#else
+    #define MC_HAS_ALIEN 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_FROST)
+    #define MC_HAS_FROST 1
+#else
+    #define MC_HAS_FROST 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_DOLOMITE)
+    #define MC_HAS_DOLOMITE 1
+#else
+    #define MC_HAS_DOLOMITE 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_MOUNTAIN)
+    #define MC_HAS_MOUNTAIN 1
+#else
+    #define MC_HAS_MOUNTAIN 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_DESERTMTN)
+    #define MC_HAS_DESERTMTN 1
+#else
+    #define MC_HAS_DESERTMTN 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_PEBBLE)
+    #define MC_HAS_PEBBLE 1
+#else
+    #define MC_HAS_PEBBLE 0
+#endif
+#if !MC_STYLE_KEYED || defined(MC_STYLE_SULFUR)
+    #define MC_HAS_SULFUR 1
+#else
+    #define MC_HAS_SULFUR 0
+#endif
+
             // Shades ONE biome slot with whichever module its style selects.
             // Style values must match Biome.SurfaceStyle:
-            // 0=Sand,1=Canyon,2=Alien,3=Frost,4=Dolomite,5=Mountain,6=DesertMountain.
+            // 0=Sand,1=Canyon,2=Alien,3=Frost,4=Dolomite,5=Mountain,6=DesertMountain,7=PebbleCanyon,8=Sulfur.
             // FLATCOL/STEEPCOL/LINES are that biome's table entries.
             #define EVALUATE_STYLE(STYLE, FLATCOL, STEEPCOL, LINES, CHW, SLOT) \
                 { \
@@ -40,14 +99,14 @@
                     float4 _layers = _BiomeShadeLayers[SLOT]; \
                     /* 1. pick the (at most two) layers this pixel needs */ \
                     MC_LayerPick _pick = MC_PickNone(); \
-                    if (_style == 1) \
+                    if (MC_HAS_CANYON && _style == 1) \
                         _pick = PickCanyon(steep, _layers); \
-                    else if (_style == 4) \
+                    else if (MC_HAS_DOLOMITE && _style == 4) \
                         _pick = PickDolomite(n, up, steep, localHeight, _DoloScreeStart, _DoloScreeEnd, (LINES).x, (LINES).y, _layers, clim, ridge); \
-                    else if (_style == 5) \
+                    else if (MC_HAS_MOUNTAIN && _style == 5) \
                         _pick = PickMountain(i.positionWS, n, up, localHeight, _MtnRockSlope, _MtnRockSlopeWidth, _MtnBandSpacing, \
                                              (LINES).z, (LINES).w, (LINES).y, _layers, clim, ridge); \
-                    else if (_style == 6) \
+                    else if (MC_HAS_DESERTMTN && _style == 6) \
                         _pick = PickDesertMountain(i.positionWS, n, up, localHeight, _DsrtSandSlope, _DsrtSandSlopeWidth, \
                                                    (LINES).x, (LINES).y, _layers); \
                     /* 2. the ONE shared layer-sampling site */ \
@@ -59,36 +118,40 @@
                         if (_k == 0) _s1 = _smp; else _s2 = _smp; \
                     } \
                     /* 3. shade */ \
-                    if (_style == 0) \
+                    if (MC_HAS_SAND && _style == 0) \
                         EvaluateSand(uvX, uvY, uvZ, mX, mY, mZ, texAlb, FLATCOL, STEEPCOL, steep, _NormalStrength, \
                                      CHW, albedo, tnX, tnY, tnZ, surf); \
-                    else if (_style == 1) \
+                    else if (MC_HAS_CANYON && _style == 1) \
                         ShadeCanyon(_pick, _s1, i.positionWS, texAlb, _CanyonFloorColor.rgb, \
                                     _Layer1Color.rgb, _Layer2Color.rgb, _Layer3Color.rgb, _Layer4Color.rgb, \
                                     _LayerScale, _LayerDistortion, _LayerSharpness, _LayerNoiseScale, \
                                     _SubLayerScale, _SubLayerIntensity, steep, localHeight, clim, ridge, \
                                     CHW, albedo, tnX, tnY, tnZ, surf); \
-                    else if (_style == 2) \
+                    else if (MC_HAS_ALIEN && _style == 2) \
                         EvaluateAlien(i.positionWS, w, FLATCOL, STEEPCOL, _PebbleTexScale, steep, _NormalStrength, \
                                       CHW, albedo, tnX, tnY, tnZ); \
-                    else if (_style == 4) \
+                    else if (MC_HAS_DOLOMITE && _style == 4) \
                         ShadeDolomite(frame, _pick, _s1, _s2, i.positionWS, n, up, localHeight, FLATCOL, STEEPCOL, \
                                       _DoloBandColor.rgb, _DoloScreeColor.rgb, \
                                       _DoloBandSpacing, _DoloBandDistortion, _DoloBandContrast, _layers, \
                                       clim, ridge, vao, \
                                       CHW, albedo, tnX, tnY, tnZ, surf); \
-                    else if (_style == 5) \
+                    else if (MC_HAS_MOUNTAIN && _style == 5) \
                         ShadeMountain(frame, _pick, _s1, _s2, i.positionWS, n, up, FLATCOL, STEEPCOL, \
                                       _MtnRockColor2.rgb, _MtnScreeColor.rgb, _MtnSnowColor.rgb, \
                                       _MtnBandContrast, _layers, clim, ridge, vao, \
                                       CHW, albedo, tnX, tnY, tnZ, surf); \
-                    else if (_style == 6) \
+                    else if (MC_HAS_DESERTMTN && _style == 6) \
                         ShadeDesertMountain(_pick, _s1, i.positionWS, localHeight, uvX, uvY, uvZ, mX, mY, mZ, texAlb, \
                                             FLATCOL, STEEPCOL, _DsrtBandColor.rgb, _DsrtVarnishColor.rgb, \
                                             _DsrtBandSpacing, _DsrtBandContrast, _DsrtVarnish, (LINES).x, \
                                             _NormalStrength, clim, ridge, \
                                             CHW, albedo, tnX, tnY, tnZ, surf); \
-                    else \
+                    else if (MC_HAS_PEBBLE && _style == 7) \
+                        ShadePebbleCanyon(i.positionWS, n, localHeight, CHW, albedo, tnX, tnY, tnZ); \
+                    else if (MC_HAS_SULFUR && _style == 8) \
+                        ShadeSulfur(i.positionWS, n, CHW, albedo, tnX, tnY, tnZ); \
+                    else if (MC_HAS_FROST && _style == 3) \
                         EvaluateFrost(frame, i.positionWS, wS, steep, FLATCOL, STEEPCOL, _FrostCrackColor.rgb, \
                                       _FrostGlowColor.rgb, _FrostGlowStrength, _FrostScale, _FrostCrackFreq, _FrostCrackWidth, \
                                       _FrostWarpStrength, _FrostBumpStrength, _FrostSparkleStrength, \
@@ -109,6 +172,8 @@
 #include "BiomeDolomite.hlsl"
 #include "BiomeMountain.hlsl"
 #include "BiomeDesertMountain.hlsl"
+#include "BiomePebbleCanyon.hlsl"
+#include "BiomeSulfur.hlsl"
 #include "TerrainLayers.hlsl"
 #include "TerrainClimate.hlsl"
 #include "TerrainLighting.hlsl"

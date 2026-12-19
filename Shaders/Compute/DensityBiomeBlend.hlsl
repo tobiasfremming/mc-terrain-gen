@@ -10,6 +10,8 @@
 #include "DensityGrove.hlsl"
 #include "DensityDolomite.hlsl"
 #include "DensityEroded.hlsl"
+#include "DensityPebbleCanyon.hlsl"
+#include "DensitySulfur.hlsl"
 
 // Matches Biome.SurfaceStyle-style dispatch already proven in
 // SandTerrain.shader's EVALUATE_CHANNEL macro -- density's analogue. Values
@@ -22,6 +24,8 @@
 #define MC_FIELDTYPE_GROVE  4
 #define MC_FIELDTYPE_DOLOMITE 5
 #define MC_FIELDTYPE_ERODED 6
+#define MC_FIELDTYPE_PEBBLE_CANYON 7
+#define MC_FIELDTYPE_SULFUR 8
 // MC_MAX_BIOMES comes from BiomeSelect.hlsl
 
 // Union of all 4 leaf types' params in one struct (nested, not flattened, so
@@ -36,7 +40,9 @@ struct LeafParams
     FrostParams frost;
     GroveParams grove;
     DolomiteParams dolomite;
-    ErodedParams eroded;     // appended LAST -- mirrors LeafGpuParams
+    ErodedParams eroded;
+    PebbleCanyonParams pebbleCanyon;
+    SulfurParams sulfur;               // appended LAST -- mirrors LeafGpuParams
 };
 
 struct BiomeBlendParams
@@ -101,6 +107,10 @@ float EvaluateLeafDensity(int fieldType, float3 worldPos, LeafParams p, float fw
         d = EvaluateDolomiteHeight(worldPos.x, worldPos.z, p.dolomite, fw) - worldPos.y;
     else if (fieldType == MC_FIELDTYPE_ERODED)
         d = EvaluateErodedHeight(worldPos.x, worldPos.z, p.eroded, fw) - worldPos.y;
+    else if (fieldType == MC_FIELDTYPE_PEBBLE_CANYON)
+        d = EvaluatePebbleCanyonDensity(worldPos, p.pebbleCanyon, fw); // volumetric, not a heightfield
+    else if (fieldType == MC_FIELDTYPE_SULFUR)
+        d = EvaluateSulfurDensity(worldPos, p.sulfur, fw); // volumetric (XT95 rock), not a heightfield
     return d;
 }
 

@@ -63,6 +63,10 @@ public struct GreatCavern
     public Vector3 terraceTop;  // feedback C9 (style 3): a flat stand on the top landing
     public float chasmDepth;    // round 4: how far the air goes below floorAlt (a rift's chasm, a terrace's deep lake)
     public Vector3 ledge;       // round 4 (style 1, a rift): the walkable ledge's top centre
+    public bool cavernic;       // a rift whose abyss drops into a Cavernic hall (CaveNetwork.CavernicPrim)
+    public Vector3 cavernicOrigin;   // the hall's water level on the lane under the abyss (centre of the hall along x)
+    public Vector3 cavernicHalf;     // the hall's inner half-extent along x, height above the water, half-extent along z (m)
+    public float cavernicScale;      // metres per Cavernic unit
 }
 
 // Feedback C9: a terrace cavern's rimstone pool (CaveNetwork.TerracesNear), world space.
@@ -140,6 +144,7 @@ public sealed class CaveNetwork
     readonly ICaveGround ground;    // Task 4c/5: what lake basin rims and cliff mouths follow (null without either)
     // carve (Task 2)
     float roofMin, roofBand, gateLift, carveBlend, warpAmp, warpFreq, wallDetailAmp;
+    float rockBlocks, rockCell, rockInv, rockBevel; int rockN; uint rockSeed;   // 2026-12-18: rock blocks (RockBlocks)
     float minLevel, maxLevel;
 
     // The 18 face + edge neighbours (no corners), in a fixed order.
@@ -365,7 +370,7 @@ public sealed class CaveNetwork
     // Kinds >= kSky are evaluated above the main band too: skylights and
     // basins (open to the sky, gate g = 1) and cliff mouths (open at the
     // mouth, crown-gated inside). Kind 2 was the entrance ramp (retired).
-    const int kTunnel = 0, kCavern = 1, kSky = 3, kBasin = 4, kMouth = 5, kGrotto = 6, kChannel = 7, kSolid = 8, kGour = 9, kFloorSeg = 10;   // kSolid: rock ADDED (a dam, a ledge, an island; feedback round 4)   // kGrotto: a grotto's cavern (main-gated, evaluated above the band too); kChannel: a river channel (water Task 13)
+    const int kTunnel = 0, kCavern = 1, kSky = 3, kBasin = 4, kMouth = 5, kGrotto = 6, kChannel = 7, kSolid = 8, kGour = 9, kFloorSeg = 10, kCavernic = 11;   // kSolid: rock ADDED (a dam, a ledge, an island; feedback round 4)   // kGrotto: a grotto's cavern (main-gated, evaluated above the band too); kChannel: a river channel (water Task 13)
 
     // Lake basin column (Task 4c): the air above the cut surface reaches at
     // least 40 m over the rim, and up to the ground's highest point when the
@@ -418,6 +423,8 @@ public sealed class CaveNetwork
         bool underground = tunnels || pCavern > 0f || pEntrance > 0f;
         // round 4b: a fault rift's chasm goes down to kRiftChasmMax under its ledge (levels[1] - 2)
         if (pGreat > 0f) below = Mathf.Max(below, minLevel - (levels[Mathf.Min(1, levels.Length - 1)] - 2f - kRiftChasmMax) + pad);
+        // a Cavernic hall: its water 0.85 units under the deepest chasm, its bed and outer box 0.36 units under that
+        if (pGreat > 0f && pCavernic > 0f) below = Mathf.Max(below, minLevel - (levels[Mathf.Min(1, levels.Length - 1)] - 2f - kRiftChasmMax - 1.25f * cavS) + pad);
         if (underground)
         {
             bandLo = minLevel - Mathf.Max(kBandPad, below);
@@ -453,6 +460,12 @@ public sealed class CaveNetwork
         warpSeed = seed ^ 0x2C1B3C6Du;
         detailSeed = seed ^ 0x297A2D39u;
         radiusSeed = seed ^ 0x1B873593u;
+        rockBlocks = Mathf.Clamp(s.rockBlocks, 0f, 0.6f);
+        rockN = Mathf.Max(1, Mathf.RoundToInt(cellSize / Mathf.Max(2f, s.rockCell)));
+        rockCell = cellSize / rockN;
+        rockInv = rockN / cellSize;
+        rockBevel = Mathf.Max(0.5f, s.rockBevel);
+        rockSeed = seed ^ 0x5F356495u;
 
         InitBasins(s);
         InitMouths(s);
@@ -967,6 +980,7 @@ public sealed class CaveNetwork
     // are instanced meshes, Task 7D).
     const float kGreatMargin = 50f;
     float pGreat, greatRMax, greatRegionSize;
+    float pCavernic, cavS, cavTopU, cavEdge, cavWarp;   // Cavernic halls under fault rifts
     int greatRegion;
     Vector2 greatW, greatH, greatLakeF, greatLakeD;
 
@@ -984,8 +998,14 @@ public sealed class CaveNetwork
         greatW.y = Mathf.Min(greatW.y, 2f * rMax);
         greatW.x = Mathf.Min(greatW.x, greatW.y);
         greatRMax = pGreat > 0f ? 0.5f * greatW.y : 0f;
+        pCavernic = Mathf.Clamp01(s.pCavernic);
+        cavS = Mathf.Clamp(s.cavernicScale, 10f, 60f);
+        cavTopU = Mathf.Clamp(s.cavernicTop, 1.5f, 4f);
+        cavEdge = Mathf.Clamp(s.cavernicEdge, 15f, 80f);
+        cavWarp = Mathf.Clamp(s.cavernicWarp, 0f, 0.6f);
         greatSettings = new[] { s.pGreatCavern, s.greatCavernRegion, s.greatCavernWidth.x, s.greatCavernWidth.y, s.greatCavernHeight.x,
-                                s.greatCavernHeight.y, s.greatLakeFraction.x, s.greatLakeFraction.y, s.greatLakeDepth.x, s.greatLakeDepth.y };
+                                s.greatCavernHeight.y, s.greatLakeFraction.x, s.greatLakeFraction.y, s.greatLakeDepth.x, s.greatLakeDepth.y,
+                                s.pCavernic, s.cavernicScale, s.cavernicTop, s.cavernicEdge, s.cavernicWarp };
     }
 
     float[] greatSettings;
@@ -995,7 +1015,8 @@ public sealed class CaveNetwork
         var t = greatSettings;
         return t[0] == s.pGreatCavern && t[1] == s.greatCavernRegion && t[2] == s.greatCavernWidth.x && t[3] == s.greatCavernWidth.y
             && t[4] == s.greatCavernHeight.x && t[5] == s.greatCavernHeight.y && t[6] == s.greatLakeFraction.x && t[7] == s.greatLakeFraction.y
-            && t[8] == s.greatLakeDepth.x && t[9] == s.greatLakeDepth.y;
+            && t[8] == s.greatLakeDepth.x && t[9] == s.greatLakeDepth.y
+            && t[10] == s.pCavernic && t[11] == s.cavernicScale && t[12] == s.cavernicTop && t[13] == s.cavernicEdge && t[14] == s.cavernicWarp;
     }
 
     Vector2Int GreatRegionOf(Vector3 p)
@@ -1141,7 +1162,115 @@ public sealed class CaveNetwork
         g.hallCentre = t.c;
         g.hallRadii = prim.radii;
         g.ledge = new Vector3(t.c.x, t.yL, t.c.z - t.side * (t.w - 0.5f * t.ledgeW));
+        if (CavernicPrim(region, out var hall))
+        {
+            g.cavernic = true;
+            g.cavernicOrigin = hall.a;
+            g.cavernicHalf = hall.radii;
+            g.cavernicScale = hall.lake.x;
+        }
         return true;
+    }
+
+    // ---- Cavernic halls (Leon Denise's "Cavernic", CavernicMath) ----
+    //
+    // Under a fault rift (pCavernic of them): its water lies 0.85 units under the bottom of the abyss, whose
+    // 6 m slot runs over the field's lane (his camera path, x = 0, open at y = 0 all along), so the drop from the
+    // ledge always comes out into the hall over open water. The hall runs along the rift (his z along world x),
+    // fills the rift's region (an edge of cavernicEdge inside it) and reaches cavernicTop units up, capped 10 m
+    // + its edge under the ledge. Prim: a = the water point on the lane (centre along x), radii = (hx, top, hz),
+    // lake = (metres per unit, edge, warp), r = the phase along his z. Joined as open air, unwarped (as a basin).
+    bool CavernicPrim(Vector2Int region, out Prim P)
+    {
+        P = default;
+        if (pGreat <= 0f || pCavernic <= 0f) return false;
+        uint h = TerraceHash(region);
+        if (U01(Salt(h, 1u, seed)) >= pGreat) return false;
+        float st = U01(Salt(h, 11u, seed));
+        if (st < 0.6f || st >= 0.84f) return false;   // rifts only (TryGreatCavern's style 1)
+        if (U01(Salt(h, 15u, seed)) >= pCavernic) return false;
+        var t = RiftShape(h, region);
+        float S = cavS, W = cavEdge;
+        float yw = t.yL - t.D - 0.85f * S;
+        float zl = t.c.z - t.side * (t.w - 3f);   // the middle of the abyss's 6 m bottom (EvalRift)
+        float x0 = region.x * greatRegionSize, z0 = region.y * greatRegionSize;
+        float hx = Mathf.Clamp(Mathf.Min(t.c.x - x0, x0 + greatRegionSize - t.c.x) - W - 5f, 40f, 320f);
+        float hz = Mathf.Clamp(Mathf.Min(zl - z0, z0 + greatRegionSize - zl) - W - 5f, 40f, 320f);
+        float top = Mathf.Max(S, Mathf.Min(cavTopU * S, t.yL - 10f - W - yw));
+        var a = new Vector3(t.c.x, yw, zl);
+        P = new Prim
+        {
+            kind = kCavernic, a = a, b = a, up = Vector3.up, e1 = Vector3.right, e2 = Vector3.forward,
+            radii = new Vector3(hx, top, hz), lake = new Vector3(S, W, cavWarp), r = 12.566371f * U01(Salt(h, 16u, seed)),
+        };
+        return true;
+    }
+
+    static float EvalCavernic(in Prim P, Vector3 q, float fw)
+    {
+        Vector3 d = q - P.a;
+        return CavernicMath.HallAir(Vector3.Dot(d, P.e1), Vector3.Dot(d, P.up), Vector3.Dot(d, P.e2), fw,
+                                    P.lake.x, P.radii.x, P.radii.y, P.radii.z, P.lake.y, P.r, P.lake.z);
+    }
+
+    static float CavernicOuter(in Prim P, Vector3 p)
+    {
+        Vector3 d = p - P.a;
+        return CavernicMath.Outer(Vector3.Dot(d, P.e1), Vector3.Dot(d, P.up), Vector3.Dot(d, P.e2), P.lake.x, P.radii.x, P.radii.y, P.radii.z, P.lake.y);
+    }
+
+    // Where to start the hall's lake: one seed per patch of water (connected on a 3 m grid at 1 m under the
+    // surface), largest first. The level is g.cavernicOrigin.y.
+    public void CavernicLakeSeeds(in GreatCavern g, List<Vector3> into)
+    {
+        if (!g.cavernic || !CavernicPrim(g.region, out var P)) return;
+        const float step = 3f;
+        int nx = Mathf.CeilToInt(2f * P.radii.x / step), nz = Mathf.CeilToInt(2f * P.radii.z / step);
+        var air = new bool[nx * nz];
+        for (int iz = 0; iz < nz; iz++)
+            for (int ix = 0; ix < nx; ix++)
+            {
+                var q = P.a + new Vector3(-P.radii.x + (ix + 0.5f) * step, -1f, -P.radii.z + (iz + 0.5f) * step);
+                air[ix + iz * nx] = EvalCavernic(P, q, 1f) < -0.3f;
+            }
+        var seen = new bool[nx * nz];
+        var stack = new Stack<int>();
+        var found = new List<(int n, Vector3 seed)>();
+        for (int i0 = 0; i0 < air.Length; i0++)
+        {
+            if (!air[i0] || seen[i0]) continue;
+            int count = 0, best = i0;
+            float sx = 0f, sz = 0f;
+            var cells = new List<int>();
+            stack.Push(i0);
+            seen[i0] = true;
+            while (stack.Count > 0)
+            {
+                int c = stack.Pop();
+                cells.Add(c);
+                count++;
+                sx += c % nx; sz += c / nx;
+                int cx = c % nx, cz = c / nx;
+                for (int k = 0; k < 4; k++)
+                {
+                    int ax = cx + (k == 0 ? 1 : k == 1 ? -1 : 0), az = cz + (k == 2 ? 1 : k == 3 ? -1 : 0);
+                    if (ax < 0 || az < 0 || ax >= nx || az >= nz) continue;
+                    int j = ax + az * nx;
+                    if (air[j] && !seen[j]) { seen[j] = true; stack.Push(j); }
+                }
+            }
+            if (count < 12) continue;   // a pocket under 100 m2
+            sx /= count; sz /= count;
+            float bd = float.MaxValue;
+            foreach (int c in cells)
+            {
+                float dx = c % nx - sx, dz = c / nx - sz, dd = dx * dx + dz * dz;
+                if (dd < bd) { bd = dd; best = c; }
+            }
+            found.Add((count, P.a + new Vector3(-P.radii.x + (best % nx + 0.5f) * step, -1f, -P.radii.z + (best / nx + 0.5f) * step)));
+        }
+        found.Sort((u, v) => v.n.CompareTo(u.n));
+        foreach (var f in found) into.Add(f.seed);
     }
 
     Prim RiftLedge(Vector2Int region)
@@ -1807,6 +1936,13 @@ public sealed class CaveNetwork
             for (int x = r0.x - 1; x <= r1.x + 1; x++)
             {
                 if (!TryGreatCavern(new Vector2Int(x, z), out _, out var P)) continue;
+                if (P.n2 > 1.5f && CavernicPrim(new Vector2Int(x, z), out var CH))
+                {
+                    // the Cavernic hall under a rift: by its outer box
+                    float hx = Mathf.Max(Mathf.Max(lo.x - CH.a.x, 0f), CH.a.x - hi.x) - (CH.radii.x + CH.lake.y);
+                    float hz = Mathf.Max(Mathf.Max(lo.z - CH.a.z, 0f), CH.a.z - hi.z) - (CH.radii.z + CH.lake.y);
+                    if (Mathf.Max(hx, hz) < airCap + 1f) into.Add(CH);
+                }
                 float reach = kCavernShapeBound * Mathf.Max(P.radii.x, Mathf.Max(P.radii.y, P.radii.z)) + warpBound + wallDetailAmp + airCap + 1f;
                 if (P.lake.y > 0f) reach = Mathf.Max(reach, new Vector2(P.s0, P.len).magnitude + Mathf.Max(P.lake.x, P.lake.z) + warpBound + wallDetailAmp + airCap + 1f);
                 float dx = Mathf.Max(Mathf.Max(lo.x - P.a.x, 0f), P.a.x - hi.x);
@@ -2763,6 +2899,8 @@ public sealed class CaveNetwork
         if (s.roofMin != roofMin || Mathf.Max(1e-3f, s.roofBand) != roofBand || s.gateLift != gateLift
             || Mathf.Max(0f, s.carveBlend) != carveBlend || Mathf.Max(0f, s.warpAmp) != warpAmp
             || s.warpFreq != warpFreq || Mathf.Max(0f, s.wallDetailAmp) != wallDetailAmp) return false;
+        if (Mathf.Clamp(s.rockBlocks, 0f, 0.6f) != rockBlocks || Mathf.Max(0.5f, s.rockBevel) != rockBevel
+            || Mathf.Max(1, Mathf.RoundToInt(cellSize / Mathf.Max(2f, s.rockCell))) != rockN) return false;
         if (s.tunnels != tunnels) return false;
         if (Mathf.Clamp(s.nodeDropout, 0f, 0.6f) != nodeDropout || Mathf.Max(0f, s.drainageRelief) != drainageRelief) return false;
         if (Mathf.Max(2f, s.speleoCell) != speleoCell || Mathf.Clamp01(s.speleoDensity) != speleoDensity
@@ -2828,11 +2966,13 @@ public sealed class CaveNetwork
     internal sealed class KeyFrame
     {
         public Vector3 origin;
+        public Vector3Int key;   // rock blocks: world-anchored cells at key * rockN + local cell
         public readonly CaveNoiseGpu[] ch = new CaveNoiseGpu[kNoiseChans];
 
         public void CopyFrom(KeyFrame o)
         {
             origin = o.origin;
+            key = o.key;
             Array.Copy(o.ch, ch, kNoiseChans);
         }
     }
@@ -2868,6 +3008,7 @@ public sealed class CaveNetwork
     {
         Vector3 o = KeyOrigin(key);
         f.origin = o;
+        f.key = key;
         float fo = 1f;
         for (int oct = 0; oct < 2; oct++)
         {
@@ -4147,6 +4288,7 @@ public sealed class CaveNetwork
             case kSolid: return EvalSolid(P, p) - warpBound;   // rock: matters only within kSolidReach of it
             case kGour: return EvalGour(P, p) - warpBound;
             case kFloorSeg: return EvalFloorSeg(P, p) - warpBound;
+            case kCavernic: return CavernicOuter(P, p);   // unwarped, exact bound
             default:
             {
                 // a rift (round 5): its wedge is itself a distance bound - the sphere round it (r ~140 m) made every
@@ -4230,13 +4372,78 @@ public sealed class CaveNetwork
     // floating chips (the noise-terrain floater rule).
     // whose phase the lumps tilt (dip). In [-1, 1]: |detail| <= wallDetailAmp
     // as before, which is all the skip and cull bounds use.
-    float WallDetail(float dn, float alt)
+    // 2026-12-18: rockBlocks of the amplitude goes to RockBlocks (still in
+    // [-1, 1], so the bound is unchanged). q: the warped key-relative point.
+    float WallDetail(float dn, float alt, Vector3 q, KeyFrame F)
     {
         if (wallDetailAmp <= 0f) return 0f;
         float x = alt * 0.71428573f + 0.3f * dn;
         float t = x - Mathf.Floor(x);
         float st = t < 0.55f ? t * 1.8181819f : (1f - t) * 2.2222223f;
-        return wallDetailAmp * (0.85f * dn + 0.15f * (2f * st - 1f));
+        float n = 0.85f * dn + 0.15f * (2f * st - 1f);
+        if (rockBlocks > 0f) n = (1f - rockBlocks) * n + rockBlocks * RockBlocks(q, F.key);
+        return wallDetailAmp * n;
+    }
+
+    const float kRockJitter = 0.7f;
+
+    static Vector3 RockUnit(uint h)
+        => new Vector3((h & 1023u) * (1f / 1023f), ((h >> 10) & 1023u) * (1f / 1023f), ((h >> 20) & 1023u) * (1f / 1023f));
+
+    // Feature point of rock cell (k + c), relative to the point (cell units;
+    // f = the point's fraction in cell k).
+    Vector3 RockFeature(int kx, int ky, int kz, int cx, int cy, int cz, float fx, float fy, float fz)
+    {
+        uint h = TerrainNoise.Hash(unchecked((uint)(kx + cx)), unchecked((uint)(ky + cy + (kz + cz) * 157)), rockSeed);
+        Vector3 j = RockUnit(h);
+        return new Vector3(cx + 0.5f + kRockJitter * (j.x - 0.5f) - fx,
+                           cy + 0.5f + kRockJitter * (j.y - 0.5f) - fy,
+                           cz + 0.5f + kRockJitter * (j.z - 0.5f) - fz);
+    }
+
+    // Rock blocks in [-1, 1] (2026-12-18): Voronoi cells of rockCell metres,
+    // anchored to the world through the key (cell = key * rockN + local), so
+    // neighbouring keys agree. The distance to the cell's nearest border
+    // (planar: iq's two-pass border distance) ramps over rockBevel from a crack
+    // (-1, recessed) to the block face; each block gets its own height and a
+    // tilt, so the faces are flat and at odd angles. Continuous: the tilt is
+    // scaled by the ramp, which is 0 on every border.
+    float RockBlocks(Vector3 q, Vector3Int key)
+    {
+        float half = 0.5f * cellSize;
+        float lx = (q.x + half) * rockInv, ly = (q.y + half) * rockInv, lz = (q.z + half) * rockInv;
+        float flx = Mathf.Floor(lx), fly = Mathf.Floor(ly), flz = Mathf.Floor(lz);
+        float fx = lx - flx, fy = ly - fly, fz = lz - flz;
+        int kx = key.x * rockN + (int)flx, ky = key.y * rockN + (int)fly, kz = key.z * rockN + (int)flz;
+
+        float best = 1e9f;
+        int nx = 0, ny = 0, nz = 0;
+        Vector3 mr = default;
+        for (int i = 0; i < 27; i++)
+        {
+            int cx = i % 3 - 1, cy = (i / 3) % 3 - 1, cz = i / 9 - 1;
+            Vector3 r = RockFeature(kx, ky, kz, cx, cy, cz, fx, fy, fz);
+            float d2 = r.x * r.x + r.y * r.y + r.z * r.z;
+            if (d2 < best) { best = d2; nx = cx; ny = cy; nz = cz; mr = r; }
+        }
+        float e = 1e9f;
+        for (int i = 0; i < 27; i++)
+        {
+            if (i == 13) continue;
+            int cx = nx + i % 3 - 1, cy = ny + (i / 3) % 3 - 1, cz = nz + i / 9 - 1;
+            Vector3 r = RockFeature(kx, ky, kz, cx, cy, cz, fx, fy, fz);
+            float dx = r.x - mr.x, dy = r.y - mr.y, dz = r.z - mr.z;
+            float l2 = dx * dx + dy * dy + dz * dz;
+            if (l2 > 1e-6f)
+                e = Mathf.Min(e, (0.5f * (mr.x + r.x) * dx + 0.5f * (mr.y + r.y) * dy + 0.5f * (mr.z + r.z) * dz) / Mathf.Sqrt(l2));
+        }
+        float c = Mathf.Clamp01(e * rockCell / rockBevel);
+        uint h2 = TerrainNoise.Hash(unchecked((uint)(kx + nx)), unchecked((uint)(ky + ny + (kz + nz) * 157)), rockSeed + 1u);
+        Vector3 g = RockUnit(h2);
+        float tilt = Mathf.Clamp(-(mr.x * (2f * g.x - 1f) + mr.y * (2f * g.y - 1f) + mr.z * (2f * g.z - 1f)), -1f, 1f);
+        float hv = (h2 >> 30) * (1f / 3f);
+        float u = c * (0.6f + 0.4f * hv + 0.3f * tilt);
+        return Mathf.Clamp(u * 1.5384616f - 1f, -1f, 1f);
     }
 
     // ---- public entry points ----
@@ -4343,7 +4550,7 @@ public sealed class CaveNetwork
         // changes the result, so the skips are exact.)
         Vector3 q = Warp(pr, up, fw, F);
         float dn = DetailNoise(q, fw, F);
-        float detail = WallDetail(dn, alt);
+        float detail = WallDetail(dn, alt, q, F);
         Vector3 qb = pr + (q - pr) * basinWarp;
         float sMain = kFar, sMouth = kFar, mouthR = 0f, sSky = kFar, sBasin = kFar, sGrotto = kFar;
         // Task 6: the main cavern this point lies deepest in hosts the
@@ -4355,6 +4562,7 @@ public sealed class CaveNetwork
         for (int i = 0; i < count; i++)
         {
             int kind = prims[i].kind;
+            if (kind == kCavernic) { sBasin = Mathf.Min(sBasin, EvalCavernic(prims[i], pr, fw)); continue; }   // open air, unwarped, a plain min
             if (kind == kSky) { float vs = EvalSky(prims[i], q); sSky = Mathf.Min(sSky, vs); sSkyLight = Mathf.Min(sSkyLight, vs); continue; }
             if (kind == kChannel) { sBasin = Mathf.Min(sBasin, EvalChannel(prims[i], pr)); continue; }
             if (kind == kBasin) { float vb = EvalBasin(prims[i], qb, out float rb); sBasin = Mathf.Min(sBasin, vb + BasinNoise(prims[i], rb, dn)); continue; }
@@ -4461,13 +4669,14 @@ public sealed class CaveNetwork
         Vector3 pr = p - cache.frame.origin;
         Vector3 q = Warp(pr, up, fw, cache.frame);
         float dn = DetailNoise(q, fw, cache.frame);
-        float detail = WallDetail(dn, alt);
+        float detail = WallDetail(dn, alt, q, cache.frame);
         Vector3 qb = pr + (q - pr) * basinWarp;
         float s = kFar, sb = kFar;
         for (int i = 0; i < cache.count; i++)
         {
             int kind = cache.prims[i].kind;
             if (!inBand && kind < kSky) continue;
+            if (kind == kCavernic) { sb = Mathf.Min(sb, EvalCavernic(cache.prims[i], pr, fw)); continue; }
             if (kind == kGroup || kind >= kSolid) continue;   // (solids add rock: no air)
             if (kind == kChannel) sb = Mathf.Min(sb, EvalChannel(cache.prims[i], pr));
             else if (kind == kBasin) { float vb = EvalBasin(cache.prims[i], qb, out float rb); sb = Mathf.Min(sb, vb + BasinNoise(cache.prims[i], rb, dn)); }
@@ -4847,6 +5056,8 @@ public sealed class CaveNetwork
         g.basinNoise = basinNoise ? 1 : 0;
         g.warpGain = warpGain;
         g.speleoCell = speleoCell; g.speleoDensity = speleoDensity; g.pStalagmite = pStalagmite; g.pBoulder = pBoulder;
+        g.rockBlocks = rockBlocks; g.rockCell = rockCell; g.rockInv = rockInv; g.rockBevel = rockBevel;
+        g.rockN = rockN; g.rockSeed = rockSeed;
     }
 
     [ThreadStatic] static List<Prim> t_gpuBuild;

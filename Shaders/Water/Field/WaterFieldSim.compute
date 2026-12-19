@@ -39,6 +39,10 @@
 #pragma kernel CSResetFlux
 #pragma kernel CSTileSums
 #pragma kernel CSGather
+#pragma kernel CSScatterDepth
+#pragma kernel CSZero1
+#pragma kernel CSZero2
+#pragma kernel CSZero4
 
 #define WF_TILE 64
 #define WF_NONE 0xffffffffu
@@ -66,10 +70,13 @@ RWStructuredBuffer<float> _TileGain;    // per tile, sum of (depth - depth at th
 RWStructuredBuffer<uint> _TileBorder;   // per tile, bit d: a cell on the tile's edge in direction d is wet and linked across
 StructuredBuffer<float> _TileScale;     // per tile, dt multiplier (0 = not stepping)
 RWStructuredBuffer<float4> _TileSums;   // per tile: depth sum, drained, lost, rained
+StructuredBuffer<float> _RectDepth;     // CSScatterDepth input: depth per cell-layer of the rect
 RWStructuredBuffer<float4> _Gather;     // CSGather output: depth, vel.x, vel.z, 0 per cell-layer of the rect
 
 uint _N, _L, _Tiles, _TileCount, _AwakeCount, _SourceCount, _RainOn;
 uint _GI0, _GJ0, _GW, _GH;
+uint _GGroupsX;                         // CSGather / CSScatterDepth: groups along X of the 2D-spread dispatch
+uint _ZeroCount, _ZeroGroupsX;           // CSZero*: item count, groups along X of the 2D-spread dispatch
 float _Dt, _Cell, _G, _HMax, _Theta, _Evap, _Seep, _ThinLoss, _ThinDepth, _FallDrop;
 
 static const int2 OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
@@ -369,8 +376,9 @@ void CSTileSums(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID)
 
 // Copies depth and velocity of the column rect [_GI0, _GI0 + _GW) x [_GJ0, _GJ0 + _GH) into _Gather, for queries.
 [numthreads(64, 1, 1)]
-void CSGather(uint id : SV_DispatchThreadID)
+void CSGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
+    uint id = (gid.x + gid.y * _GGroupsX) * 64u + gtid.x;
     if (id >= _GW * _GH * _L) return;
     uint l = id % _L, c = id / _L;
     uint i = _GI0 + c % _GW, j = _GJ0 + c / _GW;
@@ -378,4 +386,47 @@ void CSGather(uint id : SV_DispatchThreadID)
     uint idx = (j * _N + i) * _L + l;
     float2 v = _Vel[idx];
     _Gather[id] = float4(_Depth[idx], v.x, v.y, 0);
+}
+
+// Writes depth into the column rect [_GI0, _GI0 + _GW) x [_GJ0, _GJ0 + _GH) from _RectDepth (same indexing as CSGather):
+// _Depth = _DepthPrev = value; flux, new flux and velocity of the rect are zeroed (its geometry changed).
+[numthreads(64, 1, 1)]
+void CSScatterDepth(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint id = (gid.x + gid.y * _GGroupsX) * 64u + gtid.x;
+    if (id >= _GW * _GH * _L) return;
+    uint l = id % _L, c = id / _L;
+    uint i = _GI0 + c % _GW, j = _GJ0 + c / _GW;
+    if (i >= _N || j >= _N) return;
+    uint idx = (j * _N + i) * _L + l;
+    float d = _RectDepth[id];
+    _Depth[idx] = d; _DepthPrev[idx] = d;
+    _Flux[idx] = 0; _FluxNew[idx] = 0; _Vel[idx] = 0;
+}
+
+// ---- GPU clear: one thread per item, 64 per group, spread over X and Y (a big window passes 65535 groups).
+// Float buffers are bound by stride (4/8/16 bytes); zero bits are the same.
+RWStructuredBuffer<uint> _Zero1;
+RWStructuredBuffer<uint2> _Zero2;
+RWStructuredBuffer<uint4> _Zero4;
+
+[numthreads(64, 1, 1)]
+void CSZero1(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint i = (gid.x + gid.y * _ZeroGroupsX) * 64u + gtid.x;
+    if (i < _ZeroCount) _Zero1[i] = 0u;
+}
+
+[numthreads(64, 1, 1)]
+void CSZero2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint i = (gid.x + gid.y * _ZeroGroupsX) * 64u + gtid.x;
+    if (i < _ZeroCount) _Zero2[i] = uint2(0u, 0u);
+}
+
+[numthreads(64, 1, 1)]
+void CSZero4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint i = (gid.x + gid.y * _ZeroGroupsX) * 64u + gtid.x;
+    if (i < _ZeroCount) _Zero4[i] = uint4(0u, 0u, 0u, 0u);
 }

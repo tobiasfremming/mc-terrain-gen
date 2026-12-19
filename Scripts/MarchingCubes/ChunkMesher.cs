@@ -472,6 +472,7 @@ public static class ChunkMesher
         // Both grids are iso-adjusted by now, so the two are directly
         // comparable -- patch before anything reads `samples`.
         PatchRegularBoundaryPlanes(job, nx, ny, nz, step);
+        if (RemoveFloatersEnabled) RemoveFloaters(samples, countX, countY, countZ, 3);   // floating pieces (after the patch: the grid is final)
 
         int Idx(int x, int y, int z) => RegularIdx(x, y, z, countX, countY);
 
@@ -750,6 +751,74 @@ public static class ChunkMesher
     // The cost is a one-cell-thick band where a chunk carries slightly finer
     // detail than its interior, which is exactly the region the transition
     // cell exists to blend.
+    // Floating pieces (GPU twin: TerrainMesh.compute CSFloaters). On by default;
+    // MCChunkManager.removeFloaters sets it.
+    public static bool RemoveFloatersEnabled = true;
+
+    [ThreadStatic] static byte[] t_flState;
+    [ThreadStatic] static int[] t_flQueue;
+
+    // Sets to air every solid sample (> 0, iso-adjusted) that is not connected,
+    // 26-way through solid samples, to a solid sample within `border` samples of
+    // the grid's edge (3 for the halo grid: lattice -1..1 and cells-1..cells+1,
+    // everything a neighbour reads, halo normals included; 2 for the halo-less
+    // collision grid).
+    // Those pieces lie wholly inside the chunk: floating rock. Edge samples are
+    // never written, so seams stay closed. Exact BFS (the GPU iterates to the
+    // same fixed point).
+    // The halo-grid pass as ChunkFloaterProbe replays it; true if anything was removed.
+    public static bool RemoveFloatersOnGrid(float[] s, int cX, int cY, int cZ) => RemoveFloaters(s, cX, cY, cZ, 3);
+
+    static bool RemoveFloaters(float[] s, int cX, int cY, int cZ, int border)
+    {
+        int n = cX * cY * cZ;
+        var st = t_flState;
+        if (st == null || st.Length < n) t_flState = st = new byte[n];
+        var q = t_flQueue;
+        if (q == null || q.Length < n) t_flQueue = q = new int[n];
+        int head = 0, tail = 0, solid = 0;
+        for (int z = 0; z < cZ; z++)
+            for (int y = 0; y < cY; y++)
+                for (int x = 0; x < cX; x++)
+                {
+                    int i = (z * cY + y) * cX + x;
+                    if (s[i] <= 0f) { st[i] = 0; continue; }
+                    solid++;
+                    bool edge = x < border || y < border || z < border || x >= cX - border || y >= cY - border || z >= cZ - border;
+                    st[i] = edge ? (byte)2 : (byte)1;   // 1 solid, 2 solid and attached
+                    if (edge) q[tail++] = i;
+                }
+        if (solid == 0 || tail == solid) return false;
+        int sXY = cX * cY;
+        while (head < tail)
+        {
+            int i = q[head++];
+            int z = i / sXY, y = (i / cX) % cY, x = i % cX;
+            for (int dz = -1; dz <= 1; dz++)
+            {
+                int zz = z + dz;
+                if (zz < 0 || zz >= cZ) continue;
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    int yy = y + dy;
+                    if (yy < 0 || yy >= cY) continue;
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int xx = x + dx;
+                        if (xx < 0 || xx >= cX) continue;
+                        int j = (zz * cY + yy) * cX + xx;
+                        if (st[j] != 1) continue;
+                        st[j] = 2;
+                        q[tail++] = j;
+                    }
+                }
+            }
+        }
+        if (tail == solid) return false;
+        for (int i = 0; i < n; i++) if (st[i] == 1) s[i] = -1e-3f;
+        return true;
+    }
+
     static void PatchRegularBoundaryPlanes(ChunkMeshJob job, int nx, int ny, int nz, float step)
     {
         var needs = job.needs;
@@ -1027,6 +1096,7 @@ public static class ChunkMesher
         job.hasGpuRawCollision = false; // one-shot, see GenerateRegularMeshData's identical note
         if (job.isoLevel != 0f)
             for (int i = 0; i < sampleCount; i++) samples[i] -= job.isoLevel;
+        if (RemoveFloatersEnabled) RemoveFloaters(samples, countX, countY, countZ, 2);
 
         int Idx(int x, int y, int z) => (z * countY + y) * countX + x;
 

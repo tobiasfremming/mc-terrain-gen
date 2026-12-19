@@ -398,6 +398,87 @@ namespace TerrainGen.Tests
             Assert.GreaterOrEqual(level, -0.002f, "the basin fills to its rim before the group sleeps");
         }
 
+        // Perf Task 5: the per-frame gather runs only while someone queries; start lakes fill within a frame budget.
+        [Test, Category("GPU")]
+        public void Gather_OnlyAfterQueries()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            int before = w.GatherRequests;
+            for (int k = 0; k < 5; k++) w.Tick(0.02f);
+            Assert.AreEqual(before, w.GatherRequests, "no query yet: no gather");
+            w.Sample(new Vector3(32f, 0.2f, 32f));
+            w.Tick(0.02f);
+            Assert.AreEqual(before + 1, w.GatherRequests);
+        }
+
+        [Test, Category("GPU")]
+        public void Sample_AfterIdle_InvalidNotStale()
+        {
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            var p = new Vector3(32f, 0.5f, 32f);
+            w.FillBasin(new Vector3(32f, 0.2f, 32f), 1f);
+            w.RefreshNow();
+            Assert.IsTrue(w.Sample(p).valid, "wet centre after RefreshNow");
+            w.gatherIdleSeconds = 0f;
+            w.Tick(0.02f);
+            Assert.IsFalse(w.Sample(p).valid, "idle: invalid, not stale");
+            w.RefreshNow();
+            Assert.IsTrue(w.Sample(p).valid);
+        }
+
+        [Test, Category("GPU")]
+        public void QueuedLakes_FillOverSteps_WarmupWaits()
+        {
+            var levels = new[] { 0.3f, 0.6f, 1.0f };
+            var seed = new Vector3(32f, 0.2f, 32f);
+            var f = Field<BowlField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            var r = w.gameObject.AddComponent<WaterFieldDebugRenderer>();
+            r.warmUpSeconds = 5f;
+            foreach (var lv in levels) r.QueueLake(seed, lv);
+            Assert.IsFalse(r.WarmupMayStart());
+            Assert.IsFalse(r.FillQueuedStep(0f));
+            Assert.IsFalse(r.FillQueuedStep(0f));
+            Assert.IsFalse(w.FastForward);
+            Assert.IsFalse(r.WarmupMayStart(), "one lake still queued");
+            Assert.IsTrue(r.FillQueuedStep(0f));
+            Assert.IsTrue(r.WarmupMayStart());
+            w.RefreshNow();
+            double stepped = w.Volume;
+
+            Cleanup();
+            var w2 = Host(Field<BowlField>(), 64f, new Vector3(32f, 0f, 32f), 6f);
+            foreach (var lv in levels) w2.FillBasin(seed, lv);
+            w2.RefreshNow();
+            Assert.Greater(stepped, 0.0);
+            Assert.AreEqual(w2.Volume, stepped, 1e-6 * w2.Volume);
+        }
+
+        // Perf_FillBasinAndEdit_Ms: timing for perf Task 4 (rect-sized depth reads and writes). Run on demand.
+        [Test, Explicit, Category("GPU")]
+        public void Perf_FillBasinAndEdit_Ms()
+        {
+            double fillSum = 0, editSum = 0;
+            for (int run = 0; run < 3; run++)
+            {
+                Cleanup();
+                var f = Field<BowlField>();
+                var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                w.FillBasin(new Vector3(32f, 0.2f, 32f), 1f);
+                double fill = sw.Elapsed.TotalMilliseconds;
+                w.OnTerrainEdited(new Bounds(new Vector3(32f, 0f, 32f), new Vector3(8f, 8f, 8f)));
+                sw.Restart();
+                w.BuildAllNow();
+                double edit = sw.Elapsed.TotalMilliseconds;
+                Debug.Log($"[WaterFieldTests] perf run {run}: FillBasin {fill:F2} ms, edit rebuild (8 m box) {edit:F2} ms");
+                fillSum += fill; editSum += edit;
+            }
+            Debug.Log($"[WaterFieldTests] perf mean of 3: FillBasin {fillSum / 3:F2} ms, edit rebuild {editSum / 3:F2} ms");
+        }
+
         [Test, Category("GPU")]
         public void FillBasin_FillsToLevel_AndConserves()
         {
@@ -549,7 +630,10 @@ namespace TerrainGen.Tests
         {
             var f = Field<TwoPitField>();
             var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
-            double added = w.FillBasin(new Vector3(16f, 0.2f, 16f), 2f, out float used);
+            // the labs always pass the design's box: here it holds pit A (corners 7.8 m out) but not pit B (8.5 m), so
+            // the request leaks out of the box over the ridge and is capped there (2026-12-19: a request that holds in
+            // its box is filled whole, sub-basins included - FillBasin_SeedInShallowLobe_FillsToDesignLevel)
+            double added = w.FillBasin(new Vector3(16f, 0.2f, 16f), 2f, out float used, 8f);
             var d = w.Sim.ReadDepthNow(); var g = w.Grid;
             int lowerWet = 0, upperFull = 0;
             for (int j = 0; j < g.N; j++)
@@ -608,6 +692,210 @@ namespace TerrainGen.Tests
             Assert.Greater(wet, 0);
             Assert.AreEqual(0, beyond, "no wet cell farther than maxRadius");
             Assert.LessOrEqual(added, Mathf.PI * R * R * level);
+        }
+
+        // 2026-12-19 bug 1 ("lakes too shallow"): a design level that holds in its basin is filled whole. The seed sits in
+        // the shallow lobe (pit A, floor 0) of a lake whose deep lobe (pit B, floor -1) lies past a submerged ridge (1.0);
+        // the old crest rule took the ridge for the spill (B is > 0.2 m under it) and capped a 1.5 m design at 0.98.
+        [Test, Category("GPU")]
+        public void FillBasin_SeedInShallowLobe_FillsToDesignLevel()
+        {
+            var f = Field<TwoPitField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            double added = w.FillBasin(new Vector3(16f, 0.2f, 16f), 1.5f, out float used, 25f);   // the box holds both pits (B's far corner is 20.3 m out)
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int aFull = 0, bFull = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float x = i + 0.5f, z = j + 0.5f, dep = d[g.Index(i, j, 0)];
+                    if (x >= 10f && x < 22f && z >= 10f && z < 22f && Mathf.Abs(dep - 1.5f) < 0.01f) aFull++;
+                    if (x >= 24f && x < 36f && z >= 10f && z < 22f && Mathf.Abs(dep - 2.5f) < 0.01f) bFull++;
+                }
+            var rep = w.LastFill;
+            Debug.Log($"[WaterFieldTests] shallow lobe: used {used:F3}, escape {rep.escape:F3}, holds {rep.holds}, added {added:F1} m3, A full {aFull}, B full {bFull}");
+            Assert.AreEqual(1.5f, used, 1e-6f, "the design level holds in the basin: not capped at the submerged ridge");
+            Assert.IsTrue(rep.holds);
+            Assert.AreEqual(144, aFull);
+            Assert.AreEqual(144, bFull, "the deep lobe is part of the lake");
+        }
+
+        // Ground at 2; a gour-like cascade along +x: pool A (x 10..22, floor 0), its rim 0.9 (x 22..24), pool B (x 24..30,
+        // floor 0.3), B's rim 0.95 (x 30..31), then a run at -1 to the window edge (a drain). All in z 10..22.
+        class GourCascadeField : DensityField
+        {
+            public static float SurfaceY(float x, float z)
+            {
+                if (z < 10f || z >= 22f || x < 10f) return 2f;
+                if (x < 22f) return 0f;
+                if (x < 24f) return 0.9f;
+                if (x < 30f) return 0.3f;
+                if (x < 31f) return 0.95f;
+                return -1f;
+            }
+            public override float Sample(Vector3 p, float filterWidth) => SurfaceY(p.x, p.z) - p.y;
+            protected override void OnValidate() { }
+        }
+
+        // A design level (1.0) the field's rims cannot hold (the sampled rim of A is 0.9: the gour pools' 1 m
+        // under-resolution): the water would leave over B's rim (0.95) and run off. The cap is A's own rim, a crest just
+        // under the design surface with a deep pool behind it - not B's rim, which would flood B over its own level.
+        [Test, Category("GPU")]
+        public void FillBasin_LeakyDesign_StopsAtOwnRimNearTheSurface()
+        {
+            var f = Field<GourCascadeField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            w.FillBasin(new Vector3(16f, 0.2f, 16f), 1.0f, out float used, 30f);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int bWet = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    float x = i + 0.5f, z = j + 0.5f;
+                    if (x >= 24f && x < 30f && z >= 10f && z < 22f && d[g.Index(i, j, 0)] > 1e-3f) bWet++;
+                }
+            var rep = w.LastFill;
+            Debug.Log($"[WaterFieldTests] leaky cascade: used {used:F3}, escape {rep.escape:F3}, holds {rep.holds}, spill at {rep.spillAt}, B wet {bWet}");
+            Assert.IsFalse(rep.holds);
+            Assert.AreEqual(0.95f, rep.escape, 0.01f, "water at the design level leaves over B's rim");
+            Assert.AreEqual(0.88f, used, 0.005f, "capped at A's own rim");
+            Assert.AreEqual(0, bWet, "pool B is not flooded");
+        }
+
+        // 2026-12-19 bug 2 ("streams on the overhang below the water"): a pit (floor 0, walls at 6) with a rock slab
+        // floating in it from y 1.5 to 2.5 over x 20..26, z 20..30. Its columns have two layers: under the slab [0, 1.5]
+        // and over it [2.5, sky]. The pit's layer links to the slab columns' LOWER layer only (floor within StepUp), so
+        // water reaches the slab's top only through the slab columns' own links back to the pit.
+        class LedgeField : DensityField
+        {
+            public static bool Pit(float x, float z) => x >= 10f && x < 40f && z >= 10f && z < 40f;
+            public static bool Slab(float x, float z) => x >= 20f && x < 26f && z >= 20f && z < 30f;
+            public override float Sample(Vector3 p, float filterWidth)
+            {
+                float ground = (Pit(p.x, p.z) ? 0f : 6f) - p.y;
+                return Slab(p.x, p.z) ? Mathf.Max(ground, Mathf.Min(p.y - 1.5f, 2.5f - p.y)) : ground;
+            }
+            protected override void OnValidate() { }
+        }
+
+        // FillBasin floods across links in both directions: the slab's top (under 1 m of the 3.5 m lake) starts full, not
+        // dry (it was, and the sim cannot fill it from the lake either: the pit's link points at the layer under the slab).
+        [Test, Category("GPU")]
+        public void FillBasin_FillsSubmergedLedgeTop()
+        {
+            var f = Field<LedgeField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 3.5f;
+            Assert.Greater(w.FillBasin(new Vector3(15f, 0.2f, 15f), level), 1000.0);
+            var d = w.Sim.ReadDepthNow(); var g = w.Grid;
+            int top = 0, under = 0, slabCols = 0;
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    if (!LedgeField.Slab(i + 0.5f, j + 0.5f)) continue;
+                    slabCols++;
+                    for (int l = 0; l < L; l++)
+                    {
+                        int k = g.Index(i, j, l);
+                        if ((g.Flags[k] & WaterColumns.FlagValid) == 0) continue;
+                        if (g.Floor[k] > 2f && Mathf.Abs(g.Floor[k] + d[k] - level) < 0.02f) top++;
+                        if (g.Floor[k] < 1f && d[k] >= g.Ceil[k] - g.Floor[k] - 0.02f) under++;
+                    }
+                }
+            Debug.Log($"[WaterFieldTests] ledge: {slabCols} slab columns, top at the lake level {top}, under the slab full {under}");
+            Assert.AreEqual(60, slabCols);
+            Assert.AreEqual(60, top, "the slab's top is under the lake");
+            Assert.AreEqual(60, under, "the layer under the slab is full");
+        }
+
+        // A full (pressurised) layer has no free surface: the layer under the slab draws no quad, and the lake's corners
+        // around the slab stay at the lake level (they averaged in its surface = its ceiling, 1.5, and were clamped to it).
+        [Test, Category("GPU")]
+        public void Corners_FullLayerUnderLedge_DrawsNothing()
+        {
+            var f = Field<LedgeField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            const float level = 3.5f;
+            Assert.Greater(w.FillBasin(new Vector3(15f, 0.2f, 15f), level), 1000.0);
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
+            Assert.IsNotNull(cs, kCornersPath);
+            var g = w.Grid;
+            using var corners = new WaterFieldCorners(cs);
+            corners.Run(w.Sim, g, 0, 0, g.N);
+            var c = corners.ReadNow();
+            int drawnUnder = 0, lakeCorners = 0, offLevel = 0;
+            for (int j = 1; j < g.N - 1; j++)
+                for (int i = 1; i < g.N - 1; i++)
+                    for (int l = 0; l < L; l++)
+                    {
+                        int k = g.Index(i, j, l);
+                        if ((g.Flags[k] & WaterColumns.FlagValid) == 0) continue;
+                        int q = (j * g.N + i) * L + l;
+                        bool under = LedgeField.Slab(i + 0.5f, j + 0.5f) && g.Floor[k] < 1f;
+                        for (int m = 0; m < 4; m++)
+                        {
+                            if (c[q * 4 + m].depth <= 0f) continue;
+                            if (under) { drawnUnder++; continue; }
+                            // the pit's own interior (not its shore row): every wet corner is on the lake surface
+                            if (!LedgeField.Pit(i - 0.5f, j - 0.5f) || !LedgeField.Pit(i + 1.5f, j + 1.5f)) continue;
+                            lakeCorners++;
+                            if (Mathf.Abs(c[q * 4 + m].height - level) > 0.01f) offLevel++;
+                        }
+                    }
+            Debug.Log($"[WaterFieldTests] ledge corners: {drawnUnder} wet corners on the full layer, {lakeCorners} lake corners, {offLevel} off the lake level");
+            Assert.AreEqual(0, drawnUnder, "the full layer under the slab is not drawn");
+            Assert.Greater(lakeCorners, 1000);
+            Assert.AreEqual(0, offLevel, "the lake's surface is flat around and over the slab");
+        }
+
+        // A pocket under the slab that is NOT full (its water at 1.2, its roof at 1.5) beside the lake at 2.4 (a transient,
+        // set by hand): two sheets. The lake's corners do not dip to the pocket's roof, and the pocket's corners do not
+        // climb toward the lake (before: both met at the roof, 1.5, a sloped strip at the slab's edge).
+        [Test, Category("GPU")]
+        public void Corners_PocketUnderLedge_SeparateSheets()
+        {
+            var f = Field<LedgeField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            var g = w.Grid;
+            const float lake = 2.4f, pocket = 1.2f;
+            var d = new float[w.Sim.Count];
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++)
+                {
+                    if (!LedgeField.Pit(i + 0.5f, j + 0.5f)) continue;
+                    for (int l = 0; l < L; l++)
+                    {
+                        int k = g.Index(i, j, l);
+                        if ((g.Flags[k] & WaterColumns.FlagValid) == 0 || g.Floor[k] > 1f) continue;   // the slab's top stays dry
+                        d[k] = (LedgeField.Slab(i + 0.5f, j + 0.5f) ? pocket : lake) - g.Floor[k];
+                    }
+                }
+            w.Sim.SetDepth(d);
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath);
+            using var corners = new WaterFieldCorners(cs);
+            corners.Run(w.Sim, g, 0, 0, g.N);
+            var c = corners.ReadNow();
+            int lakeBad = 0, pocketBad = 0, lakeN = 0, pocketN = 0;
+            for (int j = 1; j < g.N - 1; j++)
+                for (int i = 1; i < g.N - 1; i++)
+                {
+                    if (!LedgeField.Pit(i - 0.5f, j - 0.5f) || !LedgeField.Pit(i + 1.5f, j + 1.5f)) continue;
+                    int k = g.Index(i, j, 0);
+                    if ((g.Flags[k] & WaterColumns.FlagValid) == 0 || g.Floor[k] > 1f) continue;
+                    bool under = LedgeField.Slab(i + 0.5f, j + 0.5f);
+                    int q = (j * g.N + i) * L;
+                    for (int m = 0; m < 4; m++)
+                    {
+                        if (c[q * 4 + m].depth <= 0f) continue;
+                        float h = c[q * 4 + m].height;
+                        if (under) { pocketN++; if (Mathf.Abs(h - pocket) > 0.01f) pocketBad++; }
+                        else { lakeN++; if (Mathf.Abs(h - lake) > 0.01f) lakeBad++; }
+                    }
+                }
+            Debug.Log($"[WaterFieldTests] pocket under the slab: {lakeN} lake corners ({lakeBad} off), {pocketN} pocket corners ({pocketBad} off)");
+            Assert.Greater(lakeN, 1000); Assert.Greater(pocketN, 100);
+            Assert.AreEqual(0, lakeBad, "the lake does not dip to the pocket's roof");
+            Assert.AreEqual(0, pocketBad, "the pocket does not climb toward the lake");
         }
 
         // ------------------------------------------------------------------ Task 5: terrain edits

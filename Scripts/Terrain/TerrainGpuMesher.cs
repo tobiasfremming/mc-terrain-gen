@@ -51,6 +51,9 @@ public class TerrainGpuMesher : IDisposable
     readonly ComputeShader _shader;
     readonly TerrainGpuSampler _sampler;
     int _kClear = -1, _kPatch = -1, _kVertices = -1, _kTriangles = -1, _kTransition = -1, _kCopyOut = -1;
+    int _kFloaters = -1;   // optional: CSFloaters (floating pieces); meshing works without it
+    // Remove floating pieces (rock wholly inside a chunk, touching nothing) before marching. ChunkMesher.RemoveFloaters is the CPU twin.
+    public bool removeFloaters = true;
 
     // OUTPUT buffers are per-slot because their contents have to survive until
     // the readback lands. The INPUT side (density, edge table, descriptors) is
@@ -138,6 +141,8 @@ public class TerrainGpuMesher : IDisposable
             _kClear = _kPatch = _kVertices = _kTriangles = _kTransition = _kCopyOut = -1;
             return;
         }
+
+        if (!TryBindKernel("CSFloaters", out _kFloaters, out _)) _kFloaters = -1;   // optional
 
         BuildTables();
     }
@@ -671,6 +676,14 @@ public class TerrainGpuMesher : IDisposable
             // they are about to march. See CSPatch's comment.
             BindAll(_kPatch, slot);
             DispatchFlat(_kPatch, jobs.Count * facePointsPerChunk, _patchGroupSize);
+
+            // After the patch (the grid is final), before anything marches: one group per chunk
+            // turns floating pieces to air (CSFloaters; chunks over 32 cells skip it in the kernel).
+            if (removeFloaters && _kFloaters >= 0)
+            {
+                BindAll(_kFloaters, slot);
+                _shader.Dispatch(_kFloaters, jobs.Count, 1, 1);
+            }
 
             BindAll(_kVertices, slot);
             _sampler.BindWorldBuffers(_shader, _kVertices); // the AO probe and biome weights need the world params

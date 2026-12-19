@@ -31,17 +31,25 @@ uint _GroupsX;
 uint _TotalCells; // CSColumns / CSClearMask
 RWStructuredBuffer<float> _Output;
 
-[numthreads(64, 1, 1)]
-void CSMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
-{
-    uint flatGroup = groupId.x + groupId.y * _GroupsX;
-    uint globalIdx = flatGroup * 64u + groupThreadId.x;
-    if (globalIdx >= _TotalVoxels) return;
+uint _RequestLookupLinear; // 1: the old per-voxel linear scan (test reference)
 
-    // Which request does this voxel belong to? Linear scan: request counts
-    // per batch are modest (a handful to low hundreds, not thousands) --
-    // revisit with a binary search (or a precomputed per-threadgroup index)
-    // if profiling ever calls for it.
+// Largest i with start(i) <= key (start = voxelOffset or cellOffset). A zero-size
+// request shares its offset with the next one, so it is never chosen.
+uint MC_FindRequest(uint key, bool cells)
+{
+    uint lo = 0u, hi = _RequestCount - 1u;
+    [loop] while (lo < hi)
+    {
+        uint mid = (lo + hi + 1u) >> 1;
+        uint s = cells ? _Requests[mid].cellOffset : _Requests[mid].voxelOffset;
+        if (s <= key) lo = mid; else hi = mid - 1u;
+    }
+    return lo;
+}
+
+uint MC_RequestOfVoxel(uint globalIdx)
+{
+    [branch] if (_RequestLookupLinear == 0u) return MC_FindRequest(globalIdx, false);
     uint reqIdx = 0;
     for (uint i = 0; i < _RequestCount; i++)
     {
@@ -53,7 +61,17 @@ void CSMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
             break;
         }
     }
+    return reqIdx;
+}
 
+[numthreads(64, 1, 1)]
+void CSMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    uint flatGroup = groupId.x + groupId.y * _GroupsX;
+    uint globalIdx = flatGroup * 64u + groupThreadId.x;
+    if (globalIdx >= _TotalVoxels) return;
+
+    uint reqIdx = MC_RequestOfVoxel(globalIdx);
     GridRequest req = _Requests[reqIdx];
     uint localIdx = globalIdx - req.voxelOffset;
 
@@ -83,10 +101,10 @@ void CSMain(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 
 // ---------------------------------------------------------------- columns --
 
-// Linear scan over the requests for the one owning cell `c` (as CSMain does
-// for voxels).
+// The request owning cell `c` (as MC_RequestOfVoxel does for voxels).
 uint MC_RequestOfCell(uint c)
 {
+    [branch] if (_RequestLookupLinear == 0u) return MC_FindRequest(c, true);
     uint reqIdx = 0;
     for (uint i = 0; i < _RequestCount; i++)
     {
@@ -197,17 +215,7 @@ void CSColumnMask(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThre
 {
     uint globalIdx = (groupId.x + groupId.y * _GroupsX) * 64u + groupThreadId.x;
     if (globalIdx >= _TotalVoxels) return;
-    uint reqIdx = 0;
-    for (uint q = 0; q < _RequestCount; q++)
-    {
-        GridRequest r = _Requests[q];
-        uint voxelCount = r.countX * r.countY * r.countZ;
-        if (globalIdx >= r.voxelOffset && globalIdx < r.voxelOffset + voxelCount)
-        {
-            reqIdx = q;
-            break;
-        }
-    }
+    uint reqIdx = MC_RequestOfVoxel(globalIdx);
     GridRequest req = _Requests[reqIdx];
     uint localIdx = globalIdx - req.voxelOffset;
     uint x = localIdx % req.countX;

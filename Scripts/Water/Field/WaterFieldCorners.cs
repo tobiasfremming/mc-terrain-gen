@@ -7,13 +7,17 @@ using UnityEngine;
 // straight from the sim's GPU buffers. A corner is the average surface of the wet cells around it that are linked in
 // the same layer (and within FallDrop of the cell's own surface: a fall leaves a gap for the fall sheet, not a ramp),
 // clamped to their ceilings; a corner with no wet linked cell sinks Sink under the lowest floor around it, so the
-// terrain cuts the water at the contact line. Wet = drawn depth (clamped to the ceiling) > WetDepth.
+// terrain cuts the water at the contact line. Wet = drawn depth (clamped to the ceiling) > WetDepth, and not full (a
+// layer filled to its ceiling is pressurised: no free surface, no quad).
 // Corner k of cell-layer q (q = local column * Layers + layer, local column = (j - j0) * side + (i - i0)) is entry
 // q * 4 + k, k = sx + 2 sz (sx, sz = 1 on the +x / +z side). Per corner: height, depth (average wet depth; -Sink when
 // sunk), velocity and surface gradient packed as two halves each.
 public sealed class WaterFieldCorners : IDisposable
 {
     public const float WetDepth = 0.01f, Sink = 0.05f;
+    // A cell-layer with water within FullTol of its ceiling is full (pressurised): no free surface, not drawn, not in its
+    // neighbours' corners. A neighbour whose ceiling is RoofTol or more under a corner's reference surface is left out of it.
+    public const float FullTol = 0.01f, RoofTol = 0.05f;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct Corner
@@ -63,6 +67,7 @@ public sealed class WaterFieldCorners : IDisposable
         _cs.SetInt("_I0", i0); _cs.SetInt("_J0", j0); _cs.SetInt("_W", side);
         _cs.SetFloat("_Cell", g.Cell);
         _cs.SetFloat("_WetDepth", WetDepth); _cs.SetFloat("_Sink", Sink); _cs.SetFloat("_FallDrop", FallDrop);
+        _cs.SetFloat("_FullTol", FullTol); _cs.SetFloat("_RoofTol", RoofTol);
         int cells = side * side * L;
         _cs.Dispatch(_k, (cells + 63) / 64, 1, 1);
     }

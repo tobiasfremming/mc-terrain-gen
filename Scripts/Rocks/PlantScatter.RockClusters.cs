@@ -202,22 +202,25 @@ public partial class PlantScatter
                 if (!_rockCells.Contains(nk)) _rockCells.Add(nk);
             }
         RockClusterContext rc = ctx.rocks;
-        int clusters = 0;
+        // Each (group, cell) plan is computed once (cached per context) and shared by the nine plots that see the cell.
+        // Cluster ids are local to a cell plan; offset them into this plot's numbering. Boulders and blocks arrive
+        // already resolved (a pure function of the rock, so all nine plots agree and a rejected rock grows no moss
+        // and keeps no plant out).
+        RockPlanCache cache = RockPlanCacheEnabled ? RockPlansOf(ctx) : null;
+        int offset = 0;
         for (int gi = 0; gi < rc.groups.Length; gi++)
             for (int n = 0; n < _rockCells.Count; n++)
-                PlanCell(ctx, rc.groups[gi], _rockCells[n], bw, _rockPlan, ref clusters);
-
-        // Decide every boulder and block now, in or out of this plot: a pure function of the rock, so all nine
-        // plots that see it agree, and a rejected rock grows no moss and keeps no plant out.
-        for (int i = 0; i < _rockPlan.Count; i++)
-        {
-            RockPlacement rp = _rockPlan[i];
-            if (!rp.Big) continue;
-            rp.resolved = true;
-            rp.placed = TryPlaceRock(ctx, rc, rp, globe, bw, out rp.placedSpecies, out Instance inst);
-            rp.placedTrs = inst.trs; rp.placedPos = inst.pos; rp.placedVariant = inst.variant;
-            _rockPlan[i] = rp;
-        }
+            {
+                CellRockPlan cp = cache != null ? cache.GetOrPlan(ctx, gi, _rockCells[n], bw) : PlanCellResolved(ctx, gi, _rockCells[n], bw);
+                RockPlacement[] rocks = cp.rocks;
+                for (int i = 0; i < rocks.Length; i++)
+                {
+                    RockPlacement rp = rocks[i];
+                    if (rp.cluster >= 0) rp.cluster += offset;
+                    _rockPlan.Add(rp);
+                }
+                offset += cp.clusterCount;
+            }
         return _rockPlan;
     }
 

@@ -36,7 +36,7 @@ public class Biome : ScriptableObject
     public float bias = 0f;
 
     // Must match SandTerrain.shader's style dispatch (0=Sand,1=Canyon,2=Alien,3=Frost,4=Dolomite,5=Mountain,6=DesertMountain).
-    public enum SurfaceStyle { Sand, Canyon, Alien, Frost, Dolomite, Mountain, DesertMountain }
+    public enum SurfaceStyle { Sand, Canyon, Alien, Frost, Dolomite, Mountain, DesertMountain, PebbleCanyon, Sulfur }
 
     [Header("Surface material")]
     [Tooltip("Which shading module renders this biome's surface. Independent of this biome's position in the BiomeWorld list.")]

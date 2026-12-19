@@ -10,6 +10,12 @@
 //   dry corner of a quad that has a wet corner: height clamped to [lowest wet corner - _Sink, lowest wet corner], so the
 //            quad's dry half never skirts down to a low floor nor climbs a bank (the shader's coverage fade ends the plate).
 //   gradient = central difference over the 2 x 2 block (cells without a surface take the corner height): the normal.
+// A full cell-layer (water up to its ceiling, within _FullTol: a pressurised layer, e.g. under a ledge below a lake's
+// surface) has no free surface: it draws no quad and is no wet cell for its neighbours' corners, which otherwise
+// averaged in its ceiling and were clamped to it (the lake dipped to the ledge's underside: "streams on the overhang
+// below the water", 2026-12-19). Nor is a neighbour whose ceiling is more than _RoofTol under the reference surface
+// (its water lies under rock that our surface passes over), nor one whose surface is more than _RoofTol over this
+// cell-layer's own ceiling (a pocket under a ledge does not climb to the lake beside it): they are separate sheets.
 // Index: corner k (k = sx + 2 sz, 1 = the +x / +z side) of local cell-layer q is q * 4 + k.
 #pragma kernel CSCorners
 
@@ -31,7 +37,7 @@ StructuredBuffer<float> _Depth;
 StructuredBuffer<float2> _Vel;
 RWStructuredBuffer<Corner> _Corners;
 uint _N, _L, _I0, _J0, _W;
-float _Cell, _WetDepth, _Sink, _FallDrop;
+float _Cell, _WetDepth, _Sink, _FallDrop, _FullTol, _RoofTol;
 
 static const int2 WC_OFF[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
 
@@ -47,7 +53,9 @@ uint WCNb(uint idx, uint dir)
 }
 
 float WCDepth(uint idx) { return clamp(_Depth[idx], 0.0, max(_Ceil[idx] - _Floor[idx], 0.0)); }
-bool WCWet(uint idx) { return idx != WF_NONE && (_Flags[idx] & 1u) != 0 && WCDepth(idx) > _WetDepth; }
+bool WCFull(uint idx) { return _Depth[idx] >= _Ceil[idx] - _Floor[idx] - _FullTol; }
+// Wet with a free surface (not full): the cells a sheet is drawn over.
+bool WCWet(uint idx) { return idx != WF_NONE && (_Flags[idx] & 1u) != 0 && WCDepth(idx) > _WetDepth && !WCFull(idx); }
 uint WCPack(float2 v) { return f32tof16(v.x) | (f32tof16(v.y) << 16); }
 
 [numthreads(64, 1, 1)]
@@ -65,7 +73,7 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
         return;
     }
     uint a = (j * _N + i) * _L + l;
-    if ((_Flags[a] & 1u) == 0)
+    if ((_Flags[a] & 1u) == 0 || (WCDepth(a) > _WetDepth && WCFull(a)))
     {
         [unroll] for (uint k1 = 0; k1 < 4; k1++) _Corners[q * 4 + k1] = none;
         return;
@@ -105,7 +113,7 @@ void CSCorners(uint3 tid : SV_DispatchThreadID)
             if (!WCWet(id)) continue;
             float d = WCDepth(id);
             float s = _Floor[id] + d;
-            if (abs(s - ref) > _FallDrop) continue;
+            if (abs(s - ref) > _FallDrop || _Ceil[id] < ref - _RoofTol || s > _Ceil[a] + _RoofTol) continue;
             use[m] = true; surf[m] = s;
             sumH += s; sumD += d; sumV += _Vel[id]; n += 1.0;
             ceilMin = min(ceilMin, _Ceil[id]);

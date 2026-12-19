@@ -39,6 +39,8 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
     [Tooltip("Water seconds fast-forwarded once the window is built (0: none).")]
     public float warmUpSeconds;
     public float hudY = 80f;
+    [Tooltip("Start lakes are filled one after another within this many ms per frame (at least one lake per frame).")]
+    public float lakeFillBudgetMs = 4f;
 
     WaterField _field;
     Material _surf, _curtain;
@@ -100,7 +102,7 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
     void LateUpdate()
     {
         if (Field == null) return;
-        FillQueued();
+        FillQueuedStep(lakeFillBudgetMs);
         TrackSim();
         if (labControls) Controls();
         if (drawTiles) Draw();
@@ -113,18 +115,57 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
     public void QueueLake(Vector3 seed, float level, float maxRadius = float.PositiveInfinity) { _fills.Add((seed, level, maxRadius)); }
     public void ClearQueuedLakes() { _fills.Clear(); }
 
-    void FillQueued()
+    // Fills queued lakes in order, always at least one, until budgetMs has passed; true once the queue is empty (the
+    // summary line is logged then). Nothing happens before the window is Ready.
+    int _fillN, _fillCapped;
+    double _fillTotal;
+    readonly System.Text.StringBuilder _fillLog = new System.Text.StringBuilder();
+    internal bool FillQueuedStep(float budgetMs)
+    {
+        var f = _field != null ? _field : Field;
+        if (_fills.Count == 0) return true;
+        if (f == null || !f.Ready) return false;
+        if (_fillTotalCount == 0) { _fillTotalCount = _fills.Count; _fillN = _fillCapped = 0; _fillTotal = 0; _fillLog.Clear(); _filled.Clear(); }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        do
+        {
+            var (seed, level, radius) = _fills[0];
+            _fills.RemoveAt(0);
+            double a = f.FillBasin(seed, level, radius);   // islands and rock seeds are handled by FillBasin's own 5 x 5 search
+            var rep = f.LastFill;
+            if (a > 0) { _fillTotal += a; _fillN++; }
+            if (!rep.holds) _fillCapped++;
+            if (rep.startCell >= 0) _filled.Add(rep);
+            _fillLog.Append($"\n  seed {seed} r {radius:F0}: requested {rep.requested:F2}, " + (rep.holds ? "holds" : $"leaks at {rep.escape:F2}, capped at {rep.used:F2} (spill at {rep.spillAt})") +
+                            $", {a:F0} m3");
+        } while (_fills.Count > 0 && sw.Elapsed.TotalMilliseconds < budgetMs);
+        if (_fills.Count > 0) return false;
+        Debug.Log($"[WaterField] start lakes: {_fillN} of {_fillTotalCount} filled, {_fillCapped} capped under their design level, {_fillTotal:F0} m3{_fillLog}");
+        _fillTotalCount = 0;
+        return true;
+    }
+    int _fillTotalCount;
+
+    // The warm-up waits for the start lakes: it may start once the queue is empty.
+    internal bool WarmupMayStart() => _fills.Count == 0;
+
+    // The start lakes' fill reports, for the settled-level log after the warm-up (LogSettledLakes).
+    readonly List<WaterField.FillReport> _filled = new List<WaterField.FillReport>();
+
+    // Per start lake: the requested and filled levels against the surface at its start cell now (a sync readback).
+    public void LogSettledLakes()
     {
         var f = _field;
-        if (_fills.Count == 0 || !f.Ready) return;
-        double total = 0; int n = 0;
-        foreach (var (seed, level, radius) in _fills)
+        if (f == null || f.Sim == null || _filled.Count == 0) return;
+        var d = f.Sim.ReadDepthNow();
+        var sb = new System.Text.StringBuilder();
+        foreach (var rep in _filled)
         {
-            double a = f.FillBasin(seed, level, radius);   // islands and rock seeds are handled by FillBasin's own 5 x 5 search
-            if (a > 0) { total += a; n++; }
+            if (rep.startCell < 0 || rep.startCell >= d.Length) continue;
+            float s = f.Sim.SurfaceOf(rep.startCell, d[rep.startCell]);
+            sb.Append($"\n  start {rep.start}: requested {rep.requested:F2}, filled {rep.used:F2}, now {s:F2} ({s - rep.requested:+0.00;-0.00} m)");
         }
-        Debug.Log($"[WaterField] start lakes: {n} of {_fills.Count} filled, {total:F0} m3");
-        _fills.Clear();
+        Debug.Log($"[WaterField] start lakes after {f.SimTime:F0} s of water time:{sb}");
     }
 
     void Controls()
@@ -134,10 +175,10 @@ public sealed class WaterFieldDebugRenderer : MonoBehaviour
         if (Input.GetKeyDown(rainKey)) SetRain(!_raining);
         if (Input.GetKeyDown(springKey)) SpringWhereYouLook();
         if (Input.GetKeyDown(tilesKey)) SetTiles(!drawTiles);
-        if (warmUpSeconds > 0f && !_warmed && f.Ready && _bound == f.Sim)
+        if (warmUpSeconds > 0f && !_warmed && f.Ready && _bound == f.Sim && WarmupMayStart())
         {
             if (!_warming) { _warming = true; _warmStart = f.SimTime; f.FastForward = true; }
-            else if (f.SimTime - _warmStart >= warmUpSeconds) { _warmed = true; _warming = false; f.FastForward = false; }
+            else if (f.SimTime - _warmStart >= warmUpSeconds) { _warmed = true; _warming = false; f.FastForward = false; LogSettledLakes(); }
         }
     }
     double _warmStart;

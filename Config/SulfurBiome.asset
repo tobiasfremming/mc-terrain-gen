@@ -1,0 +1,31 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: b3fbd777630b4533bc0bdbd0291ce18b, type: 3}
+  m_Name: SulfurBiome
+  m_EditorClassIdentifier: 
+  displayName: Sulfur
+  terrain: {fileID: 11400000, guid: ee5bc754d38353daac7e82eff2e88508, type: 2}
+  bias: 0.2
+  surfaceStyle: 8
+  hardness: 1
+  blendSharpness: 1
+  colorFlat: {r: 0.86, g: 0.76, b: 0.25, a: 1}
+  colorSteep: {r: 0.88, g: 0.85, b: 0.7, a: 1}
+  albedo: {fileID: 0}
+  normalMap: {fileID: 0}
+  layers:
+    rock: 0
+    scree: 3
+    ground: 4
+  climate:
+    temperature: 35
+    humidity: 0.1

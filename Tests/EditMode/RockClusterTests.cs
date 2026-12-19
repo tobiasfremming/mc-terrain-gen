@@ -472,6 +472,102 @@ namespace TerrainGen.Tests
             "-2 -6 3 0 -45.3667 0.2098 -135.0794 0.1445 -0.0386 0.1390",
         };
 
+        // ---- rock plan cache (perf quick wins, task 2) ----------------------------------------------------
+
+        static void AssertSamePlans(List<List<PlantScatter.RockPlacement>> want, List<List<PlantScatter.RockPlacement>> got)
+        {
+            Assert.AreEqual(want.Count, got.Count, "plots");
+            for (int p = 0; p < want.Count; p++)
+            {
+                Assert.AreEqual(want[p].Count, got[p].Count, $"plot {p} rocks");
+                for (int i = 0; i < want[p].Count; i++)
+                {
+                    var a = want[p][i]; var b = got[p][i]; string at = $"plot {p} rock {i}";
+                    Assert.AreEqual(a.biome, b.biome, at); Assert.AreEqual(a.sizeClass, b.sizeClass, at);
+                    Assert.AreEqual(a.anchor, b.anchor, at); Assert.AreEqual(a.scale, b.scale, at); Assert.AreEqual(a.yaw, b.yaw, at);
+                    Assert.AreEqual(a.leanA, b.leanA, at); Assert.AreEqual(a.leanB, b.leanB, at); Assert.AreEqual(a.accept, b.accept, at);
+                    Assert.AreEqual(a.variantDraw, b.variantDraw, at); Assert.AreEqual(a.id, b.id, at); Assert.AreEqual(a.loner, b.loner, at);
+                    Assert.AreEqual(a.cluster, b.cluster, at); Assert.AreEqual(a.shade, b.shade, at); Assert.AreEqual(a.resolved, b.resolved, at);
+                    Assert.AreEqual(a.placed, b.placed, at); Assert.AreEqual(a.placedSpecies, b.placedSpecies, at);
+                    Assert.AreEqual(a.placedVariant, b.placedVariant, at); Assert.AreEqual(a.placedTrs, b.placedTrs, at);
+                    Assert.AreEqual(a.placedPos, b.placedPos, at);
+                }
+            }
+        }
+
+        [Test]
+        public void RockPlanCache_PlanIdenticalToUncached()
+        {
+            var s = World(Plane(), Clusters(0.5f), AllClasses());
+            bool was = PlantScatter.RockPlanCacheEnabled;
+            try
+            {
+                PlantScatter.RockPlanCacheEnabled = false;
+                var off = PlantScatter.PlanFlatRockBlockForTest(s.world, s.field, s.field, 0f, 0, 0, 3, 3);
+                PlantScatter.RockPlanCacheEnabled = true;
+                var on = PlantScatter.PlanFlatRockBlockForTest(s.world, s.field, s.field, 0f, 0, 0, 3, 3);
+                AssertSamePlans(off, on);
+            }
+            finally { PlantScatter.RockPlanCacheEnabled = true; }
+        }
+
+        [Test]
+        public void RockPlanCache_PlansEachCellOnce()
+        {
+            var s = World(Plane(), Clusters(0.5f), AllClasses());
+            int groups = PlantScatter.RockGroupCountForTest(s.world, s.field, s.field, 0f);
+            Assert.Greater(groups, 0);
+            try
+            {
+                PlantScatter.RockPlanCacheEnabled = true;
+                PlantScatter.RockCellPlansComputed = 0;
+                PlantScatter.PlanFlatRockBlockForTest(s.world, s.field, s.field, 0f, 0, 0, 3, 3);
+                Assert.AreEqual(25 * groups, PlantScatter.RockCellPlansComputed, "5 x 5 cells");
+                PlantScatter.RockPlanCacheEnabled = false;
+                PlantScatter.RockCellPlansComputed = 0;
+                PlantScatter.PlanFlatRockBlockForTest(s.world, s.field, s.field, 0f, 0, 0, 3, 3);
+                Assert.AreEqual(81 * groups, PlantScatter.RockCellPlansComputed, "9 x 9 without the cache");
+            }
+            finally { PlantScatter.RockPlanCacheEnabled = true; }
+        }
+
+        [Test]
+        public void RockPlanCache_NewContext_Replans()
+        {
+            var s = World(Plane(), Clusters(0.5f), AllClasses());
+            int groups = PlantScatter.RockGroupCountForTest(s.world, s.field, s.field, 0f);
+            PlantScatter.RockPlanCacheEnabled = true;
+            PlantScatter.RockCellPlansComputed = 0;
+            var a = PlantScatter.PlanFlatRockBlockForTest(s.world, s.field, s.field, 0f, 0, 0, 1, 1);
+            var b = PlantScatter.PlanFlatRockBlockForTest(s.world, s.field, s.field, 0f, 0, 0, 1, 1);
+            Assert.AreEqual(2 * 9 * groups, PlantScatter.RockCellPlansComputed);
+            AssertSamePlans(a, b);
+        }
+
+        [Test, Category("Perf"), Explicit("records timings only")]
+        public void RockPlanCache_Timing()
+        {
+            var s = World(Plane(), Clusters(0.5f), AllClasses());
+            try
+            {
+                foreach (bool on in new[] { false, true })
+                {
+                    PlantScatter.RockPlanCacheEnabled = on;
+                    PlantScatter.PlanFlatRockBlockForTest(s.world, s.field, s.field, 0f, 0, 0, 5, 5);   // warm-up
+                    double total = 0; int planned = 0;
+                    for (int run = 0; run < 3; run++)
+                    {
+                        PlantScatter.RockCellPlansComputed = 0;
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        PlantScatter.PlanFlatRockBlockForTest(s.world, s.field, s.field, 0f, 0, 0, 5, 5);
+                        total += sw.Elapsed.TotalMilliseconds; planned = PlantScatter.RockCellPlansComputed;
+                    }
+                    Debug.Log($"RockPlanCache_Timing cache={(on ? "on" : "off")}: {total / 3:F2} ms per 25 plots, {planned} cell plans");
+                }
+            }
+            finally { PlantScatter.RockPlanCacheEnabled = true; }
+        }
+
         [Test]
         public void Defaults_NonRockPlacementBitIdentical()
         {

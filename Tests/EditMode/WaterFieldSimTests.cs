@@ -224,6 +224,74 @@ namespace TerrainGen.Tests
         }
 
         // Records numbers only (no assertion on speed): GPU ms per substep with every tile awake, and CPU ms to build one tile.
+        [Test, Category("GPU")]
+        public void ClearAll_ZeroesEveryBuffer()
+        {
+            var g = Grid(Field<TiltedPlaneField>(), 64, -10f, 6f);
+            var s = Sim(g);
+            s.AddSource(g.Index(32, 32, 0), 0.5f);
+            s.RainAt = p => 1e-4f;
+            s.StepAllNow(100);
+            Assert.Greater(Max(s.ReadDepthNow()), 0f, "set-up: there is water");
+            s.ClearAll();
+            Assert.AreEqual(0f, Max(s.ReadDepthNow()));
+            foreach (var v in s.ReadFluxNow()) Assert.AreEqual(0f, Mathf.Abs(v.x) + Mathf.Abs(v.y) + Mathf.Abs(v.z) + Mathf.Abs(v.w));
+            foreach (var v in s.ReadVelocityNow()) Assert.AreEqual(0f, Mathf.Abs(v.x) + Mathf.Abs(v.y));
+            Assert.AreEqual(0, MaskedCells(s.FallMask));
+            Assert.AreEqual(0.0, s.DrainedNow()); Assert.AreEqual(0.0, s.LostNow());
+            var fl = new float[s.Count]; s.FloorBuffer.GetData(fl); Assert.AreEqual(0f, Max(fl));
+            var fg = new uint[s.Count]; s.FlagsBuffer.GetData(fg);
+            foreach (uint u in fg) Assert.AreEqual(0u, u);
+        }
+
+        [Test, Category("GPU")]
+        public void Constructor_NoUpload_GridBuffersZero()
+        {
+            var g = Grid(Field<TiltedPlaneField>(), 64, -10f, 6f);
+            Assert.AreNotEqual(0, g.Flags[0] | g.Flags[g.Flags.Length / 2], "set-up: the grid has flags");
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kSimPath);
+            var s = new WaterFieldSim(cs, g, uploadGrid: false);
+            _sims.Add(s);
+            var fg = new uint[s.Count]; s.FlagsBuffer.GetData(fg);
+            foreach (uint u in fg) Assert.AreEqual(0u, u);
+            var fl = new float[s.Count]; s.FloorBuffer.GetData(fl);
+            Assert.AreEqual(0f, Max(fl)); Assert.AreEqual(0f, Min(fl));
+        }
+
+        [Test, Category("GPU")]
+        public void Rain_TurnedOff_StopsRain()
+        {
+            var g = Grid(Field<TiltedPlaneField>(), 64, -10f, 6f);
+            var s = Sim(g);
+            s.RainAt = p => 1e-4f;
+            s.StepAllNow(50);
+            Assert.Greater(s.Sourced, 0.0, "set-up: rain fell");
+            s.RainAt = null;
+            s.StepAllNow(50);   // the refresh at the start of this call turns the rain off
+            double before = s.Sourced;
+            s.StepAllNow(50);
+            Assert.AreEqual(before, s.Sourced, 1e-9);
+        }
+
+        static float Max(float[] a) { float m = float.NegativeInfinity; foreach (float v in a) m = Mathf.Max(m, v); return m; }
+        static float Min(float[] a) { float m = float.PositiveInfinity; foreach (float v in a) m = Mathf.Min(m, v); return m; }
+
+        [Test, Category("Perf"), Explicit("records timings only")]
+        public void Perf_SimConstruct_Ms()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            var cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(kSimPath);
+            for (int run = 0; run < 4; run++)
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var s = new WaterFieldSim(cs, new WaterGrid(Vector3.zero, 512, 1f, 10f));
+                s.ReadTileActivityNow();
+                double ms = sw.Elapsed.TotalMilliseconds;
+                s.Dispose();
+                Debug.Log($"[WaterFieldSimTests] perf: sim construct 512^2: {ms:F1} ms ({(run == 0 ? "warm-up" : "timed")})");
+            }
+        }
+
         [Test, Category("Perf"), Explicit("records timings only")]
         public void Perf_StepTime_And_TileBuild()
         {
@@ -482,6 +550,66 @@ namespace TerrainGen.Tests
             float after = s2.ReadDepthNow()[centre];
             Debug.Log($"[WaterFieldSimTests] thin: pond depth 0.95 -> {after:F5} m after 1 h");
             Assert.Less(0.95f - after, 0.01f);
+        }
+
+        // ------------------------------------------------------------------ rect depth reads and writes (perf Task 4)
+
+        [Test, Category("GPU")]
+        public void ReadDepthRect_MatchesFullRead()
+        {
+            var f = Field<PlaneField>(); f.height = 0f;
+            var g = Grid(f, 64, -5f, 10f);
+            var s = Sim(g);
+            var d = new float[s.Count];
+            for (int k = 0; k < d.Length; k++) d[k] = k * 1e-4f;
+            s.SetDepth(d);
+            var r = new RectInt(5, 7, 19, 11);
+            var full = s.ReadDepthNow();
+            var rect = s.ReadDepthRect(r);
+            Assert.AreEqual(r.width * r.height * L, rect.Length);
+            int bad = 0;
+            for (int j = r.y; j < r.yMax; j++)
+                for (int i = r.x; i < r.xMax; i++)
+                    for (int l = 0; l < L; l++)
+                        if (rect[((j - r.y) * r.width + (i - r.x)) * L + l] != full[g.Index(i, j, l)]) bad++;
+            Assert.AreEqual(0, bad);
+        }
+
+        [Test, Category("GPU")]
+        public void UploadDepthRect_MatchesUploadDepth()
+        {
+            var f = Field<PlaneField>(); f.height = 0f;
+            var g = Grid(f, 64, -5f, 10f);
+            var a = Sim(g); var b = Sim(g);
+            a.Evaporation = b.Evaporation = 0f; a.ThinLoss = b.ThinLoss = 0f;
+            var d0 = new float[a.Count];
+            for (int j = 0; j < g.N; j++)
+                for (int i = 0; i < g.N; i++) { int idx = g.Index(i, j, 0); if ((g.Flags[idx] & WaterColumns.FlagValid) != 0) d0[idx] = 0.3f + 0.001f * i; }
+            a.SetDepth(d0); b.SetDepth(d0);
+            a.StepAllNow(20); b.StepAllNow(20);
+            var r = new RectInt(5, 7, 19, 11);
+            var full = a.ReadDepthNow();
+            var rect = new float[r.width * r.height * L];
+            for (int j = r.y; j < r.yMax; j++)
+                for (int i = r.x; i < r.xMax; i++)
+                    for (int l = 0; l < L; l++)
+                    {
+                        float v = 0.05f * (1 + (i + j + l) % 7);
+                        full[g.Index(i, j, l)] = v; rect[((j - r.y) * r.width + (i - r.x)) * L + l] = v;
+                    }
+            a.UploadDepth(full, r.x, r.y, r.xMax - 1, r.yMax - 1);
+            b.UploadDepthRect(rect, r);
+            var da = a.ReadDepthNow(); var db = b.ReadDepthNow();
+            var va = a.ReadVelocityNow(); var vb = b.ReadVelocityNow();
+            var fa = a.ReadFluxNow(); var fb = b.ReadFluxNow();
+            int bad = 0;
+            for (int k = 0; k < da.Length; k++) if (da[k] != db[k] || va[k] != vb[k] || fa[k] != fb[k]) bad++;
+            Assert.AreEqual(0, bad);
+            // the previous-depth snapshot must match too: one more step from each gives the same state
+            a.StepAllNow(5); b.StepAllNow(5);
+            var ea = a.ReadDepthNow(); var eb = b.ReadDepthNow(); int bad2 = 0;
+            for (int k = 0; k < ea.Length; k++) if (ea[k] != eb[k]) bad2++;
+            Assert.AreEqual(0, bad2);
         }
     }
 }

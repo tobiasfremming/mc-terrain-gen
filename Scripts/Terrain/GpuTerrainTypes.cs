@@ -21,6 +21,8 @@ public enum GpuFieldType
     Grove = 4,
     Dolomite = 5,
     Eroded = 6,
+    PebbleCanyon = 7,   // PebbleCanyonField (Shane's Desert Canyon), DensityPebbleCanyon.hlsl
+    Sulfur = 8,         // SulfurField (ground + XT95 rock formations), SulfurCommon.hlsl
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -256,7 +258,40 @@ public struct LeafGpuParams
     public FrostGpuParams frost;
     public GroveGpuParams grove;       // order is positional: LeafParams in HLSL must match
     public DolomiteGpuParams dolomite;
-    public ErodedGpuParams eroded;     // appended LAST
+    public ErodedGpuParams eroded;
+    public PebbleCanyonGpuParams pebbleCanyon;
+    public SulfurGpuParams sulfur;               // appended LAST
+}
+
+// Mirrors SulfurParams in Shaders/Compute/SulfurCommon.hlsl. Built by
+// SulfurField.Params (scales already inverted, so CPU and GPU multiply by
+// the same floats).
+[StructLayout(LayoutKind.Sequential)]
+public struct SulfurGpuParams
+{
+    public uint seed;
+    public float baseHeight;
+    public float hillAmp, invHillScale, bumpAmp, invBumpScale;
+    public float plateauHeight, invPlateauScale, plateauThreshold, plateauEdge;
+    public float invRegionScale, invRegionDetailScale, regionThreshold, regionBand;
+    public float rockLift, noiseFreq, dispAmp, minFwU;
+    public float clusterCell, invClusterCell, clusterChance, clusterRMin, clusterRMax, clusterLift;
+    public float smallFreq, smallAmp, minFwS;
+    public float octaveGain;   // XT95 mgn falloff per octave (the remix: 0.35)
+}
+
+// Mirrors PebbleCanyonParams in Shaders/Compute/DensityPebbleCanyon.hlsl. The
+// pebble texture's mip chain is a separate buffer (_PebbleCanyonTex, bound by
+// TerrainGpuSampler from PebbleCanyonField.MipData).
+[StructLayout(LayoutKind.Sequential)]
+public struct PebbleCanyonGpuParams
+{
+    public uint seed;
+    public float scale, canyonSpacing;
+    public float pebbleLodBias, pebbleAmp, pebbleTunnel;
+    public float hillAmp, wallDetail;
+    public float tunnelRadius, squashX, squashY, tunnelBlend, tunnelReinforce;
+    public float pathAmpA, pathFreqA, pathAmpB, pathFreqB, pathDrift, pathDriftFreq;
 }
 
 // Mirrors GroveParams in Shaders/Compute/DensityGrove.hlsl.
@@ -409,6 +444,10 @@ public struct CaveGpuParams
     public float warpGain;      // octave gain of the cave warp (CaveSettings.warpPersistence)
     // Task 6: speleothems
     public float speleoCell, speleoDensity, pStalagmite, pBoulder;
+    // 2026-12-18: rock blocks in the wall detail (CaveNetwork.RockBlocks)
+    public float rockBlocks, rockCell, rockInv, rockBevel;
+    public int rockN;           // rock cells per lattice cell (rockCell = cellSize / rockN)
+    public uint rockSeed;
 }
 
 // One noise channel of a neighbourhood key's frame (CaveNetwork.KeyFrame):

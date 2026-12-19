@@ -37,6 +37,7 @@
 #pragma kernel CSTriangles
 #pragma kernel CSTransition
 #pragma kernel CSCopyOut
+#pragma kernel CSFloaters
 
 // vertex colour R = erosion ridge (terrain material stack Task 8): the
 // density headers carry it through per-thread statics, here only
@@ -436,6 +437,77 @@ void CSPatch(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
     // full-res sample (2a, 2b). The patch is a copy, not extra sampling.
     _Density[MC_GridIdx(desc.densityBase, r.x, r.y, r.z)] =
         _Density[MC_FaceBase(desc, face) + MC_FaceIdx(face, 2 * a, 2 * b)];
+}
+
+// ---------------------------------------------------------------- floaters --
+//
+// Removes floating pieces: rock that touches nothing outside this chunk.
+// One thread group per chunk, after CSPatch (the grid is final) and before
+// CSVertices. "Attached" grows from every solid point on or next to the
+// chunk's faces (lattice -1..1 and cells-1..cells+1: everything a neighbour
+// reads, its halo normals included) through solid neighbours (26-connected, so
+// anything marching cubes could join stays) until nothing changes. A solid
+// point it never reaches is a piece wholly inside the chunk, and is set to air.
+// The faces are never written, so seams and LOD transitions are untouched; a
+// piece crossing a chunk face is kept (it may continue next door). If the
+// growth has not settled after the cap, nothing is removed. CPU twin:
+// ChunkMesher.RemoveFloaters.
+#define MC_FL_MAXH 35u                     // halo stride for cells <= 32
+#define MC_FL_WORDS 1341u                  // ceil(35^3 / 32)
+groupshared uint gFlSolid[MC_FL_WORDS];
+groupshared uint gFlGround[MC_FL_WORDS];
+groupshared uint gFlChanged;
+
+[numthreads(256, 1, 1)]
+void CSFloaters(uint3 groupId : SV_GroupID, uint gti : SV_GroupIndex)
+{
+    uint chunkIdx = groupId.x;
+    uint h = MC_HaloStride();
+    if (chunkIdx >= _ChunkCount || h > MC_FL_MAXH) return;   // group-uniform
+    uint n = h * h * h, words = (n + 31u) >> 5;
+    MeshChunkDesc desc = _Desc[chunkIdx];
+    for (uint w = gti; w < words; w += 256u) { gFlSolid[w] = 0u; gFlGround[w] = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = gti; i < n; i += 256u)
+    {
+        if (_Density[desc.densityBase + i] - desc.isoLevel <= 0.0) continue;
+        uint x = i % h, y = (i / h) % h, z = i / (h * h);
+        uint bit = 1u << (i & 31u);
+        InterlockedOr(gFlSolid[i >> 5], bit);
+        if (x <= 2u || y <= 2u || z <= 2u || x >= h - 3u || y >= h - 3u || z >= h - 3u) InterlockedOr(gFlGround[i >> 5], bit);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint settled = 0u;
+    [loop] for (uint it = 0u; it < 1024u; it++)
+    {
+        if (gti == 0u) gFlChanged = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i2 = gti; i2 < n; i2 += 256u)
+        {
+            uint wI = i2 >> 5, bit = 1u << (i2 & 31u);
+            if ((gFlSolid[wI] & bit) == 0u || (gFlGround[wI] & bit) != 0u) continue;
+            // (not grounded: an interior point, so all 26 neighbours are in the grid)
+            bool g = false;
+            [unroll] for (int dz = -1; dz <= 1; dz++)
+                [unroll] for (int dy = -1; dy <= 1; dy++)
+                    [unroll] for (int dx = -1; dx <= 1; dx++)
+                    {
+                        uint j = (uint)((int)i2 + (dz * (int)h + dy) * (int)h + dx);
+                        if ((gFlGround[j >> 5] & (1u << (j & 31u))) != 0u) g = true;
+                    }
+            if (g) { InterlockedOr(gFlGround[wI], bit); gFlChanged = 1u; }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (gFlChanged == 0u) { settled = 1u; break; }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (settled == 0u) return;
+    for (uint i3 = gti; i3 < n; i3 += 256u)
+    {
+        uint wI = i3 >> 5, bit = 1u << (i3 & 31u);
+        if ((gFlSolid[wI] & bit) != 0u && (gFlGround[wI] & bit) == 0u)
+            _Density[desc.densityBase + i3] = desc.isoLevel - 1e-3;
+    }
 }
 
 // One thread per owned lattice point. Emits at most three vertices (the +X,
