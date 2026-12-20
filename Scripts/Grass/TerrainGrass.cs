@@ -184,8 +184,8 @@ public class TerrainGrass : MonoBehaviour
         {
             var ch = active[i];
             if (ch == null) continue;
-            Mesh mesh = ch.RenderMesh;
-            bool wanted = ch.lodLevel <= settings.maxLevel && mesh != null && mesh.vertexCount > 0 && mesh.subMeshCount > 0 && mesh.GetIndexCount(0) > 0;
+            Bounds b = default;
+            bool wanted = ch.lodLevel <= settings.maxLevel && ch.HasDrawnGeometry(out b);
             if (!wanted)
             {
                 if (_slots.TryGetValue(ch, out var old)) { _sys.Release(old); _slots.Remove(ch); }
@@ -200,14 +200,14 @@ public class TerrainGrass : MonoBehaviour
             slot.lastSeen = _stamp;
             slot.visible = ch.IsVisible;
             slot.level = ch.lodLevel;
-            var b = mesh.bounds;
             b.center += ch.transform.position;
             slot.bounds = b;
-            if (slot.version != ch.MeshVersion && budget > 0)
+            if (slot.version != ch.MeshVersion && budget > 0 && ch.TryGetDrawnGeometry(out var g))
             {
-                _sys.Scatter(slot, mesh, ch.transform.localToWorldMatrix, ch.lodLevel, _biome, planetCenter);
+                _sys.Scatter(slot, g.vertices, g.indices, g.firstIndex, g.indexCount, ch.transform.localToWorldMatrix, ch.lodLevel, _biome, planetCenter);
                 slot.version = ch.MeshVersion;
                 budget--;
+                if (g.callerDisposes) { g.vertices.Dispose(); g.indices.Dispose(); }
             }
         }
 

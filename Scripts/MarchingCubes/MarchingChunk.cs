@@ -408,6 +408,44 @@ public class MarchingChunk : MonoBehaviour
     public Bounds DrawnBounds => _drawnBounds; // local space
     public Vector3 Origin => transform.position;
 
+    // Whether TryGetDrawnGeometry has something to give, and its local bounds.
+    // Makes no buffer handle, so it is fine to ask every frame.
+    public bool HasDrawnGeometry(out Bounds localBounds)
+    {
+        localBounds = default;
+        if (_arena != null)
+        {
+            if (!_drawnRange.IsValid || !_arena.IsValid) return false;
+            localBounds = _drawnBounds;
+            return true;
+        }
+        Mesh m = _mesh;
+        if (m == null || m.vertexCount == 0 || m.subMeshCount == 0 || m.GetIndexCount(0) == 0) return false;
+        localBounds = m.bounds;
+        return true;
+    }
+
+    // What grass scatters from: the buffers of whatever this chunk draws. The
+    // arena's buffers are replaced when it grows, so use them in the same
+    // call and never keep them. A mesh path's buffers are fresh handles the
+    // caller disposes.
+    public bool TryGetDrawnGeometry(out DrawnGeometry g)
+    {
+        g = default;
+        if (!HasDrawnGeometry(out Bounds bounds)) return false;
+        if (_arena != null)
+        {
+            g = new DrawnGeometry(_arena.Vertices, _arena.Indices, _drawnRange.indexStart, _drawnRange.indexCount, bounds, false);
+            return true;
+        }
+        Mesh m = _mesh;
+        var vb = m.GetVertexBuffer(0);
+        var ib = m.GetIndexBuffer();
+        if (vb == null || ib == null) { vb?.Dispose(); ib?.Dispose(); return false; }
+        g = new DrawnGeometry(vb, ib, 0, m.GetIndexCount(0), bounds, true);
+        return true;
+    }
+
     void EnsureMesh()
     {
         if (_mesh == null)
@@ -1371,5 +1409,21 @@ public class MarchingChunk : MonoBehaviour
         Gizmos.color = new Color(1, 0.6f, 0, 0.25f);
         var size = Vector3.Scale((Vector3)cells, new Vector3(cellSize, cellSize, cellSize));
         Gizmos.DrawWireCube(transform.position + size * 0.5f, size);
+    }
+}
+
+// A chunk's drawn geometry as raw buffers (MarchingChunk.TryGetDrawnGeometry).
+// Indices of the arena variant are absolute vertex indices.
+public readonly struct DrawnGeometry
+{
+    public readonly GraphicsBuffer vertices, indices;
+    public readonly uint firstIndex, indexCount;
+    public readonly Bounds localBounds;
+    public readonly bool callerDisposes;
+
+    public DrawnGeometry(GraphicsBuffer vertices, GraphicsBuffer indices, uint firstIndex, uint indexCount, Bounds localBounds, bool callerDisposes)
+    {
+        this.vertices = vertices; this.indices = indices; this.firstIndex = firstIndex;
+        this.indexCount = indexCount; this.localBounds = localBounds; this.callerDisposes = callerDisposes;
     }
 }

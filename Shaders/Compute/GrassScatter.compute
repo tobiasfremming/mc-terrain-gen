@@ -45,6 +45,7 @@ RWStructuredBuffer<uint> _SlotCounts;
 RWStructuredBuffer<uint> _SlotExpected;  // CSMeasure: sum of expected blades per slot, fixed point x64
 
 uint _TriCount;
+uint _IndexBase;       // first index of the drawn range (0 for a Mesh; arena indices are absolute vertex indices)
 uint _SlotIndex;
 uint _SlotBase;        // first blade of this slot in _Blades
 uint _SlotCapacity;
@@ -91,7 +92,7 @@ bool EvaluateTriangle(uint t, out float3 p0, out float3 p1, out float3 p2,
 {
     p0 = p1 = p2 = n0 = n1 = n2 = 0; c0 = c1 = c2 = 0; up = float3(0, 1, 0); expected = 0; packedW = 0; seed = 0;
 
-    uint3 tri = _Indices.Load3(t * 12u);
+    uint3 tri = _Indices.Load3((_IndexBase + 3u * t) * 4u);
     LoadVertex(tri.x, p0, n0, c0);
     LoadVertex(tri.y, p1, n1, c1);
     LoadVertex(tri.z, p2, n2, c2);

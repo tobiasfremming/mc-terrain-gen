@@ -114,7 +114,7 @@ public sealed class GrassSystem : System.IDisposable
     static readonly int
         kVerts = Shader.PropertyToID("_Verts"), kIndices = Shader.PropertyToID("_Indices"),
         kBlades = Shader.PropertyToID("_Blades"), kSlotCounts = Shader.PropertyToID("_SlotCounts"), kSlotExpected = Shader.PropertyToID("_SlotExpected"),
-        kTriCount = Shader.PropertyToID("_TriCount"), kSlotIndex = Shader.PropertyToID("_SlotIndex"),
+        kTriCount = Shader.PropertyToID("_TriCount"), kIndexBase = Shader.PropertyToID("_IndexBase"), kSlotIndex = Shader.PropertyToID("_SlotIndex"),
         kSlotBase = Shader.PropertyToID("_SlotBase"), kSlotCapacity = Shader.PropertyToID("_SlotCapacity"),
         kLocalToWorld = Shader.PropertyToID("_LocalToWorld"), kPlanetCenter = Shader.PropertyToID("_PlanetCenter"),
         kGrassBiome = Shader.PropertyToID("_GrassBiome"), kGrassBase = Shader.PropertyToID("_GrassBase"),
@@ -264,6 +264,27 @@ public sealed class GrassSystem : System.IDisposable
         var vb = mesh.GetVertexBuffer(0);
         var ib = mesh.GetIndexBuffer();
         if (vb == null || ib == null) { vb?.Dispose(); ib?.Dispose(); return; }
+        Scatter(slot, vb, ib, 0, (uint)(triCount * 3), localToWorld, level, biome, planetCenter);
+        vb.Dispose();
+        ib.Dispose();
+    }
+
+    // Scatter from raw buffers: a chunk Mesh's, or a range of the shared
+    // terrain arena (indices are absolute vertex indices there). Callers must
+    // not keep the buffers: an arena that grows replaces them.
+    public void Scatter(Slot slot, GraphicsBuffer vb, GraphicsBuffer ib, uint firstIndex, uint indexCount,
+                        Matrix4x4 localToWorld, int level, in BiomeParams biome, Vector4 planetCenter)
+    {
+        if (slot == null) return;
+        int triCount = (int)(indexCount / 3);
+        if (triCount == 0 || vb == null || ib == null)
+        {
+            _cs.SetInt(kSlotIndex, slot.index);
+            _cs.SetBuffer(_kClearSlot, kSlotCounts, _slotCounts);
+            _cs.SetBuffer(_kClearSlot, kSlotExpected, _slotExpected);
+            _cs.Dispatch(_kClearSlot, 1, 1, 1);
+            return;
+        }
 
         float levelScale = level < _settings.levelDensity.Length ? _settings.levelDensity[level] : _settings.levelDensity[^1];
 
@@ -281,6 +302,7 @@ public sealed class GrassSystem : System.IDisposable
         _cs.SetBuffer(_kScatter, kSlotCounts, _slotCounts);
         _cs.SetBuffer(_kScatter, kSlotExpected, _slotExpected);
         _cs.SetInt(kTriCount, triCount);
+        _cs.SetInt(kIndexBase, (int)firstIndex);
         _cs.SetInt(kSlotBase, slot.bladeBase);
         _cs.SetInt(kSlotCapacity, _capacity);
         _cs.SetMatrix(kLocalToWorld, localToWorld);
@@ -297,9 +319,6 @@ public sealed class GrassSystem : System.IDisposable
         int groups = (triCount + 63) / 64;
         _cs.Dispatch(_kMeasure, groups, 1, 1);   // pass 1: total demand
         _cs.Dispatch(_kScatter, groups, 1, 1);   // pass 2: place, thinned to fit the slot
-
-        vb.Dispose();
-        ib.Dispose();
     }
 
     // Cull and draw every slot in `slots` that is visible and inside the
@@ -415,6 +434,17 @@ public sealed class GrassSystem : System.IDisposable
             var data = req.GetData<uint>();
             for (int l = 0; l < LodCount && l * 5 + 1 < data.Length; l++) VisibleCounts[l] = (int)data[l * 5 + 1];
         });
+    }
+
+    // Test hook: a slot's blade count and its blade words (synchronous readback).
+    public uint ReadSlotForTest(Slot slot, out uint[] bladeWords)
+    {
+        var count = new uint[_maxSlots];
+        _slotCounts.GetData(count);
+        uint n = System.Math.Min(count[slot.index], (uint)_capacity);
+        bladeWords = new uint[n * (BladeStride / 4)];
+        if (n > 0) _blades.GetData(bladeWords, 0, slot.bladeBase * (BladeStride / 4), bladeWords.Length);
+        return n;
     }
 
     public void Dispose()
