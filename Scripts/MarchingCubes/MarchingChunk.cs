@@ -82,6 +82,14 @@ public class MarchingChunk : MonoBehaviour
         SyncDrawRecord();
     }
 
+    /// <summary>Edit mode never calls OnEnable/OnDisable on this component, so the
+    /// EditMode tests drive the draw half of them here.</summary>
+    internal void SetDrawEnabledForTest(bool on)
+    {
+        _drawEnabled = on;
+        SyncDrawRecord();
+    }
+
     void OnDisable()
     {
         Active.Remove(this);
@@ -207,8 +215,8 @@ public class MarchingChunk : MonoBehaviour
     }
 
     // The record's bucket key (TerrainDrawList.Record.shippedMask). Kept on
-    // the chunk, so a record removed while hidden comes back with it. 0 in
-    // this plan; per-chunk biome materials Task 7 sets it at the commit site.
+    // the chunk, so a record removed while hidden comes back with it. 0
+    // is the union material; MCChunkManager.ApplyTerrainMaterial sets it.
     internal uint DrawShippedMask
     {
         get => _drawShippedMask;

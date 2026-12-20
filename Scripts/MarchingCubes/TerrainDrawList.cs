@@ -17,9 +17,9 @@ using UnityEngine.Rendering;
 // Per camera (MCChunkManager hooks RenderPipelineManager.beginCameraRendering):
 //   cull the records against the frustum, plus the frustum swept toward the
 //   sun (FloraShadowVolume) so off-screen shadow casters still cast;
-//   bucket the survivors by shippedMask (one material per bucket; this plan
-//   has one bucket, per-chunk biome materials Task 7 adds more), with each
-//   bucket's commands contiguous;
+//   bucket the survivors by shippedMask (one material per bucket: the union,
+//   or the chunk's own styles with per-chunk materials), with each bucket's
+//   commands contiguous;
 //   write one IndirectDrawIndexedArgs and one origin per command into that
 //   camera's own buffers (SetData: an IndirectArguments buffer is never bound
 //   as a UAV on D3D11);
@@ -41,7 +41,7 @@ public sealed class TerrainDrawList : IDisposable
         public Vector3 origin;                // chunk origin (world); positions in the arena are chunk-local
         public int level;                     // clipmap level
         public Bounds worldBounds;
-        public uint shippedMask;              // bucket key (per-chunk biome materials Task 7); 0 here
+        public uint shippedMask;              // bucket key: the chunk's shipped style mask, 0 = the union material
     }
 
     public struct Bucket
@@ -61,8 +61,7 @@ public sealed class TerrainDrawList : IDisposable
     public enum CommandIdMode { Absolute, Relative, PerDraw }
     public static CommandIdMode CommandIds = CommandIdMode.Absolute;
 
-    // The material for a bucket. Default (this plan): MCChunkManager sets
-    // _ => its pulled union material. Null, or a null result: the bucket is skipped.
+    // The material for a bucket (MCChunkManager.PulledMaterialFor). Null, or a null result: the bucket is skipped.
     public Func<uint, Material> MaterialFor;
 
     public struct FrameStats { public int cameras, commands, buckets; public double cullMs; }

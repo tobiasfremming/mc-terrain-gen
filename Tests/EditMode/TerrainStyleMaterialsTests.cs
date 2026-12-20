@@ -140,6 +140,27 @@ namespace TerrainGen.Tests
         }
 
         [Test]
+        public void PulledMaterialFor_ShippedMask_OwnPulledCopy()
+        {
+            var mgr = NewManager(MCChunkManager.StyleMaterialMode.PerChunk, 5, out var union, out _);
+            Assert.AreEqual(0u, mgr.ShippedStyleMaskFor(0x01u, 4), "stale: union");
+            Assert.AreEqual(0u, mgr.ShippedStyleMaskFor(0u, 5), "empty: union");
+            Assert.AreEqual(0u, mgr.ShippedStyleMaskFor(kUnion, 5), "the union itself");
+            Assert.AreEqual(0x01u, mgr.ShippedStyleMaskFor(0x01u, 5));
+
+            var pulledUnion = mgr.PulledMaterialFor(0u);
+            var own = mgr.PulledMaterialFor(0x01u);
+            _made.Add(pulledUnion);
+            _made.Add(own);
+            Assert.AreNotSame(union, pulledUnion);
+            Assert.AreNotSame(pulledUnion, own);
+            Assert.AreSame(own, mgr.PulledMaterialFor(0x01u), "cached");
+            AssertStyleKeywords(own, 0x01u, "pulled Sand chunk");
+            Assert.IsTrue(pulledUnion.IsKeywordEnabled("MC_TERRAIN_PULLED"), "union pulls");
+            Assert.IsTrue(own.IsKeywordEnabled("MC_TERRAIN_PULLED"), "the copy pulls too");
+        }
+
+        [Test]
         public void StyleMaterialFor_Zero_ReturnsUnion()
         {
             var mgr = NewManager(MCChunkManager.StyleMaterialMode.PerChunk, 5, out var union, out var cache);

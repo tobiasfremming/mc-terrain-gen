@@ -164,6 +164,35 @@ namespace TerrainGen.Tests
         }
 
         [Test]
+        public void DrawList_BucketsByMask_ContiguousArgs()
+        {
+            const uint U = 0x3Fu;
+            uint[] masks = { 1, 2, 1, U, 2 };
+            var recs = new List<TerrainDrawList.Record>();
+            for (int i = 0; i < masks.Length; i++) recs.Add(Rec(new Vector3(i, 0, 0), 1, first: (uint)(i * 100), mask: masks[i]));
+            var buckets = new List<TerrainDrawList.Bucket>();
+            var args = new GraphicsBuffer.IndirectDrawIndexedArgs[5];
+            var origins = new Vector4[5];
+            TerrainDrawList.BuildCommands(recs, new List<int> { 0, 1, 2, 3, 4 }, buckets, args, origins);
+
+            Assert.AreEqual(3, buckets.Count);
+            int[] start = { 0, 2, 4 }, count = { 2, 2, 1 };
+            uint[] key = { 1, 2, U };
+            for (int k = 0; k < 3; k++)
+            {
+                Assert.AreEqual(key[k], buckets[k].shippedMask);
+                Assert.AreEqual(start[k], buckets[k].startCommand);
+                Assert.AreEqual(count[k], buckets[k].commandCount);
+            }
+            int[] order = { 0, 2, 1, 4, 3 };
+            for (int c = 0; c < 5; c++)
+            {
+                Assert.AreEqual((uint)(order[c] * 100), args[c].startIndex, $"command {c}");
+                Assert.AreEqual((float)order[c], origins[c].x, $"origin of command {c}");
+            }
+        }
+
+        [Test]
         public void CommandBase_PerMode()
         {
             var b = new TerrainDrawList.Bucket { startCommand = 4, commandCount = 3 };
@@ -242,6 +271,7 @@ namespace TerrainGen.Tests
             c.lodLevel = level;
             c.Arena = arena;
             c.DrawList = list;
+            c.SetDrawEnabledForTest(true); // edit mode calls no OnEnable
             return c;
         }
 
@@ -314,9 +344,9 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0, list.Count);
 
             c.SetVisible(true);
-            c.gameObject.SetActive(false);
+            c.SetDrawEnabledForTest(false); // what OnDisable does
             Assert.AreEqual(0, list.Count, "a disabled chunk draws nothing");
-            c.gameObject.SetActive(true);
+            c.SetDrawEnabledForTest(true);
             Assert.AreEqual(1, list.Count, "re-enabled: back");
 
             c.ReleasePulled();

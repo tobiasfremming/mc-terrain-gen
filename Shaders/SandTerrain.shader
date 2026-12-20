@@ -152,6 +152,8 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            // vertex stage only: the terrain chunks pull their vertex from the shared arena (TerrainVertexFetch.hlsl)
+            #pragma multi_compile_local_vertex _ MC_TERRAIN_PULLED
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
@@ -172,6 +174,7 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma shader_feature_local_fragment _ MC_STYLE_SULFUR
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "TerrainVertexFetch.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "CaveLight.hlsl"
 
@@ -269,13 +272,6 @@ Shader "MarchingCubes/Sand Terrain"
             // the desert still matches the v1 golden apart from the glint size.
             float _MC_GlitterReference;
 
-            struct Attributes
-            {
-                float4 positionOS : POSITION;
-                float3 normalOS   : NORMAL;
-                float4 color      : COLOR;   // A = baked AO. RGB still carry the old biome weights for the grass scatter (transitional, see BIOME_SHADING.md); this shader ignores them.
-            };
-
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
@@ -290,20 +286,23 @@ Shader "MarchingCubes/Sand Terrain"
             #endif
             };
 
-            Varyings Vert(Attributes v)
+            Varyings Vert(MC_TerrainInput i)
             {
                 Varyings o;
-                o.positionWS = TransformObjectToWorld(v.positionOS.xyz);
-                o.positionCS = TransformWorldToHClip(o.positionWS);
-                o.normalWS = TransformObjectToWorldNormal(v.normalOS);
-                o.fogFactor = ComputeFogFactor(o.positionCS.z);
-                o.vcol = (half4)v.color;
+                MC_TerrainVertex t = MC_FetchTerrainVertex(i);
+                precise float3 positionWS = MC_TerrainPositionWS(t);
+                precise float4 pcs = TransformWorldToHClip(positionWS);   // bit-identical in every pass (depth priming)
+                o.positionWS = positionWS;
+                o.positionCS = pcs;
+                o.normalWS = MC_TerrainNormalWS(t);
+                o.fogFactor = ComputeFogFactor(pcs.z);
+                o.vcol = (half4)t.color;
                 // relative to the texture origin, translation difference first so
                 // planet-scale magnitudes cancel before the local offset is added
-                o.uvPos = mul((float3x3)UNITY_MATRIX_M, v.positionOS.xyz) + (UNITY_MATRIX_M._m03_m13_m23 - _TerrainUVOrigin.xyz);
+                o.uvPos = MC_TerrainOffsetWS(t) + (MC_TerrainOrigin() - _TerrainUVOrigin.xyz);
             #if !MC_BIOME_WEIGHTS_PER_PIXEL
                 float vw[MC_MAX_BIOMES]; int vn;
-                MC_BiomeShadeWeights(o.positionWS, vw, vn);
+                MC_BiomeShadeWeights(positionWS, vw, vn);
                 o.bw0 = float4(vw[0], vw[1], vw[2], vw[3]);
                 o.bw1 = float4(vw[4], vw[5], vw[6], vw[7]);
             #endif
@@ -476,6 +475,11 @@ Shader "MarchingCubes/Sand Terrain"
                 // per-layer GGX specular (Task 7): ice, snow, wet ground; zero on
                 // sand. Wet = under or just above a water body.
                 half wet = (half)wetAll;
+            #if !defined(MC_STYLE_SULFUR)
+                // a no-op (a variance is never this large) that FXC cannot see through: without a use out here it
+                // moves nVariance's ddx/ddy into MC_TerrainSpecular's per-pixel branch. Sulfur keeps its program as is.
+                if (nVariance > 1e6) wet = 0.0h;
+            #endif
                 color += MC_TerrainSpecular(nDetail, V, mainLight, surf, wet, nVariance) * lerp(1.0h, occ, 0.35h);
 
                 // sparse sparkle glints near the sun's mirror direction.
@@ -529,31 +533,28 @@ Shader "MarchingCubes/Sand Terrain"
             ColorMask 0
 
             HLSLPROGRAM
+            #pragma target 4.5
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
+            #pragma multi_compile_local_vertex _ MC_TERRAIN_PULLED
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "TerrainVertexFetch.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 
             float3 _LightDirection;
-
-            struct Attributes
-            {
-                float4 positionOS : POSITION;
-                float3 normalOS   : NORMAL;
-            };
 
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
             };
 
-            Varyings ShadowVert(Attributes v)
+            Varyings ShadowVert(MC_TerrainInput i)
             {
                 Varyings o;
-                float3 positionWS = TransformObjectToWorld(v.positionOS.xyz);
-                float3 normalWS = TransformObjectToWorldNormal(v.normalOS);
-                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(positionWS, normalWS, _LightDirection));
+                MC_TerrainVertex t = MC_FetchTerrainVertex(i);
+                precise float3 positionWS = MC_TerrainPositionWS(t);
+                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(positionWS, MC_TerrainNormalWS(t), _LightDirection));
                 #if UNITY_REVERSED_Z
                     positionCS.z = min(positionCS.z, UNITY_NEAR_CLIP_VALUE);
                 #else
@@ -576,18 +577,23 @@ Shader "MarchingCubes/Sand Terrain"
             ColorMask R
 
             HLSLPROGRAM
+            #pragma target 4.5
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
+            #pragma multi_compile_local_vertex _ MC_TERRAIN_PULLED
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "TerrainVertexFetch.hlsl"
 
-            struct Attributes { float4 positionOS : POSITION; };
             struct Varyings { float4 positionCS : SV_POSITION; };
 
-            Varyings DepthVert(Attributes v)
+            Varyings DepthVert(MC_TerrainInput i)
             {
                 Varyings o;
-                o.positionCS = TransformObjectToHClip(v.positionOS.xyz);
+                MC_TerrainVertex t = MC_FetchTerrainVertex(i);
+                precise float3 positionWS = MC_TerrainPositionWS(t);
+                precise float4 pcs = TransformWorldToHClip(positionWS);
+                o.positionCS = pcs;
                 return o;
             }
 
@@ -605,21 +611,26 @@ Shader "MarchingCubes/Sand Terrain"
             ZWrite On
 
             HLSLPROGRAM
+            #pragma target 4.5
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
+            #pragma multi_compile_local_vertex _ MC_TERRAIN_PULLED
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "TerrainVertexFetch.hlsl"
             #include "DepthNormalsOut.hlsl"
 
-            struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; };
             struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; };
 
-            Varyings DepthNormalsVert(Attributes v)
+            Varyings DepthNormalsVert(MC_TerrainInput i)
             {
                 Varyings o;
-                o.positionCS = TransformObjectToHClip(v.positionOS.xyz);
-                o.normalWS = TransformObjectToWorldNormal(v.normalOS);
+                MC_TerrainVertex t = MC_FetchTerrainVertex(i);
+                precise float3 positionWS = MC_TerrainPositionWS(t);
+                precise float4 pcs = TransformWorldToHClip(positionWS);
+                o.positionCS = pcs;
+                o.normalWS = MC_TerrainNormalWS(t);
                 return o;
             }
 

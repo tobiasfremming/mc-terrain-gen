@@ -45,7 +45,7 @@ TG = 'Assets/TerrainGen/'
 # name, path, variants (keyword lists applied to every pass that declares them), sc = expected ShadowCaster clip,
 # psdefs = extra keywords for the Forward pixel shader only (compile weight; the clip and position do not depend on them)
 SHADERS = [
-    dict(name='SandTerrain', path=TG + 'Shaders/SandTerrain.shader', variants=[[]], psdefs=['MC_STYLE_SAND']),
+    dict(name='SandTerrain', path=TG + 'Shaders/SandTerrain.shader', variants=[[], ['MC_TERRAIN_PULLED']], psdefs=['MC_STYLE_SAND']),
     dict(name='CaveCrystal', path=TG + 'Shaders/CaveCrystal.shader', variants=[[]]),
     dict(name='Plant', path=TG + 'Shaders/Plant.shader', variants=[['INSTANCING_ON'], ['PROCEDURAL_INSTANCING_ON']]),
     dict(name='PlantImpostor', path=TG + 'Shaders/PlantImpostor.shader',
@@ -76,6 +76,14 @@ def find_fxc():
     if not cands:
         sys.exit('fxc.exe not found (set FXC)')
     return str(cands[-1])
+
+
+def unity_cgincludes(root):
+    """The Editor's CGIncludes (UnityIndirect.cginc), of the project's own Unity version; env UNITY_CGINCLUDES overrides."""
+    if os.environ.get('UNITY_CGINCLUDES'):
+        return os.environ['UNITY_CGINCLUDES']
+    ver = re.search(r'm_EditorVersion:\s*(\S+)', (Path(root) / 'ProjectSettings' / 'ProjectVersion.txt').read_text())
+    return r'C:\Program Files\Unity\Hub\Editor\%s\Editor\Data\CGIncludes' % ver.group(1)
 
 
 def include_root(root):
@@ -157,13 +165,14 @@ def parse_shader(path):
         prag = re.findall(r'#pragma\s+(.*)', inc + prog)
         vs = next((p.split()[1] for p in prag if p.split()[0] == 'vertex'), None)
         ps = next((p.split()[1] for p in prag if p.split()[0] == 'fragment'), None)
-        kws, dyn, proc = set(), set(), None
+        kws, vkws, dyn, proc = set(), set(), set(), None
         for p in prag:
             t = p.split()
             if t[0].startswith(('multi_compile', 'shader_feature')):
                 if t[0] == 'multi_compile_instancing': kws |= {'INSTANCING_ON', 'PROCEDURAL_INSTANCING_ON'}; continue
                 if t[0] == 'multi_compile_fog': kws |= {'FOG_LINEAR', 'FOG_EXP', 'FOG_EXP2'}; continue
                 kws |= {k for k in t[1:] if k != '_'}
+                if t[0].endswith('_vertex'): vkws |= {k for k in t[1:] if k != '_'}
             elif t[0].startswith('dynamic_branch'):
                 dyn |= {k for k in t[1:] if k != '_'}
             elif t[0] == 'instancing_options':
@@ -172,7 +181,7 @@ def parse_shader(path):
         if 'PROCEDURAL_INSTANCING_ON' in kws and not proc:
             kws.discard('PROCEDURAL_INSTANCING_ON')
         text = '\n'.join(l for l in (inc + '\n' + prog).split('\n') if not l.strip().startswith('#pragma'))
-        passes.append(dict(name=name, lightmode=ptags.get('LightMode', 'SRPDefaultUnlit'), vs=vs, ps=ps, kws=kws,
+        passes.append(dict(name=name, lightmode=ptags.get('LightMode', 'SRPDefaultUnlit'), vs=vs, ps=ps, kws=kws, vkws=vkws,
                            dyn=dyn, proc=proc, cull=cull, ztest=ztest, zwrite=zwrite, text=text))
     return dict(tags=tags, passes=passes)
 
@@ -181,21 +190,21 @@ def defines_for(p, keywords, stage):
     d = ['SHADER_API_D3D11', 'SHADER_TARGET=45', 'UNITY_COMPILER_HLSL', 'UNITY_VERSION=600020',
          'SHADER_STAGE_FRAGMENT' if stage == 'ps' else 'SHADER_STAGE_VERTEX']
     for k in keywords:
-        if k in p['kws']: d.append(k)
+        if k in p['kws'] and not (stage == 'ps' and k in p['vkws']): d.append(k)
     for k in sorted(p['dyn']):   # dynamic_branch: every keyword of the set is a declared uniform bool; constants here
         d += [k + '_KEYWORD_DECLARED', '%s=%d' % (k, 1 if k in keywords else 0)]
     if p['proc']: d.append('UNITY_INSTANCING_PROCEDURAL_FUNC=' + p['proc'])
     return d
 
 
-def compile_stage(fxc, inc, root, shader_path, p, stage, defs, work, tag):
+def compile_stage(fxc, inc, cginc, root, shader_path, p, stage, defs, work, tag):
     entry = p['vs'] if stage == 'vs' else p['ps']
     hdr = ''.join('#define %s %s\n' % tuple((x.split('=', 1) + ['1'])[:2]) for x in defs)
     src = work / (tag + '.hlsl')
     src.write_text(hdr + p['text'], encoding='utf-8')
     asm = work / (tag + '.asm')
     args = [fxc, '/nologo', '/T', stage + '_5_0', '/E', entry, '/O3', '/Gec', '/I', str(inc), '/I', str(root),
-            '/I', str(Path(shader_path).parent), '/Fc', str(asm), '/Fo', str(work / (tag + '.bin')), str(src)]
+            '/I', str(Path(shader_path).parent), '/I', str(cginc), '/Fc', str(asm), '/Fo', str(work / (tag + '.bin')), str(src)]
     t = time.time()
     r = subprocess.run(args, capture_output=True, text=True)
     if r.returncode != 0:
@@ -309,7 +318,7 @@ class Machine:
                     self.layout[cur].setdefault(r, (m.group(1), r - off // 16))
             m = re.match(r'//\s+(\S+)\s+cbuffer\s+NA\s+NA\s+cb(\d+)', l)
             if m: self.cbslot[int(m.group(2))] = m.group(1)
-            m = re.match(r'//\s+(\S+)\s+texture\s+.*?\bt(\d+)\s', l)
+            m = re.match(r'//\s+(\S+)\s+(?:texture|byte|struct)\s+.*?\bt(\d+)\s', l)
             if m: self.tslot[int(m.group(2))] = m.group(1)
             m = re.match(r'//\s+(\S+)\s+sampler\s+.*?\bs(\d+)\s', l)
             if m: self.sslot[int(m.group(2))] = m.group(1)
@@ -530,7 +539,9 @@ class Machine:
                 v = fin(N('dp', *[op('mul', srcs[0][j], srcs[1][j]) for j in range(k)]))
                 self.write(d, lambda i: v, prec); continue
             if base.startswith('ld_structured') or base.startswith('ld_raw'):
-                addr, off, res = srcs[0][0], srcs[1][0], srcs[2]
+                # an opaque input of (resource, address DAG, byte offset); a raw load has no separate offset
+                if base.startswith('ld_raw'): addr, off, res = srcs[0][0], ZERO, srcs[1]
+                else: addr, off, res = srcs[0][0], srcs[1][0], srcs[2]
                 def ldv(i):
                     # by byte address: `ld [off 0].w` and `ld [off 12].x` read the same element
                     r, o = rev(res[i]), rev(off)
@@ -574,7 +585,8 @@ class Machine:
             if x in seen: continue
             seen.add(x)
             t = rev(x)
-            if t[0] in ('const', 'cb', 'in', 'res', 'undef', 'lit', 'svpos', 'sys'): continue
+            # a buffer load is an input: exact, and its integer address cannot be reassociated into another value
+            if t[0] in ('const', 'cb', 'in', 'res', 'undef', 'lit', 'svpos', 'sys', 'ld'): continue
             total += 1
             if x in self.precise: prec += 1
             for y in t[1:]:
@@ -735,6 +747,7 @@ def main():
     root = Path(a.root).resolve()
     fxc = find_fxc()
     inc = include_root(a.pkgroot or root)
+    cginc = unity_cgincludes(a.pkgroot or root)
     work = Path(a.work) if a.work else Path(tempfile.mkdtemp(prefix='mc_parity_'))
     work.mkdir(parents=True, exist_ok=True)
     specs = [s for s in SHADERS if not a.only or s['name'] in a.only]
@@ -754,7 +767,7 @@ def main():
                     extra = s.get('psdefs', []) if fwd and stage == 'ps' else []
                     defs = defines_for(p, kw, stage) + extra
                     tag = re.sub(r'\W', '_', '%s_v%d_%s_%s' % (s['name'], vi, p['name'], stage))
-                    tasks.append(((s['name'], vi, p['name'], stage), (fxc, inc, root, path, p, stage, defs, work, tag)))
+                    tasks.append(((s['name'], vi, p['name'], stage), (fxc, inc, cginc, root, path, p, stage, defs, work, tag)))
     results = {}
     t0 = time.time()
     with cf.ThreadPoolExecutor(a.workers) as ex:

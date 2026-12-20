@@ -450,7 +450,7 @@ public class MCChunkManager : MonoBehaviour
         // The per-chunk materials are DontSave native objects held by a plain
         // class: a domain reload would orphan them. Free them here (chunks go
         // back to the union, which survives); OnEnable rebuilds lazily.
-        if (_styleMats != null && _styleMats.Count > 0)
+        if ((_styleMats != null && _styleMats.Count > 0) || _pulledStyleMats != null)
         {
             DisposeStyleMaterials();
             RebindTerrainMaterial();
@@ -480,7 +480,7 @@ public class MCChunkManager : MonoBehaviour
         if (arena.IsValid) _arena = arena;
         else arena.Dispose();
         if (_arena != null && _drawList == null)
-            _drawList = new TerrainDrawList { MaterialFor = _ => PulledTerrainMaterial };
+            _drawList = new TerrainDrawList { MaterialFor = PulledMaterialFor };
     }
 
     // Frees the arena once nothing can still read it: every readback lands
@@ -600,10 +600,30 @@ public class MCChunkManager : MonoBehaviour
             _pulledRuntimeMaterial.CopyPropertiesFromMaterial(m); // keywords and render queue too
         }
         _pulledRuntimeMaterial.EnableKeyword(kPulledKeyword);
+        _pulledStyleMats?.SyncFromSource();
+    }
+
+    // The material of one draw bucket (TerrainDrawList.MaterialFor), from its
+    // records' shipped mask: 0 is the pulled union, any other mask its own copy
+    // of it (so MC_TERRAIN_PULLED comes along) with just that mask's styles.
+    internal Material PulledMaterialFor(uint shippedMask)
+    {
+        var union = PulledTerrainMaterial;
+        if (shippedMask == 0u || union == null || _styleMats == null) return union;
+        _pulledStyleMats ??= new TerrainStyleMaterials(union, _styleMats.UnionMask);
+        var m = _pulledStyleMats.Get(shippedMask);
+        return m != null ? m : union;
+    }
+
+    void DisposePulledStyleMaterials()
+    {
+        _pulledStyleMats?.Dispose();
+        _pulledStyleMats = null;
     }
 
     void DestroyPulledMaterial()
     {
+        DisposePulledStyleMaterials(); // copies of it
         if (_pulledRuntimeMaterial == null) return;
 #if UNITY_EDITOR
         if (!Application.isPlaying) DestroyImmediate(_pulledRuntimeMaterial);
@@ -655,6 +675,9 @@ public class MCChunkManager : MonoBehaviour
     // style mask (TerrainStyleMaterials), created and disposed with it. The
     // union (and every fallback) is _runtimeMaterial itself.
     TerrainStyleMaterials _styleMats;
+    // The same per-mask copies of the PULLED union material. Null until a
+    // pulled chunk draws with its own mask; disposed with either source.
+    TerrainStyleMaterials _pulledStyleMats;
     // The snapshot every job's mask is computed from, and its version. Bumped
     // when the snapshot changes (WriteBiomeMaterialProps); a chunk whose mask
     // carries another version renders with the union. default (invalid) in
@@ -842,6 +865,7 @@ public class MCChunkManager : MonoBehaviour
     {
         _styleMats?.Dispose();
         _styleMats = null;
+        DisposePulledStyleMaterials(); // same union mask
     }
 
     // The material a chunk renders with, from its drawn mesh's style mask and
@@ -851,13 +875,22 @@ public class MCChunkManager : MonoBehaviour
     // (more than MaxShippedStyles styles). Null only without a runtime material.
     internal Material StyleMaterialFor(uint chunkMask, int maskVersion)
     {
+        uint shipped = ShippedStyleMaskFor(chunkMask, maskVersion);
+        if (shipped == 0u) return _runtimeMaterial;
+        var m = _styleMats.Get(shipped);
+        return m != null ? m : _runtimeMaterial;
+    }
+
+    // The style mask a chunk ships with, 0 for every case that means the union
+    // (see StyleMaterialFor). Pulled chunks carry it as their bucket key.
+    internal uint ShippedStyleMaskFor(uint chunkMask, int maskVersion)
+    {
         if (EffectiveStyleMaterials != StyleMaterialMode.PerChunk || _styleMats == null || _runtimeMaterial == null ||
             !TerrainStyleMaterials.MaskIsCurrent(chunkMask, maskVersion, _styleParamsVersion))
-            return _runtimeMaterial;
+            return 0u;
         uint union = _styleMats.UnionMask;
-        if (BiomeStyleMask.ShippedMask(chunkMask, union) == union) return _runtimeMaterial;
-        var m = _styleMats.Get(chunkMask);
-        return m != null ? m : _runtimeMaterial;
+        uint shipped = BiomeStyleMask.ShippedMask(chunkMask, union);
+        return shipped == union ? 0u : shipped;
     }
 
     // Tests only (TerrainStyleMaterialsTests): the state RefreshTerrainMaterial
@@ -1019,9 +1052,14 @@ public class MCChunkManager : MonoBehaviour
     {
         if (chunk == null) return;
         // Pulled: the renderer is off and the material is resolved per bucket
-        // at draw time (TerrainDrawList.MaterialFor). A chunk going back to the
-        // mesh path gets its material here again (CreateChunk sets Arena first).
-        if (chunk.Arena != null) return;
+        // at draw time (PulledMaterialFor), from the mask set here. A chunk
+        // going back to the mesh path gets its material here again
+        // (CreateChunk sets Arena first).
+        if (chunk.Arena != null)
+        {
+            chunk.DrawShippedMask = ShippedStyleMaskFor(chunk.StyleMask, chunk.StyleMaskVersion);
+            return;
+        }
         var r = chunk.GetComponent<MeshRenderer>();
         if (r == null) return;
 
