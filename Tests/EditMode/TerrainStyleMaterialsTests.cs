@@ -1,3 +1,4 @@
+using UnityEditor;
 using System;
 using System.Collections.Generic;
 using NUnit.Framework;
@@ -158,6 +159,30 @@ namespace TerrainGen.Tests
             AssertStyleKeywords(own, 0x01u, "pulled Sand chunk");
             Assert.IsTrue(pulledUnion.IsKeywordEnabled("MC_TERRAIN_PULLED"), "union pulls");
             Assert.IsTrue(own.IsKeywordEnabled("MC_TERRAIN_PULLED"), "the copy pulls too");
+        }
+
+        // A player has no AssetDatabase fallback: the build fills the mask
+        // compute in, or every GPU-meshed chunk would ship with the union.
+        [Test]
+        public void BuildWiring_FillsTheMaskCompute_OnlyWhereItIsUsed()
+        {
+            var go = new GameObject("BuildWiringTestManager") { hideFlags = HideFlags.HideAndDontSave };
+            _made.Add(go);
+            var mgr = go.AddComponent<MCChunkManager>();
+            mgr.styleMaterials = MCChunkManager.StyleMaterialMode.PerChunk;
+            mgr.vertexPulling = false;
+            mgr.meshCompute = null;
+            mgr.styleMaskCompute = null;
+            mgr.arenaCompute = null;
+            Assert.IsFalse(TerrainComputeBuildWiring.Assign(mgr), "no GPU meshing: nothing to fill");
+            Assert.IsNull(mgr.styleMaskCompute);
+
+            mgr.meshCompute = AssetDatabase.LoadAssetAtPath<ComputeShader>(MCChunkManager.StyleMaskComputePath); // any: only its presence counts
+            Assert.IsNotNull(mgr.meshCompute);
+            Assert.IsTrue(TerrainComputeBuildWiring.Assign(mgr));
+            Assert.AreEqual(MCChunkManager.StyleMaskComputePath, AssetDatabase.GetAssetPath(mgr.styleMaskCompute));
+            Assert.IsNull(mgr.arenaCompute, "pulling off");
+            Assert.IsFalse(TerrainComputeBuildWiring.Assign(mgr), "already filled");
         }
 
         [Test]
