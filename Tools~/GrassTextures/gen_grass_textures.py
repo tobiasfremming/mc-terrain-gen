@@ -16,8 +16,8 @@ Textures (Assets/TerrainGen/Textures/Grass/, imported linear, wrap repeat; the .
                 (meadow), G = type 1 (short dry), B = A = 0 (types 2, 3 not defined yet). Soft blobs: a periodic fBm
                 through a smoothstep, so dry patches have soft edges a few texels wide; CSScatter gathers 4 texels and
                 picks a type per blade by its hash, which dithers the border. R + G = 1 everywhere.
-  GrassGloss.png 256x1, linear, clamp. Gloss across the width: high near the centre, lower at the edges; Grass.shader
-                maps it to roughness lerp(0.6, 0.25, gloss).
+  GrassGloss.png 256x1, linear, clamp. Smoothness across the width: 0.85 at the centre vein, 0.55 at the edges
+                (look pass 1 Task 6); Grass.shader uses it as smoothness directly (x lerp(0.75, 1.1, t) toward the tip).
 """
 import math, os, struct, sys, zlib
 
@@ -181,7 +181,7 @@ def gloss_values(n=256):
     for i in range(n):
         u = (i + 0.5) / n
         d = abs(u - 0.5) * 2.0
-        out.append(0.25 + 0.70 * math.exp(-(d / 0.35) ** 2))   # 0.95 centre .. ~0.25 edge
+        out.append(0.55 + 0.30 * math.exp(-(d / 0.35) ** 2))   # smoothness 0.85 centre vein .. 0.55 edge
     return out
 
 

@@ -12,6 +12,7 @@ public static class GrassBladeCpu
     public const float BobLag = 0.25f;        // = GRASS_BOB_LAG
     public const float BobHzVar = 0.2f;       // = GRASS_BOB_HZ_VAR
     public const float FlutterHzVar = 0.3f;   // = GRASS_FLUTTER_HZ_VAR
+    public const float SwayPeriod = 256f;     // = GRASS_SWAY_PERIOD = WindField.SwayPeriod
     public const float RoundNormal = 0.4f;
     public const float GlanceWiden = 0.8f;
     const float TwoPi = 6.2831853f;
@@ -55,18 +56,24 @@ public static class GrassBladeCpu
         };
     }
 
+    // = GrassSwayHz: snapped to whole cycles per SwayPeriod (HLSL round = half away from zero; hz is positive)
+    public static float SwayHz(float hz) => Mathf.Floor(hz * SwayPeriod + 0.5f) * (1f / SwayPeriod);
+
+    // = HLSL frac (x - floor(x)): keeps the sin argument small
+    static float Frac(float x) => x - Mathf.Floor(x);
+
     // = GrassBob (k = bobHz, bobAmp, bobWindAmp)
     public static float Bob(float time, float hash01, float t, float wind01, float bobHz, float bobAmp, float bobWindAmp)
     {
-        float hz = bobHz * (1f + BobHzVar * (2f * hash01 - 1f));
-        return Mathf.Sin(TwoPi * (hz * time) + hash01 * TwoPi - t * BobLag) * (bobAmp + bobWindAmp * wind01);
+        float hz = SwayHz(bobHz * (1f + BobHzVar * (2f * hash01 - 1f)));
+        return Mathf.Sin(TwoPi * Frac(hz * time) + hash01 * TwoPi - t * BobLag) * (bobAmp + bobWindAmp * wind01);
     }
 
     // = GrassFlutter
     public static float Flutter(float time, float hash01, float gust, float flutterHz, float flutterAmp, float flutterGustAmp)
     {
-        float hz = flutterHz * (1f + FlutterHzVar * (2f * hash01 - 1f));
-        return Mathf.Sin(TwoPi * (hz * time) + hash01 * TwoPi) * (flutterAmp + flutterGustAmp * Mathf.Clamp01(gust));
+        float hz = SwayHz(flutterHz * (1f + FlutterHzVar * (2f * hash01 - 1f)));
+        return Mathf.Sin(TwoPi * Frac(hz * time) + hash01 * TwoPi) * (flutterAmp + flutterGustAmp * Mathf.Clamp01(gust));
     }
 
     // = GrassFlutterTwist

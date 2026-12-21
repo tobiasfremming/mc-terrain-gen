@@ -19,13 +19,25 @@ MonoBehaviour:
   interactResolution: 256
   interactExtent: 64
   pressureScaleLarge: 60
-  pressureScaleSmall: 12
+  pressureScaleMid: 24
+  pressureScaleSmall: 10
+  pressureWeights: {x: 1, y: 0.6, z: 0.4}
+  pressureScroll: {x: 1, y: 1.6, z: 2.4}
+  pressureWarp: 0.3
   pressureEvolve: 0.15
-  pressureGain: 0.4
+  pressureGain: 1
   coriolis: 0.35
-  gustSpawnPerSecond: 0.6
-  gustRadius: {x: 6, y: 18}
-  gustStrength: {x: 3, y: 7}
+  pressureSoftness: 0.5
+  gustStrength: 0.8
+  gustCoverage: 0.36
+  gustBand: 0.2
+  gustScale: 25
+  gustStretch: 0.5
+  gustTail: 0.8
+  gustEvolve: 0.02
+  vorticleSpawnPerSecond: 0.1
+  vorticleRadius: {x: 6, y: 18}
+  vorticleStrength: {x: 3, y: 7}
   seed: 1
   leanMaxDeg: 65
   leanU0: 8
@@ -43,6 +55,12 @@ MonoBehaviour:
   fineNoiseAmp: 0.15
   tramplePush: 1.5
   maxDisplacement: 2.5
+  benderTrailSeconds: 0.25
+  benderTrailMaxRadii: 2
+  benderTrailTaper: 0.5
+  benderSpeedBoost: 0.5
+  benderSpeedRef: 4
+  benderDrag: 0.4
   compute: {fileID: 7200000, guid: 7718619ce26cb663dd2839ca8a3e9910, type: 3}
   particleCompute: {fileID: 7200000, guid: 6c05d95e9b5db6eab7a0b91fea58bfba, type: 3}
   particleMaterial: {fileID: 2100000, guid: abfbf4acbeea8c3e8c9b535ed3bac20d, type: 2}

@@ -21,6 +21,8 @@
 #define GRASS_BOB_LAG 0.25          // radians of phase from root to tip: a whip, not a travelling wave (was 1.2: kelp)
 #define GRASS_BOB_HZ_VAR 0.2        // per-blade bob frequency spread, +- (hash)
 #define GRASS_FLUTTER_HZ_VAR 0.3    // per-blade flutter frequency spread, +-
+#define GRASS_SWAY_PERIOD 256.0     // s: the sway clock (_WindSwayTime) wraps by this; every sway frequency is snapped to a
+                                    // whole number of cycles per period (GrassSwayHz), so the wrap is seamless
 #define GRASS_ROUND_NORMAL 0.4      // radians the normal turns at the blade's edges
 #define GRASS_GLANCE_WIDEN 0.8      // extra width (x the blade's) when seen exactly edge-on
 
@@ -37,13 +39,21 @@ struct GrassBladeParams
     float sideCurve;   // -1..1, sideways curl
 };
 
+// A sway frequency snapped to k / GRASS_SWAY_PERIOD (k whole; steps of 0.004 Hz, invisible): sin(2 pi hz t) then has
+// period GRASS_SWAY_PERIOD in t, so the wrapped clock (WindField: time mod 256 s, now and last frame) gives the same
+// phase as the unwrapped one, and hz x time stays small (float-exact) in sessions of any length.
+float GrassSwayHz(float hz)
+{
+    return round(hz * GRASS_SWAY_PERIOD) * (1.0 / GRASS_SWAY_PERIOD);
+}
+
 // Per-vertex bob along facingDir, in blade heights (look pass 1, research 4 + 8): bobHz (2.2) +-20 % per blade, the
 // tip trailing the root by GRASS_BOB_LAG x t (t: the vertex's mapped 0..1 along the blade); amplitude bobAmp (0.02) +
 // bobWindAmp (0.06) x wind01, wind01 = saturate(U / U0) of the local wind speed. k = (bobHz, bobAmp, bobWindAmp, -).
 float GrassBob(float time, float hash01, float t, float wind01, float4 k)
 {
-    float hz = k.x * (1.0 + GRASS_BOB_HZ_VAR * (2.0 * hash01 - 1.0));
-    return sin(GRASS_TWO_PI * (hz * time) + hash01 * GRASS_TWO_PI - t * GRASS_BOB_LAG) * (k.y + k.z * wind01);
+    float hz = GrassSwayHz(k.x * (1.0 + GRASS_BOB_HZ_VAR * (2.0 * hash01 - 1.0)));
+    return sin(GRASS_TWO_PI * frac(hz * time) + hash01 * GRASS_TWO_PI - t * GRASS_BOB_LAG) * (k.y + k.z * wind01);
 }
 
 // Flutter along sideDir, blade heights: flutterHz (4.5) +-30 % per blade (its own hash), amplitude flutterAmp (0.015)
@@ -51,8 +61,8 @@ float GrassBob(float time, float hash01, float t, float wind01, float4 k)
 // toward the tip (see the header), and the twist that goes with it is weighted by t^2 (GrassFlutterTwist).
 float GrassFlutter(float time, float hash01, float gust, float flutterHz, float flutterAmp, float flutterGustAmp)
 {
-    float hz = flutterHz * (1.0 + GRASS_FLUTTER_HZ_VAR * (2.0 * hash01 - 1.0));
-    return sin(GRASS_TWO_PI * (hz * time) + hash01 * GRASS_TWO_PI) * (flutterAmp + flutterGustAmp * saturate(gust));
+    float hz = GrassSwayHz(flutterHz * (1.0 + GRASS_FLUTTER_HZ_VAR * (2.0 * hash01 - 1.0)));
+    return sin(GRASS_TWO_PI * frac(hz * time) + hash01 * GRASS_TWO_PI) * (flutterAmp + flutterGustAmp * saturate(gust));
 }
 
 // The flutter's twist of the facing at t: sideDir turned toward facingDir by flutter x twistPerHeight x t^2 radians

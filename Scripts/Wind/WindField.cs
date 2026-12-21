@@ -5,12 +5,16 @@ using UnityEngine.Rendering;
 
 // The scene's wind (Scripts/Wind/WIND.md). Ghost of Tsushima's model (Rockenbeck, GDC 2021 "Blowing from the West"):
 //   Vector       one global wind (WindSettings.globalDirection x globalSpeed x strengthScale)
-//   Noise        a living pressure field (two fBm octaves drifting with the wind and evolving) turned into wind with
-//                World Domain's Buffer C formula: -grad p x 0.4 + Coriolis turn, then v / (1 + |v|) x globalSpeed
+//   Noise        a living pressure field (three fBm layers scrolling downwind at 1 / 1.6 / 2.4 x the wind and evolving,
+//                the large one domain-warped) turned into wind with World Domain's Buffer C formula: -grad p x gain +
+//                Coriolis turn, then v / (1 + 0.5 |v|) x globalSpeed
+//   Gusts        GoT's scrolled noise magnitude: fronts (bands across the wind, sharp leading edge, long tail) that
+//                travel at the global speed; wind x (1 + gustStrength x gust), gust in the texture's b (GustAt mirrors it)
 //   Vorticles    up to 256 invisible wind particles (vortex, straight gust, outward blast), summed by brute force; a CPU
-//                spawner sends gusts across the field from upwind; gameplay adds more (AddVorticle)
+//                spawner sends a few straight gusts across the field from upwind; gameplay adds more (AddVorticle)
 //   Displacement the grass spring: a per-texel underdamped spring in a second, finer texture whose rest point is the
-//                wind lean (absolute speed, WindSettings.leanMaxDeg / leanU0) + the trample; AddImpulse kicks it
+//                wind lean (absolute speed, WindSettings.leanMaxDeg / leanU0) + every GrassBender's splat (the player,
+//                creatures: up to MaxBenders, uploaded each Step); AddImpulse kicks it
 // Each frame Shaders/Compute/WindField.compute writes camera-centred textures (snapped to whole texels so a fixed world
 // point does not swim) and this publishes them as shader globals (WindCommon.hlsl). Textures ping-pong: the Prev
 // globals are last frame's, for motion vectors.
@@ -40,15 +44,14 @@ public class WindField : MonoBehaviour
     public const int VorticleStride = 48;
     public const int MaxVorticles = 256;
     public const int MaxImpulsesPerFrame = 64;
+    public const int MaxBenders = 64;   // GrassBender splats uploaded per Step (nearest to the target first)
 
     public WindSettings settings;
-    [Tooltip("The field is centred here and the trample follows it. Empty: the main camera.")]
+    [Tooltip("The field is centred here. Empty: the main camera. (Trampling comes from GrassBender components.)")]
     public Transform target;
     [Tooltip("Multiplies the global vector, the pressure-noise wind and spawned gusts (TerrainGrass: WorldConfig.windStrength). Vorticles added through the API are not scaled.")]
     public float strengthScale = 1f;
-    [Tooltip("Trample radius around target.position - up x eyeHeight (m). 0 = off. Owners copy GrassSettings.trampleRadius here.")]
-    public float trampleRadius = 1.1f;
-    [Tooltip("The trample sits this far below the target (a camera at eye height; 0 for a player transform at the feet).")]
+    [Tooltip("The ground is this far below the target (a camera at eye height; 0 for a player transform at the feet): spawned gusts start there.")]
     public float eyeHeight = 1.6f;
     [Tooltip("The CPU gust spawner (tests turn it off).")]
     public bool spawnGusts = true;
@@ -78,6 +81,7 @@ public class WindField : MonoBehaviour
         kWindVorticleCount = Shader.PropertyToID("_WindVorticleCount"), kWindGrass = Shader.PropertyToID("_WindGrass"),
         kWindGrassBob = Shader.PropertyToID("_WindGrassBob"), kWindGrassFlutter = Shader.PropertyToID("_WindGrassFlutter"),
         kWindFine = Shader.PropertyToID("_WindFine"), kWindFinePrev = Shader.PropertyToID("_WindFinePrev"),
+        kWindSwayTime = Shader.PropertyToID("_WindSwayTime"),
         kWindIn = Shader.PropertyToID("_WindIn"), kLean = Shader.PropertyToID("_Lean"),
         // compute
         kWindOut = Shader.PropertyToID("_WindOut"), kInteractOut = Shader.PropertyToID("_InteractOut"),
@@ -87,8 +91,13 @@ public class WindField : MonoBehaviour
         kOrigin = Shader.PropertyToID("_Origin"), kInteractOriginCs = Shader.PropertyToID("_InteractOriginCs"),
         kInteractShift = Shader.PropertyToID("_InteractShift"), kGlobal = Shader.PropertyToID("_Global"),
         kPressure = Shader.PropertyToID("_Pressure"), kAdvect = Shader.PropertyToID("_Advect"),
+        kPressureInv = Shader.PropertyToID("_PressureInv"), kPressureW = Shader.PropertyToID("_PressureW"),
+        kOctaves = Shader.PropertyToID("_Octaves"), kAdvect2 = Shader.PropertyToID("_Advect2"),
+        kGust = Shader.PropertyToID("_Gust"), kGust2 = Shader.PropertyToID("_Gust2"), kGust3 = Shader.PropertyToID("_Gust3"),
         kEvolve = Shader.PropertyToID("_Evolve"), kSpring = Shader.PropertyToID("_Spring"),
-        kTrample = Shader.PropertyToID("_Trample"), kDt = Shader.PropertyToID("_Dt");
+        kBenders = Shader.PropertyToID("_Benders"), kBenderCount = Shader.PropertyToID("_BenderCount"),
+        kBenderParams = Shader.PropertyToID("_BenderParams"),
+        kDt = Shader.PropertyToID("_Dt");
 
     ComputeShader _cs;
     int _kAdvect, _kWind, _kInteract;
@@ -96,30 +105,49 @@ public class WindField : MonoBehaviour
     readonly RenderTexture[] _interact = new RenderTexture[2];
     int _cur;
     int _res, _ires;
-    GraphicsBuffer _vortBuf, _impulseBuf;
+    GraphicsBuffer _vortBuf, _impulseBuf, _benderBuf;
     readonly Vorticle[] _vort = new Vorticle[MaxVorticles];   // as last uploaded; age tracked on the CPU too (slot reuse)
     readonly float[] _cpuAge = new float[MaxVorticles];
     readonly List<int> _dirty = new();
     int _nextSlot;
     readonly Vector4[] _impulses = new Vector4[MaxImpulsesPerFrame * 2];
     int _impulseCount;
+    readonly Vector4[] _benders = new Vector4[MaxBenders * 2];   // GrassBender.Gather layout, 2 per bender
+    int _benderCount;
     System.Random _rng;
     float _spawnAcc;
 
-    double _time, _advX, _advZ;                // seconds; metres the pressure field has drifted
+    double _time;                              // seconds
+    readonly double[] _advX = new double[3], _advZ = new double[3];   // metres each pressure layer has drifted
+    double _gustScroll;                        // metres the gust layer has scrolled downwind (integral of the speed)
     double _fineX, _fineZ;                     // fine-noise scroll (cells, wrapped by FinePeriod)
     Vector4 _fine, _finePrev;
+    float _swayTime, _swayTimePrev;            // _time mod SwayPeriod, this frame and last (_WindSwayTime)
     Vector2Int _windTexel, _interactTexel;      // min-corner texel index (origin / texel size)
     Vector4 _origin, _originPrev, _iorigin, _ioriginPrev;
     bool _hasPrev;
     bool _published;   // Step has set the shader globals (Dispose zeroes them)
 
     public float WindTime => (float)_time;
+
+    // The grass sway clock wraps by this (= GRASS_SWAY_PERIOD, GrassBladeCpu.SwayPeriod). Bob and flutter snap their
+    // frequencies to whole cycles per period (GrassSwayHz), so the wrap is seamless, and 2 pi hz t stays float-exact
+    // however long the session runs (a raw float clock is 8 ms coarse after a day: ~0.3 rad phase steps at 6 Hz).
+    public const double SwayPeriod = 256.0;
+    public static float WrapSwayTime(double t)
+    {
+        double w = t - System.Math.Floor(t / SwayPeriod) * SwayPeriod;
+        return (float)(w >= SwayPeriod ? 0.0 : w);
+    }
+    // The gust layer's state this frame (GustAt(xz, GustNow) = the texture's gust before the vorticles).
+    public GustParams GustNow => settings != null ? GustParamsFor(settings, _gustScroll, _time) : default;
     public Vector4 Origin => _origin;
     public Vector4 InteractOrigin => _iorigin;
     public RenderTexture WindTexture => _wind[_cur];
     public RenderTexture InteractTexture => _interact[_cur];
     public GraphicsBuffer VorticleBuffer => _vortBuf;
+    // GrassBender splats uploaded by the last Step.
+    public int BenderCount => _benderCount;
     // The global vector after strengthScale, m/s, world x / z.
     public Vector2 GlobalVector
     {
@@ -159,6 +187,10 @@ public class WindField : MonoBehaviour
             Shader.SetGlobalVector(kWindOriginPrev, Vector4.zero);
             Shader.SetGlobalVector(kWindInteractOrigin, Vector4.zero);
             Shader.SetGlobalVector(kWindInteractOriginPrev, Vector4.zero);
+            // no frozen sway offset on the blades once the field is gone
+            Shader.SetGlobalVector(kWindSwayTime, Vector4.zero);
+            Shader.SetGlobalVector(kWindGrassBob, Vector4.zero);
+            Shader.SetGlobalVector(kWindGrassFlutter, Vector4.zero);
         }
         Release();
     }
@@ -239,6 +271,7 @@ public class WindField : MonoBehaviour
             for (int i = 0; i < MaxVorticles; i++) _vort[i].age = _cpuAge[i];   // a rebuild re-uploads the live ones
             _vortBuf.SetData(_vort);
             _impulseBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxImpulsesPerFrame * 2, 16);
+            _benderBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxBenders * 2, 16);
             _dirty.Clear();
             _hasPrev = false;
         }
@@ -270,6 +303,8 @@ public class WindField : MonoBehaviour
         }
         _vortBuf?.Dispose(); _vortBuf = null;
         _impulseBuf?.Dispose(); _impulseBuf = null;
+        _benderBuf?.Dispose(); _benderBuf = null;
+        _benderCount = 0;
         _cs = null;
         _res = _ires = 0;
         _hasPrev = false;
@@ -291,8 +326,13 @@ public class WindField : MonoBehaviour
         Vector2 dir = GlobalDir(s);
         float speed = s.globalSpeed * strengthScale;
         Vector2 gvec = dir * speed;
-        _advX += gvec.x * (double)dt;
-        _advZ += gvec.y * (double)dt;
+        Vector3 scroll = s.pressureScroll;
+        for (int l = 0; l < 3; l++)
+        {
+            _advX[l] += gvec.x * (double)scroll[l] * dt;
+            _advZ[l] += gvec.y * (double)scroll[l] * dt;
+        }
+        _gustScroll += speed * (double)dt;
         // fine noise: fineNoiseSpeed x the global wind, in cells, wrapped by the noise's period (seamless: the hash repeats)
         double fineStep = s.fineNoiseSpeed * (double)dt / s.fineNoiseScale;
         _fineX = WrapFine(_fineX + gvec.x * fineStep);
@@ -300,6 +340,10 @@ public class WindField : MonoBehaviour
         _finePrev = _hasPrev ? _fine : Vector4.zero;
         _fine = new Vector4(1f / s.fineNoiseScale, s.fineNoiseAmp, (float)_fineX, (float)_fineZ);
         if (!_hasPrev) _finePrev = _fine;
+        // sway clock: both wrapped by the same period, so last frame's value is exactly where this frame's came from
+        _swayTimePrev = _swayTime;
+        _swayTime = WrapSwayTime(_time);
+        if (!_hasPrev) _swayTimePrev = _swayTime;
 
         // --- origins, snapped to whole texels of each texture
         float texel = s.extent / _res;
@@ -317,14 +361,18 @@ public class WindField : MonoBehaviour
 
         // --- CPU side of the vorticles: ages (slot reuse) and the gust spawner
         for (int i = 0; i < MaxVorticles; i++) if (_cpuAge[i] < _vort[i].life) _cpuAge[i] += dt;
-        if (spawnGusts && speed > 0.5f && s.gustSpawnPerSecond > 0f)
+        if (spawnGusts && speed > 0.5f && s.vorticleSpawnPerSecond > 0f)
         {
-            _spawnAcc += s.gustSpawnPerSecond * dt;
+            _spawnAcc += s.vorticleSpawnPerSecond * dt;
             while (_spawnAcc >= 1f) { _spawnAcc -= 1f; SpawnGust(tp, dir, speed); }
         }
         foreach (int i in _dirty) _vortBuf.SetData(_vort, i, i, 1);
         _dirty.Clear();
         if (_impulseCount > 0) _impulseBuf.SetData(_impulses, 0, 0, _impulseCount * 2);
+        // every enabled GrassBender (static registry: benders that enabled before this field existed, or while it was
+        // disposed, are simply there; destroyed ones are dropped by Gather) whose splat reaches the spring texture
+        _benderCount = GrassBender.Gather(s, new Vector2(tp.x, tp.z), 0.5f * s.interactExtent, dt, _benders, MaxBenders);
+        if (_benderCount > 0) _benderBuf.SetData(_benders, 0, 0, _benderCount * 2);
 
         // --- uniforms
         _cs.SetInt(kRes, _res);
@@ -333,21 +381,31 @@ public class WindField : MonoBehaviour
         _cs.SetVector(kInteractOriginCs, _iorigin);
         _cs.SetInts(kInteractShift, shift.x, shift.y, 0, 0);
         _cs.SetVector(kGlobal, new Vector4(gvec.x, gvec.y, s.globalSpeed, strengthScale));
-        float invL = 1f / s.pressureScaleLarge, invS = 1f / s.pressureScaleSmall;
-        _cs.SetVector(kPressure, new Vector4(invL, invS, s.pressureGain, s.coriolis));
-        // the pattern drifts with the wind: q = (xz - drift) / scale; drift is accumulated in doubles and only cast to
-        // float here (not wrapped: the integer-hashed noise has no period to wrap by). At 4 m/s and a 12 m scale the
-        // small octave's offset reaches ~1.2e4 noise units after 10 h, where a float still resolves ~1e-3 units
-        // (1 cm): the drift stays smooth for sessions of tens of hours; evolve (0.15 units/s) grows slower still.
-        _cs.SetVector(kAdvect, new Vector4((float)(-_advX * invL), (float)(-_advZ * invL), (float)(-_advX * invS), (float)(-_advZ * invS)));
-        float evolve = (float)(_time * s.pressureEvolve);
-        _cs.SetVector(kEvolve, new Vector4(evolve, evolve * 1.7f, 0f, 0f));
+        var inv = new Vector3(1f / s.pressureScaleLarge, 1f / s.pressureScaleMid, 1f / s.pressureScaleSmall);
+        _cs.SetVector(kPressure, new Vector4(s.pressureGain, s.coriolis, s.pressureSoftness, s.pressureWarp));
+        _cs.SetVector(kPressureInv, new Vector4(inv.x, inv.y, inv.z, 0f));
+        _cs.SetVector(kPressureW, new Vector4(s.pressureWeights.x, s.pressureWeights.y, s.pressureWeights.z, 0f));
+        _cs.SetInts(kOctaves, PressureOctaves(s.pressureScaleLarge, texel), PressureOctaves(s.pressureScaleMid, texel),
+            PressureOctaves(s.pressureScaleSmall, texel), 0);
+        // each layer drifts with the wind: q = (xz - drift) / scale; drift is accumulated in doubles and only cast to
+        // float here (not wrapped: the integer-hashed noise has no period to wrap by). At 4 m/s x 2.4 and a 10 m scale
+        // the small layer's offset reaches ~3.5e4 noise units after 10 h, where a float still resolves ~4e-3 units
+        // (4 cm): the drift stays smooth for sessions of hours; evolve (0.15 x 2.4 units/s) grows about as fast.
+        _cs.SetVector(kAdvect, new Vector4((float)(-_advX[0] * inv.x), (float)(-_advZ[0] * inv.x),
+            (float)(-_advX[1] * inv.y), (float)(-_advZ[1] * inv.y)));
+        _cs.SetVector(kAdvect2, new Vector4((float)(-_advX[2] * inv.z), (float)(-_advZ[2] * inv.z), 0f, 0f));
+        double evolve = _time * s.pressureEvolve;
+        _cs.SetVector(kEvolve, new Vector4((float)(evolve * scroll.x), (float)(evolve * scroll.y), (float)(evolve * scroll.z), 0f));
+        GustParams gp = GustParamsFor(s, _gustScroll, _time);
+        _cs.SetVector(kGust, new Vector4(gp.dir.x, gp.dir.y, gp.invAlong, gp.invAcross));
+        _cs.SetVector(kGust2, new Vector4(gp.scroll, gp.time, gp.offset, s.gustStrength));
+        _cs.SetVector(kGust3, new Vector4(gp.tap, gp.halfBand, 0f, 0f));
         int substeps = Mathf.Clamp(Mathf.CeilToInt(dt * 120f), 1, 12);   // <= 1/120 s per spring step
         SpringCoefficients(s.responseHz, s.responseDamping, out float springK, out float springC);
         _cs.SetVector(kSpring, new Vector4(springK, springC, s.maxDisplacement, substeps));
         _cs.SetVector(kLean, new Vector4(s.leanMaxDeg * Mathf.Deg2Rad, 1f / (s.leanU0 * s.leanU0), 0f, 0f));
-        Vector3 tr = tp - Vector3.up * eyeHeight;
-        _cs.SetVector(kTrample, new Vector4(tr.x, tr.z, Mathf.Max(0f, trampleRadius), s.tramplePush));
+        _cs.SetInt(kBenderCount, _benderCount);
+        _cs.SetVector(kBenderParams, new Vector4(s.benderTrailTaper, 0f, 0f, 0f));
         _cs.SetFloat(kDt, dt);
         _cs.SetInt(kImpulseCount, _impulseCount);
 
@@ -360,6 +418,7 @@ public class WindField : MonoBehaviour
         _cs.Dispatch(_kWind, (_res + 7) / 8, (_res + 7) / 8, 1);
 
         _cs.SetBuffer(_kInteract, kImpulses, _impulseBuf);
+        _cs.SetBuffer(_kInteract, kBenders, _benderBuf);
         _cs.SetTexture(_kInteract, kInteractIn, _interact[prev]);
         _cs.SetTexture(_kInteract, kInteractOut, _interact[_cur]);
         _cs.SetTexture(_kInteract, kWindIn, _wind[_cur]);
@@ -391,6 +450,7 @@ public class WindField : MonoBehaviour
         Shader.SetGlobalVector(kWindGrassFlutter, new Vector4(s.flutterAmp, s.flutterGustAmp, s.flutterTwist, 0f));
         Shader.SetGlobalVector(kWindFine, _fine);
         Shader.SetGlobalVector(kWindFinePrev, _finePrev);
+        Shader.SetGlobalVector(kWindSwayTime, new Vector4(_swayTime, _swayTimePrev, 0f, 0f));
         Shader.SetGlobalBuffer(kWindVorticles, _vortBuf);
         Shader.SetGlobalInt(kWindVorticleCount, MaxVorticles);
         _published = true;
@@ -410,9 +470,9 @@ public class WindField : MonoBehaviour
         AddVorticle(new Vorticle
         {
             pos = new Vector3(c.x, tp.y - eyeHeight, c.y),
-            radius = Mathf.Lerp(s.gustRadius.x, s.gustRadius.y, R()),
+            radius = Mathf.Lerp(s.vorticleRadius.x, s.vorticleRadius.y, R()),
             axisOrDir = new Vector3(d.x, 0f, d.y),
-            strength = Mathf.Lerp(s.gustStrength.x, s.gustStrength.y, R()) * strengthScale,
+            strength = Mathf.Lerp(s.vorticleStrength.x, s.vorticleStrength.y, R()) * strengthScale,
             life = Mathf.Clamp(s.extent * 0.9f / speed, 4f, 90f),
             age = 0f,
             kind = KindGust,
@@ -450,6 +510,108 @@ public class WindField : MonoBehaviour
     {
         v %= FinePeriod;
         return v < 0.0 ? v + FinePeriod : v;
+    }
+
+    // --- the pressure layers' octave cut: sub-octaves (scale / 2.03^k, k < 3) of at least PressureMinTexels texels
+    public const float PressureMinTexels = 2.5f;
+
+    public static int PressureOctaves(float scale, float texel)
+    {
+        int n = 0;
+        for (float sc = scale; n < 3 && sc >= PressureMinTexels * texel; sc /= 2.03f) n++;
+        return n;
+    }
+
+    // --- the gust layer (= WindGustBase / WindGust in WindField.compute; keep them in step)
+    public struct GustParams
+    {
+        public Vector2 dir;      // unit global direction (world x / z)
+        public float invAlong;   // 1 / (gustScale x gustStretch), 1 / m
+        public float invAcross;  // 1 / gustScale
+        public float scroll;     // -(scrolled metres) x invAlong, noise units
+        public float time;       // evolve time, noise units
+        public float offset;     // gustCoverage - 0.5
+        public float tap;        // tail tap distance, along noise units
+        public float halfBand;   // gustBand / 2
+    }
+
+    // scrollMetres: the integral of the global speed (WindField keeps it in doubles); time in seconds.
+    public static GustParams GustParamsFor(WindSettings s, double scrollMetres, double time)
+    {
+        double invAlong = 1.0 / (s.gustScale * s.gustStretch);
+        return new GustParams
+        {
+            dir = GlobalDir(s),
+            invAlong = (float)invAlong,
+            invAcross = 1f / s.gustScale,
+            scroll = (float)(-scrollMetres * invAlong),
+            time = (float)(time * s.gustEvolve),
+            offset = s.gustCoverage - 0.5f,
+            tap = s.gustTail,
+            halfBand = 0.5f * s.gustBand,
+        };
+    }
+
+    // The gust 0..1 at world x / z (before the vorticles).
+    public const float GustCentre = 0.57f, GustFrontBand = 0.35f;   // = WIND_GUST_CENTRE, WIND_GUST_FRONT_BAND
+
+    public static float GustAt(Vector2 xz, in GustParams p)
+    {
+        var g = new Vector2((xz.x * p.dir.x + xz.y * p.dir.y) * p.invAlong + p.scroll, (xz.y * p.dir.x - xz.x * p.dir.y) * p.invAcross);
+        float hw = p.halfBand;
+        float n0 = GustNoise(g, p.time, p.offset);
+        float n1 = GustNoise(g + new Vector2(p.tap, 0f), p.time, p.offset);
+        float n2 = GustNoise(g + new Vector2(2f * p.tap, 0f), p.time, p.offset);
+        float g0 = SmoothStep(GustCentre - hw, GustCentre + hw, n0);
+        float g1 = SmoothStep(GustCentre - hw, GustCentre + hw, n1);
+        float g2 = SmoothStep(GustCentre - hw, GustCentre + hw, n2);
+        float sharp = SmoothStep(GustCentre - hw * GustFrontBand, GustCentre + hw * GustFrontBand, n0);
+        float s = Mathf.Lerp(g0, sharp, SmoothStep(0f, 0.25f, g0 - g1));
+        s += (1f - s) * 0.85f * g1;
+        s += (1f - s) * 0.6f * g2;
+        return s;
+    }
+
+    static float GustNoise(Vector2 g, float t, float offset)
+    {
+        float n1 = ValueNoise3(g.x, g.y, t);
+        float n2 = ValueNoise3(g.x * 2.13f + 37.2f, g.y * 2.13f + 11.9f, t * 1.6f + 23.1f);
+        return 0.65f * n1 + 0.35f * n2 + offset;
+    }
+
+    // HLSL smoothstep (Mathf.SmoothStep is a different function)
+    static float SmoothStep(float a, float b, float x)
+    {
+        float t = Mathf.Clamp01((x - a) / (b - a));
+        return t * t * (3f - 2f * t);
+    }
+
+    // = WindHashU / WindValueNoise3 (WindField.compute)
+    static uint HashU(int cx, int cy, int cz)
+    {
+        unchecked
+        {
+            uint x = (uint)cx * 1664525u + 1013904223u, y = (uint)cy * 1664525u + 1013904223u, z = (uint)cz * 1664525u + 1013904223u;
+            x += y * z; y += z * x; z += x * y;
+            x ^= x >> 16; y ^= y >> 16; z ^= z >> 16;
+            x += y * z; y += z * x; z += x * y;
+            return x ^ y ^ z;
+        }
+    }
+
+    static float Hash01(int x, int y, int z) => (HashU(x, y, z) >> 8) * (1f / 16777216f);
+
+    public static float ValueNoise3(float px, float py, float pz)
+    {
+        float fx0 = Mathf.Floor(px), fy0 = Mathf.Floor(py), fz0 = Mathf.Floor(pz);
+        float fx = px - fx0, fy = py - fy0, fz = pz - fz0;
+        int ix = (int)fx0, iy = (int)fy0, iz = (int)fz0;
+        float ux = fx * fx * fx * (fx * (fx * 6f - 15f) + 10f);
+        float uy = fy * fy * fy * (fy * (fy * 6f - 15f) + 10f);
+        float uz = fz * fz * fz * (fz * (fz * 6f - 15f) + 10f);
+        float a = Mathf.Lerp(Mathf.Lerp(Hash01(ix, iy, iz), Hash01(ix + 1, iy, iz), ux), Mathf.Lerp(Hash01(ix, iy + 1, iz), Hash01(ix + 1, iy + 1, iz), ux), uy);
+        float b = Mathf.Lerp(Mathf.Lerp(Hash01(ix, iy, iz + 1), Hash01(ix + 1, iy, iz + 1), ux), Mathf.Lerp(Hash01(ix, iy + 1, iz + 1), Hash01(ix + 1, iy + 1, iz + 1), ux), uy);
+        return Mathf.Lerp(a, b, uz);
     }
 
     // = WindLeanRad: leanMax x (1 - exp(-U^2 / U0^2)), radians.

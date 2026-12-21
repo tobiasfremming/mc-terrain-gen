@@ -10,7 +10,8 @@ using UnityEngine.Rendering;
 //
 //   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look
 //   (click to lock the cursor, Esc frees it), G gust particles, R re-scatter, F1 stats,
-//   O occluder wall (placed in front of the camera), H Hi-Z occlusion culling on/off (for measuring it)
+//   O occluder wall (placed in front of the camera), H Hi-Z occlusion culling on/off (for measuring it),
+//   B three wandering test benders (rolling spheres that trample the grass like characters; B again clears them)
 public class GrassLab : MonoBehaviour
 {
     public GrassSettings settings;
@@ -44,6 +45,16 @@ public class GrassLab : MonoBehaviour
     [Tooltip("How far in front of the camera the wall stands (m).")]
     public float occluderDistance = 10f;
 
+    [Header("Test benders (B)")]
+    [Tooltip("Radius of the rolling test spheres (m).")]
+    public float testBenderSize = 0.45f;
+    [Tooltip("Their GrassBender radius (m).")]
+    public float testBenderRadius = 1.0f;
+    [Tooltip("Rolling speed range (m/s).")]
+    public Vector2 testBenderSpeed = new Vector2(1.2f, 3.2f);
+    [Tooltip("They wander within this distance of where they were dropped (m).")]
+    public float testBenderRoam = 10f;
+
     // Same layout as ChunkMeshJob.PackedVertex / MarchingChunk.kVertexLayout.
     [StructLayout(LayoutKind.Sequential)]
     struct Vert { public Vector3 pos; public Vector3 normal; public Vector4 color; }
@@ -66,6 +77,13 @@ public class GrassLab : MonoBehaviour
     GrassLabController _ctl;
     GameObject _occluder;
     Material _occluderMat;
+    GrassBender _rigBender;   // the player's trample: a GrassBender on the camera rig
+
+    // B: wandering spheres with a GrassBender each
+    class TestBender { public Transform t; public Vector2 home; public float heading, speed, phase; }
+    readonly List<TestBender> _testBenders = new();
+    Material _testBenderMat;
+    System.Random _testRng = new System.Random(1);
     // Median of the last 120 frames: immune to the one huge frame an Editor
     // stall or a domain reload leaves behind, unlike a running average.
     readonly float[] _frameMs = new float[120];
@@ -93,6 +111,12 @@ public class GrassLab : MonoBehaviour
             if (ctl == null) ctl = _cam.gameObject.AddComponent<GrassLabController>();
             ctl.Init(GroundHeight, FieldHalfExtent);
             _ctl = ctl;
+            // The player tramples through a GrassBender on the rig like every other character; its foot is eyeHeight
+            // below the camera and its push fades out over the first 0.75 m above the ground (jump, fly).
+            _rigBender = _cam.GetComponent<GrassBender>();
+            if (_rigBender == null) _rigBender = _cam.gameObject.AddComponent<GrassBender>();
+            _rigBender.groundHeight = GroundHeight;
+            _rigBender.heightAboveGroundFade = 0.75f;
         }
         if (gustParticles == null) gustParticles = GetComponent<WindGustParticles>();
         if (gustParticles == null) gustParticles = gameObject.AddComponent<WindGustParticles>();
@@ -110,6 +134,79 @@ public class GrassLab : MonoBehaviour
         if (_runtimeGround != null) Destroy(_runtimeGround);
         if (_occluder != null) Destroy(_occluder);
         if (_occluderMat != null) Destroy(_occluderMat);
+        ClearTestBenders();
+        if (_testBenderMat != null) Destroy(_testBenderMat);
+    }
+
+    // B: three spheres dropped in front of the camera that roll around on their own, each a GrassBender, so trampling
+    // by characters other than the player can be seen. Pressing B again removes them.
+    void ToggleTestBenders()
+    {
+        if (_testBenders.Count > 0) { ClearTestBenders(); return; }
+        if (_cam == null) return;
+        Vector3 fwd = _cam.transform.forward;
+        fwd.y = 0f;
+        fwd = fwd.sqrMagnitude > 1e-6f ? fwd.normalized : Vector3.forward;
+        Vector3 c = _cam.transform.position + fwd * 8f;
+        if (_testBenderMat == null)
+        {
+            var sh = Shader.Find("Universal Render Pipeline/Lit");
+            if (sh != null) { _testBenderMat = new Material(sh) { color = new Color(0.62f, 0.22f, 0.16f) }; _testBenderMat.SetFloat("_Smoothness", 0.3f); }
+        }
+        float R() => (float)_testRng.NextDouble();
+        for (int i = 0; i < 3; i++)
+        {
+            float a = i * 2.0944f + R();
+            var home = new Vector2(c.x + Mathf.Cos(a) * 2.5f, c.z + Mathf.Sin(a) * 2.5f);
+            var go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            go.name = "GrassLabTestBender" + i;
+            var col = go.GetComponent<Collider>();
+            if (col != null) Destroy(col);
+            go.transform.localScale = Vector3.one * (2f * testBenderSize);
+            go.transform.position = new Vector3(home.x, GroundHeight(home.x, home.y) + testBenderSize, home.y);
+            if (_testBenderMat != null) go.GetComponent<MeshRenderer>().sharedMaterial = _testBenderMat;
+            var b = go.AddComponent<GrassBender>();
+            b.radius = testBenderRadius;
+            b.footOffset = testBenderSize;
+            b.groundHeight = GroundHeight;
+            _testBenders.Add(new TestBender
+            {
+                t = go.transform, home = home, heading = R() * 6.2832f,
+                speed = Mathf.Lerp(testBenderSpeed.x, testBenderSpeed.y, R()), phase = R() * 100f,
+            });
+        }
+    }
+
+    void ClearTestBenders()
+    {
+        foreach (var tb in _testBenders) if (tb.t != null) Destroy(tb.t.gameObject);
+        _testBenders.Clear();
+    }
+
+    // Wander: the heading drifts with a slow noise and turns home once past testBenderRoam; the sphere rolls without
+    // slipping (rotation = distance / radius about the axis across its motion) and stays on the ground.
+    void MoveTestBenders(float dt)
+    {
+        float time = Time.time;
+        foreach (var tb in _testBenders)
+        {
+            if (tb.t == null) continue;
+            Vector3 p = tb.t.position;
+            var xz = new Vector2(p.x, p.z);
+            tb.heading += (Mathf.PerlinNoise(time * 0.35f + tb.phase, tb.phase) - 0.5f) * 4f * dt;
+            Vector2 toHome = tb.home - xz;
+            if (toHome.magnitude > testBenderRoam)
+            {
+                float want = Mathf.Atan2(toHome.y, toHome.x);
+                tb.heading += Mathf.DeltaAngle(tb.heading * Mathf.Rad2Deg, want * Mathf.Rad2Deg) * Mathf.Deg2Rad * Mathf.Min(1f, 1.5f * dt);
+            }
+            var dir = new Vector2(Mathf.Cos(tb.heading), Mathf.Sin(tb.heading));
+            float step = tb.speed * dt;
+            xz += dir * step;
+            tb.t.position = new Vector3(xz.x, GroundHeight(xz.x, xz.y) + testBenderSize, xz.y);
+            var axis = Vector3.Cross(Vector3.up, new Vector3(dir.x, 0f, dir.y));
+            tb.t.rotation = Quaternion.AngleAxis(step / Mathf.Max(0.01f, testBenderSize) * Mathf.Rad2Deg, axis) * tb.t.rotation;
+        }
     }
 
     // O: a wall across the view, sunk into the ground, so the grass behind it is hidden and the Hi-Z cull can be
@@ -250,6 +347,8 @@ public class GrassLab : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.G) && gustParticles != null) gustParticles.enabled = !gustParticles.enabled;
         if (Input.GetKeyDown(KeyCode.O)) ToggleOccluder();
         if (Input.GetKeyDown(KeyCode.H)) _sys.occlusionEnabled = !_sys.occlusionEnabled;
+        if (Input.GetKeyDown(KeyCode.B)) ToggleTestBenders();
+        MoveTestBenders(Time.deltaTime);
 
         var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
         if (_needScatter)
@@ -293,22 +392,18 @@ public class GrassLab : MonoBehaviour
         Shader.SetGlobalVector("_GrassFarMapParams", new Vector4(1f / Mathf.Max(0.01f, settings.grassMapTile), 0f, 0f, 0f));
     }
 
-    // The scene's wind (WindSettings via GrassSettings.wind): centred on the camera, trampling at the feet.
+    // The scene's wind (WindSettings via GrassSettings.wind): centred on the camera; the rig's GrassBender tramples.
     void EnsureWind()
     {
         var wf = WindField.Ensure(settings.wind);
         if (wf.target == null && _cam != null) wf.target = _cam.transform;
         float eye = _ctl != null ? _ctl.settings.eyeHeight : 1.6f;
         wf.eyeHeight = eye;
-        // No trample from the air: it fades out over the first 0.75 m above standing height (jumping, flying).
-        float trample = settings.trampleRadius;
-        if (_cam != null)
+        if (_rigBender != null)
         {
-            Vector3 p = _cam.transform.position;
-            float above = p.y - eye - GroundHeight(p.x, p.z);
-            trample *= Mathf.Clamp01(1f - above / 0.75f);
+            _rigBender.footOffset = eye;
+            _rigBender.radius = settings.trampleRadius;
         }
-        wf.trampleRadius = trample;
 
         if (gustParticles != null)
         {
@@ -330,13 +425,14 @@ public class GrassLab : MonoBehaviour
         string s =
             $"GrassLab  {ms:F2} ms/frame median ({(1000f / Mathf.Max(0.01f, ms)):F0} fps)\n" +
             $"tiles {_slots.Count}  dispatched slots {_sys.DispatchedSlots}  cull threads {_sys.CulledThreads / 1000}k\n" +
-            $"visible blades {vis:N0}   (7-seg {_sys.VisibleCounts[0]:N0} / 3-seg {_sys.VisibleCounts[1]:N0}, short blades count twice)\n" +
+            $"visible blades {vis:N0}   (7-seg {_sys.VisibleCounts[0]:N0} / 3-seg {_sys.VisibleCounts[1]:N0}, short blades count twice)   shadow casters {(settings.castShadows ? _sys.ShadowCasterCount.ToString("N0") : "off")}\n" +
             $"pool {_sys.PoolBytes / (1024 * 1024)} MB, {settings.slotCapacity:N0} blades/slot, density {density}/m^2\n" +
             $"gust particles {(gustParticles != null && gustParticles.enabled ? "on" : "off")}\n" +
+            $"benders {(WindField.Instance != null ? WindField.Instance.BenderCount : 0)} uploaded, {_testBenders.Count} test (B)\n" +
             $"occlusion {(!settings.occlusionCulling ? "off (settings)" : !_sys.occlusionEnabled ? "off (H)" : _sys.HiZActive ? "on" : "on, no Hi-Z yet (GrassHiZFeature on the renderer?)")}" +
             $"   culled by occlusion {_sys.OccludedCount:N0}   occluder wall {(_occluder != null ? "up" : "none")} (O)\n" +
-            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, R rescatter, F1 stats";
-        GUI.Box(new Rect(8, 8, 860, 128), "");
-        GUI.Label(new Rect(16, 12, 850, 122), s);
+            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, R rescatter, F1 stats";
+        GUI.Box(new Rect(8, 8, 900, 146), "");
+        GUI.Label(new Rect(16, 12, 890, 140), s);
     }
 }

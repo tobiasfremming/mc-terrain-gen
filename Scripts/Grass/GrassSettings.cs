@@ -117,7 +117,7 @@ public class GrassSettings : ScriptableObject
     public float occlusionDepthMargin = 1f;
 
     [Header("Interaction")]
-    [Tooltip("Blades within this radius of the viewer bend away from it (the WindField's trample radius). 0 = off.")]
+    [Tooltip("Blades within this radius of the viewer bend away from it (the radius of the viewer's GrassBender in TerrainGrass and GrassLab). 0 = off.")]
     public float trampleRadius = 1.1f;
 
     [Header("Budget")]
@@ -133,8 +133,18 @@ public class GrassSettings : ScriptableObject
     [Header("Rendering")]
     public Material material;
     public ComputeShader compute;
-    public bool castShadows = false;
+    [Tooltip("Blades within shadowDistance cast shadows (a separate 3-segment ShadowsOnly draw, culled by distance and a light-swept frustum test, never by the camera frustum or Hi-Z, so off-screen and hidden blades still throw their shadows into view).")]
+    public bool castShadows = true;
+    [Tooltip("Blades receive the main light's shadows (terrain, rocks, trees and, with castShadows, each other) in the Forward pass.")]
     public bool receiveShadows = true;
+    [Tooltip("Metres from the eye. Only blades nearer than this cast shadows (frame-time guard: the shadow pass draws 7 vertices per blade, every cascade it overlaps).")]
+    public float shadowDistance = 25f;
+    [Tooltip("Metres. Each blade's own shadow cutoff is dithered over the last this many metres before shadowDistance (a per-blade hash), so the casters thin out instead of a ring popping as you move.")]
+    public float shadowFadeBand = 3f;
+    [Tooltip("Metres. The shadow pass pushes every blade this far away from the light on top of URP's depth/normal bias (the 3-segment caster and the 7-segment receiver differ by up to a few mm, and thin blades self-shadow at grazing angles). Too much: shadows detach from the roots (peter-panning).")]
+    [Range(0f, 0.2f)] public float shadowDepthOffset = 0.03f;
+    [Tooltip("Beyond shadowDistance blades cast nothing, so they would look brighter than the self-shadowed near field. This darkens their sun light toward the root, x (1 - t), by up to this much, faded in over the same band. 0 = off.")]
+    [Range(0f, 1f)] public float shadowFakeStrength = 0.3f;
     [Tooltip("GrassLab's ground when its own groundMaterial is empty: soil near, the grass colour painted in far away (GrassLabGround.shader). TODO(sandterrain): the real terrain shader gets GrassFarColor later.")]
     public Material groundMaterial;
 
@@ -201,6 +211,8 @@ public class GrassSettings : ScriptableObject
         highLodDistance = Mathf.Max(0f, highLodDistance);
         morphRange = Mathf.Clamp(morphRange, 0.01f, Mathf.Max(0.01f, highLodDistance));
         shortBladeHeight = Mathf.Max(0f, shortBladeHeight);
+        shadowDistance = Mathf.Max(0f, shadowDistance);
+        shadowFadeBand = Mathf.Clamp(shadowFadeBand, 0f, shadowDistance);
         slotCapacity = Mathf.Clamp(slotCapacity, 64, 1 << 18);
         maxSlots = Mathf.Clamp(maxSlots, 1, 2048);
         maxVisiblePerLod = Mathf.Clamp(maxVisiblePerLod, 1024, 1 << 22);

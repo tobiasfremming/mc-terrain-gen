@@ -84,6 +84,37 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0f, GrassBladeCpu.LodMorph(highLod - morphRange, highLod, morphRange), 0f, "unmorphed at the band's start");
         }
 
+        // Look pass 1 Task 6 (Task 4 review): the sway clock is the wind time wrapped by SwayPeriod, and the bob/flutter
+        // frequencies are snapped to whole cycles per period, so a wrapped clock gives the same sway as the true one,
+        // even after days (a raw float clock would be 8 ms coarse there). One seed of hashes.
+        [Test]
+        public void Sway_TimeWrapIsSeamless()
+        {
+            Assert.AreEqual(1.5f, WindField.WrapSwayTime(WindField.SwayPeriod * 1000.0 + 1.5), 1e-6f, "wrap");
+            Assert.AreEqual((float)WindField.SwayPeriod, GrassBladeCpu.SwayPeriod, 0f, "one period");
+            var rng = new System.Random(20261222);
+            for (int k = 0; k < 16; k++)
+            {
+                float hb = (float)rng.NextDouble(), hf = (float)rng.NextDouble();
+                // one period later is the same sway (the wrap is seamless)
+                foreach (float time in new[] { 0.37f, 13.1f, 200f })
+                {
+                    float later = time + GrassBladeCpu.SwayPeriod;
+                    Assert.AreEqual(GrassBladeCpu.Bob(time, hb, 0.6f, 0.5f, 2.2f, 0.02f, 0.06f),
+                                    GrassBladeCpu.Bob(later, hb, 0.6f, 0.5f, 2.2f, 0.02f, 0.06f), 5e-4f, "bob, t " + time);
+                    Assert.AreEqual(GrassBladeCpu.Flutter(time, hf, 0.7f, 4.5f, 0.015f, 0.05f),
+                                    GrassBladeCpu.Flutter(later, hf, 0.7f, 4.5f, 0.015f, 0.05f), 5e-4f, "flutter, t " + time);
+                }
+                // three days in: the wrapped clock matches a double-precision reference of the true time
+                double tTrue = 3.0 * 86400.0 + 0.123 + k;
+                double hz = GrassBladeCpu.SwayHz(4.5f * (1f + GrassBladeCpu.FlutterHzVar * (2f * hf - 1f)));
+                double cycles = hz * tTrue; cycles -= System.Math.Floor(cycles);
+                double reference = System.Math.Sin(2.0 * System.Math.PI * cycles + hf * 6.2831853) * (0.015 + 0.05 * 0.7);
+                float wrapped = GrassBladeCpu.Flutter(WindField.WrapSwayTime(tTrue), hf, 0.7f, 4.5f, 0.015f, 0.05f);
+                Assert.AreEqual(reference, wrapped, 5e-4, "three days in, hash " + hf);
+            }
+        }
+
         // Look pass 1 Task 4 (Review Focus 1): the lean comes from the absolute wind speed, so calm air leaves the blades
         // within their static tilt and only strong wind lays them over. 2 m/s: < 0.1 rad extra; 12 m/s: > 0.7 rad. The
         // tip push tan(lean) turns an upright blade's chord by exactly the lean (GrassControlPoints' mapping).

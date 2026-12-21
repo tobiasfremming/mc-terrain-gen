@@ -11,14 +11,20 @@
 //   _Segments      strip segments for this draw (index buffer must match): 7 high, 3 low
 //   _GrassLod      x high-LOD distance, y morph range, z 1 = this draw is the high LOD (it morphs)
 //   _GrassEye      the eye CSCull measured from: the far widen/shrink and the morph use the same distance
+//   _GrassShadow   shadows (look pass 1 Task 7): the LOD draws cast nothing; a third ShadowsOnly draw (3 segments) holds
+//                  the blades within shadowDistance, culled by distance + a light-swept frustum test, not by the
+//                  camera frustum or Hi-Z. Far blades get a cheap fake self-shadow in Forward instead.
 //
 // Shading (Ghost of Tsushima, grass-ghost Task 7): hand-lit main light with wrap, SH ambient, main-light shadows.
 //   albedo        biome base -> tip by t^0.8 (the record's tip already carries dryness/clump yellow), toward a dry
 //                 yellow by _TipYellow x t^2, x a per-blade tint 0.88..1.12 (BuildBlade: AlbedoDebug reads this),
 //                 then in the Forward pass x _GrassColorTex (world xz / _ColorTile, 2x detail convention) x
 //                 _GrassVeinTex across the width (normalised by its mean)
-//   specular      GGX on the rounded normal, roughness lerp(0.6, 0.25, _GrassGlossTex across the width), x _Specular
-//                 x sun shadow, widened by the specular AA
+//   specular      GGX x Schlick Fresnel (F0 0.045) on the spec normal (the shading normal leaned toward the clump/terrain
+//                 up by _SpecNormalUp, so upright blades catch the sun), smoothness = _GrassGlossTex across the width
+//                 x lerp(0.75, 1.1, t) toward the tip (cap 0.9), x _Specular (1) x sun shadow x (1 - 0.3 far), widened
+//                 by the specular AA; far, the roughness goes to 0.5 (a broad sheen, not a mirror stripe); capped at 16
+//                 in float before any half maths; the far sheen is kept (GoT reduces far gloss, it does not remove it)
 //   translucency  saturate(dot(V, -L))^4 x _Translucency x (0.3 + 0.7 t) x (1 - AO), tinted (1, 0.95, 0.55)
 //   AO            constant root darkening (_RootDarken) x baked AO; its root/tip gradient fades with the far flatten
 //   far blend     the shading normal goes from the rounded blade normal to the terrain up (the clump normal) over
@@ -29,7 +35,7 @@
 //   pixel floor   a blade is never narrower than _PixelFloor.y pixels: it widens, and GrassScatter.compute's
 //                 CSCull keeps 1 / widen of the blades, so the covered area stays the same (fewer, wider blades)
 //   far flatten   with the distance fade the colour goes to the blade's mean (no root/tip or per-blade tint
-//                 contrast) and the sheen and tip translucency fade out (_FarFlatten)
+//                 contrast) and the tip translucency fades out (_FarFlatten); the sheen only drops 30 %
 //   specular AA   the sheen's exponent widens with the normal's change across the pixel
 //   motion        a MotionVectors pass rebuilds the blade at last frame's time (wind), so TAA does not ghost
 Shader "MarchingCubes/Grass"
@@ -39,7 +45,8 @@ Shader "MarchingCubes/Grass"
         _Wrap ("Wrap lighting", Range(0, 1)) = 0.45
         _AmbientFloor ("Ambient floor", Range(0, 1)) = 0.12
         _Translucency ("Translucency (back-lit)", Range(0, 2)) = 0.6
-        _Specular ("Specular", Range(0, 1)) = 0.35
+        _Specular ("Specular", Range(0, 1)) = 1
+        _SpecNormalUp ("Spec normal toward the clump/terrain normal", Range(0, 1)) = 0.4
         _RootDarken ("Root darkening", Range(0, 1)) = 0.55
         _FarFlatten ("Flatten colour and shine with the distance fade", Range(0, 1)) = 0.8
         _TipYellow ("Tip yellow", Range(0, 1)) = 0.35
@@ -68,6 +75,7 @@ Shader "MarchingCubes/Grass"
         half _AmbientFloor;
         half _Translucency;
         half _Specular;
+        half _SpecNormalUp;
         half _RootDarken;
         half _FarFlatten;
         half _TipYellow;
@@ -92,6 +100,7 @@ Shader "MarchingCubes/Grass"
         float4 _GrassEye;     // xyz: the eye CSCull measured distances from
         float4 _PlanetCenter; // w = 1 on a globe
         float4 _PixelFloor;   // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
+        float4 _GrassShadow;  // x shadowDistance, y its fade band, z far fake strength (0 = no casters), w shadow-pass depth offset (m)
 
         struct BladeVertex
         {
@@ -100,6 +109,7 @@ Shader "MarchingCubes/Grass"
             float3 faceN;      // rounded normal, face part (GrassRoundedNormalParts)
             float3 acrossN;    // rounded normal, across part
             float3 up;         // the blade's up (terrain normal): the far blend's clump normal
+            float3 restFacing; // the blade's face normal at rest (per blade): the ShadowCaster's normal flip
             half side;         // -1 .. 1 across the blade (0 at the tip)
             half3 albedo;      // without the texture terms (AlbedoDebug)
             half t;        // 0 root .. 1 tip
@@ -120,7 +130,7 @@ Shader "MarchingCubes/Grass"
         // The per-blade inputs of the sway (bob + flutter), the same for every vertex of a blade (look pass 1 Task 4).
         struct GrassSway
         {
-            float time;      // _Time.y, or _LastTimeParameters.x for the motion-vector pass' previous position
+            float time;      // _WindSwayTime.x (wind clock mod 256 s), or .y for the motion-vector pass' previous position
             float hashBob;   // 0..1, the bob's phase and frequency spread
             float hashFlut;  // 0..1, the flutter's (an independent hash)
             float wind01;    // saturate(U / leanU0), U the local wind speed (m/s)
@@ -171,7 +181,8 @@ Shader "MarchingCubes/Grass"
             return GrassTangentDir(up, ang);
         }
 
-        // windTime: _Time.y for this frame, _LastTimeParameters.x for the motion-vector pass' previous position;
+        // windTime: _WindSwayTime.x for this frame, .y for the motion-vector pass' previous position (both the wind
+        // clock wrapped by GRASS_SWAY_PERIOD; the sway snaps its frequencies to it, GrassSwayHz);
         // prevWind picks WindSamplePrev for that pass.
         BladeVertex BuildBladeAt(uint vid, uint iid, float windTime, bool prevWind)
         {
@@ -235,10 +246,12 @@ Shader "MarchingCubes/Grass"
             float wind01 = saturate(windU * _WindGrass.z);
 
             // --- fine per-blade noise (no texture): ~1.5 m value noise scrolling at 3x the global wind, along the local
-            // wind, x wind01 (none in calm air): chaos finer than the 1.25 m wind texels hold.
+            // wind, x the lean fraction 1 - exp(-U^2 / U0^2) (the lean's own U^2 drag curve: 0.06 at 2 m/s, 0.9 at
+            // 12 m/s, so calm air adds almost nothing): chaos finer than the 1.25 m wind texels hold.
             precise float fineN = WindFineNoise(b.pos.xz, prevWind ? _WindFinePrev : _WindFine);
             precise float3 windDir = windU > 1e-4 ? ws.xyz / windU : float3(0.0, 0.0, 0.0);
-            precise float3 fine = (windDir - up * dot(windDir, up)) * (fineN * _WindFine.y * wind01);
+            precise float leanFrac = 1.0 - exp(-(windU * windU) * _WindGrass.y);
+            precise float3 fine = (windDir - up * dot(windDir, up)) * (fineN * _WindFine.y * leanFrac);
             wind += fine;
 
             float hash01 = GrassHash01(GrassBladeHash(b) ^ 0x2C1B3C6Du);
@@ -292,6 +305,7 @@ Shader "MarchingCubes/Grass"
             o.faceN = faceN;
             o.acrossN = acrossN;
             o.up = up;
+            o.restFacing = facingDir;
             o.side = (half)side;
             o.albedo = GrassBladeAlbedo(base, tipC, (half)t) * tint;
             o.t = (half)t;
@@ -301,7 +315,7 @@ Shader "MarchingCubes/Grass"
             return o;
         }
 
-        BladeVertex BuildBlade(uint vid, uint iid) { return BuildBladeAt(vid, iid, _Time.y, false); }
+        BladeVertex BuildBlade(uint vid, uint iid) { return BuildBladeAt(vid, iid, _WindSwayTime.x, false); }
         ENDHLSL
 
         Pass
@@ -321,7 +335,16 @@ Shader "MarchingCubes/Grass"
             TEXTURE2D(_GrassVeinTex);  SAMPLER(sampler_GrassVeinTex);
             TEXTURE2D(_GrassGlossTex); SAMPLER(sampler_GrassGlossTex);
 
-            #define GRASS_SPEC_F0 0.04   // dielectric reflectance at normal incidence
+            #define GRASS_SPEC_F0 0.045       // waxy leaf cuticle reflectance at normal incidence (Schlick Fresnel base)
+            #define GRASS_TIP_GLOSS_ROOT 0.75  // smoothness x lerp(root, tip, t): the gloss rises toward the tip (GoT)
+            #define GRASS_TIP_GLOSS_TIP 1.1
+            #define GRASS_SMOOTH_MAX 0.9       // the tip ramp never makes a mirror (and keeps the spec AA in range)
+            #define GRASS_FAR_ROUGH 0.5        // far: roughness -> 0.5 by the fade end (the far normal is ~constant, so the
+                                               // spec AA sees no variance: without this the far field is a mirror stripe)
+            #define GRASS_SPEC_CAP 16.0        // spec (x the light colour) never above 16: a glint of 16x the sun is white
+                                               // after tonemapping anyway; above it only feeds bloom/TAA fireflies, and the
+                                               // GGX peak (~5e4 at nh = 1) must not reach half (65504 x an HDR sun = inf)
+            #define GRASS_SPEC_FAR_DROP 0.3    // spec x (1 - 0.3 far): GoT reduces gloss with distance, it keeps the sheen
 
             struct Varyings
             {
@@ -355,7 +378,10 @@ Shader "MarchingCubes/Grass"
                 float3 posWS = i.posU.xyz;
                 float u = i.posU.w;
                 float3 nS = GrassShadingNormal(i.faceNFar.xyz, i.acrossN, i.up, i.faceNFar.w, isFront);
-                float specVar = MC_NormalVariance(nS);   // before any branch: derivatives
+                // Spec normal: the shading normal leaned toward the clump/terrain normal (up) by _SpecNormalUp, so an
+                // upright blade (rounded normal near horizontal) can reach the sun's half-vector; diffuse keeps nS.
+                float3 nSpec = normalize(lerp(nS, (float3)i.up, (float)_SpecNormalUp));
+                float specVar = MC_NormalVariance(nSpec);   // before any branch: derivatives
                 half3 n = (half3)nS;
                 half farFlat = i.misc.z;
                 half t = i.color.a;
@@ -380,6 +406,12 @@ Shader "MarchingCubes/Grass"
                 [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
                     L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
             #endif
+                // Beyond shadowDistance no blade casts (Task 7), so the far field would read brighter than the near one,
+                // which the blades shadow themselves: a cheap fake, the sun dimmed toward the root by up to
+                // _GrassShadow.z x (1 - t), faded in over the casters' own cutoff band. Multiplies the terrain's real
+                // shadow the blade stands in (already in shadowAttenuation).
+                half fakeW = (half)(_GrassShadow.z * smoothstep(_GrassShadow.x - _GrassShadow.y, _GrassShadow.x, distance(posWS, _GrassEye.xyz)));
+                L.shadowAttenuation *= 1.0h - fakeW * (1.0h - tShade);
                 half3 V = (half3)normalize(_WorldSpaceCameraPos - posWS);
                 half3 Ld = (half3)L.direction;
 
@@ -393,26 +425,36 @@ Shader "MarchingCubes/Grass"
 
                 // --- translucency: thin blades glow when the sun is behind them, more toward the tip, less where
                 // occluded; warm-tinted (the light comes through chlorophyll). Fades with the far flatten (shine).
-                half shine = 1.0h - farFlat;   // sub-pixel blades far away: no glints
+                half shine = 1.0h - farFlat;   // sub-pixel blades far away: no tip glow
                 half back = pow(saturate(dot(V, -Ld)), 4.0h);
                 half3 trans = back * _Translucency * (0.3h + 0.7h * tShade) * occ * half3(1.0h, 0.95h, 0.55h)
                             * (L.shadowAttenuation * shine);
                 sun += L.color * trans;
 
-                // --- specular: GGX (URP's minimal-roughness D x V approximation) on the rounded normal, roughness from
-                // the gloss strip, widened by the specular AA (alpha^2 + normal variance).
-                float rough = lerp(0.6, 0.25, (float)gloss);
+                // --- specular (GoT "very glossy"): GGX (URP's minimal-roughness D x V approximation) on the spec normal,
+                // smoothness = the gloss strip (0.85 vein .. 0.55 edges) x lerp(0.75, 1.1, t) toward the tip,
+                // widened by the specular AA (alpha^2 + normal variance); Schlick Fresnel from F0 0.045. White light
+                // only (never tints the albedo). Far: x (1 - 0.3 far), the field-wide sheen stays to the fade end.
+                float smoothness = min((float)gloss * lerp(GRASS_TIP_GLOSS_ROOT, GRASS_TIP_GLOSS_TIP, (float)t), GRASS_SMOOTH_MAX);
+                float farS = saturate(i.faceNFar.w);
+                float rough = lerp(1.0 - smoothness, GRASS_FAR_ROUGH, farS);   // perceptual; alpha = rough^2, alpha^2 = rough^4
                 float a2 = MC_SpecAAAlpha2(rough * rough * rough * rough, specVar);
                 float3 H = normalize((float3)Ld + (float3)V);
-                float nh = saturate(dot(nS, H));
+                float nh = saturate(dot(nSpec, H));
                 float lh = saturate(dot((float3)Ld, H));
                 float d = nh * nh * (a2 - 1.0) + 1.00001;
                 float ggx = a2 / ((d * d) * max(0.1, lh * lh) * (sqrt(a2) * 4.0 + 2.0));
-                half spec = (half)(ggx * GRASS_SPEC_F0 * saturate((float)ndl)) * _Specular * L.shadowAttenuation * shine;
+                float fl = 1.0 - lh;
+                float fresnel = GRASS_SPEC_F0 + (1.0 - GRASS_SPEC_F0) * ((fl * fl) * (fl * fl) * fl);
+                float specFar = 1.0 - GRASS_SPEC_FAR_DROP * farS;
+                // float until capped: the raw peak overflows half
+                float spec = min(ggx * fresnel * saturate(dot(nSpec, (float3)Ld)) * specFar, GRASS_SPEC_CAP)
+                           * (float)_Specular * (float)L.shadowAttenuation;
+                half3 specRGB = (half3)((float3)L.color * spec);
 
                 half3 ambient = SampleSH(n) * occ;
 
-                half3 rgb = albedo * (sun * lerp(0.75h, 1.0h, occ) + ambient) + L.color * spec;
+                half3 rgb = albedo * (sun * lerp(0.75h, 1.0h, occ) + ambient) + specRGB;
                 rgb = MixFog(rgb, i.misc.y);
                 return half4(rgb, 1.0h);
             }
@@ -441,13 +483,24 @@ Shader "MarchingCubes/Grass"
 
             Varyings ShadowVert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             {
+                // GrassSystem's shadow bin only (ShadowsOnly, 3 segments, no morph; short blades as the same twins as
+                // bin 1): the same BuildBlade chain as every other pass, so the caster is the drawn blade up to the
+                // 7-vs-3-segment chord near the camera, which the offset below covers.
                 BladeVertex b = BuildBlade(vid, iid);
             #if _CASTING_PUNCTUAL_LIGHT_SHADOW
                 float3 lightDir = normalize(_LightPosition - b.posWS);
             #else
                 float3 lightDir = _LightDirection;
             #endif
-                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(b.posWS, b.normalWS, lightDir));
+                // Self-shadow acne on a double-sided strip: URP's normal bias moves the caster along -normal, which is
+                // away from the light only for the normal facing the light, so flip it to face the light (the full
+                // normal bias then lands at grazing angles, where acne starts); then push the caster a further
+                // _GrassShadow.w metres away from the light (chord + sway mismatch; shadowDepthOffset).
+                // The flip is decided once per blade, from its rest face normal: per vertex, the rounded normal's two
+                // edges flip differently at grazing light and the bias would narrow / widen the blade by 2x the bias.
+                float3 nL = dot(b.restFacing, lightDir) < 0.0 ? -b.normalWS : b.normalWS;
+                float3 casterWS = b.posWS - lightDir * _GrassShadow.w;
+                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(casterWS, nL, lightDir));
             #if UNITY_REVERSED_Z
                 positionCS.z = min(positionCS.z, UNITY_NEAR_CLIP_VALUE);
             #else
@@ -553,8 +606,8 @@ Shader "MarchingCubes/Grass"
 
             Varyings MotionVert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             {
-                BladeVertex b = BuildBladeAt(vid, iid, _Time.y, false);
-                BladeVertex p = BuildBladeAt(vid, iid, _LastTimeParameters.x, true);
+                BladeVertex b = BuildBladeAt(vid, iid, _WindSwayTime.x, false);
+                BladeVertex p = BuildBladeAt(vid, iid, _WindSwayTime.y, true);
                 Varyings o;
                 precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.curCS = mul(_NonJitteredViewProjMatrix, float4(b.posWS, 1.0));

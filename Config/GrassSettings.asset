@@ -68,6 +68,10 @@ MonoBehaviour:
   scattersPerFrame: 24
   material: {fileID: 2100000, guid: c13ccce4a42d4502a862b9d37bf6c6ba, type: 2}
   compute: {fileID: 7200000, guid: e0f06f91da464ac1afc861d2b94e8337, type: 3}
-  castShadows: 0
+  castShadows: 1
   receiveShadows: 1
+  shadowDistance: 25
+  shadowFadeBand: 3
+  shadowDepthOffset: 0.03
+  shadowFakeStrength: 0.3
   groundMaterial: {fileID: 2100000, guid: 3e9a5c71d0b84a2f9c6d18e7b4a05f32, type: 2}

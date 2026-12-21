@@ -11,6 +11,15 @@
 #define GRASS_LOW_SEGMENTS 3u
 #define GRASS_SECOND_BLADE 0x80000000u   // visible-list flag: draw the short blade's second blade
 #define GRASS_SECOND_OFFSET 0.06         // metres along sideDir
+// Shadow casters (look pass 1 Task 7): a third visible-list region / indirect draw after the LOD bins, 3 segments,
+// drawn ShadowsOnly. Blades within shadowDistance, culled by distance and a light-swept frustum test only (no camera
+// frustum, no Hi-Z: an off-screen or hidden blade can still throw its shadow into view). Short blades near the camera
+// go in as twins, exactly as in bin 1, so caster and receiver are the same shape.
+#define GRASS_SHADOW_BIN GRASS_LOD_COUNT
+#define GRASS_BIN_COUNT (GRASS_LOD_COUNT + 1u)
+// _VisibleSlots.z: which lists a slot feeds (the CPU slot tests).
+#define GRASS_SLOT_MAIN 1u
+#define GRASS_SLOT_SHADOW 2u
 
 // 32 bytes (GrassSystem.BladeStride). Every field is written by CSScatter
 // from world-keyed hashes, so a rebuilt chunk gets the same blades back.

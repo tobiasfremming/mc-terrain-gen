@@ -2,17 +2,27 @@
 // Ghost of Tsushima's wind (Rockenbeck, GDC 2021): Vector + Noise + Vorticles + Displacement.
 //
 //   CSAdvectVorticles  gusts and vortices drift with the global wind; every vorticle ages (dead once age >= life)
-//   CSWind             _WindOut = global vector + pressure-noise wind + the vorticle sum (m/s), b = gust 0..1
+//   CSWind             _WindOut = (global vector + pressure-noise wind) x (1 + gustStrength x gust) + the vorticle
+//                      sum (m/s), b = gust 0..1 (the gust layer, or a vorticle's push in global speeds if larger)
 //   CSInteract         _InteractOut = the grass spring per texel (tip push rg, velocity ba, blade heights): underdamped
 //                      (WindSettings.responseHz / responseDamping) toward a rest point = the wind lean of this frame's
-//                      _WindOut (WindLeanPush) + the trample around the target, kicked by the frame's impulses; reads
+//                      _WindOut (WindLeanPush) + every GrassBender's splat (_Benders), kicked by the frame's impulses; reads
 //                      last frame's texture shifted by the whole-texel snap of the origin, so nothing smears when the
 //                      camera moves; a texel with no history (new at the edge, or the first frame) starts at its rest
 //
-// The noise term is the World Domain's wind formula (WORLD_DOMAIN.md, Buffer C) on a living pressure field:
-//   p = fBm(xz / large + advect, t evolve) + 0.5 fBm(xz / small + advect, t evolve)
-//   v = -grad p x gain + rot90(grad p) x coriolis,  v / (1 + |v|) x globalSpeed x strengthScale
+// The noise term is the World Domain's wind formula (WORLD_DOMAIN.md, Buffer C) on a living pressure field of three
+// layers (look pass 1 Task 5: chaos), each its own fBm, scrolled downwind at pressureScroll x the global speed and
+// evolving at pressureEvolve x the same factor (the small ones faster), weighted by pressureWeights; the large one is
+// domain-warped (pressureWarp, noise units); sub-octaves finer than 2.5 wind texels are dropped (WindField.cs):
+//   grad p = sum_i w_i grad fBm_i(xz / scale_i + advect_i, t evolve_i)
+//   v = -grad p x gain + rot90(grad p) x coriolis,  v / (1 + softness |v|) x globalSpeed x strengthScale
 // grad p is taken in noise units (per scale length), as World Domain takes it in its own uv units.
+//
+// The gust layer (GoT: a time-varying noise magnitude scrolled downwind, "you can see gusts blow through"):
+//   g = smoothstep(0.57 -+ gustBand / 2, 0.65 n1 + 0.35 n2 + coverage offset), n1 / n2 value noise in the wind frame,
+//   gustStretch x as long along the wind as across (0.5: bands across the wind, walls that travel) and scrolled by the
+//   accumulated distance (the integral of the global speed, doubles); the leading (downwind) edge is sharpened and the
+//   tail drawn out by two taps ahead, blended smoothly. Mirrored by WindField.GustAt.
 // TODO(world-domain): local pressure from the World Domain pressure map instead of fBm.
 #pragma kernel CSAdvectVorticles
 #pragma kernel CSWind
@@ -28,6 +38,10 @@ Texture2D<float4> _WindIn;            // CSInteract: this frame's wind texture (
 SamplerState s_windin_linear_clamp_sampler;
 RWStructuredBuffer<WindVorticle> _Vorticles;
 StructuredBuffer<float4> _Impulses;   // 2 per impulse: (pos.xyz, radius), (push.xyz, 0)
+StructuredBuffer<float4> _Benders;    // 2 per GrassBender (GrassBender.Gather): (foot x, foot z, radius, push),
+                                      // (trail x, trail z, drag x, drag z); _BenderCount of them, <= WindField.MaxBenders
+int _BenderCount;
+float4 _BenderParams;     // x trail taper (WindSettings.benderTrailTaper: push share at the trail's end)
 
 int _Res;                 // wind texture size
 int _InteractRes;         // interaction texture size
@@ -35,12 +49,18 @@ float4 _Origin;           // wind: xy world x/z min corner, z texel (m), w exten
 float4 _InteractOriginCs; // interaction: the same
 int4 _InteractShift;      // xy: last frame's texel = this frame's + shift
 float4 _Global;           // xy global vector (m/s, x strengthScale), z globalSpeed, w strengthScale
-float4 _Pressure;         // x 1 / large scale, y 1 / small scale, z gain, w coriolis
-float4 _Advect;           // xy large-octave offset, zw small-octave offset (noise units)
-float4 _Evolve;           // x evolve time large, y evolve time small (noise units)
+float4 _Pressure;         // x gain, y coriolis, z softness (v / (1 + softness |v|)), w large-layer warp (noise units)
+float4 _PressureInv;      // xyz 1 / scale of the large, mid, small layer (1 / m)
+float4 _PressureW;        // xyz layer weights
+int4 _Octaves;            // xyz fBm sub-octaves per layer (those of at least 2.5 texels; 0 = layer off)
+float4 _Advect;           // xy large-layer offset, zw mid-layer offset (noise units)
+float4 _Advect2;          // xy small-layer offset (noise units)
+float4 _Evolve;           // xyz evolve time per layer (noise units)
+float4 _Gust;             // xy global wind direction (unit, world x / z), z 1 / along scale, w 1 / across scale (1 / m)
+float4 _Gust2;            // x scroll (along noise units), y evolve time, z coverage offset, w gustStrength
+float4 _Gust3;            // x tail tap distance (along noise units), y band half-width (gustBand / 2)
 float4 _Spring;           // x k = (2 pi responseHz)^2, y damping 2 zeta omega, z max |push|, w substeps
 float4 _Lean;             // x leanMax (rad), y 1 / leanU0^2
-float4 _Trample;          // xy world x/z, z radius (0 = off), w push (blade heights at the centre)
 float _Dt;
 int _ImpulseCount;
 
@@ -72,38 +92,87 @@ float WindValueNoise3(float3 p)
     return lerp(a, b, u.z);
 }
 
-// 3 octaves, 0..1
-float WindFbm3(float3 p)
+// up to 3 sub-octaves (n of them; the ones finer than 2.5 texels are left out by WindField.cs), 0..1
+float WindFbmN(float3 p, int n)
 {
-    float s = 0.0, a = 0.5;
+    float s = 0.0, a = 0.5, norm = 0.0;
     [unroll] for (int o = 0; o < 3; o++)
     {
-        s += a * WindValueNoise3(p);
+        if (o < n) { s += a * WindValueNoise3(p); norm += a; }
         p = p * 2.03 + float3(17.1, 31.7, 5.3);
         a *= 0.5;
     }
-    return s * (1.0 / 0.875);
+    return norm > 0.0 ? s / norm : 0.0;
 }
 
-// d fBm / d q at q (noise units), central differences
-float2 WindFbmGrad(float2 q, float t)
+// One pressure layer at q (noise units), domain-warped by warp noise units (0: none).
+float WindLayerPressure(float2 q, float t, int n, float warp)
 {
+    if (warp > 0.0)
+    {
+        float2 w = float2(WindValueNoise3(float3(q * 0.7 + float2(71.3, 19.1), t)),
+                          WindValueNoise3(float3(q * 0.7 + float2(-23.7, 57.9), t))) * 2.0 - 1.0;
+        q += w * warp;
+    }
+    return WindFbmN(float3(q, t), n);
+}
+
+// d p / d q of one layer (noise units), central differences (through the warp)
+float2 WindLayerGrad(float2 q, float t, int n, float warp)
+{
+    if (n <= 0) return float2(0.0, 0.0);
     const float e = 0.05;
-    float dx = WindFbm3(float3(q.x + e, q.y, t)) - WindFbm3(float3(q.x - e, q.y, t));
-    float dy = WindFbm3(float3(q.x, q.y + e, t)) - WindFbm3(float3(q.x, q.y - e, t));
+    float dx = WindLayerPressure(q + float2(e, 0.0), t, n, warp) - WindLayerPressure(q - float2(e, 0.0), t, n, warp);
+    float dy = WindLayerPressure(q + float2(0.0, e), t, n, warp) - WindLayerPressure(q - float2(0.0, e), t, n, warp);
     return float2(dx, dy) * (0.5 / e);
 }
 
 // The pressure-noise wind (m/s, world x / z) at world x/z.
 float2 WindNoiseVelocity(float2 xz)
 {
-    float2 qL = xz * _Pressure.x + _Advect.xy;
-    float2 qS = xz * _Pressure.y + _Advect.zw;
-    // the small octave is a separate field: shifted in time so it does not repeat the large one
-    float2 grad = WindFbmGrad(qL, _Evolve.x) + 0.5 * WindFbmGrad(qS, _Evolve.y + 41.7);
+    float2 qL = xz * _PressureInv.x + _Advect.xy;
+    float2 qM = xz * _PressureInv.y + _Advect.zw;
+    float2 qS = xz * _PressureInv.z + _Advect2.xy;
+    // each layer is a separate field: shifted in time so it does not repeat another
+    float2 grad = _PressureW.x * WindLayerGrad(qL, _Evolve.x, _Octaves.x, _Pressure.w)
+                + _PressureW.y * WindLayerGrad(qM, _Evolve.y + 41.7, _Octaves.y, 0.0)
+                + _PressureW.z * WindLayerGrad(qS, _Evolve.z + 83.1, _Octaves.z, 0.0);
     float2 rotation = float2(-grad.y, grad.x);
-    float2 v = -grad * _Pressure.z + rotation * _Pressure.w;
-    return v / (1.0 + length(v)) * (_Global.z * _Global.w);
+    float2 v = -grad * _Pressure.x + rotation * _Pressure.y;
+    return v / (1.0 + _Pressure.z * length(v)) * (_Global.z * _Global.w);
+}
+
+// --- the gust layer (mirrored by WindField.GustNoise / GustAt; keep them in step)
+#define WIND_GUST_CENTRE 0.57      // the band's centre on the noise (the brief's smoothstep(0.32, 0.82) is centre 0.57 +- 0.25)
+#define WIND_GUST_FRONT_BAND 0.35  // the leading edge uses this fraction of the band: a steeper rise at the same contour
+
+// the gust noise in the wind frame (along, across: noise units), t its evolve time; + the coverage offset
+float WindGustNoise(float2 g, float t)
+{
+    float n1 = WindValueNoise3(float3(g, t));
+    float n2 = WindValueNoise3(float3(g * 2.13 + float2(37.2, 11.9), t * 1.6 + 23.1));
+    return 0.65 * n1 + 0.35 * n2 + _Gust2.z;
+}
+
+// 0..1 at world x/z. Two taps downwind (_Gust3.x along cells): where the gust ahead is weaker we are at its leading
+// edge, which takes the narrower band (a sharp front); the gusts ahead are then blended in smoothly,
+// s += (1 - s) 0.85 g1, s += (1 - s) 0.6 g2, so a gust that has passed leaves a long tail (no max: no slope kinks).
+float WindGust(float2 xz)
+{
+    float2 d = _Gust.xy;
+    float2 g = float2(dot(xz, d) * _Gust.z + _Gust2.x, (xz.y * d.x - xz.x * d.y) * _Gust.w);
+    float t = _Gust2.y, hw = _Gust3.y;
+    float n0 = WindGustNoise(g, t);
+    float n1 = WindGustNoise(g + float2(_Gust3.x, 0.0), t);
+    float n2 = WindGustNoise(g + float2(2.0 * _Gust3.x, 0.0), t);
+    float g0 = smoothstep(WIND_GUST_CENTRE - hw, WIND_GUST_CENTRE + hw, n0);
+    float g1 = smoothstep(WIND_GUST_CENTRE - hw, WIND_GUST_CENTRE + hw, n1);
+    float g2 = smoothstep(WIND_GUST_CENTRE - hw, WIND_GUST_CENTRE + hw, n2);
+    float sharp = smoothstep(WIND_GUST_CENTRE - hw * WIND_GUST_FRONT_BAND, WIND_GUST_CENTRE + hw * WIND_GUST_FRONT_BAND, n0);
+    float s = lerp(g0, sharp, smoothstep(0.0, 0.25, g0 - g1));
+    s += (1.0 - s) * 0.85 * g1;
+    s += (1.0 - s) * 0.6 * g2;
+    return s;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -125,7 +194,8 @@ void CSWind(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= (uint2)_Res)) return;
     float2 xz = _Origin.xy + (float2(id.xy) + 0.5) * _Origin.z;
 
-    float2 wind = _Global.xy + WindNoiseVelocity(xz);
+    float gust = WindGust(xz);
+    float2 wind = (_Global.xy + WindNoiseVelocity(xz)) * (1.0 + _Gust2.w * gust);
     float2 vort = 0.0;
     for (uint i = 0; i < WIND_MAX_VORTICLES; i++)
     {
@@ -134,12 +204,12 @@ void CSWind(uint3 id : SV_DispatchThreadID)
         vort += WindVorticleVelocity(v, xz);
     }
     wind += vort;
-    // gust: how far the local wind runs above the global one, in global speeds
-    float gust = saturate((length(wind) - length(_Global.xy)) / max(_Global.z, 0.1));
+    // b: the gust layer, or a vorticle's push in global speeds where that is larger (blasts, wingbeats flutter too)
+    gust = max(gust, saturate(length(vort) / max(_Global.z * _Global.w, 0.1)));
     _WindOut[id.xy] = float4(wind, gust, 0.0);
 }
 
-// --- the grass spring's rest point, by source (look pass 1 Task 4). Task 8 adds the GrassBender splats here.
+// --- the grass spring's rest point, by source (look pass 1 Task 4): the wind lean + the GrassBender splats (Task 8).
 // The wind lean at world x/z: this frame's wind texture (bilinear, faded to the global vector at its edge, as
 // WindSample) through WindLeanPush, so a blade at rest in the spring leans exactly as the direct mapping would.
 float2 InteractWindRest(float2 xz)
@@ -150,19 +220,32 @@ float2 InteractWindRest(float2 xz)
     return WindLeanPush(w, _Lean.x, _Lean.y);
 }
 
-// The trample: the rest point moves outward around the target, (1 - u)^2 x push.
-float2 InteractTrampleRest(float2 xz)
+// The trampling: every GrassBender moves the rest point outward from the nearest point of its splat, a segment from
+// its foot back along its path (trail = -velocity x benderTrailSeconds, the motion trail), (1 - u)^2 x push, tapering to
+// benderTrailTaper (_BenderParams.x) at the trail's end, plus a drag along its motion (blades combed the way it moves). Overlapping
+// benders add; the spring clamps the total at maxDisplacement.
+float2 InteractBenderRest(float2 xz)
 {
-    if (_Trample.z <= 0.0) return float2(0.0, 0.0);
-    float2 to = xz - _Trample.xy;
-    float dist = length(to);
-    float u = dist / _Trample.z;
-    return (u < 1.0 && dist > 1e-4) ? to / dist * ((1.0 - u) * (1.0 - u) * _Trample.w) : float2(0.0, 0.0);
+    float2 sum = float2(0.0, 0.0);
+    for (int i = 0; i < _BenderCount; i++)
+    {
+        float4 a = _Benders[2 * i], b = _Benders[2 * i + 1];
+        float2 seg = b.xy;
+        float t = saturate(dot(xz - a.xy, seg) / max(dot(seg, seg), 1e-6));
+        float2 to = xz - (a.xy + seg * t);
+        float dist = length(to);
+        float u = dist / max(a.z, 1e-3);
+        if (u >= 1.0) continue;
+        float2 away = dist > 1e-4 ? to / dist : float2(0.0, 0.0);
+        float f = (1.0 - u) * (1.0 - u) * lerp(1.0, _BenderParams.x, t);
+        sum += (away + b.zw) * (f * a.w);
+    }
+    return sum;
 }
 
 float2 InteractRest(float2 xz)
 {
-    return InteractWindRest(xz) + InteractTrampleRest(xz);
+    return InteractWindRest(xz) + InteractBenderRest(xz);
 }
 
 [numthreads(8, 8, 1)]

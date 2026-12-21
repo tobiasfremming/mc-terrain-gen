@@ -346,10 +346,10 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
 }
 
 // --------------------------------------------------------------- cull inputs
-StructuredBuffer<uint4> _VisibleSlots;   // x = slot index, y = blade base; one per slot that passed CPU culling
+StructuredBuffer<uint4> _VisibleSlots;   // x = slot index, y = blade base, z = GRASS_SLOT_MAIN | GRASS_SLOT_SHADOW (which CPU tests it passed)
 uint _VisibleSlotCount;
-RWStructuredBuffer<uint> _VisibleBlades; // GRASS_LOD_COUNT regions of _LodCapacity blade indices
-RWStructuredBuffer<uint> _Counters;      // GRASS_LOD_COUNT x IndirectDrawIndexedArgs (5 uints each); GrassSystem copies it into the real args buffer
+RWStructuredBuffer<uint> _VisibleBlades; // GRASS_BIN_COUNT regions of _LodCapacity blade indices (the LOD bins, then the shadow casters)
+RWStructuredBuffer<uint> _Counters;      // GRASS_BIN_COUNT x IndirectDrawIndexedArgs (5 uints each) + the occluded count; GrassSystem copies it into the real args buffer
 uint _LodCapacity;
 float4 _FrustumPlanes[6];
 float4 _CamPos;
@@ -359,6 +359,9 @@ float _HighLodDist;      // bin 0 (7 segments) nearer than this, bin 1 (3 segmen
 float _ShortBladeHeight; // bin-0 blades shorter than this (m) draw as two 3-segment blades in bin 1
 float _BoundsRadius;   // blade height: sphere radius for the frustum test
 float4 _PixelFloor;     // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
+float4 _ShadowParams;   // x shadowDistance (m, 0 = no casters), y shadowFadeBand (m)
+#define GRASS_SHADOW_CUT_SALT 0x3C6EF372u   // the per-blade shadow cutoff's hash (fade band dither)
+float4 _ShadowSweep;    // xyz the direction shadows fall (the sun's forward), w how far a blade's shadow can reach along it (m; 0 = no sweep test)
 
 // Hi-Z occlusion (grass-ghost Task 9): LAST frame's farthest-depth mip atlas (GrassHiZ.compute) and the
 // view-projection it was built with, so each blade is reprojected into the frame the depth came from. Mirrored line
@@ -371,7 +374,7 @@ float4 _GrassHiZSize;                     // xy depth size x 0.5 (level-0 texels
 float4 _GrassHiZMips[GRASS_HIZ_MAX_MIPS]; // xy atlas offset, zw size
 float4 _GrassHiZParams;                   // x reversed-Z, y depth margin (m), z flip y, w blade width (settings mean)
 float4 _GrassHiZCamFwd;                   // xyz last frame's camera forward
-#define GRASS_OCCLUDED_INDEX (GRASS_LOD_COUNT * 5u)   // _Counters slot of the occluded count (= GrassSystem.OccludedIndex)
+#define GRASS_OCCLUDED_INDEX (GRASS_BIN_COUNT * 5u)   // _Counters slot of the occluded count (= GrassSystem.OccludedIndex)
 
 float GrassHiZFarther(float a, float b, bool rev) { return rev ? min(a, b) : max(a, b); }
 
@@ -426,7 +429,7 @@ bool GrassHiZOccluded(float3 c, float r)
 void CSClearArgs(uint3 id : SV_DispatchThreadID)
 {
     [unroll]
-    for (uint l = 0; l < GRASS_LOD_COUNT; l++)
+    for (uint l = 0; l < GRASS_BIN_COUNT; l++)
         _Counters[l * 5u + 1u] = 0u;
     _Counters[GRASS_OCCLUDED_INDEX] = 0u;
 }
@@ -454,15 +457,49 @@ void CSCull(uint3 id : SV_DispatchThreadID)
     float widen = GrassFarWiden(d, _ThinStart, _FadeEnd, fpix);
     if (GrassKeepHash01(b) * widen >= 1.0) return;
 
+    float h = GrassBladeHeight(b);
+    // Short blades in the high LOD: two 3-segment blades (7 vertices each, the second re-hashed and offset; it
+    // shrinks away over the morph band) instead of one 7-segment blade. A single 15-vertex strip cannot hold two
+    // separate strips, so both go to bin 1 as two instances; the first is exactly its low-LOD self, so it never pops.
+    // The shadow list uses the same rule, so a short blade's shadow is cast by exactly the blades drawn.
+    bool twin = d < _HighLodDist && h < _ShortBladeHeight;
+
+    // Shadow casters (Task 7), before the camera tests: a blade off-screen or behind an occluder can still throw its
+    // shadow into view. Kept: within shadowDistance (each blade's own cutoff dithered over the fade band, so the edge
+    // thins out instead of a ring popping) and not wholly behind a frustum plane once swept along the shadow direction
+    // (a capsule from the blade's sphere to where its shadow can land: both ends behind one plane -> no shadow in view).
+    if ((slot.z & GRASS_SLOT_SHADOW) != 0u
+        && d < _ShadowParams.x - _ShadowParams.y * GrassHash01(GrassBladeHash(b) ^ GRASS_SHADOW_CUT_SALT))
+    {
+        // _ShadowSweep.w 0 (no sun found, GrassSystem.MainLight): distance only, as ShadowSlotVisible, so punctual-lit
+        // scenes keep their off-screen casters.
+        bool cast = true;
+        [unroll]
+        for (int i = 0; i < 6 && _ShadowSweep.w > 0.0; i++)
+        {
+            float d0 = dot(_FrustumPlanes[i].xyz, b.pos) + _FrustumPlanes[i].w;
+            float d1 = d0 + dot(_FrustumPlanes[i].xyz, _ShadowSweep.xyz) * _ShadowSweep.w;
+            if (max(d0, d1) < -_BoundsRadius) cast = false;
+        }
+        if (cast)
+        {
+            uint sidx;
+            InterlockedAdd(_Counters[GRASS_SHADOW_BIN * 5u + 1u], twin ? 2u : 1u, sidx);
+            uint sb = GRASS_SHADOW_BIN * _LodCapacity;
+            if (sidx < _LodCapacity) _VisibleBlades[sb + sidx] = gi;
+            if (twin && sidx + 1u < _LodCapacity) _VisibleBlades[sb + sidx + 1u] = gi | GRASS_SECOND_BLADE;
+        }
+    }
+    if ((slot.z & GRASS_SLOT_MAIN) == 0u) return;
+
     [unroll]
-    for (int i = 0; i < 6; i++)
-        if (dot(_FrustumPlanes[i].xyz, b.pos) + _FrustumPlanes[i].w < -_BoundsRadius) return;
+    for (int j = 0; j < 6; j++)
+        if (dot(_FrustumPlanes[j].xyz, b.pos) + _FrustumPlanes[j].w < -_BoundsRadius) return;
 
     // Hi-Z occlusion before LOD binning (Ghost of Tsushima). Bounds (GrassHiZCpu.BladeSphere): centre halfway up the
     // blade, radius 1.25 x height (any pose with the tip within a blade height of the root) + the drawn, far-widened
     // width + the short blade's twin offset.
     {
-        float h = GrassBladeHeight(b);
         float3 c = b.pos + GrassUnpackOct(b.upOct) * (0.5 * h);
         float r = GRASS_HIZ_RADIUS_PER_HEIGHT * h + GrassBladeWidth(b, _GrassHiZParams.w) * widen + GRASS_SECOND_OFFSET;
         if (GrassHiZOccluded(c, r))
@@ -472,12 +509,7 @@ void CSCull(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    uint lod = d < _HighLodDist ? 0u : 1u;
-    // Short blades in the high LOD: two 3-segment blades (7 vertices each, the second re-hashed and offset; it
-    // shrinks away over the morph band) instead of one 7-segment blade. A single 15-vertex strip cannot hold two
-    // separate strips, so both go to bin 1 as two instances; the first is exactly its low-LOD self, so it never pops.
-    bool twin = lod == 0u && GrassBladeHeight(b) < _ShortBladeHeight;
-    if (twin) lod = 1u;
+    uint lod = (d < _HighLodDist && !twin) ? 0u : 1u;
     uint idx;
     InterlockedAdd(_Counters[lod * 5u + 1u], twin ? 2u : 1u, idx);
     if (idx >= _LodCapacity) return;
@@ -491,7 +523,7 @@ void CSCull(uint3 id : SV_DispatchThreadID)
 void CSFinalizeArgs(uint3 id : SV_DispatchThreadID)
 {
     [unroll]
-    for (uint l = 0; l < GRASS_LOD_COUNT; l++)
+    for (uint l = 0; l < GRASS_BIN_COUNT; l++)
     {
         uint a = l * 5u + 1u;
         _Counters[a] = min(_Counters[a], _LodCapacity);

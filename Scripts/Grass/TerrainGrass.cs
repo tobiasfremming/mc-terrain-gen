@@ -39,6 +39,8 @@ public class TerrainGrass : MonoBehaviour
     int _stamp;
     bool _rescatterAll;
     string _status = "";
+    GrassBender _viewerBender;   // the viewer's trample (WindField benders); made here when the viewer has none
+    bool _ownsBender;
 
     public string Status => _status;
     public GrassSystem System => _sys;
@@ -53,6 +55,8 @@ public class TerrainGrass : MonoBehaviour
         _sys = null;
         _slots.Clear();
         _slotList.Clear();
+        if (_ownsBender && _viewerBender != null) Destroy(_viewerBender);
+        _viewerBender = null; _ownsBender = false;
     }
 
     void OnTuningChanged() => _rescatterAll = true;
@@ -85,15 +89,66 @@ public class TerrainGrass : MonoBehaviour
 
         SyncChunks(planetCenter);
 
-        // The scene's wind field, centred on and trampled by the viewer (a player transform: the trample at its position).
+        // The scene's wind field, centred on the viewer; the viewer tramples through a GrassBender (a player transform:
+        // the foot at its position, faded by a raycast to the ground when it jumps or flies). Creatures add their own.
         // TODO(world-domain): the field's global vector comes from the World Domain; cfg.windDir is not used by it.
         var wf = WindField.Ensure(settings.wind);
         wf.strengthScale = cfg.windStrength;
         wf.target = v;
         wf.eyeHeight = 0f;
-        wf.trampleRadius = settings.trampleRadius;
+        EnsureViewerBender(v);
         _sys.Render(cam, v.position, planetCenter, _biome, _slotList, gameObject.layer);
         _status = "OK";
+    }
+
+    // The viewer's GrassBender: its own if it has one (left as tuned), else one made and tuned here from GrassSettings.
+    void EnsureViewerBender(Transform v)
+    {
+        if (_viewerBender != null && _viewerBender.transform != v)
+        {
+            if (_ownsBender) Destroy(_viewerBender);
+            _viewerBender = null;
+        }
+        if (_viewerBender == null)
+        {
+            _viewerBender = v.GetComponent<GrassBender>();
+            _ownsBender = _viewerBender == null;
+            if (_ownsBender) _viewerBender = v.gameObject.AddComponent<GrassBender>();
+        }
+        if (_ownsBender)
+        {
+            _viewerBender.radius = settings.trampleRadius;
+            if (ViewerFootOffset(v, out float foot))
+            {
+                _viewerBender.footOffset = foot;
+                _viewerBender.heightAboveGroundFade = 0.75f;
+            }
+            else
+            {
+                // a bare camera (no body to find the feet of): trample right under it, never faded (the old behaviour)
+                _viewerBender.footOffset = 0f;
+                _viewerBender.heightAboveGroundFade = 0f;
+            }
+        }
+    }
+
+    // How far the viewer's feet are below its pivot, like FootprintEmitter: a CharacterController's bottom
+    // (height / 2 - center.y, x lossyScale.y; PlayerBootstrap's pivot is 1 m up), else its Collider's bounds bottom.
+    // False for a viewer with neither that is a Camera (no feet to fade by).
+    static bool ViewerFootOffset(Transform v, out float foot)
+    {
+        foot = 0f;
+        if (v.TryGetComponent<CharacterController>(out var cc))
+        {
+            foot = Mathf.Max(0f, (cc.height * 0.5f - cc.center.y) * v.lossyScale.y);
+            return true;
+        }
+        if (v.TryGetComponent<Collider>(out var col))
+        {
+            foot = Mathf.Max(0f, v.position.y - col.bounds.min.y);
+            return true;
+        }
+        return !v.TryGetComponent<Camera>(out _);   // a plain player transform: pivot at the feet
     }
 
     WorldConfig ResolveConfig()

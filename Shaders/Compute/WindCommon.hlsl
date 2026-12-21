@@ -16,6 +16,8 @@
 //   _WindGrassFlutter                  x flutterAmp, y flutterGustAmp (blade heights), z flutterTwist (rad / blade height), w 0
 //   _WindFine / _WindFinePrev          per-blade fine noise: x 1 / fineNoiseScale (1/m), y fineNoiseAmp (blade heights),
 //                                      zw the scroll offset (noise cells, wrapped by the noise's 256-cell period)
+//   _WindSwayTime                      x the wind clock mod 256 s (GRASS_SWAY_PERIOD) this frame, y last frame's (same
+//                                      wrap; MotionVectors), zw 0: the grass bob/flutter clock (float-exact at any age)
 //   _WindVorticles (StructuredBuffer<WindVorticle>, _WindVorticleCount slots; a slot is dead when age >= life;
 //                  not declared here: a user declares StructuredBuffer<WindVorticle> _WindVorticles itself)
 // Wind samples fade over the last 8 texels (WindEdgeFade) to the global vector; the grass hands over from the spring to
@@ -64,11 +66,12 @@ float4 _WindGrassBob;      // x bobHz, y bobAmp, z bobWindAmp, w flutterHz
 float4 _WindGrassFlutter;  // x flutterAmp, y flutterGustAmp, z flutterTwist, w unused
 float4 _WindFine;          // x 1 / scale, y amp, zw offset (cells)
 float4 _WindFinePrev;      // last frame's _WindFine (the MotionVectors pass)
+float4 _WindSwayTime;      // x wind time mod GRASS_SWAY_PERIOD now, y last frame's (both wrapped the same way)
 #endif
 
 // --- grass lean from the absolute wind speed (look pass 1, research section 7): drag ~ U^2 at low speed, saturating once
 // the plant reconfigures, so calm air barely leans the grass and only strong wind lays it over.
-//   lean = leanMax x (1 - exp(-U^2 / U0^2))      (65 deg, U0 = 8 m/s: 2 m/s -> 0.069 rad, 4 -> 0.26, 12 -> 1.02)
+//   lean = leanMax x (1 - exp(-U^2 / U0^2))      (65 deg, U0 = 8 m/s: 2 m/s -> 0.069 rad, 4 -> 0.25, 12 -> 1.02)
 float WindLeanRad(float U, float leanMaxRad, float invU0sq)
 {
     return leanMaxRad * (1.0 - exp(-U * U * invU0sq));

@@ -38,7 +38,8 @@ public sealed class GrassSystem : System.IDisposable
     public const int BladeStride = 32;
 
     [StructLayout(LayoutKind.Sequential)]
-    struct SlotRef { public uint slot, bladeBase, pad0, pad1; }
+    struct SlotRef { public uint slot, bladeBase, flags, pad1; }   // flags: SlotMain | SlotShadow (= GRASS_SLOT_*)
+    const uint SlotMain = 1u, SlotShadow = 2u;
 
     // GoT LOD (grass-ghost Task 6): 0 = high (7 segments, 15 vertices, morphs), 1 = low (3 segments, 7 vertices).
     // The old 1-triangle LOD is gone (as in GoT; a triangle cannot morph from the 3-segment blade without popping).
@@ -47,9 +48,12 @@ public sealed class GrassSystem : System.IDisposable
     public const int LodCount = 2;
     public const int HighSegments = 7, LowSegments = 3;
     static readonly int[] kLodSegments = { HighSegments, LowSegments };
-    // _counters / _args: LodCount x IndirectDrawIndexedArgs (5 uints) + the occluded-blade count (= GRASS_OCCLUDED_INDEX).
-    public const int OccludedIndex = LodCount * 5;
-    const int kCounterWords = LodCount * 5 + 1;
+    // Shadow casters (look pass 1 Task 7): a third bin after the LOD bins (= GRASS_SHADOW_BIN), 3 segments, drawn
+    // ShadowsOnly; the LOD draws cast nothing. = GRASS_BIN_COUNT.
+    public const int ShadowBin = LodCount, BinCount = LodCount + 1;
+    // _counters / _args: BinCount x IndirectDrawIndexedArgs (5 uints) + the occluded-blade count (= GRASS_OCCLUDED_INDEX).
+    public const int OccludedIndex = BinCount * 5;
+    const int kCounterWords = BinCount * 5 + 1;
 
     // Which biomes grow grass, how densely, and in what colours. Slot i is
     // BiomeWorld.biomes[i]; the compute shader weights the slots with the
@@ -117,13 +121,15 @@ public sealed class GrassSystem : System.IDisposable
     readonly Slot[] _slots;
     readonly Stack<int> _free = new();
     readonly SlotRef[] _slotRefs;
-    readonly MaterialPropertyBlock[] _mpb = new MaterialPropertyBlock[LodCount];
+    readonly MaterialPropertyBlock[] _mpb = new MaterialPropertyBlock[BinCount];
     readonly Plane[] _planes = new Plane[6];
     readonly Vector4[] _planeVec = new Vector4[6];
     bool _strideWarned, _rawWarned;
 
     // Stats (visible counts arrive a few frames late via async readback).
     public readonly int[] VisibleCounts = new int[LodCount];
+    // Blades in the shadow-caster list (twins count twice), same readback.
+    public int ShadowCasterCount { get; private set; }
     public int ActiveSlots => _maxSlots - _free.Count;
     public int DispatchedSlots { get; private set; }
     public int CulledThreads { get; private set; }
@@ -164,7 +170,9 @@ public sealed class GrassSystem : System.IDisposable
         kGrassTypeMapParams = Shader.PropertyToID("_GrassTypeMapParams"), kGrassTypeMap = Shader.PropertyToID("_GrassTypeMap"),
         kGrassHiZ = Shader.PropertyToID("_GrassHiZ"), kGrassHiZViewProj = Shader.PropertyToID("_GrassHiZViewProj"),
         kGrassHiZSize = Shader.PropertyToID("_GrassHiZSize"), kGrassHiZMips = Shader.PropertyToID("_GrassHiZMips"),
-        kGrassHiZParams = Shader.PropertyToID("_GrassHiZParams"), kGrassHiZCamFwd = Shader.PropertyToID("_GrassHiZCamFwd");
+        kGrassHiZParams = Shader.PropertyToID("_GrassHiZParams"), kGrassHiZCamFwd = Shader.PropertyToID("_GrassHiZCamFwd"),
+        kShadowParams = Shader.PropertyToID("_ShadowParams"), kShadowSweep = Shader.PropertyToID("_ShadowSweep"),
+        kGrassShadow = Shader.PropertyToID("_GrassShadow");
 
     // 1x1 linear fallback (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5).
     static Texture2D s_neutralGrassMap, s_neutralTypeMap;
@@ -224,10 +232,10 @@ public sealed class GrassSystem : System.IDisposable
         _slotExpected = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 4);
         _slotExpected.SetData(new uint[_maxSlots]);
         _visibleSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 16);
-        _visibleBlades = new GraphicsBuffer(GraphicsBuffer.Target.Structured, LodCount * _lodCapacity, 4);
+        _visibleBlades = new GraphicsBuffer(GraphicsBuffer.Target.Structured, BinCount * _lodCapacity, 4);
         // D3D11 refuses raw/structured compute views on an indirect-args
         // buffer, so the kernels write a plain structured mirror and Render
-        // copies it across (40 bytes) once the cull has run.
+        // copies it across (64 bytes: 3 bins x 5 args + the occluded count) once the cull has run.
         // One extra word past the draw args holds the occluded count; both buffers keep the same size for CopyBuffer.
         _counters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, kCounterWords, 4);
         _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, kCounterWords, 4);
@@ -253,6 +261,8 @@ public sealed class GrassSystem : System.IDisposable
             args[l * 5 + 3] = 0;                          // baseVertex
             args[l * 5 + 4] = 0;                          // startInstance
         }
+        // The shadow bin draws the low LOD's strip.
+        for (int w = 0; w < 5; w++) args[ShadowBin * 5 + w] = args[(LodCount - 1) * 5 + w];
         _indices = new GraphicsBuffer(GraphicsBuffer.Target.Index, idx.Count, 2);
         _indices.SetData(idx.ToArray());
         _args.SetData(args);
@@ -265,7 +275,7 @@ public sealed class GrassSystem : System.IDisposable
             _slots[i] = new Slot { index = i, bladeBase = i * _capacity };
             _free.Push(i);
         }
-        for (int l = 0; l < LodCount; l++) _mpb[l] = new MaterialPropertyBlock();
+        for (int l = 0; l < BinCount; l++) _mpb[l] = new MaterialPropertyBlock();
     }
 
     // True while the settings' budget fields still match what this instance
@@ -416,6 +426,24 @@ public sealed class GrassSystem : System.IDisposable
             _planeVec[i] = new Vector4(pn.x, pn.y, pn.z, _planes[i].distance);
         }
 
+        // Shadow casters (Task 7): the sun's forward and how far a blade's shadow can travel along it before it reaches
+        // the ground (the tallest blade over the sun's elevation, capped at 2 x shadowDistance). No sun: no sweep
+        // test, distance only (conservative).
+        bool shadows = _settings.castShadows && _settings.shadowDistance > 0f;
+        Vector3 shadowDir = Vector3.down;
+        float sweep = 0f;
+        if (shadows)
+        {
+            Vector3 up = planetCenter.w > 0.5f ? (eye - (Vector3)planetCenter).normalized : Vector3.up;
+            var sun = MainLight();
+            if (sun != null)
+            {
+                shadowDir = sun.transform.forward;
+                sweep = ShadowSweepLength(pad, Vector3.Dot(-shadowDir, up), _settings.shadowDistance);
+            }
+        }
+        float shadowReach = _settings.shadowDistance + pad;
+
         // Dispatch limit: 65535 groups of 64 threads.
         int maxSlotsPerDispatch = Mathf.Max(1, (65535 * 64) / _capacity);
         int n = 0;
@@ -425,9 +453,11 @@ public sealed class GrassSystem : System.IDisposable
             if (s == null || !s.visible || s.version < 0) continue;
             var b = s.bounds;
             b.Expand(pad * 2f);
-            if (b.SqrDistance(eye) > fadeEnd * fadeEnd) continue;
-            if (!GeometryUtility.TestPlanesAABB(_planes, b)) continue;
-            _slotRefs[n++] = new SlotRef { slot = (uint)s.index, bladeBase = (uint)s.bladeBase };
+            uint flags = 0u;
+            if (b.SqrDistance(eye) <= fadeEnd * fadeEnd && GeometryUtility.TestPlanesAABB(_planes, b)) flags |= SlotMain;
+            if (shadows && ShadowSlotVisible(_planes, b, eye, shadowReach, shadowDir, sweep)) flags |= SlotShadow;
+            if (flags == 0u) continue;
+            _slotRefs[n++] = new SlotRef { slot = (uint)s.index, bladeBase = (uint)s.bladeBase, flags = flags };
         }
         DispatchedSlots = n;
         CulledThreads = n * _capacity;
@@ -454,6 +484,8 @@ public sealed class GrassSystem : System.IDisposable
             _cs.SetFloat(kShortBladeHeight, _settings.shortBladeHeight);
             _cs.SetFloat(kBoundsRadius, pad);
             _cs.SetVector(kPixelFloor, pixelFloor);
+            _cs.SetVector(kShadowParams, new Vector4(shadows ? _settings.shadowDistance : 0f, _settings.shadowFadeBand, 0f, 0f));
+            _cs.SetVector(kShadowSweep, new Vector4(shadowDir.x, shadowDir.y, shadowDir.z, sweep));
             BindHiZ(cam);
             _cs.Dispatch(_kCull, (n * _capacity + 63) / 64, 1, 1);
 
@@ -463,12 +495,13 @@ public sealed class GrassSystem : System.IDisposable
             Graphics.CopyBuffer(_counters, _args);
         }
 
-        if (n == 0) { for (int l = 0; l < LodCount; l++) VisibleCounts[l] = 0; OccludedCount = 0; return; }
+        if (n == 0) { for (int l = 0; l < LodCount; l++) VisibleCounts[l] = 0; OccludedCount = 0; ShadowCasterCount = 0; return; }
 
         var rp = new RenderParams(_material)
         {
             worldBounds = new Bounds(eye, Vector3.one * (fadeEnd * 2f + 100f)),
-            shadowCastingMode = _settings.castShadows ? ShadowCastingMode.On : ShadowCastingMode.Off,
+            // the LOD draws never cast: the shadow bin below does (blades the camera cannot see still cast)
+            shadowCastingMode = ShadowCastingMode.Off,
             receiveShadows = _settings.receiveShadows,
             layer = layer,
             // the wind moves the blades: Grass.shader's MotionVectors pass (with its AlwaysRenderMotionVectors tag)
@@ -477,14 +510,29 @@ public sealed class GrassSystem : System.IDisposable
         var bladeSize = new Vector4(_settings.bladeHeight, _settings.bladeWidth, _settings.heightVariation, _settings.widthVariation);
         var fade = new Vector4(_settings.thinStart, fadeEnd, 0, 0);
         var eyeVec = new Vector4(eye.x, eye.y, eye.z, 0f);
+        // _GrassShadow (Grass.shader): x shadowDistance, y fade band, z the far fake's strength (Forward), w the
+        // shadow pass' depth offset (m away from the light).
+        var grassShadow = new Vector4(_settings.shadowDistance, Mathf.Max(1e-3f, _settings.shadowFadeBand),
+            shadows ? _settings.shadowFakeStrength : 0f, _settings.shadowDepthOffset);
 
-        for (int l = 0; l < LodCount; l++)
+        // Shadow casters: the low LOD's strip, never morphing (_GrassLod.z 0), ShadowsOnly, bounded by the cast reach
+        // so cascades that cannot hold a caster skip it.
+        var srp = new RenderParams(_material)
         {
+            worldBounds = new Bounds(eye, Vector3.one * (2f * shadowReach)),
+            shadowCastingMode = ShadowCastingMode.ShadowsOnly,
+            receiveShadows = false,
+            layer = layer,
+        };
+
+        for (int l = 0; l < (shadows ? BinCount : LodCount); l++)
+        {
+            bool shadowBin = l == ShadowBin;
             var m = _mpb[l];
             m.SetBuffer(kBlades, _blades);
             m.SetBuffer(kVisibleBlades, _visibleBlades);
             m.SetInt(kLodOffset, l * _lodCapacity);
-            m.SetInt(kSegments, kLodSegments[l]);
+            m.SetInt(kSegments, shadowBin ? LowSegments : kLodSegments[l]);
             m.SetVector(kBladeSize, bladeSize);
             m.SetVector(kFadeParams, fade);
             m.SetVector(kGrassLod, new Vector4(_settings.highLodDistance, _settings.morphRange, l == 0 ? 1f : 0f, 0f));
@@ -492,11 +540,57 @@ public sealed class GrassSystem : System.IDisposable
             m.SetVector(kGrassEye, eyeVec);
             m.SetVector(kPixelFloor, pixelFloor);
             m.SetVector(kPlanetCenter, planetCenter);
-            rp.matProps = m;
-            Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _indices, _args, 1, l);
+            m.SetVector(kGrassShadow, grassShadow);
+            if (shadowBin) { srp.matProps = m; Graphics.RenderPrimitivesIndexedIndirect(srp, MeshTopology.Triangles, _indices, _args, 1, l); }
+            else { rp.matProps = m; Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _indices, _args, 1, l); }
         }
 
         PumpStats();
+    }
+
+    // How far (m, along the light's forward) a blade's shadow can travel before it reaches the ground: the blade's
+    // bound pad (tallest blade + lean) over sin(sun elevation), x ShadowSweepMargin (shadows falling downhill or onto
+    // ledges below travel farther than to the blade's own ground plane), capped at 2 x shadowDistance (and for a sun
+    // at or below the horizon). Public for the tests.
+    public const float ShadowSweepMargin = 1.5f;
+    public static float ShadowSweepLength(float pad, float sinElevation, float shadowDistance)
+    {
+        float cap = 2f * Mathf.Max(0f, shadowDistance);
+        if (sinElevation <= 1e-3f) return cap;
+        return Mathf.Min(ShadowSweepMargin * pad / sinElevation, cap);
+    }
+
+    // The CPU slot test of the shadow list (CSCull repeats it per blade): within reach of the eye, and the bounds
+    // swept along the shadow direction by sweep metres still touch the camera frustum (its shadow can land in view).
+    // sweep 0 = distance only. Public for the tests.
+    public static bool ShadowSlotVisible(Plane[] planes, Bounds b, Vector3 eye, float reach, Vector3 shadowDir, float sweep)
+    {
+        if (b.SqrDistance(eye) > reach * reach) return false;
+        if (sweep <= 0f) return true;
+        var swept = b;
+        swept.Encapsulate(new Bounds(b.center + shadowDir * sweep, b.size));
+        return GeometryUtility.TestPlanesAABB(planes, swept);
+    }
+
+    // The light URP casts main-light shadows from: RenderSettings.sun, else the brightest shadow-casting directional
+    // light (looked up once and cached; the lab scenes do not always set the sun).
+    static Light s_cachedSun;
+    static int s_sunSearchFrame = -1000;
+    static Light MainLight()
+    {
+        var rs = RenderSettings.sun;
+        if (rs != null && rs.isActiveAndEnabled && rs.shadows != LightShadows.None) return rs;
+        if (s_cachedSun != null && s_cachedSun.isActiveAndEnabled) return s_cachedSun;
+        if (Time.frameCount - s_sunSearchFrame < 120) return null;
+        s_sunSearchFrame = Time.frameCount;
+        float best = -1f;
+        s_cachedSun = null;
+        foreach (var l in Object.FindObjectsByType<Light>(FindObjectsSortMode.None))
+        {
+            if (l.type != LightType.Directional || !l.isActiveAndEnabled || l.shadows == LightShadows.None) continue;
+            if (l.intensity > best) { best = l.intensity; s_cachedSun = l; }
+        }
+        return s_cachedSun;
     }
 
     // Last frame's pyramid for this camera (GrassHiZFeature), or _GrassHiZSize = 0 so CSCull skips occlusion. The
@@ -530,6 +624,7 @@ public sealed class GrassSystem : System.IDisposable
             var data = req.GetData<uint>();
             for (int l = 0; l < LodCount && l * 5 + 1 < data.Length; l++) VisibleCounts[l] = (int)data[l * 5 + 1];
             if (OccludedIndex < data.Length) OccludedCount = (int)data[OccludedIndex];
+            if (ShadowBin * 5 + 1 < data.Length) ShadowCasterCount = (int)data[ShadowBin * 5 + 1];
         });
     }
 

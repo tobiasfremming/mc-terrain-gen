@@ -31,11 +31,24 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
    it never pops), frustum, Hi-Z occlusion against last frame's depth (`GrassHiZFeature` on PC_Renderer, `GrassHiZ.compute`),
    then the LOD bin: 7-segment (15 vertices) within `highLodDistance`, else 3-segment (7 vertices); blades under
    `shortBladeHeight` near the camera draw as two 3-segment blades. Culled by the occlusion pass are counted for the stats.
+   **Shadow casters** (look pass 1 Task 7) go in a third list/bin first, before the camera tests: blades within
+   `shadowDistance` (25 m; each blade's cutoff dithered over `shadowFadeBand`) whose bound, swept along the sun's forward
+   by pad / sin(elevation), still touches the camera frustum. No camera frustum, no Hi-Z: off-screen and hidden blades still
+   throw their shadows into view. The CPU slot test does the same with a swept AABB (`ShadowSlotVisible`); slots carry
+   main/shadow flags in `_VisibleSlots.z`. That bin is one extra `ShadowsOnly` draw (3 segments, no morph, short blades as
+   twins like bin 1); the two LOD draws cast nothing.
 5. **Vertex shader** (`Grass.shader`, `GrassBlade.hlsl`): cubic Bezier from the record (lean, bend arch, side curve), tip pushed
    by the WindField's grass spring (absolute-speed lean + trample, `WindGrassPush`) + fine noise, plus a 2.2 Hz whip bob and a 4.5 Hz flutter (WIND.md); rounded normal, glancing-angle
    widen, pixel floor, the 7 -> 3 segment morph over `morphRange` and the fade-out height shrink before `fadeEnd`.
 6. **Shading** (Forward pass): base -> tip colour (yellowing, `_TipYellow`), world colour map (`GrassColor.png`, `_ColorTile`),
-   vein and gloss strips across the width, GGX specular, translucency, root AO, far flatten to the mean colour.
+   vein and gloss strips across the width, translucency, root AO, far flatten to the mean colour. Specular (GoT "very
+   glossy", look pass 1 Task 6): GGX x Schlick Fresnel (F0 0.045), smoothness = the gloss strip (0.85 vein .. 0.55 edges)
+   x lerp(0.75, 1.1, t) toward the tip, on a spec normal leaned toward the terrain/clump up by `_SpecNormalUp` 0.4 so
+   upright blades catch the sun (diffuse keeps the blade normal); far, spec only drops 30 % by `fadeEnd` (the sheen
+   stays). Bent blades in gusts show glossy streaks: that is how gust fronts read. Beyond `shadowDistance` the sun is
+   dimmed toward the root by `shadowFakeStrength` x (1 - t) (faded in over the cutoff band), standing in for the
+   self-shadow the near field casts. ShadowCaster: the normal flipped to face the light (URP's normal bias then pushes
+   away from it) + `shadowDepthOffset` along the light.
 7. **Far ground**: `GrassFarColor.hlsl` is shared by the blades' far flatten and the ground (`GrassLabGround.shader`), so
    the blades dissolve into the painted ground. TODO(sandterrain): call it from SandTerrain.shader later (7 min compile).
 
@@ -49,8 +62,9 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 | LOD / thinning / fade | `highLodDistance` 14, `morphRange` 4, `shortBladeHeight` 0.3, `thinStart` 24, `fadeEnd` 70 |
 | pixel floor | `minBladePixels`, `maxPixelWiden` |
 | occlusion | `occlusionCulling`, `occlusionDepthMargin` (1 m); `flipY` on GrassHiZFeature |
-| trample | `trampleRadius`; push and spring in WindSettings |
-| specular, translucency, tip yellow, colour map | `Materials/Grass.mat`: `_Specular` 0.35, `_Translucency`, `_RootDarken`, `_TipYellow` 0.35, `_ColorTile` 25 |
+| trample | `trampleRadius` (the viewer's GrassBender radius); every character with a `GrassBender` tramples (WIND.md); push and spring in WindSettings |
+| shadows | `castShadows` (on), `shadowDistance` 25, `shadowFadeBand` 3, `shadowDepthOffset` 0.03, `shadowFakeStrength` 0.3; `receiveShadows` |
+| specular, translucency, tip yellow, colour map | `Materials/Grass.mat`: `_Specular` 1, `_SpecNormalUp` 0.4, `_Translucency`, `_RootDarken`, `_TipYellow` 0.35, `_ColorTile` 25 |
 | far ground colour | `Materials/GrassLabGround.mat`; `_FarMul` 0.85 on the ground material |
 | wind | `Config/WindSettings.asset` (WIND.md) |
 | textures | `Tools~/GrassTextures/gen_grass_textures.py` (`python -I`, deterministic) |
