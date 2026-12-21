@@ -9,7 +9,8 @@ using UnityEngine.Rendering;
 //                World Domain's Buffer C formula: -grad p x 0.4 + Coriolis turn, then v / (1 + |v|) x globalSpeed
 //   Vorticles    up to 256 invisible wind particles (vortex, straight gust, outward blast), summed by brute force; a CPU
 //                spawner sends gusts across the field from upwind; gameplay adds more (AddVorticle)
-//   Displacement a per-texel damped spring (trample around the target, AddImpulse) in a second, finer texture
+//   Displacement the grass spring: a per-texel underdamped spring in a second, finer texture whose rest point is the
+//                wind lean (absolute speed, WindSettings.leanMaxDeg / leanU0) + the trample; AddImpulse kicks it
 // Each frame Shaders/Compute/WindField.compute writes camera-centred textures (snapped to whole texels so a fixed world
 // point does not swim) and this publishes them as shader globals (WindCommon.hlsl). Textures ping-pong: the Prev
 // globals are last frame's, for motion vectors.
@@ -74,7 +75,10 @@ public class WindField : MonoBehaviour
         kWindOrigin = Shader.PropertyToID("_WindOrigin"), kWindOriginPrev = Shader.PropertyToID("_WindOriginPrev"),
         kWindInteractOrigin = Shader.PropertyToID("_WindInteractOrigin"), kWindInteractOriginPrev = Shader.PropertyToID("_WindInteractOriginPrev"),
         kWindGlobal = Shader.PropertyToID("_WindGlobal"), kWindVorticles = Shader.PropertyToID("_WindVorticles"),
-        kWindVorticleCount = Shader.PropertyToID("_WindVorticleCount"), kWindGrassLean = Shader.PropertyToID("_WindGrassLean"),
+        kWindVorticleCount = Shader.PropertyToID("_WindVorticleCount"), kWindGrass = Shader.PropertyToID("_WindGrass"),
+        kWindGrassBob = Shader.PropertyToID("_WindGrassBob"), kWindGrassFlutter = Shader.PropertyToID("_WindGrassFlutter"),
+        kWindFine = Shader.PropertyToID("_WindFine"), kWindFinePrev = Shader.PropertyToID("_WindFinePrev"),
+        kWindIn = Shader.PropertyToID("_WindIn"), kLean = Shader.PropertyToID("_Lean"),
         // compute
         kWindOut = Shader.PropertyToID("_WindOut"), kInteractOut = Shader.PropertyToID("_InteractOut"),
         kInteractIn = Shader.PropertyToID("_InteractIn"), kVorticles = Shader.PropertyToID("_Vorticles"),
@@ -103,6 +107,8 @@ public class WindField : MonoBehaviour
     float _spawnAcc;
 
     double _time, _advX, _advZ;                // seconds; metres the pressure field has drifted
+    double _fineX, _fineZ;                     // fine-noise scroll (cells, wrapped by FinePeriod)
+    Vector4 _fine, _finePrev;
     Vector2Int _windTexel, _interactTexel;      // min-corner texel index (origin / texel size)
     Vector4 _origin, _originPrev, _iorigin, _ioriginPrev;
     bool _hasPrev;
@@ -287,6 +293,13 @@ public class WindField : MonoBehaviour
         Vector2 gvec = dir * speed;
         _advX += gvec.x * (double)dt;
         _advZ += gvec.y * (double)dt;
+        // fine noise: fineNoiseSpeed x the global wind, in cells, wrapped by the noise's period (seamless: the hash repeats)
+        double fineStep = s.fineNoiseSpeed * (double)dt / s.fineNoiseScale;
+        _fineX = WrapFine(_fineX + gvec.x * fineStep);
+        _fineZ = WrapFine(_fineZ + gvec.y * fineStep);
+        _finePrev = _hasPrev ? _fine : Vector4.zero;
+        _fine = new Vector4(1f / s.fineNoiseScale, s.fineNoiseAmp, (float)_fineX, (float)_fineZ);
+        if (!_hasPrev) _finePrev = _fine;
 
         // --- origins, snapped to whole texels of each texture
         float texel = s.extent / _res;
@@ -330,7 +343,9 @@ public class WindField : MonoBehaviour
         float evolve = (float)(_time * s.pressureEvolve);
         _cs.SetVector(kEvolve, new Vector4(evolve, evolve * 1.7f, 0f, 0f));
         int substeps = Mathf.Clamp(Mathf.CeilToInt(dt * 120f), 1, 12);   // <= 1/120 s per spring step
-        _cs.SetVector(kSpring, new Vector4(s.springK, s.springDamping, s.maxDisplacement, substeps));
+        SpringCoefficients(s.responseHz, s.responseDamping, out float springK, out float springC);
+        _cs.SetVector(kSpring, new Vector4(springK, springC, s.maxDisplacement, substeps));
+        _cs.SetVector(kLean, new Vector4(s.leanMaxDeg * Mathf.Deg2Rad, 1f / (s.leanU0 * s.leanU0), 0f, 0f));
         Vector3 tr = tp - Vector3.up * eyeHeight;
         _cs.SetVector(kTrample, new Vector4(tr.x, tr.z, Mathf.Max(0f, trampleRadius), s.tramplePush));
         _cs.SetFloat(kDt, dt);
@@ -347,6 +362,7 @@ public class WindField : MonoBehaviour
         _cs.SetBuffer(_kInteract, kImpulses, _impulseBuf);
         _cs.SetTexture(_kInteract, kInteractIn, _interact[prev]);
         _cs.SetTexture(_kInteract, kInteractOut, _interact[_cur]);
+        _cs.SetTexture(_kInteract, kWindIn, _wind[_cur]);
         _cs.Dispatch(_kInteract, (_ires + 7) / 8, (_ires + 7) / 8, 1);
         _impulseCount = 0;
 
@@ -370,7 +386,11 @@ public class WindField : MonoBehaviour
         Shader.SetGlobalVector(kWindInteractOrigin, _iorigin);
         Shader.SetGlobalVector(kWindInteractOriginPrev, _ioriginPrev);
         Shader.SetGlobalVector(kWindGlobal, new Vector4(gvec.x, gvec.y, s.globalSpeed, (float)_time));
-        Shader.SetGlobalFloat(kWindGrassLean, Mathf.Max(0f, s.grassLeanPerGlobal));
+        Shader.SetGlobalVector(kWindGrass, new Vector4(s.leanMaxDeg * Mathf.Deg2Rad, 1f / (s.leanU0 * s.leanU0), 1f / s.leanU0, 0f));
+        Shader.SetGlobalVector(kWindGrassBob, new Vector4(s.bobHz, s.bobAmp, s.bobWindAmp, s.flutterHz));
+        Shader.SetGlobalVector(kWindGrassFlutter, new Vector4(s.flutterAmp, s.flutterGustAmp, s.flutterTwist, 0f));
+        Shader.SetGlobalVector(kWindFine, _fine);
+        Shader.SetGlobalVector(kWindFinePrev, _finePrev);
         Shader.SetGlobalBuffer(kWindVorticles, _vortBuf);
         Shader.SetGlobalInt(kWindVorticleCount, MaxVorticles);
         _published = true;
@@ -423,6 +443,27 @@ public class WindField : MonoBehaviour
         return Vector4.Lerp(Vector4.Lerp(T(x0, z0), T(x0 + 1, z0), tx), Vector4.Lerp(T(x0, z0 + 1), T(x0 + 1, z0 + 1), tx), tz);
     }
 
-    // CPU mirror of WindSoftClamp (WindCommon.hlsl): x (a + 1) / (x + a), a = 1.5.
-    public static float SoftClamp(float x, float a = 1.5f) => x * (a + 1f) / (x + a);
+    // --- CPU mirrors (WindCommon.hlsl)
+    public const int FinePeriod = 256;   // = WIND_FINE_PERIOD
+
+    static double WrapFine(double v)
+    {
+        v %= FinePeriod;
+        return v < 0.0 ? v + FinePeriod : v;
+    }
+
+    // = WindLeanRad: leanMax x (1 - exp(-U^2 / U0^2)), radians.
+    public static float LeanRad(float U, float leanMaxDeg, float leanU0) =>
+        leanMaxDeg * Mathf.Deg2Rad * (1f - Mathf.Exp(-U * U / (leanU0 * leanU0)));
+
+    // = WindLeanPush's magnitude: the tip push (blade heights) that leans an upright blade by LeanRad, tan(lean).
+    public static float LeanPush(float U, float leanMaxDeg, float leanU0) => Mathf.Tan(LeanRad(U, leanMaxDeg, leanU0));
+
+    // The grass spring's k and damping from its natural frequency (Hz) and damping ratio: k = omega^2, c = 2 zeta omega.
+    public static void SpringCoefficients(float hz, float zeta, out float k, out float c)
+    {
+        float w = 2f * Mathf.PI * hz;
+        k = w * w;
+        c = 2f * zeta * w;
+    }
 }

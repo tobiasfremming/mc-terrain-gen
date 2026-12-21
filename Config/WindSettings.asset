@@ -14,7 +14,6 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   globalDirection: {x: 1, y: 0, z: 0.3}
   globalSpeed: 4
-  grassLeanPerGlobal: 0.4
   resolution: 128
   extent: 160
   interactResolution: 256
@@ -28,8 +27,20 @@ MonoBehaviour:
   gustRadius: {x: 6, y: 18}
   gustStrength: {x: 3, y: 7}
   seed: 1
-  springK: 40
-  springDamping: 6
+  leanMaxDeg: 65
+  leanU0: 8
+  responseHz: 1.2
+  responseDamping: 0.35
+  bobHz: 2.2
+  bobAmp: 0.02
+  bobWindAmp: 0.06
+  flutterHz: 4.5
+  flutterAmp: 0.015
+  flutterGustAmp: 0.05
+  flutterTwist: 4
+  fineNoiseScale: 1.5
+  fineNoiseSpeed: 3
+  fineNoiseAmp: 0.15
   tramplePush: 1.5
   maxDisplacement: 2.5
   compute: {fileID: 7200000, guid: 7718619ce26cb663dd2839ca8a3e9910, type: 3}

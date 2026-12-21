@@ -65,7 +65,9 @@ namespace TerrainGen.Tests
             const float highLod = 14f, morphRange = 4f;
             var b = Blade(0.5f, 0.7f, 0.6f);
             var wind = new Vector3(0.6f, 0f, 0.3f);
-            float windMag = wind.magnitude, hash01 = 0.37f, time = 12.3f, halfWidth = 0.025f;
+            // mid-wind, inside a gust: the bob, the flutter and its twist all move the vertices
+            var sw = GrassBladeCpu.Sway.Default(12.3f, 0.37f, 0.81f, 0.5f, 0.7f);
+            float halfWidth = 0.025f;
             float morph = GrassBladeCpu.LodMorph(highLod, highLod, morphRange);
             Assert.AreEqual(1f, morph, 0f, "fully morphed at highLodDistance");
             for (int row = 0; row <= GrassBladeCpu.HighSegments; row++)
@@ -73,13 +75,50 @@ namespace TerrainGen.Tests
                 float t = GrassBladeCpu.RowT(row, GrassBladeCpu.HighSegments, GrassBladeCpu.DefaultTipBias);
                 foreach (float side in row == GrassBladeCpu.HighSegments ? new[] { 0f } : new[] { -1f, 1f })
                 {
-                    var high = GrassBladeCpu.HighVertex(b, wind, windMag, hash01, time, halfWidth, row, side, morph);
-                    var low = GrassBladeCpu.LowPolyline(b, wind, windMag, hash01, time, halfWidth, t, side);
+                    var high = GrassBladeCpu.HighVertex(b, wind, sw, halfWidth, row, side, morph);
+                    var low = GrassBladeCpu.LowPolyline(b, wind, sw, halfWidth, t, side);
                     Assert.Less((high - low).magnitude, 1e-3f, $"row {row} side {side}");
                 }
             }
             // and the morph has not started at highLodDistance - morphRange
             Assert.AreEqual(0f, GrassBladeCpu.LodMorph(highLod - morphRange, highLod, morphRange), 0f, "unmorphed at the band's start");
+        }
+
+        // Look pass 1 Task 4 (Review Focus 1): the lean comes from the absolute wind speed, so calm air leaves the blades
+        // within their static tilt and only strong wind lays them over. 2 m/s: < 0.1 rad extra; 12 m/s: > 0.7 rad. The
+        // tip push tan(lean) turns an upright blade's chord by exactly the lean (GrassControlPoints' mapping).
+        [Test]
+        public void Lean_CalmIsSmall_StrongIsLarge()
+        {
+            const float maxDeg = 65f, u0 = 8f;   // Config/WindSettings.asset
+            Assert.AreEqual(0f, WindField.LeanRad(0f, maxDeg, u0), 0f, "no wind, no lean");
+            Assert.Less(WindField.LeanRad(2f, maxDeg, u0), 0.1f, "2 m/s");
+            Assert.Greater(WindField.LeanRad(12f, maxDeg, u0), 0.7f, "12 m/s");
+            Assert.Less(WindField.LeanRad(1000f, maxDeg, u0), maxDeg * Mathf.Deg2Rad + 1e-5f, "saturates at leanMaxDeg");
+            float prev = -1f;
+            for (float u = 0f; u <= 20f; u += 0.5f)
+            {
+                float l = WindField.LeanRad(u, maxDeg, u0);
+                Assert.Greater(l, prev, $"monotonic at {u} m/s");
+                prev = l;
+            }
+
+            var b = Blade(0f, 0f, 0f);
+            foreach (float u in new[] { 2f, 4f, 12f })
+            {
+                var push = new Vector3(WindField.LeanPush(u, maxDeg, u0), 0f, 0f);
+                var tip = GrassBladeCpu.Evaluate(b, push, 0f, 1f) - b.root;
+                float angle = Mathf.Atan2(new Vector2(tip.x, tip.z).magnitude, tip.y);
+                Assert.AreEqual(WindField.LeanRad(u, maxDeg, u0), angle, 1e-3f, $"tip chord angle at {u} m/s");
+            }
+
+            // calm on a statically tilted blade (8 deg, the scatter's mean): the wind adds < 0.1 rad to the chord
+            var tilted = Blade(8f * Mathf.Deg2Rad, 0.5f, 0f);
+            var calm = GrassBladeCpu.Evaluate(tilted, new Vector3(0f, 0f, WindField.LeanPush(2f, maxDeg, u0)), 0f, 1f) - tilted.root;
+            float calmAngle = Mathf.Atan2(new Vector2(calm.x, calm.z).magnitude, calm.y);
+            var still = GrassBladeCpu.Evaluate(tilted, Vector3.zero, 0f, 1f) - tilted.root;
+            float stillAngle = Mathf.Atan2(new Vector2(still.x, still.z).magnitude, still.y);
+            Assert.Less(calmAngle - stillAngle, 0.1f, "2 m/s on an 8 deg blade");
         }
 
         // Task 3: rows crowd toward the tip (t = 1 - (1 - r/N)^1.6), end at 1 exactly, bias 1 is the even spacing,

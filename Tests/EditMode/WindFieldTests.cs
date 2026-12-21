@@ -91,6 +91,7 @@ namespace TerrainGen.Tests
         [Test]
         public void Interaction_SpringReturnsToRest()
         {
+            _field.strengthScale = 0f;   // no wind: the spring's rest point (wind lean + trample) is 0
             _targetGo.transform.position = Vector3.zero;
             const float dt = 1f / 60f;
             Assert.IsTrue(_field.Step(dt));
@@ -116,6 +117,37 @@ namespace TerrainGen.Tests
             Assert.Greater(peak, 0.05f, "the impulse should move the spring");
             Assert.Less(last, 0.02f * peak, $"peak {peak}, after 3 s {last}");
             Assert.GreaterOrEqual(flips, 1, "an underdamped spring overshoots");
+        }
+
+        // Look pass 1 Task 4: the wind lean drives the spring. A uniform wind (pressure noise off, no gusts) that jumps from
+        // 4 to 12 m/s: the push settles at LeanPush(12) and overshoots it on the way (responseHz 1.2, damping 0.35).
+        [Test]
+        public void Interaction_WindLeanOvershootsAndSettles()
+        {
+            _settings.pressureGain = 0f;
+            _settings.coriolis = 0f;
+            _targetGo.transform.position = Vector3.zero;
+            var p = new Vector3(1.3f, 0f, 2.2f);
+            const float dt = 1f / 60f;
+            Vector2 dir = new Vector2(_settings.globalDirection.x, _settings.globalDirection.z).normalized;
+            float Along() => Vector2.Dot(Rg(_field.SampleInteractForTest(p)), dir);
+
+            _field.strengthScale = 1f;
+            for (int i = 0; i < 60; i++) Assert.IsTrue(_field.Step(dt));
+            float lo = WindField.LeanPush(_settings.globalSpeed, _settings.leanMaxDeg, _settings.leanU0);
+            Assert.AreEqual(lo, Along(), 0.03f * lo + 1e-3f, "at rest in the 4 m/s lean (started at rest)");
+
+            _field.strengthScale = 3f;
+            float hi = WindField.LeanPush(3f * _settings.globalSpeed, _settings.leanMaxDeg, _settings.leanU0);
+            float peak = 0f;
+            for (int i = 0; i < 240; i++)   // 4 s
+            {
+                Assert.IsTrue(_field.Step(dt));
+                peak = Mathf.Max(peak, Along());
+            }
+            float final = Along();
+            Assert.AreEqual(hi, final, 0.03f * hi, $"settles at the 12 m/s lean (lo {lo}, peak {peak})");
+            Assert.Greater(peak - hi, 0.1f * (hi - lo), $"overshoots: lo {lo}, hi {hi}, peak {peak}");
         }
     }
 }

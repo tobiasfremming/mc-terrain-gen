@@ -16,9 +16,13 @@ One scene-wide `WindField` (found or made by `WindField.Ensure(settings)`), tune
    the vortex profile); u = distance / radius, faded in and out over `min(life / 4, 1.5 s)`. A CPU spawner emits gusts
    (`gustSpawnPerSecond`, radius/strength ranges) `extent x 0.45` upwind of the target; gusts and vortices drift with the
    global vector, blasts stay put. Gameplay adds more with `AddVorticle`.
-4. **Displacement.** A damped spring per texel of a second, finer texture (`interactResolution` over `interactExtent`):
-   `a = -springK (d - rest) - springDamping v`. The trample moves the rest point outward around
-   `target.position - up x eyeHeight` (`(1 - u)^2 x tramplePush`); `AddImpulse` kicks the velocity once.
+4. **Displacement (the grass spring).** An underdamped spring per texel of a second, finer texture (`interactResolution`
+   over `interactExtent`): `a = -k (d - rest) - c v`, `k = (2 pi responseHz)^2`, `c = 2 responseDamping (2 pi responseHz)`
+   (1.2 Hz, 0.35: a gust step overshoots by ~31 % and settles in about a second). The rest point is the sum of its sources
+   (`InteractRest` in WindField.compute, look pass 1 Task 4): the **wind lean** of this frame's wind texture
+   (`WindLeanPush`, below) + the **trample** outward around `target.position - up x eyeHeight` (`(1 - u)^2 x tramplePush`);
+   Task 8 adds the GrassBender splats there. `AddImpulse` kicks the velocity once. A texel with no history (new at the edge
+   as the camera moves, or the first frame) starts at its rest point. Substeps <= 1/120 s, dt clamped to 0.1 s.
 
 Both textures are centred on the target and their origins snap to whole texels, so a fixed world point does not swim. The
 interaction spring reads last frame's texture shifted by that whole-texel step (no resampling, no smear).
@@ -27,22 +31,33 @@ interaction spring reads last frame's texture shifted by that whole-texel step (
 | Global | Format / layout |
 |---|---|
 | `_WindTex`, `_WindTexPrev` | RGBAHalf: rg horizontal wind m/s (world x, z), b gust 0..1 (how far the wind runs above the global, in global speeds), a unused |
-| `_WindInteract`, `_WindInteractPrev` | RGBAHalf: rg displacement (blade heights, world x, z), ba its velocity |
+| `_WindInteract`, `_WindInteractPrev` | RGBAHalf: rg the grass spring's tip push (blade heights, world x, z: wind lean + trample, sprung), ba its velocity |
 | `_WindOrigin`, `_WindOriginPrev` | xy world x/z of the wind texture's min corner, z texel (m), w extent (m); w = 0: no field, samples are 0 |
 | `_WindInteractOrigin`, `...Prev` | the same for the interaction textures |
 | `_WindGlobal` | xy global vector (m/s, x strengthScale), z globalSpeed, w wind time (s) |
 | `_WindVorticles`, `_WindVorticleCount` | StructuredBuffer<WindVorticle> (48 bytes), 256 slots; dead when age >= life |
+| `_WindGrass` | x leanMax (rad), y 1 / leanU0^2, z 1 / leanU0 |
+| `_WindGrassBob`, `_WindGrassFlutter` | (bobHz, bobAmp, bobWindAmp, flutterHz), (flutterAmp, flutterGustAmp, flutterTwist, 0) |
+| `_WindFine`, `_WindFinePrev` | x 1 / fineNoiseScale, y fineNoiseAmp, zw scroll offset (cells, wrapped by the 256-cell period) |
 
-Helpers: `WindSample`, `WindSamplePrev` (xyz m/s, w gust), `WindInteractSample(Prev)`, `WindGrassLean` (m/s -> blade
-heights: / globalSpeed, HZD soft clamp `x (a + 1) / (x + a)`, a = 1.5), `WindVorticleVelocity`. The Prev variants are
-last frame's textures (ping-pong), for the MotionVectors pass.
+Helpers: `WindSample`, `WindSamplePrev` (xyz m/s, w gust), `WindInteractSample(Prev)` (xyz spring push, w its blend
+weight), `WindLeanRad` / `WindLeanPush` (the lean mapping), `WindGrassLean` (direct lean of a sample), `WindGrassPush`
+(the grass tip push: spring inside, direct past it), `WindFineNoise`, `WindVorticleVelocity`. The Prev variants are last
+frame's textures (ping-pong), for the MotionVectors pass.
 
-`_WindGrassLean` = WindSettings.grassLeanPerGlobal (0.4): blade-height lean per unit of global wind speed.
+**Lean from the absolute speed** (research section 7): `lean = leanMax x (1 - exp(-U^2 / U0^2))` (65 deg, U0 8 m/s: 2 m/s
+leans 0.07 rad, 4 m/s 0.26, 12 m/s 1.02), pushed as `tan(lean)` blade heights so an upright blade's chord turns by exactly
+the lean in GrassControlPoints. Calm wind leaves the blades at their static scatter tilt (5-10 deg).
 
-Edges: every sample fades over the last 8 texels of its texture (`WindEdgeFade`, world space): the wind to the global
-vector (no gust), the interaction to 0. Nothing clamps its edge texel outward.
+Edges: every wind sample fades over the last 8 texels of its texture (`WindEdgeFade`, world space) to the global vector
+(no gust). The grass hands over from the spring to the direct lean of the wind sample over the spring texture's last 32
+texels (8 m, `WIND_SPRING_BLEND_TEXELS`); at rest both are the same lean. Nothing clamps its edge texel outward.
 
-Grass (`Grass.shader`): tip push = `WindGrassLean(WindSample(root))` + the interaction displacement, on p3 fully and p2 half.
+Grass (`Grass.shader`): tip push = `WindGrassPush` + fine noise along the local wind (`fineNoiseAmp x noise x
+saturate(U / U0)`, ~1.5 m cells scrolling at 3x the global wind), on p3 fully and p2 half; plus the sway: bob along the
+facing (`bobHz` +-20 %, amplitude `bobAmp + bobWindAmp x saturate(U / U0)`, 0.25 rad root-to-tip lag: a whip) and flutter
+along the side (`flutterHz` +-30 %, `flutterAmp + flutterGustAmp x gust`, with a twist of the facing x t^2). The
+MotionVectors pass uses the Prev textures, `_WindFinePrev` and `_LastTimeParameters` for every term.
 
 ## Gust particles (`WindGustParticles`)
 GoT shows its wind with what the gusts carry. `WindGustParticles` (GrassLab adds it; G toggles) keeps 4096 particles on the
@@ -62,13 +77,17 @@ GPU (`Shaders/Compute/WindParticles.compute`, 32-byte `WindParticle` in `WindPar
 ## Knobs (`Config/WindSettings.asset`)
 | Knob | Default | Effect |
 |---|---|---|
-| `globalDirection`, `globalSpeed` | (1, 0, 0.3), 4 m/s | the Vector layer; speed is also what grass normalises by |
-| `grassLeanPerGlobal` | 0.4 | blade heights of lean per unit of global speed (first knob if the field looks blown flat or dead) |
+| `globalDirection`, `globalSpeed` | (1, 0, 0.3), 4 m/s | the Vector layer |
+| `leanMaxDeg`, `leanU0` | 65 deg, 8 m/s | grass lean from the absolute speed (first knobs if the field looks blown flat or dead) |
+| `responseHz`, `responseDamping` | 1.2 Hz, 0.35 | the grass spring (wind lean + trample): overshoot and settle |
+| `bobHz`, `bobAmp`, `bobWindAmp` | 2.2 Hz, 0.02, 0.06 | per-vertex bob (blade heights) |
+| `flutterHz`, `flutterAmp`, `flutterGustAmp`, `flutterTwist` | 4.5 Hz, 0.015, 0.05, 4 rad/bh | flutter, strong in gusts |
+| `fineNoiseScale`, `fineNoiseSpeed`, `fineNoiseAmp` | 1.5 m, 3x, 0.15 | per-blade fine noise in the grass shader |
 | `resolution`, `extent` | 128, 160 m | wind texture (1.25 m texels) |
 | `interactResolution`, `interactExtent` | 256, 64 m | trample / impulse texture (0.25 m texels) |
 | `pressureScaleLarge/Small`, `pressureEvolve`, `pressureGain`, `coriolis` | 60 m, 12 m, 0.15, 0.4, 0.35 | the Noise layer |
 | `gustSpawnPerSecond`, `gustRadius`, `gustStrength`, `seed` | 0.6, 6..18 m, 3..7 m/s, 1 | the CPU gust spawner |
-| `springK`, `springDamping`, `tramplePush`, `maxDisplacement` | 40, 6, 1.5, 2.5 | the Displacement layer (overshoot and settle) |
+| `tramplePush`, `maxDisplacement` | 1.5, 2.5 | trample rest push and the spring's largest push (blade heights) |
 | `particleCompute`, `particleMaterial` | assets | gust particles (G in GrassLab); density = `attemptsPerSecond` on `WindGustParticles`, the 0.55 gust threshold is in WindParticles.compute |
 
 Per-owner: `WindField.strengthScale`, `trampleRadius`, `eyeHeight`, `spawnGusts`, `target`.

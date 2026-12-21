@@ -8,10 +8,8 @@ public class WindSettings : ScriptableObject
     [Header("Global vector")]
     [Tooltip("World direction the wind blows toward (y ignored). TODO(world-domain): WorldDomainSimulator.Wind at the target's map uv replaces this.")]
     public Vector3 globalDirection = new Vector3(1f, 0f, 0.3f);
-    [Tooltip("m/s. Also the speed grass normalises by: wind / globalSpeed is the blade's lean before the soft clamp.")]
+    [Tooltip("m/s. Grass leans from the absolute local speed (leanMaxDeg, leanU0), so 4 m/s is a light breeze (~15 deg).")]
     public float globalSpeed = 4f;
-    [Tooltip("Blade-height lean per unit of global wind speed: grass tip push = wind / globalSpeed x this, then the soft clamp. 0.4 keeps the old system's lean (0.45 at full gust).")]
-    public float grassLeanPerGlobal = 0.4f;
 
     [Header("Texture (camera-centred, snapped to texels)")]
     public int resolution = 128;
@@ -41,9 +39,37 @@ public class WindSettings : ScriptableObject
     public Vector2 gustStrength = new Vector2(3f, 7f);
     public int seed = 1;
 
-    [Header("Interaction spring")]
-    public float springK = 40f;
-    public float springDamping = 6f;
+    [Header("Grass response (lean, spring, bob, flutter)")]
+    [Tooltip("Degrees. The lean strong wind saturates at: lean = leanMaxDeg x (1 - exp(-U^2 / leanU0^2)), U the local wind speed.")]
+    public float leanMaxDeg = 65f;
+    [Tooltip("m/s. The speed scale of the lean: 2 m/s leans 4 deg, 4 m/s 14 deg, 8 m/s 41 deg, 12 m/s 58 deg (at 65 / 8). Also the speed the bob amplitude saturates at.")]
+    public float leanU0 = 8f;
+    [Tooltip("Hz. Natural frequency of the grass spring (wind lean + trample, interaction texture): gusts overshoot and settle at about this rate.")]
+    public float responseHz = 1.2f;
+    [Tooltip("Damping ratio of the grass spring (< 1 underdamped: 0.35 overshoots a step by ~31 %).")]
+    public float responseDamping = 0.35f;
+    [Tooltip("Hz. Per-vertex bob along the blade's facing, +-20 % per blade.")]
+    public float bobHz = 2.2f;
+    [Tooltip("Blade heights. Bob amplitude in calm air.")]
+    public float bobAmp = 0.02f;
+    [Tooltip("Blade heights. Extra bob amplitude x saturate(U / leanU0).")]
+    public float bobWindAmp = 0.06f;
+    [Tooltip("Hz. Flutter (sideways, with a twist of the facing), +-30 % per blade.")]
+    public float flutterHz = 4.5f;
+    [Tooltip("Blade heights. Flutter amplitude outside gusts.")]
+    public float flutterAmp = 0.015f;
+    [Tooltip("Blade heights. Extra flutter amplitude x the gust channel (wind texture b, 0..1).")]
+    public float flutterGustAmp = 0.05f;
+    [Tooltip("Radians of facing twist per blade height of flutter, x t^2 toward the tip (4: ~0.26 rad at full gust).")]
+    public float flutterTwist = 4f;
+    [Tooltip("m. Cell size of the per-blade fine wind noise (analytic, in the grass shader).")]
+    public float fineNoiseScale = 1.5f;
+    [Tooltip("The fine noise scrolls at this x the global wind velocity.")]
+    public float fineNoiseSpeed = 3f;
+    [Tooltip("Blade heights of extra push along the local wind at noise +-1, x saturate(U / leanU0) (none in calm air).")]
+    public float fineNoiseAmp = 0.15f;
+
+    [Header("Interaction (trample, impulses; the same spring)")]
     [Tooltip("Blade heights of push at the trample's centre (the old trample's 1.5).")]
     public float tramplePush = 1.5f;
     [Tooltip("Largest displacement, blade heights.")]
@@ -67,8 +93,20 @@ public class WindSettings : ScriptableObject
         pressureScaleLarge = Mathf.Max(0.01f, pressureScaleLarge);
         pressureScaleSmall = Mathf.Max(0.01f, pressureScaleSmall);
         gustSpawnPerSecond = Mathf.Max(0f, gustSpawnPerSecond);
-        springK = Mathf.Max(0f, springK);
-        springDamping = Mathf.Max(0f, springDamping);
+        leanMaxDeg = Mathf.Clamp(leanMaxDeg, 0f, 85f);
+        leanU0 = Mathf.Max(0.1f, leanU0);
+        responseHz = Mathf.Clamp(responseHz, 0.05f, 10f);
+        responseDamping = Mathf.Clamp(responseDamping, 0f, 4f);
+        bobHz = Mathf.Max(0f, bobHz);
+        bobAmp = Mathf.Max(0f, bobAmp);
+        bobWindAmp = Mathf.Max(0f, bobWindAmp);
+        flutterHz = Mathf.Max(0f, flutterHz);
+        flutterAmp = Mathf.Max(0f, flutterAmp);
+        flutterGustAmp = Mathf.Max(0f, flutterGustAmp);
+        flutterTwist = Mathf.Max(0f, flutterTwist);
+        fineNoiseScale = Mathf.Max(0.05f, fineNoiseScale);
+        fineNoiseSpeed = Mathf.Max(0f, fineNoiseSpeed);
+        fineNoiseAmp = Mathf.Max(0f, fineNoiseAmp);
         maxDisplacement = Mathf.Max(0.01f, maxDisplacement);
     }
 }

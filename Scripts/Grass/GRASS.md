@@ -32,7 +32,7 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
    then the LOD bin: 7-segment (15 vertices) within `highLodDistance`, else 3-segment (7 vertices); blades under
    `shortBladeHeight` near the camera draw as two 3-segment blades. Culled by the occlusion pass are counted for the stats.
 5. **Vertex shader** (`Grass.shader`, `GrassBlade.hlsl`): cubic Bezier from the record (lean, bend arch, side curve), tip pushed
-   by `WindSample` (lean mapping, HZD soft clamp) + trample displacement + per-blade bob; rounded normal, glancing-angle
+   by the WindField's grass spring (absolute-speed lean + trample, `WindGrassPush`) + fine noise, plus a 2.2 Hz whip bob and a 4.5 Hz flutter (WIND.md); rounded normal, glancing-angle
    widen, pixel floor, the 7 -> 3 segment morph over `morphRange` and the fade-out height shrink before `fadeEnd`.
 6. **Shading** (Forward pass): base -> tip colour (yellowing, `_TipYellow`), world colour map (`GrassColor.png`, `_ColorTile`),
    vein and gloss strips across the width, GGX specular, translucency, root AO, far flatten to the mean colour.

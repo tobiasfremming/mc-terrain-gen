@@ -9,8 +9,9 @@ public static class GrassBladeCpu
     public const float SideCurveP1 = 0.12f;
     public const float SideCurveP2 = 0.18f;
     public const float WindMid = 0.5f;
-    public const float BobAmplitude = 0.08f;
-    public const float BobLag = 1.2f;
+    public const float BobLag = 0.25f;        // = GRASS_BOB_LAG
+    public const float BobHzVar = 0.2f;       // = GRASS_BOB_HZ_VAR
+    public const float FlutterHzVar = 0.3f;   // = GRASS_FLUTTER_HZ_VAR
     public const float RoundNormal = 0.4f;
     public const float GlanceWiden = 0.8f;
     const float TwoPi = 6.2831853f;
@@ -37,12 +38,51 @@ public static class GrassBladeCpu
         tangent = (p1 - p0) * (3f * u * u) + (p2 - p1) * (6f * u * t) + (p3 - p2) * (3f * t * t);
     }
 
-    // = GrassBob
-    public static float Bob(float time, float hash01, float t, float windMag) =>
-        Mathf.Sin(time * (1.8f + 1.4f * hash01) + hash01 * TwoPi - t * BobLag) * BobAmplitude * (0.3f + windMag);
+    // = Grass.shader's GrassSway plus the knobs it reads from the wind globals (_WindGrassBob, _WindGrassFlutter);
+    // the knob defaults are Config/WindSettings.asset's.
+    public struct Sway
+    {
+        public float time, hashBob, hashFlut;
+        public float wind01;   // saturate(U / leanU0)
+        public float gust;     // wind texture b, 0..1
+        public float bobHz, bobAmp, bobWindAmp, flutterHz, flutterAmp, flutterGustAmp, flutterTwist;
 
-    // = GrassControlPoints
+        public static Sway Default(float time, float hashBob, float hashFlut, float wind01, float gust) => new Sway
+        {
+            time = time, hashBob = hashBob, hashFlut = hashFlut, wind01 = wind01, gust = gust,
+            bobHz = 2.2f, bobAmp = 0.02f, bobWindAmp = 0.06f,
+            flutterHz = 4.5f, flutterAmp = 0.015f, flutterGustAmp = 0.05f, flutterTwist = 4f,
+        };
+    }
+
+    // = GrassBob (k = bobHz, bobAmp, bobWindAmp)
+    public static float Bob(float time, float hash01, float t, float wind01, float bobHz, float bobAmp, float bobWindAmp)
+    {
+        float hz = bobHz * (1f + BobHzVar * (2f * hash01 - 1f));
+        return Mathf.Sin(TwoPi * (hz * time) + hash01 * TwoPi - t * BobLag) * (bobAmp + bobWindAmp * wind01);
+    }
+
+    // = GrassFlutter
+    public static float Flutter(float time, float hash01, float gust, float flutterHz, float flutterAmp, float flutterGustAmp)
+    {
+        float hz = flutterHz * (1f + FlutterHzVar * (2f * hash01 - 1f));
+        return Mathf.Sin(TwoPi * (hz * time) + hash01 * TwoPi) * (flutterAmp + flutterGustAmp * Mathf.Clamp01(gust));
+    }
+
+    // = GrassFlutterTwist
+    public static Vector3 FlutterTwist(Vector3 sideDir, Vector3 facingDir, float flutter, float twistPerHeight, float t)
+    {
+        float a = flutter * twistPerHeight * (t * t);
+        return sideDir * Mathf.Cos(a) + facingDir * Mathf.Sin(a);
+    }
+
+    // = GrassControlPoints with a facing-only sway (bob blade heights along facingDir).
     public static void ControlPoints(in Params b, Vector3 windVec, float bob,
+                                     out Vector3 p0, out Vector3 p1, out Vector3 p2, out Vector3 p3) =>
+        ControlPoints(b, windVec, b.facingDir * bob, out p0, out p1, out p2, out p3);
+
+    // = GrassControlPoints (sway: facingDir x bob + sideDir x flutter, blade heights)
+    public static void ControlPoints(in Params b, Vector3 windVec, Vector3 sway,
                                      out Vector3 p0, out Vector3 p1, out Vector3 p2, out Vector3 p3)
     {
         float h = b.height;
@@ -52,7 +92,7 @@ public static class GrassBladeCpu
         p1 = Vector3.LerpUnclamped(p0, p3, 0.33f) + arch + b.sideDir * (b.sideCurve * h * SideCurveP1);
         p2 = Vector3.LerpUnclamped(p0, p3, 0.66f) + arch + b.sideDir * (b.sideCurve * h * SideCurveP2);
 
-        Vector3 push = (windVec + b.facingDir * bob) * h;
+        Vector3 push = (windVec + sway) * h;
         p3 += push;
         p2 += push * WindMid;
 
@@ -192,21 +232,22 @@ public static class GrassBladeCpu
     }
 
     // = Grass.shader's GrassBladePoint without the glancing extra (it needs a camera; it is a function of the same
-    // point, so it changes nothing about which points the morph lands on): curve at t with the per-vertex bob, widened
-    // by side x halfWidth x taper along the binormal.
-    public static Vector3 Point(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, float t, float side)
+    // point, so it changes nothing about which points the morph lands on): curve at t with the per-vertex bob and
+    // flutter, widened by side x halfWidth x taper along the (flutter-twisted) binormal.
+    public static Vector3 Point(in Params b, Vector3 windVec, in Sway sw, float halfWidth, float t, float side)
     {
-        float bob = Bob(time, hash01, t, windMag);
-        ControlPoints(b, windVec, bob, out var p0, out var p1, out var p2, out var p3);
+        float bob = Bob(sw.time, sw.hashBob, t, sw.wind01, sw.bobHz, sw.bobAmp, sw.bobWindAmp);
+        float flutter = Flutter(sw.time, sw.hashFlut, sw.gust, sw.flutterHz, sw.flutterAmp, sw.flutterGustAmp);
+        ControlPoints(b, windVec, b.facingDir * bob + b.sideDir * flutter, out var p0, out var p1, out var p2, out var p3);
         Bezier(p0, p1, p2, p3, t, out var pos, out var tangent);
-        Frame(tangent, b.sideDir, b.up, out _, out var B, out _);
+        Frame(tangent, FlutterTwist(b.sideDir, b.facingDir, flutter, sw.flutterTwist, t), b.up, out _, out var B, out _);
         float taper = 1f - t * (0.4f + 0.6f * t);
         return pos + B * (side * (halfWidth * taper));
     }
 
     // The low (3-segment) blade's straight edge at t: what the rasteriser draws between its rows. side is the edge;
     // the low tip row has one vertex (side 0).
-    public static Vector3 LowPolyline(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, float t, float side, float tipBias = DefaultTipBias)
+    public static Vector3 LowPolyline(in Params b, Vector3 windVec, in Sway sw, float halfWidth, float t, float side, float tipBias = DefaultTipBias)
     {
         float lt = TipU(t, tipBias) * LowSegments;
         float k = Mathf.Min(Mathf.Floor(lt), LowSegments - 1f);
@@ -214,18 +255,18 @@ public static class GrassBladeCpu
         float tA = TipT(k / LowSegments, tipBias), tB = TipT(k1 / LowSegments, tipBias);
         float f = (t - tA) / Mathf.Max(tB - tA, 1e-5f);
         float side1 = k1 >= LowSegments ? 0f : side;
-        var a = Point(b, windVec, windMag, hash01, time, halfWidth, tA, side);
-        var c = Point(b, windVec, windMag, hash01, time, halfWidth, tB, side1);
+        var a = Point(b, windVec, sw, halfWidth, tA, side);
+        var c = Point(b, windVec, sw, halfWidth, tB, side1);
         return Vector3.LerpUnclamped(a, c, f);
     }
 
     // = the high draw's vertex: row 0..HighSegments (HighSegments = the tip, side 0), morphed by 'morph' (LodMorph).
-    public static Vector3 HighVertex(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, int row, float side, float morph, float tipBias = DefaultTipBias)
+    public static Vector3 HighVertex(in Params b, Vector3 windVec, in Sway sw, float halfWidth, int row, float side, float morph, float tipBias = DefaultTipBias)
     {
         float t = RowT(row, HighSegments, tipBias);
-        var own = Point(b, windVec, windMag, hash01, time, halfWidth, t, side);
+        var own = Point(b, windVec, sw, halfWidth, t, side);
         if (morph <= 0f) return own;
-        return Vector3.LerpUnclamped(own, LowPolyline(b, windVec, windMag, hash01, time, halfWidth, t, side, tipBias), morph);
+        return Vector3.LerpUnclamped(own, LowPolyline(b, windVec, sw, halfWidth, t, side, tipBias), morph);
     }
 
     // = GrassRoundedNormal

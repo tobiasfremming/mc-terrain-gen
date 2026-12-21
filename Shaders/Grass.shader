@@ -117,23 +117,36 @@ Shader "MarchingCubes/Grass"
             return normalize(lerp(n, up, saturate(far)));
         }
 
+        // The per-blade inputs of the sway (bob + flutter), the same for every vertex of a blade (look pass 1 Task 4).
+        struct GrassSway
+        {
+            float time;      // _Time.y, or _LastTimeParameters.x for the motion-vector pass' previous position
+            float hashBob;   // 0..1, the bob's phase and frequency spread
+            float hashFlut;  // 0..1, the flutter's (an independent hash)
+            float wind01;    // saturate(U / leanU0), U the local wind speed (m/s)
+            float gust;      // the wind texture's gust channel (b), 0..1
+        };
+
         // One point of the blade at t (0 root .. 1 tip) and side (-1 .. 1 across; 0 at the tip): the Bezier centre line
-        // (wind + per-vertex bob), widened along the frame's binormal plus the glancing extra. halfWidth is half the
-        // blade's width with the far widen applied. Every LOD and the morph's low-shape points come through here, so the
-        // same t gives the same point in every draw and pass.
-        void GrassBladePoint(GrassBladeParams bp, float3 wind, float windMag, float hash01, float windTime, float halfWidth,
+        // (wind + per-vertex bob and flutter), widened along the frame's binormal (twisted by the flutter) plus the
+        // glancing extra. halfWidth is half the blade's width with the far widen applied. Every LOD and the morph's
+        // low-shape points come through here, so the same t gives the same point in every draw and pass.
+        void GrassBladePoint(GrassBladeParams bp, float3 wind, GrassSway sw, float halfWidth,
                              float t, float side, out float3 outPos, out float3 outFaceN, out float3 outAcrossN)
         {
-            float bob = GrassBob(windTime, hash01, t, windMag);
+            precise float bob = GrassBob(sw.time, sw.hashBob, t, sw.wind01, _WindGrassBob);
+            precise float flutter = GrassFlutter(sw.time, sw.hashFlut, sw.gust, _WindGrassBob.w, _WindGrassFlutter.x, _WindGrassFlutter.y);
+            precise float3 sway = bp.facingDir * bob + bp.sideDir * flutter;
 
             // precise on the values the position reads as well as posWS: some (B, faceN) also feed the normal, which
             // only some passes output. FXC already marks them through posWS today; this keeps it explicit.
             precise float3 p0, p1, p2, p3;
-            GrassControlPoints(bp, wind, bob, p0, p1, p2, p3);
+            GrassControlPoints(bp, wind, sway, p0, p1, p2, p3);
             precise float3 curvePos, tangent;
             GrassBezier(p0, p1, p2, p3, t, curvePos, tangent);
+            precise float3 twistedSide = GrassFlutterTwist(bp.sideDir, bp.facingDir, flutter, _WindGrassFlutter.z, t);
             precise float3 T, B, faceN;
-            GrassBladeFrame(tangent, bp.sideDir, bp.up, T, B, faceN);
+            GrassBladeFrame(tangent, twistedSide, bp.up, T, B, faceN);
 
             // precise (depth priming): every pass must rebuild the blade bit for bit, or the Forward pass' ZTest Equal
             // against the DepthNormals prepass speckles. Without it FXC reassociates the curve maths (which feeds
@@ -211,25 +224,36 @@ Shader "MarchingCubes/Grass"
             bp.sideCurve = GrassBladeSideCurve(b);
             float width = GrassBladeWidth(b, _BladeSize.y);
 
-            // --- wind (WindCommon.hlsl, the WindField): m/s -> tip push in blade heights = wind / globalSpeed made
-            // horizontal to the blade's up and HZD soft-clamped (x (a + 1) / (x + a), a = 1.5). The MotionVectors pass'
-            // previous position reads last frame's textures (the Prev variants).
+            // --- wind (WindCommon.hlsl, the WindField). Tip push in blade heights: inside the interaction texture the
+            // WindField's underdamped spring, whose rest point is the absolute-speed lean (leanMax x (1 - exp(-U^2/U0^2)),
+            // pushed as tan(lean)) + the trample; past it the same lean of this sample directly, blended over 8 m
+            // (WindGrassPush). The MotionVectors pass' previous position reads last frame's textures (the Prev variants)
+            // and last frame's fine-noise scroll. GrassControlPoints puts the push on p3 fully and p2 half.
             precise float4 ws = prevWind ? WindSamplePrev(b.pos) : WindSample(b.pos);
-            precise float3 wind = WindGrassLean(ws.xyz, up);
-            float windMag = length(wind);
+            precise float windU = length(ws.xz);
+            precise float3 wind = WindGrassPush(b.pos, up, ws, prevWind);
+            float wind01 = saturate(windU * _WindGrass.z);
 
-            // --- interaction (trample, impulses): the WindField's spring displacement, blade heights, added unclamped
-            // (GrassControlPoints puts it on p3 fully and p2 half, like the wind).
-            precise float3 disp = prevWind ? WindInteractSamplePrev(b.pos) : WindInteractSample(b.pos);
-            wind += disp - up * dot(disp, up);
+            // --- fine per-blade noise (no texture): ~1.5 m value noise scrolling at 3x the global wind, along the local
+            // wind, x wind01 (none in calm air): chaos finer than the 1.25 m wind texels hold.
+            precise float fineN = WindFineNoise(b.pos.xz, prevWind ? _WindFinePrev : _WindFine);
+            precise float3 windDir = windU > 1e-4 ? ws.xyz / windU : float3(0.0, 0.0, 0.0);
+            precise float3 fine = (windDir - up * dot(windDir, up)) * (fineN * _WindFine.y * wind01);
+            wind += fine;
 
             float hash01 = GrassHash01(GrassBladeHash(b) ^ 0x2C1B3C6Du);
+            GrassSway sw;
+            sw.time = windTime;
+            sw.hashBob = hash01;
+            sw.hashFlut = GrassHash01(GrassBladeHash(b) ^ 0x6A09E667u);
+            sw.wind01 = wind01;
+            sw.gust = ws.w;
             // Far blades widen by the same factor CSCull thinned them by (3-of-4 thinning or pixel floor, the larger).
             float halfWidth = 0.5 * width * widen;
 
             precise float3 posWS;
             float3 faceN, acrossN;
-            GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, t, side, posWS, faceN, acrossN);
+            GrassBladePoint(bp, wind, sw, halfWidth, t, side, posWS, faceN, acrossN);
 
             // LOD morph (high draw only, _GrassLod.z): over the last morphRange metres the 7-segment vertex slides onto
             // the 3-segment blade's straight edge (its rows sit at GrassTipT(k / 3), the same mapping) at the same t, so at
@@ -245,8 +269,8 @@ Shader "MarchingCubes/Grass"
                 float side1 = kt1 >= (float)GRASS_LOW_SEGMENTS ? 0.0 : side;   // the low blade's tip row has one vertex
                 precise float3 lowA, lowB;
                 float3 fA, cA, fB, cB;
-                GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, tA, side, lowA, fA, cA);
-                GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, tB, side1, lowB, fB, cB);
+                GrassBladePoint(bp, wind, sw, halfWidth, tA, side, lowA, fA, cA);
+                GrassBladePoint(bp, wind, sw, halfWidth, tB, side1, lowB, fB, cB);
                 precise float3 lowP = lerp(lowA, lowB, f);
                 posWS = lerp(posWS, lowP, morph);
                 faceN = lerp(faceN, lerp(fA, fB, f), morph);

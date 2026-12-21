@@ -6,7 +6,8 @@
 //   p3 root + up h cos(tilt) + tiltDir h sin(tilt)                    (tilt in radians; tiltDir = the record's azimuth)
 //   p1 lerp(p0, p3, 0.33) + up bend h 0.25 + side sideCurve h 0.12
 //   p2 lerp(p0, p3, 0.66) + up bend h 0.25 + side sideCurve h 0.18
-//   wind: p3 += (wind + facing bob) h, p2 += (wind + facing bob) h 0.5 (the middle lags the tip)
+//   wind: p3 += (wind + sway) h, p2 += (wind + sway) h 0.5 (the middle lags the tip); sway = facing bob + side flutter.
+//         On the curve that push weighs 1.5 t^2 - 0.5 t^3 (Bernstein), so it is already tip-weighted by about t^2.
 //   then every point is scaled about p0 so the arc length estimate (2 chord + control polygon) / 3 is h again
 #ifndef MC_GRASS_BLADE_INCLUDED
 #define MC_GRASS_BLADE_INCLUDED
@@ -17,8 +18,9 @@
 #define GRASS_SIDE_CURVE_P1 0.12    // side curve moves p1/p2 sideways by this x sideCurve x h
 #define GRASS_SIDE_CURVE_P2 0.18
 #define GRASS_WIND_MID 0.5          // share of the tip's wind push that p2 gets
-#define GRASS_BOB_AMPLITUDE 0.08    // blade heights, x (0.3 + |wind|)
-#define GRASS_BOB_LAG 1.2           // radians of phase from root to tip
+#define GRASS_BOB_LAG 0.25          // radians of phase from root to tip: a whip, not a travelling wave (was 1.2: kelp)
+#define GRASS_BOB_HZ_VAR 0.2        // per-blade bob frequency spread, +- (hash)
+#define GRASS_FLUTTER_HZ_VAR 0.3    // per-blade flutter frequency spread, +-
 #define GRASS_ROUND_NORMAL 0.4      // radians the normal turns at the blade's edges
 #define GRASS_GLANCE_WIDEN 0.8      // extra width (x the blade's) when seen exactly edge-on
 
@@ -35,16 +37,35 @@ struct GrassBladeParams
     float sideCurve;   // -1..1, sideways curl
 };
 
-// Per-vertex bob along facingDir, in blade heights. t is the vertex's 0..1 along the blade: the - t x lag makes the
-// tip trail the root. windMag = |wind| (the same units as the wind vector).
-float GrassBob(float time, float hash01, float t, float windMag)
+// Per-vertex bob along facingDir, in blade heights (look pass 1, research 4 + 8): bobHz (2.2) +-20 % per blade, the
+// tip trailing the root by GRASS_BOB_LAG x t (t: the vertex's mapped 0..1 along the blade); amplitude bobAmp (0.02) +
+// bobWindAmp (0.06) x wind01, wind01 = saturate(U / U0) of the local wind speed. k = (bobHz, bobAmp, bobWindAmp, -).
+float GrassBob(float time, float hash01, float t, float wind01, float4 k)
 {
-    return sin(time * (1.8 + 1.4 * hash01) + hash01 * GRASS_TWO_PI - t * GRASS_BOB_LAG)
-         * GRASS_BOB_AMPLITUDE * (0.3 + windMag);
+    float hz = k.x * (1.0 + GRASS_BOB_HZ_VAR * (2.0 * hash01 - 1.0));
+    return sin(GRASS_TWO_PI * (hz * time) + hash01 * GRASS_TWO_PI - t * GRASS_BOB_LAG) * (k.y + k.z * wind01);
 }
 
-// windVec: tip push in blade heights (world space, perpendicular to up); bob: GrassBob.
-void GrassControlPoints(GrassBladeParams b, float3 windVec, float bob,
+// Flutter along sideDir, blade heights: flutterHz (4.5) +-30 % per blade (its own hash), amplitude flutterAmp (0.015)
+// + flutterGustAmp (0.05) x gust (the wind texture's b channel). Whole-blade (no phase along t): the curve weighs it
+// toward the tip (see the header), and the twist that goes with it is weighted by t^2 (GrassFlutterTwist).
+float GrassFlutter(float time, float hash01, float gust, float flutterHz, float flutterAmp, float flutterGustAmp)
+{
+    float hz = flutterHz * (1.0 + GRASS_FLUTTER_HZ_VAR * (2.0 * hash01 - 1.0));
+    return sin(GRASS_TWO_PI * (hz * time) + hash01 * GRASS_TWO_PI) * (flutterAmp + flutterGustAmp * saturate(gust));
+}
+
+// The flutter's twist of the facing at t: sideDir turned toward facingDir by flutter x twistPerHeight x t^2 radians
+// (both unit and perpendicular to up, so the result stays unit). Only the frame (width and normals) uses it.
+float3 GrassFlutterTwist(float3 sideDir, float3 facingDir, float flutter, float twistPerHeight, float t)
+{
+    float a = flutter * twistPerHeight * (t * t);
+    return sideDir * cos(a) + facingDir * sin(a);
+}
+
+// windVec: tip push in blade heights (world space, perpendicular to up); sway: the per-vertex bob + flutter vector
+// (facingDir x GrassBob + sideDir x GrassFlutter), blade heights.
+void GrassControlPoints(GrassBladeParams b, float3 windVec, float3 sway,
                         out float3 p0, out float3 p1, out float3 p2, out float3 p3)
 {
     float h = b.height;
@@ -54,7 +75,7 @@ void GrassControlPoints(GrassBladeParams b, float3 windVec, float bob,
     p1 = lerp(p0, p3, 0.33) + arch + b.sideDir * (b.sideCurve * h * GRASS_SIDE_CURVE_P1);
     p2 = lerp(p0, p3, 0.66) + arch + b.sideDir * (b.sideCurve * h * GRASS_SIDE_CURVE_P2);
 
-    float3 push = (windVec + b.facingDir * bob) * h;
+    float3 push = (windVec + sway) * h;
     p3 += push;
     p2 += push * GRASS_WIND_MID;
 
