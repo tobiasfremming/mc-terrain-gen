@@ -18,6 +18,12 @@ MonoBehaviour:
   widthVariation: 0.25
   lean: 0.25
   upBlend: 0.6
+  clumpCellSize: 1.8
+  clumpFacingStrength: 0.6
+  clumpPull: 0.25
+  clumpHeightVariation: 0.45
+  grassMap: {fileID: 2800000, guid: 4c74e030bf18af08ef6dabf58ce2b9c1, type: 3}
+  grassMapTile: 40
   windStrength: 0.45
   windSpeed: 1.2
   gustScale: 14

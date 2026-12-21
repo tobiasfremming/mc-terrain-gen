@@ -82,9 +82,9 @@ namespace TerrainGen.Tests
             Assert.That(v.w, Is.EqualTo(1f).Within(1e-6f), "alpha passes through");
         }
 
-        // Same layout as GrassCommon.hlsl's Blade / GrassSystem.Blade (24 bytes).
+        // Same layout as GrassCommon.hlsl's Blade / GrassSystem.Blade (32 bytes).
         [StructLayout(LayoutKind.Sequential)]
-        struct TestBlade { public Vector3 pos; public uint normalOct; public uint seed; public uint colors; }
+        struct TestBlade { public Vector3 pos; public uint upOct; public uint facingTilt; public uint sizeCurve; public uint seed; public uint colors; }
 
         [Test]
         public void GrassShader_DecodesSrgbBladeColour()
@@ -102,8 +102,11 @@ namespace TerrainGen.Tests
             var blade = new TestBlade
             {
                 pos = new Vector3(0f, -0.9f, 0.5f),        // clip space: identity view-projection below
-                normalOct = 32768u | (65535u << 16),        // GrassPackOct((0, 1, 0))
-                seed = 0u,                                  // facing byte 0: blade spans +X, face toward the camera
+                upOct = 32768u | (65535u << 16),            // GrassPackOct((0, 1, 0))
+                facingTilt = 0u,                            // facing 0: blade spans +X, face toward the camera; no tilt, no bend
+                // height 1.8 (half) | width byte 127 x _BladeSize.y 1.5 x 2 / 255 = 1.494 | side curve 0
+                sizeCurve = Mathf.FloatToHalf(1.8f) | (127u << 16),
+                seed = 0u,                                  // hash 0, type 0 (grass), AO 0
                 colors = c565 | (c565 << 16),
             };
 
@@ -121,7 +124,7 @@ namespace TerrainGen.Tests
                 mpb.SetBuffer("_VisibleBlades", visible);
                 mpb.SetInt("_LodOffset", 0);
                 mpb.SetInt("_Segments", 1);
-                mpb.SetVector("_BladeSize", new Vector4(1.8f, 1.5f, 0f, 0f));   // height, width, no variation
+                mpb.SetVector("_BladeSize", new Vector4(1.8f, 1.5f, 0f, 0f));   // y: mean width the record's width byte decodes against
                 mpb.SetVector("_WindDir", new Vector4(1f, 0f, 0f, 0f));         // no wind
                 mpb.SetVector("_WindParams", new Vector4(0f, 1f, 0f, 0f));      // no flutter, no static lean
                 mpb.SetVector("_BendPos", Vector4.zero);

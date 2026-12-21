@@ -113,6 +113,7 @@ namespace TerrainGen.Tests
             uint b = ScatterOne(sys, pulled, out var bladesArena);
             Assert.Greater(a, 0u, "grass grows on this chunk");
             Assert.AreEqual(a, b, "blade count");
+            Assert.AreEqual(GrassSystem.BladeStride / 4, bladesMesh.Length / (int)a, "words per blade (32-byte record)");
             // Blades land in InterlockedAdd order, which differs from dispatch
             // to dispatch: compare them as a set.
             CollectionAssert.AreEqual(SortedBlades(bladesMesh, (int)a), SortedBlades(bladesArena, (int)b), "blade bytes");

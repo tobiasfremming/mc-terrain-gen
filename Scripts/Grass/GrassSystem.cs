@@ -21,10 +21,19 @@ using UnityEngine.Rendering;
 // hundred AABB tests, one small SetData and three draw calls.
 public sealed class GrassSystem : System.IDisposable
 {
-    // Must match GrassCommon.hlsl's Blade.
+    // Must match GrassCommon.hlsl's Blade (32 bytes; the field packing is
+    // documented there). Public so the tests can check its size.
     [StructLayout(LayoutKind.Sequential)]
-    struct Blade { public Vector3 pos; public uint normalOct; public uint seed; public uint colors; }
-    public const int BladeStride = 24;
+    public struct Blade
+    {
+        public Vector3 pos;      // world root
+        public uint upOct;       // oct up, 2 x 16 bit
+        public uint facingTilt;  // facing 16 bit | tilt 8 | bend 8
+        public uint sizeCurve;   // height half | width 8 (x bladeWidth * 2 / 255) | side curve 8 signed
+        public uint seed;        // hash 16 | type 8 | AO 8
+        public uint colors;      // RGB565 base | RGB565 tip, sRGB
+    }
+    public const int BladeStride = 32;
 
     [StructLayout(LayoutKind.Sequential)]
     struct SlotRef { public uint slot, bladeBase, pad0, pad1; }
@@ -131,7 +140,35 @@ public sealed class GrassSystem : System.IDisposable
         kLodOffset = Shader.PropertyToID("_LodOffset"), kSegments = Shader.PropertyToID("_Segments"),
         kBladeSize = Shader.PropertyToID("_BladeSize"), kWindDir = Shader.PropertyToID("_WindDir"),
         kWindParams = Shader.PropertyToID("_WindParams"), kBendPos = Shader.PropertyToID("_BendPos"),
-        kFadeParams = Shader.PropertyToID("_FadeParams"), kPixelFloor = Shader.PropertyToID("_PixelFloor");
+        kFadeParams = Shader.PropertyToID("_FadeParams"), kPixelFloor = Shader.PropertyToID("_PixelFloor"),
+        kGrassBladeParams = Shader.PropertyToID("_GrassBladeParams"), kGrassClumpParams = Shader.PropertyToID("_GrassClumpParams"),
+        kGrassMapParams = Shader.PropertyToID("_GrassMapParams"), kGrassMap = Shader.PropertyToID("_GrassMap"),
+        kWindTex = Shader.PropertyToID("_WindTex");
+
+    // 1x1 linear fallbacks (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5) and the
+    // placeholder wind texture Task 4 replaces with the real wind field (WindCommon.hlsl does not read it yet).
+    static Texture2D s_neutralGrassMap, s_windPlaceholder;
+
+    static Texture2D Solid1x1(string name, Color c)
+    {
+        var t = new Texture2D(1, 1, TextureFormat.RGBA32, false, true)
+        {
+            name = name, hideFlags = HideFlags.HideAndDontSave, wrapMode = TextureWrapMode.Repeat, filterMode = FilterMode.Bilinear,
+        };
+        t.SetPixel(0, 0, c);
+        t.Apply(false, true);
+        return t;
+    }
+
+    static Texture2D NeutralGrassMap => s_neutralGrassMap != null ? s_neutralGrassMap
+        : (s_neutralGrassMap = Solid1x1("GrassMapNeutral", new Color(0.5f, 0.5f, 0f, 1f)));
+
+    static Texture2D WindPlaceholder => s_windPlaceholder != null ? s_windPlaceholder
+        : (s_windPlaceholder = Solid1x1("WindPlaceholder", new Color(0f, 0f, 0f, 0f)));
+
+    // The tallest blade the scatter can write: base x clump x grass map (1.4) x jitter.
+    public static float MaxBladeHeight(GrassSettings s) =>
+        s.bladeHeight * (1f + s.heightVariation) * (1f + s.clumpHeightVariation) * 1.4f;
 
     // The pixel floor (Grass.shader + CSCull, AntiAliasing.hlsl): x = 2 tan(fov / 2) / pixel height (world size of a
     // pixel per metre of distance), y = min blade pixels, z = max widen, w = the mean blade width. Zero (off) for an
@@ -316,6 +353,11 @@ public sealed class GrassSystem : System.IDisposable
         _cs.SetFloat(kDensityScale, _settings.densityScale * levelScale);
         _cs.SetFloat(kUpBlend, _settings.upBlend);
         _cs.SetFloat(kSeedSalt, 0.37f);
+        _cs.SetVector(kGrassBladeParams, new Vector4(_settings.bladeHeight, _settings.bladeWidth, _settings.heightVariation, _settings.widthVariation));
+        _cs.SetVector(kGrassClumpParams, new Vector4(Mathf.Max(0.05f, _settings.clumpCellSize), _settings.clumpFacingStrength, _settings.clumpPull, _settings.clumpHeightVariation));
+        _cs.SetVector(kGrassMapParams, new Vector4(1f / Mathf.Max(0.01f, _settings.grassMapTile), 0f, 0f, 0f));
+        // No map: linear (0.5, 0.5) = height scale 1.0, dryness 0.5.
+        _cs.SetTexture(_kScatter, kGrassMap, _settings.grassMap != null ? _settings.grassMap : NeutralGrassMap);
         int groups = (triCount + 63) / 64;
         _cs.Dispatch(_kMeasure, groups, 1, 1);   // pass 1: total demand
         _cs.Dispatch(_kScatter, groups, 1, 1);   // pass 2: place, thinned to fit the slot
@@ -331,7 +373,7 @@ public sealed class GrassSystem : System.IDisposable
 
         float fadeEnd = _settings.fadeEnd;
         Vector4 pixelFloor = PixelFloor(cam, _settings);
-        float pad = _settings.bladeHeight * (1f + _settings.heightVariation) * 1.5f;
+        float pad = MaxBladeHeight(_settings) * 1.2f;   // tallest blade plus its lean
         GeometryUtility.CalculateFrustumPlanes(cam, _planes);
         for (int i = 0; i < 6; i++)
         {
@@ -399,7 +441,9 @@ public sealed class GrassSystem : System.IDisposable
         Vector3 wd = windDir.sqrMagnitude > 1e-6f ? windDir.normalized : Vector3.right;
         var bladeSize = new Vector4(_settings.bladeHeight, _settings.bladeWidth, _settings.heightVariation, _settings.widthVariation);
         var windV = new Vector4(wd.x, wd.y, wd.z, _settings.windStrength * windScale);
+        // Grass.shader reads only w (the static lean) since Task 3; the wind itself is WindCommon.hlsl's WindSample.
         var windP = new Vector4(_settings.windSpeed, _settings.gustScale, _settings.flutter, _settings.lean);
+        var windTex = WindPlaceholder;   // TODO(world-domain): Task 4's wind field texture, then the World Domain's global wind
         var bend = new Vector4(bendPos.x, bendPos.y, bendPos.z, _settings.trampleRadius);
         var fade = new Vector4(_settings.fadeStart, fadeEnd, 0, 0);
 
@@ -417,6 +461,7 @@ public sealed class GrassSystem : System.IDisposable
             m.SetVector(kFadeParams, fade);
             m.SetVector(kPixelFloor, pixelFloor);
             m.SetVector(kPlanetCenter, planetCenter);
+            m.SetTexture(kWindTex, windTex);
             rp.matProps = m;
             Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _indices, _args, 1, l);
         }

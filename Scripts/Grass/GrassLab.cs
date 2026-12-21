@@ -5,11 +5,11 @@ using UnityEngine.Rendering;
 
 // Grass test bench (Assets/Scenes/GrassLab.unity). Builds a field of rolling
 // ground tiles with the exact vertex layout a MarchingChunk mesh has, feeds
-// them to a GrassSystem, flies the camera, and prints what the GPU is doing.
+// them to a GrassSystem, walks or flies the camera, and prints what the GPU is doing.
 // No terrain, no streaming: only the grass is being measured.
 //
-//   WASD / QE   move (Shift: faster)      right mouse drag   look
-//   R           re-scatter every tile     F1                 toggle the stats
+//   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look
+//   (click to lock the cursor, Esc frees it), R re-scatter, F1 stats
 public class GrassLab : MonoBehaviour
 {
     public GrassSettings settings;
@@ -31,9 +31,6 @@ public class GrassLab : MonoBehaviour
     public Vector3 windDir = new Vector3(1f, 0f, 0.3f);
 
     [Header("Camera")]
-    public bool flyCamera = true;
-    public float moveSpeed = 8f;
-    public float lookSpeed = 0.15f;
     public bool showStats = true;
 
     // Same layout as ChunkMeshJob.PackedVertex / MarchingChunk.kVertexLayout.
@@ -53,12 +50,12 @@ public class GrassLab : MonoBehaviour
     GrassSystem _sys;
     Material _runtimeGround;
     Camera _cam;
-    float _yaw, _pitch;
     // Median of the last 120 frames: immune to the one huge frame an Editor
     // stall or a domain reload leaves behind, unlike a running average.
     readonly float[] _frameMs = new float[120];
     int _frameCursor;
     bool _needScatter = true;
+    int _settingsVersion = int.MinValue;   // GrassSettings.version last scattered with
 
     public float MedianMs
     {
@@ -73,12 +70,13 @@ public class GrassLab : MonoBehaviour
     void Start()
     {
         _cam = Camera.main;
+        BuildGround();
         if (_cam != null)
         {
-            var e = _cam.transform.eulerAngles;
-            _yaw = e.y; _pitch = e.x;
+            var ctl = _cam.GetComponent<GrassLabController>();
+            if (ctl == null) ctl = _cam.gameObject.AddComponent<GrassLabController>();
+            ctl.Init(GroundHeight, FieldHalfExtent);
         }
-        BuildGround();
     }
 
     void OnDisable()
@@ -92,7 +90,9 @@ public class GrassLab : MonoBehaviour
         if (_runtimeGround != null) Destroy(_runtimeGround);
     }
 
-    float Height(float x, float z)
+    public float FieldHalfExtent => tilesPerSide * tileSize * 0.5f;
+
+    public float GroundHeight(float x, float z)
     {
         float s = 1f / Mathf.Max(1f, hillScale);
         float h = Mathf.PerlinNoise(x * s + 11.3f, z * s + 7.1f) * 2f - 1f;
@@ -128,10 +128,10 @@ public class GrassLab : MonoBehaviour
                     {
                         float lx = x * tileSize / n, lz = z * tileSize / n;
                         float wx = origin.x + lx, wz = origin.z + lz;
-                        float y = Height(wx, wz);
+                        float y = GroundHeight(wx, wz);
                         // Analytic-ish normal from central differences.
-                        float dx = Height(wx + eps, wz) - Height(wx - eps, wz);
-                        float dz = Height(wx, wz + eps) - Height(wx, wz - eps);
+                        float dx = GroundHeight(wx + eps, wz) - GroundHeight(wx - eps, wz);
+                        float dz = GroundHeight(wx, wz + eps) - GroundHeight(wx, wz - eps);
                         var nrm = new Vector3(-dx, 2f * eps, -dz).normalized;
                         verts[z * (n + 1) + x] = new Vert
                         {
@@ -182,8 +182,9 @@ public class GrassLab : MonoBehaviour
         _sys ??= new GrassSystem(settings);
 
         if (Input.GetKeyDown(KeyCode.R)) _needScatter = true;
+        // The scatter bakes height/width/facing/tilt into the blades: an inspector edit of the settings rescatters.
+        if (settings.version != _settingsVersion) { _settingsVersion = settings.version; _needScatter = true; }
         if (Input.GetKeyDown(KeyCode.F1)) showStats = !showStats;
-        if (flyCamera) Fly();
 
         var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
         if (_needScatter)
@@ -214,28 +215,6 @@ public class GrassLab : MonoBehaviour
         _frameMs[_frameCursor++ % _frameMs.Length] = Time.unscaledDeltaTime * 1000f;
     }
 
-    void Fly()
-    {
-        var t = _cam.transform;
-        if (Input.GetMouseButton(1))
-        {
-            _yaw += Input.GetAxis("Mouse X") * lookSpeed * 10f;
-            _pitch = Mathf.Clamp(_pitch - Input.GetAxis("Mouse Y") * lookSpeed * 10f, -89f, 89f);
-        }
-        t.rotation = Quaternion.Euler(_pitch, _yaw, 0f);
-        float sp = moveSpeed * (Input.GetKey(KeyCode.LeftShift) ? 4f : 1f) * Time.unscaledDeltaTime;
-        Vector3 d = Vector3.zero;
-        if (Input.GetKey(KeyCode.W)) d += t.forward;
-        if (Input.GetKey(KeyCode.S)) d -= t.forward;
-        if (Input.GetKey(KeyCode.A)) d -= t.right;
-        if (Input.GetKey(KeyCode.D)) d += t.right;
-        if (Input.GetKey(KeyCode.E)) d += Vector3.up;
-        if (Input.GetKey(KeyCode.Q)) d -= Vector3.up;
-        var p = t.position + d * sp;
-        p.y = Mathf.Max(p.y, Height(p.x, p.z) + 0.3f);
-        t.position = p;
-    }
-
     void OnGUI()
     {
         if (!showStats || _sys == null) return;
@@ -247,8 +226,8 @@ public class GrassLab : MonoBehaviour
             $"tiles {_slots.Count}  dispatched slots {_sys.DispatchedSlots}  cull threads {_sys.CulledThreads / 1000}k\n" +
             $"visible blades {vis:N0}   (5-seg {_sys.VisibleCounts[0]:N0} / 3-seg {_sys.VisibleCounts[1]:N0} / 1-tri {_sys.VisibleCounts[2]:N0})\n" +
             $"pool {_sys.PoolBytes / (1024 * 1024)} MB, {settings.slotCapacity:N0} blades/slot, density {density}/m^2\n" +
-            "WASD/QE move (Shift fast), RMB look, R rescatter, F1 hide";
-        GUI.Box(new Rect(8, 8, 520, 96), "");
-        GUI.Label(new Rect(16, 12, 510, 90), s);
+            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, R rescatter, F1 stats";
+        GUI.Box(new Rect(8, 8, 660, 96), "");
+        GUI.Label(new Rect(16, 12, 650, 90), s);
     }
 }

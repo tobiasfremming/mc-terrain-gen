@@ -14,16 +14,24 @@
 //              density thins out instead of popping), frustum test, LOD bin,
 //              and writes the surviving blade indices into the visible list
 //              while bumping the instance count of that LOD's indirect draw.
-//   Grass.shader then builds each blade in the vertex shader from a 24-byte
+//   Grass.shader then builds each blade in the vertex shader from a 32-byte
 //              record -- no per-blade mesh, no CPU-side instance arrays.
 //
-// Blade record (must match GrassSystem.Blade / Grass.shader):
-//   pos        world-space root
-//   normalOct  oct-encoded blade "up" (terrain normal blended toward gravity)
-//   seed       24 random bits (facing, height, width, phase) + 8 bits AO
-//   colors     base and tip colour as two RGB565, blended over the biomes
-//              at the centroid weighted by their grass density, so the draw
-//              shader never needs to know about biomes at all
+// Blade record (GrassCommon.hlsl; must match GrassSystem.Blade / Grass.shader):
+//   pos         world-space root, pulled toward its Voronoi clump's centre
+//   upOct       oct-encoded blade "up" (terrain normal blended toward gravity)
+//   facingTilt  facing (clump facing blended with a random one), tilt, bend
+//   sizeCurve   height (metres, half), width, side curve
+//   seed        16 hash bits + type (0 = grass) + 8 bits AO
+//   colors      base and tip colour as two RGB565, blended over the biomes
+//               at the centroid weighted by their grass density, so the draw
+//               shader never needs to know about biomes at all; the tip is
+//               pulled toward dry yellow by the grass map and the clump
+//
+// Clumps and the grass map (Ghost of Tsushima): GrassClumpAt gives every blade
+// the clump it falls in (height scale, facing, bend, colour variant); the
+// tileable _GrassMap (R height 0.6..1.4, G dryness) stands in for GoT's
+// painted maps. TODO(world-domain): World Domain / biome maps replace it.
 
 #pragma kernel CSClearSlot
 #pragma kernel CSMeasure
@@ -62,6 +70,13 @@ float _SlopeCosEnd;    // cos of the angle where grass is gone
 float _DensityScale;   // per-LOD-level multiplier x global scale
 float _UpBlend;        // 0 = blades follow the terrain normal, 1 = gravity up
 float _SeedSalt;
+float4 _GrassBladeParams;  // x blade height (m), y mean width (m), z height variation, w width variation
+float4 _GrassClumpParams;  // x cell size (m), y facing strength, z root pull, w clump height variation
+float4 _GrassMapParams;    // x 1 / metres per map repeat
+Texture2D<float4> _GrassMap;   // linear, wrap repeat: R height scale, G dryness, B reserved type mask
+SamplerState sampler_GrassMap;
+
+static const float3 kGrassDryTip = float3(0.86, 0.78, 0.38);   // sRGB, like the biome colours
 
 #define VERT_STRIDE 40u
 #define MAX_PER_TRI 96u
@@ -195,6 +210,10 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
     if (first >= _SlotCapacity) return;
     uint last = min(first + count, _SlotCapacity);
 
+    float3 faceN = normalize(cross(p1 - p0, p2 - p0));
+    uint axis = GrassClumpAxis(up);
+    float3 baseTip = GrassUnpack565(packedW >> 16);
+
     for (uint k = first; k < last; k++)
     {
         uint s = GrassHash(seed + (k - first) * 0x9E3779B9u);
@@ -209,11 +228,48 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
         float3 bladeUp = normalize(lerp(n, up, _UpBlend));
         float ao = saturate(b0 * c0.a + b1 * c1.a + b2 * c2.a);
 
+        GrassClump cl = GrassClumpAt(pos, up, _GrassClumpParams.x);
+
+        // Root pull toward the clump centre, in the grid plane, lifted back
+        // onto the triangle's plane so the root stays on the ground.
+        float2 q = GrassClumpPlane(pos, axis);
+        float2 dq = (cl.centre - q) * (_GrassClumpParams.z * GrassHash01(s ^ 0x7F4A7C15u));
+        float na = axis == 1u ? faceN.y : (axis == 0u ? faceN.x : faceN.z);
+        if (abs(na) > 0.3)
+        {
+            float3 d3 = axis == 1u ? float3(dq.x, 0.0, dq.y) : (axis == 0u ? float3(0.0, dq.x, dq.y) : float3(dq.x, dq.y, 0.0));
+            float da = -dot(faceN, d3) / na;
+            d3 += (axis == 1u ? float3(0, 1, 0) : (axis == 0u ? float3(1, 0, 0) : float3(0, 0, 1))) * da;
+            pos += d3;
+            q += dq;
+        }
+
+        float4 map = _GrassMap.SampleLevel(sampler_GrassMap, q * _GrassMapParams.x, 0.0);
+
+        float clumpH = 1.0 + _GrassClumpParams.w * (2.0 * cl.heightScale - 1.0);
+        float jitterH = lerp(1.0 - _GrassBladeParams.z, 1.0 + _GrassBladeParams.z, GrassHash01(s ^ 0x3C6EF372u));
+        float height = _GrassBladeParams.x * clumpH * lerp(0.6, 1.4, saturate(map.r)) * jitterH;
+        float width = _GrassBladeParams.y * lerp(1.0 - _GrassBladeParams.w, 1.0 + _GrassBladeParams.w, GrassHash01(s ^ 0xA54FF53Au));
+
+        // Facing: the random angle turned toward the clump's along the short arc.
+        float randFacing = GrassHash01(s ^ 0x510E527Fu) * GRASS_TWO_PI;
+        float df = cl.facing - randFacing;
+        df -= GRASS_TWO_PI * round(df * (1.0 / GRASS_TWO_PI));
+        float facing = randFacing + df * _GrassClumpParams.y;
+
+        float tilt = saturate(lerp(GrassHash01(s ^ 0x9B05688Cu), cl.bend, 0.5));
+        float bend = saturate(cl.bend + (GrassHash01(s ^ 0x1F83D9ABu) - 0.5) * 0.3);
+        float sideCurve = GrassHash01(s ^ 0x5BE0CD19u) * 2.0 - 1.0;
+
+        float3 tipCol = lerp(baseTip, kGrassDryTip, saturate(map.g * cl.colourVar * 0.6));
+
         Blade b;
         b.pos = pos;
-        b.normalOct = GrassPackOct(bladeUp);
-        b.seed = (GrassHash(s ^ 0x2545F491u) & 0x00FFFFFFu) | ((uint)(ao * 255.0 + 0.5) << 24);
-        b.colors = packedW;
+        b.upOct = GrassPackOct(bladeUp);
+        b.facingTilt = GrassPackFacingTilt(facing, tilt, bend);
+        b.sizeCurve = GrassPackSizeCurve(height, width, _GrassBladeParams.y, sideCurve);
+        b.seed = GrassPackSeed(GrassHash(s ^ 0x2545F491u), GRASS_TYPE_GRASS, ao);
+        b.colors = (packedW & 0xFFFFu) | (GrassPack565(tipCol) << 16);
         _Blades[_SlotBase + k] = b;
     }
 }
@@ -260,11 +316,11 @@ void CSCull(uint3 id : SV_DispatchThreadID)
     // for a still camera the same blades stay and the field thins smoothly.
     float fade = smoothstep(_FadeStart, _FadeEnd, d);
     if (fade >= 1.0) return;
-    if (fade > 0.0 && GrassHash01(b.seed & 0x00FFFFFFu) < fade) return;
+    if (fade > 0.0 && GrassHash01(GrassBladeHash(b)) < fade) return;
     // Pixel floor (Grass.shader): a blade narrower than _PixelFloor.y pixels is widened by f there, so only 1 / f
     // of them are kept here (an independent per-blade threshold): fewer, wider blades, the same covered area.
     float fpix = MC_PixelWidenFactor(_PixelFloor.w, d, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
-    if (fpix > 1.0 && GrassHash01((b.seed & 0x00FFFFFFu) ^ 0x2C1B3C6Du) * fpix >= 1.0) return;
+    if (fpix > 1.0 && GrassHash01(GrassBladeHash(b) ^ 0x2C1B3C6Du) * fpix >= 1.0) return;
 
     [unroll]
     for (int i = 0; i < 6; i++)

@@ -1,7 +1,9 @@
 // Procedural grass blades (URP). Drawn with Graphics.RenderPrimitivesIndexedIndirect
 // by GrassSystem: there is no blade mesh. Each instance is one blade whose
-// 24-byte record (root, up, seed, colours) the vertex shader turns into
-// a tapered, bent, wind-swept strip of 1/3/5 segments depending on the LOD.
+// 32-byte record (root, up, facing/tilt/bend, height/width/side curve, seed,
+// colours; GrassCommon.hlsl) the vertex shader turns into
+// a tapered strip of 1/3/5 segments (by LOD) along a cubic Bezier whose control points the wind
+// moves (GrassBlade.hlsl), with a rounded normal and a glancing-angle widen (Ghost of Tsushima).
 //
 //   _Blades        the pool GrassScatter.compute filled
 //   _VisibleBlades indices into it that survived this frame's CSCull, one
@@ -29,7 +31,6 @@ Shader "MarchingCubes/Grass"
         _Translucency ("Tip translucency", Range(0, 2)) = 0.6
         _Specular ("Specular sheen", Range(0, 1)) = 0.18
         _RootDarken ("Root darkening", Range(0, 1)) = 0.55
-        _ViewThicken ("Edge-on thickening", Range(0, 2)) = 0.5
         _FarWiden ("Widen faded blades", Range(0, 4)) = 1.6
         _FarFlatten ("Flatten colour and shine with the distance fade", Range(0, 1)) = 0.8
     }
@@ -43,6 +44,8 @@ Shader "MarchingCubes/Grass"
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Compute/GrassCommon.hlsl"
+        #include "Compute/GrassBlade.hlsl"
+        #include "Compute/WindCommon.hlsl"
         #include "SrgbColor.hlsl"
         #include "AntiAliasing.hlsl"
 
@@ -52,7 +55,6 @@ Shader "MarchingCubes/Grass"
         half _Translucency;
         half _Specular;
         half _RootDarken;
-        half _ViewThicken;
         half _FarWiden;
         half _FarFlatten;
         CBUFFER_END
@@ -62,9 +64,8 @@ Shader "MarchingCubes/Grass"
         StructuredBuffer<uint> _VisibleBlades;
         uint _LodOffset;
         uint _Segments;
-        float4 _BladeSize;    // x height, y width, z height variation, w width variation
-        float4 _WindDir;      // xyz world direction (unit), w strength (dimensionless lean)
-        float4 _WindParams;   // x speed, y gust scale (m), z flutter, w static lean
+        float4 _BladeSize;    // y mean width (decodes the record's width byte); x height, z/w variations are baked into the record
+        float4 _WindParams;   // w static lean (blade heights at full tilt); x speed, y gust scale, z flutter unused since Task 3
         float4 _BendPos;      // xyz player position, w radius (0 = off)
         float4 _FadeParams;   // x fade start, y fade end
         float4 _PlanetCenter; // w = 1 on a globe
@@ -81,8 +82,9 @@ Shader "MarchingCubes/Grass"
             half far;          // the distance fade, 0 near .. 1 gone
         };
 
-        // windTime: _Time.y for this frame, _LastTimeParameters.x for the motion-vector pass' previous position
-        BladeVertex BuildBladeAt(uint vid, uint iid, float windTime)
+        // windTime: _Time.y for this frame, _LastTimeParameters.x for the motion-vector pass' previous position;
+        // prevWind picks WindSamplePrev for that pass.
+        BladeVertex BuildBladeAt(uint vid, uint iid, float windTime, bool prevWind)
         {
             Blade b = _Blades[_VisibleBlades[_LodOffset + iid]];
 
@@ -92,40 +94,32 @@ Shader "MarchingCubes/Grass"
             float side = tip ? 0.0 : ((vid & 1u) ? 1.0 : -1.0);
             float t = (float)row / (float)segs;
 
-            float r0 = GrassSeedByte(b.seed, 0);   // facing
-            float r1 = GrassSeedByte(b.seed, 1);   // height / tint
-            float r2 = GrassSeedByte(b.seed, 2);   // width / lean / phase
-            float ao = GrassSeedByte(b.seed, 3);
+            float ao = GrassBladeAO(b);
 
-            float3 up = GrassUnpackOct(b.normalOct);
+            float3 up = GrassUnpackOct(b.upOct);
             float3 refAxis = abs(up.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
             float3 ta = normalize(cross(up, refAxis));
             float3 tb = cross(up, ta);
-            float ang = r0 * 6.2831853;
+            float ang = GrassBladeFacing(b);
             float3 sideDir = cos(ang) * ta + sin(ang) * tb;   // across the blade
-            float3 bendDir = cross(sideDir, up);               // blade face normal at rest
+            float3 facingDir = cross(sideDir, up);             // blade face normal at rest, the way it leans
 
-            float height = _BladeSize.x * lerp(1.0 - _BladeSize.z, 1.0 + _BladeSize.z, r1);
-            float width  = _BladeSize.y * lerp(1.0 - _BladeSize.w, 1.0 + _BladeSize.w, r2);
+            // Record (Task 2): facing, height, width, tilt, bend and side curve come from the scatter (clumps + map).
+            GrassBladeParams bp;
+            bp.root = b.pos;
+            bp.up = up;
+            bp.facingDir = facingDir;
+            bp.sideDir = sideDir;
+            bp.height = GrassBladeHeight(b);
+            bp.tilt = asin(saturate(_WindParams.w * GrassBladeTilt(b)));   // static lean: sin(tilt) = lean x tilt01 blade heights
+            bp.bend = GrassBladeBend(b);
+            bp.sideCurve = GrassBladeSideCurve(b);
+            float width = GrassBladeWidth(b, _BladeSize.y);
 
-            // --- wind: travelling gust waves along the wind direction, in
-            // world space so they wrap a planet, plus a per-blade flutter.
-            float3 wt = _WindDir.xyz - up * dot(_WindDir.xyz, up);
-            float wl = length(wt);
-            wt = wl > 1e-3 ? wt / wl : ta;
-            float3 wperp = cross(up, wt);
-            float time = windTime * _WindParams.x;
-            float ph = dot(b.pos, _WindDir.xyz) / max(_WindParams.y, 0.5) - time;
-            float gust = sin(ph) * 0.5
-                       + sin(ph * 2.3 + dot(b.pos, wperp) * 0.7 / max(_WindParams.y, 0.5) + time * 0.7) * 0.3
-                       + sin(ph * 0.37 + 1.7) * 0.2;
-            gust = gust * 0.5 + 0.5;
-            float flutter = sin(time * (2.5 + r2 * 2.0) + r2 * 6.2831853) * _WindParams.z;
-
-            // Dimensionless lean (in units of blade height).
-            float3 k = bendDir * (_WindParams.w * (r2 - 0.5) * 2.0)
-                     + wt * (_WindDir.w * (0.25 + 0.75 * gust))
-                     + bendDir * flutter + sideDir * (flutter * 0.3);
+            // --- wind (WindCommon.hlsl; placeholder until Task 4), horizontal to the blade's up.
+            float4 ws = prevWind ? WindSamplePrev(b.pos) : WindSample(b.pos);
+            float3 wind = ws.xyz - up * dot(ws.xyz, up);
+            float windMag = length(wind);
 
             // --- trample: push away from the player, strongest at the tip.
             if (_BendPos.w > 0.0)
@@ -134,32 +128,40 @@ Shader "MarchingCubes/Grass"
                 to -= up * dot(to, up);
                 float dist = length(to);
                 float f = saturate(1.0 - dist / _BendPos.w);
-                if (f > 0.0) k += (to / max(dist, 1e-3)) * (f * f * 1.5);
+                if (f > 0.0) wind += (to / max(dist, 1e-3)) * (f * f * 1.5);
             }
 
-            float k2 = dot(k, k);
-            // Quadratic bend with a little length compensation so a leaning
-            // blade does not read longer than a straight one.
-            float3 curve = up * (height * t * (1.0 - 0.35 * k2 * t * t)) + k * (height * t * t);
-            float3 tangent = up * (height * (1.0 - 1.05 * k2 * t * t)) + k * (2.0 * height * t);
-            float3 faceN = normalize(cross(tangent, sideDir));
+            float hash01 = GrassHash01(GrassBladeHash(b) ^ 0x2C1B3C6Du);
+            float bob = GrassBob(windTime, hash01, t, windMag);
+
+            // precise on the values the position reads as well as posWS: some (B, faceN) also feed the normal, which
+            // only some passes output. FXC already marks them through posWS today; this keeps it explicit.
+            precise float3 p0, p1, p2, p3;
+            GrassControlPoints(bp, wind, bob, p0, p1, p2, p3);
+            precise float3 curvePos, tangent;
+            GrassBezier(p0, p1, p2, p3, t, curvePos, tangent);
+            precise float3 T, B, faceN;
+            GrassBladeFrame(tangent, sideDir, up, T, B, faceN);
 
             // precise (depth priming): every pass must rebuild the blade bit for bit, or the Forward pass' ZTest Equal
-            // against the DepthNormals prepass speckles. Without it FXC reassociated the tangent (1.05 k2 t t), which
-            // feeds faceN -> widen -> the position, differently per pass (Tools~/ShaderParity).
-            precise float3 posWS = b.pos + curve;
-            float3 V = normalize(_WorldSpaceCameraPos - posWS);
+            // against the DepthNormals prepass speckles. Without it FXC reassociates the curve maths (which feeds
+            // the frame -> the widen -> the position) differently per pass (Tools~/ShaderParity).
+            precise float3 posWS = curvePos;
+            precise float3 V = normalize(_WorldSpaceCameraPos - posWS);
 
-            // Edge-on blades thin to nothing; widen them as the view grazes the
-            // face. Faded (distant) blades widen too, so the ground keeps its
-            // coverage while the count drops.
+            // Faded (distant) blades widen so the ground keeps its coverage while the count drops.
             float camDist = distance(_WorldSpaceCameraPos, b.pos);
             float fade = smoothstep(_FadeParams.x, _FadeParams.y, camDist);
-            float widen = 1.0 + _ViewThicken * (1.0 - abs(dot(V, faceN))) + _FarWiden * fade;
             // pixel floor: CSCull kept 1 / this of the blades at this distance (same width and pixel angle)
-            widen *= MC_PixelWidenFactor(_PixelFloor.w, camDist, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
+            float pixelWiden = MC_PixelWidenFactor(_PixelFloor.w, camDist, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
             float taper = 1.0 - t * (0.4 + 0.6 * t);   // slender: 0.86 at a quarter, 0.65 halfway, 0 at the tip
-            posWS += sideDir * (side * 0.5 * width * widen * taper);
+            // side multiplies last: as (side x 0.5) FXC folds the constant into side's select in passes that use side for
+            // nothing else (DepthOnly), and the parity check reads that as a different position.
+            precise float halfW = side * (0.5 * width * taper * (1.0 + _FarWiden * fade) * pixelWiden);
+            // Glancing fix: edge-on blades get the extra width across the blade as the camera sees it (view space),
+            // so a blade seen side-on keeps a sliver instead of collapsing to a line.
+            precise float glance = GrassGlancingWiden(V, faceN);
+            posWS += B * halfW + GrassGlancingDir(V, T, B) * (halfW * (glance - 1.0));
 
             // Colours were biome-blended when the blade was scattered. The
             // record holds them in sRGB, as authored (Biome.grassColorBase/Tip
@@ -168,11 +170,11 @@ Shader "MarchingCubes/Grass"
             // would crush dark greens (sRGB 0.06 -> linear 0.005 -> 0 of 31).
             half3 base = (half3)MC_SrgbToLinear(GrassUnpack565(b.colors & 0xFFFFu));
             half3 tipC = (half3)MC_SrgbToLinear(GrassUnpack565(b.colors >> 16));
-            half tint = (half)lerp(0.8, 1.2, GrassHash01(b.seed ^ 0x51ED270Bu));
+            half tint = (half)lerp(0.8, 1.2, GrassHash01(GrassBladeHash(b) ^ 0x51ED270Bu));
 
             BladeVertex o;
             o.posWS = posWS;
-            o.normalWS = faceN;
+            o.normalWS = GrassRoundedNormal(faceN, B, side);
             o.albedo = lerp(base, tipC, (half)t) * tint;
             o.t = (half)t;
             o.ao = (half)ao;
@@ -181,7 +183,7 @@ Shader "MarchingCubes/Grass"
             return o;
         }
 
-        BladeVertex BuildBlade(uint vid, uint iid) { return BuildBladeAt(vid, iid, _Time.y); }
+        BladeVertex BuildBlade(uint vid, uint iid) { return BuildBladeAt(vid, iid, _Time.y, false); }
         ENDHLSL
 
         Pass
@@ -391,8 +393,8 @@ Shader "MarchingCubes/Grass"
 
             Varyings MotionVert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             {
-                BladeVertex b = BuildBladeAt(vid, iid, _Time.y);
-                BladeVertex p = BuildBladeAt(vid, iid, _LastTimeParameters.x);
+                BladeVertex b = BuildBladeAt(vid, iid, _Time.y, false);
+                BladeVertex p = BuildBladeAt(vid, iid, _LastTimeParameters.x, true);
                 Varyings o;
                 precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.curCS = mul(_NonJitteredViewProjMatrix, float4(b.posWS, 1.0));

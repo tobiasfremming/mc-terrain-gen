@@ -17,6 +17,22 @@ public class GrassSettings : ScriptableObject
     [Tooltip("0 = blades stand along the terrain normal, 1 = along gravity. Real grass grows toward the light, so mostly up.")]
     [Range(0f, 1f)] public float upBlend = 0.6f;
 
+    [Header("Clumps (Voronoi, world space)")]
+    [Tooltip("Metres. Size of a Voronoi clump cell: the blades in one clump share height, facing, bend and colour.")]
+    public float clumpCellSize = 1.8f;
+    [Tooltip("How far each blade turns toward its clump's facing. 0 = random facings, 1 = the whole clump faces one way.")]
+    [Range(0f, 1f)] public float clumpFacingStrength = 0.6f;
+    [Tooltip("How far roots are pulled toward the clump centre (fraction of the distance, scaled by a per-blade hash).")]
+    [Range(0f, 1f)] public float clumpPull = 0.25f;
+    [Tooltip("Clump height scale range: 1 +- this.")]
+    [Range(0f, 0.9f)] public float clumpHeightVariation = 0.45f;
+
+    [Header("Grass map")]
+    [Tooltip("Tileable, linear: R = height scale (0..1 -> 0.6..1.4), G = dryness (tips toward yellow), B = reserved type mask. None = neutral. TODO(world-domain): World Domain / biome maps replace it.")]
+    public Texture2D grassMap;
+    [Tooltip("Metres per repeat of the grass map.")]
+    public float grassMapTile = 40f;
+
     [Header("Wind")]
     [Tooltip("How far the tip is pushed, in blade heights, at full gust. WorldConfig.windStrength multiplies this when TerrainGrass has a config.")]
     [Range(0f, 2f)] public float windStrength = 0.45f;
@@ -58,7 +74,7 @@ public class GrassSettings : ScriptableObject
     [Header("Budget")]
     [Tooltip("Blade records per chunk slot. A 16 m LOD0 chunk at 60 blades/m^2 needs ~15k on flat ground, more on slopes. Overflow is dropped, never crashes.")]
     public int slotCapacity = 20480;
-    [Tooltip("How many chunks can carry grass at once. Pool memory = slots x capacity x 24 bytes.")]
+    [Tooltip("How many chunks can carry grass at once. Pool memory = slots x capacity x 32 bytes.")]
     public int maxSlots = 96;
     [Tooltip("Visible blades per LOD bin per frame. The cull kernel clamps to this.")]
     public int maxVisiblePerLod = 1 << 20;
@@ -70,6 +86,10 @@ public class GrassSettings : ScriptableObject
     public ComputeShader compute;
     public bool castShadows = false;
     public bool receiveShadows = true;
+
+    // Bumped by every inspector edit (OnValidate). Height, width, facing and tilt are baked into the blades when they
+    // are scattered, so owners that keep blades (GrassLab) rescatter when this changes. Not saved.
+    [System.NonSerialized] public int version;
 
     public long PoolBytes => (long)Mathf.Max(1, maxSlots) * Mathf.Max(64, slotCapacity) * GrassSystem.BladeStride;
 
@@ -84,6 +104,9 @@ public class GrassSettings : ScriptableObject
         maxSlots = Mathf.Clamp(maxSlots, 1, 2048);
         maxVisiblePerLod = Mathf.Clamp(maxVisiblePerLod, 1024, 1 << 22);
         scattersPerFrame = Mathf.Max(1, scattersPerFrame);
+        clumpCellSize = Mathf.Max(0.05f, clumpCellSize);
+        grassMapTile = Mathf.Max(0.01f, grassMapTile);
         if (levelDensity == null || levelDensity.Length == 0) levelDensity = new[] { 1f };
+        version++;
     }
 }
