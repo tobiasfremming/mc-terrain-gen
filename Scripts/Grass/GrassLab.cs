@@ -9,7 +9,7 @@ using UnityEngine.Rendering;
 // No terrain, no streaming: only the grass is being measured.
 //
 //   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look
-//   (click to lock the cursor, Esc frees it), R re-scatter, F1 stats
+//   (click to lock the cursor, Esc frees it), G gust particles, R re-scatter, F1 stats
 public class GrassLab : MonoBehaviour
 {
     public GrassSettings settings;
@@ -28,7 +28,10 @@ public class GrassLab : MonoBehaviour
     public float density = 60f;
     public Color grassBase = new Color(0.13f, 0.30f, 0.06f);
     public Color grassTip = new Color(0.58f, 0.74f, 0.27f);
-    public Vector3 windDir = new Vector3(1f, 0f, 0.3f);
+
+    [Header("Wind")]
+    [Tooltip("Leaves, grass bits and streaks the gusts carry (G toggles). Empty: added on Start.")]
+    public WindGustParticles gustParticles;
 
     [Header("Camera")]
     public bool showStats = true;
@@ -50,6 +53,7 @@ public class GrassLab : MonoBehaviour
     GrassSystem _sys;
     Material _runtimeGround;
     Camera _cam;
+    GrassLabController _ctl;
     // Median of the last 120 frames: immune to the one huge frame an Editor
     // stall or a domain reload leaves behind, unlike a running average.
     readonly float[] _frameMs = new float[120];
@@ -76,7 +80,11 @@ public class GrassLab : MonoBehaviour
             var ctl = _cam.GetComponent<GrassLabController>();
             if (ctl == null) ctl = _cam.gameObject.AddComponent<GrassLabController>();
             ctl.Init(GroundHeight, FieldHalfExtent);
+            _ctl = ctl;
         }
+        if (gustParticles == null) gustParticles = GetComponent<WindGustParticles>();
+        if (gustParticles == null) gustParticles = gameObject.AddComponent<WindGustParticles>();
+        if (settings != null) EnsureWind();
     }
 
     void OnDisable()
@@ -185,6 +193,7 @@ public class GrassLab : MonoBehaviour
         // The scatter bakes height/width/facing/tilt into the blades: an inspector edit of the settings rescatters.
         if (settings.version != _settingsVersion) { _settingsVersion = settings.version; _needScatter = true; }
         if (Input.GetKeyDown(KeyCode.F1)) showStats = !showStats;
+        if (Input.GetKeyDown(KeyCode.G) && gustParticles != null) gustParticles.enabled = !gustParticles.enabled;
 
         var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
         if (_needScatter)
@@ -209,10 +218,39 @@ public class GrassLab : MonoBehaviour
             }
         }
 
+        EnsureWind();
         Vector3 eye = _cam.transform.position;
-        _sys.Render(_cam, eye, eye - Vector3.up * 1.6f, windDir, 1f, Vector4.zero, biome, _slots);
+        _sys.Render(_cam, eye, Vector4.zero, biome, _slots);
 
         _frameMs[_frameCursor++ % _frameMs.Length] = Time.unscaledDeltaTime * 1000f;
+    }
+
+    // The scene's wind (WindSettings via GrassSettings.wind): centred on the camera, trampling at the feet.
+    void EnsureWind()
+    {
+        var wf = WindField.Ensure(settings.wind);
+        if (wf.target == null && _cam != null) wf.target = _cam.transform;
+        float eye = _ctl != null ? _ctl.settings.eyeHeight : 1.6f;
+        wf.eyeHeight = eye;
+        // No trample from the air: it fades out over the first 0.75 m above standing height (jumping, flying).
+        float trample = settings.trampleRadius;
+        if (_cam != null)
+        {
+            Vector3 p = _cam.transform.position;
+            float above = p.y - eye - GroundHeight(p.x, p.z);
+            trample *= Mathf.Clamp01(1f - above / 0.75f);
+        }
+        wf.trampleRadius = trample;
+
+        if (gustParticles != null)
+        {
+            if (gustParticles.settings == null) gustParticles.settings = settings.wind;
+            if (gustParticles.target == null && _cam != null) gustParticles.target = _cam.transform;
+            gustParticles.eyeHeight = eye;
+            gustParticles.groundHeight ??= GroundHeight;
+            gustParticles.grassBase = grassBase;
+            gustParticles.grassTip = grassTip;
+        }
     }
 
     void OnGUI()
@@ -226,8 +264,9 @@ public class GrassLab : MonoBehaviour
             $"tiles {_slots.Count}  dispatched slots {_sys.DispatchedSlots}  cull threads {_sys.CulledThreads / 1000}k\n" +
             $"visible blades {vis:N0}   (5-seg {_sys.VisibleCounts[0]:N0} / 3-seg {_sys.VisibleCounts[1]:N0} / 1-tri {_sys.VisibleCounts[2]:N0})\n" +
             $"pool {_sys.PoolBytes / (1024 * 1024)} MB, {settings.slotCapacity:N0} blades/slot, density {density}/m^2\n" +
-            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, R rescatter, F1 stats";
-        GUI.Box(new Rect(8, 8, 660, 96), "");
-        GUI.Label(new Rect(16, 12, 650, 90), s);
+            $"gust particles {(gustParticles != null && gustParticles.enabled ? "on" : "off")}\n" +
+            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, R rescatter, F1 stats";
+        GUI.Box(new Rect(8, 8, 760, 112), "");
+        GUI.Label(new Rect(16, 12, 750, 106), s);
     }
 }

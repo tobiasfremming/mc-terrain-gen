@@ -125,9 +125,10 @@ namespace TerrainGen.Tests
                 mpb.SetInt("_LodOffset", 0);
                 mpb.SetInt("_Segments", 1);
                 mpb.SetVector("_BladeSize", new Vector4(1.8f, 1.5f, 0f, 0f));   // y: mean width the record's width byte decodes against
-                mpb.SetVector("_WindDir", new Vector4(1f, 0f, 0f, 0f));         // no wind
-                mpb.SetVector("_WindParams", new Vector4(0f, 1f, 0f, 0f));      // no flutter, no static lean
-                mpb.SetVector("_BendPos", Vector4.zero);
+                mpb.SetFloat("_GrassLean", 0f);                                 // no static lean
+                // no wind, no trample: origin w = 0 makes WindCommon.hlsl's samples zero, whatever a WindField left in the globals
+                mpb.SetVector("_WindOrigin", Vector4.zero);
+                mpb.SetVector("_WindInteractOrigin", Vector4.zero);
                 mpb.SetVector("_FadeParams", new Vector4(1e6f, 2e6f, 0f, 0f));
                 mpb.SetVector("_PlanetCenter", Vector4.zero);
 

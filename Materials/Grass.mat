@@ -30,7 +30,6 @@ Material:
     - _Translucency: 0.6
     - _Specular: 0.18
     - _RootDarken: 0.55
-    - _ViewThicken: 0.5
     - _FarWiden: 1.6
     m_Colors: []
   m_BuildTextureStacks: []

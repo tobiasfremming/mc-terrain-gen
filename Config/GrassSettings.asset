@@ -24,10 +24,7 @@ MonoBehaviour:
   clumpHeightVariation: 0.45
   grassMap: {fileID: 2800000, guid: 4c74e030bf18af08ef6dabf58ce2b9c1, type: 3}
   grassMapTile: 40
-  windStrength: 0.45
-  windSpeed: 1.2
-  gustScale: 14
-  flutter: 0.06
+  wind: {fileID: 11400000, guid: 9196c0ebefee95e95701e3f21c1497bd, type: 2}
   slopeStartDeg: 22
   slopeEndDeg: 45
   densityScale: 1

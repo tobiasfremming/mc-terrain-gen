@@ -65,8 +65,7 @@ Shader "MarchingCubes/Grass"
         uint _LodOffset;
         uint _Segments;
         float4 _BladeSize;    // y mean width (decodes the record's width byte); x height, z/w variations are baked into the record
-        float4 _WindParams;   // w static lean (blade heights at full tilt); x speed, y gust scale, z flutter unused since Task 3
-        float4 _BendPos;      // xyz player position, w radius (0 = off)
+        float _GrassLean;     // static lean (blade heights at full tilt)
         float4 _FadeParams;   // x fade start, y fade end
         float4 _PlanetCenter; // w = 1 on a globe
         float4 _PixelFloor;   // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
@@ -111,25 +110,22 @@ Shader "MarchingCubes/Grass"
             bp.facingDir = facingDir;
             bp.sideDir = sideDir;
             bp.height = GrassBladeHeight(b);
-            bp.tilt = asin(saturate(_WindParams.w * GrassBladeTilt(b)));   // static lean: sin(tilt) = lean x tilt01 blade heights
+            bp.tilt = asin(saturate(_GrassLean * GrassBladeTilt(b)));   // static lean: sin(tilt) = lean x tilt01 blade heights
             bp.bend = GrassBladeBend(b);
             bp.sideCurve = GrassBladeSideCurve(b);
             float width = GrassBladeWidth(b, _BladeSize.y);
 
-            // --- wind (WindCommon.hlsl; placeholder until Task 4), horizontal to the blade's up.
-            float4 ws = prevWind ? WindSamplePrev(b.pos) : WindSample(b.pos);
-            float3 wind = ws.xyz - up * dot(ws.xyz, up);
+            // --- wind (WindCommon.hlsl, the WindField): m/s -> tip push in blade heights = wind / globalSpeed made
+            // horizontal to the blade's up and HZD soft-clamped (x (a + 1) / (x + a), a = 1.5). The MotionVectors pass'
+            // previous position reads last frame's textures (the Prev variants).
+            precise float4 ws = prevWind ? WindSamplePrev(b.pos) : WindSample(b.pos);
+            precise float3 wind = WindGrassLean(ws.xyz, up);
             float windMag = length(wind);
 
-            // --- trample: push away from the player, strongest at the tip.
-            if (_BendPos.w > 0.0)
-            {
-                float3 to = b.pos - _BendPos.xyz;
-                to -= up * dot(to, up);
-                float dist = length(to);
-                float f = saturate(1.0 - dist / _BendPos.w);
-                if (f > 0.0) wind += (to / max(dist, 1e-3)) * (f * f * 1.5);
-            }
+            // --- interaction (trample, impulses): the WindField's spring displacement, blade heights, added unclamped
+            // (GrassControlPoints puts it on p3 fully and p2 half, like the wind).
+            precise float3 disp = prevWind ? WindInteractSamplePrev(b.pos) : WindInteractSample(b.pos);
+            wind += disp - up * dot(disp, up);
 
             float hash01 = GrassHash01(GrassBladeHash(b) ^ 0x2C1B3C6Du);
             float bob = GrassBob(windTime, hash01, t, windMag);

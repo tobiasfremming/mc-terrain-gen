@@ -85,8 +85,14 @@ public class TerrainGrass : MonoBehaviour
 
         SyncChunks(planetCenter);
 
-        Vector3 wind = cfg.windDir;
-        _sys.Render(cam, v.position, v.position, wind, cfg.windStrength, planetCenter, _biome, _slotList, gameObject.layer);
+        // The scene's wind field, centred on and trampled by the viewer (a player transform: the trample at its position).
+        // TODO(world-domain): the field's global vector comes from the World Domain; cfg.windDir is not used by it.
+        var wf = WindField.Ensure(settings.wind);
+        wf.strengthScale = cfg.windStrength;
+        wf.target = v;
+        wf.eyeHeight = 0f;
+        wf.trampleRadius = settings.trampleRadius;
+        _sys.Render(cam, v.position, planetCenter, _biome, _slotList, gameObject.layer);
         _status = "OK";
     }
 

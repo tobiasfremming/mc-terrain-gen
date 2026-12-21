@@ -138,16 +138,13 @@ public sealed class GrassSystem : System.IDisposable
         kFadeEnd = Shader.PropertyToID("_FadeEnd"), kLod0Dist = Shader.PropertyToID("_Lod0Dist"),
         kLod1Dist = Shader.PropertyToID("_Lod1Dist"), kBoundsRadius = Shader.PropertyToID("_BoundsRadius"),
         kLodOffset = Shader.PropertyToID("_LodOffset"), kSegments = Shader.PropertyToID("_Segments"),
-        kBladeSize = Shader.PropertyToID("_BladeSize"), kWindDir = Shader.PropertyToID("_WindDir"),
-        kWindParams = Shader.PropertyToID("_WindParams"), kBendPos = Shader.PropertyToID("_BendPos"),
+        kBladeSize = Shader.PropertyToID("_BladeSize"), kGrassLean = Shader.PropertyToID("_GrassLean"),
         kFadeParams = Shader.PropertyToID("_FadeParams"), kPixelFloor = Shader.PropertyToID("_PixelFloor"),
         kGrassBladeParams = Shader.PropertyToID("_GrassBladeParams"), kGrassClumpParams = Shader.PropertyToID("_GrassClumpParams"),
-        kGrassMapParams = Shader.PropertyToID("_GrassMapParams"), kGrassMap = Shader.PropertyToID("_GrassMap"),
-        kWindTex = Shader.PropertyToID("_WindTex");
+        kGrassMapParams = Shader.PropertyToID("_GrassMapParams"), kGrassMap = Shader.PropertyToID("_GrassMap");
 
-    // 1x1 linear fallbacks (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5) and the
-    // placeholder wind texture Task 4 replaces with the real wind field (WindCommon.hlsl does not read it yet).
-    static Texture2D s_neutralGrassMap, s_windPlaceholder;
+    // 1x1 linear fallback (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5).
+    static Texture2D s_neutralGrassMap;
 
     static Texture2D Solid1x1(string name, Color c)
     {
@@ -162,9 +159,6 @@ public sealed class GrassSystem : System.IDisposable
 
     static Texture2D NeutralGrassMap => s_neutralGrassMap != null ? s_neutralGrassMap
         : (s_neutralGrassMap = Solid1x1("GrassMapNeutral", new Color(0.5f, 0.5f, 0f, 1f)));
-
-    static Texture2D WindPlaceholder => s_windPlaceholder != null ? s_windPlaceholder
-        : (s_windPlaceholder = Solid1x1("WindPlaceholder", new Color(0f, 0f, 0f, 0f)));
 
     // The tallest blade the scatter can write: base x clump x grass map (1.4) x jitter.
     public static float MaxBladeHeight(GrassSettings s) =>
@@ -365,9 +359,10 @@ public sealed class GrassSystem : System.IDisposable
 
     // Cull and draw every slot in `slots` that is visible and inside the
     // camera's frustum and the fade distance. `eye` is where distances are
-    // measured from (the player, not necessarily the camera).
-    public void Render(Camera cam, Vector3 eye, Vector3 bendPos, Vector3 windDir, float windScale,
-                       Vector4 planetCenter, in BiomeParams biome, IReadOnlyList<Slot> slots, int layer = 0)
+    // measured from (the player, not necessarily the camera). Wind and trample
+    // are not per draw: Grass.shader reads the WindField's shader globals
+    // (WindCommon.hlsl); with no WindField in the scene the grass stands still.
+    public void Render(Camera cam, Vector3 eye, Vector4 planetCenter, in BiomeParams biome, IReadOnlyList<Slot> slots, int layer = 0)
     {
         if (cam == null || _material == null) return;
 
@@ -438,13 +433,7 @@ public sealed class GrassSystem : System.IDisposable
             // the wind moves the blades: Grass.shader's MotionVectors pass (with its AlwaysRenderMotionVectors tag)
             motionVectorMode = MotionVectorGenerationMode.Object,
         };
-        Vector3 wd = windDir.sqrMagnitude > 1e-6f ? windDir.normalized : Vector3.right;
         var bladeSize = new Vector4(_settings.bladeHeight, _settings.bladeWidth, _settings.heightVariation, _settings.widthVariation);
-        var windV = new Vector4(wd.x, wd.y, wd.z, _settings.windStrength * windScale);
-        // Grass.shader reads only w (the static lean) since Task 3; the wind itself is WindCommon.hlsl's WindSample.
-        var windP = new Vector4(_settings.windSpeed, _settings.gustScale, _settings.flutter, _settings.lean);
-        var windTex = WindPlaceholder;   // TODO(world-domain): Task 4's wind field texture, then the World Domain's global wind
-        var bend = new Vector4(bendPos.x, bendPos.y, bendPos.z, _settings.trampleRadius);
         var fade = new Vector4(_settings.fadeStart, fadeEnd, 0, 0);
 
         for (int l = 0; l < LodCount; l++)
@@ -455,13 +444,10 @@ public sealed class GrassSystem : System.IDisposable
             m.SetInt(kLodOffset, l * _lodCapacity);
             m.SetInt(kSegments, kLodSegments[l]);
             m.SetVector(kBladeSize, bladeSize);
-            m.SetVector(kWindDir, windV);
-            m.SetVector(kWindParams, windP);
-            m.SetVector(kBendPos, bend);
+            m.SetFloat(kGrassLean, _settings.lean);
             m.SetVector(kFadeParams, fade);
             m.SetVector(kPixelFloor, pixelFloor);
             m.SetVector(kPlanetCenter, planetCenter);
-            m.SetTexture(kWindTex, windTex);
             rp.matProps = m;
             Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _indices, _args, 1, l);
         }

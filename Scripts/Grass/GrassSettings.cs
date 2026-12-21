@@ -34,12 +34,8 @@ public class GrassSettings : ScriptableObject
     public float grassMapTile = 40f;
 
     [Header("Wind")]
-    [Tooltip("How far the tip is pushed, in blade heights, at full gust. WorldConfig.windStrength multiplies this when TerrainGrass has a config.")]
-    [Range(0f, 2f)] public float windStrength = 0.45f;
-    public float windSpeed = 1.2f;
-    [Tooltip("Metres. Size of the gust waves travelling over the field.")]
-    public float gustScale = 14f;
-    [Range(0f, 0.5f)] public float flutter = 0.06f;
+    [Tooltip("The scene's WindField uses these settings when GrassLab/TerrainGrass create it (WindField.Ensure). Wind speed, gusts and the trample spring live there.")]
+    public WindSettings wind;
 
     [Header("Placement")]
     [Tooltip("Ground steeper than this (degrees) starts thinning out.")]
@@ -68,7 +64,7 @@ public class GrassSettings : ScriptableObject
     [Range(1f, 8f)] public float maxPixelWiden = 4f;
 
     [Header("Interaction")]
-    [Tooltip("Blades within this radius of the viewer bend away from it. 0 = off.")]
+    [Tooltip("Blades within this radius of the viewer bend away from it (the WindField's trample radius). 0 = off.")]
     public float trampleRadius = 1.1f;
 
     [Header("Budget")]

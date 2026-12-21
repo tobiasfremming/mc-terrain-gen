@@ -1,0 +1,37 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: c9f7d2a927159a2c486c939078354663, type: 3}
+  m_Name: WindSettings
+  m_EditorClassIdentifier: 
+  globalDirection: {x: 1, y: 0, z: 0.3}
+  globalSpeed: 4
+  grassLeanPerGlobal: 0.4
+  resolution: 128
+  extent: 160
+  interactResolution: 256
+  interactExtent: 64
+  pressureScaleLarge: 60
+  pressureScaleSmall: 12
+  pressureEvolve: 0.15
+  pressureGain: 0.4
+  coriolis: 0.35
+  gustSpawnPerSecond: 0.6
+  gustRadius: {x: 6, y: 18}
+  gustStrength: {x: 3, y: 7}
+  seed: 1
+  springK: 40
+  springDamping: 6
+  tramplePush: 1.5
+  maxDisplacement: 2.5
+  compute: {fileID: 7200000, guid: 7718619ce26cb663dd2839ca8a3e9910, type: 3}
+  particleCompute: {fileID: 7200000, guid: 6c05d95e9b5db6eab7a0b91fea58bfba, type: 3}
+  particleMaterial: {fileID: 2100000, guid: abfbf4acbeea8c3e8c9b535ed3bac20d, type: 2}
