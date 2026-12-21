@@ -16,14 +16,37 @@ MonoBehaviour:
   bladeWidth: 0.05
   heightVariation: 0.35
   widthVariation: 0.25
-  lean: 0.25
+  lean: 0.35
   upBlend: 0.6
+  slopeBend: 0.6
   clumpCellSize: 1.8
-  clumpFacingStrength: 0.6
-  clumpPull: 0.25
-  clumpHeightVariation: 0.45
+  clumpWarp: 0.35
+  clumpFacingStrength: 0.25
+  clumpPull: 0.3
+  clumpHeightVariation: 0.25
+  clumpEdgeHeight: 0.55
+  clumpAwayStrength: 0.5
   grassMap: {fileID: 2800000, guid: 4c74e030bf18af08ef6dabf58ce2b9c1, type: 3}
   grassMapTile: 40
+  types:
+  - name: meadow
+    heightScale: 1
+    widthScale: 1
+    tiltScale: 1
+    bendScale: 1
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 1
+  - name: short dry
+    heightScale: 0.55
+    widthScale: 1
+    tiltScale: 1
+    bendScale: 1
+    tipYellow: 0.3
+    clumpCellScale: 1
+    density: 1.2
+  typeMap: {fileID: 2800000, guid: 68651ee1bfc9b0d73890a3c364254588, type: 3}
+  typeMapTile: 64
   wind: {fileID: 11400000, guid: 9196c0ebefee95e95701e3f21c1497bd, type: 2}
   slopeStartDeg: 22
   slopeEndDeg: 45
@@ -36,6 +59,7 @@ MonoBehaviour:
   fadeEnd: 70
   highLodDistance: 14
   morphRange: 4
+  vertexTipBias: 1.6
   shortBladeHeight: 0.3
   trampleRadius: 1.1
   slotCapacity: 20480

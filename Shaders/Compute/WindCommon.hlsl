@@ -142,6 +142,7 @@ float4 WindSamplePrev(float3 worldPos)
 // xyz interaction displacement in world space (blade heights, horizontal), w unused. Past the edge: 0.
 float3 WindInteractSample(float3 worldPos)
 {
+    if (_WindInteractOrigin.w <= 0.0) return 0.0;
     float4 w = WindSampleTex(_WindInteract, _WindInteractOrigin, worldPos);
     float f = WindEdgeFade(worldPos, _WindInteractOrigin);
     return float3(w.r, 0.0, w.g) * f;
@@ -149,6 +150,7 @@ float3 WindInteractSample(float3 worldPos)
 
 float3 WindInteractSamplePrev(float3 worldPos)
 {
+    if (_WindInteractOriginPrev.w <= 0.0) return 0.0;
     float4 w = WindSampleTex(_WindInteractPrev, _WindInteractOriginPrev, worldPos);
     float f = WindEdgeFade(worldPos, _WindInteractOriginPrev);
     return float3(w.r, 0.0, w.g) * f;

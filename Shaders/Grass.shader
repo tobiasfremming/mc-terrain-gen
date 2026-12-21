@@ -86,9 +86,9 @@ Shader "MarchingCubes/Grass"
         uint _LodOffset;
         uint _Segments;
         float4 _BladeSize;    // y mean width (decodes the record's width byte); x height, z/w variations are baked into the record
-        float _GrassLean;     // static lean (blade heights at full tilt)
         float4 _FadeParams;   // x far thinning start, y fade end (no blades beyond)
         float4 _GrassLod;     // x high-LOD distance, y morph range, z 1 = high draw (morphs)
+        float _TipBias;       // vertex rows toward the tip: t = 1 - (1 - row/segments)^_TipBias (GrassSettings.vertexTipBias)
         float4 _GrassEye;     // xyz: the eye CSCull measured distances from
         float4 _PlanetCenter; // w = 1 on a globe
         float4 _PixelFloor;   // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
@@ -152,12 +152,10 @@ Shader "MarchingCubes/Grass"
             GrassRoundedNormalParts(faceN, B, side, outFaceN, outAcrossN);
         }
 
+        // Across the blade at facing angle ang (GrassCommon.hlsl's tangent frame, the one CSScatter measured in).
         float3 GrassSideDir(float3 up, float ang)
         {
-            float3 refAxis = abs(up.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
-            float3 ta = normalize(cross(up, refAxis));
-            float3 tb = cross(up, ta);
-            return cos(ang) * ta + sin(ang) * tb;   // across the blade
+            return GrassTangentDir(up, ang);
         }
 
         // windTime: _Time.y for this frame, _LastTimeParameters.x for the motion-vector pass' previous position;
@@ -172,7 +170,8 @@ Shader "MarchingCubes/Grass"
             bool tip = vid >= segs * 2u;
             uint row = tip ? segs : (vid >> 1);
             float side = tip ? 0.0 : ((vid & 1u) ? 1.0 : -1.0);
-            float t = (float)row / (float)segs;
+            float u = (float)row / (float)segs;       // the row's fraction (the LOD morph is in this space)
+            float t = GrassTipT(u, _TipBias);         // true arc parameter: taper, colour, AO, wind and the curve use this
 
             // --- far density and LOD (GrassCommon.hlsl), from the first blade's root and the eye CSCull measured from,
             // so the widen, the shrink and the morph agree with the cull's keep and bin for this blade.
@@ -194,16 +193,20 @@ Shader "MarchingCubes/Grass"
                 sideDir = GrassSideDir(up, GrassBladeFacing(b));
                 heightScale *= 1.0 - morph;
             }
-            float3 facingDir = cross(sideDir, up);             // blade face normal at rest, the way it leans
+            float3 facingDir = cross(sideDir, up);             // blade face normal at rest
+            // The static tilt's own direction (record azimuth: random blended away from the clump centre, + downhill),
+            // read after the second-blade swap (its azimuth is turned a little, GrassSecondBlade).
+            precise float3 tiltDir = GrassTangentDir(up, GrassBladeTiltAzimuth(b));
 
             // Record (Task 2): facing, height, width, tilt, bend and side curve come from the scatter (clumps + map).
             GrassBladeParams bp;
             bp.root = b.pos;
             bp.up = up;
             bp.facingDir = facingDir;
+            bp.tiltDir = tiltDir;
             bp.sideDir = sideDir;
             bp.height = GrassBladeHeight(b) * heightScale;
-            bp.tilt = asin(saturate(_GrassLean * GrassBladeTilt(b)));   // static lean: sin(tilt) = lean x tilt01 blade heights
+            bp.tilt = asin(GrassBladeTilt(b));   // static lean: the record holds sin(tilt) (CSScatter: lean x tilt01 + slope)
             bp.bend = GrassBladeBend(b);
             bp.sideCurve = GrassBladeSideCurve(b);
             float width = GrassBladeWidth(b, _BladeSize.y);
@@ -229,18 +232,21 @@ Shader "MarchingCubes/Grass"
             GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, t, side, posWS, faceN, acrossN);
 
             // LOD morph (high draw only, _GrassLod.z): over the last morphRange metres the 7-segment vertex slides onto
-            // the 3-segment blade's straight edge at the same t, so at the switch distance it IS the low blade.
+            // the 3-segment blade's straight edge (its rows sit at GrassTipT(k / 3), the same mapping) at the same t, so at
+            // the switch distance it IS the low blade.
             [branch] if (_GrassLod.z > 0.5 && morph > 0.0)
             {
-                float lt = t * (float)GRASS_LOW_SEGMENTS;
+                float lt = u * (float)GRASS_LOW_SEGMENTS;
                 float k = min(floor(lt), (float)GRASS_LOW_SEGMENTS - 1.0);
-                float f = lt - k;
                 float kt1 = k + 1.0;
+                float tA = GrassTipT(k / (float)GRASS_LOW_SEGMENTS, _TipBias);
+                float tB = GrassTipT(kt1 / (float)GRASS_LOW_SEGMENTS, _TipBias);
+                float f = (t - tA) / max(tB - tA, 1e-5);
                 float side1 = kt1 >= (float)GRASS_LOW_SEGMENTS ? 0.0 : side;   // the low blade's tip row has one vertex
                 precise float3 lowA, lowB;
                 float3 fA, cA, fB, cB;
-                GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, k / (float)GRASS_LOW_SEGMENTS, side, lowA, fA, cA);
-                GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, kt1 / (float)GRASS_LOW_SEGMENTS, side1, lowB, fB, cB);
+                GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, tA, side, lowA, fA, cA);
+                GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, tB, side1, lowB, fB, cB);
                 precise float3 lowP = lerp(lowA, lowB, f);
                 posWS = lerp(posWS, lowP, morph);
                 faceN = lerp(faceN, lerp(fA, fB, f), morph);

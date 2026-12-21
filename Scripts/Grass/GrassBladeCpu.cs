@@ -20,7 +20,8 @@ public static class GrassBladeCpu
     {
         public Vector3 root;
         public Vector3 up;         // unit
-        public Vector3 facingDir;  // unit, perpendicular to up: the lean direction (face normal at rest)
+        public Vector3 facingDir;  // unit, perpendicular to up: the face normal at rest (the bob pushes along it)
+        public Vector3 tiltDir;    // unit, perpendicular to up: the static tilt's direction (record azimuth)
         public Vector3 sideDir;    // unit, across the blade
         public float height;       // metres
         public float tilt;         // radians
@@ -46,7 +47,7 @@ public static class GrassBladeCpu
     {
         float h = b.height;
         p0 = b.root;
-        p3 = p0 + b.up * (h * Mathf.Cos(b.tilt)) + b.facingDir * (h * Mathf.Sin(b.tilt));
+        p3 = p0 + b.up * (h * Mathf.Cos(b.tilt)) + b.tiltDir * (h * Mathf.Sin(b.tilt));
         Vector3 arch = b.up * (b.bend * h * BendArch);
         p1 = Vector3.LerpUnclamped(p0, p3, 0.33f) + arch + b.sideDir * (b.sideCurve * h * SideCurveP1);
         p2 = Vector3.LerpUnclamped(p0, p3, 0.66f) + arch + b.sideDir * (b.sideCurve * h * SideCurveP2);
@@ -123,16 +124,61 @@ public static class GrassBladeCpu
     public static float EdgeFade(float d, float thinStart, float fadeEnd) =>
         1f - SmoothStep(fadeEnd - 0.1f * (fadeEnd - thinStart), fadeEnd, d);
 
+    // = GrassTipT: row fraction u -> true arc parameter, more rows toward the tip (bias <= 1 = even spacing).
+    public const float DefaultTipBias = 1.6f;
+    public static float TipT(float u, float bias) => 1f - Mathf.Pow(Mathf.Clamp01(1f - u), Mathf.Max(bias, 1f));
+    public static float TipU(float t, float bias) => 1f - Mathf.Pow(Mathf.Clamp01(1f - t), 1f / Mathf.Max(bias, 1f));
+    public static float RowT(int row, int segments, float bias) => TipT(row / (float)segments, bias);
+
     // = GrassLodMorph
     public static float LodMorph(float d, float highLodDistance, float morphRange) =>
         Mathf.Clamp01((d - (highLodDistance - morphRange)) / Mathf.Max(morphRange, 1e-4f));
 
-    // = GrassSecondBlade on the two words it changes: own facing (low 16 bits of hash') and own 16-bit hash (high 16).
+    // = GrassSecondBlade on the two words it changes: own facing (bits 0..8 of hash'), the tilt azimuth turned by
+    // -16..+15 steps (bits 9..13), own 16-bit hash (high 16); tilt and bend kept.
     public static void SecondBlade(uint facingTilt, uint seed, out uint facingTilt2, out uint seed2)
     {
         uint h = GrassClumpCpu.Hash(seed);
-        facingTilt2 = (facingTilt & 0xFFFF0000u) | (h & 0xFFFFu);
+        uint az = ((facingTilt >> AzimuthShift) + ((h >> 9) & 0x1Fu) + 112u) & AzimuthMask;
+        facingTilt2 = (facingTilt & 0xFFFF0000u) | (az << AzimuthShift) | (h & FacingMask);
         seed2 = (seed & 0xFFFF0000u) | (h >> 16);
+    }
+
+    // ------------------------------------------------------------------ record facingTilt (= GrassCommon.hlsl)
+    public const uint FacingMask = 0x1FFu, AzimuthMask = 0x7Fu;
+    public const int AzimuthShift = 9;
+
+    static uint QuantAngle(float rad, float steps)
+    {
+        float f = rad * (1f / TwoPi);
+        f -= Mathf.Floor(f);   // = HLSL frac
+        return (uint)(f * steps + 0.5f) & ((uint)steps - 1u);
+    }
+
+    // = GrassPackFacingTilt (tiltSin: sin of the static tilt)
+    public static uint PackFacingTilt(float facingRad, float azimuthRad, float tiltSin, float bend01)
+    {
+        uint qf = QuantAngle(facingRad, 512f), qa = QuantAngle(azimuthRad, 128f);
+        uint qt = (uint)(Mathf.Clamp01(tiltSin) * 255f + 0.5f), qb = (uint)(Mathf.Clamp01(bend01) * 255f + 0.5f);
+        return qf | (qa << AzimuthShift) | (qt << 16) | (qb << 24);
+    }
+
+    public static float Facing(uint facingTilt) => (facingTilt & FacingMask) * (TwoPi / 512f);
+    public static float TiltAzimuth(uint facingTilt) => ((facingTilt >> AzimuthShift) & AzimuthMask) * (TwoPi / 128f);
+    public static float TiltSin(uint facingTilt) => ((facingTilt >> 16) & 0xFFu) * (1f / 255f);
+
+    // = GrassTangentFrame / GrassTangentDir
+    public static void TangentFrame(Vector3 up, out Vector3 ta, out Vector3 tb)
+    {
+        var refAxis = Mathf.Abs(up.z) < 0.9f ? new Vector3(0f, 0f, 1f) : new Vector3(1f, 0f, 0f);
+        ta = Vector3.Cross(up, refAxis).normalized;
+        tb = Vector3.Cross(up, ta);
+    }
+
+    public static Vector3 TangentDir(Vector3 up, float ang)
+    {
+        TangentFrame(up, out var ta, out var tb);
+        return Mathf.Cos(ang) * ta + Mathf.Sin(ang) * tb;
     }
 
     // = GrassBladeFrame
@@ -160,25 +206,26 @@ public static class GrassBladeCpu
 
     // The low (3-segment) blade's straight edge at t: what the rasteriser draws between its rows. side is the edge;
     // the low tip row has one vertex (side 0).
-    public static Vector3 LowPolyline(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, float t, float side)
+    public static Vector3 LowPolyline(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, float t, float side, float tipBias = DefaultTipBias)
     {
-        float lt = t * LowSegments;
+        float lt = TipU(t, tipBias) * LowSegments;
         float k = Mathf.Min(Mathf.Floor(lt), LowSegments - 1f);
-        float f = lt - k;
         float k1 = k + 1f;
+        float tA = TipT(k / LowSegments, tipBias), tB = TipT(k1 / LowSegments, tipBias);
+        float f = (t - tA) / Mathf.Max(tB - tA, 1e-5f);
         float side1 = k1 >= LowSegments ? 0f : side;
-        var a = Point(b, windVec, windMag, hash01, time, halfWidth, k / LowSegments, side);
-        var c = Point(b, windVec, windMag, hash01, time, halfWidth, k1 / LowSegments, side1);
+        var a = Point(b, windVec, windMag, hash01, time, halfWidth, tA, side);
+        var c = Point(b, windVec, windMag, hash01, time, halfWidth, tB, side1);
         return Vector3.LerpUnclamped(a, c, f);
     }
 
     // = the high draw's vertex: row 0..HighSegments (HighSegments = the tip, side 0), morphed by 'morph' (LodMorph).
-    public static Vector3 HighVertex(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, int row, float side, float morph)
+    public static Vector3 HighVertex(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, int row, float side, float morph, float tipBias = DefaultTipBias)
     {
-        float t = row / (float)HighSegments;
+        float t = RowT(row, HighSegments, tipBias);
         var own = Point(b, windVec, windMag, hash01, time, halfWidth, t, side);
         if (morph <= 0f) return own;
-        return Vector3.LerpUnclamped(own, LowPolyline(b, windVec, windMag, hash01, time, halfWidth, t, side), morph);
+        return Vector3.LerpUnclamped(own, LowPolyline(b, windVec, windMag, hash01, time, halfWidth, t, side, tipBias), morph);
     }
 
     // = GrassRoundedNormal

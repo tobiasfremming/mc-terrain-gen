@@ -3,7 +3,7 @@
 // for the tests (keep the two in sync -- same constants, same order of operations).
 //
 //   p0 root
-//   p3 root + up h cos(tilt) + facing h sin(tilt)                     (tilt in radians)
+//   p3 root + up h cos(tilt) + tiltDir h sin(tilt)                    (tilt in radians; tiltDir = the record's azimuth)
 //   p1 lerp(p0, p3, 0.33) + up bend h 0.25 + side sideCurve h 0.12
 //   p2 lerp(p0, p3, 0.66) + up bend h 0.25 + side sideCurve h 0.18
 //   wind: p3 += (wind + facing bob) h, p2 += (wind + facing bob) h 0.5 (the middle lags the tip)
@@ -26,10 +26,11 @@ struct GrassBladeParams
 {
     float3 root;
     float3 up;         // unit, the blade's up
-    float3 facingDir;  // unit, perpendicular to up: the way the blade leans (its face normal at rest)
+    float3 facingDir;  // unit, perpendicular to up: the face normal at rest (the bob pushes along it)
+    float3 tiltDir;    // unit, perpendicular to up: the way the static tilt leans (record azimuth, separate from facing)
     float3 sideDir;    // unit, perpendicular to up and facingDir: across the blade
     float height;      // metres
-    float tilt;        // radians from up toward facingDir
+    float tilt;        // radians from up toward tiltDir
     float bend;        // 0..1, how much the blade arches
     float sideCurve;   // -1..1, sideways curl
 };
@@ -48,7 +49,7 @@ void GrassControlPoints(GrassBladeParams b, float3 windVec, float bob,
 {
     float h = b.height;
     p0 = b.root;
-    p3 = p0 + b.up * (h * cos(b.tilt)) + b.facingDir * (h * sin(b.tilt));
+    p3 = p0 + b.up * (h * cos(b.tilt)) + b.tiltDir * (h * sin(b.tilt));
     float3 arch = b.up * (b.bend * h * GRASS_BEND_ARCH);
     p1 = lerp(p0, p3, 0.33) + arch + b.sideDir * (b.sideCurve * h * GRASS_SIDE_CURVE_P1);
     p2 = lerp(p0, p3, 0.66) + arch + b.sideDir * (b.sideCurve * h * GRASS_SIDE_CURVE_P2);

@@ -20,7 +20,7 @@ using UnityEngine.Rendering;
 //   morphRange) and 3 segments / 7 vertices (also the short blades near the camera, two instances each)
 //
 // Nothing per blade ever crosses the bus; the CPU work per frame is a few
-// hundred AABB tests, one small SetData and three draw calls.
+// hundred AABB tests, one small SetData and two draw calls.
 public sealed class GrassSystem : System.IDisposable
 {
     // Must match GrassCommon.hlsl's Blade (32 bytes; the field packing is
@@ -30,9 +30,9 @@ public sealed class GrassSystem : System.IDisposable
     {
         public Vector3 pos;      // world root
         public uint upOct;       // oct up, 2 x 16 bit
-        public uint facingTilt;  // facing 16 bit | tilt 8 | bend 8
+        public uint facingTilt;  // facing 9 bit | tilt azimuth 7 | tilt (sin) 8 | bend 8
         public uint sizeCurve;   // height half | width 8 (x bladeWidth * 2 / 255) | side curve 8 signed
-        public uint seed;        // hash 16 | type 8 | AO 8
+        public uint seed;        // hash 16 | grass type 8 (GrassSettings.types index) | AO 8
         public uint colors;      // RGB565 base | RGB565 tip, sRGB
     }
     public const int BladeStride = 32;
@@ -153,18 +153,22 @@ public sealed class GrassSystem : System.IDisposable
         kCamPos = Shader.PropertyToID("_CamPos"), kThinStart = Shader.PropertyToID("_ThinStart"),
         kFadeEnd = Shader.PropertyToID("_FadeEnd"), kHighLodDist = Shader.PropertyToID("_HighLodDist"),
         kShortBladeHeight = Shader.PropertyToID("_ShortBladeHeight"), kBoundsRadius = Shader.PropertyToID("_BoundsRadius"),
-        kGrassLod = Shader.PropertyToID("_GrassLod"), kGrassEye = Shader.PropertyToID("_GrassEye"),
+        kGrassLod = Shader.PropertyToID("_GrassLod"), kTipBias = Shader.PropertyToID("_TipBias"), kGrassEye = Shader.PropertyToID("_GrassEye"),
         kLodOffset = Shader.PropertyToID("_LodOffset"), kSegments = Shader.PropertyToID("_Segments"),
-        kBladeSize = Shader.PropertyToID("_BladeSize"), kGrassLean = Shader.PropertyToID("_GrassLean"),
+        kBladeSize = Shader.PropertyToID("_BladeSize"), kGrassTiltParams = Shader.PropertyToID("_GrassTiltParams"),
+        kGrassClumpParams2 = Shader.PropertyToID("_GrassClumpParams2"),
         kFadeParams = Shader.PropertyToID("_FadeParams"), kPixelFloor = Shader.PropertyToID("_PixelFloor"),
         kGrassBladeParams = Shader.PropertyToID("_GrassBladeParams"), kGrassClumpParams = Shader.PropertyToID("_GrassClumpParams"),
         kGrassMapParams = Shader.PropertyToID("_GrassMapParams"), kGrassMap = Shader.PropertyToID("_GrassMap"),
+        kGrassTypeParams = Shader.PropertyToID("_GrassTypeParams"), kGrassTypeParams2 = Shader.PropertyToID("_GrassTypeParams2"),
+        kGrassTypeMapParams = Shader.PropertyToID("_GrassTypeMapParams"), kGrassTypeMap = Shader.PropertyToID("_GrassTypeMap"),
         kGrassHiZ = Shader.PropertyToID("_GrassHiZ"), kGrassHiZViewProj = Shader.PropertyToID("_GrassHiZViewProj"),
         kGrassHiZSize = Shader.PropertyToID("_GrassHiZSize"), kGrassHiZMips = Shader.PropertyToID("_GrassHiZMips"),
         kGrassHiZParams = Shader.PropertyToID("_GrassHiZParams"), kGrassHiZCamFwd = Shader.PropertyToID("_GrassHiZCamFwd");
 
     // 1x1 linear fallback (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5).
-    static Texture2D s_neutralGrassMap;
+    static Texture2D s_neutralGrassMap, s_neutralTypeMap;
+    readonly Vector4[] _typeParams = new Vector4[GrassSettings.MaxTypes], _typeParams2 = new Vector4[GrassSettings.MaxTypes];
 
     static Texture2D Solid1x1(string name, Color c)
     {
@@ -180,9 +184,13 @@ public sealed class GrassSystem : System.IDisposable
     public static Texture2D NeutralGrassMap => s_neutralGrassMap != null ? s_neutralGrassMap
         : (s_neutralGrassMap = Solid1x1("GrassMapNeutral", new Color(0.5f, 0.5f, 0f, 1f)));
 
-    // The tallest blade the scatter can write: base x clump x grass map (1.4) x jitter.
+    // 1x1 type map: all type 0 (meadow).
+    public static Texture2D NeutralTypeMap => s_neutralTypeMap != null ? s_neutralTypeMap
+        : (s_neutralTypeMap = Solid1x1("GrassTypeMapNeutral", new Color(1f, 0f, 0f, 0f)));
+
+    // The tallest blade the scatter can write: base x clump x grass map (1.4) x jitter x the tallest grass type.
     public static float MaxBladeHeight(GrassSettings s) =>
-        s.bladeHeight * (1f + s.heightVariation) * (1f + s.clumpHeightVariation) * 1.4f;
+        s.bladeHeight * (1f + s.heightVariation) * (1f + s.clumpHeightVariation) * 1.4f * Mathf.Max(1f, s.MaxTypeHeightScale);
 
     // The pixel floor (Grass.shader + CSCull, AntiAliasing.hlsl): x = 2 tan(fov / 2) / pixel height (world size of a
     // pixel per metre of distance), y = min blade pixels, z = max widen, w = the mean blade width. Zero (off) for an
@@ -370,9 +378,20 @@ public sealed class GrassSystem : System.IDisposable
         _cs.SetFloat(kSeedSalt, 0.37f);
         _cs.SetVector(kGrassBladeParams, new Vector4(_settings.bladeHeight, _settings.bladeWidth, _settings.heightVariation, _settings.widthVariation));
         _cs.SetVector(kGrassClumpParams, new Vector4(Mathf.Max(0.05f, _settings.clumpCellSize), _settings.clumpFacingStrength, _settings.clumpPull, _settings.clumpHeightVariation));
+        _cs.SetVector(kGrassClumpParams2, new Vector4(_settings.clumpWarp, _settings.clumpEdgeHeight, _settings.clumpAwayStrength, 0f));
+        _cs.SetVector(kGrassTiltParams, new Vector4(_settings.lean, _settings.slopeBend, 0f, 0f));
         _cs.SetVector(kGrassMapParams, new Vector4(1f / Mathf.Max(0.01f, _settings.grassMapTile), 0f, 0f, 0f));
         // No map: linear (0.5, 0.5) = height scale 1.0, dryness 0.5.
         _cs.SetTexture(_kScatter, kGrassMap, _settings.grassMap != null ? _settings.grassMap : NeutralGrassMap);
+        // Grass types (look pass 1 Task 2): per-type params by type id, and the RGBA type-weight map both passes read
+        // (CSMeasure for the type density, CSScatter for the density and the per-blade pick).
+        int mapTypes = _settings.FillTypeParams(_typeParams, _typeParams2);
+        _cs.SetVectorArray(kGrassTypeParams, _typeParams);
+        _cs.SetVectorArray(kGrassTypeParams2, _typeParams2);
+        Texture2D typeMap = _settings.typeMap != null ? _settings.typeMap : NeutralTypeMap;
+        _cs.SetVector(kGrassTypeMapParams, new Vector4(1f / Mathf.Max(0.01f, _settings.typeMapTile), typeMap.width, typeMap.height, mapTypes));
+        _cs.SetTexture(_kMeasure, kGrassTypeMap, typeMap);
+        _cs.SetTexture(_kScatter, kGrassTypeMap, typeMap);
         int groups = (triCount + 63) / 64;
         _cs.Dispatch(_kMeasure, groups, 1, 1);   // pass 1: total demand
         _cs.Dispatch(_kScatter, groups, 1, 1);   // pass 2: place, thinned to fit the slot
@@ -467,9 +486,9 @@ public sealed class GrassSystem : System.IDisposable
             m.SetInt(kLodOffset, l * _lodCapacity);
             m.SetInt(kSegments, kLodSegments[l]);
             m.SetVector(kBladeSize, bladeSize);
-            m.SetFloat(kGrassLean, _settings.lean);
             m.SetVector(kFadeParams, fade);
             m.SetVector(kGrassLod, new Vector4(_settings.highLodDistance, _settings.morphRange, l == 0 ? 1f : 0f, 0f));
+            m.SetFloat(kTipBias, _settings.vertexTipBias);
             m.SetVector(kGrassEye, eyeVec);
             m.SetVector(kPixelFloor, pixelFloor);
             m.SetVector(kPlanetCenter, planetCenter);

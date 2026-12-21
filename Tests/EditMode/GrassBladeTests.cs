@@ -14,6 +14,7 @@ namespace TerrainGen.Tests
                 root = new Vector3(3.5f, 1.25f, -7f),
                 up = Vector3.up,
                 facingDir = Vector3.forward,
+                tiltDir = Vector3.forward,
                 sideDir = Vector3.right,
                 height = 0.6f,
                 tilt = tilt,
@@ -69,7 +70,7 @@ namespace TerrainGen.Tests
             Assert.AreEqual(1f, morph, 0f, "fully morphed at highLodDistance");
             for (int row = 0; row <= GrassBladeCpu.HighSegments; row++)
             {
-                float t = row / (float)GrassBladeCpu.HighSegments;
+                float t = GrassBladeCpu.RowT(row, GrassBladeCpu.HighSegments, GrassBladeCpu.DefaultTipBias);
                 foreach (float side in row == GrassBladeCpu.HighSegments ? new[] { 0f } : new[] { -1f, 1f })
                 {
                     var high = GrassBladeCpu.HighVertex(b, wind, windMag, hash01, time, halfWidth, row, side, morph);
@@ -79,6 +80,25 @@ namespace TerrainGen.Tests
             }
             // and the morph has not started at highLodDistance - morphRange
             Assert.AreEqual(0f, GrassBladeCpu.LodMorph(highLod - morphRange, highLod, morphRange), 0f, "unmorphed at the band's start");
+        }
+
+        // Task 3: rows crowd toward the tip (t = 1 - (1 - r/N)^1.6), end at 1 exactly, bias 1 is the even spacing,
+        // and TipU inverts TipT.
+        [Test]
+        public void TipBias_RowsCrowdTowardTheTip()
+        {
+            const int n = GrassBladeCpu.HighSegments;
+            float prevGap = float.MaxValue;
+            for (int r = 0; r < n; r++)
+            {
+                float gap = GrassBladeCpu.RowT(r + 1, n, 1.6f) - GrassBladeCpu.RowT(r, n, 1.6f);
+                Assert.Less(gap, prevGap, $"row gap {r} shrinks toward the tip");
+                prevGap = gap;
+                Assert.AreEqual(r / (float)n, GrassBladeCpu.RowT(r, n, 1f), 1e-6f, "bias 1 = even rows");
+            }
+            Assert.AreEqual(0f, GrassBladeCpu.RowT(0, n, 1.6f), 0f);
+            Assert.AreEqual(1f, GrassBladeCpu.RowT(n, n, 1.6f), 0f);
+            Assert.AreEqual(0.4f, GrassBladeCpu.TipU(GrassBladeCpu.TipT(0.4f, 1.6f), 1.6f), 1e-5f);
         }
 
         // Task 6: 3 of 4 blades are gone just inside the fade end (pixel floor off).
@@ -105,26 +125,32 @@ namespace TerrainGen.Tests
         }
 
         // Task 6: a short blade's second blade has its own facing and hash and sits 6 cm along sideDir.
+        // Look pass 1 Task 1: facing is 9 bits, the tilt azimuth (bits 9..15) is turned by -16..+15 steps.
         [Test]
         public void ShortBlade_SecondBladeDistinct()
         {
             uint facingTilt = 0x1234u | (200u << 16) | (90u << 24);
             uint seed = 0xBEEFu | (0u << 16) | (180u << 24);
             GrassBladeCpu.SecondBlade(facingTilt, seed, out uint ft2, out uint seed2);
-            Assert.AreNotEqual(facingTilt & 0xFFFFu, ft2 & 0xFFFFu, "own facing");
+            Assert.AreNotEqual(facingTilt & GrassBladeCpu.FacingMask, ft2 & GrassBladeCpu.FacingMask, "own facing");
             Assert.AreNotEqual(seed & 0xFFFFu, seed2 & 0xFFFFu, "own hash");
             Assert.AreEqual(facingTilt >> 16, ft2 >> 16, "tilt and bend kept");
             Assert.AreEqual(seed >> 16, seed2 >> 16, "type and AO kept");
+            int dAz = (int)((ft2 >> GrassBladeCpu.AzimuthShift) & GrassBladeCpu.AzimuthMask) - (int)((facingTilt >> GrassBladeCpu.AzimuthShift) & GrassBladeCpu.AzimuthMask);
+            dAz = ((dAz % 128) + 128 + 64) % 128 - 64;
+            Assert.That(dAz >= -16 && dAz <= 15, "tilt azimuth turned by at most 16 steps, got " + dAz);
 
             var a = Blade(0.3f, 0.5f, 0f);
             a.height = 0.25f;
-            float angA = (facingTilt & 0xFFFFu) * (2f * Mathf.PI / 65536f), angB = (ft2 & 0xFFFFu) * (2f * Mathf.PI / 65536f);
+            float angA = GrassBladeCpu.Facing(facingTilt), angB = GrassBladeCpu.Facing(ft2);
             a.sideDir = new Vector3(Mathf.Cos(angA), 0f, Mathf.Sin(angA));
             a.facingDir = Vector3.Cross(a.sideDir, a.up);
+            a.tiltDir = GrassBladeCpu.TangentDir(a.up, GrassBladeCpu.TiltAzimuth(facingTilt));
             var bb = a;
             bb.root = a.root + a.sideDir * GrassBladeCpu.SecondOffset;
             bb.sideDir = new Vector3(Mathf.Cos(angB), 0f, Mathf.Sin(angB));
             bb.facingDir = Vector3.Cross(bb.sideDir, bb.up);
+            bb.tiltDir = GrassBladeCpu.TangentDir(bb.up, GrassBladeCpu.TiltAzimuth(ft2));
             Assert.AreEqual(0.06f, (bb.root - a.root).magnitude, 1e-5f, "root offset");
             var tipA = GrassBladeCpu.Evaluate(a, Vector3.zero, 0f, 1f) - a.root;
             var tipB = GrassBladeCpu.Evaluate(bb, Vector3.zero, 0f, 1f) - bb.root;

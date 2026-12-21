@@ -19,20 +19,28 @@
 //              record -- no per-blade mesh, no CPU-side instance arrays.
 //
 // Blade record (GrassCommon.hlsl; must match GrassSystem.Blade / Grass.shader):
-//   pos         world-space root, pulled toward its Voronoi clump's centre
+//   pos         world-space root, pulled toward its Voronoi clump's centre (border-aware)
 //   upOct       oct-encoded blade "up" (terrain normal blended toward gravity)
-//   facingTilt  facing (clump facing blended with a random one), tilt, bend
+//   facingTilt  facing (random, nudged to the clump's), tilt azimuth (random blended away from the clump centre,
+//               plus downhill), tilt (sin), bend
 //   sizeCurve   height (metres, half), width, side curve
-//   seed        16 hash bits + type (0 = grass) + 8 bits AO
+//   seed        16 hash bits + grass type (GrassSettings.types index, picked from the type map) + 8 bits AO
 //   colors      base and tip colour as two RGB565, blended over the biomes
 //               at the centroid weighted by their grass density, so the draw
 //               shader never needs to know about biomes at all; the tip is
 //               pulled toward dry yellow by the grass map and the clump
 //
-// Clumps and the grass map (Ghost of Tsushima): GrassClumpAt gives every blade
-// the clump it falls in (height scale, facing, bend, colour variant); the
+// Clumps and the grass map (Ghost of Tsushima): GrassClumpAt (domain-warped
+// Voronoi) gives every blade the clump it falls in (height scale feathered at
+// the border, short outskirts, facing, bend, tilt away from the centre, colour
+// variant); the
 // tileable _GrassMap (R height 0.6..1.4, G dryness) stands in for GoT's
 // painted maps. TODO(world-domain): World Domain / biome maps replace it.
+//
+// Grass types (look pass 1 Task 2, GoT): _GrassTypeMap (RGBA = the weights of types 0..3) is gathered at each root
+// (4 texel loads, bilinear weights) and one type is picked per blade by its hash, weighted by weight x the type's
+// density, so type borders dither. The type scales height, width, static tilt, bend, tip yellow and the clump cell,
+// and its density multiplies the triangle's blade count (map-weighted mean at the centroid, on top of the biomes').
 
 #pragma kernel CSClearSlot
 #pragma kernel CSMeasure
@@ -73,9 +81,37 @@ float _UpBlend;        // 0 = blades follow the terrain normal, 1 = gravity up
 float _SeedSalt;
 float4 _GrassBladeParams;  // x blade height (m), y mean width (m), z height variation, w width variation
 float4 _GrassClumpParams;  // x cell size (m), y facing strength, z root pull, w clump height variation
+float4 _GrassClumpParams2; // x clump warp (cells), y outskirts height scale, z away-from-centre tilt strength
+float4 _GrassTiltParams;   // x lean (sin of the static tilt at tilt01 = 1), y slope bend (x sin(slope), downhill)
 float4 _GrassMapParams;    // x 1 / metres per map repeat
 Texture2D<float4> _GrassMap;   // linear, wrap repeat: R height scale, G dryness, B reserved type mask
 SamplerState sampler_GrassMap;
+// Grass types (GrassSettings.types, GrassSystem.FillTypeParams): index = the record's type byte.
+float4 _GrassTypeParams[GRASS_MAX_TYPES];   // x height scale, y width scale, z static tilt scale, w bend scale
+float4 _GrassTypeParams2[GRASS_MAX_TYPES];  // x tip yellow (added to the dry-tip amount), y clump cell scale, z density, w 0
+float4 _GrassTypeMapParams;  // x 1 / metres per type-map repeat, y width (texels), z height (texels), w types on the map (1..4)
+Texture2D<float4> _GrassTypeMap;   // linear, RGBA = type 0..3 weights, read with Load (wrap done here)
+
+// Type weights at a grid-plane point (metres): the 4 texels around it, blended bilinearly (= GrassTypeCpu.Weights).
+float4 GrassTypeWeights(float2 q)
+{
+    float2 size = max(_GrassTypeMapParams.yz, 1.0);
+    float2 t = q * _GrassTypeMapParams.x * size - 0.5;
+    float2 fl = floor(t);
+    float2 f = t - fl;
+    // Wrap repeat in float (whole numbers, exact): a = fl mod size in 0..size-1, b the next texel.
+    float2 a = fl - size * floor(fl / size);
+    float2 b = a + 1.0;
+    b = b >= size ? 0.0 : b;
+    uint2 ia = (uint2)a, ib = (uint2)b;
+    return GrassTypeBilinear(_GrassTypeMap.Load(int3(ia.x, ia.y, 0)), _GrassTypeMap.Load(int3(ib.x, ia.y, 0)),
+                             _GrassTypeMap.Load(int3(ia.x, ib.y, 0)), _GrassTypeMap.Load(int3(ib.x, ib.y, 0)), f);
+}
+
+float4 GrassTypeDensities()
+{
+    return float4(_GrassTypeParams2[0].z, _GrassTypeParams2[1].z, _GrassTypeParams2[2].z, _GrassTypeParams2[3].z);
+}
 
 
 #define VERT_STRIDE 40u
@@ -163,7 +199,11 @@ bool EvaluateTriangle(uint t, out float3 p0, out float3 p1, out float3 p2,
     }
     if (density <= 0.0) return false;
 
-    expected = area * density * slopeMask * _DensityScale;
+    // Grass-type density (look pass 1 Task 2): the map-weighted mean at the centroid, world-keyed like the biome weights
+    // (a rebuilt chunk gets the same count). The per-blade pick is weighted by weight x density to match.
+    float typeDensity = GrassTypeDensityMul(GrassTypeWeights(GrassClumpPlane(centroidW, GrassClumpAxis(up))),
+                                            GrassTypeDensities(), (uint)_GrassTypeMapParams.w);
+    expected = area * density * slopeMask * _DensityScale * typeDensity;
 
     // Seed from the quantised world centroid, not the triangle index: a chunk
     // rebuilt for an edit elsewhere keeps the exact same blades on the
@@ -213,6 +253,8 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
     float3 faceN = normalize(cross(p1 - p0, p2 - p0));
     uint axis = GrassClumpAxis(up);
     float3 baseTip = GrassUnpack565(packedW >> 16);
+    float4 typeDens = GrassTypeDensities();
+    uint typeCount = (uint)_GrassTypeMapParams.w;
 
     for (uint k = first; k < last; k++)
     {
@@ -228,16 +270,23 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
         float3 bladeUp = normalize(lerp(n, up, _UpBlend));
         float ao = saturate(b0 * c0.a + b1 * c1.a + b2 * c2.a);
 
-        GrassClump cl = GrassClumpAt(pos, up, _GrassClumpParams.x);
+        // Grass type (GoT): gather the type map at the unpulled root and pick by the blade hash, so borders dither.
+        uint type = GrassPickType(GrassTypeWeights(GrassClumpPlane(pos, axis)) * typeDens,
+                                  GrassHash01(s ^ GRASS_TYPE_PICK_SALT), typeCount);
+        float4 tp = _GrassTypeParams[type];    // height, width, tilt, bend scales
+        float4 tp2 = _GrassTypeParams2[type];  // tip yellow, clump cell scale, density
 
-        // Root pull toward the clump centre, in the grid plane, lifted back
+        float cs = _GrassClumpParams.x * tp2.y;
+        GrassClump cl = GrassClumpAt(pos, up, cs, _GrassClumpParams2.x);
+
+        // Root pull toward the clump centre (border-aware, per clump: GrassClumpPull), in the grid plane, lifted back
         // onto the triangle's plane so the root stays on the ground.
         float2 q = GrassClumpPlane(pos, axis);
-        float2 dq = (cl.centre - q) * (_GrassClumpParams.z * GrassHash01(s ^ 0x7F4A7C15u));
+        float2 dq = -cl.offset * GrassClumpPull(cl, _GrassClumpParams.z, cs);
         float na = axis == 1u ? faceN.y : (axis == 0u ? faceN.x : faceN.z);
         if (abs(na) > 0.3)
         {
-            float3 d3 = axis == 1u ? float3(dq.x, 0.0, dq.y) : (axis == 0u ? float3(0.0, dq.x, dq.y) : float3(dq.x, dq.y, 0.0));
+            float3 d3 = GrassClumpPlaneToWorld(dq, axis);
             float da = -dot(faceN, d3) / na;
             d3 += (axis == 1u ? float3(0, 1, 0) : (axis == 0u ? float3(1, 0, 0) : float3(0, 0, 1))) * da;
             pos += d3;
@@ -246,29 +295,51 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
 
         float4 map = _GrassMap.SampleLevel(sampler_GrassMap, q * _GrassMapParams.x, 0.0);
 
-        float clumpH = 1.0 + _GrassClumpParams.w * (2.0 * cl.heightScale - 1.0);
+        // Clump height feathered across the border band, and short outskirts (smaller blades toward the clump edge).
+        float clumpH = 1.0 + _GrassClumpParams.w * (2.0 * GrassClumpHeightUnit(cl) - 1.0);
+        clumpH *= GrassClumpEdgeScale(cl, cs, _GrassClumpParams2.y);
         float jitterH = lerp(1.0 - _GrassBladeParams.z, 1.0 + _GrassBladeParams.z, GrassHash01(s ^ 0x3C6EF372u));
-        float height = _GrassBladeParams.x * clumpH * lerp(0.6, 1.4, saturate(map.r)) * jitterH;
-        float width = _GrassBladeParams.y * lerp(1.0 - _GrassBladeParams.w, 1.0 + _GrassBladeParams.w, GrassHash01(s ^ 0xA54FF53Au));
+        float height = _GrassBladeParams.x * clumpH * lerp(0.6, 1.4, saturate(map.r)) * jitterH * tp.x;
+        float width = _GrassBladeParams.y * tp.y * lerp(1.0 - _GrassBladeParams.w, 1.0 + _GrassBladeParams.w, GrassHash01(s ^ 0xA54FF53Au));
 
-        // Facing: the random angle turned toward the clump's along the short arc.
+        // Facing: the random angle turned toward the clump's along the short arc (clumpFacingStrength, small: GoT's
+        // facing is per-blade random).
         float randFacing = GrassHash01(s ^ 0x510E527Fu) * GRASS_TWO_PI;
         float df = cl.facing - randFacing;
         df -= GRASS_TWO_PI * round(df * (1.0 / GRASS_TWO_PI));
         float facing = randFacing + df * _GrassClumpParams.y;
 
-        float tilt = saturate(lerp(GrassHash01(s ^ 0x9B05688Cu), cl.bend, 0.5));
-        float bend = saturate(cl.bend + (GrassHash01(s ^ 0x1F83D9ABu) - 0.5) * 0.3);
+        // Static tilt (GoT): its own azimuth, a random one turned toward "away from the clump centre" by
+        // clumpAwayStrength (faded in over the first 0.15 cell, where the away direction is defined), magnitude
+        // sin = lean x tilt01; then the slope adds slopeBend x sin(slope) along the downhill direction. Both in the
+        // blade up's tangent frame (Grass.shader rebuilds the direction with GrassTangentDir).
+        float3 ta, tb;
+        GrassTangentFrame(bladeUp, ta, tb);
+        float3 away3 = GrassClumpPlaneToWorld(cl.offset, axis);
+        float awayAz = atan2(dot(away3, tb), dot(away3, ta));
+        float randAz = GrassHash01(s ^ 0x6A09E667u) * GRASS_TWO_PI;
+        float daz = awayAz - randAz;
+        daz -= GRASS_TWO_PI * round(daz * (1.0 / GRASS_TWO_PI));
+        float az = randAz + daz * (_GrassClumpParams2.z * saturate(length(cl.offset) / (0.15 * cs)));
+        float th = GrassHash01(s ^ 0x9B05688Cu);
+        float tilt01 = lerp(th * th, cl.bend, 0.5);   // mean 0.42: with lean 0.35 the mean static tilt is ~8.4 deg
+        float2 tv = (_GrassTiltParams.x * tp.z * tilt01) * float2(cos(az), sin(az));
+        float3 downhill = n - up * dot(n, up);          // |downhill| = sin(slope); the normal tilts toward downhill
+        tv += _GrassTiltParams.y * float2(dot(downhill, ta), dot(downhill, tb));
+        float tiltSin = saturate(length(tv));
+        float tiltAz = atan2(tv.y, tv.x);
+
+        float bend = saturate((cl.bend + (GrassHash01(s ^ 0x1F83D9ABu) - 0.5) * 0.3) * tp.w);
         float sideCurve = GrassHash01(s ^ 0x5BE0CD19u) * 2.0 - 1.0;
 
-        float3 tipCol = GrassDryTipSrgb(baseTip, map.g, cl.colourVar);
+        float3 tipCol = GrassDryTipSrgb(baseTip, map.g, cl.colourVar, tp2.x);
 
         Blade b;
         b.pos = pos;
         b.upOct = GrassPackOct(bladeUp);
-        b.facingTilt = GrassPackFacingTilt(facing, tilt, bend);
+        b.facingTilt = GrassPackFacingTilt(facing, tiltAz, tiltSin, bend);
         b.sizeCurve = GrassPackSizeCurve(height, width, _GrassBladeParams.y, sideCurve);
-        b.seed = GrassPackSeed(GrassHash(s ^ 0x2545F491u), GRASS_TYPE_GRASS, ao);
+        b.seed = GrassPackSeed(GrassHash(s ^ 0x2545F491u), type, ao);
         b.colors = (packedW & 0xFFFFu) | (GrassPack565(tipCol) << 16);
         _Blades[_SlotBase + k] = b;
     }

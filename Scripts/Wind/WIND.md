@@ -59,13 +59,41 @@ GPU (`Shaders/Compute/WindParticles.compute`, 32-byte `WindParticle` in `WindPar
   velocity-stretched camera-facing quads, alpha 0.15, premultiplied half-additive.
 - Ground height comes from `groundHeight` (GrassLab: `GroundHeight`) sampled on a 33^2 grid around the target.
 
+## Knobs (`Config/WindSettings.asset`)
+| Knob | Default | Effect |
+|---|---|---|
+| `globalDirection`, `globalSpeed` | (1, 0, 0.3), 4 m/s | the Vector layer; speed is also what grass normalises by |
+| `grassLeanPerGlobal` | 0.4 | blade heights of lean per unit of global speed (first knob if the field looks blown flat or dead) |
+| `resolution`, `extent` | 128, 160 m | wind texture (1.25 m texels) |
+| `interactResolution`, `interactExtent` | 256, 64 m | trample / impulse texture (0.25 m texels) |
+| `pressureScaleLarge/Small`, `pressureEvolve`, `pressureGain`, `coriolis` | 60 m, 12 m, 0.15, 0.4, 0.35 | the Noise layer |
+| `gustSpawnPerSecond`, `gustRadius`, `gustStrength`, `seed` | 0.6, 6..18 m, 3..7 m/s, 1 | the CPU gust spawner |
+| `springK`, `springDamping`, `tramplePush`, `maxDisplacement` | 40, 6, 1.5, 2.5 | the Displacement layer (overshoot and settle) |
+| `particleCompute`, `particleMaterial` | assets | gust particles (G in GrassLab); density = `attemptsPerSecond` on `WindGustParticles`, the 0.55 gust threshold is in WindParticles.compute |
+
+Per-owner: `WindField.strengthScale`, `trampleRadius`, `eyeHeight`, `spawnGusts`, `target`.
+
+## Local wind sources (API)
+`WindField.Instance` (or `WindField.Ensure(settings)`):
+- `int AddVorticle(WindField.Vorticle v)`: a vortex (`KindVortex`, axisOrDir.y sign = spin), straight gust (`KindGust`,
+  axisOrDir = push direction) or outward blast (`KindBlast`) with pos, radius, strength (m/s), life and age. Returns the
+  slot or -1 (full: 256 slots, or life <= 0). Not scaled by `strengthScale`. Use for a creature's wingbeat, an explosion,
+  a passing vehicle: the same Vector + Noise + Vorticles sum as the global wind, so grass, particles and (later) trees all feel it.
+- `void AddImpulse(Vector3 pos, float radius, Vector3 push)`: a one-off velocity kick (blade heights per second, `(1-u^2)^2`
+  falloff) into the displacement spring; the grass overshoots and settles. Up to 64 per frame.
+The global wind stays the one `WindSettings`; a second, moving local field is a later refactor if more than vorticles are needed.
+
 ## TODO
 - `// TODO(world-domain):` replace globalDirection/globalSpeed with `WorldDomainSimulator.Wind` sampled at the target's map
-  uv once World Domain drives the world (`WindField.Update`).
-- `// TODO(world-domain):` local pressure from the World Domain pressure map instead of fBm (`WindField.compute`).
+  uv once World Domain is integrated (`WindField.Update`, `WindSettings`, `TerrainGrass.Awake` which still ignores `cfg.windDir`).
+- `// TODO(world-domain):` local pressure from the World Domain pressure map instead of fBm (`WindField.compute`, `WindCommon.hlsl`).
+- TODO(trees): tree and branch wind from the same field (GoT rigs plants with joints, separate trunk and branch controls,
+  layered leaf ripple; HZD bends trunk by height, branch by distance to the trunk, leaf by distance to the branch). Our
+  L-system plants (`LSkeleton`) can bake per-vertex branch level + pivot (Pivot Painter style) and sample `WindSample`
+  in the plant shaders. See docs/grass-research/2026-12-21-grass-research.md, section "TODO (later): tree and branch wind".
 - Gust look-ahead lift over terrain (GoT): skipped, GrassLab is flat enough; needs a ground height source.
-- Trees: the same wind drives branch sway later (GoT uses it for trees too).
 - Planets: the field is horizontal in world x/z; a globe needs a tangent-frame version.
 - Trample height: GrassLab fades the trample out over the first 0.75 m above standing height (jump, fly). TerrainGrass
   (player transform at the feet) does not yet.
 - Gust particles on real terrain: `groundHeight` needs a terrain height source (TerrainGrass does not add the component yet).
+- Particle minors: flutter phase jumps at `_time % 3600`, resting leaf y-bob, streaks are unfogged.

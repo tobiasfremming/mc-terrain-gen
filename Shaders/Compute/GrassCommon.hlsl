@@ -18,22 +18,31 @@ struct Blade
 {
     float3 pos;       // world-space root
     uint upOct;       // oct-encoded blade up (2 x 16 bit)
-    uint facingTilt;  // facing angle 16 bit (0..2pi) | tilt 8 bit (0..1) << 16 | bend 8 bit (0..1) << 24
+    uint facingTilt;  // facing 9 bit (0..2pi) | tilt azimuth 7 bit (0..2pi) << 9 | tilt 8 bit (sin of the static
+                      // lean, 0..1) << 16 | bend 8 bit (0..1) << 24. Facing turns the blade's face about up; the azimuth
+                      // is the way the static tilt leans (random blended away from the clump centre, plus downhill),
+                      // both measured in GrassTangentFrame(up). (grass look pass 1 Task 1: was facing 16 | tilt | bend.)
     uint sizeCurve;   // height as half (metres) | width 8 bit << 16 (x bladeWidth * 2 / 255) | side curve 8 bit signed << 24 (-1..1)
-    uint seed;        // 16 bit hash | 8 bit type << 16 (0 = grass) | 8 bit baked AO << 24
+    uint seed;        // 16 bit hash | 8 bit type << 16 (GrassSettings.types index, 0 = meadow; look pass 1 Task 2) |
+                      // 8 bit baked AO << 24
     uint colors;      // RGB565 base colour (low 16) | RGB565 tip colour (high 16), biome-blended at scatter time
                       // (the tip carries the clump/dryness tint); sRGB, decoded in Grass.shader
 };
 
-#define GRASS_TYPE_GRASS 0u
+#define GRASS_TYPE_GRASS 0u   // the first entry of GrassSettings.types (meadow); also the fallback type
 
 // Dryness (grass map G x the clump's colourVar): the tip goes toward this dry yellow (sRGB, like the biome colours).
 // One copy for CSScatter (per blade) and GrassFarColor.hlsl (the far ground, at the mean clump colourVar 0.5), so
 // blades and ground agree.
 #define GRASS_DRY_TIP_SRGB float3(0.86, 0.78, 0.38)
+// typeTipYellow: the blade's grass type's tipYellow (GrassType), added to the lerp amount.
+float3 GrassDryTipSrgb(float3 tipSrgb, float mapDryness, float colourVar, float typeTipYellow)
+{
+    return lerp(tipSrgb, GRASS_DRY_TIP_SRGB, saturate(mapDryness * colourVar * 0.6 + typeTipYellow));
+}
 float3 GrassDryTipSrgb(float3 tipSrgb, float mapDryness, float colourVar)
 {
-    return lerp(tipSrgb, GRASS_DRY_TIP_SRGB, saturate(mapDryness * colourVar * 0.6));
+    return GrassDryTipSrgb(tipSrgb, mapDryness, colourVar, 0.0);
 }
 
 // ------------------------------------------------------------------ hashing
@@ -79,19 +88,45 @@ float3 GrassUnpackOct(uint p)
 
 // ------------------------------------------------------------ blade fields
 #define GRASS_TWO_PI 6.2831853
+#define GRASS_FACING_MASK 0x1FFu     // facingTilt bits 0..8: facing, 512 steps (0.7 deg)
+#define GRASS_AZIMUTH_SHIFT 9u       // facingTilt bits 9..15: tilt azimuth, 128 steps (2.8 deg)
+#define GRASS_AZIMUTH_MASK 0x7Fu
 
-uint GrassPackFacingTilt(float facingRad, float tilt01, float bend01)
+// The blade's tangent frame: ta, tb perpendicular to up (and each other). Facing and tilt azimuth are angles in it
+// (Grass.shader's GrassSideDir and CSScatter's azimuth both go through here).
+void GrassTangentFrame(float3 up, out float3 ta, out float3 tb)
 {
-    float f = frac(facingRad * (1.0 / GRASS_TWO_PI));
-    uint qf = min((uint)(f * 65536.0), 65535u);
-    uint qt = (uint)(saturate(tilt01) * 255.0 + 0.5);
-    uint qb = (uint)(saturate(bend01) * 255.0 + 0.5);
-    return qf | (qt << 16) | (qb << 24);
+    float3 refAxis = abs(up.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+    ta = normalize(cross(up, refAxis));
+    tb = cross(up, ta);
 }
 
-float GrassBladeFacing(Blade b) { return (float)(b.facingTilt & 0xFFFFu) * (GRASS_TWO_PI / 65536.0); }
-float GrassBladeTilt(Blade b)   { return GrassSeedByte(b.facingTilt, 2u); }
-float GrassBladeBend(Blade b)   { return GrassSeedByte(b.facingTilt, 3u); }
+float3 GrassTangentDir(float3 up, float ang)
+{
+    float3 ta, tb;
+    GrassTangentFrame(up, ta, tb);
+    return cos(ang) * ta + sin(ang) * tb;
+}
+
+uint GrassQuantAngle(float rad, float steps)
+{
+    return (uint)(frac(rad * (1.0 / GRASS_TWO_PI)) * steps + 0.5) & ((uint)steps - 1u);
+}
+
+// tiltSin: sin of the static tilt (0..1), the tip's sideways lean in blade heights.
+uint GrassPackFacingTilt(float facingRad, float azimuthRad, float tiltSin, float bend01)
+{
+    uint qf = GrassQuantAngle(facingRad, 512.0);
+    uint qa = GrassQuantAngle(azimuthRad, 128.0);
+    uint qt = (uint)(saturate(tiltSin) * 255.0 + 0.5);
+    uint qb = (uint)(saturate(bend01) * 255.0 + 0.5);
+    return qf | (qa << GRASS_AZIMUTH_SHIFT) | (qt << 16) | (qb << 24);
+}
+
+float GrassBladeFacing(Blade b)  { return (float)(b.facingTilt & GRASS_FACING_MASK) * (GRASS_TWO_PI / 512.0); }
+float GrassBladeTiltAzimuth(Blade b) { return (float)((b.facingTilt >> GRASS_AZIMUTH_SHIFT) & GRASS_AZIMUTH_MASK) * (GRASS_TWO_PI / 128.0); }
+float GrassBladeTilt(Blade b)    { return GrassSeedByte(b.facingTilt, 2u); }   // sin of the static tilt
+float GrassBladeBend(Blade b)    { return GrassSeedByte(b.facingTilt, 3u); }
 
 // width is quantised against twice the settings' mean width: 0 .. 2 x bladeWidth in 255 steps.
 uint GrassPackSizeCurve(float height, float width, float bladeWidth, float sideCurve)
@@ -150,19 +185,29 @@ float GrassEdgeFade(float d, float thinStart, float fadeEnd)
     return 1.0 - smoothstep(fadeEnd - 0.1 * (fadeEnd - thinStart), fadeEnd, d);
 }
 
+// Vertex row fraction u = row / segments -> the true arc parameter t = 1 - (1 - u)^bias (GoT: more rows toward the tip,
+// a smoother bend there). bias <= 1 is the old even spacing. Taper, colour, AO and the wind all use the returned t.
+float GrassTipT(float u, float bias)
+{
+    return 1.0 - pow(saturate(1.0 - u), max(bias, 1.0));
+}
+
 // 0 nearer than highLodDistance - morphRange .. 1 at highLodDistance (where bin 0 hands over to bin 1).
 float GrassLodMorph(float d, float highLodDistance, float morphRange)
 {
     return saturate((d - (highLodDistance - morphRange)) / max(morphRange, 1e-4));
 }
 
-// The short blade's second blade: hash' = GrassHash(seed) gives its own facing (low 16 bits) and its own 16-bit hash
-// (high 16); the root moves GRASS_SECOND_OFFSET along the first blade's sideDir (the caller does that).
+// The short blade's second blade: hash' = GrassHash(seed) gives its own facing (bits 0..8), its tilt azimuth turned
+// by -16..+15 steps (+-45 deg: it keeps the first blade's away-from-clump / downhill lean, loosely) from bits 9..13,
+// and its own 16-bit hash (high 16); tilt and bend are kept. The root moves GRASS_SECOND_OFFSET along the first
+// blade's sideDir (the caller does that).
 Blade GrassSecondBlade(Blade b)
 {
     uint h = GrassHash(b.seed);
     Blade o = b;
-    o.facingTilt = (b.facingTilt & 0xFFFF0000u) | (h & 0xFFFFu);
+    uint az = ((b.facingTilt >> GRASS_AZIMUTH_SHIFT) + ((h >> 9) & 0x1Fu) + 112u) & GRASS_AZIMUTH_MASK;   // + (0..31) - 16
+    o.facingTilt = (b.facingTilt & 0xFFFF0000u) | (az << GRASS_AZIMUTH_SHIFT) | (h & GRASS_FACING_MASK);
     o.seed = (b.seed & 0xFFFF0000u) | (h >> 16);
     return o;
 }
@@ -172,15 +217,29 @@ Blade GrassSecondBlade(Blade b)
 // XZ; on a planet it lies on the dominant axis pair of `up` (the gravity up,
 // not the blade normal, so neighbours agree). The cell points and every
 // attribute come from GrassHashInt3(cell, axis), so two chunks evaluating the
-// same point get the same clump. Mirrored bit-for-bit in GrassClumpCpu.cs.
+// same point get the same clump. Mirrored in GrassClumpCpu.cs (same integer
+// hashes, same float order).
+//
+// Look pass 1 (Task 1): the lookup is domain-warped by a low-frequency value noise (warp x cell, lattice
+// GRASS_CLUMP_WARP_PERIOD cells) so borders are not straight; F2 - F1 (gap) is returned and drives the
+// border-aware pull, the height feather and the short outskirts. Distances are in warped metres (the warp's
+// gradient stays under 1, so they are within a small factor of the real ones).
+#define GRASS_CLUMP_WARP_PERIOD 1.5   // cells per warp-noise lattice step
+#define GRASS_CLUMP_PULL_BAND 0.35    // x cell: the pull fades in over gap 0 .. this
+#define GRASS_CLUMP_FEATHER 0.35      // x cell: clump height blends to the border mean over gap 0 .. this
+#define GRASS_CLUMP_EDGE_BAND 0.5     // x cell: blades shorten toward clumpEdgeHeight over gap this .. 0
 struct GrassClump
 {
-    float2 centre;      // clump point in grid-plane metres (GrassClumpPlane)
+    float2 centre;      // clump point in warped grid-plane metres
+    float2 offset;      // the blade's warped grid-plane position minus centre (m): "away from the centre"
+    float gap;          // F2 - F1 (m): 0 on a Voronoi border
     uint id;            // hash of the winning cell
     float heightScale;  // unit 0..1; the scatter maps it to 1 +- clumpHeightVariation
+    float heightFeathered; // unit 0..1: heightScale blended over every 3x3 neighbour near the border (GrassClumpHeightUnit)
     float facing;       // radians, 0..2pi
     float bend;         // 0..1
     float colourVar;    // 0..1
+    float pullVar;      // 0..1, hash cubed: most clumps barely pull, a few pull fully
 };
 
 // 0 = x, 1 = y, 2 = z: the axis the grid plane is perpendicular to.
@@ -196,15 +255,44 @@ float2 GrassClumpPlane(float3 p, uint axis)
     return axis == 1u ? p.xz : (axis == 0u ? p.yz : p.xy);
 }
 
-GrassClump GrassClumpAt(float3 worldPos, float3 up, float cellSize)
+// Grid-plane vector -> world (the inverse of GrassClumpPlane on directions).
+float3 GrassClumpPlaneToWorld(float2 v, uint axis)
+{
+    return axis == 1u ? float3(v.x, 0.0, v.y) : (axis == 0u ? float3(0.0, v.x, v.y) : float3(v.x, v.y, 0.0));
+}
+
+float GrassLattice01(int x, int y, int salt)
+{
+    return (float)(GrassHashInt3(int3(x, y, salt)) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+// Value noise, -1..1, smoothstep-interpolated, lattice spacing 1.
+float GrassValueNoise(float2 p, int salt)
+{
+    float2 fl = floor(p);
+    int x = (int)fl.x, y = (int)fl.y;
+    float2 f = p - fl;
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = GrassLattice01(x, y, salt), b = GrassLattice01(x + 1, y, salt);
+    float c = GrassLattice01(x, y + 1, salt), d = GrassLattice01(x + 1, y + 1, salt);
+    float v = lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+    return v * 2.0 - 1.0;
+}
+
+// warp: the clumpWarp knob, cells (0.35 = borders wander up to about a third of a cell).
+GrassClump GrassClumpAt(float3 worldPos, float3 up, float cellSize, float warp)
 {
     uint axis = GrassClumpAxis(up);
     float cs = max(cellSize, 1e-3);
     float2 q = GrassClumpPlane(worldPos, axis) / cs;
+    float2 wq = q * (1.0 / GRASS_CLUMP_WARP_PERIOD);
+    q += warp * float2(GrassValueNoise(wq, (int)axis + 0x100), GrassValueNoise(wq, (int)axis + 0x200));
     int2 c = (int2)floor(q);
-    float best = 1e30;
+    float best = 1e30, second = 1e30;
     uint bestH = 0u;
     float2 bestP = 0.0;
+    float dd[9];
+    uint hh[9];
     [unroll] for (int j = -1; j <= 1; j++)
     [unroll] for (int i = -1; i <= 1; i++)
     {
@@ -213,16 +301,107 @@ GrassClump GrassClumpAt(float3 worldPos, float3 up, float cellSize)
         float2 pt = (float2)cell + float2(h & 0xFFFFu, h >> 16) * (1.0 / 65536.0);
         float2 d = pt - q;
         float d2 = dot(d, d);
-        if (d2 < best) { best = d2; bestH = h; bestP = pt; }
+        dd[(j + 1) * 3 + (i + 1)] = d2;
+        hh[(j + 1) * 3 + (i + 1)] = h;
+        if (d2 < best) { second = best; best = d2; bestH = h; bestP = pt; }
+        else if (d2 < second) { second = d2; }
+    }
+    // Height feather (look pass 1 Task 2 review fix): a gap-weighted mean over ALL 3x3 neighbours, neighbour k weighted
+    // 1 - smoothstep(0, feather, d_k - F1) (the nearest has weight 1). Only the nearest counts once every other point is
+    // a feather band farther, so the interior keeps its own height; unlike "the mean with the second-nearest" there is
+    // no switch B -> C along a bisector where three clumps meet, so no straight height step. Cell units here.
+    float f1 = sqrt(best);
+    float wSum = 0.0, hSum = 0.0;
+    [unroll] for (int k = 0; k < 9; k++)
+    {
+        float wk = 1.0 - smoothstep(0.0, GRASS_CLUMP_FEATHER, sqrt(dd[k]) - f1);
+        wSum += wk;
+        hSum += wk * GrassHash01(hh[k] ^ 0xA511E9B3u);
     }
     GrassClump o;
     o.centre = bestP * cs;
+    o.offset = (q - bestP) * cs;
+    o.gap = (sqrt(second) - sqrt(best)) * cs;
     o.id = bestH;
     o.heightScale = GrassHash01(bestH ^ 0xA511E9B3u);
+    o.heightFeathered = hSum / wSum;
     o.facing = GrassHash01(bestH ^ 0x63D83595u) * GRASS_TWO_PI;
     o.bend = GrassHash01(bestH ^ 0x1B873593u);
     o.colourVar = GrassHash01(bestH ^ 0xCC9E2D51u);
+    float pv = GrassHash01(bestH ^ 0x85EBCA6Bu);
+    o.pullVar = pv * pv * pv;
     return o;
+}
+
+// Fraction of the way the root moves toward the clump centre: clumpPull x pullVar x smoothstep(0, 0.35 cell, gap), so
+// it is 0 on the border (density there stays the field's) and the bald rings stay soft and rare.
+float GrassClumpPull(GrassClump cl, float clumpPull, float cellSize)
+{
+    return clumpPull * cl.pullVar * smoothstep(0.0, GRASS_CLUMP_PULL_BAND * cellSize, cl.gap);
+}
+
+// The clump's unit height (0..1), feathered: the gap-weighted mean of every clump within the feather band of the
+// nearest (GrassClumpAt), so a neighbour's height step is blended across the border instead of a hard edge, and the
+// blend never switches between neighbours along a line.
+float GrassClumpHeightUnit(GrassClump cl)
+{
+    return cl.heightFeathered;
+}
+
+// Short outskirts: x edgeHeight on the border .. 1 from half a cell of gap inward.
+float GrassClumpEdgeScale(GrassClump cl, float cellSize, float edgeHeight)
+{
+    return lerp(edgeHeight, 1.0, smoothstep(0.0, GRASS_CLUMP_EDGE_BAND * cellSize, cl.gap));
+}
+
+// ------------------------------------------------------------- grass types
+// Look pass 1 Task 2 (Ghost of Tsushima): every blade picks a grass type (GrassSettings.types: per-type height, width,
+// tilt, bend, tip yellow, clump cell and density) from a world-space type map. The map is RGBA weights (channel t =
+// type t's weight, so 4 map types); CSScatter loads the 4 texels around the root (a manual gather, wrap repeat),
+// blends them with the bilinear weights and picks one type at random by the blade hash, weighted by weight x the
+// type's density, so a border between types dithers blade by blade instead of cutting a line. Types 4..7 exist in the
+// settings but no map channel reaches them yet. TODO(flora): flowers / wheat / pampas reuse the type id.
+// Mirrored in GrassTypeCpu.cs.
+#define GRASS_MAX_TYPES 8          // = GrassSettings.MaxTypes
+#define GRASS_MAP_TYPES 4u         // = GrassSettings.MapTypes (RGBA)
+#define GRASS_TYPE_PICK_SALT 0x7A3D1F29u   // the pick's hash: GrassHash01(blade s ^ this)
+
+// The 4 texels around a sample, blended with the bilinear weights f (0..1 in x and y).
+float4 GrassTypeBilinear(float4 t00, float4 t10, float4 t01, float4 t11, float2 f)
+{
+    float4 a = t00 + (t10 - t00) * f.x;
+    float4 b = t01 + (t11 - t01) * f.x;
+    return a + (b - a) * f.y;
+}
+
+// Weighted random pick: the first type t < count whose cumulative weight passes hash01 x total. Negative weights and
+// channels at or past count are 0; a zero total gives type 0. Always < max(count, 1), never 255.
+uint GrassPickType(float4 w, float hash01, uint count)
+{
+    float4 m = float4(count > 0u ? 1.0 : 0.0, count > 1u ? 1.0 : 0.0, count > 2u ? 1.0 : 0.0, count > 3u ? 1.0 : 0.0);
+    w = max(w, 0.0) * m;
+    float total = w.x + w.y + w.z + w.w;
+    if (!(total > 0.0)) return GRASS_TYPE_GRASS;
+    float r = hash01 * total;
+    uint pick = GRASS_TYPE_GRASS;
+    bool done = false;
+    float acc = 0.0;
+    [unroll] for (uint i = 0u; i < 4u; i++)
+    {
+        acc += w[i];
+        if (!done && w[i] > 0.0) { pick = i; done = r < acc; }   // past the end (rounding): the last positive type
+    }
+    return pick;
+}
+
+// The blade-count multiplier at a point: the map-weighted mean type density (CSMeasure / CSScatter, per triangle at
+// its centroid). With the pick weighted by weight x density, each type's local blade density is weight x its density.
+float GrassTypeDensityMul(float4 w, float4 density, uint count)
+{
+    float4 m = float4(count > 0u ? 1.0 : 0.0, count > 1u ? 1.0 : 0.0, count > 2u ? 1.0 : 0.0, count > 3u ? 1.0 : 0.0);
+    w = max(w, 0.0) * m;
+    float total = w.x + w.y + w.z + w.w;
+    return total > 0.0 ? dot(w, density) / total : density.x;
 }
 
 // ------------------------------------------------------------------ Bezier

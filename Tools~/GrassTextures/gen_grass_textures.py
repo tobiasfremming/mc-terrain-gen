@@ -12,6 +12,10 @@ Textures (Assets/TerrainGen/Textures/Grass/, imported linear, wrap repeat; the .
                 plus warm (yellow-olive) and cool (blue-green) alternate-colour patches on independent lattices.
   GrassVein.png 256x1, linear, clamp. Across the blade's width (u 0 edge .. 0.5 centre .. 1 edge): a bright centre
                 vein, darker edges, faint parallel veins. Grass.shader divides by its mean (the 1x1 mip).
+  GrassTypeMap.png 256^2 RGBA, tileable, linear, wrap repeat (look pass 1 Task 2). Grass-type weights: R = type 0
+                (meadow), G = type 1 (short dry), B = A = 0 (types 2, 3 not defined yet). Soft blobs: a periodic fBm
+                through a smoothstep, so dry patches have soft edges a few texels wide; CSScatter gathers 4 texels and
+                picks a type per blade by its hash, which dithers the border. R + G = 1 everywhere.
   GrassGloss.png 256x1, linear, clamp. Gloss across the width: high near the centre, lower at the edges; Grass.shader
                 maps it to roughness lerp(0.6, 0.25, gloss).
 """
@@ -83,6 +87,28 @@ def grass_map(n=256):
             row += bytes((int(r[k] * 255 + 0.5), int(g[k] * 255 + 0.5), 0, 255))
         rows.append(bytes(row))
     return rows, r, g
+
+
+def smoothstep(a, b, x):
+    t = min(max((x - a) / (b - a), 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+TYPE_DRY_LO, TYPE_DRY_HI = 0.56, 0.68   # fBm (normalised) band where meadow turns into short dry grass
+
+
+def grass_type_map(n=256):
+    """Soft blobs of 'short dry' (G) in meadow (R). Base period 3 per tile (64 m): patches of roughly 10-20 m."""
+    v = normalise([periodic_fbm(211, x / n, y / n, base_period=3, octaves=4) for y in range(n) for x in range(n)])
+    dry = [smoothstep(TYPE_DRY_LO, TYPE_DRY_HI, x) for x in v]
+    rows = []
+    for y in range(n):
+        row = bytearray()
+        for x in range(n):
+            g = int(dry[y * n + x] * 255 + 0.5)
+            row += bytes((255 - g, g, 0, 0))
+        rows.append(bytes(row))
+    return rows, dry
 
 
 GRASS_COLOR_DOUBLE = 4.59479380   # unity_ColorSpaceDouble in a Linear project (Grass.shader GRASS_COLOR_DOUBLE)
@@ -192,6 +218,20 @@ def main():
     path = os.path.join(OUT, 'GrassVein.png')
     write_png(path, len(vein), 1, strip(vein))
     print('wrote %s  centre %.3f  edge %.3f  mean %.3f' % (path, vein[128], vein[0], sum(vein) / len(vein)))
+
+    rows, dry = grass_type_map(n)
+    path = os.path.join(OUT, 'GrassTypeMap.png')
+    write_png(path, n, n, rows)
+    seam = max(abs(dry[y * n] - dry[y * n + n - 1]) for y in range(n))
+    inner = max(abs(dry[y * n + x] - dry[y * n + x + 1]) for y in range(n) for x in range(n - 1))
+    cover = sum(dry) / len(dry)
+    border = sum(1 for d in dry if 0.05 < d < 0.95) / len(dry)
+    edge = sum(1 for y in range(n) for x in range(n) if (dry[y * n + x] >= 0.5) != (dry[y * n + (x + 1) % n] >= 0.5)) \
+        + sum(1 for y in range(n) for x in range(n) if (dry[y * n + x] >= 0.5) != (dry[((y + 1) % n) * n + x] >= 0.5))
+    # mean width of the soft band in texels ~ band area / (edge length in texels, ~ crossings x pi / 4)
+    width = border * n * n / max(edge * math.pi / 4, 1)
+    print('wrote %s  dry cover %.3f  soft band %.3f of texels, ~%.1f texels wide  seam step %.4f  max interior step %.4f'
+          % (path, cover, border, width, seam, inner))
 
     gloss = gloss_values()
     path = os.path.join(OUT, 'GrassGloss.png')

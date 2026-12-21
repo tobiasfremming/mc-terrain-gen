@@ -46,6 +46,102 @@ namespace TerrainGen.Tests
             Assert.AreEqual(a, b);
         }
 
+        // Look pass 1 Task 1 (Review Focus 2): with the domain-warped, border-aware pull the density across a clump
+        // border is never a zero line. 20k uniform roots over 6 x 6 cells, pulled like CSScatter (clumpPull 0.3, warp
+        // 0.35); for every border (clump pair) the 0.1 m strip F2-F1 < 0.1 m (half-width 0.05 m) must hold at least 30%
+        // of the mean density, averaged over the strip's length (its area from a 2.5 cm reference grid). Only the inner
+        // 4 x 4 cells are judged (roots from outside can pull in), and only strips expecting >= 12 roots (Poisson noise; offline mirror of this exact seed: 40 judged, worst 0.52).
+        [Test]
+        public void Clump_BorderDensityNotZeroLine()
+        {
+            const float warp = 0.35f, pull = 0.3f, strip = 0.1f, gridStep = 0.025f;
+            var up = Vector3.up;
+            var origin = new Vector2(37.3f, -12.1f);
+            float size = 6f * kCell, lo = kCell, hi = 5f * kCell;
+            var rng = new System.Random(20261221);
+
+            var pulledIn = new System.Collections.Generic.Dictionary<ulong, int>();
+            int innerCount = 0;
+            for (int i = 0; i < 20000; i++)
+            {
+                var p = new Vector3(origin.x + (float)rng.NextDouble() * size, 0f, origin.y + (float)rng.NextDouble() * size);
+                Vector2 q = GrassClumpCpu.PulledPlane(p, up, kCell, warp, pull);
+                if (q.x < origin.x + lo || q.x > origin.x + hi || q.y < origin.y + lo || q.y > origin.y + hi) continue;
+                innerCount++;
+                var c = GrassClumpCpu.At(new Vector3(q.x, 0f, q.y), up, kCell, warp);
+                if (c.gap >= strip) continue;
+                ulong key = Key(c.id, c.secondId);
+                pulledIn.TryGetValue(key, out int n);
+                pulledIn[key] = n + 1;
+            }
+            float innerArea = (hi - lo) * (hi - lo);
+            float meanDensity = innerCount / innerArea;
+
+            var cellsIn = new System.Collections.Generic.Dictionary<ulong, int>();
+            int steps = Mathf.RoundToInt((hi - lo) / gridStep);
+            for (int y = 0; y < steps; y++)
+            for (int x = 0; x < steps; x++)
+            {
+                var p = new Vector3(origin.x + lo + (x + 0.5f) * gridStep, 0f, origin.y + lo + (y + 0.5f) * gridStep);
+                var c = GrassClumpCpu.At(p, up, kCell, warp);
+                if (c.gap >= strip) continue;
+                ulong key = Key(c.id, c.secondId);
+                cellsIn.TryGetValue(key, out int n);
+                cellsIn[key] = n + 1;
+            }
+
+            int judged = 0;
+            float worst = float.MaxValue;
+            foreach (var kv in cellsIn)
+            {
+                float expected = kv.Value * gridStep * gridStep * meanDensity;
+                if (expected < 12f) continue;
+                judged++;
+                pulledIn.TryGetValue(kv.Key, out int got);
+                float ratio = got / expected;
+                worst = Mathf.Min(worst, ratio);
+                Assert.GreaterOrEqual(ratio, 0.3f, $"border strip {kv.Key:X16}: {got} roots, {expected:F1} expected at the mean density");
+            }
+            Debug.Log($"[GrassClumpTests] {judged} border strips judged, worst {worst:F2} of the mean density");
+            Assert.Greater(judged, 15, "enough borders judged");
+        }
+
+        // Look pass 1 Task 2 (Task 1 review fix): the clump height feather is continuous everywhere, also where three
+        // clumps meet. Points 1 mm apart may differ by at most 0.03 in unit height. Offline mirror (other RNG, 50k
+        // points): the new gap-weighted 3x3 mean peaks at 0.0105 per mm; the old "mean with the second-nearest" had 18
+        // steps over 0.03 (up to 0.38) along the bisectors inside a cell.
+        [Test]
+        public void Clump_HeightFeatherHasNoStep()
+        {
+            var rng = new System.Random(20261221);
+            float worst = 0f;
+            for (int i = 0; i < 50000; i++)
+            {
+                var p = new Vector3((float)rng.NextDouble() * 200f - 100f, 0f, (float)rng.NextDouble() * 200f - 100f);
+                float a = (float)rng.NextDouble() * 6.2831853f;
+                var p2 = p + 0.001f * new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+                float d = Mathf.Abs(GrassClumpCpu.HeightUnit(GrassClumpCpu.At(p, Vector3.up, kCell, 0.35f))
+                                  - GrassClumpCpu.HeightUnit(GrassClumpCpu.At(p2, Vector3.up, kCell, 0.35f)));
+                worst = Mathf.Max(worst, d);
+                Assert.Less(d, 0.03f, "height step at " + p);
+            }
+            Debug.Log($"[GrassClumpTests] worst feather change over 1 mm: {worst:F4}");
+        }
+
+        static ulong Key(uint a, uint b) => a < b ? ((ulong)a << 32) | b : ((ulong)b << 32) | a;
+
+        // Look pass 1 Task 1: the facing / tilt-azimuth / tilt / bend word packs and reads back (9 + 7 + 8 + 8 bits).
+        [Test]
+        public void Record_FacingTiltRoundTrip()
+        {
+            float facing = 4.1f, az = 1.3f, tiltSin = 0.27f, bend = 0.8f;
+            uint w = GrassBladeCpu.PackFacingTilt(facing, az, tiltSin, bend);
+            Assert.AreEqual(facing, GrassBladeCpu.Facing(w), 6.2831853f / 512f, "facing");
+            Assert.AreEqual(az, GrassBladeCpu.TiltAzimuth(w), 6.2831853f / 128f, "azimuth");
+            Assert.AreEqual(tiltSin, GrassBladeCpu.TiltSin(w), 1f / 255f, "tilt");
+            Assert.AreEqual(0u, GrassBladeCpu.PackFacingTilt(6.2831853f - 1e-5f, 0f, 0f, 0f) & GrassBladeCpu.FacingMask, "2 pi wraps to 0");
+        }
+
         [Test]
         public void Blade_StrideIs32()
         {

@@ -4,6 +4,8 @@ using UnityEngine;
 // Walk / fly controller for the GrassLab camera. All motion lives in the pure
 // Step function so it can be tested without a scene; the MonoBehaviour only
 // gathers input (classic Input API), applies mouse look and writes the camera.
+// Runs before WindField (-100) and GrassLab (0) so the cull sees this frame's camera.
+[DefaultExecutionOrder(-200)]
 public class GrassLabController : MonoBehaviour
 {
     [Serializable]
@@ -120,7 +122,7 @@ public class GrassLabController : MonoBehaviour
             run = UnityEngine.Input.GetKey(KeyCode.LeftShift),
             yaw = _yaw,
         };
-        _s = Step(_s, inp, Time.unscaledDeltaTime, _ground, _half, settings);
+        _s = Step(_s, inp, Mathf.Min(Time.unscaledDeltaTime, 0.1f), _ground, _half, settings);
 
         transform.SetPositionAndRotation(_s.pos, Quaternion.Euler(_pitch, _yaw, 0f));
     }
