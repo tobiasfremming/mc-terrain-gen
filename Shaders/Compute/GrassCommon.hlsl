@@ -3,7 +3,14 @@
 #ifndef MC_GRASS_COMMON_INCLUDED
 #define MC_GRASS_COMMON_INCLUDED
 
-#define GRASS_LOD_COUNT 3u
+// Two LODs (grass-ghost Task 6, Ghost of Tsushima): 0 = 7 segments / 15 vertices, morphing toward the low shape over
+// the last morphRange metres; 1 = 3 segments / 7 vertices. Short blades near the camera draw twice in bin 1 (the
+// second with GRASS_SECOND_BLADE in its visible-list entry). The old 1-triangle LOD is gone.
+#define GRASS_LOD_COUNT 2u
+#define GRASS_HIGH_SEGMENTS 7u
+#define GRASS_LOW_SEGMENTS 3u
+#define GRASS_SECOND_BLADE 0x80000000u   // visible-list flag: draw the short blade's second blade
+#define GRASS_SECOND_OFFSET 0.06         // metres along sideDir
 
 // 32 bytes (GrassSystem.BladeStride). Every field is written by CSScatter
 // from world-keyed hashes, so a rebuilt chunk gets the same blades back.
@@ -103,6 +110,53 @@ uint GrassPackSeed(uint hash, uint type, float ao)
 uint GrassBladeHash(Blade b)  { return b.seed & 0xFFFFu; }
 uint GrassBladeType(Blade b)  { return (b.seed >> 16) & 0xFFu; }
 float GrassBladeAO(Blade b)   { return GrassSeedByte(b.seed, 3u); }
+
+// ------------------------------------------------------- far density (LOD)
+// The per-blade keep threshold (CSCull and Grass.shader read the same one): 0..1 from the 16-bit hash.
+float GrassKeepHash01(Blade b) { return GrassHash01(GrassBladeHash(b)); }
+
+// GoT far thinning merged with the pixel floor (AntiAliasing.hlsl MC_PixelWidenFactor, passed in): from thinStart to
+// fadeEnd the kept fraction falls 1 -> 0.25 (3 of 4 blades go), and the survivors widen by 1 / kept (capped 4).
+// Combined widen = max(pixel widen, thin widen); the kept fraction = 1 / that = min(both keeps). A blade is kept
+// while keepHash x widen < 1.
+float GrassFarWiden(float d, float thinStart, float fadeEnd, float pixelWiden)
+{
+    float keep = lerp(1.0, 0.25, smoothstep(thinStart, fadeEnd, d));
+    return max(pixelWiden, min(1.0 / keep, 4.0));
+}
+
+// Height scale of a kept blade: it shrinks to zero over the last 10% of its hash margin, so a blade whose threshold
+// the distance crosses vanishes smoothly instead of popping. The margin is the kept fraction's way from 1 down to this
+// blade's hash (keep = 1 / widen): the blade is full height until keep - hash < 0.1 (1 - keep), 0 at keep = hash.
+// widen 1 (no thinning yet) is always full height.
+float GrassFarShrink(float keepHash01, float widen)
+{
+    return saturate((1.0 - keepHash01 * widen) / max(0.1 * (widen - 1.0), 1e-6));
+}
+
+// Edge fade: every survivor shrinks to zero height over the last 10% of thinStart..fadeEnd, so the blades left at
+// the fade end leave smoothly instead of popping at the cut (CSCull culls at d >= fadeEnd; the kept count is unchanged).
+float GrassEdgeFade(float d, float thinStart, float fadeEnd)
+{
+    return 1.0 - smoothstep(fadeEnd - 0.1 * (fadeEnd - thinStart), fadeEnd, d);
+}
+
+// 0 nearer than highLodDistance - morphRange .. 1 at highLodDistance (where bin 0 hands over to bin 1).
+float GrassLodMorph(float d, float highLodDistance, float morphRange)
+{
+    return saturate((d - (highLodDistance - morphRange)) / max(morphRange, 1e-4));
+}
+
+// The short blade's second blade: hash' = GrassHash(seed) gives its own facing (low 16 bits) and its own 16-bit hash
+// (high 16); the root moves GRASS_SECOND_OFFSET along the first blade's sideDir (the caller does that).
+Blade GrassSecondBlade(Blade b)
+{
+    uint h = GrassHash(b.seed);
+    Blade o = b;
+    o.facingTilt = (b.facingTilt & 0xFFFF0000u) | (h & 0xFFFFu);
+    o.seed = (b.seed & 0xFFFF0000u) | (h >> 16);
+    return o;
+}
 
 // ------------------------------------------------------------------ clumps
 // GoT's clumps: a 2D Voronoi over a world grid. On a flat world the grid is

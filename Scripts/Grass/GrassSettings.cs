@@ -50,14 +50,16 @@ public class GrassSettings : ScriptableObject
     [Range(0, 3)] public int maxLevel = 1;
 
     [Header("Distance")]
-    [Tooltip("Blades start thinning out (m). Up to here every blade draws.")]
-    public float fadeStart = 28f;
-    [Tooltip("No blades beyond this (m).")]
+    [Tooltip("Far thinning starts (m): from here to fadeEnd 3 of every 4 blades shrink away (by hash) and the survivors widen to keep the coverage (Ghost of Tsushima). Merged with the pixel floor, never doubled.")]
+    public float thinStart = 24f;
+    [Tooltip("No blades beyond this (m). A quarter of the blades are left just inside it.")]
     public float fadeEnd = 70f;
-    [Tooltip("Within this distance blades have 5 segments.")]
-    public float lod0Distance = 10f;
-    [Tooltip("Within this distance blades have 3 segments; beyond it, one triangle.")]
-    public float lod1Distance = 26f;
+    [Tooltip("Within this distance blades have 7 segments (15 vertices); beyond it 3 segments (7 vertices).")]
+    public float highLodDistance = 14f;
+    [Tooltip("Over the last this many metres before highLodDistance the 7-segment blade morphs into the 3-segment shape, so the switch never pops.")]
+    public float morphRange = 4f;
+    [Tooltip("Metres. Within highLodDistance, blades shorter than this draw as two 3-segment blades (the second re-hashed, offset 6 cm) instead of one 7-segment blade.")]
+    public float shortBladeHeight = 0.3f;
     [Tooltip("Anti-aliasing: a blade is never drawn narrower than this many pixels. Blades farther out widen and the cull keeps the same fraction of them, so the covered ground stays the same (fewer, wider blades) instead of sub-pixel blades sparkling as the camera moves. 0 = off.")]
     [Range(0f, 3f)] public float minBladePixels = 1f;
     [Tooltip("The most a blade widens for minBladePixels (beyond that distance blades thin below it again).")]
@@ -94,8 +96,11 @@ public class GrassSettings : ScriptableObject
         bladeHeight = Mathf.Max(0.01f, bladeHeight);
         bladeWidth = Mathf.Max(0.001f, bladeWidth);
         slopeEndDeg = Mathf.Max(slopeEndDeg, slopeStartDeg + 0.5f);
-        fadeEnd = Mathf.Max(fadeEnd, fadeStart + 1f);
-        lod1Distance = Mathf.Max(lod1Distance, lod0Distance + 0.5f);
+        thinStart = Mathf.Max(0f, thinStart);
+        fadeEnd = Mathf.Max(fadeEnd, thinStart + 1f);
+        highLodDistance = Mathf.Max(0f, highLodDistance);
+        morphRange = Mathf.Clamp(morphRange, 0.01f, Mathf.Max(0.01f, highLodDistance));
+        shortBladeHeight = Mathf.Max(0f, shortBladeHeight);
         slotCapacity = Mathf.Clamp(slotCapacity, 64, 1 << 18);
         maxSlots = Mathf.Clamp(maxSlots, 1, 2048);
         maxVisiblePerLod = Mathf.Clamp(maxVisiblePerLod, 1024, 1 << 22);

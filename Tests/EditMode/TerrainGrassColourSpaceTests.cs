@@ -21,6 +21,11 @@ namespace TerrainGen.Tests
     //    AlbedoDebug pass into a float target. The per-blade random tint scales
     //    every channel alike, so the test compares red to green (green = 1.0):
     //    decoded, sRGB 16/31 gives 0.229; read as linear it gives 0.516.
+    //    AlbedoDebug returns BuildBlade's albedo WITHOUT the Forward pass'
+    //    texture terms (colour map, vein strip), so only the biome decode, the
+    //    base->tip curve and the tint reach it; base = tip here, and the test
+    //    sets _TipYellow to 0 (the tip yellow is a fixed colour, which would
+    //    move red/green).
     public class TerrainGrassColourSpaceTests
     {
         static readonly string[] kGlobalVectors = { "_BiomeSelParams", "_BiomeSelPlanet", "_BiomeSelFlags", "_BiomeSelBias0", "_BiomeSelBias1" };
@@ -93,6 +98,7 @@ namespace TerrainGen.Tests
             Shader sh = Shader.Find("MarchingCubes/Grass");
             Assert.IsNotNull(sh, "MarchingCubes/Grass not found");
             var mat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave };
+            mat.SetFloat("_TipYellow", 0f);   // the dry tip yellow would shift red/green; the decode is what is tested
             int pass = mat.FindPass("AlbedoDebug");
             Assert.GreaterOrEqual(pass, 0, "AlbedoDebug pass");
 

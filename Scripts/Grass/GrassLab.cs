@@ -262,7 +262,7 @@ public class GrassLab : MonoBehaviour
         string s =
             $"GrassLab  {ms:F2} ms/frame median ({(1000f / Mathf.Max(0.01f, ms)):F0} fps)\n" +
             $"tiles {_slots.Count}  dispatched slots {_sys.DispatchedSlots}  cull threads {_sys.CulledThreads / 1000}k\n" +
-            $"visible blades {vis:N0}   (5-seg {_sys.VisibleCounts[0]:N0} / 3-seg {_sys.VisibleCounts[1]:N0} / 1-tri {_sys.VisibleCounts[2]:N0})\n" +
+            $"visible blades {vis:N0}   (7-seg {_sys.VisibleCounts[0]:N0} / 3-seg {_sys.VisibleCounts[1]:N0}, short blades count twice)\n" +
             $"pool {_sys.PoolBytes / (1024 * 1024)} MB, {settings.slotCapacity:N0} blades/slot, density {density}/m^2\n" +
             $"gust particles {(gustParticles != null && gustParticles.enabled ? "on" : "off")}\n" +
             "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, R rescatter, F1 stats";

@@ -13,9 +13,10 @@ using UnityEngine.Rendering;
 //   mesh vertex/index buffers --CSScatter--> _blades[slot range], _slotCounts[slot]
 // per frame:
 //   CPU: frustum + distance test on ~100 slot bounds -> _visibleSlots
-//   GPU: CSCull over those slots' blades -> _visibleBlades (3 LOD regions)
+//   GPU: CSCull over those slots' blades -> _visibleBlades (2 LOD regions)
 //        + instance counts in _args
-//   3 x RenderPrimitivesIndexedIndirect, one per LOD (5/3/1 segments)
+//   2 x RenderPrimitivesIndexedIndirect, one per LOD: 7 segments / 15 vertices (morphing toward the low shape over
+//   morphRange) and 3 segments / 7 vertices (also the short blades near the camera, two instances each)
 //
 // Nothing per blade ever crosses the bus; the CPU work per frame is a few
 // hundred AABB tests, one small SetData and three draw calls.
@@ -38,8 +39,13 @@ public sealed class GrassSystem : System.IDisposable
     [StructLayout(LayoutKind.Sequential)]
     struct SlotRef { public uint slot, bladeBase, pad0, pad1; }
 
-    public const int LodCount = 3;
-    static readonly int[] kLodSegments = { 5, 3, 1 };
+    // GoT LOD (grass-ghost Task 6): 0 = high (7 segments, 15 vertices, morphs), 1 = low (3 segments, 7 vertices).
+    // The old 1-triangle LOD is gone (as in GoT; a triangle cannot morph from the 3-segment blade without popping).
+    // Offline estimate (Task 6 report): the far ring now dominates the vertex count, ~2x the old scheme in total; if
+    // the GPU timing says so, a 1-triangle bin past ~40 m is the first thing to bring back. = GRASS_LOD_COUNT.
+    public const int LodCount = 2;
+    public const int HighSegments = 7, LowSegments = 3;
+    static readonly int[] kLodSegments = { HighSegments, LowSegments };
 
     // Which biomes grow grass, how densely, and in what colours. Slot i is
     // BiomeWorld.biomes[i]; the compute shader weights the slots with the
@@ -134,9 +140,10 @@ public sealed class GrassSystem : System.IDisposable
         kVisibleSlots = Shader.PropertyToID("_VisibleSlots"), kVisibleSlotCount = Shader.PropertyToID("_VisibleSlotCount"),
         kVisibleBlades = Shader.PropertyToID("_VisibleBlades"), kCounters = Shader.PropertyToID("_Counters"),
         kLodCapacity = Shader.PropertyToID("_LodCapacity"), kFrustumPlanes = Shader.PropertyToID("_FrustumPlanes"),
-        kCamPos = Shader.PropertyToID("_CamPos"), kFadeStart = Shader.PropertyToID("_FadeStart"),
-        kFadeEnd = Shader.PropertyToID("_FadeEnd"), kLod0Dist = Shader.PropertyToID("_Lod0Dist"),
-        kLod1Dist = Shader.PropertyToID("_Lod1Dist"), kBoundsRadius = Shader.PropertyToID("_BoundsRadius"),
+        kCamPos = Shader.PropertyToID("_CamPos"), kThinStart = Shader.PropertyToID("_ThinStart"),
+        kFadeEnd = Shader.PropertyToID("_FadeEnd"), kHighLodDist = Shader.PropertyToID("_HighLodDist"),
+        kShortBladeHeight = Shader.PropertyToID("_ShortBladeHeight"), kBoundsRadius = Shader.PropertyToID("_BoundsRadius"),
+        kGrassLod = Shader.PropertyToID("_GrassLod"), kGrassEye = Shader.PropertyToID("_GrassEye"),
         kLodOffset = Shader.PropertyToID("_LodOffset"), kSegments = Shader.PropertyToID("_Segments"),
         kBladeSize = Shader.PropertyToID("_BladeSize"), kGrassLean = Shader.PropertyToID("_GrassLean"),
         kFadeParams = Shader.PropertyToID("_FadeParams"), kPixelFloor = Shader.PropertyToID("_PixelFloor"),
@@ -199,7 +206,7 @@ public sealed class GrassSystem : System.IDisposable
         _visibleBlades = new GraphicsBuffer(GraphicsBuffer.Target.Structured, LodCount * _lodCapacity, 4);
         // D3D11 refuses raw/structured compute views on an indirect-args
         // buffer, so the kernels write a plain structured mirror and Render
-        // copies it across (60 bytes) once the cull has run.
+        // copies it across (40 bytes) once the cull has run.
         _counters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, LodCount * 5, 4);
         _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, LodCount * 5, 4);
 
@@ -408,10 +415,10 @@ public sealed class GrassSystem : System.IDisposable
             _cs.SetInt(kLodCapacity, _lodCapacity);
             _cs.SetVectorArray(kFrustumPlanes, _planeVec);
             _cs.SetVector(kCamPos, eye);
-            _cs.SetFloat(kFadeStart, _settings.fadeStart);
+            _cs.SetFloat(kThinStart, _settings.thinStart);
             _cs.SetFloat(kFadeEnd, fadeEnd);
-            _cs.SetFloat(kLod0Dist, _settings.lod0Distance);
-            _cs.SetFloat(kLod1Dist, _settings.lod1Distance);
+            _cs.SetFloat(kHighLodDist, _settings.highLodDistance);
+            _cs.SetFloat(kShortBladeHeight, _settings.shortBladeHeight);
             _cs.SetFloat(kBoundsRadius, pad);
             _cs.SetVector(kPixelFloor, pixelFloor);
             _cs.Dispatch(_kCull, (n * _capacity + 63) / 64, 1, 1);
@@ -434,7 +441,8 @@ public sealed class GrassSystem : System.IDisposable
             motionVectorMode = MotionVectorGenerationMode.Object,
         };
         var bladeSize = new Vector4(_settings.bladeHeight, _settings.bladeWidth, _settings.heightVariation, _settings.widthVariation);
-        var fade = new Vector4(_settings.fadeStart, fadeEnd, 0, 0);
+        var fade = new Vector4(_settings.thinStart, fadeEnd, 0, 0);
+        var eyeVec = new Vector4(eye.x, eye.y, eye.z, 0f);
 
         for (int l = 0; l < LodCount; l++)
         {
@@ -446,6 +454,8 @@ public sealed class GrassSystem : System.IDisposable
             m.SetVector(kBladeSize, bladeSize);
             m.SetFloat(kGrassLean, _settings.lean);
             m.SetVector(kFadeParams, fade);
+            m.SetVector(kGrassLod, new Vector4(_settings.highLodDistance, _settings.morphRange, l == 0 ? 1f : 0f, 0f));
+            m.SetVector(kGrassEye, eyeVec);
             m.SetVector(kPixelFloor, pixelFloor);
             m.SetVector(kPlanetCenter, planetCenter);
             rp.matProps = m;

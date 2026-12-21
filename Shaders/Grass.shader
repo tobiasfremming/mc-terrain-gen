@@ -2,18 +2,28 @@
 // by GrassSystem: there is no blade mesh. Each instance is one blade whose
 // 32-byte record (root, up, facing/tilt/bend, height/width/side curve, seed,
 // colours; GrassCommon.hlsl) the vertex shader turns into
-// a tapered strip of 1/3/5 segments (by LOD) along a cubic Bezier whose control points the wind
+// a tapered strip of 7 or 3 segments (by LOD, the 7 morphing into the 3) along a cubic Bezier whose control points the wind
 // moves (GrassBlade.hlsl), with a rounded normal and a glancing-angle widen (Ghost of Tsushima).
 //
 //   _Blades        the pool GrassScatter.compute filled
 //   _VisibleBlades indices into it that survived this frame's CSCull, one
-//                  region per LOD; _LodOffset selects the region
-//   _Segments      strip segments for this draw (index buffer must match)
+//                  region per LOD; _LodOffset selects the region (bit 31 of an entry: a short blade's second blade)
+//   _Segments      strip segments for this draw (index buffer must match): 7 high, 3 low
+//   _GrassLod      x high-LOD distance, y morph range, z 1 = this draw is the high LOD (it morphs)
+//   _GrassEye      the eye CSCull measured from: the far widen/shrink and the morph use the same distance
 //
-// Lighting follows Plant.shader (hand-lit: main light, SH ambient, wrap) plus
-// main-light shadow reception, a root-to-tip AO gradient, tip translucency
-// and a small specular sheen -- the four things that make blades read as
-// grass rather than green triangles.
+// Shading (Ghost of Tsushima, grass-ghost Task 7): hand-lit main light with wrap, SH ambient, main-light shadows.
+//   albedo        biome base -> tip by t^0.8 (the record's tip already carries dryness/clump yellow), toward a dry
+//                 yellow by _TipYellow x t^2, x a per-blade tint 0.88..1.12 (BuildBlade: AlbedoDebug reads this),
+//                 then in the Forward pass x _GrassColorTex (world xz / _ColorTile, 2x detail convention) x
+//                 _GrassVeinTex across the width (normalised by its mean)
+//   specular      GGX on the rounded normal, roughness lerp(0.6, 0.25, _GrassGlossTex across the width), x _Specular
+//                 x sun shadow, widened by the specular AA
+//   translucency  saturate(dot(V, -L))^4 x _Translucency x (0.3 + 0.7 t) x (1 - AO), tinted (1, 0.95, 0.55)
+//   AO            constant root darkening (_RootDarken) x baked AO; its root/tip gradient fades with the far flatten
+//   far blend     the shading normal goes from the rounded blade normal to the terrain up (the clump normal) over
+//                 the far thinning (_FadeParams), in Forward and DepthNormals alike; the back face mirrors the
+//                 rounded normal (GrassShadingNormal)
 //
 // Anti-aliasing (2026-12-17, the per-pixel sparkle on camera motion; AntiAliasing.hlsl):
 //   pixel floor   a blade is never narrower than _PixelFloor.y pixels: it widens, and GrassScatter.compute's
@@ -28,11 +38,15 @@ Shader "MarchingCubes/Grass"
     {
         _Wrap ("Wrap lighting", Range(0, 1)) = 0.45
         _AmbientFloor ("Ambient floor", Range(0, 1)) = 0.12
-        _Translucency ("Tip translucency", Range(0, 2)) = 0.6
-        _Specular ("Specular sheen", Range(0, 1)) = 0.18
+        _Translucency ("Translucency (back-lit)", Range(0, 2)) = 0.6
+        _Specular ("Specular", Range(0, 1)) = 0.35
         _RootDarken ("Root darkening", Range(0, 1)) = 0.55
-        _FarWiden ("Widen faded blades", Range(0, 4)) = 1.6
         _FarFlatten ("Flatten colour and shine with the distance fade", Range(0, 1)) = 0.8
+        _TipYellow ("Tip yellow", Range(0, 1)) = 0.35
+        _GrassColorTex ("Colour map (sRGB, grey 0.5 = x1)", 2D) = "grey" {}
+        _ColorTile ("Colour map tile (m)", Float) = 25
+        _GrassVeinTex ("Vein strip (across the width, linear)", 2D) = "white" {}
+        _GrassGlossTex ("Gloss strip (across the width, linear)", 2D) = "grey" {}
     }
 
     SubShader
@@ -55,8 +69,12 @@ Shader "MarchingCubes/Grass"
         half _Translucency;
         half _Specular;
         half _RootDarken;
-        half _FarWiden;
         half _FarFlatten;
+        half _TipYellow;
+        float _ColorTile;
+        float4 _GrassColorTex_ST;
+        float4 _GrassVeinTex_ST;
+        float4 _GrassGlossTex_ST;
         CBUFFER_END
 
         // Per-draw / per-frame, from GrassSystem's property blocks.
@@ -66,26 +84,95 @@ Shader "MarchingCubes/Grass"
         uint _Segments;
         float4 _BladeSize;    // y mean width (decodes the record's width byte); x height, z/w variations are baked into the record
         float _GrassLean;     // static lean (blade heights at full tilt)
-        float4 _FadeParams;   // x fade start, y fade end
+        float4 _FadeParams;   // x far thinning start, y fade end (no blades beyond)
+        float4 _GrassLod;     // x high-LOD distance, y morph range, z 1 = high draw (morphs)
+        float4 _GrassEye;     // xyz: the eye CSCull measured distances from
         float4 _PlanetCenter; // w = 1 on a globe
         float4 _PixelFloor;   // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
 
         struct BladeVertex
         {
             float3 posWS;
-            float3 normalWS;
-            half3 albedo;
+            float3 normalWS;   // the front face's rounded normal (shadow bias); shading uses the parts below
+            float3 faceN;      // rounded normal, face part (GrassRoundedNormalParts)
+            float3 acrossN;    // rounded normal, across part
+            float3 up;         // the blade's up (terrain normal): the far blend's clump normal
+            half side;         // -1 .. 1 across the blade (0 at the tip)
+            half3 albedo;      // without the texture terms (AlbedoDebug)
             half t;        // 0 root .. 1 tip
             half ao;
             half3 meanAlbedo;  // the blade's colour without root/tip and tint contrast (far flatten)
-            half far;          // the distance fade, 0 near .. 1 gone
+            half far;          // the far thinning, 0 near .. 1 at the fade end
         };
+
+        // The blade's albedo at t before the texture terms: biome base -> tip by t^0.8, then toward a dry yellow by
+        // _TipYellow x t^2. The far-flatten mean is this at t = 0.6 (Task 8's GrassFarColor should use the same).
+        half3 GrassBladeAlbedo(half3 base, half3 tipC, half t)
+        {
+            half3 c = lerp(base, tipC, (half)pow(max((float)t, 0.0), 0.8));
+            half3 dry = (half3)MC_SrgbToLinear(float3(0.86, 0.78, 0.38));
+            return lerp(c, dry, _TipYellow * t * t);
+        }
+
+        // The shading normal (Forward lighting and DepthNormals): the rounded normal of the face the camera sees,
+        // mirrored on the back face (the blade bulges toward the viewer on both sides), blended to the terrain up by
+        // far (0 near .. 1 at the fade end): GoT's clump normal, which also keeps far shading from sparkling.
+        float3 GrassShadingNormal(float3 faceN, float3 acrossN, float3 up, float far, bool isFront)
+        {
+            float3 n = normalize((isFront ? faceN : -faceN) + acrossN);
+            return normalize(lerp(n, up, saturate(far)));
+        }
+
+        // One point of the blade at t (0 root .. 1 tip) and side (-1 .. 1 across; 0 at the tip): the Bezier centre line
+        // (wind + per-vertex bob), widened along the frame's binormal plus the glancing extra. halfWidth is half the
+        // blade's width with the far widen applied. Every LOD and the morph's low-shape points come through here, so the
+        // same t gives the same point in every draw and pass.
+        void GrassBladePoint(GrassBladeParams bp, float3 wind, float windMag, float hash01, float windTime, float halfWidth,
+                             float t, float side, out float3 outPos, out float3 outFaceN, out float3 outAcrossN)
+        {
+            float bob = GrassBob(windTime, hash01, t, windMag);
+
+            // precise on the values the position reads as well as posWS: some (B, faceN) also feed the normal, which
+            // only some passes output. FXC already marks them through posWS today; this keeps it explicit.
+            precise float3 p0, p1, p2, p3;
+            GrassControlPoints(bp, wind, bob, p0, p1, p2, p3);
+            precise float3 curvePos, tangent;
+            GrassBezier(p0, p1, p2, p3, t, curvePos, tangent);
+            precise float3 T, B, faceN;
+            GrassBladeFrame(tangent, bp.sideDir, bp.up, T, B, faceN);
+
+            // precise (depth priming): every pass must rebuild the blade bit for bit, or the Forward pass' ZTest Equal
+            // against the DepthNormals prepass speckles. Without it FXC reassociates the curve maths (which feeds
+            // the frame -> the widen -> the position) differently per pass (Tools~/ShaderParity).
+            precise float3 posWS = curvePos;
+            precise float3 V = normalize(_WorldSpaceCameraPos - posWS);
+            float taper = 1.0 - t * (0.4 + 0.6 * t);   // slender: 0.86 at a quarter, 0.65 halfway, 0 at the tip
+            // side multiplies last: as (side x 0.5) FXC folds the constant into side's select in passes that use side for
+            // nothing else (DepthOnly), and the parity check reads that as a different position.
+            precise float halfW = side * (halfWidth * taper);
+            // Glancing fix: edge-on blades get the extra width across the blade as the camera sees it (view space),
+            // so a blade seen side-on keeps a sliver instead of collapsing to a line.
+            precise float glance = GrassGlancingWiden(V, faceN);
+            posWS += B * halfW + GrassGlancingDir(V, T, B, faceN) * (halfW * (glance - 1.0));
+            outPos = posWS;
+            GrassRoundedNormalParts(faceN, B, side, outFaceN, outAcrossN);
+        }
+
+        float3 GrassSideDir(float3 up, float ang)
+        {
+            float3 refAxis = abs(up.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+            float3 ta = normalize(cross(up, refAxis));
+            float3 tb = cross(up, ta);
+            return cos(ang) * ta + sin(ang) * tb;   // across the blade
+        }
 
         // windTime: _Time.y for this frame, _LastTimeParameters.x for the motion-vector pass' previous position;
         // prevWind picks WindSamplePrev for that pass.
         BladeVertex BuildBladeAt(uint vid, uint iid, float windTime, bool prevWind)
         {
-            Blade b = _Blades[_VisibleBlades[_LodOffset + iid]];
+            uint entry = _VisibleBlades[_LodOffset + iid];
+            bool second = (entry & GRASS_SECOND_BLADE) != 0u;
+            Blade b = _Blades[entry & ~GRASS_SECOND_BLADE];
 
             uint segs = max(_Segments, 1u);
             bool tip = vid >= segs * 2u;
@@ -93,14 +180,26 @@ Shader "MarchingCubes/Grass"
             float side = tip ? 0.0 : ((vid & 1u) ? 1.0 : -1.0);
             float t = (float)row / (float)segs;
 
-            float ao = GrassBladeAO(b);
+            // --- far density and LOD (GrassCommon.hlsl), from the first blade's root and the eye CSCull measured from,
+            // so the widen, the shrink and the morph agree with the cull's keep and bin for this blade.
+            float eyeDist = distance(b.pos, _GrassEye.xyz);
+            float pixelWiden = MC_PixelWidenFactor(_PixelFloor.w, eyeDist, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
+            float widen = GrassFarWiden(eyeDist, _FadeParams.x, _FadeParams.y, pixelWiden);
+            float heightScale = GrassFarShrink(GrassKeepHash01(b), widen) * GrassEdgeFade(eyeDist, _FadeParams.x, _FadeParams.y);
+            float morph = GrassLodMorph(eyeDist, _GrassLod.x, _GrassLod.y);
 
+            float ao = GrassBladeAO(b);
             float3 up = GrassUnpackOct(b.upOct);
-            float3 refAxis = abs(up.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
-            float3 ta = normalize(cross(up, refAxis));
-            float3 tb = cross(up, ta);
-            float ang = GrassBladeFacing(b);
-            float3 sideDir = cos(ang) * ta + sin(ang) * tb;   // across the blade
+            float3 sideDir = GrassSideDir(up, GrassBladeFacing(b));
+            // Short blade's second blade (CSCull, high-LOD distance only): own hash and facing, offset along the first
+            // one's sideDir; it shrinks away over the morph band, so at the switch distance only the first is left.
+            if (second)
+            {
+                b = GrassSecondBlade(b);
+                b.pos += sideDir * GRASS_SECOND_OFFSET;
+                sideDir = GrassSideDir(up, GrassBladeFacing(b));
+                heightScale *= 1.0 - morph;
+            }
             float3 facingDir = cross(sideDir, up);             // blade face normal at rest, the way it leans
 
             // Record (Task 2): facing, height, width, tilt, bend and side curve come from the scatter (clumps + map).
@@ -109,7 +208,7 @@ Shader "MarchingCubes/Grass"
             bp.up = up;
             bp.facingDir = facingDir;
             bp.sideDir = sideDir;
-            bp.height = GrassBladeHeight(b);
+            bp.height = GrassBladeHeight(b) * heightScale;
             bp.tilt = asin(saturate(_GrassLean * GrassBladeTilt(b)));   // static lean: sin(tilt) = lean x tilt01 blade heights
             bp.bend = GrassBladeBend(b);
             bp.sideCurve = GrassBladeSideCurve(b);
@@ -128,36 +227,31 @@ Shader "MarchingCubes/Grass"
             wind += disp - up * dot(disp, up);
 
             float hash01 = GrassHash01(GrassBladeHash(b) ^ 0x2C1B3C6Du);
-            float bob = GrassBob(windTime, hash01, t, windMag);
+            // Far blades widen by the same factor CSCull thinned them by (3-of-4 thinning or pixel floor, the larger).
+            float halfWidth = 0.5 * width * widen;
 
-            // precise on the values the position reads as well as posWS: some (B, faceN) also feed the normal, which
-            // only some passes output. FXC already marks them through posWS today; this keeps it explicit.
-            precise float3 p0, p1, p2, p3;
-            GrassControlPoints(bp, wind, bob, p0, p1, p2, p3);
-            precise float3 curvePos, tangent;
-            GrassBezier(p0, p1, p2, p3, t, curvePos, tangent);
-            precise float3 T, B, faceN;
-            GrassBladeFrame(tangent, sideDir, up, T, B, faceN);
+            precise float3 posWS;
+            float3 faceN, acrossN;
+            GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, t, side, posWS, faceN, acrossN);
 
-            // precise (depth priming): every pass must rebuild the blade bit for bit, or the Forward pass' ZTest Equal
-            // against the DepthNormals prepass speckles. Without it FXC reassociates the curve maths (which feeds
-            // the frame -> the widen -> the position) differently per pass (Tools~/ShaderParity).
-            precise float3 posWS = curvePos;
-            precise float3 V = normalize(_WorldSpaceCameraPos - posWS);
-
-            // Faded (distant) blades widen so the ground keeps its coverage while the count drops.
-            float camDist = distance(_WorldSpaceCameraPos, b.pos);
-            float fade = smoothstep(_FadeParams.x, _FadeParams.y, camDist);
-            // pixel floor: CSCull kept 1 / this of the blades at this distance (same width and pixel angle)
-            float pixelWiden = MC_PixelWidenFactor(_PixelFloor.w, camDist, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
-            float taper = 1.0 - t * (0.4 + 0.6 * t);   // slender: 0.86 at a quarter, 0.65 halfway, 0 at the tip
-            // side multiplies last: as (side x 0.5) FXC folds the constant into side's select in passes that use side for
-            // nothing else (DepthOnly), and the parity check reads that as a different position.
-            precise float halfW = side * (0.5 * width * taper * (1.0 + _FarWiden * fade) * pixelWiden);
-            // Glancing fix: edge-on blades get the extra width across the blade as the camera sees it (view space),
-            // so a blade seen side-on keeps a sliver instead of collapsing to a line.
-            precise float glance = GrassGlancingWiden(V, faceN);
-            posWS += B * halfW + GrassGlancingDir(V, T, B) * (halfW * (glance - 1.0));
+            // LOD morph (high draw only, _GrassLod.z): over the last morphRange metres the 7-segment vertex slides onto
+            // the 3-segment blade's straight edge at the same t, so at the switch distance it IS the low blade.
+            [branch] if (_GrassLod.z > 0.5 && morph > 0.0)
+            {
+                float lt = t * (float)GRASS_LOW_SEGMENTS;
+                float k = min(floor(lt), (float)GRASS_LOW_SEGMENTS - 1.0);
+                float f = lt - k;
+                float kt1 = k + 1.0;
+                float side1 = kt1 >= (float)GRASS_LOW_SEGMENTS ? 0.0 : side;   // the low blade's tip row has one vertex
+                precise float3 lowA, lowB;
+                float3 fA, cA, fB, cB;
+                GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, k / (float)GRASS_LOW_SEGMENTS, side, lowA, fA, cA);
+                GrassBladePoint(bp, wind, windMag, hash01, windTime, halfWidth, kt1 / (float)GRASS_LOW_SEGMENTS, side1, lowB, fB, cB);
+                precise float3 lowP = lerp(lowA, lowB, f);
+                posWS = lerp(posWS, lowP, morph);
+                faceN = lerp(faceN, lerp(fA, fB, f), morph);
+                acrossN = lerp(acrossN, lerp(cA, cB, f), morph);
+            }
 
             // Colours were biome-blended when the blade was scattered. The
             // record holds them in sRGB, as authored (Biome.grassColorBase/Tip
@@ -166,16 +260,20 @@ Shader "MarchingCubes/Grass"
             // would crush dark greens (sRGB 0.06 -> linear 0.005 -> 0 of 31).
             half3 base = (half3)MC_SrgbToLinear(GrassUnpack565(b.colors & 0xFFFFu));
             half3 tipC = (half3)MC_SrgbToLinear(GrassUnpack565(b.colors >> 16));
-            half tint = (half)lerp(0.8, 1.2, GrassHash01(GrassBladeHash(b) ^ 0x51ED270Bu));
+            half tint = (half)lerp(0.88, 1.12, GrassHash01(GrassBladeHash(b) ^ 0x51ED270Bu));
 
             BladeVertex o;
             o.posWS = posWS;
-            o.normalWS = GrassRoundedNormal(faceN, B, side);
-            o.albedo = lerp(base, tipC, (half)t) * tint;
+            o.normalWS = normalize(faceN + acrossN);
+            o.faceN = faceN;
+            o.acrossN = acrossN;
+            o.up = up;
+            o.side = (half)side;
+            o.albedo = GrassBladeAlbedo(base, tipC, (half)t) * tint;
             o.t = (half)t;
             o.ao = (half)ao;
-            o.meanAlbedo = lerp(base, tipC, 0.6h);
-            o.far = (half)fade;
+            o.meanAlbedo = GrassBladeAlbedo(base, tipC, 0.6h);
+            o.far = (half)smoothstep(_FadeParams.x, _FadeParams.y, eyeDist);
             return o;
         }
 
@@ -196,39 +294,75 @@ Shader "MarchingCubes/Grass"
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 
+            TEXTURE2D(_GrassColorTex); SAMPLER(sampler_GrassColorTex);
+            TEXTURE2D(_GrassVeinTex);  SAMPLER(sampler_GrassVeinTex);
+            TEXTURE2D(_GrassGlossTex); SAMPLER(sampler_GrassGlossTex);
+
+            // The colour map is a detail-style multiplier authored around sRGB grey 0.5 ("x 2" in sRGB): imported
+            // sRGB, so in a Linear project grey 0.5 samples as 0.214 and the double is Unity's unity_ColorSpaceDouble.
+        #ifdef UNITY_COLORSPACE_GAMMA
+            #define GRASS_COLOR_DOUBLE 2.0
+        #else
+            #define GRASS_COLOR_DOUBLE 4.59479380
+        #endif
+            #define GRASS_SPEC_F0 0.04   // dielectric reflectance at normal incidence
+
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
-                float3 positionWS : TEXCOORD0;
-                float3 normalWS : TEXCOORD1;
-                half4 color : COLOR;      // rgb albedo, a = t
-                half3 misc : TEXCOORD2;   // x ao, y fog, z far flatten (0..1)
+                float4 posU : TEXCOORD0;      // xyz world position, w across the width (0 edge .. 0.5 centre .. 1 edge)
+                float4 faceNFar : TEXCOORD1;  // xyz rounded normal's face part, w far (0 near .. 1 at the fade end)
+                float3 acrossN : TEXCOORD2;   // rounded normal's across part
+                half3 up : TEXCOORD3;         // terrain up: the far blend's clump normal
+                half4 color : COLOR;          // rgb albedo without the texture terms, a = t
+                half3 misc : TEXCOORD4;       // x ao, y fog, z far flatten (0..1)
+                half3 meanAlbedo : TEXCOORD5; // the far-flatten colour before the texture terms
             };
+
+            // What the far flatten converges to: the blade's mean colour x the world colour map (no vein: its mean
+            // is 1). Task 8 swaps this for GrassFarColor so the blades and the lab ground meet on the same colour.
+            half3 GrassFarFlattenTarget(float3 posWS, half3 meanAlbedo, half3 colourMul)
+            {
+                return meanAlbedo * colourMul;
+            }
 
             Varyings Vert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             {
                 BladeVertex b = BuildBlade(vid, iid);
                 Varyings o;
-                o.positionWS = b.posWS;
                 precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
-                o.normalWS = b.normalWS;
-                half farFlat = b.far * _FarFlatten;
-                o.color = half4(lerp(b.albedo, b.meanAlbedo, farFlat), b.t);
-                o.misc = half3(b.ao, ComputeFogFactor(o.positionCS.z), farFlat);
+                o.posU = float4(b.posWS, b.side * 0.5 + 0.5);
+                o.faceNFar = float4(b.faceN, b.far);
+                o.acrossN = b.acrossN;
+                o.up = (half3)b.up;
+                o.color = half4(b.albedo, b.t);
+                o.misc = half3(b.ao, ComputeFogFactor(o.positionCS.z), b.far * _FarFlatten);
+                o.meanAlbedo = b.meanAlbedo;
                 return o;
             }
 
             half4 Frag(Varyings i, bool isFront : SV_IsFrontFace) : SV_Target
             {
-                float specVar = MC_NormalVariance(i.normalWS);   // before any branch: derivatives
-                half3 n = normalize(i.normalWS);
-                if (!isFront) n = -n;
+                float3 posWS = i.posU.xyz;
+                float u = i.posU.w;
+                float3 nS = GrassShadingNormal(i.faceNFar.xyz, i.acrossN, i.up, i.faceNFar.w, isFront);
+                float specVar = MC_NormalVariance(nS);   // before any branch: derivatives
+                half3 n = (half3)nS;
                 half farFlat = i.misc.z;
                 half t = i.color.a;
                 half tShade = lerp(t, 0.6h, farFlat);   // far: the root-to-tip shading flattens to its mean
-                half3 albedo = i.color.rgb;
 
-                float4 shadowCoord = TransformWorldToShadowCoord(i.positionWS);
+                // --- albedo: the blade colour x the world colour map x the vein strip (mean-normalised; it flattens
+                // to 1 far away), then toward the far-flatten target.
+                half3 colourMul = (half3)SAMPLE_TEXTURE2D(_GrassColorTex, sampler_GrassColorTex, posWS.xz / _ColorTile).rgb
+                                * (half)GRASS_COLOR_DOUBLE;
+                half vein = SAMPLE_TEXTURE2D(_GrassVeinTex, sampler_GrassVeinTex, float2(u, 0.5)).r;
+                half veinMean = SAMPLE_TEXTURE2D_LOD(_GrassVeinTex, sampler_GrassVeinTex, float2(0.5, 0.5), 8.0).r;   // 1x1 mip
+                vein = lerp(vein / max(veinMean, 0.05h), 1.0h, farFlat);
+                half gloss = SAMPLE_TEXTURE2D(_GrassGlossTex, sampler_GrassGlossTex, float2(u, 0.5)).r;
+                half3 albedo = lerp(i.color.rgb * colourMul * vein, GrassFarFlattenTarget(posWS, i.meanAlbedo, colourMul), farFlat);
+
+                float4 shadowCoord = TransformWorldToShadowCoord(posWS);
             #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
                 Light L = GetMainLight(shadowCoord);
             #else
@@ -238,26 +372,36 @@ Shader "MarchingCubes/Grass"
                 [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
                     L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
             #endif
-                half3 V = (half3)normalize(_WorldSpaceCameraPos - i.positionWS);
+                half3 V = (half3)normalize(_WorldSpaceCameraPos - posWS);
+                half3 Ld = (half3)L.direction;
 
-                half ndl = dot(n, (half3)L.direction);
+                half ndl = dot(n, Ld);
                 half diffuse = saturate((ndl + _Wrap) / (1.0h + _Wrap));
                 diffuse = max(diffuse, _AmbientFloor);
                 half3 sun = L.color * (L.shadowAttenuation * diffuse);
 
-                // Thin blades glow when the sun is behind them.
+                // --- AO: constant root darkening (its gradient flattens with the far flatten, tShade) x baked AO.
+                half occ = lerp(1.0h - _RootDarken, 1.0h, tShade) * lerp(0.6h, 1.0h, i.misc.x);
+
+                // --- translucency: thin blades glow when the sun is behind them, more toward the tip, less where
+                // occluded; warm-tinted (the light comes through chlorophyll). Fades with the far flatten (shine).
                 half shine = 1.0h - farFlat;   // sub-pixel blades far away: no glints
-                half trans = pow(saturate(dot(-V, (half3)L.direction)), 4.0h) * _Translucency * tShade * L.shadowAttenuation * shine;
+                half back = pow(saturate(dot(V, -Ld)), 4.0h);
+                half3 trans = back * _Translucency * (0.3h + 0.7h * tShade) * occ * half3(1.0h, 0.95h, 0.55h)
+                            * (L.shadowAttenuation * shine);
                 sun += L.color * trans;
 
-                half3 h = normalize((half3)L.direction + V);
-                float peak;
-                float specExp = MC_SpecAAExponent(32.0, specVar, peak);
-                half spec = (half)(pow(saturate((float)dot(n, h)), specExp) * peak) * _Specular * tShade * L.shadowAttenuation * shine;
+                // --- specular: GGX (URP's minimal-roughness D x V approximation) on the rounded normal, roughness from
+                // the gloss strip, widened by the specular AA (alpha^2 + normal variance).
+                float rough = lerp(0.6, 0.25, (float)gloss);
+                float a2 = MC_SpecAAAlpha2(rough * rough * rough * rough, specVar);
+                float3 H = normalize((float3)Ld + (float3)V);
+                float nh = saturate(dot(nS, H));
+                float lh = saturate(dot((float3)Ld, H));
+                float d = nh * nh * (a2 - 1.0) + 1.00001;
+                float ggx = a2 / ((d * d) * max(0.1, lh * lh) * (sqrt(a2) * 4.0 + 2.0));
+                half spec = (half)(ggx * GRASS_SPEC_F0 * saturate((float)ndl)) * _Specular * L.shadowAttenuation * shine;
 
-                // Baked terrain AO plus a root-to-tip gradient: the base of a
-                // clump is buried in its neighbours.
-                half occ = lerp(1.0h - _RootDarken, 1.0h, tShade) * lerp(0.6h, 1.0h, i.misc.x);
                 half3 ambient = SampleSH(n) * occ;
 
                 half3 rgb = albedo * (sun * lerp(0.75h, 1.0h, occ) + ambient) + L.color * spec;
@@ -350,18 +494,30 @@ Shader "MarchingCubes/Grass"
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
             #include "DepthNormalsOut.hlsl"
 
-            struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; };
+            // The same shading normal as the Forward pass (mirrored on the back face, blended to up far away).
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float4 faceNFar : TEXCOORD0;   // xyz rounded normal's face part, w far
+                float3 acrossN : TEXCOORD1;
+                float3 up : TEXCOORD2;
+            };
 
             Varyings DepthNormalsVert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             {
                 BladeVertex b = BuildBlade(vid, iid);
                 Varyings o;
                 precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
-                o.normalWS = b.normalWS;
+                o.faceNFar = float4(b.faceN, b.far);
+                o.acrossN = b.acrossN;
+                o.up = b.up;
                 return o;
             }
 
-            half4 DepthNormalsFrag(Varyings i) : SV_Target { return MC_DepthNormalsOut(i.normalWS); }
+            half4 DepthNormalsFrag(Varyings i, bool isFront : SV_IsFrontFace) : SV_Target
+            {
+                return MC_DepthNormalsOut(GrassShadingNormal(i.faceNFar.xyz, i.acrossN, i.up, i.faceNFar.w, isFront));
+            }
             ENDHLSL
         }
 
@@ -404,7 +560,9 @@ Shader "MarchingCubes/Grass"
 
         // Unlit albedo, for TerrainGrassColourSpaceTests only. The LightMode
         // tag is one no URP renderer draws, so it never runs in a frame; the
-        // test selects it by name and reads back BuildBlade's linear albedo.
+        // test selects it by name and reads back BuildBlade's linear albedo:
+        // biome decode + t^0.8 + tip yellow + tint, WITHOUT the Forward pass'
+        // texture terms (colour map, vein), so it checks the biome decode.
         Pass
         {
             Name "AlbedoDebug"

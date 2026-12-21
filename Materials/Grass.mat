@@ -22,14 +22,28 @@ Material:
   m_LockedProperties: 
   m_SavedProperties:
     serializedVersion: 3
-    m_TexEnvs: []
+    m_TexEnvs:
+    - _GrassColorTex:
+        m_Texture: {fileID: 2800000, guid: 6a6c5842ff60a03c27f2fd3fb9f55d51, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _GrassGlossTex:
+        m_Texture: {fileID: 2800000, guid: f735e334673c77fab74f6417b6819d0f, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _GrassVeinTex:
+        m_Texture: {fileID: 2800000, guid: a7637a08a0819eb21170f67e9843a8dc, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
     m_Ints: []
     m_Floats:
     - _Wrap: 0.45
     - _AmbientFloor: 0.12
     - _Translucency: 0.6
-    - _Specular: 0.18
+    - _Specular: 0.35
     - _RootDarken: 0.55
-    - _FarWiden: 1.6
+    - _FarFlatten: 0.8
+    - _TipYellow: 0.35
+    - _ColorTile: 25
     m_Colors: []
   m_BuildTextureStacks: []

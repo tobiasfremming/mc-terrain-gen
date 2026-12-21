@@ -32,10 +32,11 @@ MonoBehaviour:
   - 1
   - 0.3
   maxLevel: 1
-  fadeStart: 28
+  thinStart: 24
   fadeEnd: 70
-  lod0Distance: 10
-  lod1Distance: 26
+  highLodDistance: 14
+  morphRange: 4
+  shortBladeHeight: 0.3
   trampleRadius: 1.1
   slotCapacity: 20480
   maxSlots: 96

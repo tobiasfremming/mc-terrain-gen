@@ -78,12 +78,21 @@ void GrassBladeFrame(float3 tangent, float3 sideDir, float3 up, out float3 T, ou
 }
 
 // Rounded normal: the flat normal turned about the tangent by side x 0.4 rad (side -1 .. 1 across the blade), so
-// the light rolls across the width as if the blade were a shallow half-cylinder bulging toward N (the back face,
-// lit with -N, sees it concave; fine for a two-sided sliver).
-float3 GrassRoundedNormal(float3 N, float3 B, float side)
+// the light rolls across the width as if the blade were a shallow half-cylinder bulging toward N.
+// Split into its face part (N cos a) and its across part (B sin a) so a two-sided draw can mirror it: the back face's
+// normal is -face + across, the same bulge seen from behind (convex on both sides), not -(face + across) (concave).
+void GrassRoundedNormalParts(float3 N, float3 B, float side, out float3 faceNPart, out float3 acrossPart)
 {
     float a = side * GRASS_ROUND_NORMAL;
-    return N * cos(a) + B * sin(a);
+    faceNPart = N * cos(a);
+    acrossPart = B * sin(a);
+}
+
+float3 GrassRoundedNormal(float3 N, float3 B, float side)
+{
+    float3 f, c;
+    GrassRoundedNormalParts(N, B, side, f, c);
+    return f + c;
 }
 
 // Glancing-angle widen (replaces _ViewThicken): 1 face-on .. 1.8 edge-on, with a cubic falloff.
@@ -93,14 +102,19 @@ float GrassGlancingWiden(float3 V, float3 N)
     return 1.0 + GRASS_GLANCE_WIDEN * g * g * g;
 }
 
+#define GRASS_GLANCE_SIGN_BAND 0.1   // |dot(V, N)| over which the glancing widen's side fades through zero
+
 // The direction the glancing widen pushes along: across the blade as the camera sees it (perpendicular to the view
 // ray and the tangent), on the same side as B. Falls back to B when the camera looks along the blade.
-float3 GrassGlancingDir(float3 V, float3 T, float3 B)
+// dot(cross(V, T), B) = dot(V, N), so "the same side as B" flips where the blade turns exactly edge-on; on a curved
+// blade that happens part-way up, and a hard flip there crossed the strip over itself (a bow-tie pinch). The sign
+// is blended through zero over |dot(V, N)| < 0.1 instead, so the extra width fades out and back in continuously.
+float3 GrassGlancingDir(float3 V, float3 T, float3 B, float3 N)
 {
     float3 g = cross(V, T);
     float gl = length(g);
-    g = gl > 1e-4 ? g / gl : B;
-    return dot(g, B) < 0.0 ? -g : g;
+    float s = smoothstep(-GRASS_GLANCE_SIGN_BAND, GRASS_GLANCE_SIGN_BAND, dot(V, N)) * 2.0 - 1.0;
+    return gl > 1e-4 ? g * (s / gl) : B;
 }
 
 #endif

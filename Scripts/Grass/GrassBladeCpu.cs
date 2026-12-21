@@ -2,6 +2,7 @@ using UnityEngine;
 
 // CPU mirror of Shaders/Compute/GrassBlade.hlsl + GrassCommon.hlsl's GrassBezier (the Ghost of Tsushima blade curve),
 // for the tests and for Task 6's LOD morph checks. Same constants, same order of operations; keep the two in sync.
+// The LOD half (far thinning, morph, second blade) mirrors GrassCommon.hlsl and Grass.shader's BuildBladeAt.
 public static class GrassBladeCpu
 {
     public const float BendArch = 0.25f;
@@ -91,6 +92,93 @@ public static class GrassBladeCpu
     {
         float g = 1f - Mathf.Abs(Vector3.Dot(V, N));
         return 1f + GlanceWiden * g * g * g;
+    }
+
+    // ------------------------------------------------------------------ LOD (Task 6)
+    public const int HighSegments = GrassSystem.HighSegments, LowSegments = GrassSystem.LowSegments;
+    public const float SecondOffset = 0.06f;   // = GRASS_SECOND_OFFSET
+
+    // = HLSL smoothstep (not Mathf.SmoothStep, which interpolates between its first two arguments).
+    public static float SmoothStep(float a, float b, float x)
+    {
+        float t = Mathf.Clamp01((x - a) / (b - a));
+        return t * t * (3f - 2f * t);
+    }
+
+    // = GrassFarWiden: max(pixel widen, 1 / kept fraction), the kept fraction falling 1 -> 0.25 over thinStart..fadeEnd.
+    public static float FarWiden(float d, float thinStart, float fadeEnd, float pixelWiden)
+    {
+        float keep = Mathf.Lerp(1f, 0.25f, SmoothStep(thinStart, fadeEnd, d));
+        return Mathf.Max(pixelWiden, Mathf.Min(1f / keep, 4f));
+    }
+
+    // = CSCull's keep test.
+    public static bool Kept(float keepHash01, float widen) => keepHash01 * widen < 1f;
+
+    // = GrassFarShrink
+    public static float FarShrink(float keepHash01, float widen) =>
+        Mathf.Clamp01((1f - keepHash01 * widen) / Mathf.Max(0.1f * (widen - 1f), 1e-6f));
+
+    // = GrassEdgeFade: survivors shrink to zero over the last 10% of thinStart..fadeEnd (the keep test is unchanged).
+    public static float EdgeFade(float d, float thinStart, float fadeEnd) =>
+        1f - SmoothStep(fadeEnd - 0.1f * (fadeEnd - thinStart), fadeEnd, d);
+
+    // = GrassLodMorph
+    public static float LodMorph(float d, float highLodDistance, float morphRange) =>
+        Mathf.Clamp01((d - (highLodDistance - morphRange)) / Mathf.Max(morphRange, 1e-4f));
+
+    // = GrassSecondBlade on the two words it changes: own facing (low 16 bits of hash') and own 16-bit hash (high 16).
+    public static void SecondBlade(uint facingTilt, uint seed, out uint facingTilt2, out uint seed2)
+    {
+        uint h = GrassClumpCpu.Hash(seed);
+        facingTilt2 = (facingTilt & 0xFFFF0000u) | (h & 0xFFFFu);
+        seed2 = (seed & 0xFFFF0000u) | (h >> 16);
+    }
+
+    // = GrassBladeFrame
+    public static void Frame(Vector3 tangent, Vector3 sideDir, Vector3 up, out Vector3 T, out Vector3 B, out Vector3 N)
+    {
+        T = (tangent + up * 1e-6f).normalized;
+        B = sideDir - T * Vector3.Dot(sideDir, T);
+        float bl = B.magnitude;
+        B = bl > 1e-5f ? B / bl : Vector3.Cross(T, Mathf.Abs(T.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+        N = Vector3.Cross(T, B);
+    }
+
+    // = Grass.shader's GrassBladePoint without the glancing extra (it needs a camera; it is a function of the same
+    // point, so it changes nothing about which points the morph lands on): curve at t with the per-vertex bob, widened
+    // by side x halfWidth x taper along the binormal.
+    public static Vector3 Point(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, float t, float side)
+    {
+        float bob = Bob(time, hash01, t, windMag);
+        ControlPoints(b, windVec, bob, out var p0, out var p1, out var p2, out var p3);
+        Bezier(p0, p1, p2, p3, t, out var pos, out var tangent);
+        Frame(tangent, b.sideDir, b.up, out _, out var B, out _);
+        float taper = 1f - t * (0.4f + 0.6f * t);
+        return pos + B * (side * (halfWidth * taper));
+    }
+
+    // The low (3-segment) blade's straight edge at t: what the rasteriser draws between its rows. side is the edge;
+    // the low tip row has one vertex (side 0).
+    public static Vector3 LowPolyline(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, float t, float side)
+    {
+        float lt = t * LowSegments;
+        float k = Mathf.Min(Mathf.Floor(lt), LowSegments - 1f);
+        float f = lt - k;
+        float k1 = k + 1f;
+        float side1 = k1 >= LowSegments ? 0f : side;
+        var a = Point(b, windVec, windMag, hash01, time, halfWidth, k / LowSegments, side);
+        var c = Point(b, windVec, windMag, hash01, time, halfWidth, k1 / LowSegments, side1);
+        return Vector3.LerpUnclamped(a, c, f);
+    }
+
+    // = the high draw's vertex: row 0..HighSegments (HighSegments = the tip, side 0), morphed by 'morph' (LodMorph).
+    public static Vector3 HighVertex(in Params b, Vector3 windVec, float windMag, float hash01, float time, float halfWidth, int row, float side, float morph)
+    {
+        float t = row / (float)HighSegments;
+        var own = Point(b, windVec, windMag, hash01, time, halfWidth, t, side);
+        if (morph <= 0f) return own;
+        return Vector3.LerpUnclamped(own, LowPolyline(b, windVec, windMag, hash01, time, halfWidth, t, side), morph);
     }
 
     // = GrassRoundedNormal

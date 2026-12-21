@@ -7,7 +7,13 @@ Textures (Assets/TerrainGen/Textures/Grass/, imported linear, wrap repeat; the .
   GrassMap.png  256^2 RGBA, tileable. R = height scale (0..1 -> 0.6..1.4 in CSScatter), G = dryness (tips toward
                 yellow), B = reserved type mask (0 for now), A = 1. Low-frequency periodic fBm; R and G use
                 independent lattices so they are decorrelated.
-Task 7 adds the vein / gloss strips here.
+  GrassColor.png 512^2 RGBA, tileable, imported sRGB, wrap repeat. Colour + alternate colours as a multiplier around
+                sRGB grey 0.5 (Grass.shader: x unity's colour-space double, so grey 0.5 = x1): low-saturation value noise
+                plus warm (yellow-olive) and cool (blue-green) alternate-colour patches on independent lattices.
+  GrassVein.png 256x1, linear, clamp. Across the blade's width (u 0 edge .. 0.5 centre .. 1 edge): a bright centre
+                vein, darker edges, faint parallel veins. Grass.shader divides by its mean (the 1x1 mip).
+  GrassGloss.png 256x1, linear, clamp. Gloss across the width: high near the centre, lower at the edges; Grass.shader
+                maps it to roughness lerp(0.6, 0.25, gloss).
 """
 import math, os, struct, sys, zlib
 
@@ -79,6 +85,55 @@ def grass_map(n=256):
     return rows, r, g
 
 
+def grass_color(n=512):
+    """Multiplier around sRGB 0.5: value +-0.09, warm/cool alternate colours of low saturation."""
+    val = normalise([periodic_fbm(31, x / n, y / n, base_period=4, octaves=4) for y in range(n) for x in range(n)])
+    alt = normalise([periodic_fbm(53, x / n, y / n, base_period=3, octaves=3) for y in range(n) for x in range(n)])
+    warm = (0.055, 0.025, -0.075)   # toward yellow-olive
+    cool = (-0.045, 0.005, 0.035)   # toward blue-green
+    rows = []
+    for y in range(n):
+        row = bytearray()
+        for x in range(n):
+            k = y * n + x
+            v = 0.5 + 0.18 * (val[k] - 0.5)
+            a = (alt[k] - 0.5) * 2.0            # -1 cool .. 1 warm
+            w, c = max(a, 0.0), max(-a, 0.0)
+            px = [v + warm[i] * w + cool[i] * c for i in range(3)]
+            row += bytes(tuple(int(min(max(p, 0.0), 1.0) * 255 + 0.5) for p in px) + (255,))
+        rows.append(bytes(row))
+    return rows, val
+
+
+def strip(values):
+    row = bytearray()
+    for v in values:
+        b = int(min(max(v, 0.0), 1.0) * 255 + 0.5)
+        row += bytes((b, b, b, 255))
+    return [bytes(row)]
+
+
+def vein_values(n=256):
+    out = []
+    for i in range(n):
+        u = (i + 0.5) / n
+        d = abs(u - 0.5) * 2.0                                  # 0 centre .. 1 edge
+        v = 0.80 + 0.20 * math.exp(-(d / 0.07) ** 2)            # centre vein
+        v *= 1.0 - 0.28 * (min(max((d - 0.55) / 0.45, 0.0), 1.0) ** 2)   # darker edges
+        v += 0.035 * math.exp(-(((d * 4.0) % 1.0 - 0.5) / 0.12) ** 2) * (1.0 - d)   # faint parallel veins
+        out.append(min(v, 1.0))
+    return out
+
+
+def gloss_values(n=256):
+    out = []
+    for i in range(n):
+        u = (i + 0.5) / n
+        d = abs(u - 0.5) * 2.0
+        out.append(0.25 + 0.70 * math.exp(-(d / 0.35) ** 2))   # 0.95 centre .. ~0.25 edge
+    return out
+
+
 def correlation(a, b):
     ma, mb = sum(a) / len(a), sum(b) / len(b)
     cov = sum((x - ma) * (y - mb) for x, y in zip(a, b))
@@ -96,6 +151,25 @@ def main():
     seam = max(abs(r[y * n] - r[y * n + n - 1]) for y in range(n))
     inner = max(abs(r[y * n + x] - r[y * n + x + 1]) for y in range(n) for x in range(n - 1))
     print('wrote %s  R/G correlation %.3f  seam step %.4f  max interior step %.4f' % (path, correlation(r, g), seam, inner))
+
+    m = 512
+    crow, val = grass_color(m)
+    path = os.path.join(OUT, 'GrassColor.png')
+    write_png(path, m, m, crow)
+    seam = max(abs(val[y * m] - val[y * m + m - 1]) for y in range(m))
+    inner = max(abs(val[y * m + x] - val[y * m + x + 1]) for y in range(m) for x in range(m - 1))
+    mean = [sum(r[i] for r in crow for i in range(c, len(r), 4)) / (m * m * 255.0) for c in range(3)]
+    print('wrote %s  mean sRGB (%.3f, %.3f, %.3f)  seam step %.4f  max interior step %.4f' % ((path,) + tuple(mean) + (seam, inner)))
+
+    vein = vein_values()
+    path = os.path.join(OUT, 'GrassVein.png')
+    write_png(path, len(vein), 1, strip(vein))
+    print('wrote %s  centre %.3f  edge %.3f  mean %.3f' % (path, vein[128], vein[0], sum(vein) / len(vein)))
+
+    gloss = gloss_values()
+    path = os.path.join(OUT, 'GrassGloss.png')
+    write_png(path, len(gloss), 1, strip(gloss))
+    print('wrote %s  centre %.3f  edge %.3f' % (path, gloss[128], gloss[0]))
 
 
 if __name__ == '__main__':

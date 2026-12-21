@@ -10,8 +10,8 @@
 //              terrain shader use -- see BIOME_SHADING.md), and appends them
 //              to this chunk's slot in the shared blade pool.
 //   CSCull     runs every frame over the slots whose chunk bounds passed the
-//              CPU frustum test: distance fade (stochastic, per blade, so the
-//              density thins out instead of popping), frustum test, LOD bin,
+//              CPU frustum test: far thinning (3 of 4 blades, stochastic per
+//              blade, merged with the pixel floor), frustum test, LOD bin,
 //              and writes the surviving blade indices into the visible list
 //              while bumping the instance count of that LOD's indirect draw.
 //   Grass.shader then builds each blade in the vertex shader from a 32-byte
@@ -282,10 +282,10 @@ RWStructuredBuffer<uint> _Counters;      // GRASS_LOD_COUNT x IndirectDrawIndexe
 uint _LodCapacity;
 float4 _FrustumPlanes[6];
 float4 _CamPos;
-float _FadeStart;
-float _FadeEnd;
-float _Lod0Dist;
-float _Lod1Dist;
+float _ThinStart;        // far thinning starts (m)
+float _FadeEnd;          // no blades beyond (m)
+float _HighLodDist;      // bin 0 (7 segments) nearer than this, bin 1 (3 segments) beyond
+float _ShortBladeHeight; // bin-0 blades shorter than this (m) draw as two 3-segment blades in bin 1
 float _BoundsRadius;   // blade height: sphere radius for the frustum test
 float4 _PixelFloor;     // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
 
@@ -312,25 +312,29 @@ void CSCull(uint3 id : SV_DispatchThreadID)
     Blade b = _Blades[gi];
 
     float d = distance(b.pos, _CamPos.xyz);
-    // Stochastic distance fade: each blade has a fixed random threshold, so
-    // for a still camera the same blades stay and the field thins smoothly.
-    float fade = smoothstep(_FadeStart, _FadeEnd, d);
-    if (fade >= 1.0) return;
-    if (fade > 0.0 && GrassHash01(GrassBladeHash(b)) < fade) return;
-    // Pixel floor (Grass.shader): a blade narrower than _PixelFloor.y pixels is widened by f there, so only 1 / f
-    // of them are kept here (an independent per-blade threshold): fewer, wider blades, the same covered area.
+    if (d >= _FadeEnd) return;
+    // Far density (GoT 3-of-4 thinning merged with the pixel floor, GrassCommon.hlsl): one fixed random threshold
+    // per blade, so for a still camera the same blades stay; Grass.shader widens the survivors by the same factor
+    // (same hash, same distance from the same eye) and shrinks the ones near their threshold, so nothing pops.
     float fpix = MC_PixelWidenFactor(_PixelFloor.w, d, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
-    if (fpix > 1.0 && GrassHash01(GrassBladeHash(b) ^ 0x2C1B3C6Du) * fpix >= 1.0) return;
+    float widen = GrassFarWiden(d, _ThinStart, _FadeEnd, fpix);
+    if (GrassKeepHash01(b) * widen >= 1.0) return;
 
     [unroll]
     for (int i = 0; i < 6; i++)
         if (dot(_FrustumPlanes[i].xyz, b.pos) + _FrustumPlanes[i].w < -_BoundsRadius) return;
 
-    uint lod = d < _Lod0Dist ? 0u : (d < _Lod1Dist ? 1u : 2u);
+    uint lod = d < _HighLodDist ? 0u : 1u;
+    // Short blades in the high LOD: two 3-segment blades (7 vertices each, the second re-hashed and offset; it
+    // shrinks away over the morph band) instead of one 7-segment blade. A single 15-vertex strip cannot hold two
+    // separate strips, so both go to bin 1 as two instances; the first is exactly its low-LOD self, so it never pops.
+    bool twin = lod == 0u && GrassBladeHeight(b) < _ShortBladeHeight;
+    if (twin) lod = 1u;
     uint idx;
-    InterlockedAdd(_Counters[lod * 5u + 1u], 1u, idx);
+    InterlockedAdd(_Counters[lod * 5u + 1u], twin ? 2u : 1u, idx);
     if (idx >= _LodCapacity) return;
     _VisibleBlades[lod * _LodCapacity + idx] = gi;
+    if (twin && idx + 1u < _LodCapacity) _VisibleBlades[lod * _LodCapacity + idx + 1u] = gi | GRASS_SECOND_BLADE;
 }
 
 // The counters can overshoot the visible list when it is full; clamp so the
