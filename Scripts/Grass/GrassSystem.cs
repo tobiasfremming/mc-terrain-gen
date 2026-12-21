@@ -14,7 +14,8 @@ using UnityEngine.Rendering;
 // per frame:
 //   CPU: frustum + distance test on ~100 slot bounds -> _visibleSlots
 //   GPU: CSCull over those slots' blades -> _visibleBlades (2 LOD regions)
-//        + instance counts in _args
+//        + instance counts in _args; blades behind last frame's Hi-Z pyramid
+//        (GrassHiZFeature, per camera) are skipped before LOD binning
 //   2 x RenderPrimitivesIndexedIndirect, one per LOD: 7 segments / 15 vertices (morphing toward the low shape over
 //   morphRange) and 3 segments / 7 vertices (also the short blades near the camera, two instances each)
 //
@@ -46,6 +47,9 @@ public sealed class GrassSystem : System.IDisposable
     public const int LodCount = 2;
     public const int HighSegments = 7, LowSegments = 3;
     static readonly int[] kLodSegments = { HighSegments, LowSegments };
+    // _counters / _args: LodCount x IndirectDrawIndexedArgs (5 uints) + the occluded-blade count (= GRASS_OCCLUDED_INDEX).
+    public const int OccludedIndex = LodCount * 5;
+    const int kCounterWords = LodCount * 5 + 1;
 
     // Which biomes grow grass, how densely, and in what colours. Slot i is
     // BiomeWorld.biomes[i]; the compute shader weights the slots with the
@@ -124,6 +128,12 @@ public sealed class GrassSystem : System.IDisposable
     public int DispatchedSlots { get; private set; }
     public int CulledThreads { get; private set; }
     public long PoolBytes => (long)_maxSlots * _capacity * BladeStride;
+    // Blades that passed thinning and the frustum but were behind last frame's Hi-Z (async readback, a few frames late).
+    public int OccludedCount { get; private set; }
+    // True when the last Render tested against a Hi-Z pyramid (settings and occlusionEnabled on, and the camera has one).
+    public bool HiZActive { get; private set; }
+    // Per-instance switch on top of GrassSettings.occlusionCulling (GrassLab's H key; never writes the asset).
+    public bool occlusionEnabled = true;
     int _readbackCooldown;
 
     static readonly int
@@ -148,7 +158,10 @@ public sealed class GrassSystem : System.IDisposable
         kBladeSize = Shader.PropertyToID("_BladeSize"), kGrassLean = Shader.PropertyToID("_GrassLean"),
         kFadeParams = Shader.PropertyToID("_FadeParams"), kPixelFloor = Shader.PropertyToID("_PixelFloor"),
         kGrassBladeParams = Shader.PropertyToID("_GrassBladeParams"), kGrassClumpParams = Shader.PropertyToID("_GrassClumpParams"),
-        kGrassMapParams = Shader.PropertyToID("_GrassMapParams"), kGrassMap = Shader.PropertyToID("_GrassMap");
+        kGrassMapParams = Shader.PropertyToID("_GrassMapParams"), kGrassMap = Shader.PropertyToID("_GrassMap"),
+        kGrassHiZ = Shader.PropertyToID("_GrassHiZ"), kGrassHiZViewProj = Shader.PropertyToID("_GrassHiZViewProj"),
+        kGrassHiZSize = Shader.PropertyToID("_GrassHiZSize"), kGrassHiZMips = Shader.PropertyToID("_GrassHiZMips"),
+        kGrassHiZParams = Shader.PropertyToID("_GrassHiZParams"), kGrassHiZCamFwd = Shader.PropertyToID("_GrassHiZCamFwd");
 
     // 1x1 linear fallback (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5).
     static Texture2D s_neutralGrassMap;
@@ -164,7 +177,7 @@ public sealed class GrassSystem : System.IDisposable
         return t;
     }
 
-    static Texture2D NeutralGrassMap => s_neutralGrassMap != null ? s_neutralGrassMap
+    public static Texture2D NeutralGrassMap => s_neutralGrassMap != null ? s_neutralGrassMap
         : (s_neutralGrassMap = Solid1x1("GrassMapNeutral", new Color(0.5f, 0.5f, 0f, 1f)));
 
     // The tallest blade the scatter can write: base x clump x grass map (1.4) x jitter.
@@ -207,13 +220,14 @@ public sealed class GrassSystem : System.IDisposable
         // D3D11 refuses raw/structured compute views on an indirect-args
         // buffer, so the kernels write a plain structured mirror and Render
         // copies it across (40 bytes) once the cull has run.
-        _counters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, LodCount * 5, 4);
-        _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, LodCount * 5, 4);
+        // One extra word past the draw args holds the occluded count; both buffers keep the same size for CopyBuffer.
+        _counters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, kCounterWords, 4);
+        _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, kCounterWords, 4);
 
         // One index buffer holding the strip pattern for every LOD; the args
         // point each draw at its own range.
         var idx = new List<ushort>();
-        var args = new uint[LodCount * 5];
+        var args = new uint[kCounterWords];
         for (int l = 0; l < LodCount; l++)
         {
             int segs = kLodSegments[l];
@@ -421,6 +435,7 @@ public sealed class GrassSystem : System.IDisposable
             _cs.SetFloat(kShortBladeHeight, _settings.shortBladeHeight);
             _cs.SetFloat(kBoundsRadius, pad);
             _cs.SetVector(kPixelFloor, pixelFloor);
+            BindHiZ(cam);
             _cs.Dispatch(_kCull, (n * _capacity + 63) / 64, 1, 1);
 
             _cs.SetBuffer(_kFinalize, kCounters, _counters);
@@ -429,7 +444,7 @@ public sealed class GrassSystem : System.IDisposable
             Graphics.CopyBuffer(_counters, _args);
         }
 
-        if (n == 0) { for (int l = 0; l < LodCount; l++) VisibleCounts[l] = 0; return; }
+        if (n == 0) { for (int l = 0; l < LodCount; l++) VisibleCounts[l] = 0; OccludedCount = 0; return; }
 
         var rp = new RenderParams(_material)
         {
@@ -465,6 +480,27 @@ public sealed class GrassSystem : System.IDisposable
         PumpStats();
     }
 
+    // Last frame's pyramid for this camera (GrassHiZFeature), or _GrassHiZSize = 0 so CSCull skips occlusion. The
+    // kernel always needs a texture bound, so the off case binds a 1x1 stand-in.
+    void BindHiZ(Camera cam)
+    {
+        GrassHiZFeature.Pyramid p = null;
+        bool on = _settings.occlusionCulling && occlusionEnabled && GrassHiZFeature.TryGet(cam, out p);
+        HiZActive = on;
+        if (!on)
+        {
+            _cs.SetTexture(_kCull, kGrassHiZ, Texture2D.whiteTexture);
+            _cs.SetVector(kGrassHiZSize, Vector4.zero);
+            return;
+        }
+        _cs.SetTexture(_kCull, kGrassHiZ, p.atlas);
+        _cs.SetMatrix(kGrassHiZViewProj, p.viewProj);
+        _cs.SetVector(kGrassHiZSize, new Vector4(p.depthWidth * 0.5f, p.depthHeight * 0.5f, p.mipCount, 0f));
+        _cs.SetVectorArray(kGrassHiZMips, p.mips);
+        _cs.SetVector(kGrassHiZParams, new Vector4(p.reversedZ ? 1f : 0f, Mathf.Max(0f, _settings.occlusionDepthMargin), p.flipY ? 1f : 0f, _settings.bladeWidth));
+        _cs.SetVector(kGrassHiZCamFwd, p.camForward);
+    }
+
     void PumpStats()
     {
         if (--_readbackCooldown > 0) return;
@@ -474,6 +510,7 @@ public sealed class GrassSystem : System.IDisposable
             if (req.hasError || _counters == null || !_counters.IsValid()) return;
             var data = req.GetData<uint>();
             for (int l = 0; l < LodCount && l * 5 + 1 < data.Length; l++) VisibleCounts[l] = (int)data[l * 5 + 1];
+            if (OccludedIndex < data.Length) OccludedCount = (int)data[OccludedIndex];
         });
     }
 

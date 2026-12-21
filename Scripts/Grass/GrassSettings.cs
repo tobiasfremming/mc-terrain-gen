@@ -65,6 +65,12 @@ public class GrassSettings : ScriptableObject
     [Tooltip("The most a blade widens for minBladePixels (beyond that distance blades thin below it again).")]
     [Range(1f, 8f)] public float maxPixelWiden = 4f;
 
+    [Header("Occlusion")]
+    [Tooltip("Hi-Z occlusion in CSCull (Ghost of Tsushima): blades wholly behind last frame's depth are skipped before LOD binning. Needs GrassHiZFeature on the camera's URP renderer (PC_Renderer); without it, or on the first frame, nothing is occlusion-culled.")]
+    public bool occlusionCulling = true;
+    [Tooltip("Metres. A blade's nearest point must be this far behind the occluder's farthest depth to be culled. Covers last frame's depth holding grass that sways (grass occluding grass) and other small motion.")]
+    public float occlusionDepthMargin = 1f;
+
     [Header("Interaction")]
     [Tooltip("Blades within this radius of the viewer bend away from it (the WindField's trample radius). 0 = off.")]
     public float trampleRadius = 1.1f;
@@ -84,6 +90,8 @@ public class GrassSettings : ScriptableObject
     public ComputeShader compute;
     public bool castShadows = false;
     public bool receiveShadows = true;
+    [Tooltip("GrassLab's ground when its own groundMaterial is empty: soil near, the grass colour painted in far away (GrassLabGround.shader). TODO(sandterrain): the real terrain shader gets GrassFarColor later.")]
+    public Material groundMaterial;
 
     // Bumped by every inspector edit (OnValidate). Height, width, facing and tilt are baked into the blades when they
     // are scattered, so owners that keep blades (GrassLab) rescatter when this changes. Not saved.

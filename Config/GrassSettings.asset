@@ -46,3 +46,4 @@ MonoBehaviour:
   compute: {fileID: 7200000, guid: e0f06f91da464ac1afc861d2b94e8337, type: 3}
   castShadows: 0
   receiveShadows: 1
+  groundMaterial: {fileID: 2100000, guid: 3e9a5c71d0b84a2f9c6d18e7b4a05f32, type: 2}

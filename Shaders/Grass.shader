@@ -77,6 +77,9 @@ Shader "MarchingCubes/Grass"
         float4 _GrassGlossTex_ST;
         CBUFFER_END
 
+        // GrassBladeAlbedo, the colour map and the far colour, shared with GrassLabGround.shader
+        #include "Compute/GrassFarColor.hlsl"
+
         // Per-draw / per-frame, from GrassSystem's property blocks.
         StructuredBuffer<Blade> _Blades;
         StructuredBuffer<uint> _VisibleBlades;
@@ -104,15 +107,6 @@ Shader "MarchingCubes/Grass"
             half3 meanAlbedo;  // the blade's colour without root/tip and tint contrast (far flatten)
             half far;          // the far thinning, 0 near .. 1 at the fade end
         };
-
-        // The blade's albedo at t before the texture terms: biome base -> tip by t^0.8, then toward a dry yellow by
-        // _TipYellow x t^2. The far-flatten mean is this at t = 0.6 (Task 8's GrassFarColor should use the same).
-        half3 GrassBladeAlbedo(half3 base, half3 tipC, half t)
-        {
-            half3 c = lerp(base, tipC, (half)pow(max((float)t, 0.0), 0.8));
-            half3 dry = (half3)MC_SrgbToLinear(float3(0.86, 0.78, 0.38));
-            return lerp(c, dry, _TipYellow * t * t);
-        }
 
         // The shading normal (Forward lighting and DepthNormals): the rounded normal of the face the camera sees,
         // mirrored on the back face (the blade bulges toward the viewer on both sides), blended to the terrain up by
@@ -272,7 +266,7 @@ Shader "MarchingCubes/Grass"
             o.albedo = GrassBladeAlbedo(base, tipC, (half)t) * tint;
             o.t = (half)t;
             o.ao = (half)ao;
-            o.meanAlbedo = GrassBladeAlbedo(base, tipC, 0.6h);
+            o.meanAlbedo = GrassFarMeanAlbedo(base, tipC);
             o.far = (half)smoothstep(_FadeParams.x, _FadeParams.y, eyeDist);
             return o;
         }
@@ -294,17 +288,9 @@ Shader "MarchingCubes/Grass"
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 
-            TEXTURE2D(_GrassColorTex); SAMPLER(sampler_GrassColorTex);
             TEXTURE2D(_GrassVeinTex);  SAMPLER(sampler_GrassVeinTex);
             TEXTURE2D(_GrassGlossTex); SAMPLER(sampler_GrassGlossTex);
 
-            // The colour map is a detail-style multiplier authored around sRGB grey 0.5 ("x 2" in sRGB): imported
-            // sRGB, so in a Linear project grey 0.5 samples as 0.214 and the double is Unity's unity_ColorSpaceDouble.
-        #ifdef UNITY_COLORSPACE_GAMMA
-            #define GRASS_COLOR_DOUBLE 2.0
-        #else
-            #define GRASS_COLOR_DOUBLE 4.59479380
-        #endif
             #define GRASS_SPEC_F0 0.04   // dielectric reflectance at normal incidence
 
             struct Varyings
@@ -318,13 +304,6 @@ Shader "MarchingCubes/Grass"
                 half3 misc : TEXCOORD4;       // x ao, y fog, z far flatten (0..1)
                 half3 meanAlbedo : TEXCOORD5; // the far-flatten colour before the texture terms
             };
-
-            // What the far flatten converges to: the blade's mean colour x the world colour map (no vein: its mean
-            // is 1). Task 8 swaps this for GrassFarColor so the blades and the lab ground meet on the same colour.
-            half3 GrassFarFlattenTarget(float3 posWS, half3 meanAlbedo, half3 colourMul)
-            {
-                return meanAlbedo * colourMul;
-            }
 
             Varyings Vert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             {
@@ -354,13 +333,12 @@ Shader "MarchingCubes/Grass"
 
                 // --- albedo: the blade colour x the world colour map x the vein strip (mean-normalised; it flattens
                 // to 1 far away), then toward the far-flatten target.
-                half3 colourMul = (half3)SAMPLE_TEXTURE2D(_GrassColorTex, sampler_GrassColorTex, posWS.xz / _ColorTile).rgb
-                                * (half)GRASS_COLOR_DOUBLE;
+                half3 colourMul = GrassFarColourMul(posWS);
                 half vein = SAMPLE_TEXTURE2D(_GrassVeinTex, sampler_GrassVeinTex, float2(u, 0.5)).r;
                 half veinMean = SAMPLE_TEXTURE2D_LOD(_GrassVeinTex, sampler_GrassVeinTex, float2(0.5, 0.5), 8.0).r;   // 1x1 mip
                 vein = lerp(vein / max(veinMean, 0.05h), 1.0h, farFlat);
                 half gloss = SAMPLE_TEXTURE2D(_GrassGlossTex, sampler_GrassGlossTex, float2(u, 0.5)).r;
-                half3 albedo = lerp(i.color.rgb * colourMul * vein, GrassFarFlattenTarget(posWS, i.meanAlbedo, colourMul), farFlat);
+                half3 albedo = lerp(i.color.rgb * colourMul * vein, GrassFarFlattenTarget(posWS, i.meanAlbedo), farFlat);
 
                 float4 shadowCoord = TransformWorldToShadowCoord(posWS);
             #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)

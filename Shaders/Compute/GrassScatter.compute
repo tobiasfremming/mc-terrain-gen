@@ -11,7 +11,8 @@
 //              to this chunk's slot in the shared blade pool.
 //   CSCull     runs every frame over the slots whose chunk bounds passed the
 //              CPU frustum test: far thinning (3 of 4 blades, stochastic per
-//              blade, merged with the pixel floor), frustum test, LOD bin,
+//              blade, merged with the pixel floor), frustum test, Hi-Z
+//              occlusion against last frame's depth (GrassHiZFeature), LOD bin,
 //              and writes the surviving blade indices into the visible list
 //              while bumping the instance count of that LOD's indirect draw.
 //   Grass.shader then builds each blade in the vertex shader from a 32-byte
@@ -76,7 +77,6 @@ float4 _GrassMapParams;    // x 1 / metres per map repeat
 Texture2D<float4> _GrassMap;   // linear, wrap repeat: R height scale, G dryness, B reserved type mask
 SamplerState sampler_GrassMap;
 
-static const float3 kGrassDryTip = float3(0.86, 0.78, 0.38);   // sRGB, like the biome colours
 
 #define VERT_STRIDE 40u
 #define MAX_PER_TRI 96u
@@ -261,7 +261,7 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
         float bend = saturate(cl.bend + (GrassHash01(s ^ 0x1F83D9ABu) - 0.5) * 0.3);
         float sideCurve = GrassHash01(s ^ 0x5BE0CD19u) * 2.0 - 1.0;
 
-        float3 tipCol = lerp(baseTip, kGrassDryTip, saturate(map.g * cl.colourVar * 0.6));
+        float3 tipCol = GrassDryTipSrgb(baseTip, map.g, cl.colourVar);
 
         Blade b;
         b.pos = pos;
@@ -289,12 +289,75 @@ float _ShortBladeHeight; // bin-0 blades shorter than this (m) draw as two 3-seg
 float _BoundsRadius;   // blade height: sphere radius for the frustum test
 float4 _PixelFloor;     // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
 
+// Hi-Z occlusion (grass-ghost Task 9): LAST frame's farthest-depth mip atlas (GrassHiZ.compute) and the
+// view-projection it was built with, so each blade is reprojected into the frame the depth came from. Mirrored line
+// for line in GrassHiZCpu.IsOccluded. _GrassHiZSize.x == 0: no pyramid (first frame, feature missing, turned off).
+#define GRASS_HIZ_MAX_MIPS 16
+#define GRASS_HIZ_RADIUS_PER_HEIGHT 1.25   // = GrassHiZCpu.RadiusPerHeight
+Texture2D<float> _GrassHiZ;
+float4x4 _GrassHiZViewProj;               // GPU projection (not render-into-texture flipped) x view, last frame
+float4 _GrassHiZSize;                     // xy depth size x 0.5 (level-0 texels per uv), z mip count, w unused
+float4 _GrassHiZMips[GRASS_HIZ_MAX_MIPS]; // xy atlas offset, zw size
+float4 _GrassHiZParams;                   // x reversed-Z, y depth margin (m), z flip y, w blade width (settings mean)
+float4 _GrassHiZCamFwd;                   // xyz last frame's camera forward
+#define GRASS_OCCLUDED_INDEX (GRASS_LOD_COUNT * 5u)   // _Counters slot of the occluded count (= GrassSystem.OccludedIndex)
+
+float GrassHiZFarther(float a, float b, bool rev) { return rev ? min(a, b) : max(a, b); }
+
+// Conservative: false whenever any part of the sphere is off-screen, behind the camera or through the near plane, or
+// the footprint needs more than 2x2 texels; true only when its nearest point (pulled a further margin toward the
+// camera) is behind the farthest depth of every texel under its screen rect.
+bool GrassHiZOccluded(float3 c, float r)
+{
+    if (_GrassHiZSize.x <= 0.0) return false;
+    bool rev = _GrassHiZParams.x > 0.5;
+    float2 mn = 1e30, mx = -1e30;
+    float nearD = rev ? 0.0 : 1.0;
+    [unroll] for (uint k = 0u; k < 9u; k++)
+    {
+        float3 q = k < 8u
+            ? c + r * float3((k & 1u) != 0u ? 1.0 : -1.0, (k & 2u) != 0u ? 1.0 : -1.0, (k & 4u) != 0u ? 1.0 : -1.0)
+            : c - _GrassHiZCamFwd.xyz * (r + _GrassHiZParams.y);
+        float4 h = mul(_GrassHiZViewProj, float4(q, 1.0));
+        if (h.w <= 1e-4) return false;
+        float nz = h.z / h.w;
+        nearD = rev ? max(nearD, nz) : min(nearD, nz);
+        if (k < 8u)   // the margin point only moves the depth, not the rect
+        {
+            float2 nxy = h.xy / h.w;
+            if (_GrassHiZParams.z > 0.5) nxy.y = -nxy.y;
+            mn = min(mn, nxy);
+            mx = max(mx, nxy);
+        }
+    }
+    if (rev ? nearD >= 1.0 : nearD <= 0.0) return false;          // through the near plane
+    if (any(mn < -1.0) || any(mx > 1.0)) return false;            // partly off-screen
+
+    float4 m0 = _GrassHiZMips[0];
+    float2 t0 = max((mn * 0.5 + 0.5) * _GrassHiZSize.xy - 0.5, 0.0);
+    float2 t1 = min((mx * 0.5 + 0.5) * _GrassHiZSize.xy + 0.5, m0.zw - 0.001);
+    float ext = max(t1.x - t0.x, t1.y - t0.y);
+    uint lvl = (uint)ceil(log2(max(ext, 1.0)));
+    lvl = min(lvl, (uint)_GrassHiZSize.z - 1u);
+    float4 m = _GrassHiZMips[lvl];
+    float sc = 1.0 / (float)(1u << lvl);
+    int2 hi = (int2)m.zw - 1;
+    int2 a = clamp((int2)floor(t0 * sc), 0, hi);
+    int2 b = clamp((int2)floor(t1 * sc), 0, hi);
+    if (b.x - a.x > 1 || b.y - a.y > 1) return false;
+    int2 o = (int2)m.xy;
+    float d = GrassHiZFarther(GrassHiZFarther(_GrassHiZ.Load(int3(o + int2(a.x, a.y), 0)), _GrassHiZ.Load(int3(o + int2(b.x, a.y), 0)), rev),
+                              GrassHiZFarther(_GrassHiZ.Load(int3(o + int2(a.x, b.y), 0)), _GrassHiZ.Load(int3(o + int2(b.x, b.y), 0)), rev), rev);
+    return rev ? nearD < d : nearD > d;
+}
+
 [numthreads(1, 1, 1)]
 void CSClearArgs(uint3 id : SV_DispatchThreadID)
 {
     [unroll]
     for (uint l = 0; l < GRASS_LOD_COUNT; l++)
         _Counters[l * 5u + 1u] = 0u;
+    _Counters[GRASS_OCCLUDED_INDEX] = 0u;
 }
 
 [numthreads(64, 1, 1)]
@@ -323,6 +386,20 @@ void CSCull(uint3 id : SV_DispatchThreadID)
     [unroll]
     for (int i = 0; i < 6; i++)
         if (dot(_FrustumPlanes[i].xyz, b.pos) + _FrustumPlanes[i].w < -_BoundsRadius) return;
+
+    // Hi-Z occlusion before LOD binning (Ghost of Tsushima). Bounds (GrassHiZCpu.BladeSphere): centre halfway up the
+    // blade, radius 1.25 x height (any pose with the tip within a blade height of the root) + the drawn, far-widened
+    // width + the short blade's twin offset.
+    {
+        float h = GrassBladeHeight(b);
+        float3 c = b.pos + GrassUnpackOct(b.upOct) * (0.5 * h);
+        float r = GRASS_HIZ_RADIUS_PER_HEIGHT * h + GrassBladeWidth(b, _GrassHiZParams.w) * widen + GRASS_SECOND_OFFSET;
+        if (GrassHiZOccluded(c, r))
+        {
+            InterlockedAdd(_Counters[GRASS_OCCLUDED_INDEX], 1u);
+            return;
+        }
+    }
 
     uint lod = d < _HighLodDist ? 0u : 1u;
     // Short blades in the high LOD: two 3-segment blades (7 vertices each, the second re-hashed and offset; it

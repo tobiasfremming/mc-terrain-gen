@@ -27,6 +27,15 @@ struct Blade
 
 #define GRASS_TYPE_GRASS 0u
 
+// Dryness (grass map G x the clump's colourVar): the tip goes toward this dry yellow (sRGB, like the biome colours).
+// One copy for CSScatter (per blade) and GrassFarColor.hlsl (the far ground, at the mean clump colourVar 0.5), so
+// blades and ground agree.
+#define GRASS_DRY_TIP_SRGB float3(0.86, 0.78, 0.38)
+float3 GrassDryTipSrgb(float3 tipSrgb, float mapDryness, float colourVar)
+{
+    return lerp(tipSrgb, GRASS_DRY_TIP_SRGB, saturate(mapDryness * colourVar * 0.6));
+}
+
 // ------------------------------------------------------------------ hashing
 uint GrassHash(uint x)
 {

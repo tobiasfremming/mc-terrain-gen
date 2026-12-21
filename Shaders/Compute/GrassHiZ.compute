@@ -1,0 +1,41 @@
+// Grass Hi-Z (grass-ghost Task 9, Ghost of Tsushima occludes blades in its cull pass): a mip atlas of the camera
+// depth, each texel the FARTHEST depth under it (reversed-Z aware: smaller is farther there). GrassHiZFeature builds
+// it every frame after the opaques; the next frame's CSCull (GrassScatter.compute) reprojects each blade's bounds
+// with this frame's view-projection and skips blades wholly behind it. Layout and reduction mirrored in GrassHiZCpu.cs:
+//   level 0 = depth reduced 2x2 (ceil sizes) at (0, 0); level k = level k-1 reduced 2x2, stacked to the right.
+// One RWTexture2D for every level: reading level k-1 and writing level k through the same UAV avoids the D3D11
+// SRV/UAV hazard two views of one texture would hit.
+
+#pragma kernel CSHiZFirst
+#pragma kernel CSHiZReduce
+
+Texture2D<float> _HiZDepth;   // the camera depth (raw device depth)
+RWTexture2D<float> _HiZAtlas;
+float4 _HiZSrc;    // xy atlas offset of the source level (CSHiZReduce), zw its size; CSHiZFirst: zw = depth size
+float4 _HiZDst;    // xy atlas offset of the level written, zw its size
+float _HiZReversed;
+
+float HiZFarther(float a, float b) { return _HiZReversed > 0.5 ? min(a, b) : max(a, b); }
+
+[numthreads(8, 8, 1)]
+void CSHiZFirst(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_HiZDst.z || id.y >= (uint)_HiZDst.w) return;
+    int2 hi = (int2)_HiZSrc.zw - 1;
+    int2 a = min((int2)id.xy * 2, hi), b = min((int2)id.xy * 2 + 1, hi);
+    float d = HiZFarther(HiZFarther(_HiZDepth.Load(int3(a.x, a.y, 0)), _HiZDepth.Load(int3(b.x, a.y, 0))),
+                         HiZFarther(_HiZDepth.Load(int3(a.x, b.y, 0)), _HiZDepth.Load(int3(b.x, b.y, 0))));
+    _HiZAtlas[(uint2)_HiZDst.xy + id.xy] = d;
+}
+
+[numthreads(8, 8, 1)]
+void CSHiZReduce(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_HiZDst.z || id.y >= (uint)_HiZDst.w) return;
+    int2 hi = (int2)_HiZSrc.zw - 1;
+    int2 o = (int2)_HiZSrc.xy;
+    int2 a = min((int2)id.xy * 2, hi) + o, b = min((int2)id.xy * 2 + 1, hi) + o;
+    float d = HiZFarther(HiZFarther(_HiZAtlas[uint2(a.x, a.y)], _HiZAtlas[uint2(b.x, a.y)]),
+                         HiZFarther(_HiZAtlas[uint2(a.x, b.y)], _HiZAtlas[uint2(b.x, b.y)]));
+    _HiZAtlas[(uint2)_HiZDst.xy + id.xy] = d;
+}

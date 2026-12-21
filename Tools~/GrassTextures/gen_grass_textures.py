@@ -85,22 +85,47 @@ def grass_map(n=256):
     return rows, r, g
 
 
+GRASS_COLOR_DOUBLE = 4.59479380   # unity_ColorSpaceDouble in a Linear project (Grass.shader GRASS_COLOR_DOUBLE)
+
+
+def srgb_to_linear(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def quant(c):
+    return int(min(max(c, 0.0), 1.0) * 255 + 0.5)
+
+
 def grass_color(n=512):
     """Multiplier around sRGB 0.5: value +-0.09, warm/cool alternate colours of low saturation."""
     val = normalise([periodic_fbm(31, x / n, y / n, base_period=4, octaves=4) for y in range(n) for x in range(n)])
     alt = normalise([periodic_fbm(53, x / n, y / n, base_period=3, octaves=3) for y in range(n) for x in range(n)])
     warm = (0.055, 0.025, -0.075)   # toward yellow-olive
     cool = (-0.045, 0.005, 0.035)   # toward blue-green
+    px = []
+    for k in range(n * n):
+        v = 0.5 + 0.18 * (val[k] - 0.5)
+        a = (alt[k] - 0.5) * 2.0            # -1 cool .. 1 warm
+        w, c = max(a, 0.0), max(-a, 0.0)
+        px.append([v + warm[i] * w + cool[i] * c for i in range(3)])
+    # Neutral after the sRGB decode: Grass.shader multiplies the decoded colour by 4.5948 (Unity's linear colour-space
+    # double), so each channel's LINEAR mean must be 1 / 4.5948. The warm/cool patches are not symmetric, so a gain per
+    # channel (in sRGB value space, bisected) balances them: a blade's mean colour stays the biome colour.
+    target = 1.0 / GRASS_COLOR_DOUBLE
+    for ch in range(3):
+        lo, hi = 0.5, 2.0
+        for _ in range(60):
+            k = 0.5 * (lo + hi)
+            m = sum(srgb_to_linear(quant(p[ch] * k) / 255.0) for p in px) / len(px)
+            if m < target: lo = k
+            else: hi = k
+        k = 0.5 * (lo + hi)
+        for p in px: p[ch] = quant(p[ch] * k) / 255.0
     rows = []
     for y in range(n):
         row = bytearray()
         for x in range(n):
-            k = y * n + x
-            v = 0.5 + 0.18 * (val[k] - 0.5)
-            a = (alt[k] - 0.5) * 2.0            # -1 cool .. 1 warm
-            w, c = max(a, 0.0), max(-a, 0.0)
-            px = [v + warm[i] * w + cool[i] * c for i in range(3)]
-            row += bytes(tuple(int(min(max(p, 0.0), 1.0) * 255 + 0.5) for p in px) + (255,))
+            row += bytes(tuple(int(round(c * 255)) for c in px[y * n + x]) + (255,))
         rows.append(bytes(row))
     return rows, val
 
@@ -160,6 +185,8 @@ def main():
     inner = max(abs(val[y * m + x] - val[y * m + x + 1]) for y in range(m) for x in range(m - 1))
     mean = [sum(r[i] for r in crow for i in range(c, len(r), 4)) / (m * m * 255.0) for c in range(3)]
     print('wrote %s  mean sRGB (%.3f, %.3f, %.3f)  seam step %.4f  max interior step %.4f' % ((path,) + tuple(mean) + (seam, inner)))
+    lin = [sum(srgb_to_linear(r[i] / 255.0) for r in crow for i in range(c, len(r), 4)) / (m * m) for c in range(3)]
+    print('  linear mean (%.5f, %.5f, %.5f)  x %.4f = (%.4f, %.4f, %.4f)' % (tuple(lin) + (GRASS_COLOR_DOUBLE,) + tuple(v * GRASS_COLOR_DOUBLE for v in lin)))
 
     vein = vein_values()
     path = os.path.join(OUT, 'GrassVein.png')
