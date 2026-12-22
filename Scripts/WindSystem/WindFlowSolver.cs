@@ -7,53 +7,56 @@ using System;
 public static class WindFlowSolver
 {
     // response4: per cell (east.x, east.z, north.x, north.z). Returns the worst net flow of a cell, relative to the mean flow.
+    // Both winds in one red-black sweep; arrays padded by a cell all round (phi = 0 there), so the loop has no edges.
     public static float Solve(float[] h, int n, int m, float[] response4)
     {
-        float worst = Math.Max(One(h, n, m, 1f, 0f, response4, 0), One(h, n, m, 0f, 1f, response4, 2));
-        return worst;
-    }
-
-    static float One(float[] h, int n, int m, float vx, float vz, float[] resp, int off)
-    {
-        var phi = new float[n * m];
+        int w = n + 2, size = w * (m + 2);
+        var east = new float[size]; var north = new float[size]; var inv = new float[size];   // face thickness toward +x, +z; 1 / sum of the four
+        var a = new float[size]; var b = new float[size];                                     // phi for the east and the north wind
         float mean = 0f;
-        for (int i = 0; i < h.Length; i++) mean += h[i];
-        mean /= h.Length;
+        for (int j = 0; j < m; j++)
+            for (int i = 0; i < n; i++)
+            {
+                int c = (j + 1) * w + i + 1; float hc = h[j * n + i];
+                mean += hc;
+                east[c] = i < n - 1 ? 0.5f * (hc + h[j * n + i + 1]) : hc;
+                north[c] = j < m - 1 ? 0.5f * (hc + h[(j + 1) * n + i]) : hc;
+                if (i == 0) east[c - 1] = hc;
+                if (j == 0) north[c - w] = hc;
+            }
+        mean /= n * m;
         float omega = 2f / (1f + (float)Math.Sin(Math.PI / Math.Max(n, m)));
+        for (int j = 1; j <= m; j++)
+            for (int i = 1; i <= n; i++) { int c = j * w + i; inv[c] = omega / (east[c] + east[c - 1] + north[c] + north[c - w]); }
+
         int max = 6 * Math.Max(n, m);
-        float worst = 0f;
+        float worst = 0f, enough = 5e-4f * mean;
         for (int it = 0; it < max; it++)
         {
             worst = 0f;
             for (int colour = 0; colour < 2; colour++)
-                for (int j = 0; j < m; j++)
-                    for (int i = (j + colour) & 1; i < n; i += 2)
+                for (int j = 1; j <= m; j++)
+                    for (int c = j * w + 1 + ((j + colour + 1) & 1), end = j * w + n; c <= end; c += 2)
                     {
-                        int c = j * n + i;
-                        float hc = h[c];
-                        float kw = i > 0 ? 0.5f * (hc + h[c - 1]) : hc, ke = i < n - 1 ? 0.5f * (hc + h[c + 1]) : hc;
-                        float ks = j > 0 ? 0.5f * (hc + h[c - n]) : hc, kn = j < m - 1 ? 0.5f * (hc + h[c + n]) : hc;
-                        float pw = i > 0 ? phi[c - 1] : 0f, pe = i < n - 1 ? phi[c + 1] : 0f;
-                        float ps = j > 0 ? phi[c - n] : 0f, pn = j < m - 1 ? phi[c + n] : 0f;
-                        float p = phi[c];
-                        float net = ke * (vx + pe - p) - kw * (vx + p - pw) + kn * (vz + pn - p) - ks * (vz + p - ps);
-                        phi[c] = p + omega * net / (ke + kw + kn + ks);
-                        net = Math.Abs(net);
-                        if (net > worst) worst = net;
+                        float ke = east[c], kw = east[c - 1], kn = north[c], ks = north[c - w], pa = a[c], pb = b[c], k = inv[c];
+                        float na = ke * (1f + a[c + 1] - pa) - kw * (1f + pa - a[c - 1]) + kn * (a[c + w] - pa) - ks * (pa - a[c - w]);
+                        float nb = ke * (b[c + 1] - pb) - kw * (pb - b[c - 1]) + kn * (1f + b[c + w] - pb) - ks * (1f + pb - b[c - w]);
+                        a[c] = pa + na * k; b[c] = pb + nb * k;
+                        if (na < 0f) na = -na;
+                        if (nb < 0f) nb = -nb;
+                        if (na > worst) worst = na;
+                        if (nb > worst) worst = nb;
                     }
-            if (worst < 5e-4f * mean) break;
+            if (worst < enough) break;
         }
         for (int j = 0; j < m; j++)
             for (int i = 0; i < n; i++)
             {
-                int c = j * n + i;
-                float hc = h[c], p = phi[c];
-                float kw = i > 0 ? 0.5f * (hc + h[c - 1]) : hc, ke = i < n - 1 ? 0.5f * (hc + h[c + 1]) : hc;
-                float ks = j > 0 ? 0.5f * (hc + h[c - n]) : hc, kn = j < m - 1 ? 0.5f * (hc + h[c + n]) : hc;
-                float pw = i > 0 ? phi[c - 1] : 0f, pe = i < n - 1 ? phi[c + 1] : 0f;
-                float ps = j > 0 ? phi[c - n] : 0f, pn = j < m - 1 ? phi[c + n] : 0f;
-                resp[c * 4 + off] = 0.5f * (ke * (vx + pe - p) + kw * (vx + p - pw)) / hc;
-                resp[c * 4 + off + 1] = 0.5f * (kn * (vz + pn - p) + ks * (vz + p - ps)) / hc;
+                int c = (j + 1) * w + i + 1, o = (j * n + i) * 4; float half = 0.5f / h[j * n + i];
+                response4[o] = half * (east[c] * (1f + a[c + 1] - a[c]) + east[c - 1] * (1f + a[c] - a[c - 1]));
+                response4[o + 1] = half * (north[c] * (a[c + w] - a[c]) + north[c - w] * (a[c] - a[c - w]));
+                response4[o + 2] = half * (east[c] * (b[c + 1] - b[c]) + east[c - 1] * (b[c] - b[c - 1]));
+                response4[o + 3] = half * (north[c] * (1f + b[c + w] - b[c]) + north[c - w] * (1f + b[c] - b[c - w]));
             }
         return worst / mean;
     }

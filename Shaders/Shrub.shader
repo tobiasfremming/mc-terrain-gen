@@ -20,6 +20,14 @@
 //            leaves of a volume darker; the shading normal blends toward the volume's ellipsoid normal (more far away)
 // Passes: Forward, ShadowCaster (punctual variant), DepthOnly, DepthNormals (SSAO), MotionVectors (last frame's frames,
 // volume wind and sway clock, last frame's object matrix).
+//
+// _SHRUB_INSTANCED (shrub GPU system plan, Task 5; Materials/ShrubBarkInstanced.mat, ShrubLeafInstanced.mat with
+// _SHRUB_LEAF): the ShrubSystem path. Every draw is one indirect list of uint2 entries in _ShrubPartList (from
+// _ShrubListOffset + SV_InstanceID): bark (Graphics.RenderMeshIndirect per variant and LOD) = (instance, packed LOD fade),
+// leaves = (instance, local leaf). Segment / volume / leaf ids are the variant's local ones (+ its first* in the shared
+// buffers), frames and volume state come from the instance's wind slot (slot x stride + id), or the rest pose without
+// one; the instance's transform (position, rotation, scale; prev = now) replaces the object matrices. All of it sits
+// inside #if defined(_SHRUB_INSTANCED): the '' and _SHRUB_LEAF variants compile to the same DXBC as before.
 Shader "MarchingCubes/Shrub"
 {
     Properties
@@ -111,6 +119,35 @@ Shader "MarchingCubes/Shrub"
         float4 _ShrubShade;   // x far-shading start (m), y end (m), z billboard start (m), w billboard end (m)
         float _ShrubDebug;    // 0 off, 1 branch level colours, 2 wind response (heat)
 
+    #if defined(_SHRUB_INSTANCED)
+        // ShrubSystem (one property block per draw): the shared variant buffers above (_Segments, _Volumes, _Leaves
+        // concatenated; _SegFrames / _VolState = the wind slot pools) plus these.
+        StructuredBuffer<ShrubVariant> _ShrubVariants;
+        StructuredBuffer<ShrubInstance> _ShrubInstances;
+        StructuredBuffer<uint2> _ShrubPartList;   // ShrubSystem.compute's lists (bark: instance, fade; leaf: instance, leaf)
+        uint _ShrubListOffset;                    // this draw's list in it
+        uint _ShrubSegStride;                     // wind slot strides (ShrubSystemCpu.Packed)
+        uint _ShrubVolStride;
+
+        // The instance this vertex belongs to (ShrubBindInstance, first thing in ShrubBuildVertex).
+        static ShrubInstance s_ShrubInst;
+        static ShrubVariant s_ShrubVar;
+
+        void ShrubBindInstance(uint instance)
+        {
+            s_ShrubInst = _ShrubInstances[instance];
+            s_ShrubVar = _ShrubVariants[s_ShrubInst.variant];
+        }
+
+        // A volume's state from the slot, or at rest (no deformation, no wind) for an instance without one.
+        ShrubVolState ShrubSlotVolState(uint localVolume)
+        {
+            ShrubVolState vs = (ShrubVolState)0;
+            if (s_ShrubInst.windSlot != SHRUB_REST_POSE) vs = _VolState[s_ShrubInst.windSlot * _ShrubVolStride + localVolume];
+            return vs;
+        }
+    #endif
+
         #define SHRUB_LEAF_STREAM 0.55   // rad at full lean: downwind leaves turn their tips with the wind
         #define SHRUB_LEAF_PRESS 0.45    // rad at full lean: upwind leaves turn to face it (pressed flat)
 
@@ -130,6 +167,9 @@ Shader "MarchingCubes/Shrub"
             float4 tangentOS : TANGENT;
             float4 uv0 : TEXCOORD0;
             float4 uv1 : TEXCOORD1;
+        #if defined(_SHRUB_INSTANCED)
+            uint iid : SV_InstanceID;
+        #endif
         #endif
         };
 
@@ -144,12 +184,35 @@ Shader "MarchingCubes/Shrub"
             uint hash;           // leaf hash (16 bits)
             float debug;         // wind response, radians (debug view)
             float level;
+        #if defined(_SHRUB_INSTANCED)
+            float2 lodFade;      // bark LOD cross-fade of this entry: x f, y mode (as _ShrubLodFade.xy); leaves 0
+        #endif
         };
 
+    #if defined(_SHRUB_INSTANCED)
+        // instances never move: prev = now (the wind's prev frames still give the motion)
+        float3 ShrubToWorld(float3 p, bool prev) { precise float3 w = ShrubInstancePoint(s_ShrubInst, p); return w; }
+        float3 ShrubToWorldDir(float3 d) { return normalize(ShrubInstanceDir(s_ShrubInst, d)); }
+    #else
         float3 ShrubToWorld(float3 p, bool prev) { precise float3 w = mul(prev ? _ShrubO2WPrev : _ShrubO2W, float4(p, 1.0)).xyz; return w; }
         float3 ShrubToWorldDir(float3 d) { return normalize(mul((float3x3)_ShrubO2W, d)); }
+    #endif
         float ShrubQAngleOf(float4 q) { return 2.0 * acos(saturate(abs(q.w))); }
 
+    #if defined(_SHRUB_INSTANCED)
+        // seg is variant-local: the slot's frames, or the rest pose (identity, the rest pivot) without a slot
+        void ShrubFrame(uint seg, bool prev, out float4 q0, out float4 q1, out float3 pivot)
+        {
+            ShrubSegFrame f;
+            f.q0 = float4(0.0, 0.0, 0.0, 1.0); f.q1 = f.q0; f.q0Prev = f.q0; f.q1Prev = f.q0;
+            f.pivot = float4(_Segments[(uint)s_ShrubVar.firstSegment + seg].pivotLength.xyz, 0.0); f.pivotPrev = f.pivot;
+            if (s_ShrubInst.windSlot != SHRUB_REST_POSE) f = _SegFrames[s_ShrubInst.windSlot * _ShrubSegStride + seg];
+            precise float4 a0 = prev ? f.q0Prev : f.q0;
+            precise float4 a1 = prev ? f.q1Prev : f.q1;
+            precise float3 ap = prev ? f.pivotPrev.xyz : f.pivot.xyz;
+            q0 = a0; q1 = a1; pivot = ap;
+        }
+    #else
         void ShrubFrame(uint seg, bool prev, out float4 q0, out float4 q1, out float3 pivot)
         {
             ShrubSegFrame f = _SegFrames[seg];
@@ -158,13 +221,22 @@ Shader "MarchingCubes/Shrub"
             precise float3 ap = prev ? f.pivotPrev.xyz : f.pivot.xyz;
             q0 = a0; q1 = a1; pivot = ap;
         }
+    #endif
 
     #if !defined(_SHRUB_LEAF)
         ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
         {
+        #if defined(_SHRUB_INSTANCED)
+            uint2 entry = _ShrubPartList[_ShrubListOffset + v.iid];
+            ShrubBindInstance(entry.x);
+        #endif
             uint seg = (uint)(v.uv1.x + 0.5);
             float t = v.uv1.y;
+        #if defined(_SHRUB_INSTANCED)
+            ShrubSegment s = _Segments[(uint)s_ShrubVar.firstSegment + seg];
+        #else
             ShrubSegment s = _Segments[seg];
+        #endif
             float4 q0, q1; float3 pivot;
             ShrubFrame(seg, prev, q0, q1, pivot);
             precise float4 q = ShrubFrameAt(q0, q1, t);
@@ -180,6 +252,9 @@ Shader "MarchingCubes/Shrub"
             o.hash = 0u;
             o.debug = ShrubQAngleOf(ShrubQMul(float4(-q0.xyz, q0.w), q1));
             o.level = v.uv1.z;
+        #if defined(_SHRUB_INSTANCED)
+            o.lodFade = float2((float)(entry.y & 0xFFFFu) * (1.0 / 65535.0), (float)(entry.y >> 16));
+        #endif
             return o;
         }
     #else
@@ -219,8 +294,14 @@ Shader "MarchingCubes/Shrub"
 
         ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
         {
+        #if defined(_SHRUB_INSTANCED)
+            uint2 entry = _ShrubPartList[_ShrubListOffset + v.iid];
+            ShrubBindInstance(entry.x);
+            ShrubLeaf l = _Leaves[(uint)s_ShrubVar.firstLeaf + entry.y];
+        #else
             uint li = _VisibleLeaves[_ShrubLeafRegion + v.iid];
             ShrubLeaf l = _Leaves[li];
+        #endif
             uint vi = l.volumeRank & 0xFFFFu;
             uint seg = l.segmentT & 0xFFFFFu;
             float t = (l.segmentT >> 20) * (1.0 / 4095.0);
@@ -231,9 +312,15 @@ Shader "MarchingCubes/Shrub"
             uint hash = l.rollHash >> 16;
             float3 n0 = ShrubLeafNormal(tip0, roll);
 
+        #if defined(_SHRUB_INSTANCED)
+            ShrubSegment s = _Segments[(uint)s_ShrubVar.firstSegment + seg];
+            ShrubLeafVolume vol = _Volumes[(uint)s_ShrubVar.firstVolume + vi];
+            ShrubVolState vs = ShrubSlotVolState(vi);
+        #else
             ShrubSegment s = _Segments[seg];
             ShrubLeafVolume vol = _Volumes[vi];
             ShrubVolState vs = _VolState[vi];
+        #endif
             float4 q0, q1; float3 pivot;
             ShrubFrame(seg, prev, q0, q1, pivot);
 
@@ -284,7 +371,11 @@ Shader "MarchingCubes/Shrub"
 
             // --- billboard blend: far leaves turn toward the eye (continuous: an edge-on leaf turns by its sign)
             float bb = _BillboardMax * smoothstep(_ShrubShade.z, _ShrubShade.w, dist);
+        #if defined(_SHRUB_INSTANCED)
+            precise float3 Vo = normalize(ShrubInstanceToObject(s_ShrubInst, _ShrubEye.xyz) - base);
+        #else
             precise float3 Vo = normalize(_ShrubEyeObj.xyz - base);
+        #endif
             precise float nv = dot(N, Vo);
             N = normalize(N + Vo * (2.0 * bb * clamp(nv * 4.0, -1.0, 1.0)));
             T = normalize(T - N * dot(T, N));
@@ -298,7 +389,11 @@ Shader "MarchingCubes/Shrub"
             precise float3 p = base + T * (pet + xy.y * L) + X * (xy.x * L) + N * (z * L);
 
             // --- the volume's ellipsoid now (it rides on its attach segment)
+        #if defined(_SHRUB_INSTANCED)
+            ShrubSegment as = _Segments[(uint)s_ShrubVar.firstSegment + (uint)vol.attachSegment];
+        #else
             ShrubSegment as = _Segments[vol.attachSegment];
+        #endif
             float4 a0, a1; float3 ap;
             ShrubFrame((uint)vol.attachSegment, prev, a0, a1, ap);
             float4 qa = ShrubFrameAt(a0, a1, vol.radii.w);
@@ -321,6 +416,9 @@ Shader "MarchingCubes/Shrub"
             o.hash = hash;
             o.debug = length(vs.rot.xyz) * sLeaf + amp * 0.5;
             o.level = 5.0;
+        #if defined(_SHRUB_INSTANCED)
+            o.lodFade = 0.0;
+        #endif
             return o;
         }
     #endif
@@ -329,12 +427,23 @@ Shader "MarchingCubes/Shrub"
         // nothing pops; every pass applies it, the ShadowCaster too: both LODs cast, together one full shadow).
         void ShrubLodClip(float4 positionCS)
         {
-        #if !defined(_SHRUB_LEAF)
+        #if !defined(_SHRUB_LEAF) && !defined(_SHRUB_INSTANCED)
             if (_ShrubLodFade.y < 0.5) return;
             float d = frac(52.9829189 * frac(dot(positionCS.xy, float2(0.06711056, 0.00583715))));
             clip(_ShrubLodFade.y < 1.5 ? _ShrubLodFade.x - d : d - _ShrubLodFade.x + 1e-4);
         #endif
         }
+    #if defined(_SHRUB_INSTANCED)
+        // The same dither with the list entry's fade (ShrubSystem.compute CSInstanceCull) instead of _ShrubLodFade.
+        void ShrubLodClipFade(float4 positionCS, float2 fade)
+        {
+        #if !defined(_SHRUB_LEAF)
+            if (fade.y < 0.5) return;
+            float d = frac(52.9829189 * frac(dot(positionCS.xy, float2(0.06711056, 0.00583715))));
+            clip(fade.y < 1.5 ? fade.x - d : d - fade.x + 1e-4);
+        #endif
+        }
+    #endif
 
         // ---- leaf surface (fragment) ------------------------------------------------------------------------------
         struct ShrubLeafSurf
@@ -397,6 +506,7 @@ Shader "MarchingCubes/Shrub"
             HLSLPROGRAM
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
@@ -420,6 +530,9 @@ Shader "MarchingCubes/Shrub"
                 float4 volNAo : TEXCOORD4;      // xyz volume normal (leaves), w ao
                 float2 dbg : TEXCOORD5;         // x wind response, y level
                 nointerpolation uint hash : TEXCOORD6;
+            #if defined(_SHRUB_INSTANCED)
+                nointerpolation float2 lodFade : TEXCOORD7;
+            #endif
             };
 
             Varyings Vert(ShrubVIn v)
@@ -434,6 +547,9 @@ Shader "MarchingCubes/Shrub"
                 o.volNAo = float4(b.volN, b.ao);
                 o.dbg = float2(b.debug, b.level);
                 o.hash = b.hash;
+            #if defined(_SHRUB_INSTANCED)
+                o.lodFade = b.lodFade;
+            #endif
                 return o;
             }
 
@@ -467,6 +583,9 @@ Shader "MarchingCubes/Shrub"
             half4 Frag(Varyings i) : SV_Target
             {
                 ShrubLodClip(i.positionCS);
+            #if defined(_SHRUB_INSTANCED)
+                ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
                 float3 posWS = i.posFog.xyz;
                 float3 V = normalize(_WorldSpaceCameraPos - posWS);
                 Light L = ShrubMainLight(posWS);
@@ -570,6 +689,7 @@ Shader "MarchingCubes/Shrub"
             HLSLPROGRAM
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
             #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
@@ -583,6 +703,9 @@ Shader "MarchingCubes/Shrub"
                 float4 positionCS : SV_POSITION;
                 float4 uv : TEXCOORD0;
                 nointerpolation uint hash : TEXCOORD1;
+            #if defined(_SHRUB_INSTANCED)
+                nointerpolation float2 lodFade : TEXCOORD2;
+            #endif
             };
 
             Varyings ShadowVert(ShrubVIn v)
@@ -608,6 +731,9 @@ Shader "MarchingCubes/Shrub"
                 o.positionCS = positionCS;
                 o.uv = b.uv;
                 o.hash = b.hash;
+            #if defined(_SHRUB_INSTANCED)
+                o.lodFade = b.lodFade;
+            #endif
                 return o;
             }
 
@@ -615,6 +741,9 @@ Shader "MarchingCubes/Shrub"
             {
                 // both cross-fading bark LODs cast, with the same complementary dithers (no shadow pop)
                 ShrubLodClip(i.positionCS);
+            #if defined(_SHRUB_INSTANCED)
+                ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
             #if defined(_SHRUB_LEAF)
                 clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);
             #endif
@@ -633,6 +762,7 @@ Shader "MarchingCubes/Shrub"
             HLSLPROGRAM
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
 
@@ -641,6 +771,9 @@ Shader "MarchingCubes/Shrub"
                 float4 positionCS : SV_POSITION;
                 float4 uv : TEXCOORD0;
                 nointerpolation uint hash : TEXCOORD1;
+            #if defined(_SHRUB_INSTANCED)
+                nointerpolation float2 lodFade : TEXCOORD2;
+            #endif
             };
 
             Varyings DepthVert(ShrubVIn v)
@@ -650,12 +783,18 @@ Shader "MarchingCubes/Shrub"
                 precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.uv = b.uv;
                 o.hash = b.hash;
+            #if defined(_SHRUB_INSTANCED)
+                o.lodFade = b.lodFade;
+            #endif
                 return o;
             }
 
             half DepthFrag(Varyings i) : SV_Target
             {
                 ShrubLodClip(i.positionCS);
+            #if defined(_SHRUB_INSTANCED)
+                ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
             #if defined(_SHRUB_LEAF)
                 clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);
             #endif
@@ -674,6 +813,7 @@ Shader "MarchingCubes/Shrub"
             HLSLPROGRAM
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
@@ -690,6 +830,9 @@ Shader "MarchingCubes/Shrub"
                 float3 volN : TEXCOORD3;
                 float3 posWS : TEXCOORD4;
                 nointerpolation uint hash : TEXCOORD5;
+            #if defined(_SHRUB_INSTANCED)
+                nointerpolation float2 lodFade : TEXCOORD6;
+            #endif
             };
 
             Varyings DepthNormalsVert(ShrubVIn v)
@@ -703,12 +846,18 @@ Shader "MarchingCubes/Shrub"
                 o.volN = b.volN;
                 o.posWS = b.posWS;
                 o.hash = b.hash;
+            #if defined(_SHRUB_INSTANCED)
+                o.lodFade = b.lodFade;
+            #endif
                 return o;
             }
 
             half4 DepthNormalsFrag(Varyings i) : SV_Target
             {
                 ShrubLodClip(i.positionCS);
+            #if defined(_SHRUB_INSTANCED)
+                ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
                 float3 nG = normalize(i.normalWS);
             #if !defined(_SHRUB_LEAF)
                 // the same mapped normal as Forward (without the seam blend: SSAO cannot see it)
@@ -743,6 +892,7 @@ Shader "MarchingCubes/Shrub"
             HLSLPROGRAM
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex MotionVert
             #pragma fragment MotionFrag
 
@@ -753,6 +903,9 @@ Shader "MarchingCubes/Shrub"
                 float4 prevCS : TEXCOORD1;
                 float4 uv : TEXCOORD2;
                 nointerpolation uint hash : TEXCOORD3;
+            #if defined(_SHRUB_INSTANCED)
+                nointerpolation float2 lodFade : TEXCOORD4;
+            #endif
             };
 
             Varyings MotionVert(ShrubVIn v)
@@ -765,12 +918,18 @@ Shader "MarchingCubes/Shrub"
                 o.prevCS = mul(_PrevViewProjMatrix, float4(p.posWS, 1.0));
                 o.uv = b.uv;
                 o.hash = b.hash;
+            #if defined(_SHRUB_INSTANCED)
+                o.lodFade = b.lodFade;
+            #endif
                 return o;
             }
 
             float4 MotionFrag(Varyings i) : SV_Target
             {
                 ShrubLodClip(i.positionCS);
+            #if defined(_SHRUB_INSTANCED)
+                ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
             #if defined(_SHRUB_LEAF)
                 clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);
             #endif

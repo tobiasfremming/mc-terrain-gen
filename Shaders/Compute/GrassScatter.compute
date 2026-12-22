@@ -51,6 +51,8 @@
 #pragma kernel CSClearArgs
 #pragma kernel CSCull
 #pragma kernel CSFinalizeArgs
+#pragma kernel CSSlotCull
+#pragma kernel CSSlotFinalize
 
 #include "GrassCommon.hlsl"
 #define MC_AA_NO_DERIVATIVES
@@ -956,6 +958,26 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
 // --------------------------------------------------------------- cull inputs
 StructuredBuffer<uint4> _VisibleSlots;   // x = slot index, y = blade base, z = GRASS_SLOT_MAIN | GRASS_SLOT_SHADOW (which CPU tests it passed)
 uint _VisibleSlotCount;
+// Shrub GPU system plan, Task 4: the per-slot Hi-Z test. CSSlotCull reads _VisibleSlots (the CPU's frustum / distance
+// list, _VisibleSlotCount long) and _VisibleSlotBounds (2 per slot: world AABB centre, extents incl. the blade pad),
+// drops SLOT_MAIN from a slot wholly behind last frame's depth and writes the slots that keep a flag to _CulledSlots;
+// CSSlotFinalize turns the kept count into CSCull's DispatchIndirect args. _SlotCull (= GrassSystem.SlotCull*):
+//   [0] CSCull thread groups x, [1] 1, [2] 1, [3] kept slots, [4] slots that lost MAIN to Hi-Z,
+//   [5] slots dropped (no flags left), [6] kept slots with MAIN, [7] 0
+// GrassSystem copies it into an IndirectArguments buffer of the same size (D3D11: no UAV on an args buffer).
+StructuredBuffer<float4> _VisibleSlotBounds;
+RWStructuredBuffer<uint4> _CulledSlots;
+RWStructuredBuffer<uint> _SlotCull;
+#define GRASS_SLOTCULL_KEPT 3u
+#define GRASS_SLOTCULL_HIZ 4u
+#define GRASS_SLOTCULL_DROPPED 5u
+#define GRASS_SLOTCULL_MAIN 6u
+// Fix round 1: > 0 = CSCull was dispatched directly over the CPU list (no pyramid: no slot test, the cost of before;
+// GrassSystem binds _VisibleSlots as _CulledSlots) and this is its length; 0 = indirect, bound by _SlotCull[KEPT].
+uint _CullSlotCount;
+// Fix round 1: metres a layer's heads / pendant pieces / weed leaves reach past the plain blade (GrassSystem.MaxHeadReach;
+// 0 for grass), added to the per-blade box's width term.
+float _GrassHeadReach;
 RWStructuredBuffer<uint> _VisibleBlades; // GRASS_BIN_COUNT regions of _LodCapacity blade indices (the LOD bins, then the shadow casters)
 RWStructuredBuffer<uint> _Counters;      // GRASS_BIN_COUNT x IndirectDrawIndexedArgs (5 uints each) + the occluded count; GrassSystem copies it into the real args buffer
 uint _LodCapacity;
@@ -978,10 +1000,12 @@ float4 _ShadowSweep;    // xyz the direction shadows fall (the sun's forward), w
 // view-projection it was built with, so each blade is reprojected into the frame the depth came from. Mirrored line
 // for line in GrassHiZCpu.IsOccluded. _GrassHiZSize.x == 0: no pyramid (first frame, feature missing, turned off).
 #define GRASS_HIZ_MAX_MIPS 16
-#define GRASS_HIZ_RADIUS_PER_HEIGHT 1.25   // = GrassHiZCpu.RadiusPerHeight
+#define GRASS_HIZ_RADIUS_PER_HEIGHT 1.25   // = GrassHiZCpu.RadiusPerHeight (the sphere; CSCull now tests the box below)
+#define GRASS_HIZ_BOX_RADIUS 1.12          // = GrassHiZCpu.BoxRadiusPerHeight
+#define GRASS_HIZ_BOX_HALF 0.56            // = GrassHiZCpu.BoxHalfHeightPerHeight
 Texture2D<float> _GrassHiZ;
 float4x4 _GrassHiZViewProj;               // GPU projection (not render-into-texture flipped) x view, last frame
-float4 _GrassHiZSize;                     // xy depth size x 0.5 (level-0 texels per uv), z mip count, w unused
+float4 _GrassHiZSize;                     // xy depth size x 0.5 (level-0 texels per uv), z mip count, w 1 = CSCull runs the per-blade test (bladeOcclusion)
 float4 _GrassHiZMips[GRASS_HIZ_MAX_MIPS]; // xy atlas offset, zw size
 float4 _GrassHiZParams;                   // x reversed-Z, y depth margin (m), z flip y, w blade width (settings mean)
 float4 _GrassHiZCamFwd;                   // xyz last frame's camera forward
@@ -989,10 +1013,10 @@ float4 _GrassHiZCamFwd;                   // xyz last frame's camera forward
 
 float GrassHiZFarther(float a, float b, bool rev) { return rev ? min(a, b) : max(a, b); }
 
-// Conservative: false whenever any part of the sphere is off-screen, behind the camera or through the near plane, or
-// the footprint needs more than 2x2 texels; true only when its nearest point (pulled a further margin toward the
-// camera) is behind the farthest depth of every texel under its screen rect.
-bool GrassHiZOccluded(float3 c, float r)
+// Conservative: false whenever any part of the box c +- e is off-screen, behind the camera or through the near plane,
+// or the footprint needs more than 2x2 texels; true only when its nearest point (the 8 corners, and c pulled `pull`
+// toward the camera) is behind the farthest depth of every texel under its screen rect. = GrassHiZCpu.OccludedCore.
+bool GrassHiZOccludedCore(float3 c, float3 e, float pull)
 {
     if (_GrassHiZSize.x <= 0.0) return false;
     bool rev = _GrassHiZParams.x > 0.5;
@@ -1001,8 +1025,8 @@ bool GrassHiZOccluded(float3 c, float r)
     [unroll] for (uint k = 0u; k < 9u; k++)
     {
         float3 q = k < 8u
-            ? c + r * float3((k & 1u) != 0u ? 1.0 : -1.0, (k & 2u) != 0u ? 1.0 : -1.0, (k & 4u) != 0u ? 1.0 : -1.0)
-            : c - _GrassHiZCamFwd.xyz * (r + _GrassHiZParams.y);
+            ? c + e * float3((k & 1u) != 0u ? 1.0 : -1.0, (k & 2u) != 0u ? 1.0 : -1.0, (k & 4u) != 0u ? 1.0 : -1.0)
+            : c - _GrassHiZCamFwd.xyz * pull;
         float4 h = mul(_GrassHiZViewProj, float4(q, 1.0));
         if (h.w <= 1e-4) return false;
         float nz = h.z / h.w;
@@ -1036,6 +1060,18 @@ bool GrassHiZOccluded(float3 c, float r)
     return rev ? nearD < d : nearD > d;
 }
 
+// The sphere (c, r) as before (= GrassHiZCpu.IsOccluded): the cube's corners, pulled r + margin.
+bool GrassHiZOccluded(float3 c, float r)
+{
+    return GrassHiZOccludedCore(c, float3(r, r, r), r + _GrassHiZParams.y);
+}
+
+// An AABB (= GrassHiZCpu.IsOccludedBox): pulled by its largest extent along the camera forward + margin.
+bool GrassHiZOccludedBox(float3 c, float3 e)
+{
+    return GrassHiZOccludedCore(c, e, dot(abs(_GrassHiZCamFwd.xyz), e) + _GrassHiZParams.y);
+}
+
 [numthreads(1, 1, 1)]
 void CSClearArgs(uint3 id : SV_DispatchThreadID)
 {
@@ -1043,6 +1079,45 @@ void CSClearArgs(uint3 id : SV_DispatchThreadID)
     for (uint l = 0; l < GRASS_BIN_COUNT; l++)
         _Counters[l * 5u + 1u] = 0u;
     _Counters[GRASS_OCCLUDED_INDEX] = 0u;
+    [unroll]
+    for (uint w = GRASS_SLOTCULL_KEPT; w <= GRASS_SLOTCULL_MAIN; w++)
+        _SlotCull[w] = 0u;
+}
+
+// One thread per slot of the CPU list: the slot's padded AABB against last frame's pyramid (no pyramid: _GrassHiZSize.x
+// 0, nothing is occluded and this only copies the list). Only SLOT_MAIN can be lost: shadow casters never use Hi-Z.
+[numthreads(64, 1, 1)]
+void CSSlotCull(uint3 id : SV_DispatchThreadID)
+{
+    uint s = id.x;
+    if (s >= _VisibleSlotCount) return;
+    uint4 slot = _VisibleSlots[s];
+    uint flags = slot.z;
+    if ((flags & GRASS_SLOT_MAIN) != 0u && GrassHiZOccludedBox(_VisibleSlotBounds[2u * s].xyz, _VisibleSlotBounds[2u * s + 1u].xyz))
+    {
+        flags &= ~GRASS_SLOT_MAIN;
+        InterlockedAdd(_SlotCull[GRASS_SLOTCULL_HIZ], 1u);
+    }
+    if (flags == 0u)
+    {
+        InterlockedAdd(_SlotCull[GRASS_SLOTCULL_DROPPED], 1u);
+        return;
+    }
+    uint idx;
+    InterlockedAdd(_SlotCull[GRASS_SLOTCULL_KEPT], 1u, idx);
+    _CulledSlots[idx] = uint4(slot.x, slot.y, flags, 0u);
+    if ((flags & GRASS_SLOT_MAIN) != 0u) InterlockedAdd(_SlotCull[GRASS_SLOTCULL_MAIN], 1u);
+}
+
+// CSCull's DispatchIndirect args: one thread per pool entry of every kept slot (the CPU already capped the list at
+// 65535 groups; the min is a guard).
+[numthreads(1, 1, 1)]
+void CSSlotFinalize(uint3 id : SV_DispatchThreadID)
+{
+    _SlotCull[0] = min((_SlotCull[GRASS_SLOTCULL_KEPT] * _SlotCapacity + 63u) / 64u, 65535u);
+    _SlotCull[1] = 1u;
+    _SlotCull[2] = 1u;
+    _SlotCull[7] = 0u;
 }
 
 [numthreads(64, 1, 1)]
@@ -1050,9 +1125,9 @@ void CSCull(uint3 id : SV_DispatchThreadID)
 {
     uint t = id.x;
     uint s = t / _SlotCapacity;
-    if (s >= _VisibleSlotCount) return;
+    if (s >= (_CullSlotCount > 0u ? _CullSlotCount : _SlotCull[GRASS_SLOTCULL_KEPT])) return;   // Task 4: the kept slots (indirect) or the CPU list (direct)
     uint local = t - s * _SlotCapacity;
-    uint4 slot = _VisibleSlots[s];
+    uint4 slot = _CulledSlots[s];
     uint count = min(_SlotCounts[slot.x], _SlotCapacity);
     if (local >= count) return;
 
@@ -1107,13 +1182,18 @@ void CSCull(uint3 id : SV_DispatchThreadID)
     for (int j = 0; j < 6; j++)
         if (dot(_FrustumPlanes[j].xyz, b.pos) + _FrustumPlanes[j].w < -_BoundsRadius) return;
 
-    // Hi-Z occlusion before LOD binning (Ghost of Tsushima). Bounds (GrassHiZCpu.BladeSphere): centre halfway up the
-    // blade, radius 1.25 x height (any pose with the tip within a blade height of the root) + the drawn, far-widened
-    // width + the short blade's twin offset.
+    // Hi-Z occlusion before LOD binning (Ghost of Tsushima), per blade only when the layer asks (bladeOcclusion,
+    // _GrassHiZSize.w; the slot test above always runs). Bounds (GrassHiZCpu.BladeBox): the cylinder around up holding
+    // any pose with the tip within a blade height of the root - radius 1.12 h, half height 0.56 h, each + the drawn,
+    // far-widened width + the short blade's twin offset - centred halfway up, as its world AABB.
+    [branch] if (_GrassHiZSize.w > 0.5)
     {
-        float3 c = b.pos + GrassUnpackOct(b.upOct) * (0.5 * h);
-        float r = GRASS_HIZ_RADIUS_PER_HEIGHT * h + GrassBladeWidth(b, _GrassHiZParams.w) * widen + GRASS_SECOND_OFFSET;
-        if (GrassHiZOccluded(c, r))
+        float3 u = GrassUnpackOct(b.upOct);
+        float w = GrassBladeWidth(b, _GrassHiZParams.w) * widen + GRASS_SECOND_OFFSET + _GrassHeadReach;
+        float ra = GRASS_HIZ_BOX_RADIUS * h + w, hb = GRASS_HIZ_BOX_HALF * h + w;
+        float3 c = b.pos + u * (0.5 * h);
+        float3 e = hb * abs(u) + ra * sqrt(saturate(1.0 - u * u));
+        if (GrassHiZOccludedBox(c, e))
         {
             InterlockedAdd(_Counters[GRASS_OCCLUDED_INDEX], 1u);
             return;

@@ -7,3 +7,7 @@ Config/Flora/Prototypes.meta
 
 # The Wingwalker Skeleton Editor's history copies of the overrides file (local safety net, never committed)
 Tools~/SpeciesGen/WingwalkerOverridesHistory/
+
+# The wind's saved World Domain map (WindMapBaker rebuilds it)
+Config/WindSystem/WorldMap.bytes
+Config/WindSystem/WorldMap.bytes.meta

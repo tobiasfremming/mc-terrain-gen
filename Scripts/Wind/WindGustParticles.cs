@@ -193,7 +193,7 @@ public class WindGustParticles : MonoBehaviour
         float chance = Mathf.Clamp01(Mathf.Max(0f, attemptsPerSecond) * dt / Count);
 
         Vector2 gv = wf.GlobalVector;
-        var windGlobal = new Vector4(gv.x, gv.y, s.globalSpeed, wf.WindTime);
+        var windGlobal = new Vector4(gv.x, gv.y, wf.BaseSpeed, wf.WindTime);
         for (int i = 0; i < 2; i++)
         {
             int k = i == 0 ? _kSpawn : _kUpdate;

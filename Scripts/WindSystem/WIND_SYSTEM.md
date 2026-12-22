@@ -1,0 +1,58 @@
+# The layered wind
+
+World wind -> region (32 km tiles) -> local (4 km tiles), each blown by the one above. Seen in **Marching Cubes / Wind Maps**, felt in
+**WindLab** (Marching Cubes / Labs / Build WindLab, then Play). Design: `docs/superpowers/specs/2026-12-22-layered-wind-system-design.md`.
+
+| Layer | Cell | From | Changes |
+|---|---|---|---|
+| World (`WindWorldLayer`) | 256 across the map | World Domain pressure + land/sea season + moving highs and lows, pressure force and Coriolis turn, then a flow solve over the big mountains | all the time; a pure function of the clock |
+| Region (`WindTileCache`) | 250 m | World Domain elevation: flow solve, shelter, valleys, coast | terrain part baked once per tile, wind applied live |
+| Local (`WindTileCache`) | 32 m | World Domain elevation **+ the game's terrain field** | the same |
+
+`WindComposer.Compose` applies the rules in order: solved flow, shelter, valleys (per layer), sea breeze and slope winds (by the hour), updraft,
+ground drag, height. `WindFlowSolver` solves each tile for a unit east and a unit north wind; any wind is a blend of the two, which is why the
+wind can change every tick without solving again. Tiles overlap by half and are blended, so there are no seams.
+
+## Using it
+
+- `WindSystem.Active.Sample(scenePos, heightAboveGround, out WindSample s)`: wind, updraft, storm, pressure, moisture, turbulence, any height
+  (clouds, gliders). Main thread, never blocks.
+- `WindSystem.Active.BaseAt(x, z)`: what the grass gets, 2 m up.
+- `Model.LongTermWind(mx, mz)`: x strong, y mean wind over the years, 10 m up. Independent of today's weather and of who asks first. Any thread;
+  blocks while its tile bakes. `Model.Suitability(...)` turns it into 0..1.
+- Plants: `PlantSpecies.maxWind` (0 = off, the default) and `windSoftness`; read by `PlantScatter` on flat worlds with a WindSystem.
+- Grass: `WindField` takes direction and strength from here when a WindSystem is in the scene and keeps its own noise, gusts and vorticles
+  (`Scripts/Wind/WIND.md`). Without one, nothing changes.
+- Map size: `WindSystemSettings.wind.mapHeightKm`, pole to pole (100 km works, also in Play). The scene's place is a share of the map, so it moves along. Winds stay in m/s and storms keep their rhythm.
+
+## Where it runs
+
+The layers run on one CPU thread (`WindWorker`), once a second; the grass texture runs on the GPU every frame, blending the last two grids
+(`WindTimeline`: a new grid takes over only when the blend has arrived, so pausing, slowing or a late grid never makes the wind step). The
+slow layers are on the CPU because plant placement and terrain heights are C#. Moisture is the only part with memory; it starts over after a jump of the clock.
+
+## Terrain
+
+`IWindTerrain.Height(mx, mz, filter)` is the only way the wind asks for the game's terrain; `WindSystem.FieldTerrain` answers it from a
+`DensityField` (heightfields directly, others by a search from above). Which field:
+
+- a scene with an `MCChunkManager` on a flat world: its `PhysicsField`, the same edit-aware ground water and rigidbodies ask;
+- else `WindSystemSettings.detailTerrain` (WindLab, the Wind Maps window), shifted to its gentlest part
+  and lowered by `detailScale` (0.4: at full height the mountains are too steep for grass) (`WindSystem.LabTerrain`).
+
+There is no shared height lookup in the project yet: the "surface column service" of docs/perf-research/2026-12-18-system-map-and-optimizations.md
+section 4.1 is a design. Once it exists, an `IWindTerrain` that reads it is all the wind needs. It must answer on worker threads and always give
+the same height, or trees move.
+
+Tiles are baked once, so digging is not felt by itself: call `WindSystem.InvalidateTerrain(bounds)` after big changes.
+
+## Files made in the Editor
+
+`Config/WindSystem/WindSystem.asset` (settings) and `WorldMap.bytes` (the settled World Domain map; derived, not in git). Without the map file
+Play simulates World Domain first, which takes a few seconds.
+
+## Offline
+
+`Tools~/WindHarness/wind_harness.py test` runs `Tests/EditMode/WindModelTests.cs` without Unity; `maps` draws maps on a stand-in world.
+
+The world wind and the moisture transport follow World Domain, a port of David A. Roberts' work: https://davidar.io/post/sim-glsl. Made to be believable, not a weather model.

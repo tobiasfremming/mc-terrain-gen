@@ -1,5 +1,5 @@
-// Shrub wind + leaf shape, shared by Shaders/Compute/ShrubWind.compute and Shaders/Shrub.shader (procedural shrub plan,
-// Task 3; Scripts/Shrub/ShrubWindModel.cs is the CPU mirror of every function marked "mirror", keep them in step).
+// Shrub wind + leaf shape, shared by Shaders/Compute/ShrubWind.compute, ShrubSystem.compute and Shaders/Shrub.shader
+// (procedural shrub plan, Task 3; Scripts/Shrub/ShrubWindModel.cs is the CPU mirror of every function marked "mirror", keep them in step).
 //
 // Buffers (object space of the shrub, metres; std430):
 //   ShrubSegment / ShrubLeafVolume / ShrubLeaf   the build (ShrubData.cs; layouts mirrored here)
@@ -74,6 +74,41 @@ struct ShrubVolState
     float4 wind;         // xyz wind at the volume (object space, m/s, x the renderer's wind scale), w gust 0..1
     float4 windPrev;     // last frame's
 };
+
+// ---- ShrubSystem records (shrub GPU system plan, Task 5; mirror: ShrubData.cs) -----------------------------------------
+// Ids inside a variant's records stay variant-local; add the variant's first* to index the shared buffers.
+struct ShrubVariant
+{
+    int firstSegment, segmentCount;
+    int firstDepth, depthCount;      // depthCount = _DepthStart entries (chain depths + 1)
+    int firstVolume, volumeCount;
+    int firstLeaf, leafCount;
+    int firstTube, tubeCount;
+    float3 restCentre, restExtents;  // rest AABB (object space)
+};
+
+struct ShrubInstance
+{
+    float4 posScale;     // xyz stool (world), w uniform scale
+    float4 rotation;     // quaternion object -> world
+    uint variant;
+    uint windSlot;       // 0xFFFFFFFF = rest pose
+    uint hash;
+    uint flags;          // bit 0 alive
+};
+
+struct ShrubTube        // filled by Task 6
+{
+    uint segs01, segs23;
+    uint nextPrev;
+    uint sinkParentR;
+    uint flags;
+    float maxRadius;
+    uint axisStart;
+    uint pad;
+};
+
+#define SHRUB_REST_POSE 0xFFFFFFFFu
 
 // ---- wind model constants (mirror: Scripts/Shrub/ShrubWindModel.cs) ------------------------------------------------------------------
 // Per branch level 0 stem, 1 branch, 2 twig, 3 volume leader, 4 volume side twig.
@@ -243,6 +278,19 @@ float3 ShrubMovePoint(float4 q0, float4 q1, float3 pivot, ShrubSegment s, float 
 }
 
 float4 ShrubFrameAt(float4 q0, float4 q1, float t) { return ShrubQNlerp(q0, q1, saturate(t)); }
+
+// ShrubSystem instances: object -> world = position + rotation x (scale x p) (instances never move: prev = now).
+float3 ShrubInstancePoint(ShrubInstance inst, float3 p)
+{
+    precise float3 w = inst.posScale.xyz + ShrubQRotate(inst.rotation, p * inst.posScale.w);
+    return w;
+}
+float3 ShrubInstanceDir(ShrubInstance inst, float3 d) { return ShrubQRotate(inst.rotation, d); }
+float3 ShrubInstanceToObject(ShrubInstance inst, float3 w)
+{
+    return ShrubQRotate(float4(-inst.rotation.xyz, inst.rotation.w), w - inst.posScale.xyz) / max(inst.posScale.w, 1e-6);
+}
+float3 ShrubInstanceToObjectDir(ShrubInstance inst, float3 d) { return ShrubQRotate(float4(-inst.rotation.xyz, inst.rotation.w), d); }
 
 // ---- leaf thinning with distance (per volume; the cull kernel and the vertex shader agree) --------------------------
 // thin: x start (m), y end (m), z LOD distance (m), w keep fraction at the end

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 // The game's own terrain on top of the World Domain elevation, metres, at map metres (any thread). filter: ignore detail finer than this.
@@ -68,6 +69,54 @@ public sealed class WindModel
         return s / w;
     }
 
+    // BroadElevation at every cell of a tile. It is smooth, so every fourth point and a blend between is the same to well under a metre.
+    float[] BroadGrid(double x0, double z0, float cell, double radius)
+    {
+        const int step = 4, n = N / step + 2;
+        var a = new float[n * n]; var o = new float[N * N];
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++) a[j * n + i] = BroadElevation(x0 + (i * step - 1.5) * cell, z0 + (j * step - 1.5) * cell, radius);
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < N; i++)
+            {
+                float fx = (i + 2f) / step, fz = (j + 2f) / step; int k = (int)fx, l = (int)fz, c = l * n + k; fx -= k; fz -= l;
+                o[j * N + i] = Mathf.Lerp(Mathf.Lerp(a[c], a[c + 1], fx), Mathf.Lerp(a[c + n], a[c + n + 1], fx), fz);
+            }
+        return o;
+    }
+
+    // Tiles overlap by half, so each quarter of terrain heights serves four of them. Heights are what a local bake mostly waits for.
+    const int Q = N / 2;
+    readonly Dictionary<(long, long), Lazy<float[]>> quarters = new Dictionary<(long, long), Lazy<float[]>>();
+
+    float[] LocalGround(double x0, double z0)
+    {
+        var o = new float[N * N]; double size = Q * (double)p.localCell;
+        long kx = (long)Math.Round(x0 / size), kz = (long)Math.Round(z0 / size);
+        for (int b = 0; b < 4; b++)
+        {
+            long qx = kx + (b & 1), qz = kz + (b >> 1);
+            Lazy<float[]> lazy;
+            lock (quarters)
+                if (!quarters.TryGetValue((qx, qz), out lazy))
+                {
+                    if (quarters.Count >= 2 * p.maxTiles) quarters.Clear();   // only a shortcut: they are computed again
+                    quarters.Add((qx, qz), lazy = new Lazy<float[]>(() =>
+                    {
+                        var g = new float[Q * Q];
+                        for (int j = 0; j < Q; j++)
+                            for (int i = 0; i < Q; i++) g[j * Q + i] = Ground(qx * size + (i + 0.5) * p.localCell, qz * size + (j + 0.5) * p.localCell, p.localCell);
+                        return g;
+                    }));
+                }
+            float[] src;
+            try { src = lazy.Value; }
+            catch { lock (quarters) quarters.Remove((qx, qz)); throw; }
+            for (int j = 0; j < Q; j++) Array.Copy(src, j * Q, o, ((b >> 1) * Q + j) * N + (b & 1) * Q, Q);
+        }
+        return o;
+    }
+
     // ---- tiles --------------------------------------------------------------------------------------------------------
 
     const int N = WindTerrainTile.N;
@@ -75,16 +124,15 @@ public sealed class WindModel
     WindTerrainTile BakeRegion(double x0, double z0)
     {
         float cell = p.regionCell;
-        var ground = new float[N * N]; var broad = new float[N * N];
+        var ground = new float[N * N];
         double wide = Math.Max(world.BroadScale, 6.0 * cell);
         for (int j = 0; j < N; j++)
             for (int i = 0; i < N; i++)
             {
                 double mx = x0 + (i + 0.5) * cell, mz = z0 + (j + 0.5) * cell;
                 ground[j * N + i] = Mathf.Max(0f, MapElevation(mx, mz));
-                broad[j * N + i] = BroadElevation(mx, mz, wide);
             }
-        var t = new WindTerrainTile(x0, z0, cell, ground, broad, p.layerDepth.y, p);
+        var t = new WindTerrainTile(x0, z0, cell, ground, BroadGrid(x0, z0, cell, wide), p.layerDepth.y, p);
         // coast and surface, from the map
         double e = Math.Max(cell, frame.HeightM / map.height);
         for (int j = 0; j < N; j++)
@@ -105,17 +153,10 @@ public sealed class WindModel
     WindTerrainTile BakeLocal(double x0, double z0)
     {
         float cell = p.localCell;
-        var ground = new float[N * N]; var broad = new float[N * N];
-        double wide = 6.0 * p.regionCell;
+        var ground = LocalGround(x0, z0);
+        var broad = BroadGrid(x0, z0, cell, 6.0 * p.regionCell);
         float mean = 0f;
-        for (int j = 0; j < N; j++)
-            for (int i = 0; i < N; i++)
-            {
-                double mx = x0 + (i + 0.5) * cell, mz = z0 + (j + 0.5) * cell;
-                float above = Ground(mx, mz, cell);
-                ground[j * N + i] = above;
-                mean += above - (broad[j * N + i] = BroadElevation(mx, mz, wide));
-            }
+        for (int i = 0; i < ground.Length; i++) mean += ground[i] - broad[i];
         mean /= N * N;   // the terrain's own base height is not an obstacle
         for (int i = 0; i < broad.Length; i++) broad[i] += mean;
         var t = new WindTerrainTile(x0, z0, cell, ground, broad, p.layerDepth.z, p);
@@ -166,7 +207,7 @@ public sealed class WindModel
     // The terrain's part of a sample: it does not depend on the wind or the time. False: no local cell.
     internal bool Cells(double mx, double mz, Span<float> r, Span<float> l, bool mayBake, WindLayer deepest)
     {
-        if (!region.Sample(mx, mz, r, mayBake))
+        if (deepest == WindLayer.World || !region.Sample(mx, mz, r, mayBake))
         {
             r.Clear(); r[0] = 1f; r[3] = 1f; r[17] = 1e9f; r[20] = Roughness(mx, mz); r[22] = 1f;
             r[16] = Mathf.Max(0f, MapElevation(mx, mz));
@@ -248,7 +289,20 @@ public sealed class WindModel
         return 1f - WindTerrainTile.Smooth(maxWind - half, maxWind + half, strongWind);
     }
 
-    public void InvalidateLocal(double minX, double minZ, double maxX, double maxZ) => local.Invalidate(minX, minZ, maxX, maxZ);
+    public void InvalidateLocal(double minX, double minZ, double maxX, double maxZ)
+    {
+        lock (quarters) quarters.Clear();
+        local.Invalidate(minX, minZ, maxX, maxZ);
+    }
+
+    // Bakes what a rectangle needs, several tiles at once. longTerm: also what LongTermWind reads. Blocks.
+    public void Prewarm(double minX, double minZ, double maxX, double maxZ, WindLayer deepest, bool longTerm = false)
+    {
+        if (deepest == WindLayer.World) return;
+        double edge = longTerm ? local.Spacing * 2.0 : 0.0;   // exposure reads the region layer all over its tiles
+        region.Prewarm(minX - edge, minZ - edge, maxX + edge, maxZ + edge);
+        if (deepest == WindLayer.Local) local.Prewarm(minX, minZ, maxX, maxZ, longTerm);
+    }
 }
 
 // A fixed grid of points whose terrain cells are fetched once and then composed with any number of winds: what the runtime texture and the
@@ -267,6 +321,7 @@ public sealed class WindGrid
         this.model = model; this.x0 = x0; this.z0 = z0; this.cell = cell; this.nx = nx; this.nz = nz;
         region = new float[nx * nz * S];
         if (deepest == WindLayer.Local) local = new float[nx * nz * S];
+        model.Prewarm(x0, z0, x0 + nx * cell, z0 + nz * cell, deepest);
         for (int j = 0; j < nz; j++)
             for (int i = 0; i < nx; i++)
             {

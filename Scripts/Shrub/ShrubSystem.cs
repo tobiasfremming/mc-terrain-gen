@@ -1,0 +1,1005 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Profiling;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+
+// Knobs of one ShrubSystem (shrub GPU system plan, Task 5). Leaf, LOD and wind values are ShrubRenderer's defaults.
+[Serializable]
+public class ShrubSystemSettings
+{
+    [Header("Wind")]
+    [Tooltip("m from the eye: instances within it get a wind state (nearest first, kept while in range); farther ones draw the rest pose.")]
+    public float windDistance = 40f;
+    [Tooltip("Wind states (slots) in the pool: at most this many instances move at once (one CSStep group each).")]
+    public int windPool = 16;
+    [Tooltip("x the wind field's speed at the shrub (1 = the scene's wind).")]
+    [Range(0f, 3f)] public float windScale = 1f;
+    [Tooltip("Benders (GrassBender, the 8 nearest the eye) push branches; their push x this.")]
+    [Range(0f, 3f)] public float trampleScale = 1f;
+    [Tooltip("m above a bender's foot over which its push fades out.")]
+    public float trampleHeight = 1.4f;
+
+    [Header("Leaf distance (as ShrubRenderer)")]
+    public float thinStart = 12f;
+    public float thinEnd = 45f;
+    [Range(0.05f, 1f)] public float keepFar = 0.35f;
+    public float lodDistance = 14f;
+    public Vector2 farShading = new Vector2(4f, 30f);
+    public Vector2 billboard = new Vector2(8f, 35f);
+
+    [Header("Bark LOD (as ShrubRenderer)")]
+    public Vector2 barkLodDistances = new Vector2(10f, 24f);
+    public float barkLodFade = 2f;
+
+    [Header("Culling")]
+    [Tooltip("m: Hi-Z depth margin for the instance and leaf box tests.")]
+    public float occlusionDepthMargin = 0.05f;
+    public ShadowCastingMode shadows = ShadowCastingMode.On;
+    [Tooltip("Layer the draws go on (cameras must render it).")]
+    public int layer = 0;
+
+    [Header("List capacities (counts clamp to these; the HUD shows % full)")]
+    [Tooltip("Instances (add / remove; at most 65535: the part pass's dispatch y).")]
+    public int instanceCapacity = 1024;
+    [Tooltip("Entries per leaf list (near, far, shadow).")]
+    public int leafListCapacity = 16384;
+    [Tooltip("Instances per mesh-bark list (one per variant x LOD x camera / shadow-only).")]
+    public int barkListCapacity = 256;
+    [Tooltip("Entries per tube list (Task 6; 0 = no tube lists).")]
+    public int tubeListCapacity = 0;
+}
+
+// Last stats read back (twice a second) from the stats camera's cull.
+public struct ShrubSystemStats
+{
+    public bool valid;
+    public int instances, windSlotsActive, segmentsStepped;
+    public int instancesVisible, instancesOccluded, instancesFrustum, instancesShadowOnly;
+    public int leavesNear, leavesFar, leavesShadow, leavesFrustum, leavesOccluded;
+    public int tubesBin0, tubesBin1, tubesBin2, tubesShadow, tubesFrustum, tubesOccluded;
+    public int barkVertsSubmitted, barkInstancesDrawn, barkShadowOnlyDrawn;
+    // 0..1: the fullest list of each kind (1 = at capacity, entries may be dropped)
+    public float leafListFull, barkListFull, tubeListFull;
+}
+
+// Every shrub of one species through one instanced system (shrub GPU system plan, Task 5), like a GrassSystem layer:
+// a plain class the owner creates, ticks from LateUpdate and disposes. Variants are built once (ShrubBuild) and packed
+// into shared buffers (ShrubSystemCpu.Pack); instances (transform + variant) share them.
+//
+// Frame flow:
+//   Tick (owner's LateUpdate)  wind slots for the instances nearest the eye (ShrubSystemCpu.AssignWindSlots), then ONE
+//                              CSStep dispatch, one group per active slot ("Shrub.Wind").
+//   beginCameraRendering       per camera, in one CommandBuffer timed as "Shrub.Cull": CSShrubClear, CSInstanceCull
+//                              (instance box: frustum, Hi-Z, shadow sweep), CopyBuffer the dispatch args, CSLeafCull
+//                              (DispatchIndirect, y = listed instance), CSFinalize, CopyBuffer the draw / mesh args (and
+//                              the stats copy for the stats camera); then the draws: Graphics.RenderMeshIndirect per
+//                              (variant, LOD) camera list (casts) and shadow-only list (ShadowsOnly), leaves near / far /
+//                              shadow with RenderPrimitivesIndexedIndirect.
+// The old per-shrub ShrubRenderer stays as the F3 baseline (ShrubWind.compute untouched). Instances do not move.
+// World-scale hooks (comments only): a far-instance list in CSInstanceCull (impostors), GPU-side slot assignment when
+// instance counts outgrow the CPU pass, the per-camera CPU list estimate in DrawBark (O(instances)).
+public sealed class ShrubSystem : IDisposable
+{
+    public enum BarkMode { Mesh, Tubes }
+
+    // ---- counter layout (= ShrubSystem.compute #defines) ----
+    public const int DrawWords = 5, Draws = 7;
+    public const int DrawTube0 = 0, DrawTubeShadow = 3, DrawLeafNear = 4, DrawLeafFar = 5, DrawLeafShadow = 6;
+    public const int CInstVisible = 35, CInstOccluded = 36, CInstFrustum = 37, CInstShadow = 38;
+    public const int CLeafFrustum = 39, CLeafOccluded = 40, CTubeFrustum = 41, CTubeOccluded = 42;
+    public const int CounterWords = 43, DispatchWords = 6, BarkLods = 3;
+    const int NearIndexCount = 63, FarIndexCount = 30, MaxBenders = 8;
+    const int SegStateStride = 48, SegFrameStride = 96, VolStateStride = 96;
+
+    // ---- public toggles (GrassLab 1-6, F3; Task 7 wires them) ----
+    public BarkMode barkMode = BarkMode.Mesh;   // Tubes falls back to Mesh until Task 6
+    public bool drawEnabled = true, drawBark = true, drawLeaves = true, leafShadows = true, barkShadows = true, windStep = true;
+    public bool occlusionCulling = true;
+    [Tooltip("0 off, 1 colour by branch level, 2 the wind response as heat.")]
+    public int debugView;
+    [Tooltip("The camera whose cull the stats come from, and whose eye picks the wind slots. Empty: stats from whichever camera culled last, slots from Camera.main.")]
+    public Camera statsCamera;
+
+    public ShrubSystemSettings Settings => _settings;
+    public ShrubSystemStats Stats => _stats;
+    public int VariantCount => _variants.Count;
+    public int InstanceCount => _aliveCount;
+    public int SegmentsStepped { get; private set; }
+    public int WindSlotsActive { get; private set; }
+    public ShrubData Variant(int i) => _variants[i];
+
+    static CustomSampler s_windSampler, s_cullSampler;
+    static CustomSampler WindSampler => s_windSampler ??= CustomSampler.Create(ShrubRenderer.WindSamplerName, true);
+    static CustomSampler CullSampler => s_cullSampler ??= CustomSampler.Create(ShrubRenderer.CullSamplerName, true);
+
+    readonly ShrubSpecies _species;
+    readonly ComputeShader _cs;
+    readonly Material _barkMat, _leafMat, _tubeMat;
+    readonly ShrubSystemSettings _settings;
+    readonly int _kStep, _kClear, _kInstCull, _kLeafCull, _kFinalize;
+
+    // variants (CPU)
+    readonly List<ShrubData> _variants = new List<ShrubData>();
+    readonly List<ShrubVariant> _variantRest = new List<ShrubVariant>();   // rest AABB only, before packing
+    ShrubSystemCpu.Packed _packed;
+    bool _variantsDirty;
+    int _meshLists;
+    int[] _meshVerts;   // per mesh list: the LOD mesh's vertex count (stats)
+    // instances (CPU)
+    readonly List<ShrubInstance> _instances = new List<ShrubInstance>();
+    readonly List<Vector3> _positions = new List<Vector3>();
+    readonly List<bool> _alive = new List<bool>();
+    readonly List<Vector3> _boxCentre = new List<Vector3>();
+    readonly Stack<int> _free = new Stack<int>();
+    readonly List<int> _dirty = new List<int>();
+    int _aliveCount;
+    Bounds _allBounds;
+    bool _boundsDirty = true;
+    // wind slots
+    int[] _slotOf, _instanceOfSlot, _slotOfBefore;
+    float[] _slotAge, _slotLeave;
+    bool[] _slotReset;
+    uint[] _windSlotData;
+    bool _windFrozen, _freezeNext;
+    // GPU
+    GraphicsBuffer _variantBuf, _segments, _depthStart, _segVolume, _volumes, _leaves, _segState, _segFrames, _volState;
+    GraphicsBuffer _instanceBuf, _windSlots, _listed, _partList, _leafIndices;
+    GraphicsBuffer _counters, _args, _dispatch, _dispatchArgs, _meshCounters, _meshArgs, _meshInit;
+    GraphicsBuffer _statsCounters, _statsMesh;
+    CommandBuffer _windCmd, _cullCmd;
+    int _offNear, _offFar, _offShadow, _offTube, _offBark;
+    MaterialPropertyBlock _mpbNear, _mpbFar, _mpbShadow;
+    MaterialPropertyBlock[] _mpbBark;
+    bool[] _listUsed, _listUsedStats;   // this camera's draw estimate; the stats camera's copy (FillStats)
+    readonly int[] _i4LeafIdx = new int[4], _i4TubeIdx = new int[4], _i4Offsets = new int[4], _i4TubeOff = new int[4], _i4Caps = new int[4], _i4Dispatch = new int[4];
+    readonly Plane[] _planes = new Plane[6];
+    readonly Vector4[] _planeVec = new Vector4[6];
+    readonly Vector4[] _noMips = new Vector4[GrassHiZCpu.MaxMips];
+    readonly Vector4[] _benders = new Vector4[MaxBenders * 2];
+    readonly Vector4[] _benderY = new Vector4[MaxBenders];
+    readonly List<KeyValuePair<float, int>> _benderCand = new List<KeyValuePair<float, int>>();
+    ShrubSystemStats _stats;
+    float _nextStats;
+    bool _statsPending;
+    int _statsGen;
+    uint[] _statsC, _statsM;
+    bool _disposed;
+
+    static readonly int
+        kVariants = Shader.PropertyToID("_Variants"), kInstances = Shader.PropertyToID("_Instances"),
+        kSegments = Shader.PropertyToID("_Segments"), kDepthStart = Shader.PropertyToID("_DepthStart"),
+        kSegVolume = Shader.PropertyToID("_SegVolume"), kVolumes = Shader.PropertyToID("_Volumes"),
+        kLeaves = Shader.PropertyToID("_Leaves"), kWindSlots = Shader.PropertyToID("_WindSlots"),
+        kSegState = Shader.PropertyToID("_SegState"), kSegFrames = Shader.PropertyToID("_SegFrames"),
+        kVolState = Shader.PropertyToID("_VolState"), kSegFramesRO = Shader.PropertyToID("_SegFramesRO"),
+        kCounters = Shader.PropertyToID("_ShrubCounters"), kDispatch = Shader.PropertyToID("_ShrubDispatch"),
+        kMeshCounters = Shader.PropertyToID("_ShrubMeshCounters"), kMeshInit = Shader.PropertyToID("_ShrubMeshInit"),
+        kPartList = Shader.PropertyToID("_ShrubPartList"), kListed = Shader.PropertyToID("_ShrubListedInstances"),
+        kInstanceCount = Shader.PropertyToID("_InstanceCount"), kSegStride = Shader.PropertyToID("_SegStride"),
+        kVolStride = Shader.PropertyToID("_VolStride"), kMaxDepth = Shader.PropertyToID("_MaxDepthEntries"),
+        kMeshWords = Shader.PropertyToID("_MeshWords"), kLeafIndexCounts = Shader.PropertyToID("_LeafIndexCounts"),
+        kTubeIndexCounts = Shader.PropertyToID("_TubeIndexCounts"), kListOffsets = Shader.PropertyToID("_ShrubListOffsets"),
+        kTubeOffsets = Shader.PropertyToID("_ShrubTubeOffsets"), kCaps = Shader.PropertyToID("_ShrubCaps"),
+        kDispatchInit = Shader.PropertyToID("_ShrubDispatchInit"), kBarkLod = Shader.PropertyToID("_ShrubBarkLod"),
+        kStep = Shader.PropertyToID("_Step"), kBenders = Shader.PropertyToID("_ShrubBenders"),
+        kBenderY = Shader.PropertyToID("_ShrubBenderY"), kBenderCount = Shader.PropertyToID("_ShrubBenderCount"),
+        kEye = Shader.PropertyToID("_ShrubEye"), kThin = Shader.PropertyToID("_ShrubThin"),
+        kFrustum = Shader.PropertyToID("_ShrubFrustum"), kSun = Shader.PropertyToID("_ShrubSun"),
+        kShadow = Shader.PropertyToID("_ShrubShadow"), kReach0 = Shader.PropertyToID("_ShrubWindReach0"),
+        kReachK = Shader.PropertyToID("_ShrubWindReachK"),
+        kHiZ = Shader.PropertyToID("_ShrubHiZ"), kHiZViewProj = Shader.PropertyToID("_ShrubHiZViewProj"),
+        kHiZSize = Shader.PropertyToID("_ShrubHiZSize"), kHiZMips = Shader.PropertyToID("_ShrubHiZMips"),
+        kHiZParams = Shader.PropertyToID("_ShrubHiZParams"), kHiZCamFwd = Shader.PropertyToID("_ShrubHiZCamFwd"),
+        kWindTex = Shader.PropertyToID("_WindTex"), kWindOrigin = Shader.PropertyToID("_WindOrigin"),
+        kWindGlobal = Shader.PropertyToID("_WindGlobal"), kWindSwayTime = Shader.PropertyToID("_WindSwayTime"),
+        // shader (property blocks)
+        kShVariants = Shader.PropertyToID("_ShrubVariants"), kShInstances = Shader.PropertyToID("_ShrubInstances"),
+        kShListOffset = Shader.PropertyToID("_ShrubListOffset"), kShSegStride = Shader.PropertyToID("_ShrubSegStride"),
+        kShVolStride = Shader.PropertyToID("_ShrubVolStride"), kShade = Shader.PropertyToID("_ShrubShade"),
+        kDebug = Shader.PropertyToID("_ShrubDebug"), kLodFade = Shader.PropertyToID("_ShrubLodFade"),
+        kLeafRegion = Shader.PropertyToID("_ShrubLeafRegion"),
+        kBarkTile = Shader.PropertyToID("_BarkTile"), kBarkTint = Shader.PropertyToID("_BarkTint"),
+        kYoungTint = Shader.PropertyToID("_YoungBarkTint"), kLeafTop = Shader.PropertyToID("_LeafTop"),
+        kLeafUnder = Shader.PropertyToID("_LeafUnder"), kLeafAutumn = Shader.PropertyToID("_LeafAutumn"),
+        kTranslucency = Shader.PropertyToID("_Translucency"), kYellow = Shader.PropertyToID("_YellowFrac"),
+        kDamage = Shader.PropertyToID("_DamageFrac"), kWidth = Shader.PropertyToID("_WidthRatio"),
+        kTeeth = Shader.PropertyToID("_Teeth");
+
+    // tube may be null until Task 6.
+    public ShrubSystem(ShrubSpecies species, ComputeShader compute, Material barkInstanced, Material leafInstanced, Material tube,
+                       ShrubSystemSettings settings)
+    {
+        _species = species;
+        _cs = compute;
+        _barkMat = barkInstanced;
+        _leafMat = leafInstanced;
+        _tubeMat = tube;
+        _settings = settings ?? new ShrubSystemSettings();
+        if (_species == null || _species.grammar == null) Debug.LogWarning("ShrubSystem: no species / grammar");
+        if (_cs == null || _barkMat == null || _leafMat == null) Debug.LogWarning("ShrubSystem: assign the compute and both instanced materials");
+        if (_barkMat != null && !_barkMat.IsKeywordEnabled("_SHRUB_INSTANCED"))
+            Debug.LogWarning("ShrubSystem: the bark material has no _SHRUB_INSTANCED (Materials/ShrubBarkInstanced.mat)");
+        if (_leafMat != null && !(_leafMat.IsKeywordEnabled("_SHRUB_INSTANCED") && _leafMat.IsKeywordEnabled("_SHRUB_LEAF")))
+            Debug.LogWarning("ShrubSystem: the leaf material needs _SHRUB_LEAF and _SHRUB_INSTANCED (Materials/ShrubLeafInstanced.mat)");
+        if (_cs != null)
+        {
+            _kStep = _cs.FindKernel("CSStep");
+            _kClear = _cs.FindKernel("CSShrubClear");
+            _kInstCull = _cs.FindKernel("CSInstanceCull");
+            _kLeafCull = _cs.FindKernel("CSLeafCull");
+            _kFinalize = _cs.FindKernel("CSFinalize");
+        }
+        int cap = Mathf.Clamp(_settings.instanceCapacity, 1, 65535);
+        _slotOf = new int[cap];
+        _slotOfBefore = new int[cap];
+        for (int i = 0; i < cap; i++) _slotOf[i] = -1;
+        int pool = Mathf.Max(1, _settings.windPool);
+        _instanceOfSlot = new int[pool];
+        for (int s = 0; s < pool; s++) _instanceOfSlot[s] = -1;
+        _slotAge = new float[pool];
+        _slotLeave = new float[pool];
+        for (int s = 0; s < pool; s++) _slotLeave[s] = -1f;
+        _slotReset = new bool[pool];
+        _windSlotData = new uint[pool * 4];
+        RenderPipelineManager.beginCameraRendering += OnBeginCamera;
+    }
+
+    // ---- variants and instances ------------------------------------------------------------------------------------
+    // Builds one variant of the species (once; instances share it). -1 when the build fails.
+    // Add every variant before the instances: a variant added later repacks the shared buffers on the next Tick, and
+    // every wind slot restarts from rest (one visible settle of every moving shrub).
+    public int AddVariant(uint seed)
+    {
+        if (_disposed || _species == null || _species.grammar == null) return -1;
+        if (_aliveCount > 0 && _segments != null)
+            Debug.LogWarning("ShrubSystem: AddVariant after instances were drawn repacks the variants and resets every wind slot to rest; add variants first");
+        ShrubData d = ShrubBuild.Build(_species, seed);
+        if (d == null || d.Segments == null || d.Segments.Length == 0) { Debug.LogWarning("ShrubSystem: variant " + seed + " built nothing"); return -1; }
+        ShrubSystemCpu.RestBounds(d, out Vector3 c, out Vector3 e);
+        _variants.Add(d);
+        _variantRest.Add(new ShrubVariant { restCentre = c, restExtents = e });
+        _variantsDirty = true;
+        return _variants.Count - 1;
+    }
+
+    // A placed shrub (instances do not move). -1 when the variant is unknown or the capacity is full.
+    public int AddInstance(int variant, Vector3 pos, Quaternion rot, float scale)
+    {
+        if (_disposed || variant < 0 || variant >= _variants.Count) return -1;
+        int id;
+        if (_free.Count > 0) id = _free.Pop();
+        else
+        {
+            id = _instances.Count;
+            if (id >= _slotOf.Length) { Debug.LogWarning("ShrubSystem: instanceCapacity " + _slotOf.Length + " reached"); return -1; }
+            _instances.Add(default); _positions.Add(default); _alive.Add(false); _boxCentre.Add(default);
+        }
+        float n = Mathf.Sqrt(rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w);
+        if (!(n > 1e-6f)) rot = Quaternion.identity; else rot = new Quaternion(rot.x / n, rot.y / n, rot.z / n, rot.w / n);
+        scale = Mathf.Max(1e-3f, scale);
+        _instances[id] = new ShrubInstance
+        {
+            posScale = new Vector4(pos.x, pos.y, pos.z, scale),
+            rotation = new Vector4(rot.x, rot.y, rot.z, rot.w),
+            variant = (uint)variant,
+            windSlot = ShrubInstance.RestPose,
+            hash = WorldHash(pos, (uint)variant),
+            flags = ShrubInstance.FlagAlive,
+        };
+        _positions[id] = pos;
+        _alive[id] = true;
+        _boxCentre[id] = ShrubSystemCpu.InstanceBounds(_variantRest[variant], pos, rot, scale).center;
+        _slotOf[id] = -1;
+        _aliveCount++;
+        _dirty.Add(id);
+        _boundsDirty = true;
+        return id;
+    }
+
+    public void RemoveInstance(int id)
+    {
+        if (_disposed || id < 0 || id >= _instances.Count || !_alive[id]) return;
+        _alive[id] = false;
+        var r = _instances[id];
+        r.flags = 0u;
+        r.windSlot = ShrubInstance.RestPose;
+        _instances[id] = r;
+        int s = _slotOf[id];
+        if (s >= 0 && s < _instanceOfSlot.Length && _instanceOfSlot[s] == id) _instanceOfSlot[s] = -1;
+        _slotOf[id] = -1;
+        _free.Push(id);
+        _aliveCount--;
+        _dirty.Add(id);
+        _boundsDirty = true;
+    }
+
+    public void SetWindDistance(float m) => _settings.windDistance = Mathf.Max(0f, m);
+
+    // World-keyed (review fix 2): the position quantised to 1 cm (+ the variant), never the insertion order, so a
+    // shrub keeps its leaf LOD dither whatever order a scatter or a stream adds it in.
+    static uint WorldHash(Vector3 p, uint variant)
+    {
+        uint h = Hash((uint)Mathf.RoundToInt(p.x * 100f) * 0x9E3779B1u);
+        h = Hash(h ^ (uint)Mathf.RoundToInt(p.y * 100f) * 0x85EBCA77u);
+        h = Hash(h ^ (uint)Mathf.RoundToInt(p.z * 100f) * 0xC2B2AE3Du);
+        return Hash(h ^ variant * 0x27D4EB2Fu);
+    }
+
+    static uint Hash(uint h)
+    {
+        h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+        return h;
+    }
+
+    // ---- GPU resources -----------------------------------------------------------------------------------------------
+    bool EnsureGpu()
+    {
+        if (_disposed || _cs == null || _barkMat == null || _leafMat == null || _variants.Count == 0) return false;
+        int cap = _slotOf.Length;
+        if (_instanceBuf == null)
+        {
+            _instanceBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, cap, ShrubInstance.Stride);
+            _instanceBuf.SetData(new ShrubInstance[cap]);
+            _listed = new GraphicsBuffer(GraphicsBuffer.Target.Structured, cap, 8);
+            _windSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _instanceOfSlot.Length, 16);
+            _counters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, CounterWords, 4);
+            // CopyBuffer needs equal sizes: the args mirror all 43 words (the last 8 are never read as args)
+            _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
+            _args.SetData(new uint[CounterWords]);
+            _statsCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
+            _statsCounters.SetData(new uint[CounterWords]);
+            _dispatch = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, DispatchWords, 4);
+            _dispatchArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, DispatchWords, 4);
+            _dispatchArgs.SetData(new uint[DispatchWords]);
+            _leafIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, NearIndexCount + FarIndexCount, 2);
+            _leafIndices.SetData(ShrubRenderer.LeafIndices());
+            _mpbNear = new MaterialPropertyBlock(); _mpbFar = new MaterialPropertyBlock(); _mpbShadow = new MaterialPropertyBlock();
+        }
+        if (_variantsDirty) RebuildVariantBuffers();
+        if (_boundsDirty) RecomputeBounds();
+        UploadDirty();
+        return _segments != null;
+    }
+
+    void RebuildVariantBuffers()
+    {
+        _variantsDirty = false;
+        void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
+        R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves);
+        R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _partList);
+        R(ref _meshCounters); R(ref _meshArgs); R(ref _meshInit); R(ref _statsMesh);
+        _statsGen++; _statsPending = false;
+
+        _packed = ShrubSystemCpu.Pack(_variants);
+        var p = _packed;
+        int pool = _instanceOfSlot.Length;
+        _variantBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, p.variants.Length, ShrubVariant.Stride);
+        _variantBuf.SetData(p.variants);
+        _segments = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.segments.Length), ShrubSegment.Stride);
+        _segments.SetData(p.segments);
+        _depthStart = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.depthStart.Length), 4);
+        _depthStart.SetData(p.depthStart);
+        // each segment's volume ownership (ShrubWindModel.SegmentVolumes), static per variant (ShrubRenderer kept it in
+        // the spring state; a slot changes variants here)
+        var sv = new Vector2[Mathf.Max(1, p.segments.Length)];
+        for (int k = 0; k < _variants.Count; k++)
+        {
+            ShrubWindModel.SegmentVolumes(_variants[k], out int[] vol, out float[] dist);
+            int o = p.variants[k].firstSegment;
+            for (int i = 0; i < vol.Length; i++) sv[o + i] = new Vector2(vol[i], dist[i]);
+        }
+        _segVolume = new GraphicsBuffer(GraphicsBuffer.Target.Structured, sv.Length, 8);
+        _segVolume.SetData(sv);
+        _volumes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.volumes.Length), ShrubLeafVolume.Stride);
+        if (p.volumes.Length > 0) _volumes.SetData(p.volumes);
+        _leaves = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.leaves.Length), ShrubLeaf.Stride);
+        if (p.leaves.Length > 0) _leaves.SetData(p.leaves);
+        // wind pools (zeroed: CSStep resets a slot when it is assigned; the compose's fresh test handles zero frames)
+        _segState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool * p.segStride, SegStateStride);
+        _segState.SetData(new Vector4[pool * p.segStride * 3]);
+        _segFrames = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool * p.segStride, SegFrameStride);
+        _segFrames.SetData(new Vector4[pool * p.segStride * 6]);
+        _volState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool * p.volStride, VolStateStride);
+        _volState.SetData(new Vector4[pool * p.volStride * 6]);
+
+        // part lists: leaf near | far | shadow | tube bins 0-2 | tube shadow | mesh-bark lists
+        int leafCap = Mathf.Max(1, _settings.leafListCapacity), tubeCap = Mathf.Max(0, _settings.tubeListCapacity);
+        int barkCap = Mathf.Max(1, _settings.barkListCapacity);
+        _meshLists = _variants.Count * BarkLods * 2;
+        _offNear = 0; _offFar = leafCap; _offShadow = 2 * leafCap; _offTube = 3 * leafCap; _offBark = _offTube + 4 * tubeCap;
+        _partList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _offBark + _meshLists * barkCap, 8);
+
+        // mesh-bark args: per list (index count, 0, start index, base vertex, 0) of its LOD mesh's submesh 0
+        int words = _meshLists * DrawWords;
+        var init = new uint[words];
+        _meshVerts = new int[_meshLists];
+        for (int v = 0; v < _variants.Count; v++)
+            for (int lod = 0; lod < BarkLods; lod++)
+            {
+                Mesh m = BarkMesh(v, lod);
+                for (int kind = 0; kind < 2; kind++)
+                {
+                    int list = MeshList(v, lod, kind == 1);
+                    if (m == null) continue;
+                    init[list * DrawWords + 0] = m.GetIndexCount(0);
+                    init[list * DrawWords + 2] = m.GetIndexStart(0);
+                    init[list * DrawWords + 3] = m.GetBaseVertex(0);
+                    _meshVerts[list] = m.vertexCount;
+                }
+            }
+        _meshInit = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words, 4);
+        _meshInit.SetData(init);
+        _meshCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, words, 4);
+        _meshArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, words, 4);
+        _meshArgs.SetData(new uint[words]);
+        _statsMesh = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource | GraphicsBuffer.Target.CopyDestination, words, 4);
+        _statsMesh.SetData(new uint[words]);
+        _mpbBark = new MaterialPropertyBlock[_meshLists];
+        _listUsed = new bool[_meshLists];
+        _listUsedStats = new bool[_meshLists];
+
+        // every slot restarts from rest (the strides may have changed)
+        for (int i = 0; i < _instances.Count; i++)
+        {
+            if (_slotOf[i] < 0) continue;
+            _slotOf[i] = -1;
+            var r = _instances[i]; r.windSlot = ShrubInstance.RestPose; _instances[i] = r;
+            _dirty.Add(i);
+        }
+        for (int s = 0; s < _instanceOfSlot.Length; s++) { _instanceOfSlot[s] = -1; _slotAge[s] = 0f; _slotLeave[s] = -1f; _slotReset[s] = false; }
+    }
+
+    static int MeshList(int variant, int lod, bool shadowOnly) => (variant * BarkLods + lod) * 2 + (shadowOnly ? 1 : 0);
+
+    Mesh BarkMesh(int v, int lod)
+    {
+        var d = _variants[v];
+        if (lod <= 0 || d.BarkLods == null || lod - 1 >= d.BarkLods.Length || d.BarkLods[lod - 1] == null) return d.Bark;
+        return d.BarkLods[lod - 1];
+    }
+
+    void RecomputeBounds()
+    {
+        _boundsDirty = false;
+        bool any = false;
+        for (int i = 0; i < _instances.Count; i++)
+        {
+            if (!_alive[i]) continue;
+            var r = _instances[i];
+            var b = ShrubSystemCpu.InstanceBounds(_variantRest[(int)r.variant], _positions[i],
+                new Quaternion(r.rotation.x, r.rotation.y, r.rotation.z, r.rotation.w), r.posScale.w);
+            if (!any) { _allBounds = b; any = true; } else _allBounds.Encapsulate(b);
+        }
+        if (!any) _allBounds = new Bounds(Vector3.zero, Vector3.one);
+    }
+
+    // sub-range SetData per changed instance
+    void UploadDirty()
+    {
+        if (_instanceBuf == null || _dirty.Count == 0) return;
+        var one = new ShrubInstance[1];
+        foreach (int id in _dirty)
+        {
+            if (id < 0 || id >= _instances.Count) continue;
+            one[0] = _instances[id];
+            _instanceBuf.SetData(one, 0, id, 1);
+        }
+        _dirty.Clear();
+    }
+
+    // ---- wind (once per frame) -------------------------------------------------------------------------------------
+    // The owner's LateUpdate: wind slots, then one CSStep dispatch for every slotted instance.
+    public void Tick(float dt)
+    {
+        if (_disposed) return;
+        if (!drawEnabled) { _freezeNext = true; SegmentsStepped = 0; return; }
+        if (!EnsureGpu()) return;
+        // windStep off (key 5): one frozen step (dt = 0: every Prev = now), then none until it is back on; slots stay put
+        if (windStep || !_windFrozen || _freezeNext)
+        {
+            if (windStep) AssignSlots(dt);
+            UploadDirty();
+            Step(windStep && !_freezeNext && Application.isPlaying ? dt : 0f);
+            _freezeNext = false;
+            _windFrozen = !windStep;
+        }
+        else SegmentsStepped = 0;
+        PumpStats();
+    }
+
+    Camera WindCamera() => statsCamera != null ? statsCamera : Camera.main;
+
+    void AssignSlots(float dt)
+    {
+        Camera cam = WindCamera();
+        if (cam == null) return;
+        Vector3 eye = PlantCullFreeze.CullEye(cam, cam.transform.position);
+        int n = _instances.Count;
+        Array.Copy(_slotOf, _slotOfBefore, n);
+        ShrubSystemCpu.AssignWindSlots(eye, _positions, _alive, _settings.windDistance, _instanceOfSlot.Length,
+                                       _slotOf, _instanceOfSlot, _slotAge, _slotLeave, Mathf.Max(0f, dt));
+        for (int i = 0; i < n; i++)
+        {
+            int s = _slotOf[i];
+            if (s == _slotOfBefore[i]) continue;
+            var r = _instances[i];
+            r.windSlot = s >= 0 ? (uint)s : ShrubInstance.RestPose;
+            _instances[i] = r;
+            _dirty.Add(i);
+            if (s >= 0) _slotReset[s] = true;   // a new occupant starts from rest
+        }
+    }
+
+    void Step(float dt)
+    {
+        int active = 0, segs = 0;
+        for (int s = 0; s < _instanceOfSlot.Length; s++)
+        {
+            int i = _instanceOfSlot[s];
+            if (i < 0) continue;
+            float ramp = ShrubSystemCpu.SlotRamp(_slotAge[s], _slotLeave[s]);   // in over 1 s, out over 1 s before release
+            _windSlotData[4 * active + 0] = (uint)i;
+            _windSlotData[4 * active + 1] = _slotReset[s] ? 1u : 0u;
+            _windSlotData[4 * active + 2] = (uint)BitConverter.SingleToInt32Bits(ramp);
+            _windSlotData[4 * active + 3] = 0u;
+            _slotReset[s] = false;
+            segs += _variants[(int)_instances[i].variant].Segments.Length;
+            active++;
+        }
+        WindSlotsActive = active;
+        SegmentsStepped = segs;
+        if (active == 0) return;
+        _windSlots.SetData(_windSlotData, 0, 0, 4 * active);
+
+        var cs = _cs;
+        var cmd = _windCmd ??= new CommandBuffer { name = "ShrubSystem wind cmd" };   // not the sampler's name
+        cmd.Clear();
+        cmd.BeginSample(WindSampler);
+        Vector4 sway = Shader.GetGlobalVector(kWindSwayTime);
+        Texture windTex = Shader.GetGlobalTexture(kWindTex);
+        Vector4 windOrigin = Shader.GetGlobalVector(kWindOrigin);
+        if (windTex == null) { windTex = Texture2D.blackTexture; windOrigin = Vector4.zero; }
+        int maxDepth = 0;
+        foreach (var v in _packed.variants) maxDepth = Mathf.Max(maxDepth, v.depthCount);
+        cmd.SetComputeIntParam(cs, kSegStride, _packed.segStride);
+        cmd.SetComputeIntParam(cs, kVolStride, _packed.volStride);
+        cmd.SetComputeIntParam(cs, kMaxDepth, maxDepth);
+        cmd.SetComputeVectorParam(cs, kStep, new Vector4(dt, 0f, _settings.windScale, sway.x));
+        cmd.SetComputeVectorParam(cs, kWindOrigin, windOrigin);
+        cmd.SetComputeVectorParam(cs, kWindGlobal, Shader.GetGlobalVector(kWindGlobal));
+        int nb = GatherBenders();
+        cmd.SetComputeVectorArrayParam(cs, kBenders, _benders);
+        cmd.SetComputeVectorArrayParam(cs, kBenderY, _benderY);
+        cmd.SetComputeIntParam(cs, kBenderCount, nb);
+        cmd.SetComputeTextureParam(cs, _kStep, kWindTex, windTex);
+        cmd.SetComputeBufferParam(cs, _kStep, kWindSlots, _windSlots);
+        cmd.SetComputeBufferParam(cs, _kStep, kInstances, _instanceBuf);
+        cmd.SetComputeBufferParam(cs, _kStep, kVariants, _variantBuf);
+        cmd.SetComputeBufferParam(cs, _kStep, kSegments, _segments);
+        cmd.SetComputeBufferParam(cs, _kStep, kDepthStart, _depthStart);
+        cmd.SetComputeBufferParam(cs, _kStep, kSegVolume, _segVolume);
+        cmd.SetComputeBufferParam(cs, _kStep, kVolumes, _volumes);
+        cmd.SetComputeBufferParam(cs, _kStep, kSegState, _segState);
+        cmd.SetComputeBufferParam(cs, _kStep, kSegFrames, _segFrames);
+        cmd.SetComputeBufferParam(cs, _kStep, kVolState, _volState);
+        cmd.DispatchCompute(cs, _kStep, active, 1, 1);   // one group per slotted instance
+        cmd.EndSample(WindSampler);
+        Graphics.ExecuteCommandBuffer(cmd);
+    }
+
+    // The 8 enabled GrassBenders nearest the wind eye, in GrassBender.Gather's layout (one list for every instance; each
+    // segment tests its own reach, as ShrubWind.compute).
+    int GatherBenders()
+    {
+        for (int i = 0; i < _benders.Length; i++) _benders[i] = Vector4.zero;
+        for (int i = 0; i < _benderY.Length; i++) _benderY[i] = Vector4.zero;
+        if (!(_settings.trampleScale > 0f)) return 0;
+        Camera cam = WindCamera();
+        Vector3 eye = cam != null ? PlantCullFreeze.CullEye(cam, cam.transform.position) : Vector3.zero;
+        var list = GrassBender.Active;
+        _benderCand.Clear();
+        for (int i = 0; i < list.Count; i++)
+        {
+            var b = list[i];
+            if (b == null || !b.isActiveAndEnabled || !(b.radius > 0f) || !(b.strength > 0f)) continue;
+            _benderCand.Add(new KeyValuePair<float, int>((b.Foot - eye).sqrMagnitude, i));
+        }
+        _benderCand.Sort((a, c) => a.Key.CompareTo(c.Key));
+        int count = 0;
+        for (int k = 0; k < _benderCand.Count && count < MaxBenders; k++)
+        {
+            var b = list[_benderCand[k].Value];
+            float w = b.GroundWeight();
+            if (!(w > 0f)) continue;
+            Vector3 foot = b.Foot;
+            Vector3 v = b.Velocity;
+            Vector2 trail = -new Vector2(v.x, v.z) * 0.25f;
+            if (trail.magnitude > 1.5f * b.radius) trail = trail.normalized * (1.5f * b.radius);
+            float speed = new Vector2(v.x, v.z).magnitude;
+            float sf = Mathf.Clamp01(speed / 3f);
+            Vector2 drag = speed > 1e-4f ? new Vector2(v.x, v.z) / speed * (0.4f * sf) : Vector2.zero;
+            _benders[2 * count] = new Vector4(foot.x, foot.z, b.radius, b.strength * w * _settings.trampleScale * (1f + 0.5f * sf));
+            _benders[2 * count + 1] = new Vector4(trail.x, trail.y, drag.x, drag.y);
+            _benderY[count] = new Vector4(foot.y, _settings.trampleHeight, 0f, 0f);
+            count++;
+        }
+        return count;
+    }
+
+    // ---- per camera: cull + draw -------------------------------------------------------------------------------------
+    void OnBeginCamera(ScriptableRenderContext ctx, Camera cam)
+    {
+        if (_disposed || !drawEnabled || cam == null || _segments == null || _instanceBuf == null || _aliveCount == 0) return;
+        bool scene = cam.cameraType == CameraType.SceneView;
+        if (!scene && cam.cameraType != CameraType.Game) return;   // previews, reflection probes
+        if (!ShrubRenderer.ExtraCameras && !IsBaseScreenCamera(cam)) return;   // key 6 off
+        if ((cam.cullingMask & (1 << _settings.layer)) == 0) return;
+        if (!drawBark && !drawLeaves) return;
+        // F2 freeze cull: the frozen camera keeps its eye (cull, thinning, LOD) and planes; every other camera is live
+        Vector3 eye = PlantCullFreeze.CullEye(cam, cam.transform.position);
+        PlantCullFreeze.CullPlanes(cam, _planes);
+        bool stats = statsCamera == null || cam == statsCamera;
+        var cmd = _cullCmd ??= new CommandBuffer { name = "ShrubSystem cull cmd" };   // not the sampler's name
+        cmd.Clear();
+        cmd.BeginSample(CullSampler);
+        Cull(cmd, cam, eye, !scene);
+        cmd.EndSample(CullSampler);
+        if (stats) { cmd.CopyBuffer(_counters, _statsCounters); cmd.CopyBuffer(_meshCounters, _statsMesh); }
+        ctx.ExecuteCommandBuffer(cmd);   // in this camera's submit, before its passes draw
+        cmd.Clear();
+        Draw(cam, eye);
+        if (stats && _listUsed != null) Array.Copy(_listUsed, _listUsedStats, _listUsed.Length);
+    }
+
+    static bool IsBaseScreenCamera(Camera cam)
+    {
+        if (cam.cameraType != CameraType.Game || cam.targetTexture != null) return false;
+        return !cam.TryGetComponent<UniversalAdditionalCameraData>(out var data) || data.renderType == CameraRenderType.Base;
+    }
+
+    Vector4 ThinParams() => new Vector4(_settings.thinStart, Mathf.Max(_settings.thinEnd, _settings.thinStart + 0.01f), _settings.lodDistance, _settings.keepFar);
+
+    // (d1, d2, half band) as ShrubRenderer.BarkLodPick
+    Vector4 BarkLodParams()
+    {
+        float half = 0.5f * Mathf.Max(0.01f, _settings.barkLodFade);
+        float d1 = _settings.barkLodDistances.x, d2 = Mathf.Max(_settings.barkLodDistances.y, d1 + 2f * half);
+        return new Vector4(d1, d2, half, 0f);
+    }
+
+    void Cull(CommandBuffer cmd, Camera cam, Vector3 eye, bool hiZ)
+    {
+        var cs = _cs;
+        var p = _packed;
+        int leafCap = Mathf.Max(1, _settings.leafListCapacity), tubeCap = Mathf.Max(0, _settings.tubeListCapacity);
+        int barkCap = Mathf.Max(1, _settings.barkListCapacity);
+        for (int i = 0; i < 6; i++) _planeVec[i] = new Vector4(_planes[i].normal.x, _planes[i].normal.y, _planes[i].normal.z, _planes[i].distance);
+        float shadowDist = ShadowDistance();
+        Vector3 sun = SunDirection();
+        bool casts = _settings.shadows != ShadowCastingMode.Off && shadowDist > 0f && sun != Vector3.zero;
+        bool leafCast = casts && leafShadows && drawLeaves;
+        bool barkCast = casts && barkShadows && drawBark;
+        bool leaves = drawLeaves && p.maxLeaves > 0;
+
+        cmd.SetComputeIntParam(cs, kInstanceCount, _instances.Count);
+        cmd.SetComputeIntParam(cs, kSegStride, p.segStride);
+        cmd.SetComputeIntParam(cs, kVolStride, p.volStride);
+        cmd.SetComputeIntParam(cs, kMeshWords, _meshLists * DrawWords);
+        // cached int[4]s (SetComputeIntParams' params array would allocate every call)
+        cmd.SetComputeIntParams(cs, kLeafIndexCounts, Set4(_i4LeafIdx, NearIndexCount, FarIndexCount, NearIndexCount, 0));
+        cmd.SetComputeIntParams(cs, kTubeIndexCounts, Set4(_i4TubeIdx, 0, 0, 0, 0));
+        cmd.SetComputeIntParams(cs, kListOffsets, Set4(_i4Offsets, _offNear, _offFar, _offShadow, _offBark));
+        cmd.SetComputeIntParams(cs, kTubeOffsets, Set4(_i4TubeOff, _offTube, _offTube + tubeCap, _offTube + 2 * tubeCap, _offTube + 3 * tubeCap));
+        cmd.SetComputeIntParams(cs, kCaps, Set4(_i4Caps, leafCap, tubeCap, barkCap, _slotOf.Length));
+        cmd.SetComputeIntParams(cs, kDispatchInit, Set4(_i4Dispatch, leaves ? (p.maxLeaves + 63) / 64 : 0, 0, 0, 0));
+        cmd.SetComputeVectorParam(cs, kBarkLod, BarkLodParams());
+        cmd.SetComputeVectorParam(cs, kEye, eye);
+        cmd.SetComputeVectorParam(cs, kThin, ThinParams());
+        cmd.SetComputeVectorArrayParam(cs, kFrustum, _planeVec);
+        cmd.SetComputeVectorParam(cs, kSun, new Vector4(sun.x, sun.y, sun.z, leafCast || barkCast ? 1f : 0f));
+        cmd.SetComputeVectorParam(cs, kShadow, new Vector4(shadowDist, leafCast ? 1f : 0f, 0f, 0f));
+        cmd.SetComputeFloatParam(cs, kReach0, ShrubSystemCpu.WindReach(0f));
+        cmd.SetComputeFloatParam(cs, kReachK, ShrubSystemCpu.WindReach(1f) - ShrubSystemCpu.WindReach(0f));
+
+        // clear
+        cmd.SetComputeBufferParam(cs, _kClear, kCounters, _counters);
+        cmd.SetComputeBufferParam(cs, _kClear, kDispatch, _dispatch);
+        cmd.SetComputeBufferParam(cs, _kClear, kMeshCounters, _meshCounters);
+        cmd.SetComputeBufferParam(cs, _kClear, kMeshInit, _meshInit);
+        cmd.DispatchCompute(cs, _kClear, (Mathf.Max(1, _meshLists * DrawWords) + 63) / 64, 1, 1);
+
+        // instances
+        BindHiZ(cmd, cam, _kInstCull, hiZ);
+        cmd.SetComputeBufferParam(cs, _kInstCull, kVariants, _variantBuf);
+        cmd.SetComputeBufferParam(cs, _kInstCull, kInstances, _instanceBuf);
+        cmd.SetComputeBufferParam(cs, _kInstCull, kCounters, _counters);
+        cmd.SetComputeBufferParam(cs, _kInstCull, kDispatch, _dispatch);
+        cmd.SetComputeBufferParam(cs, _kInstCull, kMeshCounters, _meshCounters);
+        cmd.SetComputeBufferParam(cs, _kInstCull, kPartList, _partList);
+        cmd.SetComputeBufferParam(cs, _kInstCull, kListed, _listed);
+        cmd.DispatchCompute(cs, _kInstCull, (_instances.Count + 63) / 64, 1, 1);
+        cmd.CopyBuffer(_dispatch, _dispatchArgs);   // D3D11: the args buffer has no structured view
+
+        // leaves of the listed instances
+        if (leaves)
+        {
+            BindHiZ(cmd, cam, _kLeafCull, hiZ);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kVariants, _variantBuf);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kInstances, _instanceBuf);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kSegments, _segments);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kVolumes, _volumes);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kLeaves, _leaves);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kSegFramesRO, _segFrames);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kCounters, _counters);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kPartList, _partList);
+            cmd.SetComputeBufferParam(cs, _kLeafCull, kListed, _listed);
+            cmd.DispatchCompute(cs, _kLeafCull, _dispatchArgs, 0);
+        }
+
+        cmd.SetComputeBufferParam(cs, _kFinalize, kCounters, _counters);
+        cmd.SetComputeBufferParam(cs, _kFinalize, kMeshCounters, _meshCounters);
+        cmd.DispatchCompute(cs, _kFinalize, (Mathf.Max(Draws, _meshLists) + 63) / 64, 1, 1);
+        cmd.CopyBuffer(_counters, _args);
+        cmd.CopyBuffer(_meshCounters, _meshArgs);
+    }
+
+    // The grass's Hi-Z pyramid for this camera (last frame's depth), bound to this kernel, or none (_ShrubHiZSize.x = 0).
+    void BindHiZ(CommandBuffer cmd, Camera cam, int kernel, bool allowed)
+    {
+        var cs = _cs;
+        GrassHiZFeature.Pyramid p = null;
+        if (!(occlusionCulling && allowed && cam != null && GrassHiZFeature.TryGet(cam, out p)))
+        {
+            cmd.SetComputeTextureParam(cs, kernel, kHiZ, Texture2D.whiteTexture);
+            cmd.SetComputeVectorParam(cs, kHiZSize, Vector4.zero);
+            cmd.SetComputeVectorArrayParam(cs, kHiZMips, _noMips);
+            return;
+        }
+        cmd.SetComputeTextureParam(cs, kernel, kHiZ, p.atlas);
+        cmd.SetComputeMatrixParam(cs, kHiZViewProj, p.viewProj);
+        cmd.SetComputeVectorParam(cs, kHiZSize, new Vector4(p.depthWidth * 0.5f, p.depthHeight * 0.5f, p.mipCount, 0f));
+        cmd.SetComputeVectorArrayParam(cs, kHiZMips, p.mips);
+        cmd.SetComputeVectorParam(cs, kHiZParams, new Vector4(p.reversedZ ? 1f : 0f, Mathf.Max(0f, _settings.occlusionDepthMargin), p.flipY ? 1f : 0f, 0f));
+        cmd.SetComputeVectorParam(cs, kHiZCamFwd, p.camForward);
+    }
+
+    static float ShadowDistance()
+    {
+        var urp = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+        return urp != null ? urp.shadowDistance : QualitySettings.shadowDistance;
+    }
+
+    static int[] Set4(int[] a, int x, int y, int z, int w) { a[0] = x; a[1] = y; a[2] = z; a[3] = w; return a; }
+
+    // Without RenderSettings.sun the brightest shadowed directional light, searched once a second (Light.GetLights
+    // allocates an array).
+    static Light s_sunCache;
+    static float s_sunCacheTime = -10f;
+
+    static Vector3 SunDirection()
+    {
+        Light sun = RenderSettings.sun;
+        if (sun == null || !sun.isActiveAndEnabled)
+        {
+            if (Time.unscaledTime - s_sunCacheTime > 1f || s_sunCache == null || !s_sunCache.isActiveAndEnabled)
+            {
+                s_sunCacheTime = Time.unscaledTime;
+                s_sunCache = null;
+                foreach (var l in Light.GetLights(LightType.Directional, 0))
+                    if (l.isActiveAndEnabled && l.shadows != LightShadows.None && (s_sunCache == null || l.intensity > s_sunCache.intensity)) s_sunCache = l;
+            }
+            sun = s_sunCache;
+        }
+        if (sun == null || sun.shadows == LightShadows.None) return Vector3.zero;
+        return sun.transform.forward;
+    }
+
+    void SetCommon(MaterialPropertyBlock m, Vector3 eye)
+    {
+        m.SetBuffer(kSegments, _segments);
+        m.SetBuffer(kSegFrames, _segFrames);
+        m.SetBuffer(kVolumes, _volumes);
+        m.SetBuffer(kVolState, _volState);
+        m.SetBuffer(kLeaves, _leaves);
+        m.SetBuffer(kShVariants, _variantBuf);
+        m.SetBuffer(kShInstances, _instanceBuf);
+        m.SetBuffer(kPartList, _partList);
+        m.SetInteger(kShSegStride, _packed.segStride);
+        m.SetInteger(kShVolStride, _packed.volStride);
+        m.SetVector(kEye, eye);
+        m.SetVector(kThin, ThinParams());
+        var s = _settings;
+        m.SetVector(kShade, new Vector4(s.farShading.x, Mathf.Max(s.farShading.y, s.farShading.x + 0.01f), s.billboard.x, Mathf.Max(s.billboard.y, s.billboard.x + 0.01f)));
+        m.SetFloat(kDebug, debugView);
+        m.SetFloat(kBarkTile, Mathf.Max(0.01f, _species.barkTileMetres));
+        m.SetColor(kBarkTint, _species.barkTint);
+        m.SetColor(kYoungTint, _species.youngBarkTint);
+        m.SetColor(kLeafTop, _species.leafTop);
+        m.SetColor(kLeafUnder, _species.leafUnder);
+        m.SetColor(kLeafAutumn, _species.leafAutumn);
+        m.SetFloat(kTranslucency, _species.translucency);
+        m.SetFloat(kYellow, _species.yellowingFraction);
+        m.SetFloat(kDamage, _species.damageFraction);
+        m.SetFloat(kWidth, _species.bladeWidthRatio);
+        m.SetFloat(kTeeth, _species.teethPerSide);
+        m.SetInteger(kLeafRegion, 0);
+        m.SetVector(kLodFade, Vector4.zero);
+    }
+
+    void Draw(Camera cam, Vector3 eye)
+    {
+        var rp = new RenderParams(_barkMat)
+        {
+            camera = cam,   // this camera only: its own cull (the args)
+            worldBounds = _allBounds,
+            receiveShadows = true,
+            layer = _settings.layer,
+            motionVectorMode = MotionVectorGenerationMode.Object,
+        };
+        bool casts = _settings.shadows != ShadowCastingMode.Off;
+        if (drawBark) DrawBark(rp, eye, casts && barkShadows);   // barkMode Tubes: mesh until Task 6
+
+        if (!drawLeaves || _packed.maxLeaves == 0) return;
+        SetCommon(_mpbNear, eye); _mpbNear.SetInteger(kShListOffset, _offNear);
+        SetCommon(_mpbFar, eye); _mpbFar.SetInteger(kShListOffset, _offFar);
+        var lp = rp;
+        lp.material = _leafMat;
+        lp.shadowCastingMode = ShadowCastingMode.Off;
+        lp.matProps = _mpbNear;
+        Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafNear);
+        lp.matProps = _mpbFar;
+        Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafFar);
+        if (casts && leafShadows)
+        {
+            SetCommon(_mpbShadow, eye); _mpbShadow.SetInteger(kShListOffset, _offShadow);
+            lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+            lp.matProps = _mpbShadow;
+            Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafShadow);
+        }
+    }
+
+    // One RenderMeshIndirect per (variant, LOD) list that can hold an instance this frame. Which lists those are is
+    // estimated on the CPU from each instance's distance (the GPU decides the actual content; an unused list would be an
+    // empty draw). World-scale hook: this pass is O(instances) per camera.
+    const float LodEdgeEpsilon = 0.05f;   // m
+
+    // = ShrubSystem.compute ShrubBarkLodPick (lp = BarkLodParams)
+    static void LodPick(float d, Vector4 lp, out int a, out int b)
+    {
+        a = d < lp.x ? 0 : d < lp.y ? 1 : 2;
+        b = -1;
+        if (Mathf.Abs(d - lp.x) < lp.z) { a = 0; b = 1; }
+        else if (Mathf.Abs(d - lp.y) < lp.z) { a = 1; b = 2; }
+    }
+
+    void DrawBark(RenderParams rp, Vector3 eye, bool cast)
+    {
+        Array.Clear(_listUsed, 0, _listUsed.Length);
+        Vector4 lp = BarkLodParams();
+        for (int i = 0; i < _instances.Count; i++)
+        {
+            if (!_alive[i]) continue;
+            int v = (int)_instances[i].variant;
+            if (v >= _packed.variants.Length) continue;   // added since the last pack (uploaded with the next Tick)
+            float d = Vector3.Distance(_boxCentre[i], eye);
+            // the GPU picks from its own float distance: near a band edge (CPU vs GPU rounding, review fix 4) the
+            // neighbouring LOD's lists are drawn too (an empty list is a no-op draw; a missing one would lose the shrub)
+            for (int k = -1; k <= 1; k++)
+            {
+                LodPick(d + k * LodEdgeEpsilon, lp, out int a, out int b);
+                _listUsed[MeshList(v, a, false)] = true;
+                if (b >= 0) _listUsed[MeshList(v, b, false)] = true;
+                if (cast) _listUsed[MeshList(v, a, true)] = true;
+            }
+        }
+        int barkCap = Mathf.Max(1, _settings.barkListCapacity);
+        for (int list = 0; list < _meshLists; list++)
+        {
+            if (!_listUsed[list]) continue;
+            int v = list / (BarkLods * 2), lod = (list / 2) % BarkLods;
+            bool shadowOnly = (list & 1) != 0;
+            Mesh mesh = BarkMesh(v, lod);
+            if (mesh == null) continue;
+            var mpb = _mpbBark[list] ??= new MaterialPropertyBlock();
+            SetCommon(mpb, eye);
+            mpb.SetInteger(kShListOffset, _offBark + list * barkCap);
+            rp.matProps = mpb;
+            rp.shadowCastingMode = shadowOnly ? ShadowCastingMode.ShadowsOnly : cast ? ShadowCastingMode.On : ShadowCastingMode.Off;
+            Graphics.RenderMeshIndirect(rp, mesh, _meshArgs, 1, list);
+        }
+    }
+
+    // ---- stats (async readback of the stats camera's copy, twice a second) ------------------------------------------
+    void PumpStats()
+    {
+        if (_statsCounters == null || _statsMesh == null || _statsPending || Time.unscaledTime < _nextStats) return;
+        _nextStats = Time.unscaledTime + 0.5f;
+        _statsPending = true;
+        int gen = _statsGen;
+        int pending = 2;
+        void Done()
+        {
+            if (--pending > 0 || gen != _statsGen) return;
+            _statsPending = false;
+            if (_statsC != null && _statsM != null) FillStats(_statsC, _statsM);
+        }
+        AsyncGPUReadback.Request(_statsCounters, req =>
+        {
+            if (gen != _statsGen) return;
+            _statsC = !req.hasError ? req.GetData<uint>().ToArray() : null;
+            Done();
+        });
+        AsyncGPUReadback.Request(_statsMesh, req =>
+        {
+            if (gen != _statsGen) return;
+            _statsM = !req.hasError ? req.GetData<uint>().ToArray() : null;
+            Done();
+        });
+    }
+
+    void FillStats(uint[] c, uint[] m)
+    {
+        if (c.Length < CounterWords) return;
+        int leafCap = Mathf.Max(1, _settings.leafListCapacity), tubeCap = Mathf.Max(0, _settings.tubeListCapacity);
+        int barkCap = Mathf.Max(1, _settings.barkListCapacity);
+        int Cnt(int draw) => (int)c[draw * DrawWords + 1];
+        var s = new ShrubSystemStats
+        {
+            valid = true,
+            instances = _aliveCount, windSlotsActive = WindSlotsActive, segmentsStepped = SegmentsStepped,
+            instancesVisible = (int)c[CInstVisible], instancesOccluded = (int)c[CInstOccluded],
+            instancesFrustum = (int)c[CInstFrustum], instancesShadowOnly = (int)c[CInstShadow],
+            leavesNear = Cnt(DrawLeafNear), leavesFar = Cnt(DrawLeafFar), leavesShadow = Cnt(DrawLeafShadow),
+            leavesFrustum = (int)c[CLeafFrustum], leavesOccluded = (int)c[CLeafOccluded],
+            tubesBin0 = Cnt(DrawTube0), tubesBin1 = Cnt(DrawTube0 + 1), tubesBin2 = Cnt(DrawTube0 + 2), tubesShadow = Cnt(DrawTubeShadow),
+            tubesFrustum = (int)c[CTubeFrustum], tubesOccluded = (int)c[CTubeOccluded],
+        };
+        s.leafListFull = Mathf.Max(s.leavesNear, Mathf.Max(s.leavesFar, s.leavesShadow)) / (float)leafCap;
+        s.tubeListFull = tubeCap > 0 ? Mathf.Max(Mathf.Max(s.tubesBin0, s.tubesBin1), Mathf.Max(s.tubesBin2, s.tubesShadow)) / (float)tubeCap : 0f;
+        int maxList = 0;
+        if (_meshVerts != null)
+            for (int list = 0; list < _meshLists && list * DrawWords + 1 < m.Length; list++)
+            {
+                int n = (int)m[list * DrawWords + 1];
+                maxList = Mathf.Max(maxList, n);
+                if ((list & 1) == 0)
+                {
+                    if (drawBark && _listUsedStats != null && _listUsedStats[list]) s.barkVertsSubmitted += n * _meshVerts[list];
+                    s.barkInstancesDrawn += n;
+                }
+                else s.barkShadowOnlyDrawn += n;
+            }
+        s.barkListFull = maxList / (float)barkCap;
+        _stats = s;
+    }
+
+    // ---- teardown ----------------------------------------------------------------------------------------------------
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        RenderPipelineManager.beginCameraRendering -= OnBeginCamera;
+        _statsGen++;
+        void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
+        R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves);
+        R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _instanceBuf); R(ref _windSlots); R(ref _listed);
+        R(ref _partList); R(ref _leafIndices); R(ref _counters); R(ref _args); R(ref _dispatch); R(ref _dispatchArgs);
+        R(ref _meshCounters); R(ref _meshArgs); R(ref _meshInit); R(ref _statsCounters); R(ref _statsMesh);
+        _windCmd?.Release(); _windCmd = null;
+        _cullCmd?.Release(); _cullCmd = null;
+        foreach (var d in _variants)
+        {
+            DestroyMesh(d.Bark);
+            if (d.BarkLods != null) foreach (var m in d.BarkLods) DestroyMesh(m);
+        }
+        _variants.Clear();
+    }
+
+    static void DestroyMesh(Mesh m)
+    {
+        if (m == null) return;
+        if (Application.isPlaying) UnityEngine.Object.Destroy(m); else UnityEngine.Object.DestroyImmediate(m);
+    }
+}

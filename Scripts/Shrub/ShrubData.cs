@@ -189,6 +189,88 @@ public struct ShrubLeaf
     public Vector3 Normal => ShrubPack.DecodeNormal(Tip, Roll);
 }
 
+// ---- ShrubSystem records (shrub GPU system plan, Task 5; HLSL mirrors in Shaders/Compute/ShrubCommon.hlsl) ----------
+// One built variant inside ShrubSystem's concatenated buffers. 64 bytes (10 ints + 2 float3, std430). Every id inside a
+// variant's records stays variant-local (segment parents, leaf segment / volume ids, volume attach segment / first
+// leaf); a shader adds the variant's first* to index the shared buffers.
+//
+//   HLSL mirror:
+//   struct ShrubVariant {
+//       int firstSegment, segmentCount;   // _Segments range
+//       int firstDepth, depthCount;       // _DepthStart range: depthCount ENTRIES (chain depths + 1, local values)
+//       int firstVolume, volumeCount;     // _Volumes range
+//       int firstLeaf, leafCount;         // _Leaves range
+//       int firstTube, tubeCount;         // _Tubes range (0 until Task 6)
+//       float3 restCentre, restExtents;   // rest AABB, object space: bark + volumes + every leaf's reach (x 1.7 grow)
+//   };
+[Serializable, StructLayout(LayoutKind.Sequential)]
+public struct ShrubVariant
+{
+    public int firstSegment, segmentCount;
+    public int firstDepth, depthCount;
+    public int firstVolume, volumeCount;
+    public int firstLeaf, leafCount;
+    public int firstTube, tubeCount;
+    public Vector3 restCentre, restExtents;
+
+    public const int Stride = 64;
+
+    // Top of the rest AABB (object space): the height the wind reach is measured from.
+    public float Top => restCentre.y + restExtents.y;
+}
+
+// One placed shrub. 48 bytes. Instances do not move (prev matrix = this one).
+//
+//   HLSL mirror:
+//   struct ShrubInstance {
+//       float4 posScale;   // xyz world position of the stool, w uniform scale
+//       float4 rotation;   // quaternion xyzw, object -> world
+//       uint variant;      // index into _Variants
+//       uint windSlot;     // wind state slot (0xFFFFFFFF = rest pose: identity frames, no state)
+//       uint hash;         // per-instance hash (leaf LOD dither)
+//       uint flags;        // bit 0 alive
+//   };
+[Serializable, StructLayout(LayoutKind.Sequential)]
+public struct ShrubInstance
+{
+    public Vector4 posScale;
+    public Vector4 rotation;
+    public uint variant;
+    public uint windSlot;
+    public uint hash;
+    public uint flags;
+
+    public const int Stride = 48;
+    public const uint RestPose = 0xFFFFFFFFu;
+    public const uint FlagAlive = 1u;
+}
+
+// One bark tube strand (Task 6 fills these; ShrubSystemCpu.Pack carries them, empty until then). 32 bytes.
+//
+//   HLSL mirror:
+//   struct ShrubTube {
+//       uint segs01, segs23;   // 16-bit segment ids along one axis (0xFFFF unused)
+//       uint nextPrev;         // 16-bit next segment (end tangent) | 16-bit previous (start tangent), 0xFFFF none
+//       uint sinkParentR;      // f16 sink | f16 parent radius at the sprout
+//       uint flags;            // level 3 bits, root, straight, collar, count 3 bits, firstOfAxis, endsAxis
+//       float maxRadius;
+//       uint axisStart;
+//       uint pad;
+//   };
+[Serializable, StructLayout(LayoutKind.Sequential)]
+public struct ShrubTube
+{
+    public uint segs01, segs23;
+    public uint nextPrev;
+    public uint sinkParentR;
+    public uint flags;
+    public float maxRadius;
+    public uint axisStart;
+    public uint pad;
+
+    public const int Stride = 32;
+}
+
 // Bit packing shared by the build and its tests. Managed only (no Unity
 // native calls), so it also runs in an offline harness.
 public static class ShrubPack

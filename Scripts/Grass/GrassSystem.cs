@@ -14,9 +14,10 @@ using UnityEngine.Rendering;
 //   mesh vertex/index buffers --CSScatter--> _blades[slot range], _slotCounts[slot]
 // per frame:
 //   CPU: frustum + distance test on ~100 slot bounds -> _visibleSlots
-//   GPU: CSCull over those slots' blades -> _visibleBlades (2 LOD regions)
-//        + instance counts in _args; blades behind last frame's Hi-Z pyramid
-//        (GrassHiZFeature, per camera) are skipped before LOD binning
+//   GPU: CSSlotCull drops MAIN from slots wholly behind last frame's Hi-Z pyramid (GrassHiZFeature, per camera) and
+//        compacts the list -> _culledSlots + CSCull's DispatchIndirect args (_slotCull -> _slotCullArgs)
+//        CSCull over the kept slots' blades -> _visibleBlades (2 LOD regions) + instance counts in _args; with
+//        bladeOcclusion, blades behind the pyramid are skipped before LOD binning too
 //   2 x RenderPrimitivesIndexedIndirect, one per LOD: 7 segments / 15 vertices (morphing toward the low shape over
 //   morphRange) and 3 segments / 7 vertices (also the short blades near the camera, two instances each)
 //
@@ -111,6 +112,9 @@ public sealed class GrassSystem : System.IDisposable
     // _counters / _args: BinCount x IndirectDrawIndexedArgs (5 uints) + the occluded-blade count (= GRASS_OCCLUDED_INDEX).
     public const int OccludedIndex = BinCount * 5;
     const int kCounterWords = BinCount * 5 + 1;
+    // Shrub GPU system plan, Task 4: _slotCull / _slotCullArgs (= GRASS_SLOTCULL_*): [0..2] CSCull's DispatchIndirect
+    // groups, [3] kept slots, [4] slots that lost MAIN to Hi-Z, [5] slots dropped, [6] kept slots with MAIN, [7] 0.
+    public const int SlotCullWords = 8, SlotCullKept = 3, SlotCullHiZ = 4, SlotCullDropped = 5, SlotCullMain = 6;
 
     // Which biomes grow grass, how densely, and in what colours. Slot i is
     // BiomeWorld.biomes[i]; the compute shader weights the slots with the
@@ -173,8 +177,12 @@ public sealed class GrassSystem : System.IDisposable
     readonly int _capacity, _maxSlots, _lodCapacity;
 
     GraphicsBuffer _blades, _slotCounts, _slotExpected, _visibleSlots, _visibleBlades, _counters, _args, _indices;
+    // Task 4: the per-slot Hi-Z test's inputs (2 float4 per listed slot: centre, extents + pad), its compacted slot list,
+    // its counters (Structured | CopySource) and their IndirectArguments copy (same size; never bound with SetBuffer).
+    GraphicsBuffer _slotBounds, _culledSlots, _slotCull, _slotCullArgs;
+    readonly Vector4[] _slotBoundsData;
     CommandBuffer _cullCmd;   // Render's cull, reused every frame (inside the Grass.Cull sampler)
-    readonly int _kClearSlot, _kMeasure, _kScatter, _kClearArgs, _kCull, _kFinalize;
+    readonly int _kClearSlot, _kMeasure, _kScatter, _kClearArgs, _kCull, _kFinalize, _kSlotCull, _kSlotFinalize;
 
     readonly Slot[] _slots;
     readonly Stack<int> _free = new();
@@ -190,7 +198,18 @@ public sealed class GrassSystem : System.IDisposable
     public int ShadowCasterCount { get; private set; }
     public int ActiveSlots => _maxSlots - _free.Count;
     public int DispatchedSlots { get; private set; }
+    // The CPU upper bound: every slot of the CPU list x capacity (what CSCull would run without the slot test).
     public int CulledThreads { get; private set; }
+    // Task 4 (async readback of _slotCull, a few frames late): slots CSSlotCull took MAIN from, and the threads the
+    // indirect CSCull actually ran (kept slots x capacity).
+    public int SlotsOccluded { get; private set; }
+    public int CulledThreadsGpu { get; private set; }
+    // Task 4: null = GrassSettings.bladeOcclusion; GrassLab's F4 sweep sets it ("blade occlusion on / off"). Never writes the asset.
+    public bool? bladeOcclusionOverride;
+    bool _slotCullRan;   // the last Render ran CSSlotCull (a pyramid was bound), else CSCull went direct
+    // True when the last Render ran the per-blade Hi-Z test (a pyramid bound and bladeOcclusion on).
+    public bool BladeOcclusionActive { get; private set; }
+    public bool BladeOcclusionSetting => bladeOcclusionOverride ?? _settings.bladeOcclusion;
     public long PoolBytes => (long)_maxSlots * _capacity * BladeStride;
     // Blades that passed thinning and the frustum but were behind last frame's Hi-Z (async readback, a few frames late).
     public int OccludedCount { get; private set; }
@@ -218,6 +237,9 @@ public sealed class GrassSystem : System.IDisposable
         kSlopeCosEnd = Shader.PropertyToID("_SlopeCosEnd"), kDensityScale = Shader.PropertyToID("_DensityScale"),
         kUpBlend = Shader.PropertyToID("_UpBlend"), kSeedSalt = Shader.PropertyToID("_SeedSalt"),
         kVisibleSlots = Shader.PropertyToID("_VisibleSlots"), kVisibleSlotCount = Shader.PropertyToID("_VisibleSlotCount"),
+        kVisibleSlotBounds = Shader.PropertyToID("_VisibleSlotBounds"), kCulledSlots = Shader.PropertyToID("_CulledSlots"),
+        kSlotCull = Shader.PropertyToID("_SlotCull"), kCullSlotCount = Shader.PropertyToID("_CullSlotCount"),
+        kGrassHeadReach = Shader.PropertyToID("_GrassHeadReach"),
         kVisibleBlades = Shader.PropertyToID("_VisibleBlades"), kCounters = Shader.PropertyToID("_Counters"),
         kLodCapacity = Shader.PropertyToID("_LodCapacity"), kFrustumPlanes = Shader.PropertyToID("_FrustumPlanes"),
         kCamPos = Shader.PropertyToID("_CamPos"), kThinStart = Shader.PropertyToID("_ThinStart"),
@@ -300,6 +322,35 @@ public sealed class GrassSystem : System.IDisposable
     public static Texture2D NeutralTypeMap => s_neutralTypeMap != null ? s_neutralTypeMap
         : (s_neutralTypeMap = Solid1x1("GrassTypeMapNeutral", new Color(1f, 0f, 0f, 0f)));
 
+    // Task 4 fix round 1: metres a layer's parts reach past the plain blade the pads assume (0 for grass): a straw kind's
+    // pendant pieces (pedicel + body, +15 %) and seed-head width, a flower kind's head (lobes reach ~3 head radii: the
+    // clustered side heads on pedicels, umbels, +15 %, x flowerSizeScale), a weed kind's rosette leaves (+15 % per
+    // plant and per leaf, x the 1.4 widen cap, x flowerSizeScale). Absolute, so short stems carrying big heads stay inside.
+    public const float FlowerHeadReachRadii = 3.5f;
+    public static float MaxHeadReach(GrassSettings s)
+    {
+        if (s == null || s.material == null) return 0f;
+        bool flower = FlowerVariant(s), straw = s.material.IsKeywordEnabled("_GRASS_STRAW");
+        if (!flower && !straw) return 0f;
+        float r = 0f;
+        for (int i = 0; i < s.TypeCount; i++)
+        {
+            var t = s.TypeAt(i);
+            if (straw)
+            {
+                if (t.pendantCount > 0) r = Mathf.Max(r, 1.15f * (t.pendantPedicel + t.pendantLength) + t.pendantWidth);
+                if (t.headLength > 0f) r = Mathf.Max(r, 0.5f * t.headWidth * s.bladeWidth * t.widthScale * (1f + s.widthVariation));
+            }
+            if (flower)
+            {
+                float size = Mathf.Max(0.5f, s.flowerSizeScale);
+                if (t.flowerHead >= FlowerHead.Plantain) r = Mathf.Max(r, 1.15f * 1.15f * 1.4f * t.weedLeafLength * size);
+                r = Mathf.Max(r, FlowerHeadReachRadii * 1.15f * t.flowerHeadRadius * size);
+            }
+        }
+        return r;
+    }
+
     // The tallest blade the scatter can write: base x clump x grass map (1.4) x jitter x the tallest grass type.
     public static float MaxBladeHeight(GrassSettings s) =>
         s.bladeHeight * (1f + s.heightVariation) * (1f + s.clumpHeightVariation) * 1.4f * Mathf.Max(1f, s.MaxTypeHeightScale);
@@ -336,6 +387,8 @@ public sealed class GrassSystem : System.IDisposable
         _kClearArgs = _cs.FindKernel("CSClearArgs");
         _kCull = _cs.FindKernel("CSCull");
         _kFinalize = _cs.FindKernel("CSFinalizeArgs");
+        _kSlotCull = _cs.FindKernel("CSSlotCull");
+        _kSlotFinalize = _cs.FindKernel("CSSlotFinalize");
 
         _blades = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots * _capacity, BladeStride);
         _slotCounts = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 4);
@@ -343,6 +396,17 @@ public sealed class GrassSystem : System.IDisposable
         _slotExpected = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 4);
         _slotExpected.SetData(new uint[_maxSlots]);
         _visibleSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 16);
+        _slotBounds = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots * 2, 16);
+        _slotBoundsData = new Vector4[_maxSlots * 2];
+        _culledSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 16);
+        // D3D11 indirect rule: the kernels write _slotCull, Render copies it into _slotCullArgs (same size) for the
+        // DispatchIndirect of CSCull.
+        var slotCullInit = new uint[SlotCullWords];
+        slotCullInit[1] = 1u; slotCullInit[2] = 1u;
+        _slotCull = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, SlotCullWords, 4);
+        _slotCull.SetData(slotCullInit);
+        _slotCullArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, SlotCullWords, 4);
+        _slotCullArgs.SetData(slotCullInit);
         _visibleBlades = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (_shadowRegion + 1) * _lodCapacity, 4);
         // D3D11 refuses raw/structured compute views on an indirect-args
         // buffer, so the kernels write a plain structured mirror and Render
@@ -981,6 +1045,10 @@ public sealed class GrassSystem : System.IDisposable
         float fadeEnd = _settings.fadeEnd;
         Vector4 pixelFloor = PixelFloor(cam, _settings);
         float pad = MaxBladeHeight(_settings) * 1.2f;   // tallest blade plus its lean
+        // Task 4 fix round 1: the slot box (CSSlotCull only) also holds the drawn far-widened width, the twin offset
+        // and the layer's heads / pieces; the CPU frustum test keeps `pad` as before.
+        float headReach = MaxHeadReach(_settings);
+        float slotPad = 0.5f * Mathf.Max(1f, _settings.maxPixelWiden) * _settings.bladeWidth + GrassBladeCpu.SecondOffset + headReach;
         // F2 freeze cull: the frozen camera keeps its eye (cull, LOD, thinning, draw bounds) and planes; else live.
         eye = PlantCullFreeze.CullEye(cam, eye);
         PlantCullFreeze.CullPlanes(cam, _planes);
@@ -1021,6 +1089,9 @@ public sealed class GrassSystem : System.IDisposable
             if (b.SqrDistance(eye) <= fadeEnd * fadeEnd && GeometryUtility.TestPlanesAABB(_planes, b)) flags |= SlotMain;
             if (shadows && ShadowSlotVisible(_planes, b, eye, shadowReach, shadowDir, sweep)) flags |= SlotShadow;
             if (flags == 0u) continue;
+            // Task 4: CSSlotCull's box = the same padded bounds (centre, extents + pad)
+            _slotBoundsData[2 * n] = b.center;
+            _slotBoundsData[2 * n + 1] = b.extents + new Vector3(slotPad, slotPad, slotPad);
             _slotRefs[n++] = new SlotRef { slot = (uint)s.index, bladeBase = (uint)s.bladeBase, flags = flags };
         }
         DispatchedSlots = n;
@@ -1032,12 +1103,14 @@ public sealed class GrassSystem : System.IDisposable
         cmd.Clear();
         cmd.BeginSample(CullSampler);
         cmd.SetComputeBufferParam(_cs, _kClearArgs, kCounters, _counters);
+        cmd.SetComputeBufferParam(_cs, _kClearArgs, kSlotCull, _slotCull);
         cmd.DispatchCompute(_cs, _kClearArgs, 1, 1, 1);
 
         if (n > 0)
         {
             cmd.SetBufferData(_visibleSlots, _slotRefs, 0, 0, n);
-            cmd.SetComputeBufferParam(_cs, _kCull, kVisibleSlots, _visibleSlots);
+            cmd.SetComputeBufferParam(_cs, _kCull, kSlotCull, _slotCull);
+            cmd.SetComputeFloatParam(_cs, kGrassHeadReach, headReach);
             cmd.SetComputeBufferParam(_cs, _kCull, kSlotCounts, _slotCounts);
             cmd.SetComputeBufferParam(_cs, _kCull, kBlades, _blades);
             cmd.SetComputeBufferParam(_cs, _kCull, kVisibleBlades, _visibleBlades);
@@ -1060,7 +1133,32 @@ public sealed class GrassSystem : System.IDisposable
             cmd.SetComputeVectorParam(_cs, kShadowParams, new Vector4(shadows ? _settings.shadowDistance : 0f, _settings.shadowFadeBand, 0f, 0f));
             cmd.SetComputeVectorParam(_cs, kShadowSweep, new Vector4(shadowDir.x, shadowDir.y, shadowDir.z, sweep));
             BindHiZ(cmd, cam);
-            cmd.DispatchCompute(_cs, _kCull, (n * _capacity + 63) / 64, 1, 1);
+
+            _slotCullRan = HiZActive;
+            if (HiZActive)
+            {
+                // Task 4: the per-slot Hi-Z test compacts the list, then CSCull runs indirect over the kept slots only.
+                cmd.SetBufferData(_slotBounds, _slotBoundsData, 0, 0, 2 * n);
+                cmd.SetComputeBufferParam(_cs, _kSlotCull, kVisibleSlots, _visibleSlots);
+                cmd.SetComputeBufferParam(_cs, _kSlotCull, kVisibleSlotBounds, _slotBounds);
+                cmd.SetComputeBufferParam(_cs, _kSlotCull, kCulledSlots, _culledSlots);
+                cmd.SetComputeBufferParam(_cs, _kSlotCull, kSlotCull, _slotCull);
+                cmd.DispatchCompute(_cs, _kSlotCull, (n + 63) / 64, 1, 1);
+                cmd.SetComputeBufferParam(_cs, _kSlotFinalize, kSlotCull, _slotCull);
+                cmd.DispatchCompute(_cs, _kSlotFinalize, 1, 1, 1);
+                cmd.CopyBuffer(_slotCull, _slotCullArgs);
+                cmd.SetComputeBufferParam(_cs, _kCull, kCulledSlots, _culledSlots);
+                cmd.SetComputeIntParam(_cs, kCullSlotCount, 0);
+                cmd.DispatchCompute(_cs, _kCull, _slotCullArgs, 0);
+            }
+            else
+            {
+                // Fix round 1 (anti-goal): no pyramid (occlusion off, H off, first frame, no feature): no slot test, CSCull
+                // straight over the CPU list as before Task 4.
+                cmd.SetComputeBufferParam(_cs, _kCull, kCulledSlots, _visibleSlots);
+                cmd.SetComputeIntParam(_cs, kCullSlotCount, n);
+                cmd.DispatchCompute(_cs, _kCull, (n * _capacity + 63) / 64, 1, 1);
+            }
 
             cmd.SetComputeBufferParam(_cs, _kFinalize, kCounters, _counters);
             cmd.SetComputeIntParam(_cs, kLodCapacity, _lodCapacity);
@@ -1070,7 +1168,7 @@ public sealed class GrassSystem : System.IDisposable
         cmd.EndSample(CullSampler);
         Graphics.ExecuteCommandBuffer(cmd);
 
-        if (n == 0) { for (int l = 0; l < LodCount; l++) VisibleCounts[l] = 0; OccludedCount = 0; ShadowCasterCount = 0; return; }
+        if (n == 0) { for (int l = 0; l < LodCount; l++) VisibleCounts[l] = 0; OccludedCount = 0; ShadowCasterCount = 0; SlotsOccluded = 0; CulledThreadsGpu = 0; return; }
 
         var rp = new RenderParams(_material)
         {
@@ -1221,15 +1319,19 @@ public sealed class GrassSystem : System.IDisposable
         GrassHiZFeature.Pyramid p = null;
         bool on = _settings.occlusionCulling && occlusionEnabled && GrassHiZFeature.TryGet(cam, out p);
         HiZActive = on;
+        BladeOcclusionActive = on && BladeOcclusionSetting;
         if (!on)
         {
             cmd.SetComputeTextureParam(_cs, _kCull, kGrassHiZ, Texture2D.whiteTexture);
+            cmd.SetComputeTextureParam(_cs, _kSlotCull, kGrassHiZ, Texture2D.whiteTexture);
             cmd.SetComputeVectorParam(_cs, kGrassHiZSize, Vector4.zero);
             return;
         }
         cmd.SetComputeTextureParam(_cs, _kCull, kGrassHiZ, p.atlas);
+        cmd.SetComputeTextureParam(_cs, _kSlotCull, kGrassHiZ, p.atlas);
         cmd.SetComputeMatrixParam(_cs, kGrassHiZViewProj, p.viewProj);
-        cmd.SetComputeVectorParam(_cs, kGrassHiZSize, new Vector4(p.depthWidth * 0.5f, p.depthHeight * 0.5f, p.mipCount, 0f));
+        // w: CSCull's per-blade test (bladeOcclusion); the slot test in CSSlotCull always runs with a pyramid
+        cmd.SetComputeVectorParam(_cs, kGrassHiZSize, new Vector4(p.depthWidth * 0.5f, p.depthHeight * 0.5f, p.mipCount, BladeOcclusionActive ? 1f : 0f));
         cmd.SetComputeVectorArrayParam(_cs, kGrassHiZMips, p.mips);
         cmd.SetComputeVectorParam(_cs, kGrassHiZParams, new Vector4(p.reversedZ ? 1f : 0f, Mathf.Max(0f, _settings.occlusionDepthMargin), p.flipY ? 1f : 0f, _settings.bladeWidth));
         cmd.SetComputeVectorParam(_cs, kGrassHiZCamFwd, p.camForward);
@@ -1262,6 +1364,16 @@ public sealed class GrassSystem : System.IDisposable
             if (OccludedIndex < data.Length) OccludedCount = (int)data[OccludedIndex];
             if (ShadowBin * 5 + 1 < data.Length) ShadowCasterCount = (int)data[ShadowBin * 5 + 1];
         });
+        bool ran = _slotCullRan;
+        AsyncGPUReadback.Request(_slotCull, req =>
+        {
+            if (req.hasError || _slotCull == null || !_slotCull.IsValid()) return;
+            if (!ran) { SlotsOccluded = 0; CulledThreadsGpu = CulledThreads; return; }   // direct dispatch: every listed slot
+            var data = req.GetData<uint>();
+            if (data.Length < SlotCullWords) return;
+            SlotsOccluded = (int)data[SlotCullHiZ];
+            CulledThreadsGpu = (int)System.Math.Min((long)data[SlotCullKept] * _capacity, int.MaxValue);
+        });
     }
 
     // Test hook: a slot's blade count and its blade words (synchronous readback).
@@ -1286,6 +1398,10 @@ public sealed class GrassSystem : System.IDisposable
         _slotCounts?.Dispose(); _slotCounts = null;
         _slotExpected?.Dispose(); _slotExpected = null;
         _visibleSlots?.Dispose(); _visibleSlots = null;
+        _slotBounds?.Dispose(); _slotBounds = null;
+        _culledSlots?.Dispose(); _culledSlots = null;
+        _slotCull?.Dispose(); _slotCull = null;
+        _slotCullArgs?.Dispose(); _slotCullArgs = null;
         _visibleBlades?.Dispose(); _visibleBlades = null;
         _counters?.Dispose(); _counters = null;
         _args?.Dispose(); _args = null;

@@ -22,12 +22,16 @@ public static class PlantCullFreeze
     public static Vector3 Eye { get; private set; }
     // GPU projection (not render-into-texture flipped) x view at the freeze, the same convention as the Hi-Z pyramid.
     public static Matrix4x4 ViewProj { get; private set; }
+    // Time.frameCount at the freeze (Task 3 review): the frozen camera accepts only a pyramid built from the frame
+    // before it on (GrassHiZFeature.IsFresh), never one left over from an earlier, stale pass.
+    public static int FreezeFrame { get; private set; } = int.MinValue;
 
     public static void Freeze(Camera cam)
     {
         if (cam == null) { Release(); return; }
         Camera = cam;
         Eye = cam.transform.position;
+        FreezeFrame = Time.frameCount;
         GeometryUtility.CalculateFrustumPlanes(cam, s_planes);
         ViewProj = GL.GetGPUProjectionMatrix(cam.projectionMatrix, false) * cam.worldToCameraMatrix;
         // corners: 0-3 near, 4-7 far, each bottom-left, top-left, top-right, bottom-right (CalculateFrustumCorners)
@@ -44,6 +48,7 @@ public static class PlantCullFreeze
     {
         Active = false;
         Camera = null;
+        FreezeFrame = int.MinValue;
     }
 
     // True while `cam` is the frozen camera (a destroyed camera releases the freeze).

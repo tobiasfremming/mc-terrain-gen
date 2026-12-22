@@ -15,6 +15,9 @@ namespace TerrainGen.Tests
             Assert.That(GrassHiZFeature.IsFresh(9, 10, false), Is.True);
             Assert.That(GrassHiZFeature.IsFresh(8, 10, false), Is.False);
             Assert.That(GrassHiZFeature.IsFresh(8, 10, true), Is.True);
+            // Task 3 review: frozen in frame 9, the pyramid of frame 8 (the frozen view's) is kept, an older one is not
+            Assert.That(GrassHiZFeature.IsFresh(8, 20, true, 9), Is.True);
+            Assert.That(GrassHiZFeature.IsFresh(5, 20, true, 9), Is.False);
         }
 
         [Test]

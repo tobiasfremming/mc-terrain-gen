@@ -63,14 +63,16 @@ public sealed class GrassHiZFeature : ScriptableRendererFeature
         // (feature inactive, no depth, camera not rendering) leaves an old depth + VP that would cull visible grass.
         // F2 freeze cull (PlantCullFreeze): the frozen camera's pass stops rebuilding, and its kept pyramid stays fresh
         // only while that freeze lasts; after Release the old pyramid is refused until the pass rebuilds it.
-        if (!IsFresh(p.builtFrame, Time.frameCount, PlantCullFreeze.IsFrozen(cam))) return false;
+        if (!IsFresh(p.builtFrame, Time.frameCount, PlantCullFreeze.IsFrozen(cam), PlantCullFreeze.FreezeFrame)) return false;
         pyramid = p;
         return true;
     }
 
-    // A pyramid built in frame builtFrame may cull frame frameCount's plants: always while its camera is frozen, else
-    // only if it was built last frame or this one.
-    public static bool IsFresh(int builtFrame, int frameCount, bool frozen) => frozen || builtFrame >= frameCount - 1;
+    // A pyramid built in frame builtFrame may cull frame frameCount's plants: while its camera is frozen, if it was built
+    // the frame before the freeze (freezeFrame) or later - the frozen view's own depth, never an older stale one (Task 3
+    // review; the default freezeFrame accepts any age, the old rule) - else only if it was built last frame or this one.
+    public static bool IsFresh(int builtFrame, int frameCount, bool frozen, int freezeFrame = int.MinValue) =>
+        frozen ? (long)builtFrame >= (long)freezeFrame - 1L : builtFrame >= frameCount - 1;
 
     HiZPass _pass;
 

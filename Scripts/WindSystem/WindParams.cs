@@ -104,7 +104,7 @@ public class WindParams
 
     [Header("Update")]
     [Tooltip("Seconds between updates of the layers (interpolated in between).")]
-    [Range(0.1f, 5f)] public float tickSeconds = 0.5f;
+    [Range(0.1f, 5f)] public float tickSeconds = 1f;
     [Tooltip("Baked tiles kept per layer.")]
     [Range(9, 256)] public int maxTiles = 64;
 

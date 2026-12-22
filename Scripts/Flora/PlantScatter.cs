@@ -990,6 +990,8 @@ public partial class PlantScatter : MonoBehaviour
         public int biomeCount;
         public Species[] species;
         public Source[] sources;               // index 0 = everywhere (PlantWorld), 1 + b = biome b
+        public WindModel wind;                 // the scene's layered wind; null: maxWind is ignored
+        public double windX, windZ;            // map metres of the scene's origin
         public RockClusterContext rocks;       // biomes whose rocks cluster (PlantScatter.RockClusters.cs); null = none
 
         public struct Species
@@ -1000,6 +1002,7 @@ public partial class PlantScatter : MonoBehaviour
             public float maxUpness, satScaleMin, satScaleMax, satRingMin, satRingMax;   // slope ceiling and clusters
             public int satMin, satMax;
             public char symbol;
+            public float maxWind, windSoftness;   // 0: any wind
             public bool rock;   // a RockPrototypeSet: geology, not vegetation (no colony letter, no cover mask)
         }
 
@@ -1027,6 +1030,9 @@ public partial class PlantScatter : MonoBehaviour
                 planet = planet,
                 biomeField = biomeField,
                 biomeCount = biomeField != null ? biomeField.BiomeCount : 0,
+                wind = WindSystem.Active != null ? WindSystem.Active.Model : null,
+                windX = WindSystem.Active != null ? WindSystem.Active.OriginX : 0.0,
+                windZ = WindSystem.Active != null ? WindSystem.Active.OriginZ : 0.0,
                 species = new Species[table.Length],
             };
             c.sources = new Source[1 + c.biomeCount];
@@ -1081,6 +1087,8 @@ public partial class PlantScatter : MonoBehaviour
                     spacing = on ? Mathf.Max(0f, sp.minSpacing) : 0f,
                     symbol = on ? sp.SymbolChar() : '\0',
                     maxUpness = on ? sp.maxUpness : 1f,
+                    maxWind = on && planet == null ? sp.maxWind : 0f,
+                    windSoftness = on ? sp.windSoftness : 0f,
                     satMin = on ? sp.satellitesMin : 0,
                     satMax = on ? sp.satellitesMax : 0,
                     satScaleMin = on ? Mathf.Min(sp.satelliteScale.x, sp.satelliteScale.y) : 0f,
@@ -1328,6 +1336,7 @@ public partial class PlantScatter : MonoBehaviour
                     if (y < sp.minHeight || y > sp.maxHeight) continue;
                     if (normal.y < sp.minUpness) continue;
                     if (sp.maxUpness < 1f && normal.y > sp.maxUpness) continue;
+                    if (TooWindy(ctx, sp, cand.anchor.x, cand.anchor.z)) continue;
                     rot = AxisAngle(Vector3.up, cand.yaw);
                     if (sp.lean > 0f) rot = AxisAngle(Vector3.right, cand.leanX) * AxisAngle(Vector3.forward, cand.leanZ) * rot;
                     pos = new Vector3(cand.anchor.x, y - sp.sink * cand.scale, cand.anchor.z);
@@ -1424,6 +1433,7 @@ public partial class PlantScatter : MonoBehaviour
                     if (y < sp.minHeight || y > sp.maxHeight) continue;
                     if (normal.y < sp.minUpness) continue;
                     if (sp.maxUpness < 1f && normal.y > sp.maxUpness) continue;
+                    if (TooWindy(ctx, sp, x, z)) continue;
 
                     rot = AxisAngle(Vector3.up, yaw);
                     if (sp.lean > 0f) rot = AxisAngle(Vector3.right, leanX) * AxisAngle(Vector3.forward, leanZ) * rot;
@@ -1516,6 +1526,7 @@ public partial class PlantScatter : MonoBehaviour
                 float y = ctx.flatTop - depth;
                 if (y < sp.minHeight || y > sp.maxHeight) continue;
                 if (normal.y < sp.minUpness || (sp.maxUpness < 1f && normal.y > sp.maxUpness)) continue;
+                if (TooWindy(ctx, sp, x, z)) continue;
                 rot = AxisAngle(Vector3.up, yaw);
                 if (sp.lean > 0f) rot = AxisAngle(Vector3.right, leanX) * AxisAngle(Vector3.forward, leanZ) * rot;
                 pos = new Vector3(x, y - sp.sink * scale, z);
@@ -1852,6 +1863,21 @@ public partial class PlantScatter : MonoBehaviour
         }
     }
 
+    // Too exposed for this species? The long-term wind there (never today's weather), against a roll that depends only on the place, so
+    // nothing else about the placement changes. Worker threads; the first ask in an area bakes its wind tile.
+    static bool TooWindy(BuildContext ctx, in BuildContext.Species sp, float x, float z)
+    {
+        if (sp.maxWind <= 0f || ctx.wind == null) return false;
+        float grows = ctx.wind.Suitability(ctx.windX + x, ctx.windZ + z, sp.maxWind, sp.windSoftness);
+        if (grows >= 1f) return false;
+        unchecked
+        {
+            uint h = (uint)Mathf.FloorToInt(x * 16f) * 0x8DA6B343u ^ (uint)Mathf.FloorToInt(z * 16f) * 0xD8163841u;
+            h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+            return (h >> 8) * (1f / 16777216f) >= grows;
+        }
+    }
+
     static int SpeciesHash(PlantSpecies sp)
     {
         unchecked
@@ -1872,6 +1898,12 @@ public partial class PlantScatter : MonoBehaviour
             h = h * 31 + sp.sink.GetHashCode();
             // Only when set, so a species without the new features hashes exactly as before.
             if (sp.maxUpness < 1f) h = h * 31 + sp.maxUpness.GetHashCode();
+            if (sp.maxWind > 0f)
+            {
+                h = h * 31 + sp.maxWind.GetHashCode();
+                h = h * 31 + sp.windSoftness.GetHashCode();
+                if (WindSystem.Active != null) h = h * 31 + WindSystem.Active.PlacementVersion;
+            }
             if (sp.satellitesMax > 0)
             {
                 h = h * 31 + sp.satellitesMin;

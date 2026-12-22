@@ -260,12 +260,20 @@ public class GrassLab : MonoBehaviour
         ApplyShrubToggles();
     }
 
-    // The F4 rows: every part on (the base row), then one part off per row, then Hi-Z occlusion off.
+    // Task 4: the per-blade Hi-Z test's override on every grass system (the near layers copy _sys's each frame); null =
+    // each layer's GrassSettings.bladeOcclusion.
+    void SetBladeOcclusion(bool? on)
+    {
+        if (_sys != null) _sys.bladeOcclusionOverride = on;
+    }
+
+    // The F4 rows: every part on (the base row), then one part off per row, then Hi-Z occlusion off, then the per-blade
+    // test on / off over the slot test (Task 4: the cheaper of the two at all four views becomes bladeOcclusion's default).
     List<GrassLabPerf.SweepConfig> BuildSweepConfigs()
     {
-        var list = new List<GrassLabPerf.SweepConfig>(8);
-        void Add(string name, bool bark, bool leaves, bool leafSh, bool barkSh, bool wind, bool cams, bool occ) =>
-            list.Add(new GrassLabPerf.SweepConfig { name = name, apply = () => { SetToggles(bark, leaves, leafSh, barkSh, wind, cams); SetOcclusion(occ); } });
+        var list = new List<GrassLabPerf.SweepConfig>(10);
+        void Add(string name, bool bark, bool leaves, bool leafSh, bool barkSh, bool wind, bool cams, bool occ, bool? blade = null) =>
+            list.Add(new GrassLabPerf.SweepConfig { name = name, apply = () => { SetToggles(bark, leaves, leafSh, barkSh, wind, cams); SetOcclusion(occ); SetBladeOcclusion(blade); } });
         Add("all on",            true,  true,  true,  true,  true,  true,  true);
         Add("1 bark off",        false, true,  true,  true,  true,  true,  true);
         Add("2 leaves off",      true,  false, true,  true,  true,  true,  true);
@@ -274,6 +282,8 @@ public class GrassLab : MonoBehaviour
         Add("5 wind off",        true,  true,  true,  true,  false, true,  true);
         Add("6 extra cameras off", true, true, true,  true,  true,  false, true);
         Add("H occlusion off",   true,  true,  true,  true,  true,  true,  false);
+        Add("blade occlusion on",  true, true, true,  true,  true,  true,  true,  true);
+        Add("blade occlusion off", true, true, true,  true,  true,  true,  true,  false);
         return list;
     }
 
@@ -281,8 +291,12 @@ public class GrassLab : MonoBehaviour
     {
         _perf ??= new GrassLabPerf();
         if (_perf.Sweeping) { _perf.CancelSweep(); return; }
+        // Task 3 review: the sweep measures the live view, so F4 releases an F2 freeze first (a frozen cull would time
+        // the frozen eye's work at every view).
+        ReleaseFreezeCull();
         bool b = _tBark, l = _tLeaves, ls = _tLeafShadows, bs = _tBarkShadows, w = _tWind, c = _tExtraCams, occ = OcclusionOn;
-        _perf.StartSweep(BuildSweepConfigs(), () => { SetToggles(b, l, ls, bs, w, c); SetOcclusion(occ); });
+        bool? blade = _sys != null ? _sys.bladeOcclusionOverride : null;
+        _perf.StartSweep(BuildSweepConfigs(), () => { SetToggles(b, l, ls, bs, w, c); SetOcclusion(occ); SetBladeOcclusion(blade); });
     }
 
     static string OnOff(bool v) => v ? "on" : "off";
@@ -624,8 +638,12 @@ public class GrassLab : MonoBehaviour
 
     public float FieldHalfExtent => tilesPerSide * tileSize * 0.5f;
 
+    // Another scene's ground instead of the lab's hills (WindLab); set before Start.
+    public System.Func<float, float, float> groundOverride;
+
     public float GroundHeight(float x, float z)
     {
+        if (groundOverride != null) return groundOverride(x, z);
         float s = 1f / Mathf.Max(1f, hillScale);
         float h = Mathf.PerlinNoise(x * s + 11.3f, z * s + 7.1f) * 2f - 1f;
         h += (Mathf.PerlinNoise(x * s * 2.7f + 3.3f, z * s * 2.7f + 1.9f) * 2f - 1f) * 0.35f;
@@ -865,6 +883,7 @@ public class GrassLab : MonoBehaviour
             }
             sys.coverageSource = main;
             sys.occlusionEnabled = lab._sys.occlusionEnabled;
+            sys.bladeOcclusionOverride = lab._sys.bladeOcclusionOverride;   // Task 4: the F4 sweep's blade occlusion rows
             sys.drawCamera = lab._sys.drawCamera;   // key 6
 
             bool dirty = false;
@@ -963,7 +982,7 @@ public class GrassLab : MonoBehaviour
         string s =
             $"GrassLab  CPU {ms:F2} ms/frame median ({(1000f / Mathf.Max(0.01f, ms)):F0} fps)\n" +
             (_perf != null ? _perf.HudLines() + "\n" : "") +
-            $"tiles {_slots.Count}  dispatched slots {_sys.DispatchedSlots}  cull threads {_sys.CulledThreads / 1000}k\n" +
+            $"tiles {_slots.Count}  dispatched slots {_sys.DispatchedSlots}, Hi-Z occluded {_sys.SlotsOccluded}  cull threads {_sys.CulledThreadsGpu / 1000}k (CPU bound {_sys.CulledThreads / 1000}k)  blade test {OnOff(_sys.BladeOcclusionActive)}  margin {settings.occlusionDepthMargin} m\n" +
             $"visible blades {vis:N0}   (7-seg {_sys.VisibleCounts[0]:N0} / 3-seg {_sys.VisibleCounts[1]:N0}, short blades count twice)   shadow casters {(settings.castShadows ? _sys.ShadowCasterCount.ToString("N0") : "off")}\n" +
             $"pool {_sys.PoolBytes / (1024 * 1024)} MB, {settings.slotCapacity:N0} blades/slot, density {density}/m^2\n" +
             $"gust particles {(gustParticles != null && gustParticles.enabled ? "on" : "off")}\n" +

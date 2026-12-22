@@ -23,7 +23,9 @@
 //   gustStretch x as long along the wind as across (0.5: bands across the wind, walls that travel) and scrolled by the
 //   accumulated distance (the integral of the global speed, doubles); the leading (downwind) edge is sharpened and the
 //   tail drawn out by two taps ahead, blended smoothly. Mirrored by WindField.GustAt.
-// TODO(world-domain): local pressure from the World Domain pressure map instead of fBm.
+//
+// With a WindSystem in the scene the global vector is replaced per texel by the layered wind (WindBase.hlsl), and the noise
+// scales with that wind and its turbulence.
 #pragma kernel CSAdvectVorticles
 #pragma kernel CSWind
 #pragma kernel CSInteract
@@ -36,6 +38,8 @@ RWTexture2D<float4> _InteractOut;
 Texture2D<float4> _InteractIn;
 Texture2D<float4> _WindIn;            // CSInteract: this frame's wind texture (_WindOut of CSWind)
 SamplerState s_windin_linear_clamp_sampler;
+#define WIND_BASE_SAMPLER s_windin_linear_clamp_sampler
+#include "WindBase.hlsl"
 RWStructuredBuffer<WindVorticle> _Vorticles;
 StructuredBuffer<float4> _Impulses;   // 2 per impulse: (pos.xyz, radius), (push.xyz, 0)
 StructuredBuffer<float4> _Benders;    // 2 per GrassBender (GrassBender.Gather): (foot x, foot z, radius, push),
@@ -58,7 +62,7 @@ float4 _Advect2;          // xy small-layer offset (noise units)
 float4 _Evolve;           // xyz evolve time per layer (noise units)
 float4 _Gust;             // xy global wind direction (unit, world x / z), z 1 / along scale, w 1 / across scale (1 / m)
 float4 _Gust2;            // x scroll (along noise units), y evolve time, z coverage offset, w gustStrength
-float4 _Gust3;            // x tail tap distance (along noise units), y band half-width (gustBand / 2)
+float4 _Gust3;            // x tail tap distance (along noise units), y band half-width (gustBand / 2), z shift across the wind (noise units)
 float4 _Spring;           // x k = (2 pi responseHz)^2, y damping 2 zeta omega, z max |push|, w substeps
 float4 _Lean;             // x leanMax (rad), y 1 / leanU0^2
 float _Dt;
@@ -127,8 +131,8 @@ float2 WindLayerGrad(float2 q, float t, int n, float warp)
     return float2(dx, dy) * (0.5 / e);
 }
 
-// The pressure-noise wind (m/s, world x / z) at world x/z.
-float2 WindNoiseVelocity(float2 xz)
+// The pressure-noise wind (m/s, world x / z) at world x/z; speed: what it scales with.
+float2 WindNoiseVelocity(float2 xz, float speed)
 {
     float2 qL = xz * _PressureInv.x + _Advect.xy;
     float2 qM = xz * _PressureInv.y + _Advect.zw;
@@ -139,7 +143,7 @@ float2 WindNoiseVelocity(float2 xz)
                 + _PressureW.z * WindLayerGrad(qS, _Evolve.z + 83.1, _Octaves.z, 0.0);
     float2 rotation = float2(-grad.y, grad.x);
     float2 v = -grad * _Pressure.x + rotation * _Pressure.y;
-    return v / (1.0 + _Pressure.z * length(v)) * (_Global.z * _Global.w);
+    return v / (1.0 + _Pressure.z * length(v)) * speed;
 }
 
 // --- the gust layer (mirrored by WindField.GustNoise / GustAt; keep them in step)
@@ -160,7 +164,7 @@ float WindGustNoise(float2 g, float t)
 float WindGust(float2 xz)
 {
     float2 d = _Gust.xy;
-    float2 g = float2(dot(xz, d) * _Gust.z + _Gust2.x, (xz.y * d.x - xz.x * d.y) * _Gust.w);
+    float2 g = float2(dot(xz, d) * _Gust.z + _Gust2.x, (xz.y * d.x - xz.x * d.y) * _Gust.w + _Gust3.z);
     float t = _Gust2.y, hw = _Gust3.y;
     float n0 = WindGustNoise(g, t);
     float n1 = WindGustNoise(g + float2(_Gust3.x, 0.0), t);
@@ -195,7 +199,15 @@ void CSWind(uint3 id : SV_DispatchThreadID)
     float2 xz = _Origin.xy + (float2(id.xy) + 0.5) * _Origin.z;
 
     float gust = WindGust(xz);
-    float2 wind = (_Global.xy + WindNoiseVelocity(xz)) * (1.0 + _Gust2.w * gust);
+    float2 steady = _Global.xy;
+    float speed = _Global.z * _Global.w;
+    if (_WindBaseParams.x > 0.0)
+    {
+        float4 b = WindBaseSample(xz);
+        steady = b.xy;
+        speed = max(length(b.xy), _WindBaseParams.w * _WindBaseParams.y) * lerp(0.6, 1.4, saturate(b.w));
+    }
+    float2 wind = (steady + WindNoiseVelocity(xz, speed)) * (1.0 + _Gust2.w * gust);
     float2 vort = 0.0;
     for (uint i = 0; i < WIND_MAX_VORTICLES; i++)
     {

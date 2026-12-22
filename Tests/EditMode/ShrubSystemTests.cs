@@ -1,0 +1,213 @@
+using System.Runtime.InteropServices;
+using NUnit.Framework;
+using UnityEditor;
+using UnityEngine;
+
+namespace TerrainGen.Tests
+{
+    // ShrubSystem's CPU half (ShrubSystemCpu; shrub GPU system plan, Task 5): packing, the instance bound that must hold
+    // every wind pose, and the wind-slot assignment. One seed per test; the GPU path is the user's look pass.
+    public class ShrubSystemTests
+    {
+        const string SpeciesPath = "Assets/TerrainGen/Config/Shrub/HazelShrub.asset";
+
+        static ShrubData Build(uint seed)
+        {
+            var s = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(SpeciesPath);
+            Assert.That(s, Is.Not.Null, SpeciesPath);
+            return ShrubBuild.Build(s, seed);
+        }
+
+        static void Release(ShrubData d)
+        {
+            if (d == null) return;
+            if (d.Bark != null) Object.DestroyImmediate(d.Bark);
+            if (d.BarkLods != null) foreach (var m in d.BarkLods) if (m != null) Object.DestroyImmediate(m);
+        }
+
+        [Test]
+        public void Records_Strides()
+        {
+            Assert.That(Marshal.SizeOf<ShrubVariant>(), Is.EqualTo(ShrubVariant.Stride).And.EqualTo(64));
+            Assert.That(Marshal.SizeOf<ShrubInstance>(), Is.EqualTo(ShrubInstance.Stride).And.EqualTo(48));
+            Assert.That(Marshal.SizeOf<ShrubTube>(), Is.EqualTo(ShrubTube.Stride).And.EqualTo(32));
+        }
+
+        [Test]
+        public void Pack_OffsetsAreCumulativeAndLocal()
+        {
+            ShrubData a = Build(11u), b = Build(23u);
+            try
+            {
+                var p = ShrubSystemCpu.Pack(new[] { a, b });
+                ShrubVariant v0 = p.variants[0], v1 = p.variants[1];
+                Assert.That(v0.firstSegment, Is.Zero);
+                Assert.That(v1.firstSegment, Is.EqualTo(v0.segmentCount));
+                Assert.That(v1.firstDepth, Is.EqualTo(v0.depthCount));
+                Assert.That(v1.firstVolume, Is.EqualTo(v0.volumeCount));
+                Assert.That(v1.firstLeaf, Is.EqualTo(v0.leafCount));
+                Assert.That(v0.segmentCount, Is.EqualTo(a.Segments.Length));
+                Assert.That(v1.leafCount, Is.EqualTo(b.Leaves.Length));
+                Assert.That(p.segments.Length, Is.EqualTo(a.Segments.Length + b.Segments.Length));
+                Assert.That(p.leaves.Length, Is.EqualTo(a.Leaves.Length + b.Leaves.Length));
+                foreach (var v in p.variants)
+                {
+                    for (int i = 0; i < v.segmentCount; i++)
+                        Assert.That(p.segments[v.firstSegment + i].parent, Is.LessThan(v.segmentCount), "segment parent is local");
+                    for (int i = 0; i < v.leafCount; i++)
+                    {
+                        var l = p.leaves[v.firstLeaf + i];
+                        Assert.That((int)(l.segmentT & 0xFFFFFu), Is.LessThan(v.segmentCount), "leaf segment id is local");
+                        Assert.That(l.Volume, Is.LessThan(v.volumeCount), "leaf volume id is local");
+                    }
+                    Assert.That(p.segStride, Is.GreaterThanOrEqualTo(v.segmentCount));
+                    Assert.That(p.volStride, Is.GreaterThanOrEqualTo(v.volumeCount));
+                    Assert.That(p.maxLeaves, Is.GreaterThanOrEqualTo(v.leafCount));
+                }
+                Assert.That(p.segStride % 64, Is.Zero);
+                Assert.That(p.volStride % 64, Is.Zero);
+                Assert.That(p.tubes.Length, Is.Zero, "tubes come with Task 6");
+            }
+            finally { Release(a); Release(b); }
+        }
+
+        // Review Focus 5: an over-budget variant must be refused, not packed with aliased 16-bit ids.
+        [Test]
+        public void Pack_RejectsOverBudget()
+        {
+            var big = new ShrubData { Segments = new ShrubSegment[65536] };
+            Assert.Throws<System.ArgumentException>(() => ShrubSystemCpu.Pack(new[] { big }));
+        }
+
+        // Review Focus 3: a shrub at the screen edge in a gust must not be instance-culled while a tip is on screen.
+        [Test]
+        public void InstanceBounds_HoldWindPose()
+        {
+            ShrubData d = Build(11u);
+            try
+            {
+                var p = ShrubSystemCpu.Pack(new[] { d });
+                var pos = new Vector3(3f, 1f, -2f);
+                Quaternion rot = Quaternion.Euler(0f, 40f, 0f);
+                const float scale = 1.2f;
+                Bounds b = ShrubSystemCpu.InstanceBounds(p.variants[0], pos, rot, scale);
+
+                var st = ShrubWindModel.CreateState(d);
+                const float dt = 1f / 60f;
+                ShrubWindModel.Step(d, st, x => Vector4.zero, dt, 0f, true);
+                // 30 m/s, full gust, in object space (the instance's yaw does not matter for the box test: it holds any pose)
+                for (int k = 0; k < 180; k++) ShrubWindModel.Step(d, st, x => new Vector4(30f, 0f, 0f, 1f), dt, k * dt, false);
+
+                void Inside(Vector3 obj, float r, string what)
+                {
+                    Vector3 w = pos + rot * (obj * scale);
+                    Vector3 lo = b.min + Vector3.one * (r * scale), hi = b.max - Vector3.one * (r * scale);
+                    bool ok = w.x >= lo.x - 1e-4f && w.y >= lo.y - 1e-4f && w.z >= lo.z - 1e-4f
+                           && w.x <= hi.x + 1e-4f && w.y <= hi.y + 1e-4f && w.z <= hi.z + 1e-4f;
+                    Assert.That(ok, what + " at " + w + " (r " + r * scale + ") outside " + b);
+                }
+                for (int i = 0; i < d.Segments.Length; i++)
+                {
+                    Inside(ShrubWindModel.LinePoint(d, st, i, 0f), 0f, "segment " + i + " t 0");
+                    Inside(ShrubWindModel.LinePoint(d, st, i, 1f), 0f, "segment " + i + " t 1");
+                }
+                for (int i = 0; i < d.Leaves.Length; i++)
+                {
+                    var l = d.Leaves[i];
+                    Inside(ShrubWindModel.LeafBase(d, st, l), l.PetioleLength + l.BladeLength, "leaf " + i);
+                }
+            }
+            finally { Release(d); }
+        }
+
+        // Review Focus 4: walking toward / away from shrubs must not pop: nearest first, stable while in range, a slot that
+        // leaves the range ramps its wind out and is held until ReleaseSeconds before it is freed.
+        [Test]
+        public void WindSlots_NearestFirstAndStable()
+        {
+            const int n = 10, pool = 4;
+            var pos = new Vector3[n];
+            var alive = new bool[n];
+            for (int i = 0; i < n; i++) { pos[i] = new Vector3(3f * i, 0f, 0f); alive[i] = true; }
+            var slotOf = new int[n];
+            for (int i = 0; i < n; i++) slotOf[i] = -1;
+            var inst = new[] { -1, -1, -1, -1 };
+            var age = new float[pool];
+            var leave = new[] { -1f, -1f, -1f, -1f };
+            void Assign(Vector3 e, float dt) => ShrubSystemCpu.AssignWindSlots(e, pos, alive, 20f, pool, slotOf, inst, age, leave, dt);
+
+            // eye 14 m off the line: instances 0..4 within 20 m, the four nearest (0, 1, 2, 3) get slots
+            var eye = new Vector3(0f, 0f, 14f);
+            Assign(eye, 0.5f);
+            for (int i = 0; i < n; i++) Assert.That(slotOf[i] >= 0, Is.EqualTo(i < 4), "first pick, instance " + i);
+            for (int s = 0; s < pool; s++) Assert.That(age[s], Is.Zero);
+            var first = (int[])slotOf.Clone();
+
+            // 1 m along: every assignment kept, ages grow
+            eye += new Vector3(1f, 0f, 0f);
+            Assign(eye, 0.5f);
+            Assert.That(slotOf, Is.EqualTo(first), "a 1 m step keeps every slot");
+            for (int s = 0; s < pool; s++) Assert.That(age[s], Is.EqualTo(0.5f));
+
+            // 15 m along (eye x 16): instance 0 is 21.3 m away. It is NOT freed yet: it ramps out (held, ramp 1 -> 0 over
+            // RampOutSeconds), 1, 2, 3 stay in range; the pool is full, so instance 5 (x 15, the nearest unslotted) waits
+            eye += new Vector3(15f, 0f, 0f);
+            int s0 = first[0];
+            Assign(eye, 0.5f);
+            Assert.That(slotOf[0], Is.EqualTo(s0), "leaving: the slot is held while it ramps out");
+            Assert.That(leave[s0], Is.EqualTo(0f), "ramp-out starts");
+            Assert.That(slotOf[5], Is.EqualTo(-1), "no free slot yet");
+            Assert.That(ShrubSystemCpu.SlotRamp(age[s0], leave[s0]), Is.EqualTo(ShrubSystemCpu.WindRamp(age[s0])).Within(1e-6f), "the ramp-out starts from the level it had");
+            Assign(eye, 0.5f);
+            float mid = ShrubSystemCpu.SlotRamp(age[s0], leave[s0]);
+            Assert.That(mid, Is.GreaterThan(0f).And.LessThan(1f), "half way out");
+            Assign(eye, 1f);   // 1.5 s out: no wind, still held while the springs settle
+            Assert.That(slotOf[0], Is.EqualTo(s0), "held while settling");
+            Assert.That(ShrubSystemCpu.SlotRamp(age[s0], leave[s0]), Is.EqualTo(0f), "ramped out");
+            for (int i = 1; i < 4; i++) Assert.That(slotOf[i], Is.EqualTo(first[i]), "in range: kept, instance " + i);
+
+            // past ReleaseSeconds: freed, and the newly nearest (instance 5) takes it with age 0
+            Assign(eye, ShrubSystemCpu.ReleaseSeconds);
+            Assert.That(slotOf[0], Is.EqualTo(-1), "instance 0 freed after the ramp-out");
+            Assert.That(slotOf[5], Is.EqualTo(s0), "the newly nearest takes the freed slot");
+            Assert.That(age[s0], Is.Zero, "a new slot starts at age 0");
+            Assert.That(leave[s0], Is.EqualTo(-1f));
+            Assert.That(inst[s0], Is.EqualTo(5));
+            for (int i = 0; i < n; i++) if (i != 5 && (i < 1 || i > 3)) Assert.That(slotOf[i], Is.EqualTo(-1), "unslotted " + i);
+
+            // two slots at once: eye x 22 puts instances 1 (23.6 m) and 2 (21.3 m) out of range, 3 (19.1 m) and 5 stay;
+            // after the release the two nearest unslotted (7 at 14.04 m, 8 at 14.14 m) take slots 1 and 2 in slot order
+            eye = new Vector3(22f, 0f, 14f);
+            int s1 = first[1], s2 = first[2];
+            Assign(eye, 0.5f);
+            Assert.That(slotOf[1], Is.EqualTo(s1)); Assert.That(slotOf[2], Is.EqualTo(s2));
+            Assign(eye, ShrubSystemCpu.ReleaseSeconds);
+            Assert.That(slotOf[1], Is.EqualTo(-1)); Assert.That(slotOf[2], Is.EqualTo(-1));
+            Assert.That(slotOf[3], Is.EqualTo(first[3]), "still in range");
+            Assert.That(slotOf[5], Is.EqualTo(s0), "still in range");
+            Assert.That(slotOf[System.Math.Min(s1, s2) == s1 ? 7 : 8], Is.EqualTo(s1));
+            Assert.That(slotOf[System.Math.Min(s1, s2) == s1 ? 8 : 7], Is.EqualTo(s2));
+
+            // hysteresis: a leaving instance that comes back keeps its slot and ramps in from where it was
+            eye = new Vector3(30f, 0f, 14f);           // instance 3 (x 9): 25.0 m, leaving
+            Assign(eye, 0.5f);
+            Assign(eye, 0.5f);                          // half ramped out
+            float before = ShrubSystemCpu.SlotRamp(age[first[3]], leave[first[3]]);
+            eye = new Vector3(16f, 0f, 14f);            // 15.7 m: within windDistance - ReentryHysteresis
+            Assign(eye, 0f);
+            Assert.That(slotOf[3], Is.EqualTo(first[3]), "re-entry keeps the slot");
+            Assert.That(leave[first[3]], Is.EqualTo(-1f));
+            Assert.That(ShrubSystemCpu.SlotRamp(age[first[3]], leave[first[3]]), Is.EqualTo(before).Within(1e-4f), "no jump on re-entry");
+
+            Assert.That(ShrubSystemCpu.WindRamp(0f), Is.EqualTo(0f));
+            Assert.That(ShrubSystemCpu.WindRamp(1f), Is.EqualTo(1f));
+            float prev = 0f;
+            for (int k = 0; k <= 100; k++)
+            {
+                float r = ShrubSystemCpu.WindRamp(k / 100f);
+                Assert.That(r, Is.GreaterThanOrEqualTo(prev), "ramp non-decreasing");
+                prev = r;
+            }
+        }
+    }
+}

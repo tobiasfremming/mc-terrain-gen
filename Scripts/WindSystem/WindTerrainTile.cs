@@ -176,7 +176,13 @@ public sealed class WindTileCache
             }
         }
         if (!lazy.IsValueCreated && !mayBake) return null;
-        var t = lazy.Value;
+        WindTerrainTile t;
+        try { t = lazy.Value; }
+        catch
+        {
+            lock (tiles) if (tiles.TryGetValue((kx, kz), out var now) && now == lazy) tiles.Remove((kx, kz));   // a Lazy remembers its failure: try afresh next time
+            throw;
+        }
         t.used = System.Threading.Interlocked.Increment(ref clock);
         return t;
     }
@@ -218,6 +224,33 @@ public sealed class WindTileCache
         Corner(mx, mz, out int kx, out int kz, out float wx, out float wz);
         return Get(kx - 1, kz - 1, true).ExposureAt(mx, mz) * ((1f - wx) * (1f - wz)) + Get(kx, kz - 1, true).ExposureAt(mx, mz) * (wx * (1f - wz))
              + Get(kx - 1, kz, true).ExposureAt(mx, mz) * ((1f - wx) * wz) + Get(kx, kz, true).ExposureAt(mx, mz) * (wx * wz);
+    }
+
+    // Bakes every tile a rectangle needs, a few at a time on their own threads (blocks until done). exposure: their long-term wind too.
+    // Tiles do not depend on each other, so the result is the same as asking one by one.
+    public void Prewarm(double minX, double minZ, double maxX, double maxZ, bool exposure = false)
+    {
+        var todo = new List<(int, int)>();
+        lock (tiles)
+            for (int kz = (int)Math.Floor(minZ / spacing) - 1; kz <= (int)Math.Floor(maxZ / spacing); kz++)
+                for (int kx = (int)Math.Floor(minX / spacing) - 1; kx <= (int)Math.Floor(maxX / spacing); kx++)
+                    if (exposure || !tiles.TryGetValue((kx, kz), out var t) || !t.IsValueCreated) todo.Add((kx, kz));
+        if (todo.Count == 0 || todo.Count > capacity) return;   // more than fits: baked as they are asked for
+        int next = -1;
+        void Work()
+        {
+            for (int i; (i = System.Threading.Interlocked.Increment(ref next)) < todo.Count;)
+                try { var t = Get(todo[i].Item1, todo[i].Item2, true); if (exposure) _ = t.Exposure; }
+                catch { }   // whoever asks for the tile gets the error
+        }
+        var threads = new System.Threading.Thread[Math.Min(todo.Count, Math.Max(1, Math.Min(4, Environment.ProcessorCount / 2))) - 1];
+        for (int i = 0; i < threads.Length; i++)
+        {
+            threads[i] = new System.Threading.Thread(Work) { IsBackground = true, Name = "Wind bake", Priority = System.Threading.ThreadPriority.BelowNormal };
+            threads[i].Start();
+        }
+        Work();
+        foreach (var t in threads) t.Join();
     }
 
     public void Invalidate(double minX, double minZ, double maxX, double maxZ)

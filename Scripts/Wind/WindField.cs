@@ -4,7 +4,9 @@ using UnityEngine;
 using UnityEngine.Rendering;
 
 // The scene's wind (Scripts/Wind/WIND.md). Ghost of Tsushima's model (Rockenbeck, GDC 2021 "Blowing from the West"):
-//   Vector       one global wind (WindSettings.globalDirection x globalSpeed x strengthScale)
+//   Vector       one global wind (WindSettings.globalDirection x globalSpeed x strengthScale); with a WindSystem in the scene
+//                (Scripts/WindSystem/WIND_SYSTEM.md) direction and speed come from it instead, per texel, and the noise,
+//                gusts and spawned gusts follow its speed
 //   Noise        a living pressure field (three fBm layers scrolling downwind at 1 / 1.6 / 2.4 x the wind and evolving,
 //                the large one domain-warped) turned into wind with World Domain's Buffer C formula: -grad p x gain +
 //                Coriolis turn, then v / (1 + 0.5 |v|) x globalSpeed
@@ -97,7 +99,11 @@ public class WindField : MonoBehaviour
         kEvolve = Shader.PropertyToID("_Evolve"), kSpring = Shader.PropertyToID("_Spring"),
         kBenders = Shader.PropertyToID("_Benders"), kBenderCount = Shader.PropertyToID("_BenderCount"),
         kBenderParams = Shader.PropertyToID("_BenderParams"),
-        kDt = Shader.PropertyToID("_Dt");
+        kDt = Shader.PropertyToID("_Dt"),
+        // the layered wind (WindBase.hlsl)
+        kBasePrev = Shader.PropertyToID("_WindBasePrev"), kBaseNext = Shader.PropertyToID("_WindBaseNext"),
+        kBaseOriginPrev = Shader.PropertyToID("_WindBaseOriginPrev"), kBaseOriginNext = Shader.PropertyToID("_WindBaseOriginNext"),
+        kBaseParams = Shader.PropertyToID("_WindBaseParams");
 
     ComputeShader _cs;
     int _kAdvect, _kWind, _kInteract;
@@ -120,6 +126,10 @@ public class WindField : MonoBehaviour
     double _time;                              // seconds
     readonly double[] _advX = new double[3], _advZ = new double[3];   // metres each pressure layer has drifted
     double _gustScroll;                        // metres the gust layer has scrolled downwind (integral of the speed)
+    double _gustAcross;                        // metres it is shifted across the wind (0 until the wind turns: RebaseGust)
+    Vector2 _dir, _gvec;                       // this Step's unit direction and vector (m/s, x strengthScale)
+    float _noiseSpeed;                         // the speed the noise scales with (before strengthScale)
+    bool _hasDir;
     double _fineX, _fineZ;                     // fine-noise scroll (cells, wrapped by FinePeriod)
     Vector4 _fine, _finePrev;
     float _swayTime, _swayTimePrev;            // _time mod SwayPeriod, this frame and last (_WindSwayTime)
@@ -140,7 +150,7 @@ public class WindField : MonoBehaviour
         return (float)(w >= SwayPeriod ? 0.0 : w);
     }
     // The gust layer's state this frame (GustAt(xz, GustNow) = the texture's gust before the vorticles).
-    public GustParams GustNow => settings != null ? GustParamsFor(settings, _gustScroll, _time) : default;
+    public GustParams GustNow => settings != null ? GustParamsFor(settings, _hasDir ? _dir : GlobalDir(settings), _gustScroll, _gustAcross, _time) : default;
     public Vector4 Origin => _origin;
     public Vector4 InteractOrigin => _iorigin;
     public RenderTexture WindTexture => _wind[_cur];
@@ -154,9 +164,16 @@ public class WindField : MonoBehaviour
         get
         {
             if (settings == null) return Vector2.zero;
+            if (_hasDir && Layered != null) return _gvec;
             return GlobalDir(settings) * (settings.globalSpeed * strengthScale);
         }
     }
+
+    // The speed the noise and gusts scale with, m/s, before strengthScale.
+    public float BaseSpeed => _hasDir && Layered != null ? _noiseSpeed : settings != null ? settings.globalSpeed : 0f;
+
+    // The scene's layered wind once it has something to say.
+    static WindSystem Layered { get { var w = WindSystem.Active; return w != null && w.Ready ? w : null; } }
 
     static Vector2 GlobalDir(WindSettings s)
     {
@@ -184,6 +201,7 @@ public class WindField : MonoBehaviour
         {
             _published = false;
             Shader.SetGlobalVector(kWindOrigin, Vector4.zero);
+            Shader.SetGlobalVector(kBaseParams, Vector4.zero);
             Shader.SetGlobalVector(kWindOriginPrev, Vector4.zero);
             Shader.SetGlobalVector(kWindInteractOrigin, Vector4.zero);
             Shader.SetGlobalVector(kWindInteractOriginPrev, Vector4.zero);
@@ -200,8 +218,6 @@ public class WindField : MonoBehaviour
         // One field drives the globals: a second WindField in the scene stays idle instead of overwriting them.
         if (s_instance == null) s_instance = this;
         if (s_instance != this) return;
-        // TODO(world-domain): replace globalDirection/globalSpeed with WorldDomainSimulator.Wind sampled at the
-        // target's map uv once World Domain drives the world.
         Step(UnityEngine.Time.deltaTime);
     }
 
@@ -326,6 +342,21 @@ public class WindField : MonoBehaviour
         Vector2 dir = GlobalDir(s);
         float speed = s.globalSpeed * strengthScale;
         Vector2 gvec = dir * speed;
+        _noiseSpeed = s.globalSpeed;
+        WindSystem layered = Layered;
+        if (layered == null && WindSystem.Active != null) WindSystem.Active.before = dir * s.globalSpeed;   // the layered wind blends in from this
+        if (layered != null)
+        {
+            Vector4 b = layered.BaseAt(tp.x, tp.z);
+            var v = new Vector2(b.x, b.y);
+            _noiseSpeed = Mathf.Max(v.magnitude, MinNoiseSpeed);   // calm air still stirs
+            gvec = v * strengthScale;
+            speed = gvec.magnitude;
+            dir = speed > 0.05f ? gvec / speed : _hasDir ? _dir : dir;
+        }
+        // a turning wind turns the gust pattern about the target instead of sliding it there
+        if (_hasDir && dir != _dir) RebaseGust(new Vector2(tp.x, tp.z), _dir, dir, ref _gustScroll, ref _gustAcross);
+        _dir = dir; _gvec = gvec; _hasDir = true;
         Vector3 scroll = s.pressureScroll;
         for (int l = 0; l < 3; l++)
         {
@@ -380,7 +411,7 @@ public class WindField : MonoBehaviour
         _cs.SetVector(kOrigin, _origin);
         _cs.SetVector(kInteractOriginCs, _iorigin);
         _cs.SetInts(kInteractShift, shift.x, shift.y, 0, 0);
-        _cs.SetVector(kGlobal, new Vector4(gvec.x, gvec.y, s.globalSpeed, strengthScale));
+        _cs.SetVector(kGlobal, new Vector4(gvec.x, gvec.y, _noiseSpeed, strengthScale));
         var inv = new Vector3(1f / s.pressureScaleLarge, 1f / s.pressureScaleMid, 1f / s.pressureScaleSmall);
         _cs.SetVector(kPressure, new Vector4(s.pressureGain, s.coriolis, s.pressureSoftness, s.pressureWarp));
         _cs.SetVector(kPressureInv, new Vector4(inv.x, inv.y, inv.z, 0f));
@@ -396,10 +427,10 @@ public class WindField : MonoBehaviour
         _cs.SetVector(kAdvect2, new Vector4((float)(-_advX[2] * inv.z), (float)(-_advZ[2] * inv.z), 0f, 0f));
         double evolve = _time * s.pressureEvolve;
         _cs.SetVector(kEvolve, new Vector4((float)(evolve * scroll.x), (float)(evolve * scroll.y), (float)(evolve * scroll.z), 0f));
-        GustParams gp = GustParamsFor(s, _gustScroll, _time);
+        GustParams gp = GustParamsFor(s, dir, _gustScroll, _gustAcross, _time);
         _cs.SetVector(kGust, new Vector4(gp.dir.x, gp.dir.y, gp.invAlong, gp.invAcross));
         _cs.SetVector(kGust2, new Vector4(gp.scroll, gp.time, gp.offset, s.gustStrength));
-        _cs.SetVector(kGust3, new Vector4(gp.tap, gp.halfBand, 0f, 0f));
+        _cs.SetVector(kGust3, new Vector4(gp.tap, gp.halfBand, gp.across, 0f));
         int substeps = Mathf.Clamp(Mathf.CeilToInt(dt * 120f), 1, 12);   // <= 1/120 s per spring step
         SpringCoefficients(s.responseHz, s.responseDamping, out float springK, out float springC);
         _cs.SetVector(kSpring, new Vector4(springK, springC, s.maxDisplacement, substeps));
@@ -415,6 +446,15 @@ public class WindField : MonoBehaviour
 
         _cs.SetBuffer(_kWind, kVorticles, _vortBuf);
         _cs.SetTexture(_kWind, kWindOut, _wind[_cur]);
+        // always bound (black without a WindSystem): a compute kernel refuses to run with an unset texture
+        Texture basePrev = layered != null ? layered.PrevTexture : Texture2D.blackTexture, baseNext = layered != null ? layered.NextTexture : Texture2D.blackTexture;
+        Vector4 baseOriginPrev = layered != null ? layered.PrevOrigin : Vector4.zero, baseOriginNext = layered != null ? layered.NextOrigin : Vector4.zero;
+        var baseParams = layered != null ? new Vector4(1f, strengthScale, layered.Blend, MinNoiseSpeed) : Vector4.zero;
+        _cs.SetTexture(_kWind, kBasePrev, basePrev);
+        _cs.SetTexture(_kWind, kBaseNext, baseNext);
+        _cs.SetVector(kBaseOriginPrev, baseOriginPrev);
+        _cs.SetVector(kBaseOriginNext, baseOriginNext);
+        _cs.SetVector(kBaseParams, baseParams);
         _cs.Dispatch(_kWind, (_res + 7) / 8, (_res + 7) / 8, 1);
 
         _cs.SetBuffer(_kInteract, kImpulses, _impulseBuf);
@@ -444,7 +484,12 @@ public class WindField : MonoBehaviour
         Shader.SetGlobalVector(kWindOriginPrev, _originPrev);
         Shader.SetGlobalVector(kWindInteractOrigin, _iorigin);
         Shader.SetGlobalVector(kWindInteractOriginPrev, _ioriginPrev);
-        Shader.SetGlobalVector(kWindGlobal, new Vector4(gvec.x, gvec.y, s.globalSpeed, (float)_time));
+        Shader.SetGlobalVector(kWindGlobal, new Vector4(gvec.x, gvec.y, _noiseSpeed, (float)_time));
+        Shader.SetGlobalTexture(kBasePrev, basePrev);
+        Shader.SetGlobalTexture(kBaseNext, baseNext);
+        Shader.SetGlobalVector(kBaseOriginPrev, baseOriginPrev);
+        Shader.SetGlobalVector(kBaseOriginNext, baseOriginNext);
+        Shader.SetGlobalVector(kBaseParams, baseParams);
         Shader.SetGlobalVector(kWindGrass, new Vector4(s.leanMaxDeg * Mathf.Deg2Rad, 1f / (s.leanU0 * s.leanU0), 1f / s.leanU0, 0f));
         Shader.SetGlobalVector(kWindGrassBob, new Vector4(s.bobHz, s.bobAmp, s.bobWindAmp, s.flutterHz));
         Shader.SetGlobalVector(kWindGrassFlutter, new Vector4(s.flutterAmp, s.flutterGustAmp, s.flutterTwist, 0f));
@@ -533,15 +578,19 @@ public class WindField : MonoBehaviour
         public float offset;     // gustCoverage - 0.5
         public float tap;        // tail tap distance, along noise units
         public float halfBand;   // gustBand / 2
+        public float across;     // shift across the wind, noise units
     }
 
     // scrollMetres: the integral of the global speed (WindField keeps it in doubles); time in seconds.
-    public static GustParams GustParamsFor(WindSettings s, double scrollMetres, double time)
+    public static GustParams GustParamsFor(WindSettings s, double scrollMetres, double time) => GustParamsFor(s, GlobalDir(s), scrollMetres, 0.0, time);
+
+    public static GustParams GustParamsFor(WindSettings s, Vector2 dir, double scrollMetres, double acrossMetres, double time)
     {
         double invAlong = 1.0 / (s.gustScale * s.gustStretch);
         return new GustParams
         {
-            dir = GlobalDir(s),
+            dir = dir,
+            across = (float)(acrossMetres / s.gustScale),
             invAlong = (float)invAlong,
             invAcross = 1f / s.gustScale,
             scroll = (float)(-scrollMetres * invAlong),
@@ -552,12 +601,23 @@ public class WindField : MonoBehaviour
         };
     }
 
+    // The gust noise lives in the wind's own frame, rotated about the world origin. When the wind turns from d0 to d1 the offsets change so the
+    // pattern at the pivot stays put.
+    public static void RebaseGust(Vector2 pivot, Vector2 d0, Vector2 d1, ref double scroll, ref double across)
+    {
+        double px = pivot.x, py = pivot.y;
+        scroll += (px * d1.x + py * d1.y) - (px * d0.x + py * d0.y);
+        across -= (py * d1.x - px * d1.y) - (py * d0.x - px * d0.y);
+    }
+
+    public const float MinNoiseSpeed = 1f;   // m/s
+
     // The gust 0..1 at world x / z (before the vorticles).
     public const float GustCentre = 0.57f, GustFrontBand = 0.35f;   // = WIND_GUST_CENTRE, WIND_GUST_FRONT_BAND
 
     public static float GustAt(Vector2 xz, in GustParams p)
     {
-        var g = new Vector2((xz.x * p.dir.x + xz.y * p.dir.y) * p.invAlong + p.scroll, (xz.y * p.dir.x - xz.x * p.dir.y) * p.invAcross);
+        var g = new Vector2((xz.x * p.dir.x + xz.y * p.dir.y) * p.invAlong + p.scroll, (xz.y * p.dir.x - xz.x * p.dir.y) * p.invAcross + p.across);
         float hw = p.halfBand;
         float n0 = GustNoise(g, p.time, p.offset);
         float n1 = GustNoise(g + new Vector2(p.tap, 0f), p.time, p.offset);

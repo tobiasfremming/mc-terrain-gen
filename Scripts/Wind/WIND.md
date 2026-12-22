@@ -5,7 +5,9 @@ One scene-wide `WindField` (found or made by `WindField.Ensure(settings)`), tune
 (Bill Rockenbeck, GDC 2021 "Blowing from the West"): **Vector + Noise + Gusts + Vorticles + Displacement**.
 
 ## The model (per frame, `Shaders/Compute/WindField.compute`)
-1. **Vector.** `globalDirection x globalSpeed x strengthScale` (m/s).
+1. **Vector.** `globalDirection x globalSpeed x strengthScale` (m/s). With a `WindSystem` in the scene (`Scripts/WindSystem/WIND_SYSTEM.md`)
+   direction and speed come from the layered wind instead, per texel (`WindBase.hlsl`); the noise scales with that speed (at least 1 m/s)
+   and its turbulence.
 2. **Noise.** A living pressure field of three layers (look pass 1 Task 5, "more chaotic, like the old sum-of-sines"):
    `grad p = sum_i w_i grad fBm_i(xz / scale_i + drift_i, t x evolve x scroll_i)`, scales `pressureScaleLarge/Mid/Small`
    (60 / 24 / 10 m), weights `pressureWeights` (1, 0.6, 0.4). Each drift is the global vector x `pressureScroll_i`
@@ -166,9 +168,6 @@ GoT tramples grass around every character, not only the hero. Anything that shou
   version together with the field itself.
 
 ## TODO
-- `// TODO(world-domain):` replace globalDirection/globalSpeed with `WorldDomainSimulator.Wind` sampled at the target's map
-  uv once World Domain is integrated (`WindField.Update`, `WindSettings`, `TerrainGrass.Awake` which still ignores `cfg.windDir`).
-- `// TODO(world-domain):` local pressure from the World Domain pressure map instead of fBm (`WindField.compute`, `WindCommon.hlsl`).
 - TODO(trees): tree and branch wind from the same field (GoT rigs plants with joints, separate trunk and branch controls,
   layered leaf ripple; HZD bends trunk by height, branch by distance to the trunk, leaf by distance to the branch). Our
   L-system plants (`LSkeleton`) can bake per-vertex branch level + pivot (Pivot Painter style) and sample `WindSample`

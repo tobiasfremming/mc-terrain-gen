@@ -336,5 +336,23 @@ namespace TerrainGen.Tests
             }
             Assert.Less(worst, 0.01f, "GPU gust vs WindField.GustAt");
         }
+
+        // A layered wind turns all the time: the gust at the viewer must not jump when it does.
+        [Test]
+        public void Gust_RebaseKeepsPatternAtPivot()
+        {
+            var s = ScriptableObject.CreateInstance<WindSettings>();
+            try
+            {
+                var pivot = new Vector2(830f, -412f);
+                Vector2 d0 = new Vector2(1f, 0.3f).normalized, d1 = new Vector2(d0.x * 0.8660254f - d0.y * 0.5f, d0.x * 0.5f + d0.y * 0.8660254f);
+                double scroll = 5123.0, across = 77.0;
+                float before = WindField.GustAt(pivot, WindField.GustParamsFor(s, d0, scroll, across, 40.0));
+                WindField.RebaseGust(pivot, d0, d1, ref scroll, ref across);
+                float after = WindField.GustAt(pivot, WindField.GustParamsFor(s, d1, scroll, across, 40.0));
+                Assert.AreEqual(before, after, 1e-3f);
+            }
+            finally { Object.DestroyImmediate(s); }
+        }
     }
 }

@@ -244,10 +244,12 @@ public class GrassSettings : ScriptableObject
     [Range(1f, 8f)] public float maxPixelWiden = 4f;
 
     [Header("Occlusion")]
-    [Tooltip("Hi-Z occlusion in CSCull (Ghost of Tsushima): blades wholly behind last frame's depth are skipped before LOD binning. Needs GrassHiZFeature on the camera's URP renderer (PC_Renderer); without it, or on the first frame, nothing is occlusion-culled.")]
+    [Tooltip("Hi-Z occlusion (Ghost of Tsushima): slots (CSSlotCull) and, with bladeOcclusion, blades (CSCull) wholly behind last frame's depth are skipped before LOD binning. Needs GrassHiZFeature on the camera's URP renderer (PC_Renderer); without it, or on the first frame, nothing is occlusion-culled.")]
     public bool occlusionCulling = true;
     [Tooltip("Metres. A blade's nearest point must be this far behind the occluder's farthest depth to be culled. Covers last frame's depth holding grass that sways (grass occluding grass) and other small motion.")]
     public float occlusionDepthMargin = 1f;
+    [Tooltip("Shrub GPU system plan, Task 4. The per-slot Hi-Z test (CSSlotCull: whole tiles / chunks behind last frame's depth skip CSCull) always runs with occlusionCulling; this adds the per-blade test in CSCull (9 projections + 4 texel loads per blade that passed the frustum), which only pays where a slot straddles a crest. On = the status quo. The F4 sweep in GrassLab ('blade occlusion on / off') picks the default; expected off.")]
+    public bool bladeOcclusion = true;
 
     [Header("Interaction")]
     [Tooltip("Blades within this radius of the viewer bend away from it (the radius of the viewer's GrassBender in TerrainGrass and GrassLab). 0 = off.")]

@@ -3,12 +3,12 @@
 
   python fxc_variants.py                       Grass.shader: 3 variants x 3 light configs, working tree vs HEAD
   python fxc_variants.py --base HEAD~1         compare against another commit of the submodule
-  python fxc_variants.py --shader Shrub        Shrub.shader: 2 variants x 3 light configs (no identity requirement)
+  python fxc_variants.py --shader Shrub        Shrub.shader: 4 variants x 3 light configs ('' and _SHRUB_LEAF identical)
   python fxc_variants.py --allow-grass-diff    report, but do not fail, when the plain grass variant changed
 
 Each config compiles every pass (vs + ps) with grass_fxc.py for both trees (the base tree comes from
 `git archive <ref> Shaders`). PASS = every config compiles in the working tree AND every binary of the configs listed in
-IDENTICAL (Grass: the plain grass variant, i.e. grass + thatch) is byte-identical to the base. Other variants print how many
+IDENTICAL (Grass: the plain grass variant, i.e. grass + thatch; Shrub: '' and _SHRUB_LEAF) is byte-identical to the base. Other variants print how many
 pass binaries changed, for the report. Exit 1 otherwise. Never point this at SandTerrain or Rock.
 """
 import argparse, filecmp, io, os, shutil, subprocess, sys, tarfile, tempfile
@@ -17,7 +17,9 @@ TG = os.path.normpath(os.path.join(HERE, '..', '..'))
 LIGHTS = ['', '_MAIN_LIGHT_SHADOWS_CASCADE,_SHADOWS_SOFT', '_CASTING_PUNCTUAL_LIGHT_SHADOW']
 SHADERS = {
     'Grass': dict(variants=['', '_GRASS_STRAW', '_GRASS_FLOWER'], identical=['']),
-    'Shrub': dict(variants=['', '_SHRUB_LEAF'], identical=[]),
+    # Shrub: the old ShrubRenderer path ('' bark, _SHRUB_LEAF) must stay byte-identical (the F3 baseline; shrub GPU
+    # system plan, Task 5); the ShrubSystem variants (_SHRUB_INSTANCED) report only.
+    'Shrub': dict(variants=['', '_SHRUB_LEAF', '_SHRUB_INSTANCED', '_SHRUB_LEAF,_SHRUB_INSTANCED'], identical=['', '_SHRUB_LEAF']),
 }
 ap = argparse.ArgumentParser()
 ap.add_argument('--shader', default='Grass', choices=sorted(SHADERS))

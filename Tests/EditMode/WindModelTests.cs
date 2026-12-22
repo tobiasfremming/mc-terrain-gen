@@ -239,6 +239,8 @@ namespace TerrainGen.Tests
             Vector2 v = m.Sample(s, x, z, 2f, true, WindTerms.TerrainFlow | WindTerms.Valley).Horizontal;
             float toAxis = Mathf.Atan2(Mathf.Abs(v.x), Mathf.Abs(v.y)) * Mathf.Rad2Deg;
             Assert.Less(toAxis, 45f * 0.7f, $"degrees from the valley axis, wind {v}");
+            Vector2 solved = m.Sample(s, x, z, 2f, true, WindTerms.TerrainFlow).Horizontal;
+            Assert.Less(toAxis, Mathf.Atan2(Mathf.Abs(solved.x), Mathf.Abs(solved.y)) * Mathf.Rad2Deg - 3f, "the valley rule turns it further than the solve alone");
             Vector2 across = m.Sample(Uniform(m, new Vector2(10f, 0f)), x, z, 2f, true, WindTerms.Valley).Horizontal;
             Assert.Greater(across.magnitude, 5f, "a wind straight across does not die");
         }
@@ -306,6 +308,22 @@ namespace TerrainGen.Tests
         }
 
         [Test]
+        public void Prewarm_SameAnswerAndBakesOnce()
+        {
+            var (a, x, z) = Local(Hills); var (b, _, _) = Local(Hills);
+            a.Prewarm(x - 1500, z - 1500, x + 1500, z + 1500, WindLayer.Local, true);
+            int baked = a.local.Baked;
+            var s = Uniform(a, new Vector2(8f, 5f));
+            foreach (float o in new[] { -1400f, 3f, 1450f })
+            {
+                Vector3 va = a.Sample(s, x + o, z - o, 2f, false).velocity, vb = b.Sample(s, x + o, z - o, 2f).velocity;
+                Assert.IsTrue(va.x == vb.x && va.z == vb.z, $"{va} / {vb}");
+                Assert.IsTrue(a.LongTermWind(x + o, z - o) == b.LongTermWind(x + o, z - o));
+            }
+            Assert.AreEqual(baked, a.local.Baked, "nothing left to bake");
+        }
+
+        [Test]
         public void MapSize_FlatWindUnchanged()
         {
             var a = P(); var b = P(); b.mapHeightKm = 100f;
@@ -327,6 +345,153 @@ namespace TerrainGen.Tests
             var hi = m.Sample(s, x + 400, z, 2000f);
             Assert.Less((hi.Horizontal - hi.world).magnitude, 0.1f * hi.world.magnitude);
             Assert.Less(m.Sample(s, x + 400, z, 2f).Speed, 0.7f * hi.Speed, "slower near the ground");
+        }
+
+        // ---- the worker
+
+        static WindWorker.Result Wait(WindWorker w)
+        {
+            for (int i = 0; i < 3000; i++) { if (w.TryTake(out var r)) return r; Thread.Sleep(10); }
+            Assert.Fail("the worker never answered"); return null;
+        }
+
+        [Test]
+        public void Worker_MatchesDirectSample_AndRecyclesSafely()
+        {
+            var (m, x, z) = Local(Hills);
+            using (var w = new WindWorker())
+            {
+                var q = new WindWorker.Request { model = m, layer = WindLayer.Local, x0 = x, z0 = z, cell = 64, nx = 24, nz = 24, time = 900, height = 2f, terms = WindTerms.All };
+                w.Post(q);
+                var a = Wait(w);
+                Vector3 keep = a.samples[100].velocity;
+                q.time = 40000; w.Post(q);
+                var b = Wait(w);
+                Assert.IsTrue(a.samples[100].velocity == keep, "a result still in use is not overwritten");
+                w.Recycle(a);
+                q.time = 900; w.Post(q);
+                var c = Wait(w);
+                Assert.IsTrue(c.samples[100].velocity == keep, "same moment, same wind");
+                Assert.IsTrue((b.samples[100].velocity - keep).magnitude > 1e-3f, "another moment, another wind");
+                Vector3 d = m.Sample(c.state, x + (100 % 24 + 0.5) * 64, z + (100 / 24 + 0.5) * 64, 2f).velocity;
+                Assert.IsTrue(d == keep, "as asked directly");
+            }
+        }
+
+        [Test]
+        public void Worker_ReportsErrorsAndGoesOn()
+        {
+            bool broken = true;
+            var (m, x, z) = Local((a, b) => broken ? throw new InvalidOperationException("no terrain") : 0f);
+            using (var w = new WindWorker())
+            {
+                var q = new WindWorker.Request { model = m, layer = WindLayer.Local, x0 = x, z0 = z, cell = 64, nx = 8, nz = 8, height = 2f, terms = WindTerms.All };
+                w.Post(q);
+                bool threw = false;
+                try { Wait(w); } catch (InvalidOperationException) { threw = true; }
+                Assert.IsTrue(threw);
+                broken = false;
+                w.Post(q);
+                Assert.IsNotNull(Wait(w));
+            }
+        }
+
+        // The terrain under a grid changed: the same request with a new terrain revision must not reuse the worker's old grid.
+        [Test]
+        public void Worker_SeesInvalidatedTerrain()
+        {
+            float lift = 0f;
+            var (m, x, z) = Local((a, b) => 100f + lift);
+            using (var w = new WindWorker())
+            {
+                var q = new WindWorker.Request { model = m, layer = WindLayer.Local, x0 = x, z0 = z, cell = 64, nx = 8, nz = 8, height = 2f, terms = WindTerms.All };
+                w.Post(q);
+                var r = Wait(w); float before = r.samples[20].ground; w.Recycle(r);
+                lift = 50f;
+                m.InvalidateLocal(x - 5000, z - 5000, x + 5000, z + 5000);
+                q.terrainRevision++;
+                w.Post(q);
+                Assert.AreEqual(before + 50f, Wait(w).samples[20].ground, 0.5f);
+            }
+        }
+
+        [Test]
+        public void Worker_PaintsAsAskedDirectly()
+        {
+            var (m, x, z) = Local(Hills);
+            using (var w = new WindWorker())
+            {
+                w.Post(new WindWorker.Request { model = m, layer = WindLayer.Local, x0 = x, z0 = z, cell = 64, nx = 16, nz = 16, height = 2f, terms = WindTerms.All,
+                    paint = new WindMapPaint { scale = 3, view = WindMapView.Speed } });
+                var r = Wait(w);
+                var direct = new Color32[48 * 48];
+                WindMapPainter.Paint(r, WindMapView.Speed, 3, direct);
+                Assert.AreEqual(direct.Length, r.pixels.Length);
+                for (int i = 0; i < direct.Length; i++) Assert.IsTrue(direct[i].r == r.pixels[i].r && direct[i].g == r.pixels[i].g && direct[i].b == r.pixels[i].b);
+            }
+        }
+
+        // ---- clock
+
+        // Plays the runtime's loop (WindSystem.Update) with a worker that answers after `lag` s. The value of a grid is its time. Returns the largest
+        // step of the shown value per second of play, and checks no request runs away from the clock.
+        static double Play(Func<double, double> scale, double seconds, Func<double, double> lag, Action<double, WindTimeline> at = null)
+        {
+            const double dt = 1.0 / 60.0, tick = 1.0;
+            var t = new WindTimeline { Clock = 1000 };
+            double prev = 1000, next = 1000, ready = double.NaN, pending = double.NaN, due = 0, shown = 1000, worst = 0;
+            for (double now = 0; now < seconds; now += dt)
+            {
+                double k = scale(now);
+                at?.Invoke(now, t);
+                t.Advance(dt, tick);
+                t.Clock += dt * k;
+                if (!double.IsNaN(pending) && now >= due) { ready = pending; pending = double.NaN; }
+                if (!double.IsNaN(ready) && t.CanSwap) { prev = next; next = ready; ready = double.NaN; t.Swapped(); }
+                if (double.IsNaN(ready) && double.IsNaN(pending))
+                {
+                    pending = t.PostTime(k, tick); due = now + lag(now);
+                    Assert.LessOrEqual(Math.Abs(pending - t.Clock), 2.0 * tick * k + 1e-6, $"request beside the clock at {now:F1} s");
+                }
+                double v = prev + (next - prev) * t.Blend;
+                worst = Math.Max(worst, Math.Abs(v - shown) / dt);
+                shown = v;
+                if (now > seconds - 1) Assert.Less(Math.Abs(shown - t.Clock), 2.5 * Math.Max(k, 0.01) + 1e-6, "shown wind belongs to the clock's moment");
+            }
+            return worst;
+        }
+
+        [Test]
+        public void Timeline_SlowDownPauseAndLateGridsNeverRunAwayOrStep()
+        {
+            Assert.Less(Play(n => n < 10 ? 8 : 1, 30, n => 0.033), 20, "x8 to x1");
+            Assert.Less(Play(n => n < 10 ? 64 : 1, 30, n => 0.033), 200, "x64 to x1");
+            Assert.Less(Play(n => n > 5 && n < 15 ? 0 : 1, 30, n => 0.033), 4, "paused and on");
+            Assert.Less(Play(n => 64, 30, n => n > 8 && n < 12 ? 2.5 : 0.033), 64 * 5, "late grids at x64: a faster blend, not a step");
+        }
+
+        [Test]
+        public void Timeline_BackwardJumpArrives()
+        {
+            bool done = false;
+            Play(n => 1, 20, n => 0.033, (n, t) => { if (n > 8 && !done) { done = true; t.Clock = 100; } });
+        }
+
+        // ---- place
+
+        [Test]
+        public void Place_StaysOnTheMapAtAnySize()
+        {
+            var map = Map();
+            foreach (float km in new[] { 314f, 100f })
+            {
+                var p = P(); p.mapHeightKm = km;
+                var at = WindSite.Place(new Vector2(0.4f, 0.85f), p, map);
+                Assert.AreEqual(0.85f * km * 1000f, at.y, 1f);
+                Assert.AreEqual(0.4f * km * 1000f * map.Aspect, at.x, 1f);
+                var auto = WindSite.Place(Vector2.zero, p, map);
+                Assert.Less(auto.y, km * 1000f); Assert.Greater(auto.y, 0f);
+            }
         }
 
         // ---- heat

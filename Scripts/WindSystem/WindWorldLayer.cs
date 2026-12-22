@@ -69,6 +69,7 @@ public sealed class WindWorldLayer
         // the same reach as World Domain's pressure smoothing, so the season does not blow a jet along every coast
         for (int k = 0; k < 3; k++) Blur(land, w, h, 7);
         for (int k = 0; k < 2; k++) Blur(ground, w, h, GroundBlurCells);
+        for (int k = 0; k < 2; k++) Blur(basePressure, w, h, 2);   // World Domain smooths with 32 taps: fine to look at, grainy once differentiated
         for (int c = 0; c < n; c++) ground[c] = LayerThickness(p.layerDepth.x, ground[c], p.minLayer);
         WindFlowSolver.Solve(ground, w, h, response);
     }

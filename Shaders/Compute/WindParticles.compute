@@ -13,6 +13,7 @@
 #pragma kernel CSSpawn
 #pragma kernel CSUpdate
 
+#define WIND_NO_BASE   // its textures are bound by hand
 #include "WindCommon.hlsl"
 #include "WindParticleCommon.hlsl"
 

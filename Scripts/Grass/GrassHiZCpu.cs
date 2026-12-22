@@ -1,7 +1,7 @@
 using UnityEngine;
 
 // CPU mirror of the grass Hi-Z occlusion (grass-ghost Task 9): the pyramid layout and reduction GrassHiZ.compute
-// builds, and the per-blade test CSCull runs (GrassScatter.compute GrassHiZOccluded). Kept line for line with the
+// builds, and the tests CSSlotCull / CSCull run (GrassScatter.compute GrassHiZOccludedCore). Kept line for line with the
 // HLSL so GrassHiZTests can prove the test conservative; GrassHiZFeature also uses Layout() to size the atlas.
 //
 // The pyramid is a mip atlas of R32F "farthest depth" (reversed-Z aware): level 0 is the camera depth reduced 2x2
@@ -23,6 +23,24 @@ public static class GrassHiZCpu
         centre = root + up * (0.5f * height);
         radius = RadiusPerHeight * height + drawnWidth + TwinOffset;
     }
+
+    // Shrub GPU system plan, Task 4: the tighter blade box CSCull now tests (GRASS_HIZ_BOX_RADIUS / _HALF). The same
+    // assumption as the sphere (any pose keeps the tip within one blade height of the root, on the up side of the
+    // ground: wind and sway push perpendicular to up, the static tilt is at most 90 deg) puts the blade inside the upper
+    // hemisphere of radius h around the root; the box bounds the cylinder around up holding it: radius a = 1.12 h, half
+    // height b = 0.56 h (axial -0.06 h .. 1.06 h), each + the drawn width + the twin offset, centred root + up h/2. Its
+    // world AABB: e_i = b |u_i| + a sqrt(1 - u_i^2). The top drops from ~1.8 h to ~1.2 h above the root.
+    public const float BoxRadiusPerHeight = 1.12f, BoxHalfHeightPerHeight = 0.56f;
+
+    public static void BladeBox(Vector3 root, Vector3 up, float height, float drawnWidth, out Vector3 centre, out Vector3 extents)
+    {
+        float a = BoxRadiusPerHeight * height + drawnWidth + TwinOffset;
+        float b = BoxHalfHeightPerHeight * height + drawnWidth + TwinOffset;
+        centre = root + up * (0.5f * height);
+        extents = new Vector3(BoxAxis(up.x, a, b), BoxAxis(up.y, a, b), BoxAxis(up.z, a, b));
+    }
+
+    static float BoxAxis(float u, float a, float b) => b * Mathf.Abs(u) + a * Mathf.Sqrt(Mathf.Max(0f, 1f - u * u));
 
     public sealed class Pyramid
     {
@@ -85,7 +103,27 @@ public static class GrassHiZCpu
     // sphere's nearest point must be. Conservative: false whenever any part is off-screen, behind the camera or
     // through the near plane, or the footprint would need more than 2x2 texels.
     public static bool IsOccluded(Pyramid p, Matrix4x4 viewProj, Vector3 camForward, bool reversed, bool flipY,
-                                  Vector3 centre, float radius, float margin)
+                                  Vector3 centre, float radius, float margin) =>
+        OccludedCore(p, viewProj, camForward, reversed, flipY, centre, new Vector3(radius, radius, radius), radius + margin);
+
+    // Task 4: the same test for an axis-aligned box (GrassHiZOccludedBox). The nearest point is pulled by the box's
+    // largest extent along the camera forward (dot(|fwd|, e)) + margin; the cube e = (r, r, r) pulls by more than the
+    // sphere test's r, so IsOccluded keeps its own pull and stays bit-identical.
+    public static bool IsOccludedBox(Pyramid p, Matrix4x4 viewProj, Vector3 camForward, bool reversed, bool flipY,
+                                     Vector3 centre, Vector3 extents, float margin) =>
+        OccludedCore(p, viewProj, camForward, reversed, flipY, centre, extents,
+            Mathf.Abs(camForward.x) * extents.x + Mathf.Abs(camForward.y) * extents.y + Mathf.Abs(camForward.z) * extents.z + margin);
+
+    // Task 4: CSSlotCull's test: the slot's world AABB grown by the blade pad on every axis (GrassSystem.Render uploads
+    // exactly centre, extents + pad as _VisibleSlotBounds).
+    public static bool IsSlotOccluded(Pyramid p, Matrix4x4 viewProj, Vector3 camForward, bool reversed, bool flipY,
+                                      Bounds slot, float pad, float margin) =>
+        IsOccludedBox(p, viewProj, camForward, reversed, flipY, slot.center, slot.extents + new Vector3(pad, pad, pad), margin);
+
+    // = GrassHiZOccludedCore: the 8 corners centre +- extents give the screen rect and the depth; the 9th point,
+    // centre - camForward x pull, only moves the depth.
+    static bool OccludedCore(Pyramid p, Matrix4x4 viewProj, Vector3 camForward, bool reversed, bool flipY,
+                             Vector3 centre, Vector3 extents, float pull)
     {
         if (p == null || p.mipCount <= 0 || p.depthWidth <= 0) return false;
         float mnx = float.MaxValue, mny = float.MaxValue, mxx = -float.MaxValue, mxy = -float.MaxValue;
@@ -93,8 +131,8 @@ public static class GrassHiZCpu
         for (int k = 0; k < 9; k++)
         {
             Vector3 q = k < 8
-                ? centre + radius * new Vector3((k & 1) != 0 ? 1f : -1f, (k & 2) != 0 ? 1f : -1f, (k & 4) != 0 ? 1f : -1f)
-                : centre - camForward * (radius + margin);
+                ? centre + Vector3.Scale(extents, new Vector3((k & 1) != 0 ? 1f : -1f, (k & 2) != 0 ? 1f : -1f, (k & 4) != 0 ? 1f : -1f))
+                : centre - camForward * pull;
             Vector4 hc = viewProj * new Vector4(q.x, q.y, q.z, 1f);
             if (hc.w <= 1e-4f) return false;
             float nz = hc.z / hc.w;

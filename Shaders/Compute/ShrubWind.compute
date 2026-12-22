@@ -17,6 +17,7 @@
 #pragma kernel CSLeafCull
 
 #define MC_AA_NO_DERIVATIVES
+#define WIND_NO_BASE   // its textures are bound by hand
 #include "WindCommon.hlsl"
 #include "ShrubCommon.hlsl"
 

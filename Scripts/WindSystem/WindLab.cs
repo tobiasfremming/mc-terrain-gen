@@ -1,0 +1,326 @@
+using System.Collections.Generic;
+using System.Threading;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+// The wind's test scene (Marching Cubes / Labs / Build WindLab): GrassLab's grass standing on World Domain terrain + the game's terrain field,
+// blown by the WindSystem, with 4 km of hills around it and trees that keep out of the wind.
+//   M  wind map on / off      N  its next view      [ ]  slower / faster weather      L  move to the place clicked in the Wind Maps window
+[DefaultExecutionOrder(-150)]
+[RequireComponent(typeof(WindSystem))]
+public class WindLab : MonoBehaviour
+{
+    public GrassLab grassLab;
+    [Tooltip("Hills all round the grass.")]
+    public Color hillColor = new Color(0.27f, 0.33f, 0.14f);
+
+    [Header("Trees")]
+    public PlantPrototypeSet trees;
+    [Tooltip("Strongest long-term wind they stand up to, m/s (0: they grow everywhere).")]
+    public float treeMaxWind = 12f;
+    public float treeWindSoftness = 4f;
+    [Tooltip("Metres between tree spots, and how far out they go.")]
+    public float treeSpacing = 13f, treeRadius = 700f;
+
+    const int kMap = 4;   // screen pixels per grid cell
+    static readonly WindMapView[] kViews = { WindMapView.Speed, WindMapView.Shelter, WindMapView.Turbulence, WindMapView.Updraft, WindMapView.Elevation };
+
+    WindSystem _wind;
+    IWindTerrain _terrain;
+    double _ox, _oz;
+    float _base;
+    // the grass field's heights, 1 m apart (GrassLab asks for each many times)
+    float[] _near; int _nearN; float _nearHalf;
+    GameObject _hills; Mesh _hillMesh; Material _hillMat;
+    bool _showMap = true; int _view;
+    // the map is computed and painted on its own worker, the main thread only uploads it
+    WindWorker _mapWorker; Texture2D _map; WindWorker.Request _mapShown; WindWorker.Result _mapOf; int _mapView = -1;
+
+    const float kLod1 = 30f, kLod2 = 80f, kNoCard = 130f;   // m from the camera: LOD1, LOD2, then impostor cards (without cards: nothing past kNoCard)
+    volatile List<Matrix4x4>[] _placed;   // by variant; written once by the planting thread
+    List<Matrix4x4>[] _trees;             // the same, taken over by the main thread
+    List<Matrix4x4>[] _draw;              // variant x (LOD1, LOD2, card), sorted again when the camera has moved
+    Vector3 _sortedAt; int _plantedVersion;
+    volatile string _treeProblem;
+    int _treeJob;
+    int _treeCount;
+
+    void Awake()
+    {
+        _wind = GetComponent<WindSystem>();
+        _wind.placer = Move;
+        if (grassLab == null) grassLab = FindFirstObjectByType<GrassLab>();
+        if (_wind.settings == null || !Settle())
+        {
+            Debug.LogWarning("WindLab: no World Domain map; GrassLab runs with its own hills and wind.", this);
+            _wind.placer = null;
+            enabled = false;
+            return;
+        }
+        if (grassLab != null) { grassLab.groundOverride = Height; grassLab.showStats = false; }   // its text lies under ours; F1 shows it
+        _wind.SetClock(BreezyDay());
+        DynamicGI.UpdateEnvironment();   // the scene has no baked light: without this the shade is black
+        BuildHills();
+        PlantTrees();
+        var cam = Camera.main;
+        if (cam != null) cam.farClipPlane = Mathf.Max(cam.farClipPlane, 5000f);
+    }
+
+    // The moment to start at: startHour of the day, of twelve over the year, whose wind here is nearest a fresh breeze (a calm day shows little).
+    double BreezyDay()
+    {
+        const float wanted = 9f;   // m/s of the world wind; about 5-6 in the grass
+        var m = _wind.Model; var state = m.NewState();
+        double start = _wind.Clock, best = start; float bestOff = float.MaxValue;
+        for (int k = 0; k < 12; k++)
+        {
+            double t = start + Mathf.Floor(k * m.p.yearDays / 12f) * m.p.DaySeconds;
+            m.world.Evaluate(t, state);
+            float off = Mathf.Abs(m.Sample(state, _ox, _oz, 2f, false).world.magnitude - wanted);
+            if (off < bestOff) { bestOff = off; best = t; }
+        }
+        return best;
+    }
+
+    // Picks the place and builds the combined terrain there.
+    bool Settle()
+    {
+        var map = _wind.Map;
+        if (map == null) return false;
+        var s = _wind.settings;
+        Vector2 at = WindSite.Place(s.position, s.wind, map);
+        _ox = at.x; _oz = at.y;
+        _terrain = s.detailTerrain != null ? WindSystem.LabTerrain(s.detailTerrain, at, s.detailScale) : null;
+        _wind.Place(at, _terrain);
+        _base = _wind.Ground(0f, 0f);
+        _nearHalf = FieldHalf + 4f; _nearN = Mathf.CeilToInt(2f * _nearHalf) + 1;
+        _near = new float[_nearN * _nearN];
+        for (int j = 0; j < _nearN; j++)
+            for (int i = 0; i < _nearN; i++) _near[j * _nearN + i] = _wind.Ground(i - _nearHalf, j - _nearHalf) - _base;
+        return true;
+    }
+
+    float FieldHalf => grassLab != null ? grassLab.FieldHalfExtent : 72f;
+
+    // Scene height of the combined terrain; the scene's origin is at 0.
+    float Height(float x, float z)
+    {
+        float fx = x + _nearHalf, fz = z + _nearHalf;
+        int i = Mathf.FloorToInt(fx), j = Mathf.FloorToInt(fz);
+        if (i < 0 || j < 0 || i >= _nearN - 1 || j >= _nearN - 1) return _wind.Ground(x, z) - _base;
+        int c = j * _nearN + i; fx -= i; fz -= j;
+        return Mathf.Lerp(Mathf.Lerp(_near[c], _near[c + 1], fx), Mathf.Lerp(_near[c + _nearN], _near[c + _nearN + 1], fx), fz);
+    }
+
+    // One mesh, fine next to the grass and coarse far out, with a hole where the grass field is.
+    void BuildHills()
+    {
+        float half = FieldHalf;
+        var axis = new List<float>();
+        for (float v = -half; v < half - 0.5f; v += 2f) axis.Add(v);
+        axis.Add(half);
+        for (float v = half, step = 3f; v < 2200f; step = Mathf.Min(step * 1.25f, 32f)) { v += step; axis.Add(v); axis.Insert(0, -v); }
+        int n = axis.Count;
+        var verts = new Vector3[n * n]; var idx = new List<int>(n * n * 6);
+        for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) verts[j * n + i] = new Vector3(axis[i], Height(axis[i], axis[j]), axis[j]);
+        for (int j = 0; j < n - 1; j++)
+            for (int i = 0; i < n - 1; i++)
+            {
+                float cx = 0.5f * (axis[i] + axis[i + 1]), cz = 0.5f * (axis[j] + axis[j + 1]);
+                if (Mathf.Abs(cx) < half && Mathf.Abs(cz) < half) continue;
+                int a = j * n + i;
+                idx.Add(a); idx.Add(a + n); idx.Add(a + 1); idx.Add(a + 1); idx.Add(a + n); idx.Add(a + n + 1);
+            }
+        if (_hills == null)
+        {
+            _hills = new GameObject("WindLabHills");
+            _hills.transform.SetParent(transform, false);
+            _hillMesh = new Mesh { name = "WindLabHills", indexFormat = IndexFormat.UInt32 };
+            _hills.AddComponent<MeshFilter>().sharedMesh = _hillMesh;
+            _hillMat = new Material(Shader.Find("Universal Render Pipeline/Lit")) { color = hillColor };
+            _hillMat.SetFloat("_Smoothness", 0.05f);
+            _hills.AddComponent<MeshRenderer>().sharedMaterial = _hillMat;
+        }
+        _hillMesh.Clear();
+        _hillMesh.SetVertices(verts);
+        _hillMesh.SetTriangles(idx, 0);
+        _hillMesh.RecalculateNormals();
+        _hillMesh.RecalculateBounds();
+    }
+
+    // Trees where the long-term wind lets them stand, decided on a thread (it bakes the wind there first).
+    void PlantTrees()
+    {
+        _placed = null; _trees = _draw = null; _treeCount = 0; _treeProblem = null; _plantedVersion = _wind.PlacementVersion;
+        int job = Interlocked.Increment(ref _treeJob);
+        if (trees == null || trees.variants == null || trees.variants.Length == 0) { _treeProblem = "no baked tree prototypes (bake a PlantProfile and set WindLab.trees)"; return; }
+        if (trees.barkMaterial == null || !trees.barkMaterial.enableInstancing) { _treeProblem = "the tree set's materials cannot be instanced: bake it again"; return; }
+        var model = _wind.Model; double ox = _ox, oz = _oz; float b = _base, radius = treeRadius, spacing = Mathf.Max(4f, treeSpacing), max = treeMaxWind, soft = treeWindSoftness;
+        int variants = trees.variants.Length;
+        new Thread(() =>
+        {
+            try
+            {
+                var o = new List<Matrix4x4>[variants];
+                for (int i = 0; i < o.Length; i++) o[i] = new List<Matrix4x4>();
+                var rng = new System.Random(7);
+                int n = Mathf.CeilToInt(radius / spacing);
+                if (max > 0f) model.Prewarm(ox - radius, oz - radius, ox + radius, oz + radius, WindLayer.Local, true);
+                for (int j = -n; j <= n; j++)
+                    for (int i = -n; i <= n; i++)
+                    {
+                        float x = (i + (float)rng.NextDouble() * 0.8f) * spacing, z = (j + (float)rng.NextDouble() * 0.8f) * spacing;
+                        float roll = (float)rng.NextDouble(), yaw = (float)rng.NextDouble() * 6.2831853f, scale = 0.8f + 0.5f * (float)rng.NextDouble();
+                        int variant = rng.Next(variants);
+                        float r = Mathf.Sqrt(x * x + z * z);
+                        if (r > radius || r < 14f || roll > 0.85f) continue;
+                        if (Volatile.Read(ref _treeJob) != job) return;
+                        if (model.MapElevation(ox + x, oz + z) < 2f || roll >= 0.85f * model.Suitability(ox + x, oz + z, max, soft)) continue;
+                        float y = model.Ground(ox + x, oz + z, 0f);
+                        if (Mathf.Abs(model.Ground(ox + x + 2f, oz + z, 0f) - y) > 1.6f || Mathf.Abs(model.Ground(ox + x, oz + z + 2f, 0f) - y) > 1.6f) continue;   // cliffs
+                        float c = Mathf.Cos(yaw) * scale, s = Mathf.Sin(yaw) * scale;
+                        var m = Matrix4x4.identity;
+                        m.m00 = c; m.m02 = s; m.m11 = scale; m.m20 = -s; m.m22 = c;
+                        m.m03 = x; m.m13 = y - b - 0.2f; m.m23 = z;
+                        o[variant].Add(m);
+                    }
+                if (Volatile.Read(ref _treeJob) == job) _placed = o;
+            }
+            catch (System.Exception e) { _treeProblem = e.Message; }
+        }) { IsBackground = true, Name = "WindLab trees", Priority = System.Threading.ThreadPriority.BelowNormal }.Start();
+    }
+
+    void OnDestroy()
+    {
+        Interlocked.Increment(ref _treeJob);
+        if (_hillMesh != null) Destroy(_hillMesh);
+        if (_hillMat != null) Destroy(_hillMat);
+        if (_map != null) Destroy(_map);
+        _mapWorker?.Dispose(); _mapWorker = null;
+        if (_wind != null) _wind.placer = null;
+    }
+
+    void Update()
+    {
+        if (Input.GetKeyDown(KeyCode.M)) _showMap = !_showMap;
+        if (Input.GetKeyDown(KeyCode.N)) _view = (_view + 1) % kViews.Length;
+        if (Input.GetKeyDown(KeyCode.LeftBracket)) _wind.timeScale = Mathf.Max(0.25f, _wind.timeScale * 0.5f);
+        if (Input.GetKeyDown(KeyCode.RightBracket)) _wind.timeScale = Mathf.Min(64f, _wind.timeScale * 2f);
+        if (Input.GetKeyDown(KeyCode.L)) Move();
+        if (_wind.Model != null && _wind.PlacementVersion != _plantedVersion) PlantTrees();   // the wind settings changed
+        UpdateMap();
+        DrawTrees();
+    }
+
+    void Move()
+    {
+        if (!Settle()) return;
+        BuildHills();
+        PlantTrees();
+        if (grassLab != null && grassLab.enabled) { grassLab.enabled = false; grassLab.enabled = true; }   // rebuilds its ground on Height
+    }
+
+    void DrawTrees()
+    {
+        var cam = Camera.main;
+        if (cam == null) return;
+        Vector3 eye = cam.transform.position;
+        var placed = _placed;
+        if (placed != null)
+        {
+            _placed = null; _trees = placed; _treeCount = 0;
+            foreach (var l in placed) _treeCount += l.Count;
+            _draw = new List<Matrix4x4>[placed.Length * 3];
+            for (int i = 0; i < _draw.Length; i++) _draw[i] = new List<Matrix4x4>();
+            _sortedAt = eye + Vector3.up * 1e4f;
+        }
+        if (_trees == null) return;
+        bool cards = trees.HasImpostor && trees.impostorMaterial.enableInstancing;
+        if ((eye - _sortedAt).sqrMagnitude > 16f)
+        {
+            _sortedAt = eye;
+            foreach (var l in _draw) l.Clear();
+            for (int v = 0; v < _trees.Length; v++)
+                foreach (var m in _trees[v])
+                {
+                    float dx = m.m03 - eye.x, dy = m.m13 - eye.y, dz = m.m23 - eye.z, d2 = dx * dx + dy * dy + dz * dz;
+                    if (!cards && d2 > kNoCard * kNoCard) continue;
+                    _draw[v * 3 + (d2 < kLod1 * kLod1 ? 0 : d2 < kLod2 * kLod2 || !cards ? 1 : 2)].Add(m);
+                }
+        }
+        float near = 2f * (cards ? kLod2 : kNoCard) + 40f, far = 2f * treeRadius + 40f;
+        var nearBounds = new Bounds(_sortedAt, new Vector3(near, near, near));
+        var farBounds = new Bounds(Vector3.zero, new Vector3(far, 4000f, far));
+        for (int i = 0; i < _draw.Length; i++)
+        {
+            if (_draw[i].Count == 0) continue;
+            var variant = trees.variants[i / 3];
+            if (i % 3 == 2) { DrawTrees(variant.impostor, 0, trees.impostorMaterial, _draw[i], farBounds, false); continue; }
+            var mesh = variant.Lod(1 + i % 3);
+            if (mesh == null) continue;
+            DrawTrees(mesh, 0, trees.barkMaterial, _draw[i], nearBounds, true);
+            if (mesh.subMeshCount > 1) DrawTrees(mesh, 1, trees.leafMaterial, _draw[i], nearBounds, true);
+        }
+    }
+
+    static void DrawTrees(Mesh mesh, int sub, Material mat, List<Matrix4x4> at, Bounds bounds, bool shadows)
+    {
+        if (mesh == null || mat == null || !mat.enableInstancing) return;
+        var rp = new RenderParams(mat) { worldBounds = bounds, shadowCastingMode = shadows ? ShadowCastingMode.On : ShadowCastingMode.Off, receiveShadows = true };
+        for (int k = 0; k < at.Count; k += 1023) Graphics.RenderMeshInstanced(rp, mesh, sub, at, Mathf.Min(1023, at.Count - k), k);
+    }
+
+    void UpdateMap()
+    {
+        if (!_showMap || _wind.Latest == null) return;
+        _mapWorker ??= new WindWorker();
+        try
+        {
+            if (_mapWorker.TryTake(out var r))
+            {
+                int w = r.req.nx * kMap, h = r.req.nz * kMap;
+                if (_map == null) _map = new Texture2D(w, h, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+                _map.SetPixelData(r.pixels, 0);
+                _map.Apply(false);
+                _mapShown = r.req;
+                _mapWorker.Recycle(r);
+            }
+        }
+        catch (System.InvalidOperationException e) { Debug.LogException(e, this); _showMap = false; return; }
+        if (!_mapWorker.Idle || _mapOf == _wind.Latest && _mapView == _view) return;
+        _mapOf = _wind.Latest; _mapView = _view;
+        var q = _mapOf.req;
+        q.paint = new WindMapPaint { scale = kMap, view = kViews[_view], arrowSpacing = 24, arrowFull = 12f };
+        _mapWorker.Post(q);
+    }
+
+    void OnGUI()
+    {
+        const float pad = 10f;
+        var box = new Rect(Screen.width - 420f - pad, pad, 420f, 92f);
+        GUI.Box(box, GUIContent.none);
+        string text = "Wind is being computed...";
+        var cam = Camera.main;
+        if (cam != null && _wind.Sample(cam.transform.position, 2f, out var s))
+        {
+            float from = Mathf.Repeat(Mathf.Atan2(-s.velocity.x, -s.velocity.z) * Mathf.Rad2Deg, 360f);
+            string[] names = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+            text = $"{s.Speed:F1} m/s from {names[Mathf.RoundToInt(from / 45f) % 8]}   (region {s.region.magnitude:F1}, world {s.world.magnitude:F1})\n" +
+                   $"storm {s.storm:P0}   shelter {s.shelter:P0}   turbulence {s.turbulence:P0}   {(int)_wind.Hour:00}:{(int)(_wind.Hour * 60 % 60):00}  x{_wind.timeScale:0.##}\n" +
+                   $"trees {(_treeProblem ?? (_trees == null ? "being placed" : _treeCount.ToString()))}   worker {_wind.LastWindMs:F0} ms, last terrain {_wind.LastGridMs:F0} ms\n" +
+                   "M map   N view   [ ] weather speed   L go to the clicked place   F1 grass stats";
+        }
+        GUI.Label(new Rect(box.x + 8f, box.y + 6f, box.width - 16f, box.height - 8f), text);
+        if (!_showMap || _map == null) return;
+        float size = 420f;
+        var r = new Rect(Screen.width - size - pad, box.yMax + 6f, size, size);
+        GUI.DrawTexture(r, _map);
+        if (cam != null)
+        {
+            var q = _mapShown; float ext = (float)(q.cell * q.nx);
+            float u = (float)(q.originX + cam.transform.position.x - q.x0) / ext, v = (float)(q.originZ + cam.transform.position.z - q.z0) / ext;
+            GUI.Label(new Rect(r.x + u * size - 5f, r.y + (1f - v) * size - 11f, 20f, 22f), "+");
+        }
+        GUI.Label(new Rect(r.x + 6f, r.y + 4f, size, 20f), _mapShown.paint.view + ", 4 km, north up");
+    }
+}

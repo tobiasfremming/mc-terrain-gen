@@ -119,3 +119,8 @@ effective humidity: the same rain counts as less water where it is hot.
   longest drainage path in cells. 1000 frames is plenty at 200×112 cells; raise it with the resolution.
 - `perlin` uses `ceil` for the far corner, which collapses the cell at exact integer coordinates. The effect is negligible.
 - View 5 "Biomes" is a placeholder in the Shadertoy too.
+
+## Credit
+
+The simulation descends from David A. Roberts' work: https://davidar.io/post/sim-glsl. The layered wind
+(`Scripts/WindSystem/WIND_SYSTEM.md`) blows over this map.

@@ -80,6 +80,12 @@ public class PlantSpecies
     [Tooltip("Expected extra plants per metre of rock radius (a 2 m boulder gets twice as many as a 1 m one).")]
     [Min(0f)] public float nearRocksPerMetre = 1.5f;
 
+    [Header("Wind (needs a WindSystem in the scene; flat worlds)")]
+    [Tooltip("Strongest long-term wind this species stands up to, m/s at 10 m (Wind Maps window, Strong wind view: open plains about 10-15, sheltered valleys 5, crests 20 and more). 0 = the wind does not matter.")]
+    [Min(0f)] public float maxWind = 0f;
+    [Tooltip("Width of the band over which it thins out, m/s.")]
+    [Min(0f)] public float windSoftness = 4f;
+
     // Clamps the distances into a sane order and applies the rarity preset.
     // Called from every asset that holds a species list, so a Biome and a
     // PlantWorld agree on what "rare" means.

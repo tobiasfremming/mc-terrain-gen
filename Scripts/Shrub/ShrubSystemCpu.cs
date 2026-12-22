@@ -1,0 +1,232 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+// The CPU half of ShrubSystem (shrub GPU system plan, Task 5): pure, no GPU and no Unity natives, so EditMode tests and
+// the offline harness can run it.
+//   Pack             concatenates every variant's build (segments, depth ranges, volumes, leaves, tubes) into the shared
+//                    buffers' layout; ids inside each variant stay local (the shaders add the variant's first*)
+//   InstanceBounds   the box an instance's every wind pose stays inside: the rest AABB (bark, volumes, each leaf's reach
+//                    grown x 1.7 as the thinned far leaves are) transformed, grown by WindReach(top x scale) on every side
+//                    (ShrubRenderer's assumption: composed bends carry a tip at most 0.35 H + 0.5 m)
+//   AssignWindSlots  which instances get one of the pool's wind states: keep while in range, ramp out past range and free
+//                    ReleaseSeconds later, free slots go to the nearest unslotted instances, a new slot's age starts at 0
+//                    (WindRamp fades the wind in; SlotRamp also fades it out)
+public static class ShrubSystemCpu
+{
+    // Budgets of the packed ids (ShrubLeaf.volumeRank: 16-bit volume; ShrubTube: 16-bit segment ids; ShrubLeaf.segmentT
+    // 20-bit segment): a variant over them would silently alias ids.
+    public const int MaxSegmentsPerVariant = 65535, MaxVolumesPerVariant = 65535;
+    // Thinned far leaves grow up to this (CSLeafCull's min(rsqrt(keep), 1.7)); the rest AABB holds them grown.
+    public const float LeafGrowMax = 1.7f, LeafPad = 0.02f;
+    public const int StrideAlign = 64;
+
+    public struct Packed
+    {
+        public ShrubVariant[] variants;
+        public ShrubSegment[] segments;
+        public int[] depthStart;
+        public ShrubLeafVolume[] volumes;
+        public ShrubLeaf[] leaves;
+        public ShrubTube[] tubes;
+        // per wind slot: segment / volume state entries (>= every variant's count, multiples of 64)
+        public int segStride, volStride;
+        public int maxLeaves, maxTubes;
+    }
+
+    static int Len<T>(T[] a) => a != null ? a.Length : 0;
+    static int AlignUp(int n, int a) => Math.Max(a, (n + a - 1) / a * a);
+
+    public static Packed Pack(IReadOnlyList<ShrubData> variants)
+    {
+        if (variants == null) throw new ArgumentNullException(nameof(variants));
+        int ns = 0, nd = 0, nv = 0, nl = 0, maxSeg = 0, maxVol = 0, maxLeaf = 0;
+        for (int k = 0; k < variants.Count; k++)
+        {
+            var d = variants[k] ?? throw new ArgumentException("variant " + k + " is null");
+            int s = Len(d.Segments), v = Len(d.Volumes);
+            if (s > MaxSegmentsPerVariant) throw new ArgumentException($"variant {k}: {s} segments > {MaxSegmentsPerVariant} (16-bit tube / leaf segment ids)");
+            if (v > MaxVolumesPerVariant) throw new ArgumentException($"variant {k}: {v} volumes > {MaxVolumesPerVariant} (16-bit leaf volume ids)");
+            ns += s; nd += d.DepthStart != null ? d.DepthStart.Length : 2; nv += v; nl += Len(d.Leaves);
+            maxSeg = Math.Max(maxSeg, s); maxVol = Math.Max(maxVol, v); maxLeaf = Math.Max(maxLeaf, Len(d.Leaves));
+        }
+        var p = new Packed
+        {
+            variants = new ShrubVariant[variants.Count],
+            segments = new ShrubSegment[ns],
+            depthStart = new int[nd],
+            volumes = new ShrubLeafVolume[nv],
+            leaves = new ShrubLeaf[nl],
+            tubes = new ShrubTube[0],
+            segStride = AlignUp(maxSeg, StrideAlign),
+            volStride = AlignUp(maxVol, StrideAlign),
+            maxLeaves = maxLeaf,
+            maxTubes = 0,
+        };
+        int os = 0, od = 0, ov = 0, ol = 0;
+        for (int k = 0; k < variants.Count; k++)
+        {
+            var d = variants[k];
+            int s = Len(d.Segments), v = Len(d.Volumes), l = Len(d.Leaves);
+            int[] ds = d.DepthStart ?? new[] { 0, s };
+            if (s > 0) Array.Copy(d.Segments, 0, p.segments, os, s);
+            Array.Copy(ds, 0, p.depthStart, od, ds.Length);
+            if (v > 0) Array.Copy(d.Volumes, 0, p.volumes, ov, v);
+            if (l > 0) Array.Copy(d.Leaves, 0, p.leaves, ol, l);
+            RestBounds(d, out Vector3 c, out Vector3 e);
+            p.variants[k] = new ShrubVariant
+            {
+                firstSegment = os, segmentCount = s,
+                firstDepth = od, depthCount = ds.Length,
+                firstVolume = ov, volumeCount = v,
+                firstLeaf = ol, leafCount = l,
+                firstTube = 0, tubeCount = 0,
+                restCentre = c, restExtents = e,
+            };
+            os += s; od += ds.Length; ov += v; ol += l;
+        }
+        return p;
+    }
+
+    // The rest AABB of everything a variant draws (object space): ShrubData.Bounds (bark + volumes), every segment's line
+    // with its radius, every leaf's sphere (petiole + blade) x the far-leaf grow + pad around its petiole base.
+    public static void RestBounds(ShrubData d, out Vector3 centre, out Vector3 extents)
+    {
+        bool any = false;
+        Vector3 mn = Vector3.zero, mx = Vector3.zero;
+        void Add(Vector3 c, float r)
+        {
+            var lo = c - new Vector3(r, r, r);
+            var hi = c + new Vector3(r, r, r);
+            if (!any) { mn = lo; mx = hi; any = true; return; }
+            mn = Vector3.Min(mn, lo); mx = Vector3.Max(mx, hi);
+        }
+        if (d.Bounds.size != Vector3.zero) { Add(d.Bounds.min, 0f); Add(d.Bounds.max, 0f); }
+        if (d.Segments != null)
+            foreach (var s in d.Segments)
+            {
+                float r = Math.Max(s.axisRadius0.w, s.sideRadius1.w);
+                Add(s.Pivot, r);
+                Add(s.End, r);
+            }
+        if (d.Volumes != null)
+            foreach (var v in d.Volumes) Add(v.Centre, v.centreRadius.w);
+        if (d.Leaves != null && d.Segments != null)
+            foreach (var l in d.Leaves)
+            {
+                int si = l.Segment;
+                if (si < 0 || si >= d.Segments.Length) continue;
+                Add(d.Segments[si].PointAt(l.T), (l.PetioleLength + l.BladeLength) * LeafGrowMax + LeafPad);
+            }
+        centre = 0.5f * (mn + mx);
+        extents = 0.5f * (mx - mn);
+    }
+
+    public static float WindReach(float height) => 0.35f * height + 0.5f;
+
+    // The rest AABB x (pos, rot, scale), grown by the wind reach of the scaled top on every side.
+    public static Bounds InstanceBounds(in ShrubVariant v, Vector3 pos, Quaternion rot, float scale)
+    {
+        Vector3 c = pos + rot * (v.restCentre * scale);
+        Vector3 e = v.restExtents * scale;
+        Vector3 ax = rot * new Vector3(e.x, 0f, 0f), ay = rot * new Vector3(0f, e.y, 0f), az = rot * new Vector3(0f, 0f, e.z);
+        var ext = new Vector3(Math.Abs(ax.x) + Math.Abs(ay.x) + Math.Abs(az.x),
+                              Math.Abs(ax.y) + Math.Abs(ay.y) + Math.Abs(az.y),
+                              Math.Abs(ax.z) + Math.Abs(ay.z) + Math.Abs(az.z));
+        float reach = WindReach(Math.Max(0f, v.Top) * scale);
+        ext += new Vector3(reach, reach, reach);
+        return new Bounds(c, 2f * ext);
+    }
+
+    // Ramp-out (review fix 1): a slot whose instance left the range is not freed at once (the shrub would snap from its
+    // wind pose to rest). It ramps its wind 1 -> 0 over RampOutSeconds, then lets the springs settle (0.9 Hz stems, zeta
+    // 0.2: ~1.5 s to a few percent) until ReleaseSeconds after it left; only then is it freed. A leaving instance that
+    // comes back within windDistance - ReentryHysteresis keeps its slot and ramps back in from the level it had.
+    public const float RampOutSeconds = 1f, ReleaseSeconds = 2.5f, ReentryHysteresis = 2f;
+
+    // main thread only (ShrubSystem.Tick): no per-frame allocation
+    static readonly List<KeyValuePair<float, int>> s_cand = new List<KeyValuePair<float, int>>();
+
+    // Wind slot assignment, once per frame. slotOf[i] = instance i's slot (-1: none, rest pose); instanceOfSlot[s] = the
+    // instance in slot s (-1: free); slotAge[s] = seconds of ramp-in since slot s was assigned; slotLeave[s] = seconds since
+    // its instance left the range (-1: in range). Rules: an instance keeps its slot while alive and within windDistance
+    // of the eye (no stealing by nearer ones: no pops while walking); past the range it ramps out and is freed
+    // ReleaseSeconds later (dead: at once); then the free slots go to the nearest unslotted in-range instances, in slot
+    // order, with age 0.
+    public static void AssignWindSlots(Vector3 eye, IReadOnlyList<Vector3> positions, IReadOnlyList<bool> alive, float windDistance,
+                                       int pool, int[] slotOf, int[] instanceOfSlot, float[] slotAge, float[] slotLeave, float dt)
+    {
+        int n = positions.Count;
+        float r2 = windDistance * windDistance;
+        float back = Math.Max(0f, windDistance - ReentryHysteresis);
+        float back2 = back * back;
+        pool = Math.Min(pool, Math.Min(instanceOfSlot.Length, Math.Min(slotAge.Length, slotLeave.Length)));
+        for (int i = 0; i < n; i++)
+            if (slotOf[i] >= pool) slotOf[i] = -1;   // the pool shrank
+        // 1: keep, ramp out or free
+        for (int s = 0; s < instanceOfSlot.Length; s++)
+        {
+            int i = instanceOfSlot[s];
+            if (i < 0) continue;
+            bool owned = s < pool && i < n && alive[i] && slotOf[i] == s;
+            if (owned)
+            {
+                float d2 = (positions[i] - eye).sqrMagnitude;
+                if (slotLeave[s] < 0f)
+                {
+                    if (d2 <= r2) { slotAge[s] += dt; continue; }
+                    slotLeave[s] = 0f;   // just left: start ramping out (held)
+                    continue;
+                }
+                if (d2 <= back2)
+                {
+                    // back in range: ramp in again from the level it is at (smoothstep(1 - x) = 1 - smoothstep(x))
+                    float x = Math.Min(slotLeave[s] / RampOutSeconds, 1f);
+                    slotAge[s] = Math.Min(slotAge[s], 1f) * (1f - x);
+                    slotLeave[s] = -1f;
+                    continue;
+                }
+                slotLeave[s] += dt;
+                if (slotLeave[s] < ReleaseSeconds) continue;
+            }
+            instanceOfSlot[s] = -1;
+            slotLeave[s] = -1f;
+            if (i < n && slotOf[i] == s) slotOf[i] = -1;
+        }
+        // 2: free slots, nearest first
+        int free = 0;
+        for (int s = 0; s < pool; s++) if (instanceOfSlot[s] < 0) free++;
+        if (free == 0) return;
+        var cand = s_cand;
+        cand.Clear();
+        for (int i = 0; i < n; i++)
+        {
+            if (slotOf[i] >= 0 || !alive[i]) continue;
+            float d2 = (positions[i] - eye).sqrMagnitude;
+            if (d2 <= r2) cand.Add(new KeyValuePair<float, int>(d2, i));
+        }
+        cand.Sort((a, b) => a.Key != b.Key ? a.Key.CompareTo(b.Key) : a.Value.CompareTo(b.Value));
+        int c = 0;
+        for (int s = 0; s < pool && c < cand.Count; s++)
+        {
+            if (instanceOfSlot[s] >= 0) continue;
+            int i = cand[c++].Value;
+            instanceOfSlot[s] = i;
+            slotOf[i] = s;
+            slotAge[s] = 0f;
+            slotLeave[s] = -1f;
+        }
+        cand.Clear();
+    }
+
+    // The wind scale of a slot: ramped in by its age, ramped out once its instance left (0 after RampOutSeconds).
+    public static float SlotRamp(float age, float leave) =>
+        WindRamp(age) * (leave < 0f ? 1f : 1f - WindRamp(leave / RampOutSeconds));
+
+    // The wind a newly slotted instance feels: 0 at assignment (it starts from rest), full after 1 s, smooth.
+    public static float WindRamp(float age)
+    {
+        float t = age <= 0f ? 0f : age >= 1f ? 1f : age;
+        return t * t * (3f - 2f * t);
+    }
+}

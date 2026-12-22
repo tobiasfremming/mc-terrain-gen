@@ -10,15 +10,21 @@ Run from this folder (`Assets/TerrainGen/Tools~/PlantGates`; Unity ignores `Tool
 | fxc, one keyword config | `python grass_fxc.py --no-compute --defs _GRASS_FLOWER,_MAIN_LIGHT_SHADOWS_CASCADE` | `ALL OK` |
 | fxc, shrub | `python grass_fxc.py --shader ../../Shaders/Shrub.shader --compute ../../Shaders/Compute/ShrubWind.compute` (+ `--defs _SHRUB_LEAF` for the leaf variant) | `ALL OK` (3 kernels, 5 passes x vs/ps) |
 | nine configs + grass byte-identical | `python fxc_variants.py` (3 variants x 3 light configs vs `HEAD`; `--base <ref>` after committing) | every row `ok`, the three `(plain)`/light rows `changed  0/12`, last line `PASS` |
-| shrub keyword configs | `python fxc_variants.py --shader Shrub` | every row `ok`, `PASS` |
-| depth-priming parity | `python ../ShaderParity/shader_parity.py Grass Shrub` | last line `PASS: every Forward/DepthNormals/DepthOnly position identical, every clip reproduced` (MotionVectors is not compared: keep its position chain the same by hand) |
-| EditMode tests compile | `python ../../../../.claude/skills/marchingcubes-workflow/scripts/compile_check.py` then `python test_compile.py GrassLayerTests.cs ShrubBuildTests.cs ShrubWindTests.cs` | no error lines, `rc 0` (compiles only: tests stay UNRUN) |
+| fxc, ShrubSystem (instanced) | `python grass_fxc.py --no-compute --shader ../../Shaders/Shrub.shader --defs _SHRUB_INSTANCED` and `--defs _SHRUB_LEAF,_SHRUB_INSTANCED`; kernels `python grass_fxc.py --no-shader --compute ../../Shaders/Compute/ShrubSystem.compute` | `ALL OK` (5 passes x vs/ps; 5 kernels `rc=0`) |
+| shrub keyword configs + old path byte-identical | `python fxc_variants.py --shader Shrub --base <ref>` (4 variants x 3 light configs) | every row `ok`; the `(plain)` and `_SHRUB_LEAF` rows (the ShrubRenderer / F3 baseline) `changed  0/10`; `_SHRUB_INSTANCED` rows report only; `PASS` |
+| depth-priming parity | `python ../ShaderParity/shader_parity.py Grass Shrub` (Shrub: '', `_SHRUB_LEAF`, `_SHRUB_INSTANCED`, both) | last line `PASS: every Forward/DepthNormals/DepthOnly position identical, every clip reproduced` (MotionVectors is not compared: keep its position chain the same by hand) |
+| EditMode tests compile | `python ../../../../.claude/skills/marchingcubes-workflow/scripts/compile_check.py` then `python test_compile.py GrassLayerTests.cs ShrubBuildTests.cs ShrubWindTests.cs ShrubSystemTests.cs` | no error lines, `rc 0` (compiles only: tests stay UNRUN) |
 | shrub build + wind | `cd shrub && python run_shrub.py` (`--dump` adds `out/shrubs.png`, `--grammar <txt or .asset>`) | build: every seed `checks: fails 0  \| NaN 0`, `overBudget 0`, `deterministic True`; wind: `ids True subset True stems True`, `bad False`, `nan False`, LEAFTEST bark under ~0.1 mm |
 
 Notes
 - `grass_fxc.py` copies the URP ShaderLibrary from `Library/PackageCache` once into `%TEMP%/mc_plant_fxc/<hash>` and applies
   the one fix FXC needs (`#define PopMarker()` -> `PopMarker(_x)`); `MC_FXC_ROOT2` overrides the include root, `FXC` the compiler.
   Outputs (`out/`) are gitignored; `fxc_variants.py` reads them per config.
+- Shrub identity base: the plan named `--base c01237a3`, but the layered-wind commit 5d7e9117 (another session: WindCommon.hlsl
+  includes WindBase.hlsl) already changed every old-path Shrub binary against c01237a3 (`(plain)` 10/10, `_SHRUB_LEAF` 7/10 on
+  an untouched tree). Ruling (controller, 2026-12-22): compare the old path against the newest wind-session commit that touched
+  `WindCommon.hlsl` / `WindBase.hlsl` (`git log -1 -- Shaders/Compute/WindCommon.hlsl Shaders/Compute/WindBase.hlsl`; 566ccde3
+  at Task 5 fix round 1).
 - `fxc_variants.py` compares DXBC from the working tree against `git archive <base> Shaders`; only the plain grass variant
   (grass + thatch) must be byte-identical. Straw / flower rows report how many pass binaries changed, for the report.
   `--allow-grass-diff` when a change to the grass itself is intended (say so in the report).

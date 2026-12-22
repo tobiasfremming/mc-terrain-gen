@@ -25,7 +25,9 @@
 //
 // The Prev variants are last frame's (ping-pong), for the MotionVectors pass.
 // Plain HLSL (no URP macros): included by Grass.shader and by compute shaders (WindField.compute, the gust particles).
-// TODO(world-domain): the global vector comes from WorldDomainSimulator.Wind once World Domain drives the world.
+// With a WindSystem in the scene (Scripts/WindSystem) the global vector is the layered wind at the viewer, and past the
+// texture's edge WindSample returns the layered wind there (WindBase.hlsl). Compute shaders that bind their textures by hand
+// define WIND_NO_BASE and keep the global vector.
 #ifndef MC_WIND_COMMON_INCLUDED
 #define MC_WIND_COMMON_INCLUDED
 
@@ -67,6 +69,10 @@ float4 _WindGrassFlutter;  // x flutterAmp, y flutterGustAmp, z flutterTwist, w 
 float4 _WindFine;          // x 1 / scale, y amp, zw offset (cells)
 float4 _WindFinePrev;      // last frame's _WindFine (the MotionVectors pass)
 float4 _WindSwayTime;      // x wind time mod GRASS_SWAY_PERIOD now, y last frame's (both wrapped the same way)
+#ifndef WIND_NO_BASE
+#define WIND_BASE_SAMPLER s_wind_linear_clamp_sampler
+#include "WindBase.hlsl"
+#endif
 #endif
 
 // --- grass lean from the absolute wind speed (look pass 1, research section 7): drag ~ U^2 at low speed, saturating once
@@ -151,13 +157,25 @@ float4 WindSampleTex(Texture2D<float4> tex, float4 origin, float3 worldPos)
     return tex.SampleLevel(s_wind_linear_clamp_sampler, WindUv(worldPos, origin), 0.0);
 }
 
-// xyz wind in world space (m/s, horizontal: y = 0), w gust 0..1. Past the texture's edge: the global vector, no gust.
+// The wind without noise, past the texture's edge.
+float2 WindFar(float3 worldPos)
+{
+#ifndef WIND_NO_BASE
+    // no branch: FXC orders the blade position's maths differently per pass around one, and depth priming (ZTest Equal) needs it
+    // identical (Tools~/ShaderParity). x is 0 or 1.
+    return lerp(_WindGlobal.xy, WindBaseSample(worldPos.xz).xy, _WindBaseParams.x);
+#else
+    return _WindGlobal.xy;
+#endif
+}
+
+// xyz wind in world space (m/s, horizontal: y = 0), w gust 0..1. Past the texture's edge: WindFar, no gust.
 float4 WindSample(float3 worldPos)
 {
     if (_WindOrigin.w <= 0.0) return 0.0;
     float4 w = WindSampleTex(_WindTex, _WindOrigin, worldPos);
     float f = WindEdgeFade(worldPos, _WindOrigin);
-    float2 xz = lerp(_WindGlobal.xy, w.rg, f);
+    float2 xz = lerp(WindFar(worldPos), w.rg, f);
     return float4(xz.x, 0.0, xz.y, w.b * f);
 }
 
@@ -166,7 +184,7 @@ float4 WindSamplePrev(float3 worldPos)
     if (_WindOriginPrev.w <= 0.0) return 0.0;
     float4 w = WindSampleTex(_WindTexPrev, _WindOriginPrev, worldPos);
     float f = WindEdgeFade(worldPos, _WindOriginPrev);
-    float2 xz = lerp(_WindGlobal.xy, w.rg, f);   // the global vector barely changes in a frame
+    float2 xz = lerp(WindFar(worldPos), w.rg, f);   // the far wind barely changes in a frame
     return float4(xz.x, 0.0, xz.y, w.b * f);
 }
 
