@@ -1,0 +1,88 @@
+// Static data of the clouds, made once by SkyClouds.cs: the 64^3 noise of ShadertoyV9_9/Buffer_D.glsl as a real volume with mips
+// (texel i holds the value at i / 64), and its four periodic weather fields.
+#pragma kernel CSNoise
+#pragma kernel CSNoiseMip
+#pragma kernel CSWeather
+
+RWStructuredBuffer<float4> _ClNoiseBuf;      // the full volume, so that every mip is a plain average of it
+RWTexture3D<float4> _ClNoiseOut;
+RWTexture2D<float4> _ClWeatherOut;
+uint _ClMip;
+
+float3 ClMod(float3 x, float y) { return x - y * floor(x / y); }
+float3 ClHash(float3 p)
+{
+    p = frac(p * float3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return frac((p.xxy + p.yxx) * p.zyx);
+}
+float ClGrad(float3 p, float period)
+{
+    float3 a = floor(p), f = frac(p), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float sum = 0.0;
+    [loop] for (uint k = 0; k < 8; k++)
+    {
+        float3 o = float3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+        float3 g = normalize(ClHash(ClMod(a + o, period)) * 2.0 - 1.0 + 0.0001);
+        float3 w = lerp(1.0 - u, u, o);
+        sum += dot(g, f - o) * w.x * w.y * w.z;
+    }
+    return saturate(0.5 + 0.85 * sum);
+}
+float ClCells(float3 p, float period)
+{
+    float3 a = floor(p), f = frac(p);
+    float d = 10.0;
+    [loop] for (int i = 0; i < 27; i++)
+    {
+        float3 o = float3(i % 3, (i / 3) % 3, i / 9) - 1.0;
+        float3 v = o + ClHash(ClMod(a + o, period)) - f;
+        d = min(d, dot(v, v));
+    }
+    return 1.0 - saturate(sqrt(d) / 1.1);
+}
+
+[numthreads(4, 4, 4)]
+void CSNoise(uint3 id : SV_DispatchThreadID)
+{
+    float3 q = id / 64.0;
+    float perlin = 0.66 * ClGrad(q * 3.0, 3.0) + 0.24 * ClGrad(q * 6.0, 6.0) + 0.10 * ClGrad(q * 12.0, 12.0);
+    float w0 = ClCells(q * 3.0 + 2.0, 3.0), w1 = ClCells(q * 6.0 + 5.0, 6.0), w2 = ClCells(q * 12.0 + 1.0, 12.0);
+    float cellular = 0.59 * w0 + 0.28 * w1 + 0.13 * w2;
+    float low = (1.0 - cellular) * 0.38;
+    float pw = saturate((perlin - low) / (1.0 - low));
+    float shape = saturate(lerp(pw, cellular, 0.49) * 1.16 + 0.035);
+    _ClNoiseBuf[id.x + 64 * (id.y + 64 * id.z)] = float4(shape, 0.64 * w1 + 0.36 * w2, ClGrad(q * 3.0 + 1.0, 3.0), 1.0);
+}
+
+[numthreads(4, 4, 4)]
+void CSNoiseMip(uint3 id : SV_DispatchThreadID)
+{
+    uint n = 1u << _ClMip;
+    if (any(id >= 64u >> _ClMip)) return;
+    float4 sum = 0.0;
+    [loop] for (uint i = 0; i < n * n * n; i++)
+    {
+        uint3 p = id * n + uint3(i % n, (i / n) % n, i / (n * n));
+        sum += _ClNoiseBuf[p.x + 64 * (p.y + 64 * p.z)];
+    }
+    _ClNoiseOut[id] = sum / (n * n * n);
+}
+
+[numthreads(8, 8, 1)]
+void CSWeather(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    _ClWeatherOut.GetDimensions(w, h);
+    float2 uv = (id.xy + 0.5) / float2(w, h);
+    float broad = ClGrad(float3(uv * 3.0, 0.73), 3.0);
+    float4 result = 0.0;
+    [loop] for (int field = 0; field < 4; field++)
+    {
+        float local = ClGrad(float3(uv * 5.0 + float2(field * 0.43, 0.0), 1.0 + field * 0.71), 5.0);
+        float fine = ClGrad(float3(uv * 10.0 + float2(0.37, 0.86), 2.0 + field * 1.23), 10.0);
+        float v = saturate(0.5 + (lerp(broad, local, field == 3 ? 0.70 : 0.38) - 0.5) * 1.75 + (fine - 0.5) * 0.26);
+        result += v * (field == int4(0, 1, 2, 3));
+    }
+    _ClWeatherOut[id.xy] = result;
+}

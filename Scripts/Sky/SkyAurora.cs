@@ -6,7 +6,8 @@ using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.Universal;
 
 // The aurora of the V10 sky. Tick decides how strong it is and where it stands (the prototype's magneticFrame), Record draws it per camera
-// (SkyAurora.compute): a quarter resolution trace that fills a half resolution picture over four frames, so fine rays survive.
+// (SkyAurora.compute): a half resolution picture (fine rays are lost below that), of which one pixel in sixteen is traced each
+// frame and the rest carried over and kept up to date in brightness.
 // Out: _SkyAuroraTex, _SkyAuroraGlow (read them through SkyAurora.hlsl). By day, too far from the oval, on a dead quiet night or switched
 // off nothing is dispatched, both are black and the textures are freed.
 public sealed class SkyAurora : ISkyModule
@@ -20,7 +21,7 @@ public sealed class SkyAurora : ISkyModule
         RayYId = Shader.PropertyToID("_AurRayY"), RayZId = Shader.PropertyToID("_AurRayZ"), AxisId = Shader.PropertyToID("_AurAxis"),
         FrameXId = Shader.PropertyToID("_AurFrameX"), FrameYId = Shader.PropertyToID("_AurFrameY"), SunId = Shader.PropertyToID("_AurSun"),
         ObserverId = Shader.PropertyToID("_AurObserver"), ShapeId = Shader.PropertyToID("_AurShape"), FadeId = Shader.PropertyToID("_AurFade"),
-        FormId = Shader.PropertyToID("_AurForm"), StepsId = Shader.PropertyToID("_AurSteps"), LayersId = Shader.PropertyToID("_AurLayers"),
+        FormId = Shader.PropertyToID("_AurForm"), StepsId = Shader.PropertyToID("_AurSteps"), TableId = Shader.PropertyToID("_AurTable"),
         TracedId = Shader.PropertyToID("_AurTraced"), HistoryId = Shader.PropertyToID("_AurHistory"), ResultId = Shader.PropertyToID("_AurResult"),
         PrevId = Shader.PropertyToID("_AurPrevViewProj"), ValidId = Shader.PropertyToID("_AurHistoryValid");
 
@@ -57,18 +58,20 @@ public sealed class SkyAurora : ISkyModule
     sealed class PassData
     {
         public ComputeShader cs;
-        public int trace, resolve;
-        public TextureHandle traced, history, result;
+        public int bake, trace, resolve;
+        public TextureHandle table, traced, history, result;
         public Vector4 traceOut, step, rayX, rayY, rayZ, axis, frameX, frameY, sun, observer, shape, fade;
         public Matrix4x4 prev;
         public float valid;
-        public int form, steps, layers, tw, th, w, h;
+        public int form, steps, tw, th, w, h;
     }
 
+    // Order inside a 4x4 block: each new pixel far from the last ones.
+    const int Block = 4, TableWidth = 4096, TableRows = 5;
     static readonly int[] s_phaseX = { 0, 1, 1, 0 }, s_phaseY = { 0, 1, 0, 1 };
 
     readonly ComputeShader _cs;
-    readonly int _kTrace, _kResolve;
+    readonly int _kTable, _kTrace, _kResolve;
     readonly Dictionary<Camera, View> _views = new();
     readonly List<Camera> _dead = new();
     Moment _now;
@@ -80,6 +83,7 @@ public sealed class SkyAurora : ISkyModule
     {
         _cs = compute;
         if (compute == null) return;
+        _kTable = compute.FindKernel("CSTable");
         _kTrace = compute.FindKernel("CSTrace");
         _kResolve = compute.FindKernel("CSResolve");
     }
@@ -106,7 +110,22 @@ public sealed class SkyAurora : ISkyModule
         return h < 0.70f ? Mathf.Lerp(0.02f, 0.30f, v) : h < 0.917f ? Mathf.Lerp(0.30f, 0.60f, v) : Mathf.Lerp(0.75f, 1f, v);
     }
 
-    // days: day of the year + hour / 24, whole at midnight. Each night has its own peak, with slow swells of a few hours in it.
+    // Days of the world clock, whole at local midnight. SkyFrame.dayOfYear will not do: it turns at UTC midnight and leaps in a short year.
+    // An hour set by hand wins over the clock's.
+    public static double Days(double clock, double daySeconds, float hour)
+    {
+        double days = clock / daySeconds, n = System.Math.Floor(days);
+        return System.Math.Abs((days - n) * 24.0 - hour) < 0.01 ? days : n + hour / 24.0;
+    }
+
+    static double DaySeconds(SkySettings s)   // as SkySystem has it
+    {
+        var wind = WindSystem.Active;
+        if (wind != null && wind.settings != null) return (wind.Model != null ? wind.Model.p : wind.settings.wind).DaySeconds;
+        return System.Math.Max(0.1, s.atmosphere.dayMinutes) * 60.0;
+    }
+
+    // days: see Days. Each night has its own peak, with slow swells of a few hours in it.
     public static float Activity(double days, int seed)
     {
         int n = (int)System.Math.Floor(days);
@@ -174,7 +193,7 @@ public sealed class SkyAurora : ISkyModule
         Visible = false;
         if (s != null && s.enabled && _cs != null)
         {
-            double days = System.Math.Floor(f.dayOfYear) + f.hour / 24.0;
+            double days = Days(f.clock, DaySeconds(f.settings), f.hour);
             float activity = s.overrideActivity ? s.activity : Activity(days, s.seed);
             int form = s.form == SkyAuroraSettings.Form.PerNight ? NightForm(days, s.seed) : (int)s.form;
             bool cut = f.jumped || _jumped || _now.strength <= 0f;   // nobody is looking: no need to ease
@@ -212,11 +231,11 @@ public sealed class SkyAurora : ISkyModule
         View v = Acquire(cam, w, h);
 
         using var builder = graph.AddComputePass<PassData>("Sky aurora", out var d);
-        int phase = v.frame & 3, write = v.frame & 1;
-        d.cs = _cs; d.trace = _kTrace; d.resolve = _kResolve;
-        d.w = w; d.h = h; d.tw = (w + 1) / 2; d.th = (h + 1) / 2;
+        int phase = v.frame & 15, write = v.frame & 1;
+        d.cs = _cs; d.bake = _kTable; d.trace = _kTrace; d.resolve = _kResolve;
+        d.w = w; d.h = h; d.tw = (w + Block - 1) / Block; d.th = (h + Block - 1) / Block;
         d.traceOut = new Vector4(d.tw, d.th, w, h);
-        d.step = new Vector4(2f, s_phaseX[phase], s_phaseY[phase], 0f);
+        d.step = new Vector4(Block, s_phaseX[phase & 3] * 2 + s_phaseX[phase >> 2], s_phaseY[phase & 3] * 2 + s_phaseY[phase >> 2], s.steps / 100f);
         Matrix4x4 p = cam.projectionMatrix, c = cam.cameraToWorldMatrix;   // camera space looks along -z
         Vector3 right = c.GetColumn(0), up = c.GetColumn(1), back = c.GetColumn(2);
         d.rayX = right / p.m00; d.rayX.w = 0.66f * 2f / (p.m11 * h);
@@ -229,9 +248,14 @@ public sealed class SkyAurora : ISkyModule
         d.observer = _now.observer;
         d.shape = new Vector4(Mathf.Clamp(s.turbulence, 0f, 2f), Mathf.Clamp01(s.pulsation), Mathf.Clamp01(s.softness), Mathf.Clamp01(s.patchiness));
         d.fade = new Vector4(s.distanceKm, Mathf.Clamp01(s.fadeDepth), s.fadePeriod, s.diffuseGain);
-        d.form = _now.form; d.steps = 44 + 28 * s.quality; d.layers = s.quality == 0 ? 2 : 3;
+        d.form = _now.form; d.steps = s.steps;
         d.prev = v.viewProj; d.valid = v.valid ? 1f : 0f;
 
+        d.table = builder.CreateTransientTexture(new TextureDesc(TableWidth, TableRows)
+        {
+            name = "Sky aurora table", format = GraphicsFormat.R32G32B32A32_SFloat, enableRandomWrite = true,
+            filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp,
+        });
         d.traced = builder.CreateTransientTexture(new TextureDesc(d.tw, d.th)
         {
             name = "Sky aurora trace", format = GraphicsFormat.R16G16B16A16_SFloat, enableRandomWrite = true,
@@ -270,12 +294,16 @@ public sealed class SkyAurora : ISkyModule
         cmd.SetComputeVectorParam(cs, FadeId, d.fade);
         cmd.SetComputeIntParam(cs, FormId, d.form);
         cmd.SetComputeIntParam(cs, StepsId, d.steps);
-        cmd.SetComputeIntParam(cs, LayersId, d.layers);
+        cmd.SetComputeMatrixParam(cs, PrevId, d.prev);
+        cmd.SetComputeFloatParam(cs, ValidId, d.valid);
+        cmd.SetComputeTextureParam(cs, d.bake, ResultId, d.table);
+        cmd.DispatchCompute(cs, d.bake, TableWidth / 64, TableRows, 1);
+
+        cmd.SetComputeTextureParam(cs, d.trace, TableId, d.table);
+        cmd.SetComputeTextureParam(cs, d.trace, HistoryId, d.history);
         cmd.SetComputeTextureParam(cs, d.trace, ResultId, d.traced);
         cmd.DispatchCompute(cs, d.trace, (d.tw + 7) / 8, (d.th + 7) / 8, 1);
 
-        cmd.SetComputeMatrixParam(cs, PrevId, d.prev);
-        cmd.SetComputeFloatParam(cs, ValidId, d.valid);
         cmd.SetComputeTextureParam(cs, d.resolve, TracedId, d.traced);
         cmd.SetComputeTextureParam(cs, d.resolve, HistoryId, d.history);
         cmd.SetComputeTextureParam(cs, d.resolve, ResultId, d.result);

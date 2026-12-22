@@ -1,0 +1,94 @@
+// God rays and moonbeams: integrateSolarAir of ShadertoyV9_9/Image.glsl at a quarter of the size, the clouds' shadow read from their sun-depth volume
+// (Scripts/Sky/SkyAir.cs). The 16 pixels of every 4 x 4 block start at 16 different places along the ray, always the same ones, and a 4 x 4 filter
+// takes their mean: 320 samples a pixel for the price of 20, no slices, and nothing that changes from frame to frame.
+#pragma kernel CSRays
+#pragma kernel CSFilter
+#define SKY_COMPOSE
+#include "SkyAir.hlsl"
+
+RWTexture2D<float4> _AirRaysOut;     // light missing in the shadowed air, light there is (both luminance), end of the ray (km)
+RWTexture2D<float3> _AirMoonOut;
+
+static const float AIR_BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+[numthreads(8, 8, 1)]
+void CSRays(uint3 id : SV_DispatchThreadID)
+{
+    float2 n = _AirSize.zw;
+    if (any(id.xy >= (uint2)n)) return;
+    float2 uv = (id.xy + 0.5) / n;
+    float3 ray = AirRay(uv), d = normalize(ray), s = _SkySun.xyz, moon = _SkyMoon.xyz;
+    int2 at = min((int2)(uv * _AirSize.xy), (int2)_AirSize.xy - 1);
+    float km = AirKm(_AirDepth[at], ray), limit = AirEnd(km, d), alt = _AirEye.x, range = _AirRaysB.x;
+    float scale = km < AIR_FAR ? max(_SkyHaze.x, 0.0) : 1.0;
+    // the volume holds one light: the sun's, or after dusk the moon's; the other one is not in shadow
+    bool ofSun = dot(_SkyCloudLight.xyz, s) > 0.999, solar = s.y >= -0.13, lunar = _AirRaysB.y > 1e-8;
+
+    float top = 0.0;
+    [unroll] for (int k = 0; k < CL_LAYERS; k++) { float4 l = _SkyCloudL[k * 4]; if (l.z * l.w > 0.0) top = max(top, l.x + l.y); }
+    float2 ends = float2(0.0, min(min(limit, range), SkyExitDist(alt, d.y)));
+    // with the light above the horizon no air above the clouds is in their shadow; without a thing in the way the ray ends at the ground
+    bool high = (!solar || s.y >= 0.01) && (!lunar || moon.y >= 0.01);
+    ends = ClInterval(alt, d.y, -1.0, high ? top + 1.0 : SKY_TOP, ends.y);
+
+    float2 light = 0.0;
+    float3 beams = 0.0;
+    [branch] if (ends.y - ends.x >= 0.004 && top > 0.0)
+    {
+        float mu = clamp(dot(d, s), -1.0, 1.0), pr = SkyPhaseR(mu), pm = SkyPhaseMDisc(d, s);
+        float lmu = clamp(dot(d, moon), -1.0, 1.0), lpr = SkyPhaseR(lmu), lg = min(0.88, _SkyAirA.z), lq = max(0.00015, 1.0 + lg * lg - 2.0 * lg * lmu);
+        float lpm = 2.0 * lpr * (1.0 - lg * lg) / ((2.0 + lg * lg) * lq * sqrt(lq));
+        float2 cloud = _AirParts.x > 0.5 ? _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).xy : float2(1.0, 0.0);
+        float3 viewT = ends.x > 0.0 ? SkyTransmission(SkyDensity(SkyAltitudeAlong(alt, d.y, 0.5 * ends.x)) * ends.x * scale) : 1.0;
+        float offset = (AIR_BAYER[(id.y & 3) * 4 + (id.x & 3)] + 0.5) / 16.0;
+        int steps = (int)_AirRaysB.z;
+        [loop] for (int i = 0; i < steps; i++)
+        {
+            float a = i / (float)steps, b = (i + 1) / (float)steps, len = ends.y - ends.x;
+            float da = len * (0.38 * a + 0.62 * a * a), db = len * (0.38 * b + 0.62 * b * b), ds = db - da;
+            float t = ends.x + lerp(da, db, frac(offset + i * 0.61803398875));
+            float3 p = float3(0.0, alt, 0.0) + d * t;
+            float h = SkyAltitude(p);
+            float3 den = SkyDensity(h) * scale, ext = SKY_BETA_R * den.x + SKY_EXT_M * den.y + SKY_BETA_O * den.z, tr = exp(-ext * ds);
+            float seen = lerp(1.0, cloud.x, smoothstep(cloud.y - 0.7, cloud.y + 0.7, t)) * (1.0 - smoothstep(range * 0.82, range, t));
+            float3 path = viewT * (1.0 - tr) / max(ext, 1e-7) * seen, up = SkyUp(p);
+            viewT *= tr;
+            [branch] if (seen > 0.001)
+            {
+                float vis = SkyCloudSunT(float3(p.x + _AirEye.y, h, p.z + _AirEye.z));
+                [branch] if (solar)
+                {
+                    float sy = dot(up, s);
+                    float e = dot(path * SKY_SUN_POWER * SkyLightT(h, sy) * (SKY_BETA_R * den.x * pr + SKY_BETA_M * den.y * pm), AIR_LUM);
+                    float v = ofSun && sy >= SkyHorizon(h) - SKY_SUN_RADIUS ? vis : 1.0;
+                    light += e * float2(1.0 - v, v);
+                }
+                [branch] if (lunar)
+                    beams += path * _AirRaysB.y * SkyLightT(h, dot(up, moon)) * (SKY_BETA_R * den.x * lpr + SKY_BETA_M * den.y * lpm) * (ofSun ? 1.0 : vis);
+            }
+        }
+    }
+    _AirRaysOut[id.xy] = float4(light, limit, 0.0);
+    _AirMoonOut[id.xy] = beams;
+}
+
+// The mean of 4 x 4 pixels, all 16 starting places, of those that ended about as far away.
+[numthreads(8, 8, 1)]
+void CSFilter(uint3 id : SV_DispatchThreadID)
+{
+    int2 n = (int2)_AirSize.zw;
+    if (any((int2)id.xy >= n)) return;
+    float km = _AirRaysTex[id.xy].z, sum = 0.0;
+    float2 light = 0.0;
+    float3 beams = 0.0;
+    [unroll] for (int i = 0; i < 16; i++)
+    {
+        int2 q = clamp((int2)id.xy + int2(i & 3, i >> 2) - 1, 0, n - 1);
+        float3 r = _AirRaysTex[q].xyz;
+        float w = abs(r.z - km) < 0.35 * km ? 1.0 : 0.001;
+        light += w * r.xy; sum += w;
+        [branch] if (_AirRaysB.y > 0.0) beams += w * _AirMoonTex[q].rgb;
+    }
+    _AirRaysOut[id.xy] = float4(light / sum, km, 0.0);
+    _AirMoonOut[id.xy] = beams / sum;
+}

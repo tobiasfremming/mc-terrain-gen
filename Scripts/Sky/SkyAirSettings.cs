@@ -1,9 +1,46 @@
 using System;
 using UnityEngine;
 
-// SkySettings: air (task F of docs/superpowers/plans/2026-12-22-sky-and-weather.md).
+// SkySettings: air between the camera and the world, god rays, the clouds' shadow, halo and rainbow (Scripts/Sky/SkyAir.cs). Constants of the look are the
+// prototype's (Common.glsl).
 [Serializable]
 public class SkyAirSettings
 {
     public bool enabled = true;
+
+    [Header("Haze")]
+    [Tooltip("How much more air there is than in reality. 1 = physical: a mountain 3 km away is hardly paler. A world of 1.5 km that should look large needs about 8.")]
+    [Range(0f, 30f)] public float hazeDistanceScale = 1f;
+    [Tooltip("TERRAIN_HAZE_GAIN: share of the haze's light on things it does not hide yet. Where it hides them it is always the sky.")]
+    [Range(0f, 1.5f)] public float hazeGain = 0.70f;
+    [Tooltip("Let the world dissolve into the sky before it ends.")]
+    public bool fadeWorldEdge = true;
+    [Tooltip("m from the camera to the end of the world. 0: from the chunk manager's rings.")]
+    [Min(0f)] public float worldEnd;
+
+    [Header("God rays")]
+    public bool rays = true;
+    [Range(0f, 2f)] public float rayStrength = 1f;
+    [Tooltip("Extra light in air that is partly in shadow.")]
+    [Range(0f, 1f)] public float beamLift = 0.12f;
+    [Tooltip("Stronger shafts toward the sun than there are in reality.")]
+    [Range(0f, 1f)] public float shaftContrast;
+    [Range(4f, 200f)] public float rayDistanceKm = 90f;
+    [Tooltip("Moonbeams; 0 = none.")]
+    [Range(0f, 5f)] public float moonGain = 1f;
+    [Tooltip("Samples along a ray; every 4 x 4 pixels share theirs, so 12 are 192.")]
+    [Range(6, 32)] public int raySteps = 12;
+
+    [Header("Shadow of the clouds")]
+    [Tooltip("TERRAIN_CLOUD_SHADOWS: how much of the sunlight or moonlight a cloud takes from the ground; 0 = no shadows and no cost.")]
+    [Range(0f, 1f)] public float cloudShadows = 0.85f;
+
+    [Header("Light in ice and drops")]
+    public bool optics = true;
+    [Range(0f, 3f)] public float halo = 1f, sunDogs = 1f, corona = 1f, rainbow = 1f, moon = 1f;
+    [Tooltip("Micrometres: smaller drops make a wider corona.")]
+    [Range(2f, 25f)] public float dropRadius = 8f;
+    [Range(0f, 0.45f)] public float dropSpread = 0.10f;
+    [Tooltip("The dark band between the two rainbows.")]
+    [Range(0f, 1f)] public float alexanderBand = 0.32f;
 }

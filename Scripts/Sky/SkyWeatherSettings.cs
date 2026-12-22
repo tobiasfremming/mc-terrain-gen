@@ -1,9 +1,77 @@
 using System;
 using UnityEngine;
 
-// SkySettings: weather (task E of docs/superpowers/plans/2026-12-22-sky-and-weather.md).
+// SkySettings: weather (Scripts/Sky/SkyWeather.cs): which clouds stand where, rain and snow, lightning. The WindSystem's highs, lows, moisture and mountains
+// drive it; the fields under "Without a WindSystem" are what a scene without one gets. Constants of the look are the prototype's (Common.glsl).
 [Serializable]
 public class SkyWeatherSettings
 {
     public bool enabled = true;
+
+    [Header("Clouds from the weather")]
+    [Tooltip("km across the weather round the camera (at most two thirds of the wind's map).")]
+    [Range(40f, 400f)] public float areaKm = 200f;
+    [Tooltip("Wetter (+) or drier (-) than the world says, everywhere.")]
+    [Range(-0.5f, 0.5f)] public float moistureBias;
+    [Tooltip("How strongly air rising against a mountain makes cloud, and sinking behind it clears the sky.")]
+    [Range(0f, 2f)] public float mountainEffect = 1f;
+    [Tooltip("x coverage, y density of every layer.")]
+    public Vector2 cloudGain = Vector2.one;
+    [Tooltip("Seconds a cloud layer takes to fade out before another kind takes its place, and to fade in again.")]
+    [Range(1f, 60f)] public float changeSeconds = 12f;
+    [Tooltip("Seconds a layer's drift takes to follow the wind.")]
+    [Range(0.5f, 60f)] public float windEase = 8f;
+    [Tooltip("The wind above the mountains grows by this share per km, and turns by veer degrees per km (right in the north): layers slide over each other.")]
+    [Range(0f, 0.3f)] public float shearPerKm = 0.09f;
+    [Range(0f, 10f)] public float veerPerKm = 3f;
+
+    [Header("Rain and snow")]
+    public bool precipitation = true;
+    [Tooltip("PRECIP_STRENGTH, PRECIP_COVERAGE, PRECIP_EVAPORATION of the prototype.")]
+    [Range(0f, 3f)] public float strength = 1f;
+    [Range(0f, 1f)] public float readiness = 0.72f;
+    [Range(0f, 1f)] public float evaporation = 0.35f;
+    [Tooltip("km: how far rain from high, dry layers gets before it is gone.")]
+    public float virgaKm = 1.8f;
+    [Tooltip("km a second the curtains stream down.")]
+    public float fallSpeed = 0.006f;
+    [Range(0f, 1f)] public float snowPatchiness = 0.90f;
+    public float snowFlurryScale = 1f;
+    [Tooltip("Added to the world's temperature, deg C.")]
+    [Range(-30f, 30f)] public float warmer;
+
+    [Header("Drops and flakes round the camera")]
+    [Range(0, 32768)] public int drops = 14000;
+    [Range(0, 32768)] public int flakes = 14000;
+    [Range(0f, 2f)] public float dropOpacity = 1f;
+    [Tooltip("Half the width of the box they fill, m.")]
+    [Range(6f, 30f)] public float reach = 15f;
+    [Tooltip("What keeps the rain off: roofs, rock over a cave.")]
+    public LayerMask shelter = ~0;
+
+    [Header("Lightning")]
+    public bool lightning = true;
+    [Range(0f, 3f)] public float lightningIntensity = 1f;
+    [Tooltip("Seconds on the world's clock between strikes when a storm is at its strongest.")]
+    [Min(1f)] public float lightningInterval = 9f;
+    [Range(0.018f, 0.1f)] public float flashDuration = 0.045f;
+    public float cloudGlow = 1.1f, airGlow = 1f, boltBrightness = 1f, wideFlash = 1.25f;
+    [Tooltip("For people whom flashes harm: a slow, weak swell of light in the cloud instead of a flash, no light on the scene, no flicker.")]
+    public bool reducedFlashes;
+    [Tooltip("Strikes light the ground for a moment (through the ambient light: no second light, no other shader variants).")]
+    public bool lightScene = true;
+
+    [Header("Without a WindSystem")]
+    [Range(0f, 1f)] public float cloudiness = 0.45f;
+    [Range(0f, 1f)] public float storminess;
+    [Tooltip("m/s, east and north.")]
+    public Vector2 wind = new Vector2(8f, 3f);
+
+    [Header("By hand (labs)")]
+    [Tooltip("-1: the weather decides. 0 clear .. 1 overcast.")]
+    [Range(-1f, 1f)] public float overrideCoverage = -1f;
+    [Range(-1f, 1f)] public float overrideStorm = -1f;
+    [Tooltip("-1: the weather decides. 0..1: this much, whatever the clouds are.")]
+    [Range(-1f, 1f)] public float overrideRain = -1f;
+    [Range(-1f, 1f)] public float overrideSnow = -1f;
 }

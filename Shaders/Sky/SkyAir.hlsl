@@ -1,0 +1,312 @@
+// The air between the camera and things (Scripts/Sky/SkyAir.cs, SKY.md): haze by real distance, the clouds' shadow on a point, and with SKY_COMPOSE
+// defined the maths of the one composite pass. Ported from ShadertoyV9_9/Image.glsl: terrainAir, applySolarAir, compositeCloud, scene().
+//
+// For a transparent shader, on its final colour, instead of MixFog (needs URP's Core.hlsl before it; does nothing in scenes without this sky):
+//     #include "Assets/TerrainGen/Shaders/Sky/SkyAir.hlsl"
+//     col.rgb = SkyApplyAir(col.rgb, positionWS);          // alpha blended: the alpha stays as it is
+//     col.rgb *= SkyAirTransmittance(positionWS);          // additive
+#ifndef MC_SKY_AIR_INCLUDED
+#define MC_SKY_AIR_INCLUDED
+#include "SkyCelestial.hlsl"
+#include "SkyCloudDensity.hlsl"
+
+float4 _SkyHaze;        // x how much more air there is than in reality (hazeDistanceScale; 0 = no haze), y share of the haze's light on near things, zw where the world fades into the sky, m
+float4 _SkyShadowing;   // x strength of the clouds' shadow, 0 = none
+
+struct SkyHaze { float3 light, T; };   // radiance before exposure; what is left of the light from behind
+
+// Sunlight at a point in the air, the disc partly set at the edge of the Earth's shadow (as SkyAtmosphere.compute).
+float3 SkySunAt(float z, float mu)
+{
+    float m = SkyHorizon(z), edge = mu - m;
+    bool rim = abs(edge) < SKY_SUN_RADIUS;
+    return SkyLightT(z, rim ? max(mu, m + 0.00001) : mu) * (rim ? smoothstep(-SKY_SUN_RADIUS, SKY_SUN_RADIUS, edge) : 1.0);
+}
+// The haze's phase averaged over the sun's disc.
+float SkyPhaseMDisc(float3 d, float3 s)
+{
+    float g = _SkyAirA.z, q = (1.0 - g) * (1.0 - g) + g * dot(d - s, d - s), variance = 0.5 * SKY_SUN_RADIUS * SKY_SUN_RADIUS, k = q / (q + g * variance);
+    return SkyPhaseM(d, s) * sqrt(1.0 + g * variance / ((1.0 - g) * (1.0 - g))) * k * sqrt(k);
+}
+// The faint light of the night air, as SkyRadiance has it at the end of a ray.
+float3 SkyNightAir(float3 d)
+{
+    float dark = 1.0 - smoothstep(-0.19, -0.055, _SkySun.y), y = max(d.y, 0.0);
+    return dark * float3(0.00017, 0.00034, 0.00052) * (1.4 - y)
+        + max(0.0, _SkyMoon.y) * _SkyMoon.w * float3(0.00085, 0.0012, 0.0019) * (0.35 + 0.65 * (1.0 - y)) / (1.1 - 0.78 * dot(d, _SkyMoon.xyz));
+}
+
+// terrainAir: from altitude alt (km) along d for km kilometres, scale times as much air.
+SkyHaze SkyHazeAlong(float alt, float3 d, float km, float scale, const int steps)
+{
+    float3 s = _SkySun.xyz, T = 1.0, sum = 0.0;
+    float mu = clamp(dot(d, s), -1.0, 1.0), pr = SkyPhaseR(mu), pm = SkyPhaseMDisc(d, s), prev = 0.0;
+    km = min(km, SkyExitDist(alt, d.y));
+    [unroll] for (int i = 0; i < steps; i++)
+    {
+        float u = (i + 1.0) / steps, end = km * u * (0.38 + 0.62 * u), ds = end - prev, t = prev + 0.5 * ds, z = min(SkyAltitudeAlong(alt, d.y, t), SKY_TOP);
+        float3 den = SkyDensity(z) * (ds * scale);
+        float3 ext = SKY_BETA_R * den.x + SKY_EXT_M * den.y + SKY_BETA_O * den.z, tr = exp(-ext);
+        float sy = ((SKY_R + alt) * s.y + t * mu) / (SKY_R + z);
+        float3 source = SkySunAt(z, sy) * (SKY_BETA_R * den.x * pr + SKY_BETA_M * den.y * pm) + SkyIndirect(z, sy) * (SKY_BETA_R * den.x + SKY_BETA_M * den.y);
+        sum += T * source * (1.0 - tr) / max(ext, 1e-7);
+        T *= tr;
+        prev = end;
+    }
+    SkyHaze a;
+    a.light = SKY_SUN_POWER * sum + SkyNightAir(d) * (1.0 - T);
+    a.T = T;
+    return a;
+}
+// Haze in front of a thing. The prototype gives its mountains 0.7 of the haze's light; where the haze closes it must be the sky, so there it gets all.
+SkyHaze SkyHazeTo(float alt, float3 d, float km)
+{
+    SkyHaze a = SkyHazeAlong(alt, d, km, _SkyHaze.x, 4);
+    a.light *= lerp(_SkyHaze.y, 1.0, smoothstep(0.5, 1.0, 1.0 - a.T.g));
+    return a;
+}
+float SkyCameraAltitude(float y) { return max(0.002, (y - _SkyWorld.w) * 0.001); }
+
+// colour: scene brightness. eye, positionWS: metres.
+float3 SkyApplyAirFrom(float3 colour, float3 eye, float3 positionWS)
+{
+    [branch] if (_SkyHaze.x > 0.0 && _SkyViewSize.x > 1.5)
+    {
+        float3 v = positionWS - eye;
+        float m = max(length(v), 1e-3);
+        SkyHaze a = SkyHazeTo(SkyCameraAltitude(eye.y), v / m, m * 0.001);
+        colour = colour * a.T + a.light * _SkyExposure.x;
+    }
+    return colour;
+}
+float3 SkyAirTransmittanceFrom(float3 eye, float3 positionWS)
+{
+    float km = length(positionWS - eye) * 0.001;
+    float3 d = SkyDensity(max(0.0, (0.5 * (positionWS.y + eye.y) - _SkyWorld.w) * 0.001)) * (km * _SkyHaze.x);
+    return _SkyHaze.x > 0.0 ? SkyTransmission(d) : 1.0;
+}
+// Sunlight (at night moonlight) that the clouds let through to a point of the world, m. toLight: the direction of the scene's light.
+float SkyCloudShadowAt(float3 positionWS, float3 toLight)
+{
+    float shadow = 1.0;
+    [branch] if (_SkyShadowing.x > 0.0 && _SkyCloudLight.w > 0.5)
+    {
+        // while the light changes over from the sun to the moon the clouds may still have the other one
+        float same = smoothstep(0.98, 0.995, dot(toLight, _SkyCloudLight.xyz));
+        shadow = lerp(1.0, SkyCloudSunT(float3(positionWS.x, positionWS.y - _SkyWorld.w, positionWS.z) * 0.001), _SkyShadowing.x * same);
+    }
+    return shadow;
+}
+#ifdef UNIVERSAL_SHADER_VARIABLES_INCLUDED
+float3 SkyApplyAir(float3 colour, float3 positionWS) { return SkyApplyAirFrom(colour, _WorldSpaceCameraPos, positionWS); }
+float3 SkyAirTransmittance(float3 positionWS) { return SkyAirTransmittanceFrom(_WorldSpaceCameraPos, positionWS); }
+#endif
+
+#ifdef SKY_COMPOSE
+// ---- shared by SkyAir.compute and SkyComposite.shader ------------------------------------------------------------------------------------------------
+#include "SkyAurora.hlsl"
+#include "SkyOptics.hlsl"
+// 1 once the weather's file is there
+#define SKY_AIR_LIGHTNING 1
+#define SKY_AIR_PRECIP 1
+#if SKY_AIR_LIGHTNING
+#include "SkyLightning.hlsl"
+#endif
+#if SKY_AIR_PRECIP
+#include "SkyPrecip.hlsl"
+#endif
+
+float4 _AirRight, _AirUp, _AirForward;   // the view ray of (x, y) in -1..1 is x right + y up + forward, one long along the camera's axis; w: right and up: from..to where the far plane fades, m
+float4 _AirSize;                         // xy size of the picture, zw size of the rays' picture (a quarter)
+float4 _AirDepthParams;                  // 1 / (x * depth + y) = distance along forward in m, w the depth of the sky
+float4 _AirEye;                          // x altitude (km), yz world x / z (km) of this camera, w radians of one pixel
+float4 _AirRays;                         // strength, beam lift, shaft contrast, 1 = on
+float4 _AirRaysB;                        // x range (km), y the moon's power (0 = no moonbeams), z steps
+float4 _AirParts;                        // x clouds, y optics, z aurora, w dither
+Texture2D<float> _AirDepth;
+Texture2D<float4> _SkyCloudColor;        // half size: radiance, the air in front included
+Texture2D<float4> _SkyCloudData;         // half size: transmittance, mean distance (km)
+Texture2D<float4> _AirRaysTex;           // light missing in shadowed air, light there is (luminance), distance they were made for (km)
+Texture2D<float4> _AirMoonTex;
+
+static const float AIR_FAR = 2000.0;     // km, "nothing there"
+static const float3 AIR_LUM = float3(0.2126, 0.7152, 0.0722);
+
+float3 AirRay(float2 uv) { float2 q = uv * 2.0 - 1.0; return q.x * _AirRight.xyz + q.y * _AirUp.xyz + _AirForward.xyz; }
+float AirKm(float depth, float3 ray) { return depth == _AirDepthParams.w ? AIR_FAR : min(AIR_FAR, 0.001 * length(ray) / max(1e-7, _AirDepthParams.x * depth + _AirDepthParams.y)); }
+// Where the air along the ray ends: at the thing, at the ground of the empty world, or at the top of the air.
+float AirEnd(float km, float3 d)
+{
+    float2 earth = ClRoots(_AirEye.x, d.y, 0.0);
+    return km < AIR_FAR ? km : max(1e-3, earth.x >= 0.0 && earth.y > earth.x ? earth.x : SkyExitDist(_AirEye.x, d.y));
+}
+
+// The empty world's ground below the horizon is part of the sky, seen through as much air as there is in reality. With more air on the scene it
+// needs the same, or the world would end in front of a band that is clearer than the haze.
+float3 AirBelow(float3 sky, float3 d)
+{
+    [branch] if (_SkyHaze.x > 1.0 && d.y < SkyHorizon(_AirEye.x))
+    {
+        float3 extra = SkyTransmission(SkyDensity(0.5 * _AirEye.x) * (AirEnd(AIR_FAR, d) * (_SkyHaze.x - 1.0)));
+        float y = SkyHorizon(_AirEye.x) + 1e-4;
+        sky = lerp(SkyRadiance(float3(SkyHorizontal(d) * sqrt(1.0 - y * y), y).xzy, _AirEye.w, false), sky, extra);
+    }
+    return sky;
+}
+
+struct AirCloud { float3 light; float T, dist; };
+// The clouds in front of a thing km away. On the sky: filtered. On things: of the four rays around, those that ended at about the same distance; if there
+// are none (a branch against the sky), only the cloud that is nearer than the thing.
+AirCloud AirClouds(float2 uv, float km, float dy)
+{
+    AirCloud c;
+    c.light = 0.0; c.T = 1.0; c.dist = 0.0;
+    [branch] if (_AirParts.x > 0.5)
+    {
+        [branch] if (km >= AIR_FAR)
+        {
+            float4 e = _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
+            c.light = _SkyCloudColor.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).rgb; c.T = e.x; c.dist = e.y;
+        }
+        else
+        {
+            // from below all clouds to a thing below all clouds there is none on the way
+            float low = 1e9, high = max(_AirEye.x, SkyAltitudeAlong(_AirEye.x, dy, km));
+            [unroll] for (int k = 0; k < CL_LAYERS; k++) { float4 a = _SkyCloudL[k * 4]; low = min(low, a.z * a.w > 0.0 ? a.x : 1e9); }
+            [branch] if (high < low) return c;
+            float2 size;
+            _SkyCloudData.GetDimensions(size.x, size.y);
+            float2 p = uv * size - 0.5, f = frac(p);
+            float sum = 0.0;
+            c.T = 0.0;
+            [unroll] for (int i = 0; i < 4; i++)
+            {
+                int2 o = int2(i & 1, i >> 1), q = clamp((int2)floor(p) + o, 0, (int2)size - 1);
+                float4 e = _SkyCloudData[q];
+                float same = 1.0 - smoothstep(0.05, 0.15, abs(e.z - km) / km);
+                float front = max(same, smoothstep(0.8, 1.2, km / max(1e-4, e.y)));
+                float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) * (same + 0.01) + 1e-6;
+                c.light += w * front * _SkyCloudColor[q].rgb; c.T += w * lerp(1.0, e.x, front); c.dist += w * e.y;
+                sum += w;
+            }
+            c.light /= sum; c.T /= sum; c.dist /= sum;
+        }
+    }
+    return c;
+}
+
+// Halo, sun dogs and corona with one look at the clouds' mean distance; see SKY_OPTICS_IN_CLOUDS.
+float3 AirOptics(float3 d, AirCloud c)
+{
+    float3 light = 0.0;
+#if !SKY_OPTICS_IN_CLOUDS
+    [branch] if (_AirParts.y > 0.5 && c.T < 0.9995)
+    {
+        float aa = SkyOpticsAA(degrees(_AirEye.w));
+        SkyOptics sun = SkyOpticsCloud(d, _SkySun.xyz, aa), moon = SkyOpticsMoon(d, aa);
+        [branch] if (dot(sun.ice + sun.drops + moon.ice + moon.drops, 1.0) > 1e-5)
+        {
+            float3 p = float3(0.0, _AirEye.x, 0.0) + d * c.dist, up = SkyUp(p);
+            float h = SkyAltitude(p), ice = 0.0, near = 1e9;
+            [unroll] for (int k = 0; k < CL_LAYERS; k++)       // the ice of the layer it is in, or next to
+            {
+                float4 a = _SkyCloudL[k * 4];
+                float away = a.z * a.w > 0.0 ? max(0.0, max(a.x - h, h - a.x - a.y)) : 1e8;
+                if (away < near) { near = away; ice = _SkyCloudL[k * 4 + 1].z; }
+            }
+            bool day = dot(_SkyCloudLight.xyz, _SkySun.xyz) > 0.999;
+            float my = dot(up, _SkyMoon.xyz), moonVisible = smoothstep(-0.03, 0.08, my) * _SkyMoon.w;
+            float3 source = day ? SKY_SUN_POWER * SkySunAt(h, dot(up, _SkySun.xyz)) * SkyOpticsPhase(sun, ice) : 0.0036 * moonVisible * SkyLightT(h, my) * SkyOpticsPhase(moon, ice);
+            float3 viewT = saturate(SkyLightT(_AirEye.x, d.y) / max(1e-7, SkyLightT(h, ((SKY_R + _AirEye.x) * d.y + c.dist) / (SKY_R + h))));
+            light = 0.82 * (1.0 - c.T) * viewT * source * SkyCloudSunT(float3(p.x + _AirEye.y, h, p.z + _AirEye.z));
+        }
+    }
+#endif
+    return light;
+}
+
+// applySolarAir: takes out the light of the air that lies in the clouds' shadow, adds moonlight in the air.
+float3 AirBeams(float3 x, float3 d, float2 uv, float km, float cloudT)
+{
+    [branch] if (_AirRays.w > 0.5)
+    {
+        // the 4 x 4 filter's middle lies half a texel on
+        float2 p = uv * _AirSize.zw - 1.0, f = frac(p), light = 0.0;
+        float3 moon = 0.0;
+        float end = AirEnd(km, d);
+        float4 z = _AirRaysTex.GatherBlue(sky_linear_clamp_sampler, (floor(p) + 1.0) / _AirSize.zw).wzxy;     // (0, 0) (1, 0) (0, 1) (1, 1)
+        [branch] if (all(abs(z - end) < 0.1 * end))
+        {
+            light = _AirRaysTex.SampleLevel(sky_linear_clamp_sampler, (p + 0.5) / _AirSize.zw, 0.0).xy;
+            [branch] if (_AirRaysB.y > 0.0) moon = _AirMoonTex.SampleLevel(sky_linear_clamp_sampler, (p + 0.5) / _AirSize.zw, 0.0).rgb;
+        }
+        else
+        {
+            float4 w = float4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y) / (0.02 + abs(z - end) / max(z, end)) + 1e-6;
+            w *= saturate(end / max(1e-4, z)) / dot(w, 1.0);       // a thing nearer than where the ray ended has less air in front of it
+            [unroll] for (int i = 0; i < 4; i++)
+            {
+                int2 q = clamp((int2)floor(p) + int2(i & 1, i >> 1), 0, (int2)_AirSize.zw - 1);
+                light += w[i] * _AirRaysTex[q].xy;
+                [branch] if (_AirRaysB.y > 0.0) moon += w[i] * _AirMoonTex[q].rgb;
+            }
+        }
+        float amount = light.x + light.y, visibility = amount > 1e-7 ? saturate(light.y / amount) : 1.0;
+        float mixed = 4.0 * visibility * (1.0 - visibility), gain = km < AIR_FAR ? _SkyHaze.y : 1.0;
+        float l = max(0.00001, dot(max(x, 0.0), AIR_LUM));
+        float shadow = clamp(light.x * _AirRays.x * gain / l, 0.0, 0.46);
+        float boost = clamp(light.y * _AirRays.y * mixed * gain / l, 0.0, 0.15);
+        float extra = saturate(_AirRays.z) * smoothstep(0.025, 0.20, amount) * lerp(0.72, 1.0, cloudT) * pow(max(0.0, dot(d, _SkySun.xyz)), 6.0);
+        shadow = lerp(shadow, max(shadow, 0.86 * pow(1.0 - visibility, 0.8)), extra);
+        boost += 0.15 * extra * mixed;
+        x = max(0.0, x * (1.0 - shadow + boost) + moon * gain);
+    }
+    return x;
+}
+
+// scene(): x is the picture so far (scene brightness: the opaque things and the sky with sun, moon and stars), depth the raw depth there.
+float3 AirCompose(float2 uv, float3 x, float depth)
+{
+    float3 ray = AirRay(uv), d = normalize(ray);
+    float km = AirKm(depth, ray), exposure = max(_SkyExposure.x, 1e-6);
+    x /= exposure;
+    [branch] if (km >= AIR_FAR) { x = AirBelow(x, d); if (_AirParts.z > 0.5) x += SkyAurora(uv); }
+    else
+    {
+        [branch] if (_AirParts.z > 0.5) x += SkyAuroraGround(d, _SkyAirB.xyz);
+        [branch] if (_SkyHaze.x > 0.0) { SkyHaze a = SkyHazeTo(_AirEye.x, d, km); x = x * a.T + a.light; }
+        // where the world ends it has become the sky behind it
+        float2 flat = abs(d.xz) * km * 1000.0;
+        float gone = smoothstep(_SkyHaze.z, _SkyHaze.w, max(flat.x, flat.y));
+        gone = max(_SkyHaze.w > 0.0 ? gone : 0.0, _AirUp.w > 0.0 ? smoothstep(_AirRight.w, _AirUp.w, km * 1000.0 / length(ray)) : 0.0);
+        [branch] if (gone > 0.0)
+        {
+            float3 sky = AirBelow(SkyRadiance(d, _AirEye.w, false), d);
+            if (_AirParts.z > 0.5) sky += SkyAurora(uv);
+            x = lerp(x, sky, gone);
+        }
+    }
+    AirCloud c = AirClouds(uv, km, d.y);
+    x = x * c.T + c.light + AirOptics(d, c);
+    x = AirBeams(x, d, uv, km, c.T);
+#if SKY_AIR_LIGHTNING
+    x += SkyLightningAll(d, km, c.T, c.dist, _AirEye.w);
+#endif
+#if SKY_AIR_PRECIP
+    [branch] if (_SkyPrecipSize.x > 0.0)
+    {
+        float3 rain, onRain;
+        float rainT, dark;
+        SkyPrecipAt(uv, km, rain, rainT, onRain);
+        x = x * rainT + rain;
+        [branch] if (_AirParts.y > 0.5 && dot(onRain, 1.0) > 1e-7)
+        {
+            float3 bow = SkyOpticsRainbow(d, _SkySun.xyz, SkyOpticsAA(degrees(_AirEye.w)), dark);
+            x = max(0.0, x + onRain * (bow - 0.66 * SkyRainPhase(dot(d, _SkySun.xyz)) * dark));
+        }
+    }
+#endif
+    return x * exposure;
+}
+#endif
+#endif

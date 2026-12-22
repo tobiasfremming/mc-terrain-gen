@@ -17,7 +17,7 @@ static const float3 SKY_BETA_O = float3(0.000650, 0.001881, 0.000085);
 float4 _SkySun;        // xyz to the sun, w 1 while the sun gives light
 float4 _SkyMoon;       // xyz to the moon, w its lit part 0..1 (= 0.5 (1 - dot(sun, moon)))
 float4 _SkyWorld;      // xy world x / z of the camera (km), z camera altitude above sea level (km, >= 0.002), w sea level (world y, m)
-float4 _SkyExposure;   // x radiance -> scene brightness (the eye's adaptation included), y last frame's, z the prototype's meter() alone, w unused
+float4 _SkyExposure;   // x radiance -> scene brightness (the eye's adaptation included), y last frame's, z the adapted meter() without the noon scale (x = z * scale), w unused
 float4 _SkyTime;       // x seconds for twinkle, meteors and aurora (real pace, wrapped at 3600), y frame dt, z hour 0..24, w day of the year
 float4 _SkyPlace;      // x latitude (rad), y sidereal angle (rad), z longitude (rad), w unused
 float4 _SkyAirA;       // x haze (HAZE), y HM (km), z MIE_G, w Rayleigh scale (profile 5: 0.78)
@@ -27,7 +27,7 @@ float4 _SkyViewSize;   // xy size of one of the two sky-view tiles
 
 Texture2D<float4> _SkyTransmittance;   // Buffer A
 Texture2D<float4> _SkyMultiScatter;    // Buffer B
-Texture2D<float4> _SkyView;            // Buffer C: left tile Rayleigh + indirect, right tile Mie without its phase
+Texture2D<float4> _SkyView;            // Buffer C, 2 x 2 tiles of _SkyViewSize.xy: left Rayleigh + indirect, right Mie without its phase; texel rows 0..n above the horizon (the original's), the next n below it, lit ground included. Read it through SkyAir() in SkyCelestial.hlsl
 SamplerState sky_linear_clamp_sampler;
 
 // ---- air ----

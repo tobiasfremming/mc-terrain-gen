@@ -36,6 +36,6 @@ public class SkyAuroraSettings
     public float longitude = 18.96f;
 
     [Header("Cost")]
-    [Range(0, 2)] public int quality = 2;
+    [Tooltip("Steps of the march. The prototype took 100; the difference at 28 is a little grain.")] [Range(16, 100)] public int steps = 28;
     [Tooltip("Not drawn below this share of a normal aurora's brightness.")] [Range(0f, 0.2f)] public float threshold = 0.01f;
 }

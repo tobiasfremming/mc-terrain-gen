@@ -1,0 +1,122 @@
+// What the cloud march reads instead of working it out at every sample (Scripts/Sky/SkyClouds.cs spreads these over the frames).
+// The texels are fixed in the frame that drifts with the layer, and wrap: nothing swims, and the camera can move without a rebuild.
+#pragma kernel CSMap
+#pragma kernel CSReach
+#pragma kernel CSSunDepth
+#pragma kernel CSFill
+
+#include "SkyCloudDensity.hlsl"
+
+int _ClLayerId;                     // layer being made
+int _ClSlice;                       // first of its slices (CSSunDepth)
+RWTexture2DArray<float4> _ClMapOut;
+RWTexture2D<float4> _ClSlowOut;     // (top, erosion, reach before widening)
+Texture2D<float4> _ClSlow;
+RWTexture3D<float2> _ClSunDepthOut;
+RWTexture2D<float4> _ClFillOut;     // texel 0: light from the sky, 1: from the ground
+
+float2 ClTexelRel(uint2 id, float2 size, int k)
+{
+    return (frac((id + 0.5) / size - _SkyCloudMapUV[k].yz + 0.5) - 0.5) / _SkyCloudMapUV[k].x;
+}
+
+// The most the shape's signed field can come to anywhere in a column: <= 0 means no cloud there, whatever the detail.
+float ClReachOf(float2 rel, ClLayer l, ClColumn c)
+{
+    float reach = -1.0;
+    if (l.kind == 6)
+    {
+        float2 flow = SkyMod(rel + _SkyCloudL[l.id * 4 + 3].xy, float2(80.0, 80.0)) - 40.0;
+        float edge = 10.0 + 17.0 * min(l.scale, 1.75);
+        return dot(flow, flow) < edge * edge ? 1.0 : -1.0;
+    }
+    [loop] for (int i = 0; i < 8; i++)
+    {
+        float f = (i + 0.5) / 8.0, h = l.base + f * l.thick * c.top;
+        float2 bent = rel + _SkyCloudShape.z * l.scale * (c.region - 0.5) * (l.kind == 0 ? 3.4 : 3.5) * f, flow = ClFlow(bent, l);
+        float v;
+        if (l.kind == 0)
+            v = ClRead(l.id, 1, bent, (h + l.seedY) * 1.18 * _SkyCloudN[l.id * 6 + 1].x).r - lerp(0.72, 0.26, c.cover) + 0.32 * _SkyCloudShape.x + 0.075 * _SkyCloudShape.y;
+        else if (l.kind == 5 || l.kind == 9)
+            v = 0.86 - lerp(0.73, 0.26, c.cover);      // the fibres are finer than a texel
+        else if (l.kind == 3 || l.kind == 7 || l.kind == 10)
+            v = lerp(c.region.x, ClRead(l.id, 1, flow, f * 0.36 + 0.24).r, 0.65) - lerp(0.70, 0.15, c.cover) + 0.06;
+        else
+        {
+            float3 n = ClRead(l.id, 1, flow, f * (l.kind == 1 ? 0.65 : l.kind == 2 ? 0.52 : l.kind == 4 ? 0.59 : 0.47) + 0.28);
+            v = lerp(n.r, n.g, l.kind == 1 ? 0.22 : l.kind == 2 ? 0.36 : 0.52) - lerp(0.74, 0.25, c.cover) + 0.22 * _SkyCloudShape.x + 0.075 * _SkyCloudShape.y;
+        }
+        reach = max(reach, v);
+    }
+    return c.cover > 0.01 ? reach : -1.0;
+}
+
+[numthreads(8, 8, 1)]
+void CSMap(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h, n;
+    _ClMapOut.GetDimensions(w, h, n);
+    ClLayer l = ClGet(_ClLayerId);
+    float2 rel = ClTexelRel(id.xy, float2(w, h), _ClLayerId);
+    ClColumn c = ClColumnDirect(rel, l);
+    _ClMapOut[uint3(id.xy, _ClLayerId * 2)] = float4(c.cover, c.region, c.density);
+    _ClSlowOut[id.xy] = float4(c.top, c.erosion, ClReachOf(rel, l, c), 0.0);
+}
+
+// Widens the reach by a texel, so that a filtered read never hides a cloud's edge.
+[numthreads(8, 8, 1)]
+void CSReach(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h, n;
+    _ClMapOut.GetDimensions(w, h, n);
+    float4 c = _ClSlow[id.xy];
+    float reach = -1.0;
+    [unroll] for (int i = 0; i < 9; i++)
+        reach = max(reach, _ClSlow[(id.xy + uint2(w - 1 + i % 3, h - 1 + i / 3)) % uint2(w, h)].z);
+    _ClMapOut[uint3(id.xy, _ClLayerId * 2 + 1)] = float4(c.xy, reach > 0.0 ? 1.0 : 0.0, 0.0);
+}
+
+// Optical depth from every voxel of a layer to the light: r through its own layer (9 km), g through the others (85 km).
+[numthreads(8, 8, 4)]
+void CSSunDepth(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h, n;
+    _ClSunDepthOut.GetDimensions(w, h, n);
+    int slice = _ClSlice + (int)id.z;
+    float2 rel = ClTexelRel(id.xy, float2(w, h), _ClLayerId), depth = 0.0;
+    ClLayer own = ClGet(_ClLayerId);
+    float alt = own.base + own.thick * slice / (CL_VOL_D - 1.0);
+    float3 L = _SkyCloudLight.xyz;
+    float mu = dot(normalize(float3(rel.x, SKY_R, rel.y)), L);
+    [loop] for (int k = 0; k < CL_LAYERS; k++)
+    {
+        ClLayer l = ClGet(k);
+        bool local = k == _ClLayerId;
+        float2 ab = ClInterval(alt, mu, l.base, l.base + l.thick, local ? 9.0 : 85.0);
+        float width = ab.y - ab.x, sum = 0.0, prev = 0.0;
+        int count = local ? 6 : 2;
+        [branch] if (ClActive(l) && width > 1e-5)
+        {
+            [loop] for (int i = 0; i < count; i++)
+            {
+                float u = (i + 1.0) / count, end = width * (local ? u * lerp(0.35, 1.0, u) : u), ds = end - prev, t = ab.x + prev + 0.5 * ds;
+                float lod = local ? (1.0 - smoothstep(0.15, 0.9, ds / l.feature)) * 0.68 : 0.0;
+                sum += ClField(rel + L.xz * t, SkyAltitudeAlong(alt, mu, t), lod, l).x * ds;
+                prev = end;
+            }
+            if (local) depth.x = min(sum, 64.0);
+            else depth.y += min(32.0, sum) * 0.85 * (1.0 - smoothstep(0.72 * 85.0, 85.0, ab.x));
+        }
+    }
+    _ClSunDepthOut[uint3(id.xy, _ClLayerId * (int)CL_VOL_D + slice)] = depth;
+}
+
+[numthreads(1, 1, 1)]
+void CSFill(uint3 id : SV_DispatchThreadID)
+{
+    float3 s = _SkySun.xyz;
+    float2 h = length(s.xz) > 0.001 ? normalize(s.xz) : float2(0.0, 1.0);
+    _ClFillOut[uint2(0, 0)] = float4(0.42 * ClSky(normalize(float3(-h.x, 0.82, -h.y)), s) + 0.29 * ClSky(normalize(float3(-h.y, 1.28, h.x)), s)
+        + 0.29 * ClSky(normalize(float3(h.y, 1.28, -h.x)), s), 1.0);
+    _ClFillOut[uint2(1, 0)] = float4(SKY_SUN_POWER * _SkyAirB.xyz * SkyLightT(0.0, s.y) * max(0.0, s.y) / SKY_PI, 1.0);
+}

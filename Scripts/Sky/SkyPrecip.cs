@@ -1,0 +1,384 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.Rendering.Universal;
+
+// Rain and snow (SkyWeather owns it). Far: what falls out of the clouds is a map seen from above (SkyPrecip.compute CSSource, renewed in strips), out of which
+// the curtains of every camera are marched at a quarter of its size and read back for the ground near the camera (RainAt). Near: drops and flakes in a box round
+// the camera, carried by _WindTex. When nothing can fall nothing is dispatched, drawn or kept.
+public sealed class SkyPrecip
+{
+    public const int MapSize = 1024, Strip = 64, Ground = 32, Cover = 32;
+    const float kMapKm = 172f, kGroundCell = 0.5f, kCoverCell = 1.5f, kFull = 0.28f;   // kFull: extinction per km that counts as pouring
+    const int kRays = 12;
+
+    internal static Func<float, float, float> groundHeight;
+
+    static readonly int
+        kSource = Id("_PrSource"), kWeatherArea = Id("_PrWeatherArea"), kWeather = Id("_PrWeather"), kSourceOut = Id("_PrSourceOut"), kGround = Id("_PrGround"), kGroundAt = Id("_PrGroundAt"),
+        kRight = Id("_PrRight"), kUp = Id("_PrUp"), kForward = Id("_PrForward"), kSize = Id("_PrSize"), kEye = Id("_PrEye"), kDepthParams = Id("_PrDepthParams"), kDepth = Id("_PrDepth"),
+        kColorIn = Id("_PrColorIn"), kSunIn = Id("_PrSunIn"), kColorOut = Id("_PrColorOut"), kSunOut = Id("_PrSunOut"), kCloudData = Id("_SkyCloudData"),
+        kDrops = Id("_PrDrops"), kCover = Id("_PrCover"), kBoxMin = Id("_PrBoxMin"), kBoxSize = Id("_PrBoxSize"), kMove = Id("_PrMove"), kWind = Id("_PrWind"), kWindTex = Id("_WindTex"),
+        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"),
+        kL = Id("_SkyRainL"), kD = Id("_SkyRainD"), kN = Id("_SkyRainN"), kFall = Id("_SkyRainFall"), kLook = Id("_SkyRainLook"), kArea = Id("_SkyRainArea"), kMap = Id("_SkyRainMap"),
+        kOutTex = Id("_SkyPrecipTex"), kOutSun = Id("_SkyPrecipSun"), kOutSize = Id("_SkyPrecipSize");
+    static int Id(string s) => Shader.PropertyToID(s);
+
+    readonly ComputeShader _cs;
+    readonly Material _material;
+    readonly int _reset, _source, _ground, _curtain, _blur, _particles;
+
+    public float Rain { get; private set; }      // at the camera, 0..1, eased
+    public float Snow { get; private set; }
+    public bool Curtains { get; private set; }   // something falls within sight
+    public int Particles { get; private set; }
+
+    public SkyPrecip(ComputeShader compute, Shader drops)
+    {
+        if (drops != null) _material = new Material(drops) { hideFlags = HideFlags.HideAndDontSave };
+        _onRead = OnRead;
+        Shader.SetGlobalVector(kOutSize, Vector4.zero);
+        if (compute == null || !SystemInfo.supportsComputeShaders) return;
+        _cs = UnityEngine.Object.Instantiate(compute); _cs.hideFlags = HideFlags.HideAndDontSave;
+        _reset = _cs.FindKernel("CSReset"); _source = _cs.FindKernel("CSSource"); _ground = _cs.FindKernel("CSGround");
+        _curtain = _cs.FindKernel("CSCurtain"); _blur = _cs.FindKernel("CSBlur"); _particles = _cs.FindKernel("CSParticles");
+    }
+
+    public void Dispose()
+    {
+        Off();
+        CoreUtils.Destroy(_material); CoreUtils.Destroy(_cs);
+    }
+
+    // Free everything: there is no rain.
+    public void Off()
+    {
+        FreeMaps(); FreeDrops();
+        Rain = Snow = 0f; Curtains = false;
+        Shader.SetGlobalVector(kOutSize, Vector4.zero);
+    }
+
+    void FreeMaps()
+    {
+        _generation++;      // answers on their way are for a map that is gone
+        for (int i = 0; i < 2; i++) if (_maps[i] != null) { _handles[i]?.Release(); _handles[i] = null; _maps[i].Release(); CoreUtils.Destroy(_maps[i]); _maps[i] = null; }
+        _groundBuffer?.Release(); _groundBuffer = null;
+        _strip = 0; _mapReady = _answered = false; Curtains = false;
+    }
+
+    // ---- frame --------------------------------------------------------------------------------------------------------
+
+    double _seconds;
+    float _idle;
+
+    internal void Tick(in SkyFrame f, SkyWeatherSettings s, SkyWeather w, CommandBuffer cmd, bool now)
+    {
+        _seconds += f.dt;
+        bool can = s.precipitation && s.strength > 0f && w.Grid.Wettest > 0.02f;
+        if (can && _cs != null && SkyWeather.Clouds.On) { Constants(f, s, w); Sweep(f, w, cmd, now); }
+        else if (_maps[0] != null) FreeMaps();
+        if (!Curtains) Shader.SetGlobalVector(kOutSize, Vector4.zero);
+
+        Vector2 want = s.precipitation ? At(f.camera, w.Grid) : Vector2.zero;
+        if (s.precipitation && Mathf.Max(s.overrideRain, s.overrideSnow) >= 0f) want = new Vector2(Mathf.Max(0f, s.overrideRain), Mathf.Max(0f, s.overrideSnow));
+        float ease = now ? 1f : 1f - Mathf.Exp(-f.dt / 1.5f);
+        Rain = Settle(Rain, want.x, ease); Snow = Settle(Snow, want.y, ease);
+        Drops(f, s, w, cmd, now);
+    }
+    static float Settle(float a, float b, float t) { a = Mathf.Lerp(a, b, t); return a < 0.002f && b <= 0f ? 0f : a; }
+
+    // ---- what falls, seen from above ------------------------------------------------------------------------------------
+
+    readonly RenderTexture[] _maps = new RenderTexture[2];
+    readonly RTHandle[] _handles = new RTHandle[2];
+    readonly Vector4[] _areas = new Vector4[2];
+    readonly Vector4[] _l = new Vector4[3], _d = new Vector4[3], _n = new Vector4[6];
+    GraphicsBuffer _groundBuffer;
+    readonly Action<AsyncGPUReadbackRequest> _onRead;
+    int _strip, _back, _generation;
+    bool _mapReady, _reading, _answered;
+    float _lowest;
+    readonly float[] _groundData = new float[2 * Ground * Ground + 1];
+    int _askedOf;
+    Vector4 _askedAt, _groundPlace;      // xy first cell (world km), z cell, w altitude
+
+    // PRECIP_MODE 1: who rains, by kind
+    public static float Eligible(int kind) => kind switch { 6 => 1f, 10 => 1f, 7 => 0.65f, 2 => 0.34f, 3 => 0.34f, 4 => 0.30f, 5 => 0.08f, 8 => 0.08f, 9 => 0.08f, _ => 0.26f };
+    static bool Ice(int kind) => kind == 5 || kind == 8 || kind == 9;
+    static float Frac(double x) => (float)(x - Math.Floor(x));
+
+    void Constants(in SkyFrame f, SkyWeatherSettings s, SkyWeather w)
+    {
+        double x = f.camera.x * 0.001, y = f.camera.z * 0.001, inv = 1.0 / Mathf.Max(0.2f, s.snowFlurryScale);
+        _lowest = 100f;
+        for (int k = 0; k < 3; k++)
+        {
+            SkyDeck d = w.Deck(k);
+            bool ice = Ice(d.kind);
+            _l[k] = new Vector4(d.kind == 0 ? 0f : Eligible(d.kind), ice ? s.virgaKm : 0f, ice ? 0.35f : 1f, ice ? 0.28f : 0.25f);
+            // it falls behind the cloud: the prototype's 0.34 km a km, for a wind of 12 m/s
+            float speed = d.wind.magnitude;
+            Vector2 lean = speed > 1e-6f ? d.wind / speed * (0.34f * Mathf.Clamp(speed / 0.012f, 0f, 2f)) : Vector2.zero;
+            _d[k] = new Vector4(lean.x, lean.y, 1f, 0f);
+            Vector2 moved = SkyWeather.Clouds.Displacement(k);
+            double a = x - moved.x, b = y - moved.y;
+            _n[2 * k] = new Vector4(Frac(a / 4.8), Frac(b / 4.8), Frac(a * inv / 14.0), Frac(b * inv / 14.0));
+            _n[2 * k + 1] = new Vector4(Frac(a * inv / 6.8), Frac(b * inv / 6.8), Frac(a * inv / 2.2), Frac(b * inv / 2.2));
+            if (d.kind > 0) { d.Heights(f.latitude, out float low, out _); if (!ice) _lowest = Mathf.Min(_lowest, low); }
+        }
+        double fall = _seconds * s.fallSpeed;
+        Shader.SetGlobalVectorArray(kL, _l); Shader.SetGlobalVectorArray(kD, _d); Shader.SetGlobalVectorArray(kN, _n);
+        Shader.SetGlobalVector(kFall, new Vector4(Frac(fall / 17.0), Frac(fall / 8.1), Frac(fall / 6.5), s.evaporation));
+        Shader.SetGlobalVector(kLook, new Vector4(s.strength, s.snowPatchiness, s.snowFlurryScale, s.readiness));
+    }
+
+    void Sweep(in SkyFrame f, SkyWeather w, CommandBuffer cmd, bool now)
+    {
+        if (_maps[0] == null)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                _maps[i] = new RenderTexture(MapSize, MapSize, 0, GraphicsFormat.R16G16B16A16_SFloat)
+                {
+                    name = "Sky rain map", enableRandomWrite = true, useMipMap = false, filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave,
+                };
+                _maps[i].Create(); _handles[i] = RTHandles.Alloc(_maps[i]);
+            }
+            _groundBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2 * Ground * Ground + 1, 4);
+            _strip = 0; _mapReady = false;
+        }
+        if (now) { _strip = 0; _mapReady = false; }
+        int strips = MapSize / Strip, n = now ? strips : 1;
+        cmd.SetComputeBufferParam(_cs, _reset, kGround, _groundBuffer);
+        cmd.SetComputeBufferParam(_cs, _source, kGround, _groundBuffer);
+        cmd.SetComputeBufferParam(_cs, _ground, kGround, _groundBuffer);
+        for (; n > 0; n--)
+        {
+            // the answer of the last map is copied out when it is asked for, in this order on the GPU: the buffer may be used again at once
+            if (_strip == 0)
+            {
+                float texel = kMapKm / MapSize, x = Mathf.Round(f.camera.x * 0.001f / texel) * texel, y = Mathf.Round(f.camera.z * 0.001f / texel) * texel;
+                _areas[_back] = new Vector4(x - 0.5f * kMapKm, y - 0.5f * kMapKm, kMapKm, 0f);
+                cmd.DispatchCompute(_cs, _reset, 1, 1, 1);
+            }
+            cmd.SetComputeVectorParam(_cs, kArea, _areas[_back]);
+            cmd.SetComputeVectorParam(_cs, kSource, new Vector4(MapSize, _strip * Strip, 0f, 0f));
+            cmd.SetComputeVectorParam(_cs, kWeatherArea, new Vector4(w.Grid.Corner.x, w.Grid.Corner.y, w.Grid.Size, 0f));
+            cmd.SetComputeTextureParam(_cs, _source, kWeather, w.RainMap);
+            cmd.SetComputeTextureParam(_cs, _source, kSourceOut, _maps[_back]);
+            cmd.DispatchCompute(_cs, _source, MapSize / 8, Strip / 8, 1);
+            if (++_strip < strips) continue;
+            _strip = 0; _mapReady = true;
+            int front = _back; _back ^= 1;
+            cmd.SetComputeVectorParam(_cs, kArea, _areas[front]);
+            float km = Mathf.Clamp(f.cameraKm, 0.003f, Mathf.Max(0.05f, 0.85f * _lowest));
+            var at = new Vector4(Mathf.Round(f.camera.x * 0.001f / kGroundCell) * kGroundCell - 0.5f * (Ground - 1) * kGroundCell,
+                Mathf.Round(f.camera.z * 0.001f / kGroundCell) * kGroundCell - 0.5f * (Ground - 1) * kGroundCell, kGroundCell, km);
+            cmd.SetComputeVectorParam(_cs, kGroundAt, at);
+            cmd.SetComputeTextureParam(_cs, _ground, kMap, _maps[front]);
+            cmd.DispatchCompute(_cs, _ground, Ground / 8, Ground / 8, 1);
+            if (_reading) continue;
+            _reading = true; _askedAt = at; _askedOf = _generation;
+            cmd.RequestAsyncReadback(_groundBuffer, _onRead);
+        }
+        // the curtains of this frame read the finished map
+        if (_mapReady) cmd.SetComputeVectorParam(_cs, kArea, _areas[_back ^ 1]);
+    }
+
+    void OnRead(AsyncGPUReadbackRequest r)
+    {
+        _reading = false;
+        if (r.hasError || _askedOf != _generation) return;
+        r.GetData<float>().CopyTo(_groundData);
+        _groundPlace = _askedAt; _answered = true;
+        Curtains = _groundData[2 * Ground * Ground] > 0.001f;
+    }
+
+    // x rain, y snow, 0..1
+    internal Vector2 At(Vector3 world, SkyWeatherGrid grid)
+    {
+        var km = new Vector2(world.x, world.z) * 0.001f;
+        if (_answered)
+        {
+            float x = (km.x - _groundPlace.x) / _groundPlace.z, y = (km.y - _groundPlace.y) / _groundPlace.z;
+            if (x > -2f && y > -2f && x < Ground + 1f && y < Ground + 1f)
+            {
+                x = Mathf.Clamp(x, 0f, Ground - 1.001f); y = Mathf.Clamp(y, 0f, Ground - 1.001f);
+                int i = (int)x, j = (int)y, c = 2 * (j * Ground + i); x -= i; y -= j;
+                const int row = 2 * Ground;
+                Vector2 v = Cell(c) * ((1f - x) * (1f - y)) + Cell(c + 2) * (x * (1f - y)) + Cell(c + row) * ((1f - x) * y) + Cell(c + row + 2) * (x * y);
+                return new Vector2(Mathf.Clamp01(v.x / kFull), Mathf.Clamp01(v.y / (0.5f * kFull)));
+            }
+        }
+        // without an answer, or far away: a guess from the weather. Dry when there are no clouds for it to fall from.
+        if (!_answered && SkyWeather.Clouds.On && _cs != null) return Vector2.zero;
+        var p = grid.At(km);
+        float much = Mathf.Clamp01((p.rain - 0.3f) / 0.7f) * 0.7f, snow = SkyWeatherGrid.SnowShare(p.temperature, Mathf.Max(0f, world.y * 0.001f));
+        return new Vector2(much * (1f - snow), much * snow);
+    }
+    Vector2 Cell(int c) => new Vector2(_groundData[c], _groundData[c + 1]);
+
+    // ---- curtains, per camera -------------------------------------------------------------------------------------------
+
+    sealed class PassData
+    {
+        public ComputeShader cs;
+        public int curtain, blur, w, h;
+        public Vector4 right, up, forward, size, eye, depthParams, outSize, area;
+        public TextureHandle map, depth, a, b, color, sun;
+    }
+
+    internal void Record(RenderGraph graph, ContextContainer frameData, in SkyFrame f)
+    {
+        if (!Curtains || !_mapReady || _cs == null) return;
+        var cd = frameData.Get<UniversalCameraData>(); var res = frameData.Get<UniversalResourceData>();
+        Camera cam = cd.camera;
+        if (cam == null || cam.orthographic || !res.cameraDepthTexture.IsValid()) return;
+        int fw = cd.cameraTargetDescriptor.width, fh = cd.cameraTargetDescriptor.height, w = Mathf.Max(1, (fw + 3) / 4), h = Mathf.Max(1, (fh + 3) / 4);
+
+        using var builder = graph.AddComputePass<PassData>("Sky rain", out var d);
+        d.cs = _cs; d.curtain = _curtain; d.blur = _blur; d.w = w; d.h = h; d.map = graph.ImportTexture(_handles[_back ^ 1]); d.area = _areas[_back ^ 1];
+        Matrix4x4 p = cam.projectionMatrix, c = cam.cameraToWorldMatrix;
+        Vector3 right = c.GetColumn(0), up = c.GetColumn(1), back = c.GetColumn(2), at = cam.transform.position;
+        d.right = right / p.m00; d.up = up / p.m11; d.forward = right * (p.m02 / p.m00) + up * (p.m12 / p.m11) - back;
+        d.size = new Vector4(w, h, fw, fh);
+        d.outSize = new Vector4(w, h, 1f / w, 1f / h);
+        d.eye = new Vector4(Mathf.Max(0.002f, (at.y - f.seaLevel) * 0.001f), (at.x - f.camera.x) * 0.001f, (at.z - f.camera.z) * 0.001f, 1f);
+        float near = cam.nearClipPlane, far = cam.farClipPlane;     // 1 / eye depth = x * depth + y
+        d.depthParams = SystemInfo.usesReversedZBuffer ? new Vector4(1f / near - 1f / far, 1f / far, 1f, 0f) : new Vector4(1f / far - 1f / near, 1f / near, 1f, 1f);
+
+        d.depth = res.cameraDepthTexture;
+        builder.UseTexture(d.depth, AccessFlags.Read); builder.UseTexture(d.map, AccessFlags.Read);
+        var desc = new TextureDesc(w, h) { name = "Sky rain a", format = GraphicsFormat.R16G16B16A16_SFloat, enableRandomWrite = true, filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
+        d.a = builder.CreateTransientTexture(desc);
+        desc.name = "Sky rain b"; d.b = builder.CreateTransientTexture(desc);
+        desc.name = "Sky rain"; d.color = graph.CreateTexture(desc);
+        desc.name = "Sky rain sun"; d.sun = graph.CreateTexture(desc);
+        builder.UseTexture(d.color, AccessFlags.WriteAll); builder.UseTexture(d.sun, AccessFlags.WriteAll);
+        builder.UseAllGlobalTextures(true);     // air, clouds
+        builder.SetGlobalTextureAfterPass(d.color, kOutTex); builder.SetGlobalTextureAfterPass(d.sun, kOutSun);
+        builder.AllowGlobalStateModification(true);
+        builder.AllowPassCulling(false);
+        builder.SetRenderFunc(static (PassData data, ComputeGraphContext ctx) => Execute(data, ctx.cmd));
+    }
+
+    static void Execute(PassData d, ComputeCommandBuffer cmd)
+    {
+        var cs = d.cs;
+        cmd.SetComputeVectorParam(cs, kRight, d.right); cmd.SetComputeVectorParam(cs, kUp, d.up); cmd.SetComputeVectorParam(cs, kForward, d.forward);
+        cmd.SetComputeVectorParam(cs, kSize, d.size); cmd.SetComputeVectorParam(cs, kEye, d.eye); cmd.SetComputeVectorParam(cs, kDepthParams, d.depthParams);
+        cmd.SetComputeVectorParam(cs, kArea, d.area);
+        cmd.SetComputeTextureParam(cs, d.curtain, kMap, d.map);
+        cmd.SetComputeTextureParam(cs, d.curtain, kDepth, d.depth);
+        cmd.SetComputeTextureParam(cs, d.curtain, kColorOut, d.a); cmd.SetComputeTextureParam(cs, d.curtain, kSunOut, d.b);
+        cmd.DispatchCompute(cs, d.curtain, (d.w + 7) / 8, (d.h + 7) / 8, 1);
+        cmd.SetComputeTextureParam(cs, d.blur, kColorIn, d.a); cmd.SetComputeTextureParam(cs, d.blur, kSunIn, d.b);
+        cmd.SetComputeTextureParam(cs, d.blur, kColorOut, d.color); cmd.SetComputeTextureParam(cs, d.blur, kSunOut, d.sun);
+        cmd.DispatchCompute(cs, d.blur, (d.w + 7) / 8, (d.h + 7) / 8, 1);
+        cmd.SetGlobalVector(kOutSize, d.outSize);
+    }
+
+    // ---- drops and flakes round the camera ------------------------------------------------------------------------------
+
+    const float kBelow = 5f, kHigh = 14f;     // the box reaches from 5 m under the camera to 9 m over it
+    GraphicsBuffer _drops, _coverBuffer;
+    readonly float[] _cover = new float[Cover * Cover];
+    readonly Vector2Int[] _coverOf = new Vector2Int[Cover * Cover];
+    int _coverNext, _pool;
+    bool _fresh;
+    float _share;
+    Vector3 _lastCamera, _velocity;
+
+    void FreeDrops()
+    {
+        _drops?.Release(); _drops = null; _coverBuffer?.Release(); _coverBuffer = null;
+        Particles = 0; _idle = 0f;
+    }
+
+    void Drops(in SkyFrame f, SkyWeatherSettings s, SkyWeather w, CommandBuffer cmd, bool now)
+    {
+        float under = Mathf.Clamp01((_lowest - f.cameraKm) * 10f);     // none above the clouds
+        float rain = s.drops * Rain * (_lowest < 50f ? under : 1f), snow = s.flakes * Snow * (_lowest < 50f ? under : 1f);
+        int pool = Mathf.Max(s.drops, s.flakes), count = Mathf.Min(pool, Mathf.CeilToInt(rain + snow));
+        if (count < 8 || _cs == null || _material == null || s.dropOpacity <= 0f)
+        {
+            Particles = 0;
+            if (_drops != null && (_idle += f.dt) > 10f) FreeDrops();
+            return;
+        }
+        _idle = 0f;
+        if (_drops == null || _pool != pool)
+        {
+            FreeDrops();
+            _pool = pool;
+            _drops = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool, 32);
+            _coverBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Cover * Cover, 4);
+            _fresh = true;
+        }
+        bool restart = _fresh || now || Particles == 0;
+        if (restart)
+        {
+            for (int i = 0; i < _cover.Length; i++) { _cover[i] = -1e9f; _coverOf[i] = new Vector2Int(int.MinValue, 0); }
+            _velocity = Vector3.zero; _fresh = false;
+        }
+        else if (f.dt > 1e-4f) _velocity = Vector3.Lerp(_velocity, (f.camera - _lastCamera) / f.dt, 0.35f);
+        _lastCamera = f.camera;
+        Particles = count;
+        _share = snow / Mathf.Max(1e-3f, rain + snow);
+
+        // ahead of the camera more than behind it
+        var cam = Camera.main;
+        Vector3 ahead = cam != null ? cam.transform.forward : Vector3.zero; ahead.y = 0f;
+        Vector3 mid = f.camera + ahead * (0.35f * s.reach);
+        var min = new Vector3(mid.x - s.reach, f.camera.y - kBelow, mid.z - s.reach);
+        FindCover(f, s, mid, restart ? 256 : kRays);
+        cmd.SetBufferData(_coverBuffer, _cover);
+
+        var field = WindField.Instance;
+        Vector3 wind = w.Wind(0) * 0.4f; bool tex = false;
+        if (field != null)
+        {
+            tex = field.WindTexture != null && field.Origin.w > 0f;
+            Vector4 g = field.GlobalVector; wind = new Vector3(g.x, 0f, g.y);
+        }
+        cmd.SetComputeVectorParam(_cs, kBoxMin, min);
+        cmd.SetComputeVectorParam(_cs, kBoxSize, new Vector4(2f * s.reach, kHigh, 2f * s.reach, restart ? 1f : 0f));
+        cmd.SetComputeVectorParam(_cs, kMove, new Vector4(Mathf.Min(f.dt, 0.05f), _share, pool, (float)(_seconds % 600.0)));
+        cmd.SetComputeVectorParam(_cs, kWind, new Vector4(wind.x, wind.y, wind.z, kCoverCell));
+        cmd.SetComputeTextureParam(_cs, _particles, kWindTex, tex ? field.WindTexture : Texture2D.blackTexture);
+        cmd.SetComputeBufferParam(_cs, _particles, kDrops, _drops);
+        cmd.SetComputeBufferParam(_cs, _particles, kCover, _coverBuffer);
+        cmd.DispatchCompute(_cs, _particles, (pool + 63) / 64, 1, 1);
+
+        _material.SetBuffer(kDrops, _drops);
+        _material.SetVector(kDraw, new Vector4(count, _share, 1f / 50f, (float)(_seconds % 600.0)));
+        _material.SetVector(kCamera, new Vector4(_velocity.x, _velocity.y, _velocity.z, s.dropOpacity));
+        _material.SetVector(kBox, new Vector4(mid.x, f.camera.y, mid.z, s.reach));
+        var rp = new RenderParams(_material) { worldBounds = new Bounds(mid, new Vector3(2f * s.reach + 4f, 2f * kHigh, 2f * s.reach + 4f)), shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false };
+        Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 6, count);
+    }
+
+    // The height of whatever keeps the rain off, for every cell of the box: new cells first, then one after the other again and again.
+    void FindCover(in SkyFrame f, SkyWeatherSettings s, Vector3 mid, int rays)
+    {
+        int x0 = Mathf.FloorToInt(mid.x / kCoverCell) - Cover / 2, z0 = Mathf.FloorToInt(mid.z / kCoverCell) - Cover / 2;
+        int left = rays;
+        for (int pass = 0; pass < 2 && left > 0; pass++)
+            for (int n = 0; n < Cover * Cover && left > 0; n++)
+            {
+                int i = pass == 0 ? n : (_coverNext + n) % (Cover * Cover);
+                int x = x0 + ((i % Cover - x0) & (Cover - 1)), z = z0 + ((i / Cover - z0) & (Cover - 1));
+                var cell = new Vector2Int(x, z);
+                if (pass == 0 && _coverOf[i] == cell) continue;
+                float wx = (x + 0.5f) * kCoverCell, wz = (z + 0.5f) * kCoverCell, h = -1e9f;
+                if (Physics.Raycast(new Vector3(wx, f.camera.y + 500f, wz), Vector3.down, out RaycastHit hit, 600f, s.shelter, QueryTriggerInteraction.Ignore)) h = hit.point.y;
+                else if (groundHeight != null) { float g = groundHeight(wx, wz); if (!float.IsNaN(g)) h = g; }
+                _cover[i] = h; _coverOf[i] = cell;
+                left--;
+                if (pass == 1 && left == 0) { _coverNext = (i + 1) % (Cover * Cover); return; }
+            }
+    }
+}
