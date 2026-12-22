@@ -320,7 +320,7 @@ namespace TerrainGen.Tests
         }
 
         // Compound leaves: the leaflets of one leaf share their petiole base (segment, t, position) and thinning rank;
-        // 1..leafletsPerLeaf.y per base and mostly 3 or 5; all on volume twigs; the budget holds.
+        // 3 or 5 per base (whole leaves); all on volume twigs; the budget holds.
         [Test]
         public void Bramble_LeafletsShareOnePetioleBase()
         {
@@ -345,7 +345,7 @@ namespace TerrainGen.Tests
                     uint rank = kv.Value[0].volumeRank >> 16;
                     foreach (ShrubLeaf l in kv.Value) Assert.That(l.volumeRank >> 16, Is.EqualTo(rank), "leaflets thin together");
                 }
-                Assert.That(odd, Is.GreaterThan(groups.Count * 2 / 3), "palmate 3 / 5 (the last leaf of a volume takes the remainder)");
+                Assert.That(odd, Is.EqualTo(groups.Count), "every leaf palmate 3 or 5 (volume counts are trimmed to whole leaves)");
             }
             finally { Release(d); }
         }

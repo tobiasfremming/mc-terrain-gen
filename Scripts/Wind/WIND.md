@@ -90,10 +90,11 @@ GPU (`Shaders/Compute/WindParticles.compute`, 32-byte `WindParticle` in `WindPar
 and grass bits. Both ride `_WindTex`, so in Fluid mode they go round things and curl in swirls.
 - **CSSpawn:** a dead slot spawns within 40 m of the target, only where the gust channel is above 0.55 (gusts, whirls) or inside a live
   vorticle's core, and never in still air (inside a rock). **Kicks:** a body faster than `kickSpeed.x` throws leaves up behind it, gust or
-  not (`WindShapes.Movers`: everything moving in the fluid; Cheap mode: the grass benders only). At most 16 bodies.
+  not (`WindShapes.Movers`: everything moving in the fluid; Cheap mode: the grass benders only), less the higher it is
+  (`WindShape.high`). At most 16 circles, the nearest to the target; a creature is up to three.
 - **CSUpdate:** leaves ease toward the wind x 0.8..1.1, are lifted by gusts up to about 9 m, flutter, are drawn toward the middle of a whirl
   (`WhirlPull`; drag alone flings them out), and lie still on the ground unless a gust pushes them. Ribbons keep a height above the ground,
-  weave a little and write where they are into `_Trail`. Live particles are listed (leaves from the front of `_Alive`, ribbons from the back)
+  follow its slope (up to 45 degrees), weave a little and write where they are into `_Trail`. Live particles are listed (leaves from the front of `_Alive`, ribbons from the back)
   and counted into a Structured mirror of two IndirectDrawArgs, `Graphics.CopyBuffer`'d into the args buffer (D3D11 rule).
 - **Trails:** 24 past positions per ribbon in one ring that all ribbons step together (`ribbonSeconds` / 23, at most one step a frame). The
   fade is computed from the age, not the index, so the tail does not jump when the ring steps.
@@ -102,7 +103,8 @@ and grass bits. Both ride `_WindTex`, so in Fluid mode they go round things and 
   ribbons Transparent). Leaves tumble about a seeded axis (rotation from seed and time) and lie flat at rest; ribbons are
   camera-facing strips, `_StreakAlpha` 0.3, premultiplied half-additive.
 - **Cost** in the Editor (2026-12-22, WindLab, 952 x 614): about 0.25 ms a frame, of which 0.1 ms simulation.
-- Ground height comes from `groundHeight` (GrassLab: `GroundHeight`) sampled on a 33^2 grid around the target.
+- Ground height comes from `groundHeight` (GrassLab: `GroundHeight`) sampled on a 33^2 grid around the target, again when the target
+  changes cell. If the ground itself changes, call `Dispose()`: the next step starts afresh (WindLab's L).
 
 ## Knobs (`Config/WindSettings.asset`)
 | Knob | Default | Effect |
@@ -122,7 +124,11 @@ and grass bits. Both ride `_WindTex`, so in Fluid mode they go round things and 
 | `tramplePush`, `maxDisplacement` | 1.5, 2.5 | a bender's rest push at its centre (x its `strength`) and the spring's largest push (blade heights) |
 | `benderTrailSeconds`, `benderTrailMaxRadii`, `benderTrailTaper` | 0.25 s, 2, 0.5 | a moving bender's trail: length (velocity x s), cap in radii, push share at its end |
 | `benderSpeedBoost`, `benderSpeedRef`, `benderDrag` | 0.5, 4 m/s, 0.4 | extra push and combing along a bender's motion at speed |
-| `particleCompute`, `particleMaterial` | assets | gust particles (G in GrassLab); density = `attemptsPerSecond` on `WindGustParticles`, the spawn gust threshold is `WindGustParticles.gustThreshold` (0.55: ~17 % of the field, the fronts and their near tails) |
+| `particleCompute`, `particleMaterial` | assets | gust particles (G in GrassLab) |
+| on `WindGustParticles`: `attemptsPerSecond`, `ribbonAttemptsPerSecond` | 1500, 300 | density of the leaves, of the ribbons |
+| `gustThreshold` | 0.55 | where both spawn (~17 % of the field, the fronts and their near tails) |
+| `kicksPerSecond`, `kickSpeed` | 90, 2..6 m/s | leaves a fast body kicks up, and from which speed to which |
+| `ribbonSeconds` | 1.4 s | how far back a ribbon reaches |
 
 Per-owner: `WindField.strengthScale`, `eyeHeight` (target height above the ground: where spawned gusts start), `spawnGusts`,
 `target`. Per bender: `GrassBender.radius`, `strength`, `footOffset`, `heightAboveGroundFade`, `groundMask`.

@@ -76,6 +76,7 @@ public class GrassBender : MonoBehaviour
         _lastFrame = frame;
         if (!_hasLast) { _hasLast = true; _lastPos = p; _velocity = Vector3.zero; return; }
         if (!(dt > 0f)) return;
+        if (Application.isPlaying) dt = Mathf.Max(dt, Time.deltaTime);   // the field caps dt after a hitch; the move was the whole frame's
         Vector3 raw = (p - _lastPos) / dt;
         raw.y = 0f;
         if (raw.sqrMagnitude > kTeleportSpeed * kTeleportSpeed) raw = Vector3.zero;

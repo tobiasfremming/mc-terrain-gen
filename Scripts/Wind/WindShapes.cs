@@ -11,7 +11,7 @@ public struct WindShape
     public float solid;        // 1: air goes round it, 0: air passes, slowed by drag
     public Vector2 velocity;   // m/s
     public float drag;         // 1/m
-    public float pad;
+    public float high;         // 0 on the ground .. 1 too high to stir anything on it
 
     public static WindShape Solid(Vector2 at, float radius) => new WindShape { at = at, radius = radius, solid = 1f };
     public static WindShape Soft(Vector2 at, float radius, float drag, Vector2 velocity = default) => new WindShape { at = at, radius = radius, drag = drag, velocity = velocity };
@@ -47,25 +47,43 @@ public static class WindShapes
         to.RemoveRange(Max, to.Count - Max);
     }
 
-    static void Benders(List<WindShape> to, Vector2 centre, float half, float drag)
+    static void Benders(List<WindShape> to, Vector2 centre, float half, float drag, float minSpeed = 0f)
     {
-        foreach (var b in GrassBender.Active)
+        var all = GrassBender.Active;
+        for (int i = 0; i < all.Count; i++)
         {
+            var b = all[i];
             if (b == null || !b.isActiveAndEnabled || !(b.radius > 0f)) continue;
             Vector3 f = b.Foot;
-            if (!Near(f, centre, half) || !(b.GroundWeight() > 0f)) continue;
+            if (!Near(f, centre, half) || b.Velocity.sqrMagnitude < minSpeed * minSpeed) continue;
+            float low = b.GroundWeight();   // a raycast, so last
+            if (!(low > 0f)) continue;
             // the bender's radius is the reach of its trampling; the body is about half that
-            to.Add(WindShape.Soft(new Vector2(f.x, f.z), 0.55f * b.radius, drag, new Vector2(b.Velocity.x, b.Velocity.z)));
+            var shape = WindShape.Soft(new Vector2(f.x, f.z), 0.55f * b.radius, drag, new Vector2(b.Velocity.x, b.Velocity.z));
+            shape.high = 1f - low;
+            to.Add(shape);
         }
     }
 
-    // Bodies near 'centre' that go faster than minSpeed (m/s). Cheap mode knows the grass benders only.
-    public static void Movers(List<WindShape> to, WindField field, Vector2 centre, float half, float minSpeed)
+    // Bodies near 'centre' that go at least minSpeed (m/s), the nearest 'max' of them. Cheap mode knows the grass benders only.
+    public static void Movers(List<WindShape> to, WindField field, Vector2 centre, float half, float minSpeed, int max)
     {
         to.Clear();
-        if (field.Fluid == null) Benders(to, centre, half, 1f);
-        else foreach (var s in field.Fluid.InTheAir) if (Near(new Vector3(s.at.x, 0f, s.at.y), centre, half)) to.Add(s);
-        for (int i = to.Count - 1; i >= 0; i--) if (!(to[i].velocity.sqrMagnitude > minSpeed * minSpeed)) to.RemoveAt(i);
+        if (field.Fluid == null) Benders(to, centre, half, 1f, minSpeed);
+        else
+        {
+            var all = field.Fluid.InTheAir;
+            for (int i = 0; i < all.Count; i++)
+                if (all[i].velocity.sqrMagnitude >= minSpeed * minSpeed && Near(new Vector3(all[i].at.x, 0f, all[i].at.y), centre, half)) to.Add(all[i]);
+        }
+        if (to.Count <= max) return;
+        for (int i = 0; i < max; i++)
+        {
+            int best = i;
+            for (int k = i + 1; k < to.Count; k++) if ((to[k].at - centre).sqrMagnitude < (to[best].at - centre).sqrMagnitude) best = k;
+            (to[i], to[best]) = (to[best], to[i]);
+        }
+        to.RemoveRange(max, to.Count - max);
     }
 
     static bool Near(Vector3 p, Vector2 c, float half) => Mathf.Abs(p.x - c.x) < half && Mathf.Abs(p.z - c.y) < half;
@@ -75,12 +93,14 @@ public static class WindShapes
     sealed class Seen { public readonly Vector3[] at = new Vector3[3]; public readonly Vector2[] v = new Vector2[3]; public int beats, frame; }
     static readonly Dictionary<CreatureSim, Seen> s_seen = new Dictionary<CreatureSim, Seen>();
     static readonly List<CreatureSim> s_gone = new List<CreatureSim>();
-    static int s_frame;
+    static int s_frame; static float s_at;
+    const float kTeleport = 40f;   // m/s: faster than this it was put there
     const float kSlice = 4f;   // m above the ground: higher up a body no longer stirs the air down here
 
     static void Creatures(List<WindShape> to, Vector2 centre, float half, float dt, WindFluidSettings s, WindField field)
     {
         s_frame++;
+        if (Application.isPlaying) { if (dt > 0f) dt = Mathf.Max(dt, Time.time - s_at); s_at = Time.time; }   // the fluid's own step is capped after a hitch
         var world = CreatureWorld.Instance;
         if (world != null)
             foreach (var sim in world.Sims)
@@ -98,10 +118,13 @@ public static class WindShapes
                     Vector3 p = j[Mathf.Clamp(Mathf.RoundToInt((0.12f + 0.33f * k) * (j.Length - 1)), 0, j.Length - 1)];
                     Vector3 step = p - seen.at[k]; seen.at[k] = p;
                     if (fresh || dt <= 0f) { seen.v[k] = Vector2.zero; continue; }
-                    Vector2 v = Vector2.ClampMagnitude(new Vector2(step.x, step.z) / dt, 30f);
-                    seen.v[k] = Vector2.Lerp(seen.v[k], v, 1f - Mathf.Exp(-dt / 0.1f));
+                    Vector2 v = new Vector2(step.x, step.z) / dt;
+                    seen.v[k] = v.sqrMagnitude > kTeleport * kTeleport ? Vector2.zero : Vector2.Lerp(seen.v[k], Vector2.ClampMagnitude(v, 30f), 1f - Mathf.Exp(-dt / 0.1f));
                     float low = 1f - Mathf.Clamp01((Above(world, p) - radius) / kSlice);
-                    if (low > 0f) to.Add(WindShape.Soft(new Vector2(p.x, p.z), radius * (k == 1 ? 1f : 0.75f), s.bodyDrag * low, seen.v[k]));
+                    if (!(low > 0f)) continue;
+                    var shape = WindShape.Soft(new Vector2(p.x, p.z), radius * (k == 1 ? 1f : 0.75f), s.bodyDrag * low, seen.v[k]);
+                    shape.high = 1f - low;
+                    to.Add(shape);
                 }
                 Wingbeat(world, sim, seen, fresh, s, field);
             }

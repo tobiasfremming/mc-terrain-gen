@@ -174,9 +174,12 @@ void CSUpdate(uint3 id : SV_DispatchThreadID)
     else
     {
         // over the ground at its own height, weaving a little
-        float up = lerp(0.6, 3.4, WindRand01(seed, 7u));
-        target.y = clamp((up - above) * 1.2, -2.5, 2.5) + 0.5 * sin(t * lerp(1.2, 2.4, WindRand01(seed, 8u)) + ph);
-        target.xz += float2(-target.z, target.x) * (0.12 * sin(t * lerp(1.5, 3.0, WindRand01(seed, 9u)) + ph * 1.7));
+        float up = lerp(0.8, 3.4, WindRand01(seed, 7u));
+        target.y = clamp((up - above) * 1.2, -2.5, 2.5) + 0.9 * sin(t * lerp(1.8, 3.0, WindRand01(seed, 8u)) + ph);
+        target.xz += float2(-target.z, target.x) * (0.28 * sin(t * lerp(1.8, 3.2, WindRand01(seed, 9u)) + ph * 1.7));
+        // and up or down with the ground ahead; steeper than 45 degrees it runs into (or sails off)
+        float along = length(target.xz);
+        target.y += clamp((GroundAt(p.pos.xz + target.xz * 0.25) - g) / 0.25, -along, along);
         drag = 8.0;
     }
     p.vel = lerp(target, p.vel, exp(-drag * _Dt));
@@ -186,7 +189,7 @@ void CSUpdate(uint3 id : SV_DispatchThreadID)
     {
         p.pos.y = floorY;
         p.vel.y = max(p.vel.y, 0.0);
-        if (kind == WIND_PARTICLE_RIBBON) p.life = min(p.life, 0.4);   // a ribbon that touches down fades out
+        if (kind == WIND_PARTICLE_RIBBON) p.life = min(p.life, WIND_RIBBON_FADE);   // a ribbon that touches down fades out
     }
     _Particles[id.x] = p;
     if (kind == WIND_PARTICLE_RIBBON) _Trail[id.x * WIND_TRAIL_POINTS + _TrailHead] = float4(p.pos, length(p.vel));

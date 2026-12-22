@@ -109,6 +109,8 @@ public class WindGustParticles : MonoBehaviour
 
     void OnDisable() => Release();
     void OnDestroy() => Release();
+    // Frees the pool; the next Step starts an empty one and reads the ground again. For when the ground has changed (WindLab), and tests.
+    public void Dispose() => Release();
 
     void Release()
     {
@@ -206,12 +208,12 @@ public class WindGustParticles : MonoBehaviour
     // Fills _movers with the bodies that kick leaves up; the _Kick vector.
     Vector4 Movers(WindField wf, Vector3 tp, float dt)
     {
-        WindShapes.Movers(_moving, wf, new Vector2(tp.x, tp.z), killRadius, kickSpeed.x);
-        int n = Mathf.Min(_moving.Count, kMaxMovers);
+        WindShapes.Movers(_moving, wf, new Vector2(tp.x, tp.z), killRadius, kickSpeed.x, kMaxMovers);
+        int n = _moving.Count;
         for (int i = 0; i < n; i++)
         {
             var m = _moving[i];
-            _movers[i] = new Vector4(m.at.x, m.at.y, m.radius, Mathf.InverseLerp(kickSpeed.x, Mathf.Max(kickSpeed.y, kickSpeed.x + 0.1f), m.velocity.magnitude));
+            _movers[i] = new Vector4(m.at.x, m.at.y, m.radius, Mathf.InverseLerp(kickSpeed.x, Mathf.Max(kickSpeed.y, kickSpeed.x + 0.1f), m.velocity.magnitude) * (1f - m.high));
             _moverVel[i] = m.velocity;
         }
         return new Vector4(Mathf.Clamp01(kicksPerSecond * n * dt / (Count - RibbonCount)), n, 0f, 0f);

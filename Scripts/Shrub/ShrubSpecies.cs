@@ -147,6 +147,6 @@ public class ShrubBuildSettings
     public float tipMinRise = 0.3f;
     [Tooltip("Stiffness floor for every stem (level 0) segment, 0..1 (0 = off): a rooted cane is held at both ends, so it bends less in the wind (target bend x (1 - 0.55 stiffness)).")]
     [Range(0f, 1f)] public float caneStiffness = 0f;
-    [Tooltip("Leaf volumes whose attach point is lower than this (metres, after the fit) are dropped, so foliage near a descending cane tip does not sit in the ground. Negative = off.")]
-    public float volumeMinHeight = -1f;
+    [Tooltip("Leaf volumes whose attach point is lower than this (metres, after the fit) are dropped, so foliage near a descending cane tip does not sit in the ground. 0 = off (the on-condition is > 0, so a missing field can never turn it on).")]
+    public float volumeMinHeight = 0f;
 }

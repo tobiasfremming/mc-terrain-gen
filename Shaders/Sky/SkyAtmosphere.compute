@@ -1,0 +1,127 @@
+// The air's lookup tables (Scripts/Sky/SkyAtmosphere.cs): Buffers A, B and C of the prototype. A and B only when the air changes, C when the
+// sun or the camera's altitude has moved. Same formulas and step counts (QUALITY 2); new here: a camera up to 100 km, and rays that hit the ground.
+#pragma kernel CSTransmittance
+#pragma kernel CSMultiScatter
+#pragma kernel CSSkyView
+#include "SkyShared.hlsl"
+
+RWTexture2D<float4> _SkyOut;
+
+#define LIGHT_STEPS 48
+#define DIRS 16
+#define MS_STEPS 20
+#define VIEW_STEPS 32
+
+[numthreads(8, 8, 1)]
+void CSTransmittance(uint3 id : SV_DispatchThreadID)
+{
+    float2 n = _SkyLutSize.xy;
+    if (any(id.xy >= (uint2)n)) return;
+    float2 uv = id.xy / (n - 1.0);
+    float h = SKY_TOP * uv.y * uv.y;
+    float mu = lerp(SkyHorizon(h), 1.0, uv.x * uv.x);
+    float L = SkyExitDist(h, mu);
+    float3 d = 0.0;
+    for (int i = 0; i < LIGHT_STEPS; i++)
+    {
+        float a = i / (float)LIGHT_STEPS, b = (i + 1) / (float)LIGHT_STEPS;
+        d += SkyDensity(SkyAltitudeAlong(h, mu, 0.5 * L * (a * a + b * b))) * L * (b * b - a * a);
+    }
+    _SkyOut[id.xy] = float4(SkyTransmission(d), 1.0);
+}
+
+float GroundDist(float h, float mu)
+{
+    float b = -(SKY_R + h) * mu, q = SkyShell(h);
+    return q / max(1e-9, b + sqrt(max(0.0, b * b - q)));
+}
+
+[numthreads(8, 8, 1)]
+void CSMultiScatter(uint3 id : SV_DispatchThreadID)
+{
+    float2 n = _SkyLutSize.zw;
+    if (any(id.xy >= (uint2)n)) return;
+    float2 uv = id.xy / (n - 1.0);
+    float x = 2.0 * uv.x - 1.0, sy = x * abs(x), h = SKY_TOP * uv.y * uv.y;
+    float3 source = 0.0, feedback = 0.0;
+    for (int j = 0; j < DIRS; j++)
+    {
+        float mu = 2.0 * (j + 0.5) / DIRS - 1.0;
+        float angle = mu * sy + sqrt(max(0.0, (1.0 - mu * mu) * (1.0 - sy * sy))) * cos(2.39996323 * j);
+        bool hit = mu < SkyHorizon(h);
+        float L = hit ? GroundDist(h, mu) : SkyExitDist(h, mu);
+        float3 T = 1.0;
+        for (int i = 0; i < MS_STEPS; i++)
+        {
+            float a = i / (float)MS_STEPS, c = (i + 1) / (float)MS_STEPS;
+            // samples gather at the lower end of the segment
+            float t0 = hit ? L * (2.0 * a - a * a) : L * a * a, t1 = hit ? L * (2.0 * c - c * c) : L * c * c;
+            float t = 0.5 * (t0 + t1), z = SkyAltitudeAlong(h, mu, t);
+            float3 d = SkyDensity(z) * (t1 - t0);
+            float3 tau = SKY_BETA_R * d.x + SKY_EXT_M * d.y + SKY_BETA_O * d.z, tr = exp(-tau);
+            float3 weight = T * (SKY_BETA_R * d.x + SKY_BETA_M * d.y) * (1.0 - tr) / max(tau, 1e-8);
+            source += weight * SkyLightT(z, ((SKY_R + h) * sy + t * angle) / (SKY_R + z)) / (4.0 * SKY_PI);
+            feedback += weight;
+            T *= tr;
+        }
+        if (hit)
+        {
+            float sun = ((SKY_R + h) * sy + L * angle) / SKY_R;
+            source += T * _SkyAirB.xyz * max(sun, 0.0) * SkyLightT(0.0, sun) / SKY_PI;
+            feedback += T * _SkyAirB.xyz;
+        }
+    }
+    _SkyOut[id.xy] = float4(source / max(0.01, DIRS - feedback), 1.0);
+}
+
+// Sunlight at a point in the air, the disc partly set at the edge of the Earth's shadow.
+float3 SunAt(float z, float mu)
+{
+    float m = SkyHorizon(z), edge = mu - m;
+    bool rim = abs(edge) < SKY_SUN_RADIUS;
+    return SkyLightT(z, rim ? max(mu, m + 0.00001) : mu) * (rim ? smoothstep(-SKY_SUN_RADIUS, SKY_SUN_RADIUS, edge) : 1.0);
+}
+
+// Four tiles: left Rayleigh + indirect (+ the lit ground), right Mie without its phase; first row above the horizon, second row below it.
+// Azimuth is folded around the solar meridian.
+[numthreads(8, 8, 1)]
+void CSSkyView(uint3 id : SV_DispatchThreadID)
+{
+    uint2 n = (uint2)_SkyViewSize.xy;
+    if (id.x >= n.x || id.y >= 2 * n.y) return;
+    bool hit = id.y >= n.y;
+    float2 uv = float2(id.x, hit ? id.y - n.y : id.y) / (n - 1.0);
+    float h = _SkyWorld.z, sy = _SkySun.y;
+    float el = lerp(asin(SkyHorizon(h)), hit ? -0.5 * SKY_PI : 0.5 * SKY_PI, uv.y * uv.y);
+    float mu = sin(el);
+    float angle = mu * sy + cos(el) * sqrt(max(0.0, 1.0 - sy * sy)) * cos(SKY_PI * uv.x);
+    float pr = SkyPhaseR(angle);
+    float L = hit ? GroundDist(h, mu) : SkyExitDist(h, mu);
+    // A ray that first goes down gets a share of the steps before its lowest point, close together there. At 2 m and up: none, as the prototype.
+    float low = hit ? 0.0 : clamp(-(SKY_R + h) * mu, 0.0, L), share = low > 0.0 ? sqrt(low) / (sqrt(low) + sqrt(max(L - low, 1e-6))) : 0.0;
+    int steps = VIEW_STEPS + (int)(64.0 * share + 0.5);
+    float3 depth = 0.0, sum = 0.0, mie = 0.0;
+    float t0 = 0.0;
+    for (int i = 0; i < steps; i++)
+    {
+        float b = (i + 1) / (float)steps, t1;
+        if (hit) t1 = L * (2.0 * b - b * b);
+        else if (b < share) { float k = 1.0 - b / share; t1 = low * (1.0 - k * k); }
+        else { float k = (b - share) / (1.0 - share); t1 = low + (L - low) * k * k; }
+        float t = 0.5 * (t0 + t1), z = SkyAltitudeAlong(h, mu, t);
+        float3 seg = SkyDensity(z) * (t1 - t0);
+        float sun = ((SKY_R + h) * sy + t * angle) / (SKY_R + z);
+        float3 T = SkyTransmission(depth + 0.5 * seg), direct = SunAt(z, sun);
+        mie += T * direct * seg.y * SKY_BETA_M;
+        sum += T * (direct * seg.x * SKY_BETA_R * pr + (seg.x * SKY_BETA_R + seg.y * SKY_BETA_M) * SkyIndirect(z, sun));
+        depth += seg;
+        t0 = t1;
+    }
+    if (hit)
+    {
+        float sun = ((SKY_R + h) * sy + L * angle) / SKY_R;
+        sum += SkyTransmission(depth) * _SkyAirB.xyz * (SunAt(0.0, sun) * max(sun, 0.0) / SKY_PI + SkyIndirect(0.0, sun));
+    }
+    _SkyOut[id.xy] = float4(sum, 1.0);
+    _SkyOut[id.xy + uint2(n.x, 0)] = float4(mie, 1.0);
+}

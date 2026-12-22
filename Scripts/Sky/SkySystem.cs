@@ -1,0 +1,347 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
+
+// The sky of a scene (docs/superpowers/specs/2026-12-22-sky-and-weather-design.md): time and place, sun and moon, the eye's exposure, the parts of the
+// sky in order, every global of SkyShared.hlsl, and the light on the scene (directional light, ambient, fog colour, reflections, skybox).
+// Works in Play only: it writes to the scene's light and RenderSettings, and puts them back when it is disabled.
+[DefaultExecutionOrder(200)]   // after the scripts that move the camera
+[DisallowMultipleComponent]
+public class SkySystem : MonoBehaviour
+{
+    public SkySettings settings;
+    [Tooltip("The sky is made for this camera's place. Empty: the main camera.")]
+    public Transform viewer;
+    [Tooltip("The scene's sun, by night its moon. Empty: the scene's sun source, else its brightest directional light.")]
+    public Light sunLight;
+    [Tooltip("World height of the sea, m.")]
+    public float seaLevel;
+    [Tooltip("Speed of the sky's own clock (a WindSystem's clock is used where there is one).")]
+    [Min(0f)] public float timeScale = 1f;
+
+    [Header("Fixed by hand (labs)")]
+    public bool overrideHour;
+    [Range(0f, 24f)] public float hour = 12f;
+    public bool overrideDay;
+    [Tooltip("1 = 1 January.")]
+    [Range(1f, 366f)] public float day = 172f;
+    public bool overrideLatitude;
+    [Range(-90f, 90f)] public float latitude = 59.9139f;
+
+    public static SkySystem Active { get; private set; }
+
+    public SkyFrame Frame => _frame;
+    public bool Running { get; private set; }                  // there is a sky this frame
+    public IReadOnlyList<ISkyModule> Modules => _modules;
+    public double OwnClock { get; set; }                       // seconds, without a WindSystem
+    public Vector3 SunIrradiance { get; private set; }         // the sun's light at the camera's height / pi, linear, before exposure
+    public Vector3 MoonIrradiance { get; private set; }
+
+    static readonly int kSun = Shader.PropertyToID("_SkySun"), kMoon = Shader.PropertyToID("_SkyMoon"), kWorld = Shader.PropertyToID("_SkyWorld"), kExposure = Shader.PropertyToID("_SkyExposure"),
+        kTime = Shader.PropertyToID("_SkyTime"), kPlace = Shader.PropertyToID("_SkyPlace"), kAirA = Shader.PropertyToID("_SkyAirA"), kAirB = Shader.PropertyToID("_SkyAirB"),
+        kLut = Shader.PropertyToID("_SkyLutSize"), kView = Shader.PropertyToID("_SkyViewSize"), kStars = Shader.PropertyToID("_SkyStars");
+    // the order they run in, whatever the order they come in
+    static readonly string[] kOrder = { "SkyAtmosphere", "SkyClouds", "SkyAurora", "SkyWeather", "SkyAir" };
+    const float kLightTopKm = 4f;   // the light falls on the ground: from higher up it does not get any whiter
+    const float kCameraJump = 200f;   // m in one frame
+
+    readonly List<ISkyModule> _modules = new List<ISkyModule>();
+    readonly List<int> _ranks = new List<int>();
+    SkyFrame _frame;
+    CommandBuffer _cmd;
+    bool _first = true;
+    float _eye, _lastExposure;
+    double _seconds;
+    SkyAirTable _air, _nextAir;
+    Vector4 _airA, _airB, _nextA, _nextB;
+    readonly Vector3[] _sh = new Vector3[9];
+    readonly Vector3[][] _rings = { new Vector3[9], new Vector3[9], new Vector3[9], new Vector3[9], new Vector3[9], new Vector3[9] };   // SkyAirTable.Rings
+    Vector3 _shSun, _shMoon; float _shKm; bool _shValid; int _shLeft, _shRing;
+    Material _skybox;
+
+    // ---- parts --------------------------------------------------------------------------------------------------------
+
+    // The system owns it from now on: ticked, recorded and disposed here.
+    public void Register(ISkyModule m)
+    {
+        if (m == null || _modules.Contains(m)) return;
+        int rank = Array.IndexOf(kOrder, m.GetType().Name), i = _modules.Count;
+        if (rank < 0) rank = kOrder.Length;
+        while (i > 0 && _ranks[i - 1] > rank) i--;
+        _modules.Insert(i, m); _ranks.Insert(i, rank);
+    }
+
+    public T Get<T>() where T : class, ISkyModule
+    {
+        foreach (var m in _modules) if (m is T t) return t;
+        return null;
+    }
+
+    // The parts written in parallel are added here at integration.
+    void BuildModules()
+    {
+        var a = settings.atmosphere;
+        if (a.compute != null && SystemInfo.supportsComputeShaders) Register(new SkyAtmosphere(a.compute));
+    }
+
+    // For the one renderer feature, per camera.
+    public void RecordAll(RenderGraph graph, ContextContainer frameData)
+    {
+        if (!Running) return;
+        foreach (var m in _modules) m.Record(graph, frameData, _frame);
+    }
+
+    // ---- life ---------------------------------------------------------------------------------------------------------
+
+    void OnEnable()
+    {
+        if (Active != null && Active != this) { Debug.LogWarning("There is already a SkySystem; this one stays off.", this); enabled = false; return; }
+        Active = this;
+        _cmd = new CommandBuffer { name = "Sky" };
+        _first = true;
+    }
+
+    void OnDisable()
+    {
+        if (Active != this) return;
+        Active = null;
+        Stop();
+        for (int i = _modules.Count - 1; i >= 0; i--) _modules[i].Dispose();
+        _modules.Clear(); _ranks.Clear();
+        _cmd?.Release(); _cmd = null;
+        CoreUtils.Destroy(_skybox); _skybox = null;
+        _air = _nextAir = null; _shValid = false;
+    }
+
+    void LateUpdate()
+    {
+        if (settings == null || !settings.atmosphere.enabled) { Stop(); return; }
+        if (Get<SkyAtmosphere>() == null) BuildModules();
+        if (Get<SkyAtmosphere>() == null) { Stop(); return; }   // no compute shader
+        if (!Running) { Running = true; _first = true; Save(); }
+
+        PrepareAir();
+        BuildFrame();
+        SetGlobals();
+        _cmd.Clear();
+        foreach (var m in _modules) m.Tick(_frame, _cmd);
+        Graphics.ExecuteCommandBuffer(_cmd);
+        LightScene();
+        _first = false;
+    }
+
+    void Stop()
+    {
+        if (!Running) return;
+        Running = false;
+        Restore();
+        // shaders see a table size of 0: there is no sky
+        foreach (int id in new[] { kSun, kMoon, kWorld, kExposure, kTime, kPlace, kAirA, kAirB, kLut, kView, kStars }) Shader.SetGlobalVector(id, Vector4.zero);
+    }
+
+    // ---- frame --------------------------------------------------------------------------------------------------------
+
+    void BuildFrame()
+    {
+        var a = settings.atmosphere;
+        SkyFrame last = _frame, f = default;
+        f.settings = settings;
+        f.dt = Time.deltaTime;
+        _seconds = (_seconds + f.dt) % 3600.0;
+
+        Camera main = viewer == null ? Camera.main : null;
+        f.camera = viewer != null ? viewer.position : main != null ? main.transform.position : transform.position;
+        f.seaLevel = seaLevel;
+        f.cameraKm = Mathf.Clamp((f.camera.y - seaLevel) * 0.001f, 0.002f, SkyAirTable.Top);
+
+        // time and place: the wind's when there is one
+        var wind = WindSystem.Active;
+        double daySeconds = Math.Max(0.1, a.dayMinutes) * 60.0, yearDays = a.yearDays;
+        f.latitude = a.latitude;
+        if (wind != null && wind.settings != null)
+        {
+            var p = wind.Model != null ? wind.Model.p : wind.settings.wind;
+            daySeconds = p.DaySeconds; yearDays = p.yearDays;
+            f.clock = wind.Clock;
+            if (wind.Model != null) f.latitude = 90f * wind.Model.frame.Latitude(wind.OriginZ + f.camera.z);
+        }
+        else
+        {
+            if (OwnClock == 0.0) OwnClock = a.startHour / 24.0 * daySeconds;
+            f.clock = OwnClock += f.dt * (double)timeScale;
+        }
+        if (overrideLatitude) f.latitude = latitude;
+        f.worldDt = _first ? 0f : (float)(f.clock - last.clock);
+
+        var m = SkyCelestial.FromClock(f.clock, daySeconds, yearDays, f.latitude, a.longitude, a.utcOffset);
+        double local = overrideHour ? hour : SkyCelestial.HourOf(f.clock, daySeconds);
+        if (overrideDay) m = SkyCelestial.At(day, local, f.latitude, a.longitude, a.utcOffset);
+        else m.utcHour = local - a.utcOffset;
+        f.hour = (float)local;
+        f.dayOfYear = (float)SkyCelestial.DayOfYear(m);
+        f.toSun = SkyCelestial.ToSun(m); f.toMoon = SkyCelestial.ToMoon(m);
+        f.moonLit = SkyCelestial.MoonLit(f.toSun, f.toMoon);
+        f.jumped = _first || SkyCelestial.ClockJumped(f.worldDt, daySeconds) || (f.camera - last.camera).sqrMagnitude > kCameraJump * kCameraJump
+            || Vector3.Dot(f.toSun, last.toSun) < 0.998f;   // 3.6 degrees
+
+        float meter = SkyCelestial.Meter(f.toSun.y, a.gain);
+        _eye = f.jumped ? meter : SkyCelestial.Adapt(_eye, meter, f.dt, a.adaptSpeed);
+        f.exposure = _eye * SkyAirTable.NoonScale(a);
+        _lastExposure = f.jumped ? f.exposure : last.exposure;
+        _frame = f;
+        _place = new Vector4(f.latitude * Mathf.Deg2Rad, (float)SkyCelestial.Sidereal(m), a.longitude * Mathf.Deg2Rad, 0f);
+    }
+    Vector4 _place;
+
+    void SetGlobals()
+    {
+        var a = settings.atmosphere; ref SkyFrame f = ref _frame;
+        // the sun still lights the highest air and clouds (20 km) when it has set for the ground
+        bool lit = f.toSun.y > SkyAirTable.Horizon(20f) - SkyAirTable.SunRadius;
+        Shader.SetGlobalVector(kSun, new Vector4(f.toSun.x, f.toSun.y, f.toSun.z, lit ? 1f : 0f));
+        Shader.SetGlobalVector(kMoon, new Vector4(f.toMoon.x, f.toMoon.y, f.toMoon.z, f.moonLit));
+        Shader.SetGlobalVector(kWorld, new Vector4(f.camera.x * 0.001f, f.camera.z * 0.001f, f.cameraKm, f.seaLevel));
+        Shader.SetGlobalVector(kExposure, new Vector4(f.exposure, _lastExposure, _eye, 0f));
+        Shader.SetGlobalVector(kTime, new Vector4((float)_seconds, f.dt, f.hour, f.dayOfYear));
+        Shader.SetGlobalVector(kPlace, _place);
+        Shader.SetGlobalVector(kAirA, SkyAtmosphere.AirA(a)); Shader.SetGlobalVector(kAirB, SkyAtmosphere.AirB(a));
+        Shader.SetGlobalVector(kLut, SkyAtmosphere.LutSize); Shader.SetGlobalVector(kView, SkyAtmosphere.ViewSize);
+        Shader.SetGlobalVector(kStars, new Vector4(a.starBrightness, a.starDensity, a.starTwinkle, a.meteorRate));
+    }
+
+    // ---- light on the scene -------------------------------------------------------------------------------------------
+
+    // The CPU's copy of the air follows an edit within a few frames.
+    void PrepareAir()
+    {
+        Vector4 a = SkyAtmosphere.AirA(settings.atmosphere), b = SkyAtmosphere.AirB(settings.atmosphere);
+        if (_air == null) { _air = new SkyAirTable(a, b).Finish(); _airA = a; _airB = b; _shValid = false; return; }
+        if (_nextAir == null && (a != _airA || b != _airB)) { _nextAir = new SkyAirTable(a, b); _nextA = a; _nextB = b; }
+        if (_nextAir == null) return;
+        _nextAir.Step(2);
+        if (_nextAir.Ready) { _air = _nextAir; _airA = _nextA; _airB = _nextB; _nextAir = null; _shValid = false; }
+    }
+
+    void LightScene()
+    {
+        var a = settings.atmosphere; ref SkyFrame f = ref _frame;
+        float km = Mathf.Min(f.cameraKm, kLightTopKm), dip = SkyAirTable.Horizon(km) - SkyAirTable.Horizon(0.002f);
+        Vector3 sunDir = f.toSun; sunDir.y = SkyCelestial.Apparent(sunDir.y, dip); sunDir.Normalize();
+        SunIrradiance = _air.SunT(km, sunDir.y) * (SkyAirTable.Power / Mathf.PI);
+        MoonIrradiance = a.moonlight * (f.moonLit * SkyCelestial.Smooth(-0.02f, 0.075f, f.toMoon.y));
+
+        if (a.driveLight && _light != null)
+        {
+            bool sun = SkyCelestial.PickLight(SunIrradiance, MoonIrradiance, f.toSun.y - dip, out Vector3 l);
+            l *= f.exposure;
+            float peak = Mathf.Max(l.x, Mathf.Max(l.y, l.z));
+            _light.useColorTemperature = false;
+            _light.color = peak > 0f ? new Color(l.x / peak, l.y / peak, l.z / peak).gamma : Color.black;
+            _light.intensity = peak;
+            _light.transform.rotation = Quaternion.LookRotation(sun ? -sunDir : -f.toMoon, SkyCelestial.Pole(f.latitude));
+        }
+
+        if (a.driveAmbient)
+        {
+            // a ring of directions a frame while the sun or the moon moves, all of them after a jump
+            if (!_shValid || f.jumped) { for (int i = 0; i < SkyAirTable.Rings; i++) _air.Ambient(i, km, f.toSun, f.toMoon, f.moonLit, _rings[i]); _shLeft = 0; }
+            else if (SkyAtmosphere.ViewStale(_shSun.y, _shKm, f.toSun.y, km) || (f.toSun - _shSun).sqrMagnitude > 1e-6f || (f.toMoon - _shMoon).sqrMagnitude > 1e-6f) _shLeft = SkyAirTable.Rings;
+            if (!_shValid || f.jumped || _shLeft > 0) { _shSun = f.toSun; _shMoon = f.toMoon; _shKm = km; _shValid = true; }
+            if (_shLeft > 0) { _shLeft--; _shRing = (_shRing + 1) % SkyAirTable.Rings; _air.Ambient(_shRing, km, f.toSun, f.toMoon, f.moonLit, _rings[_shRing]); }
+            Array.Clear(_sh, 0, 9);
+            foreach (var ring in _rings) for (int i = 0; i < 9; i++) _sh[i] += ring[i];
+            var probe = new SphericalHarmonicsL2();
+            SkyAirTable.Write(_sh, f.exposure * a.ambientStrength, ref probe);
+            RenderSettings.ambientMode = AmbientMode.Custom;
+            RenderSettings.ambientProbe = probe;
+        }
+
+        if (a.driveFogColor && RenderSettings.fog)
+        {
+            Vector3 c = _air.HorizonColor(km, f.toSun.y) * f.exposure;
+            RenderSettings.fogColor = new Color(c.x, c.y, c.z).gamma;
+        }
+
+        if (_skybox == null && a.background != null) _skybox = new Material(a.background) { hideFlags = HideFlags.HideAndDontSave };
+        if (_skybox != null) RenderSettings.skybox = _skybox;
+        if (a.driveReflections && _skybox != null) Reflect();
+    }
+
+    // A cubemap of the sky for everything that has no reflection probe of its own.
+    ReflectionProbe _probe; int _probeJob = -1; Vector3 _probeOf = new Vector3(float.NaN, 0f, 0f);
+    void Reflect()
+    {
+        if (_probe == null)
+        {
+            var go = new GameObject("SkyReflection") { hideFlags = HideFlags.HideAndDontSave };
+            _probe = go.AddComponent<ReflectionProbe>();
+            _probe.mode = ReflectionProbeMode.Realtime; _probe.refreshMode = ReflectionProbeRefreshMode.ViaScripting; _probe.timeSlicingMode = ReflectionProbeTimeSlicingMode.IndividualFaces;
+            _probe.clearFlags = ReflectionProbeClearFlags.Skybox; _probe.cullingMask = 0; _probe.resolution = 64; _probe.hdr = true;
+            _probe.size = Vector3.one * 0.01f; _probe.importance = 0; _probe.nearClipPlane = 0.1f; _probe.farClipPlane = 1f;
+            _probeOf.x = float.NaN; _probeJob = -1;
+        }
+        if (_probeJob >= 0)
+        {
+            if (!_probe.IsFinishedRendering(_probeJob)) return;
+            _probeJob = -1;
+            RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
+            RenderSettings.customReflectionTexture = _probe.texture;
+        }
+        var now = new Vector3(_frame.toSun.y, _frame.toMoon.y, Mathf.Log(Mathf.Max(1e-6f, _frame.exposure)));
+        if (Mathf.Abs(now.x - _probeOf.x) < 0.01f && Mathf.Abs(now.y - _probeOf.y) < 0.05f && Mathf.Abs(now.z - _probeOf.z) < 0.08f) return;
+        _probe.transform.position = _frame.camera;
+        _probeJob = _probe.RenderProbe();
+        _probeOf = now;
+    }
+
+    // ---- what the scene had -------------------------------------------------------------------------------------------
+
+    Light _light;
+    Color _lightColor; float _lightIntensity; bool _lightKelvin; Quaternion _lightAt;
+    UnityEngine.SceneManagement.Scene _scene;
+    Material _hadSkybox; AmbientMode _hadAmbient; SphericalHarmonicsL2 _hadProbe; Color _hadFog; DefaultReflectionMode _hadReflection; Texture _hadCube;
+
+    void Save()
+    {
+        _scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+        _hadSkybox = RenderSettings.skybox; _hadAmbient = RenderSettings.ambientMode; _hadProbe = RenderSettings.ambientProbe; _hadFog = RenderSettings.fogColor;
+        _hadReflection = RenderSettings.defaultReflectionMode; _hadCube = RenderSettings.customReflectionTexture;
+        _light = sunLight != null ? sunLight : RenderSettings.sun;
+        if (_light == null)
+            foreach (var l in FindObjectsByType<Light>(FindObjectsSortMode.None))
+                if (l.type == LightType.Directional && l.isActiveAndEnabled && (_light == null || l.intensity > _light.intensity)) _light = l;
+        if (_light == null) return;
+        _lightColor = _light.color; _lightIntensity = _light.intensity; _lightKelvin = _light.useColorTemperature; _lightAt = _light.transform.rotation;
+    }
+
+    void Restore()
+    {
+        if (_light != null)
+        {
+            _light.color = _lightColor; _light.intensity = _lightIntensity; _light.useColorTemperature = _lightKelvin; _light.transform.rotation = _lightAt;
+        }
+        _light = null;
+        // RenderSettings are the active scene's: another scene keeps its own
+        if (_scene == UnityEngine.SceneManagement.SceneManager.GetActiveScene())
+        {
+            RenderSettings.skybox = _hadSkybox; RenderSettings.ambientMode = _hadAmbient; RenderSettings.ambientProbe = _hadProbe; RenderSettings.fogColor = _hadFog;
+            RenderSettings.defaultReflectionMode = _hadReflection; RenderSettings.customReflectionTexture = _hadCube;
+        }
+        if (_probe != null) CoreUtils.Destroy(_probe.gameObject);
+        _probe = null; _probeJob = -1;
+    }
+
+#if UNITY_EDITOR
+    // A new sky asset finds its shaders by itself.
+    void OnValidate()
+    {
+        if (settings == null || settings.atmosphere.compute != null && settings.atmosphere.background != null) return;
+        var a = settings.atmosphere; const string dir = "Assets/TerrainGen/Shaders/Sky/";
+        if (a.compute == null) a.compute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(dir + "SkyAtmosphere.compute");
+        if (a.background == null) a.background = UnityEditor.AssetDatabase.LoadAssetAtPath<Shader>(dir + "SkyBackground.shader");
+        UnityEditor.EditorUtility.SetDirty(settings);
+    }
+#endif
+}

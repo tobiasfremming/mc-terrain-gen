@@ -1,0 +1,384 @@
+// The aurora (Scripts/Sky/SkyAurora.cs; ported from docs/SkyWeather/Reference/ShadertoyV9_9/Image.glsl, magneticFrame .. aurora).
+// CSTrace marches the emitting shell between 92 and 350 km along magnetic field lines for one pixel in every 2x2 block of a half
+// resolution picture; CSResolve puts them in and carries the other three over from last frame by the camera's turn (at 100 km and
+// more its movement does not show). With _AurStep 1 CSTrace alone gives the whole picture: the reference path.
+// Radiance before exposure. Lengths in km, angles in radians, magnetic latitudes in degrees.
+#pragma kernel CSTrace
+#pragma kernel CSResolve
+#include "SkyShared.hlsl"
+
+float4 _AurOut;          // xy size of the traced picture, zw size of the picture it is part of
+float4 _AurStep;         // x pixels between traced pixels (2 shipped, 1 reference), yz the traced one inside the block
+float4 _AurRayX, _AurRayY, _AurRayZ;   // direction = X.xyz * ndc.x + Y.xyz * ndc.y + Z.xyz; X.w: 0.66 x angle of a pixel
+float4 _AurAxis;         // xyz magnetic axis, w camera altitude (km)
+float4 _AurFrameX;       // xyz, w kp
+float4 _AurFrameY;       // xyz, w storm
+float4 _AurSun;          // xy to the sun in the magnetic plane, z the aurora's clock (s), w brightness of everything
+float4 _AurObserver;     // x longitude, y latitude (deg) of the foot of the camera's own field line, z radius of its parallel (km)
+float4 _AurShape;        // turbulence, pulsation, softness, patchiness
+float4 _AurFade;         // x range (km, 0 = none), y fade depth, z fade period (s), w gain of the diffuse light
+int _AurForm;            // 0 automatic, 1 quiet arcs, 2 curtains, 3 diffuse, 4 substorm, 5 spiral folds, 6 overhead corona
+int _AurSteps, _AurLayers;
+
+Texture2D<float4> _AurTraced, _AurHistory;
+RWTexture2D<float4> _AurResult;
+float4x4 _AurPrevViewProj;   // world direction -> last frame's clip space
+float _AurHistoryValid;
+
+#define KP _AurFrameX.w
+#define STORM _AurFrameY.w
+#define CLOCK _AurSun.z
+#define TURBULENCE _AurShape.x
+#define PULSATION _AurShape.y
+#define SOFTNESS _AurShape.z
+#define PATCHINESS _AurShape.w
+
+float Sq(float x) { return x * x; }
+float Turn(float a, float b) { float d = b - a; return atan2(sin(d), cos(d)); }   // shortest way from a to b
+
+// Mean of exp(-|distance| / width) over a segment: a thin sheet is never stepped over.
+float SheetMass(float a, float b, float width)
+{
+    a /= width; b /= width;
+    float span = abs(b - a);
+    if (span < 0.01) return exp(-abs(0.5 * (a + b)));
+    float ea = exp(-abs(a)), eb = exp(-abs(b));
+    return (a * b < 0.0 ? 2.0 - ea - eb : abs(ea - eb)) / span;
+}
+// Where on the segment that light sits, 0..1.
+float SheetCenter(float a, float b, float width)
+{
+    float span = abs(b - a);
+    if (span < 0.01 * width) return 0.5;
+    float z = span / width;
+    if (a * b < 0.0)
+    {
+        float root = saturate(-a / (b - a));
+        float l = z * root, r = z * (1.0 - root);
+        float el = exp(-l), er = exp(-r);
+        float mL = 1.0 - (1.0 + l) * el, mR = 1.0 - (1.0 + r) * er;
+        return saturate(root + (mR - mL) / (z * max(2.0 - el - er, 0.0001)));
+    }
+    float t = z < 0.1 ? 0.5 - z / 12.0 : 1.0 / z - 1.0 / (exp(min(z, 50.0)) - 1.0);
+    return abs(a) < abs(b) ? t : 1.0 - t;
+}
+
+struct AurPoint { float h, latitude, longitude, oval, night; };
+
+AurPoint MagneticPoint(float3 d, float t)
+{
+    float3 p = float3(0.0, SKY_R + _AurAxis.w, 0.0) + d * t;
+    float r = length(p);
+    float3 n = p / r;
+    float dip = dot(n, _AurAxis.xyz);
+    float2 q = float2(dot(n, _AurFrameX.xyz), dot(n, _AurFrameY.xyz));
+    float2 meridian = q / max(length(q), 0.00001);
+    AurPoint o;
+    o.h = r - SKY_R;
+    o.longitude = atan2(q.y, q.x + 1e-9);
+    // Dipole field line r = L cos(latitude)^2, followed down to 110 km: everything on one line shares longitude and foot.
+    o.latitude = degrees(acos(sqrt(saturate((SKY_R + 110.0) / r * (1.0 - dip * dip)))));
+    o.night = 0.5 - 0.5 * dot(meridian, _AurSun.xy);
+    float center = 70.0 - 1.25 * KP - 1.6 * STORM + 2.1 * (1.0 - o.night);
+    o.oval = (o.latitude - center) * 111.0;   // signed distance from the oval
+    return o;
+}
+
+// Noise along a magnetic parallel, periodic: no seam.
+float AurNoise(float theta, float freq, float phase, float seed)
+{
+    float k = theta / (2.0 * SKY_PI) * freq + phase;
+    float a = floor(k), f = frac(k);
+    return lerp(SkyHash21(float2(SkyMod(a, freq), seed)), SkyHash21(float2(SkyMod(a + 1.0, freq), seed)), f * f * (3.0 - 2.0 * f));
+}
+
+float AurArc(float theta, float layer)
+{
+    float z = CLOCK;
+    float folds = sin(21.0 * theta + layer * 1.5 + 0.052 * z + 1.8);
+    float roll = sin(58.0 * theta + 1.25 * folds + layer - 0.077 * z);
+    float fine = sin(107.0 * theta + 1.7 * roll + 0.12 * z);
+    float activity = 0.55 + 0.45 * min(1.0, KP / 3.0 + STORM);
+    float branches = layer < 1.5 ? 0.0 : 36.0 * sin(9.0 * theta - 0.022 * z);
+    float shape = 54.0 * folds + TURBULENCE * (15.0 * roll + 5.0 * fine + branches);
+    if (_AurForm == 1) shape *= 0.35;
+    if (_AurForm == 0) shape *= lerp(0.65, 1.0, smoothstep(0.2, 3.0, KP));
+    float drift = 9.0 * sin(0.17 * z + 9.0 * theta) + 6.0 * sin(0.31 * z - 13.0 * theta + layer);
+    float result = layer * 65.0 + activity * shape + drift;
+    [branch] if (_AurForm == 4 && layer > 0.0)
+    {
+        float branchFactor = smoothstep(0.12, 0.8, AurNoise(theta, 18.0, z * 0.018, 70.0 + layer));
+        float parentFold = sin(21.0 * theta + 0.052 * z + 1.8);
+        float parentRoll = sin(58.0 * theta + 1.25 * parentFold - 0.077 * z);
+        float parentFine = sin(107.0 * theta + 1.7 * parentRoll + 0.12 * z);
+        float parent = activity * (54.0 * parentFold + TURBULENCE * (15.0 * parentRoll + 5.0 * parentFine)) + drift;
+        result = lerp(parent, result, branchFactor);
+    }
+    return result;
+}
+
+// ---- the overhead corona: round the foot of the camera's own field line ----
+float2 CoronaCoordinates(AurPoint p)
+{
+    return float2(Turn(_AurObserver.x, p.longitude) * _AurObserver.z, (p.latitude - _AurObserver.y) * 111.0);
+}
+float CoronaAngle(float2 xy) { return atan2(xy.y, xy.x + 1e-8); }
+float CoronaSheet(AurPoint p, float layer)
+{
+    float2 xy = CoronaCoordinates(p);
+    float z = CLOCK;
+    xy -= float2(11.0 * sin(0.041 * z + layer), 13.0 * cos(0.033 * z + 1.5 * layer)) * layer;
+    xy.x *= 0.86 + 0.07 * sin(layer + z * 0.04);
+    float a = CoronaAngle(xy);
+    float radius = (layer == 0.0 ? 12.0 : 27.0 + layer * 31.0) + (9.0 + layer * 2.0) * sin(2.0 * a + layer + 0.085 * z)
+        + (5.0 + layer) * sin(5.0 * a - 1.2 * layer - 0.13 * z) + 3.0 * sin(9.0 * a + layer + 0.17 * z);
+    return length(xy) - max(7.0, radius);
+}
+
+float AurOffset(AurPoint p, float layer)
+{
+    float displacement;
+    [branch] if (_AurForm == 6) displacement = p.oval - CoronaSheet(p, layer);
+    else
+    {
+        displacement = AurArc(p.longitude, layer);
+        [branch] if (_AurForm == 5)
+        {
+            // Twist the footprint in eight regions round the oval: a spiral without following particles.
+            float cell = frac((p.longitude - 1.132) / (2.0 * SKY_PI) * 8.0 + 0.5) - 0.5;
+            float x = cell * (2.0 * SKY_PI / 8.0) * (SKY_R + 110.0) * cos(radians(p.latitude));
+            float y = p.oval - displacement;
+            float a = (3.7 + 0.5 * sin(CLOCK * 0.07)) * min(TURBULENCE, 1.5) * exp(-(x * x + y * y) / (142.0 * 142.0));
+            displacement = p.oval - (x * sin(a) + y * cos(a));
+        }
+    }
+    return displacement;
+}
+
+float AurLayerWeight(float theta, int layer)
+{
+    float l = (float)layer, w = 1.0;
+    [branch] if (_AurForm == 6)
+    {
+        float sector = 0.5 + 0.5 * sin(theta + 1.9 * l + 0.035 * CLOCK);
+        float breaks = AurNoise(theta, 8.0, CLOCK * 0.06, 80.0 + l);
+        w = (0.015 + 0.985 * smoothstep(0.28, 0.77, 0.59 * sector + 0.41 * breaks)) * (layer == 0 ? 0.62 : layer == 1 ? 0.8 : 0.66);
+    }
+    else if (layer > 0)
+    {
+        float branches = AurNoise(theta, 21.0, CLOCK * 0.018, 17.0 + l);
+        if (_AurForm == 4) branches *= smoothstep(0.12, 0.8, AurNoise(theta, 18.0, CLOCK * 0.018, 70.0 + l));
+        if (layer == 1)
+            w = (_AurForm == 1 ? 0.12 : _AurForm == 0 ? lerp(0.30, 0.65, smoothstep(0.3, 3.0, KP)) : 0.72) * smoothstep(0.12, 0.60, branches);
+        else
+            w = (0.12 + 0.58 * STORM) * smoothstep(0.42, 0.76, branches) * (_AurForm == 1 ? 0.15 : 1.0);
+    }
+    return w;
+}
+
+// Brightness along the sheet: parallel rays tied to the field lines, travelling light, pulsation. Finer than filterKm goes to its mean.
+float AurFlux(float theta, float layer, float filterKm)
+{
+    float z = CLOCK, phase = z * 0.012, seed = 22.0 + layer * 11.0;
+    bool corona = _AurForm == 6;
+    float formScale = corona ? 0.025 : 1.0;
+    float broad = 0.18 + 0.82 * AurNoise(theta, max(8.0, floor(320.0 * formScale)), phase, seed);
+    float coarseRay = Sq(AurNoise(theta, max(12.0, floor(900.0 * formScale)), -z * 0.08, seed + 8.0));
+    float folds = pow(max(AurNoise(theta, max(20.0, floor(2500.0 * formScale)), -z * 0.10, seed + 2.0), 0.0), 1.8);
+    folds = lerp(folds, 0.36, smoothstep(2.0, 8.0, filterKm));
+    coarseRay = lerp(coarseRay, 0.33, smoothstep(6.0, 19.0, filterKm));
+    float fold = lerp(0.16 + 0.70 * folds + 0.65 * coarseRay, 0.45 + 0.45 * coarseRay, SOFTNESS * 0.66);
+    float rays = pow(max(AurNoise(theta, max(48.0, floor(9600.0 * formScale)), z * 0.38, seed + 3.0), 0.0), 2.5);
+    float fine = AurNoise(theta, max(90.0, floor(24000.0 * formScale)), -z * 0.47, seed + 4.0);
+    fine = fine * fine * fine;
+    rays = lerp(rays, 0.286, smoothstep(0.8, 4.5, filterKm));
+    fine = lerp(fine, 0.25, smoothstep(0.32, 1.9, filterKm));
+    float travel = 0.42 + 0.94 * Sq(0.5 + 0.5 * sin((corona ? 6.0 : 39.0) * theta - z * 0.87 + layer));
+    float pulse = 0.5 + 0.5 * sin(z * 1.48 + 12.0 * AurNoise(theta, corona ? 9.0 : 45.0, phase, seed + 5.0));
+    float flick = 0.5 + 0.5 * sin(z * 5.6 + 21.0 * AurNoise(theta, corona ? 34.0 : 289.0, 0.0, seed + 6.0));
+    float dynamics = lerp(1.0, (0.48 + 0.64 * pulse + 0.10 * flick) * travel, PULSATION);
+    return broad * fold * (0.30 + lerp(1.6, 0.85, SOFTNESS) * rays + lerp(0.70, 0.26, SOFTNESS) * fine) * dynamics;
+}
+
+// Green and red oxygen, nitrogen at the lower edge: colours by height.
+float3 AurSpectrum(float h, float theta)
+{
+    float energy = smoothstep(0.0, 9.0, KP) + 0.4 * STORM;
+    float base = 103.0 - 6.0 * energy + 8.0 * AurNoise(theta, 79.0, CLOCK * 0.018, 31.0);
+    float green = smoothstep(base - 2.0 * SOFTNESS, base + 6.0 + 8.0 * SOFTNESS, h)
+        * exp(-max(0.0, h - base - 6.0) / (35.0 + 18.0 * AurNoise(theta, 27.0, 0.0, 16.0)));
+    float red = (0.14 + 0.21 * energy) * smoothstep(164.0, 223.0, h) * (1.0 - smoothstep(278.0, 346.0, h));
+    float blue = (0.075 + 0.16 * energy) * exp(-Sq((h - base - 1.0) / (4.0 + 1.5 * energy)));
+    return float3(0.055, 1.0, 0.33) * green + float3(1.0, 0.025, 0.065) * red + float3(0.68, 0.07, 1.0) * blue;
+}
+
+float AurMask(float theta, float h, float layer)
+{
+    float freq = _AurForm == 6 ? 11.0 : 116.0;
+    float broad = AurNoise(theta, freq, CLOCK * 0.085 + (h - 105.0) * 0.009, 121.0 + layer);
+    float broken = AurNoise(theta, freq * 2.0, -CLOCK * 0.105 + (h - 105.0) * 0.022, 143.0 + layer);
+    float visible = smoothstep(0.19, 0.74, 0.66 * broad + 0.34 * broken);
+    return lerp(1.0, 0.055 + 0.945 * visible, PATCHINESS);
+}
+
+float AurDistanceFade(float km)
+{
+    if (_AurFade.x <= 0.0) return 1.0;
+    float z = max(0.0, km / max(1.0, _AurFade.x) - 0.18);
+    return 0.035 + 0.965 * exp(-1.65 * z * z);
+}
+
+// Neighbouring regions light up at different times, so the aurora never switches on or off as one.
+float AurRibbonFade(float theta, float layer)
+{
+    if (_AurFade.y <= 0.0) return 1.0;
+    float freq = _AurForm == 6 ? 7.0 : 138.0;
+    float phase = AurNoise(theta, freq, 0.0, 185.0 + layer * 17.0);
+    float travel = AurNoise(theta, max(3.0, floor(freq * 0.5)), -CLOCK * 0.035, 209.0 + layer * 13.0);
+    float cycle = CLOCK / max(0.1, _AurFade.z) + 1.25 * phase + 0.32 * travel + layer * 0.17;
+    float visible = smoothstep(0.13, 0.53, 0.5 + 0.5 * cos(2.0 * SKY_PI * cycle));
+    return lerp(1.0, 0.018 + 0.982 * visible, _AurFade.y);
+}
+
+float AurDiffuse(float oval, float theta, float h)
+{
+    float z = CLOCK;
+    float broad = AurNoise(theta, 93.0, z * 0.11 + h * 0.016, 72.0);
+    float patches = AurNoise(theta, 251.0, -z * 0.12 + h * 0.033, 81.0);
+    float coverage = 0.025 + 0.975 * smoothstep(0.30, 0.81, 0.67 * broad + 0.33 * patches);
+    float wobble = 42.0 * sin(theta * 23.0 + z * 0.09) + 22.0 * sin(theta * 61.0 - z * 0.21);
+    float puls = 0.36 + 0.64 * (0.5 + 0.5 * sin(z * 1.25 + 12.0 * AurNoise(theta, 17.0, 0.0, 23.0)));
+    float amount = _AurForm == 3 ? 0.65 : (0.026 + 0.06 * STORM) * (_AurForm == 1 ? 0.3 : 1.0);
+    return _AurFade.w * amount * coverage * lerp(1.0, puls, PULSATION) * exp(-Sq((oval + 45.0 + wobble) / 120.0)) * exp(-Sq((h - 132.0) / 25.0));
+}
+
+float AurWidth(int layer)
+{
+    return (1.75 + (float)layer * 0.65) * (1.0 + 0.20 * STORM) * (_AurForm == 1 ? 1.7 : 1.0) * (1.0 + 0.95 * SOFTNESS);
+}
+
+float3 Aurora(float3 d, float2 pixel)
+{
+    float height = _AurAxis.w;
+    if (d.y < SkyHorizon(height)) return 0.0;
+    float b = (SKY_R + height) * d.y;
+    // From above the lower edge (a camera over 92 km) the march starts at the eye.
+    float lo = height >= 92.0 ? 0.0 : sqrt(max(0.0, b * b + SkyShell(92.0) - SkyShell(height))) - b;
+    float hi = sqrt(max(0.0, b * b + SkyShell(350.0) - SkyShell(height))) - b;
+    if (hi <= lo) return 0.0;
+
+    float nominal = (hi - lo) / (float)_AurSteps;
+    float jitter = SkyHash21(floor(pixel) + float2(17.0, 83.0)) - 0.5;
+    float t0 = lo;
+    AurPoint p0 = MagneticPoint(d, t0);
+    float3 sum = 0.0;
+    float arcs0[3] = { 0.0, 0.0, 0.0 };
+    bool arcsCached = false;
+    int last = _AurSteps * 2 + 8;
+    [loop] for (int i = 0; i < last; i++)
+    {
+        if (t0 >= hi - 0.001) break;
+        // Long steps far from the oval, short ones at the sharp lower edge.
+        float ds = nominal * lerp(0.60, 1.23, smoothstep(108.0, 205.0, p0.h)) + clamp(max(0.0, abs(p0.oval) - 340.0) * 0.45, 0.0, 4.0 * nominal);
+        ds *= i == 0 ? 1.0 + jitter * 0.85 : 1.0 + 0.17 * jitter * sin((float)i * 2.399963);
+        float t1 = min(hi, t0 + ds);
+        AurPoint p1 = MagneticPoint(d, t1);
+        float segment = t1 - t0;
+        [branch] if (min(abs(p0.oval), abs(p1.oval)) < 400.0 || p0.oval * p1.oval < 0.0)
+        {
+            float turn = Turn(p0.longitude, p1.longitude);
+            [branch] if (_AurForm != 3)
+            {
+                float thetaStart = p0.longitude, thetaDelta = turn, ringRadius = 0.0;
+                [branch] if (_AurForm == 6)
+                {
+                    float2 c0 = CoronaCoordinates(p0), c1 = CoronaCoordinates(p1);
+                    thetaStart = CoronaAngle(c0);
+                    thetaDelta = Turn(thetaStart, CoronaAngle(c1));
+                    ringRadius = max(9.0, 0.5 * (length(c0) + length(c1)));
+                }
+                float pixelWidth = max(0.12, t1 * _AurRayX.w);
+                float arcs1[3] = { 0.0, 0.0, 0.0 };
+                [unroll] for (int j = 0; j < 3; j++)
+                {
+                    [branch] if (j < _AurLayers)
+                    {
+                        float layer = (float)j;
+                        float a = p0.oval - (arcsCached ? arcs0[j] : AurOffset(p0, layer));
+                        arcs1[j] = AurOffset(p1, layer);
+                        float c = p1.oval - arcs1[j];
+                        float physical = AurWidth(j), width = max(physical, pixelWidth);
+                        [branch] if (a * c <= 0.0 || min(abs(a), abs(c)) <= max(12.0 * width, 66.0))
+                        {
+                            float mass = SheetMass(a, c, width) * physical / width / (1.0 + 0.80 * SOFTNESS);
+                            float q = SheetCenter(a, c, width);
+                            float theta = thetaStart + thetaDelta * q, h = lerp(p0.h, p1.h, q);
+                            float radius = _AurForm == 6 ? ringRadius : max(750.0, (SKY_R + 110.0) * cos(radians(lerp(p0.latitude, p1.latitude, q))));
+                            // How much of the parallel one pixel covers: from its own width and from the angle the ray crosses the sheet at.
+                            float arcStep = abs(thetaDelta) * radius;
+                            float projected = arcStep * min(6.0, 2.0 * width / max(abs(c - a), 0.001));
+                            float slope = abs(c - a) / max(segment, 0.001);
+                            float pixelArc = pixelWidth * (1.0 + arcStep / max(segment, 0.001) / max(slope, 0.035));
+                            float footprint = max(pixelArc, max(0.65 * projected, 0.48 * arcStep));
+                            float flux = AurFlux(theta, layer, footprint);
+                            float glow = (0.018 + 0.026 * SOFTNESS) * SheetMass(a, c, 13.0 + 6.0 * SOFTNESS);
+                            float mask = AurMask(theta, h, layer);
+                            [branch] if (_AurForm == 6)
+                            {
+                                float top = 165.0 + 105.0 * AurNoise(theta, 7.0, CLOCK * 0.04, 60.0 + layer);
+                                mask *= 1.0 - smoothstep(top, top + 80.0, h);
+                            }
+                            // A fading ribbon leaves a faint veil, not its sharp self.
+                            float reveal = AurRibbonFade(theta, layer);
+                            float strength = (mass * flux * reveal + glow * sqrt(reveal)) * AurLayerWeight(theta, j) * mask * AurDistanceFade(lerp(t0, t1, q));
+                            sum += AurSpectrum(h, theta) * (strength * segment * (0.2 + 0.8 * lerp(p0.night, p1.night, q)));
+                        }
+                    }
+                }
+                arcs0 = arcs1;
+                arcsCached = true;
+            }
+            float theta = p0.longitude + 0.5 * turn;
+            float diffuse = AurDiffuse(0.5 * (p0.oval + p1.oval), theta, 0.5 * (p0.h + p1.h));
+            diffuse *= sqrt(AurDistanceFade(0.5 * (t0 + t1))) * lerp(0.55, 1.0, AurRibbonFade(theta, 2.0));
+            sum += float3(0.13, 0.51, 0.32) * (diffuse * segment * 0.13 * (_AurForm == 6 ? 0.5 : 1.0));
+        }
+        else arcsCached = false;
+        p0 = p1; t0 = t1;
+    }
+    return sum * _AurSun.w * SkyLightT(height, d.y);
+}
+
+float3 RayOf(float2 uv)
+{
+    float2 ndc = uv * 2.0 - 1.0;
+    return normalize(_AurRayX.xyz * ndc.x + _AurRayY.xyz * ndc.y + _AurRayZ.xyz);
+}
+
+[numthreads(8, 8, 1)]
+void CSTrace(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_AurOut.xy)) return;
+    float2 pixel = min(id.xy * _AurStep.x + _AurStep.yz, _AurOut.zw - 1.0) + 0.5;
+    _AurResult[id.xy] = float4(Aurora(RayOf(pixel / _AurOut.zw), pixel), 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void CSResolve(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_AurOut.zw)) return;
+    uint2 block = id.xy / 2;
+    float2 pixel = id.xy + 0.5;
+    float4 c;
+    if (all((id.xy & 1) == (uint2)_AurStep.yz)) c = _AurTraced.Load(int3(block, 0));
+    else
+    {
+        float4 clip = mul(_AurPrevViewProj, float4(RayOf(pixel / _AurOut.zw), 0.0));
+        float2 uv = clip.xy / max(clip.w, 1e-5) * 0.5 + 0.5;
+        if (_AurHistoryValid > 0.5 && clip.w > 1e-5 && all(uv >= 0.0) && all(uv <= 1.0))
+            c = _AurHistory.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
+        else   // new in the picture: between this frame's traced neighbours
+            c = _AurTraced.SampleLevel(sky_linear_clamp_sampler, ((pixel - _AurStep.yz - 0.5) * 0.5 + 0.5) / _AurOut.xy, 0.0);
+    }
+    _AurResult[id.xy] = float4(c.rgb, 1.0);
+}

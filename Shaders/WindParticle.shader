@@ -161,7 +161,7 @@ Shader "MarchingCubes/WindParticle"
                 pos += S * (corner.x * wid * 0.5);
                 o.normalWS = V;
                 float total = WindParticleLifetime(seed, WIND_PARTICLE_RIBBON);
-                float env = smoothstep(0.0, 0.4, total - p.life) * smoothstep(0.0, 0.9, p.life);
+                float env = smoothstep(0.0, 0.4, total - p.life) * smoothstep(0.0, WIND_RIBBON_FADE, p.life);
                 float fast = saturate((at.w - 1.0) / 3.0);                                       // only moving air shows
                 float near = smoothstep(1.5, 4.0, dist) * (1.0 - smoothstep(32.0, 44.0, dist));
                 o.uv.y = 1.0 - 2.0 * back;

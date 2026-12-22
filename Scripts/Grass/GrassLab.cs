@@ -52,7 +52,7 @@ public class GrassLab : MonoBehaviour
     public Color grassTip = new Color(0.58f, 0.74f, 0.27f);
 
     [Header("Wind")]
-    [Tooltip("Leaves, grass bits and streaks the gusts carry (G toggles). Empty: added on Start.")]
+    [Tooltip("Leaves, grass bits and ribbons the gusts carry (G toggles). Empty: added on Start.")]
     public WindGustParticles gustParticles;
 
     [Header("Thatch layer (T)")]
@@ -733,10 +733,11 @@ public class GrassLab : MonoBehaviour
                 : $"bark instances drawn {st.barkInstancesDrawn}, shadow-only {st.barkShadowOnlyDrawn}";
         string leafCasters = !_tLeaves ? "0 (leaves off)" : !_tLeafShadows ? "0 (3 off)" : st.leavesShadow.ToString("N0");
         string barkCasters = tubes && tubeNote.Length == 0 ? $"tube strands {st.tubesShadow:N0}" : $"shadow-only bark instances {st.barkShadowOnlyDrawn}";
+        // the brambles' own system, one line under the header (bramble plan 2026-12-22)
         string brambles = _brambleSystem == null ? "" : _brambleSystem.Stats.valid
             ? $"   brambles (own system): instances {_brambleSystem.Stats.instances}, visible {_brambleSystem.Stats.instancesVisible}, leaves near/far {_brambleSystem.Stats.leavesNear:N0}/{_brambleSystem.Stats.leavesFar:N0}, slots {_brambleSystem.WindSlotsActive}\n"
             : $"   brambles (own system): {_brambleSystem.InstanceCount} instances, waiting for stats\n";
-        return brambles + $"shrubs on (J), path {path} (F3){tubeNote}: instances {st.instances}, visible {st.instancesVisible}, frustum culled {st.instancesFrustum}, occluded {st.instancesOccluded}, shadow only {st.instancesShadowOnly}\n" +
+        return $"shrubs on (J), path {path} (F3){tubeNote}: instances {st.instances}, visible {st.instancesVisible}, frustum culled {st.instancesFrustum}, occluded {st.instancesOccluded}, shadow only {st.instancesShadowOnly}\n" + brambles +
                $"   parts: {leaves}   {bark}   bark verts submitted {st.barkVertsSubmitted:N0}\n" +
                $"   shadow casters: leaves {leafCasters}, {barkCasters}   wind {OnOff(_tWind)}, slots {_shrubSystem.WindSlotsActive}, {_shrubSystem.SegmentsStepped:N0} segments stepped   lists full: leaf {st.leafListFull * 100f:F0}%  bark {st.barkListFull * 100f:F0}%  tube {st.tubeListFull * 100f:F0}%   occlusion {OnOff(_shrubSystem.occlusionCulling)} (H)   debug (K): {dbg[Mathf.Clamp(_shrubDebug, 0, 2)]}";
     }

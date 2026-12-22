@@ -18,25 +18,29 @@ MonoBehaviour:
 
     // Architecture: no trunk. Four to seven canes rise from a low crown (each a
 
-    // few centimetres off the centre, spread by the golden angle), launched 10..28
+    // few centimetres off the centre, spread by the golden angle), launched 5..35
 
-    // degrees off vertical, climb nearly straight, bow over and come back down:
+    // degrees off vertical, climb, bow over and come back down: the
 
-    // the crooked-branches walk (lumps 0.86..1.16, uneven segments, sideways kinks
+    // crooked-branches walk (lumps 0.86..1.16, uneven segments, sideways kinks
 
-    // +-14 and one bend in five of 14..26 degrees, pitch kinks only +-5 so the
+    // +-14, a pitch kink of up to 9 degrees in a random plane every segment, one
 
-    // arch stays an arch) with its bias pointing DOWN and OUT, a $ &(...) shaped
+    // bend in five of 14..26 degrees sideways) with its bias pointing DOWN and
 
-    // as a bell over the segment index: T / h x max(0, 1 - |i - c| / h), centred on
+    // OUT. The bias is an ASYMMETRIC bell over the segment index, a $ &(...) of
 
-    // c = 5..8 segments with half-width h = 3..5, so the cane turns T = 100..125
+    // 2T / (u + v) x max(0, 1 - max((c - i) / u, (i - c) / v)) x rand(0.4,1.6):
 
-    // degrees in all around its apex, plus 2 degrees a segment of droop after the
+    // it peaks at segment c = 4..8, rises over u = 2..3 segments (a short, steep
 
-    // apex, and descends at 40..85 degrees below the horizontal. The cane runs on
+    // turn over the top: a high arch) and fades over v = 4..7 (a long, low
 
-    // (26..32 segments) until it passes below the ground; ShrubBuild
+    // descent), turns T = 100..125 degrees in all on average with an uneven share
+
+    // each segment, plus 3 degrees a segment of droop after the apex. The cane
+
+    // runs on (28..36 segments) until it passes below the ground; ShrubBuild
 
     // (rootCaneTips) cuts it tipBuryDepth under the ground, so the arches end
 
@@ -44,11 +48,13 @@ MonoBehaviour:
 
     // alternately left and right of the rising part and the arch (segments 3 to
 
-    // c + h), climbing hard toward the sky (they re-find vertical on their own);
+    // c + v / 2), climbing hard toward the sky (they re-find vertical on their
 
-    // compound-leaf clusters (leaf volumes) sit on short stalks straight on the
+    // own); compound-leaf clusters (leaf volumes) sit on short stalks straight on
 
-    // cane and along the shoots, so the foliage is loose and follows the canes.
+    // the cane and along the shoots, so the foliage is loose and follows the
+
+    // canes.
 
     //
 
@@ -64,23 +70,19 @@ MonoBehaviour:
 
     // Per-seed variation: cane count, scale s, every launch, each cane''s arch
 
-    // (T, c, h) and length, kink, side shoot and leaf choice, volume size.
+    // (T, c, u, v) and length, kink, side shoot and leaf choice, volume size.
 
     //
 
-    // Iteration arithmetic: X 1, Q <= 7 (one cane per step), cane C <= 32
+    // Iteration arithmetic: X 1, Q <= 7 (one cane per step), cane C <= 36
 
     // segments + tip, hook H 1, shoot B <= 4 + tip, hook Y 1:
 
-    // 1 + 7 + 33 + 1 + 5 + 1 = 48. #iterations 52 for margin (the rules are
+    // 1 + 7 + 37 + 1 + 5 + 1 = 52. #iterations 56 for margin (the rules are
 
     // guarded, so extra passes change nothing).
 
-    #iterations 42 for margin (the rules are
-
-    // guarded, so extra passes change nothing).
-
-    #iterations: 52
+    #iterations: 56
 
 
     #axiom: X
@@ -91,29 +93,29 @@ MonoBehaviour:
 
     // Q(n,s): one cane per step around the crown.
 
-    Q(n,s) : n > 0 -> [ /(n*137.5 + rand(-25,25)) !(0.017*s) &(90) f(rand(0.02,0.09)*s) ^(90) &(rand(10,28)) C(floor(rand(26,32.99)), 0.17*s, 0.017*s*rand(0.85,1.15), rand(100,125), rand(5,8), rand(3,5), 0, 1, s) ] Q(n-1, s)
+    Q(n,s) : n > 0 -> [ /(n*137.5 + rand(-25,25)) !(0.017*s) &(90) f(rand(0.02,0.09)*s) ^(90) &(rand(5,35)) C(floor(rand(28,36.99)), 0.17*s, 0.017*s*rand(0.85,1.15), rand(100,125), rand(4,8), rand(2,3), rand(4,7), 0, 1, s) ] Q(n-1, s)
 
     Q(n,s) : n <= 0 -> $
 
 
-    // C(k,l,w,T,c,h,i,d,s): a cane. k segments left, l segment length, w width
+    // C(k,l,w,T,c,u,v,i,d,s): a cane. k segments left, l segment length, w
 
-    // (diameter), T the arch''s total turn, c its centre and h its half-width in
+    // width (diameter), T the arch''s total turn, c its peak, u / v its rise /
 
-    // segments, i segments grown, d the side of the next lateral (+1 / -1), s
+    // descent half-widths in segments, i segments grown, d the side of the next
 
-    // plant scale.
+    // lateral (+1 / -1), s plant scale.
 
-    C(k,l,w,T,c,h,i,d,s) : k > 0 : 0.8 -> !(w*rand(0.86,1.16)) F(l*rand(0.7,1.3)) &(rand(-5,5)) +(rand(-14,14)) $ &(T/h*max(0, 1 - abs(i-c)/h) + 2*max(0, min(1, i-c))) H(i, k, d, w, c+h, s) C(k-1, l*0.985, w*0.96, T, c, h, i+1, -d, s)
+    C(k,l,w,T,c,u,v,i,d,s) : k > 0 : 0.8 -> !(w*rand(0.86,1.16)) F(l*rand(0.7,1.3)) /(rand(360)) &(rand(0,9)) $ +(rand(-14,14)) &((2*T/(u+v)*max(0, 1 - max((c-i)/u, (i-c)/v)) + 3*max(0, min(1, i-c)))*rand(0.4,1.6)) H(i, k, d, w, c+0.5*v, s) C(k-1, l*0.985, w*0.96, T, c, u, v, i+1, -d, s)
 
-    C(k,l,w,T,c,h,i,d,s) : k > 0 : 0.2 -> !(w*rand(0.9,1.2)) F(l*rand(0.55,0.9)) &(rand(-5,5)) +(d*rand(14,26)) $ &(T/h*max(0, 1 - abs(i-c)/h) + 2*max(0, min(1, i-c))) H(i, k, d, w, c+h, s) C(k-1, l*0.985, w*0.96, T, c, h, i+1, -d, s)
+    C(k,l,w,T,c,u,v,i,d,s) : k > 0 : 0.2 -> !(w*rand(0.9,1.2)) F(l*rand(0.55,0.9)) /(rand(360)) &(rand(0,9)) $ +(d*rand(14,26)) &((2*T/(u+v)*max(0, 1 - max((c-i)/u, (i-c)/v)) + 3*max(0, min(1, i-c)))*rand(0.4,1.6)) H(i, k, d, w, c+0.5*v, s) C(k-1, l*0.985, w*0.96, T, c, u, v, i+1, -d, s)
 
-    C(k,l,w,T,c,h,i,d,s) : k <= 0 -> !(w*0.8) F(l*0.6)
+    C(k,l,w,T,c,u,v,i,d,s) : k <= 0 -> !(w*0.8) F(l*0.6)
 
 
     // H(i,k,d,w,e,s): per cane segment, on side d. On the rising part and the
 
-    // arch (3 <= i < e = c + h): a side shoot (1 in 4), a compound-leaf cluster
+    // arch (3 <= i < e = c + v / 2): a side shoot (1 in 4), a compound-leaf cluster
 
     // on a short stalk (2 in 5) or nothing; the cane kinks away from a shoot.
 

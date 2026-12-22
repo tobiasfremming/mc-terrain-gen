@@ -13,7 +13,7 @@ struct WindShape
     float solid;      // 1: air goes round, 0: air is slowed (drag)
     float2 velocity;  // m/s
     float drag;       // 1/m at the middle
-    float pad;
+    float high;       // C# only
 };
 
 Texture2D<float4> _Drive;      // today's wind: rg m/s, b gust

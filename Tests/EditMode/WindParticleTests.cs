@@ -28,7 +28,7 @@ namespace TerrainGen.Tests
         [TearDown] public void Down()
         {
             WindShapes.Remove(this);
-            if (_p != null) Object.DestroyImmediate(_p);
+            if (_p != null) { _p.Dispose(); Object.DestroyImmediate(_p); }
             if (_f != null) _f.Dispose();
             foreach (var o in new Object[] { _go, _targetGo, _s }) if (o != null) Object.DestroyImmediate(o);
         }
@@ -67,23 +67,53 @@ namespace TerrainGen.Tests
         }
 
         [Test]
-        public void Runner_KicksUpLeaves_StandingDoesNot()
+        public void Ribbons_ClimbASlope()
+        {
+            float Hill(float x, float z) => 0.3f * (x - X);   // the wind blows up it
+            _p.groundHeight = Hill; _p.gustThreshold = -1f;
+            int low = 0, seen = 0;
+            for (int k = 0; k < 240; k++)
+            {
+                Step();
+                if (k < 120 || k % 20 != 0) continue;
+                var all = Particles();
+                for (int i = 0; i < WindGustParticles.RibbonCount; i++)
+                    if (all[i].life > 0f) { seen++; if (all[i].pos.y - Hill(all[i].pos.x, all[i].pos.z) < 0.1f) low++; }
+            }
+            TestContext.WriteLine($"slope: ribbons seen {seen}, on the ground {low}");
+            Assert.Greater(seen, 60); Assert.AreEqual(0, low);
+        }
+
+        [Test]
+        public void Runner_KicksUpLeaves_StandingAndFlyingDoNot()
         {
             _p.gustThreshold = 2f;   // gusts bring nothing
-            int Leaves(float speed, out float far)
+            int Leaves(float speed, float high, out float far)
             {
                 for (int k = 0; k < 60; k++)
                 {
-                    _things.Clear(); _things.Add(WindShape.Soft(new Vector2(X - 6f + speed * k * Dt, Z), 0.6f, _s.fluid.bodyDrag, new Vector2(speed, 0f)));
+                    var body = WindShape.Soft(new Vector2(X - 6f + speed * k * Dt, Z), 0.6f, _s.fluid.bodyDrag, new Vector2(speed, 0f));
+                    body.high = high; _things.Clear(); _things.Add(body);
                     Step();
                 }
                 int n = 0; far = 0f;
                 foreach (var p in Particles()) if (p.life > 0f) { n++; far = Mathf.Max(far, Mathf.Abs(p.pos.z - Z)); }
                 return n;
             }
-            int still = Leaves(0f, out _), run = Leaves(6f, out float off);
-            TestContext.WriteLine($"standing {still} running {run}, farthest from the path {off:F1} m");
-            Assert.AreEqual(0, still); Assert.Greater(run, 10); Assert.Less(off, 12f);
+            int still = Leaves(0f, 0f, out _), fly = Leaves(6f, 1f, out _), run = Leaves(6f, 0f, out float off);
+            TestContext.WriteLine($"standing {still} flying {fly} running {run}, farthest from the path {off:F1} m");
+            Assert.AreEqual(0, still); Assert.AreEqual(0, fly); Assert.Greater(run, 10); Assert.Less(off, 12f);
+        }
+
+        [Test]
+        public void Movers_AreTheNearest()
+        {
+            for (int i = 20; i >= 1; i--) _things.Add(WindShape.Soft(new Vector2(X + i, Z), 0.3f, 0.1f, new Vector2(5f, 0f)));
+            _things.Add(WindShape.Soft(new Vector2(X, Z), 0.3f, 0.1f));   // stands
+            Step();
+            var near = new List<WindShape>(); WindShapes.Movers(near, _f, new Vector2(X, Z), 48f, 2f, 16);
+            Assert.AreEqual(16, near.Count);
+            foreach (var m in near) { Assert.LessOrEqual(m.at.x - X, 16.01f); Assert.Greater(m.velocity.x, 2f); }
         }
     }
 }

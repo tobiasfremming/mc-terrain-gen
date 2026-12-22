@@ -315,6 +315,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
         PlaceRocks();
         PlaceCreatures();
         if (grassLab != null && grassLab.enabled) { grassLab.enabled = false; grassLab.enabled = true; }   // rebuilds its ground on Height
+        if (grassLab != null && grassLab.gustParticles != null) grassLab.gustParticles.Dispose();   // what flies there knows the old ground
     }
 
     void DrawTrees()

@@ -1,0 +1,43 @@
+// Only for sky_hlsl.py --selftest: Buffer_A.glsl on top of SkyShared.hlsl, and one kernel that touches every kind of binding.
+#pragma kernel Transmittance
+#pragma kernel Mixed
+#include "../../Shaders/Sky/SkyShared.hlsl"
+
+RWTexture2D<float4> _Out;
+uint2 _Tile;
+
+[numthreads(8, 8, 1)]
+void Transmittance(uint3 id : SV_DispatchThreadID)
+{
+    const int steps = 48;                                   // LIGHT_STEPS at QUALITY 2
+    float2 uv = float2(id.xy + _Tile) / (_SkyLutSize.xy - 1.0);
+    float h = SKY_TOP * uv.y * uv.y, mu = lerp(SkyHorizon(h), 1.0, uv.x * uv.x), L = SkyExitDist(h, mu);
+    float3 d = 0.0;
+    for (int i = 0; i < steps; i++)
+    {
+        float a = float(i) / steps, b = float(i + 1) / steps;
+        d += SkyDensity(SkyAltitudeAlong(h, mu, 0.5 * L * (a * a + b * b))) * L * (b * b - a * a);
+    }
+    _Out[id.xy + _Tile] = float4(SkyTransmission(d), 1.0);
+}
+
+float4x4 _M;
+float4 _List[4];
+int _K;
+Texture3D<float4> _Vol;
+Texture2D<float4> _Img;
+StructuredBuffer<float4> _Items;
+RWTexture3D<float4> _Half;
+RWStructuredBuffer<float4> _Result;
+
+[numthreads(8, 8, 8)]
+void Mixed(uint3 id : SV_DispatchThreadID)
+{
+    _Half[id] = _Vol[id];
+    if (any(id > 0)) return;
+    _Result[0] = mul(_M, float4(1, 2, 3, 4));
+    _Result[1] = float4(_List[_K].xy, _K, 0);
+    _Result[2] = _Items[4];
+    _Result[3] = _Vol.SampleLevel(sky_linear_clamp_sampler, float3(4.0 / 7.0, 3.5 / 6.0, 2.5 / 5.0), 0);
+    _Result[4] = _Img[uint2(20, 10)];
+}

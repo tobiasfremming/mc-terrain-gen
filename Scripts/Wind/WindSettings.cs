@@ -137,7 +137,7 @@ public class WindSettings : ScriptableObject
     [Header("Gust particles (WindGustParticles)")]
     [Tooltip("Shaders/Compute/WindParticles.compute")]
     public ComputeShader particleCompute;
-    [Tooltip("Materials/WindParticle.mat (Shaders/WindParticle.shader); the component makes its leaf and streak copies.")]
+    [Tooltip("Materials/WindParticle.mat (Shaders/WindParticle.shader); the component makes its leaf and ribbon copies.")]
     public Material particleMaterial;
 
     void OnValidate()

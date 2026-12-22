@@ -201,7 +201,7 @@ public static class ShrubBuild
             int a = mk.Node >= 0 && mk.Node < endingAt.Length ? endingAt[mk.Node] : -1;
             if (a < 0) continue; // a V with no segment under it: nothing to ride on
             if (rootTips && deadNode[mk.Node]) continue;                              // on a buried cane tip
-            if (s.volumeMinHeight >= 0f && P[W[a].to].y < s.volumeMinHeight) continue;   // too near the ground
+            if (s.volumeMinHeight > 0f && P[W[a].to].y < s.volumeMinHeight) continue;   // too near the ground
             var rng = new LRandom(seed, 0x5A170000u + (uint)V.Count);
 
             Quaternion q = Normalized(mk.Orientation);
@@ -230,6 +230,7 @@ public static class ShrubBuild
 
         // -- leaf budget ---------------------------------------------------------------------
         int[] leafCount = AllocateLeaves(V, s);
+        if (Mathf.Max(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y) > 1) TrimToWholeLeaves(leafCount, s);
 
         // -- chain depth, sort parents first --------------------------------------------
         int n = W.Count;
@@ -292,10 +293,10 @@ public static class ShrubBuild
         }
 
         // -- bark ----------------------------------------------------------------------------
-        ShrubBarkGeometry bark = SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s));
+        ShrubBarkGeometry bark = SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed);
         // Distance LODs (ShrubRenderer cross-fades them): fewer ring sides and rings, then the thinnest axes and the
         // twigs inside the leaf volumes dropped. Same UV1 (segment id, t) streams, so every LOD sways identically.
-        var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid()), SweepBark(S, cont, segs, along, P, s, BarkLod.Far()) };
+        var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(), seed), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(), seed) };
         // Tube strands (ShrubSystem's _SHRUB_TUBE bark): after the LOD0 sweep, which recorded every seam side.
         ShrubTube[] tubes = BuildTubes(S, cont, segs, along, s);
 
@@ -649,13 +650,19 @@ public static class ShrubBuild
     {
         int kMin = Mathf.Max(1, Mathf.Min(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y));
         int kMax = Mathf.Max(kMin, Mathf.Max(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y));
-        // leaflets per leaf: odd counts preferred (palmate 3 / 5), the last leaf takes what is left
+        // leaflets per leaf: the odd sizes in [kMin, kMax] (palmate 3 / 5; all sizes when the range holds no odd one).
+        // count was trimmed (TrimToWholeLeaves) to a sum of them, so every leaf is whole: pick sizes at random among
+        // those that still leave a reachable remainder.
+        int[] sizes = LeafletSizes(kMin, kMax);
+        bool[] reach = ReachableSums(count, sizes);
         var groups = new List<int>();
         for (int left = count; left > 0;)
         {
-            int k = kMin + Mathf.Min(kMax - kMin, (int)(rng.NextFloat() * (kMax - kMin + 1)));
-            if ((k & 1) == 0 && k + 1 <= kMax) k++;
-            k = Mathf.Min(k, left);
+            int k = 0, opts = 0;
+            foreach (int z in sizes) if (z <= left && reach[left - z]) opts++;
+            if (opts == 0) { groups.Add(left); break; }          // not reachable (cannot happen after the trim)
+            int pick = Mathf.Min(opts - 1, (int)(rng.NextFloat() * opts));
+            foreach (int z in sizes) if (z <= left && reach[left - z] && pick-- == 0) { k = z; break; }
             groups.Add(k);
             left -= k;
         }
@@ -759,6 +766,40 @@ public static class ShrubBuild
                     };
                 }
             }
+        }
+    }
+
+    static int[] LeafletSizes(int kMin, int kMax)
+    {
+        var odd = new List<int>();
+        for (int k = kMin; k <= kMax; k++) if ((k & 1) == 1) odd.Add(k);
+        if (odd.Count == 0) for (int k = kMin; k <= kMax; k++) odd.Add(k);
+        return odd.ToArray();
+    }
+
+    static bool[] ReachableSums(int n, int[] sizes)
+    {
+        var r = new bool[Mathf.Max(0, n) + 1];
+        r[0] = true;
+        for (int i = 1; i <= n; i++) foreach (int z in sizes) if (z <= i && r[i - z]) { r[i] = true; break; }
+        return r;
+    }
+
+    // Compound leaves: each volume's leaflet count goes down to the nearest sum of whole leaves (e.g. 3s and 5s: 4 -> 3,
+    // 7 -> 6), so no leaf is left with a remainder of 1, 2 or 4 leaflets. Only ever lowers a count (the budget holds).
+    static void TrimToWholeLeaves(int[] counts, ShrubBuildSettings s)
+    {
+        int kMin = Mathf.Max(1, Mathf.Min(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y));
+        int kMax = Mathf.Max(kMin, Mathf.Max(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y));
+        int[] sizes = LeafletSizes(kMin, kMax);
+        int most = 0;
+        foreach (int c in counts) most = Mathf.Max(most, c);
+        bool[] reach = ReachableSums(most, sizes);
+        for (int v = 0; v < counts.Length; v++)
+        {
+            int c = counts[v];
+            while (c > 0 && !reach[c]) c--;
+            counts[v] = c > 0 ? c : Mathf.Min(counts[v], sizes[0]);   // never empty a volume
         }
     }
 
@@ -904,7 +945,7 @@ public static class ShrubBuild
     }
 
     static ShrubBarkGeometry SweepBark(WSeg[] S, int[] cont, ShrubSegment[] segs, float[] along,
-                                       List<Vector3> P, ShrubBuildSettings s, BarkLod lod)
+                                       List<Vector3> P, ShrubBuildSettings s, BarkLod lod, uint seed)
     {
         var B = new BarkBuffers();
         int n = S.Length;
@@ -921,7 +962,7 @@ public static class ShrubBuild
                      || (lod.dropSideVolumeTwigs && f.volumeTwig && f.level >= 4)
                      || (f.level >= 1 && f.r0 < lod.dropBelowRadius);
             if (drop) { foreach (int c in chain) dropped[c] = true; continue; }
-            SweepAxis(chain, S, segs, along, P, s, B, lod);
+            SweepAxis(chain, S, segs, along, P, s, B, lod, seed);
         }
         return new ShrubBarkGeometry
         {
@@ -931,7 +972,7 @@ public static class ShrubBuild
     }
 
     static void SweepAxis(List<int> chain, WSeg[] S, ShrubSegment[] segs, float[] along,
-                          List<Vector3> P, ShrubBuildSettings s, BarkBuffers B, BarkLod lod)
+                          List<Vector3> P, ShrubBuildSettings s, BarkBuffers B, BarkLod lod, uint seed)
     {
         int s0 = chain[0];
         WSeg first = S[s0];
@@ -1090,7 +1131,7 @@ public static class ShrubBuild
         }
 
         if (lod.thorns && s.thornsPerMetre > 0f && level <= s.thornMaxLevel)
-            EmitThorns(chain, S, segs, along, P, s, B, tang, straight, flare, ownR, parentR, isRoot, axisAlong0, axisHash, level);
+            EmitThorns(chain, S, segs, along, P, s, B, tang, straight, flare, ownR, parentR, isRoot, axisAlong0, axisHash, level, seed);
     }
 
     // Prickles (bramble): small 3-sided cones on the bark, appended after the axis (after its tip cap, so every ring
@@ -1099,7 +1140,7 @@ public static class ShrubBuild
     // UV0.z (girth) = 0 marks them as non-ring vertices, like the tip cap. Deterministic per segment id.
     static void EmitThorns(List<int> chain, WSeg[] S, ShrubSegment[] segs, float[] along, List<Vector3> P, ShrubBuildSettings s,
                            BarkBuffers B, Vector3[] tang, bool straight, float flare, float ownR, float parentR, bool isRoot,
-                           float axisAlong0, float axisHash, int level)
+                           float axisAlong0, float axisHash, int level, uint seed)
     {
         for (int k = 0; k < chain.Count; k++)
         {
@@ -1107,7 +1148,7 @@ public static class ShrubBuild
             WSeg w = S[si];
             float len = segs[si].pivotLength.w;
             if (len < 1e-4f) continue;
-            var rng = new LRandom(Hash((uint)si, 0x7404u), 0x7404u + (uint)si);
+            var rng = new LRandom(Hash(seed, 0x7404u + (uint)si), 0x7404u + (uint)si);
             int n = Mathf.FloorToInt(s.thornsPerMetre * len + rng.NextFloat());
             Vector3 a = P[w.from], b = P[w.to], ax = segs[si].axisRadius0;
             Vector3 ta = tang[k] * len, tb = tang[k + 1] * len;

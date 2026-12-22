@@ -9,6 +9,8 @@
 #define WIND_RIBBON_COUNT 160u    // slots 0 .. 159 of the pool are ribbons, the rest leaves
 #define WIND_TRAIL_POINTS 24u     // past positions per ribbon (float4: position, speed), a ring all ribbons step together
 
+#define WIND_RIBBON_FADE 0.9      // s: a ribbon fades out over the end of its life; one that touches down has this left
+
 // 32 bytes; mirrors WindGustParticles.Particle (C#).
 struct WindParticle
 {
