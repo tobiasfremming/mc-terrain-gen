@@ -1,0 +1,39 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 24557e8628abdbe498f3df0558f84502, type: 3}
+  m_Name: WorldDomain
+  m_EditorClassIdentifier: TerrainGen.Runtime::WorldDomainSettings
+  compute: {fileID: 7200000, guid: 0450dc5a5799fd74cae7c5a9bb6de9a5, type: 3}
+  resolution: {x: 800, y: 450}
+  frames: 1000
+  hydroCellSize: 4
+  seaLevel: 0.67
+  worldScale: 1.75
+  terrainOffset: {x: -0.1, y: -0.1}
+  volcanicRegionScale: 1.8
+  volcanicRegionMin: 0.55
+  volcanicRegionMax: 0.88
+  slopeRadius: 0.012
+  reliefRadius: 0.08
+  maxCoastDistance: 0.35
+  pressureRadius: 0.2
+  gradientRadius: 0.04
+  coriolisStrength: 2
+  pressureForce: 0.4
+  transportStep: 0.065
+  transportBlend: 0.72
+  upliftStrength: 0.16
+  rainVisualScale: 15
+  hydroEps: 0.00002
+  majorRiverFlow: 0.00018
+  lakeMinDepth: 0.012
+  depositThreshold: 0.00002

@@ -1,0 +1,604 @@
+// World Domain simulation: the Shadertoy "worlddomain" passes as compute kernels.
+//   WorldTerrain    = Buffer A   (static)   _World    RGBA: height, volcanism, raw pressure, 1
+//   WorldAnalysis   = Buffer B   (static)   _Terrain  RGBA: slope, relief, coast distance, smoothed pressure
+//   WorldWind       = Buffer C.rg (static)  _Wind     RG:   wind velocity (decoded, -1..1; Shadertoy stored *0.5+0.5)
+//   WorldHydrology  = Buffer C.ba atlas     _Hydro0   RG:   flow accumulation, filled drainage elevation
+//                     (one cell per        _Hydro1   RG:   downstream dir (dir+1)/8, transported sediment
+//                      HYDRO_CELL_SIZE^2)  _Hydro2   RG:   sediment deposition, lake depth
+//   WorldClimate    = Buffer D   (feedback) _Climate  RGBA: temperature, precipitation, vapour, precip difference*0.5+0.5
+//   WorldView       = Image (the 19 view modes) -> _ViewOut
+// Frame loop (as Shadertoy: C reads D of the previous frame, D reads C of this frame):
+//   frame 0: A, B, Wind, then Hydrology+Climate with _WD_Reset = 1; every later frame: Hydrology, Climate (ping-pong).
+// The three hydrology tiles are separate textures instead of one packed atlas; sampling is identical (texelFetch -> Load,
+// the Image pass's clamped linear tile reads -> clamped linear reads of the tile texture).
+#pragma kernel WorldTerrain
+#pragma kernel WorldAnalysis
+#pragma kernel WorldWind
+#pragma kernel WorldHydrology
+#pragma kernel WorldClimate
+#pragma kernel WorldView
+
+#include "WorldDomainCommon.hlsl"
+
+Texture2D<float4>   _World;     RWTexture2D<float4> _WorldOut;
+Texture2D<float4>   _Terrain;   RWTexture2D<float4> _TerrainOut;
+Texture2D<float2>   _Wind;      RWTexture2D<float2> _WindOut;
+Texture2D<float2>   _Hydro0;    RWTexture2D<float2> _Hydro0Out;
+Texture2D<float2>   _Hydro1;    RWTexture2D<float2> _Hydro1Out;
+Texture2D<float2>   _Hydro2;    RWTexture2D<float2> _Hydro2Out;
+Texture2D<float4>   _Climate;   RWTexture2D<float4> _ClimateOut;
+RWTexture2D<float4> _ViewOut;
+int _WD_ViewMode;
+int _WD_LinearOutput;
+
+float4 wdSampleWorld(float2 uv)  { return _World.SampleLevel(sampler_linear_clamp, saturate(uv), 0.0); }
+float  wdSampleHeight(float2 uv) { return wdSampleWorld(uv).r; }
+
+// =====================================================================================================================
+// Buffer A: terrain, volcanism, raw pressure
+// =====================================================================================================================
+[numthreads(8, 8, 1)]
+void WorldTerrain(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_WD_Resolution)) return;
+    float2 fragCoord = float2(id.xy) + 0.5;
+    float2 screenUV = fragCoord / _WD_Resolution;
+
+    float2 uv = screenUV;
+    uv *= _WD_WorldScale;
+    uv.x *= _WD_Resolution.x / _WD_Resolution.y;
+
+    // terrain (two levels of domain warp)
+    float2 m = _WD_TerrainOffset;
+    float2 hp = float2(wdFbm(uv), wdFbm(uv + float2(2.0, 4.0)));
+    float2 gp = float2(wdFbm(uv + hp + float2(2.0, 6.0)), wdFbm(uv + hp + float2(0.2, 0.6)));
+    float2 terrainPos = uv + m + gp;
+    float height = wdFbm(terrainPos);
+
+    // volcanism
+    float regionNoise = wdFbm((uv + m) * _WD_VolcanicRegionScale + float2(71.4, 21.7));
+    float volcanicRegion = smoothstep(_WD_VolcanicRegionMin, _WD_VolcanicRegionMax, regionNoise);
+    float terrainAffinity = smoothstep(_WD_SeaLevel - 0.015, _WD_SeaLevel + 0.10, height);
+    float detail = smoothstep(0.47, 0.73, wdFbm(terrainPos * 1.5 + float2(34.2, 56.1)));
+    float volcanism = volcanicRegion * lerp(0.25, 1.0, terrainAffinity) * lerp(0.55, 1.0, detail);
+
+    // atmospheric pressure
+    float lat = abs(screenUV.y * 2.0 - 1.0);
+    float belt = -0.17 * cos(3.0 * WD_PI * lat);
+    float land = smoothstep(_WD_SeaLevel - 0.025, _WD_SeaLevel + 0.025, height);
+    float contrast = lerp(-0.28, 0.25, smoothstep(0.15, 0.78, lat));
+    float regional = wdPerlinOctave(uv * 0.75 + float2(19.5, 81.3), 2, 1.0, 1.0, 0.4) - 0.63;
+    float pressure = saturate(0.5 + belt + (land - 0.5) * contrast + 0.42 * regional);
+
+    _WorldOut[id.xy] = float4(height, volcanism, pressure, 1.0);
+}
+
+// =====================================================================================================================
+// Buffer B: slope, relief, coast distance, smoothed pressure
+// =====================================================================================================================
+float wdCoastDistance(float2 uv, float2 scale, float height)
+{
+    const int RINGS = 10;
+    const int DIRECTIONS = 12;
+    bool ocean = height < _WD_SeaLevel;
+
+    [loop] for (int ring = 1; ring <= RINGS; ring++)
+    {
+        float t = float(ring) / float(RINGS);
+        float radius = _WD_MaxCoastDistance * t * t;
+        float nearest = _WD_MaxCoastDistance;
+        bool found = false;
+
+        [loop] for (int i = 0; i < DIRECTIONS; i++)
+        {
+            float a = 2.0 * WD_PI * float(i) / float(DIRECTIONS) + float(ring) * 0.19;
+            float2 dir = float2(cos(a), sin(a));
+            float2 q = uv + dir * radius * scale;
+            if (wdOutsideMap(q)) continue;
+
+            if ((wdSampleHeight(q) < _WD_SeaLevel) != ocean)
+            {
+                found = true;
+                float lo = 0.0;
+                float hi = radius;
+                [unroll] for (int j = 0; j < 4; j++)   // refine
+                {
+                    float mid = (lo + hi) * 0.5;
+                    bool same = (wdSampleHeight(uv + dir * mid * scale) < _WD_SeaLevel) == ocean;
+                    if (same) lo = mid; else hi = mid;
+                }
+                nearest = min(nearest, hi);
+            }
+        }
+        if (found) return nearest / _WD_MaxCoastDistance;
+    }
+    return 1.0;
+}
+
+[numthreads(8, 8, 1)]
+void WorldAnalysis(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_WD_Resolution)) return;
+    float2 uv = (float2(id.xy) + 0.5) / _WD_Resolution;
+    float2 scale = wdWorldUVScale(_WD_Resolution);
+
+    float4 world = wdSampleWorld(uv);
+    float height = world.r;
+
+    // slope
+    float2 offset = scale * _WD_SlopeRadius;
+    float dx = wdSampleHeight(uv + float2(offset.x, 0.0)) - wdSampleHeight(uv - float2(offset.x, 0.0));
+    float dy = wdSampleHeight(uv + float2(0.0, offset.y)) - wdSampleHeight(uv - float2(0.0, offset.y));
+    float rawSlope = length(float2(dx, dy)) / (2.0 * _WD_SlopeRadius);
+    float slope = 1.0 - exp(-rawSlope * 0.35);
+
+    // ruggedness and pressure smoothing
+    const int SAMPLES = 32;
+    float sum = height;
+    float sumSq = height * height;
+    float pressureSum = world.b;
+    float weightSum = 1.0;
+
+    [loop] for (int i = 0; i < SAMPLES; i++)
+    {
+        float a = float(i) * 2.39996323;
+        float r = sqrt((float(i) + 0.5) / float(SAMPLES));
+        float2 dir = float2(cos(a), sin(a)) * r * scale;
+
+        float h = wdSampleHeight(uv + dir * _WD_ReliefRadius);
+        sum += h;
+        sumSq += h * h;
+
+        float w = exp(-2.0 * r * r);
+        pressureSum += wdSampleWorld(uv + dir * _WD_PressureRadius).b * w;
+        weightSum += w;
+    }
+
+    float count = float(SAMPLES + 1);
+    float mean = sum / count;
+    float variance = max(sumSq / count - mean * mean, 0.0);
+    float relief = 1.0 - exp(-sqrt(variance) * 10.0);
+    float pressure = pressureSum / weightSum;
+
+    float coastDistance = wdCoastDistance(uv, scale, height);
+
+    _TerrainOut[id.xy] = float4(slope, relief, coastDistance, pressure);
+}
+
+// =====================================================================================================================
+// Buffer C (R, G): wind from the smoothed pressure gradient + Coriolis turn
+// =====================================================================================================================
+float wdSamplePressure(float2 uv) { return _Terrain.SampleLevel(sampler_linear_clamp, saturate(uv), 0.0).a; }
+
+float2 wdGetWind(float2 uv, float2 scale)
+{
+    float2 d = scale * _WD_GradientRadius;
+    float dx = wdSamplePressure(uv + float2(d.x, 0.0)) - wdSamplePressure(uv - float2(d.x, 0.0));
+    float dy = wdSamplePressure(uv + float2(0.0, d.y)) - wdSamplePressure(uv - float2(0.0, d.y));
+    float2 grad = float2(dx, dy) / (2.0 * _WD_GradientRadius);
+
+    float lat = (uv.y * 2.0 - 1.0) * WD_PI * 0.5;   // signed: Coriolis flips at the equator
+    float2 rotation = float2(-grad.y, grad.x);
+    float2 velocity = -grad * _WD_PressureForce + rotation * sin(lat) * _WD_CoriolisStrength;
+    return velocity / (1.0 + length(velocity));
+}
+
+[numthreads(8, 8, 1)]
+void WorldWind(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_WD_Resolution)) return;
+    float2 uv = (float2(id.xy) + 0.5) / _WD_Resolution;
+    _WindOut[id.xy] = wdGetWind(uv, wdWorldUVScale(_WD_Resolution));
+}
+
+// =====================================================================================================================
+// Buffer C (B, A): hydrology on the coarse grid (one step of depression filling + flow accumulation per frame)
+// =====================================================================================================================
+float wdGround(int2 c, int2 g) { return _World.SampleLevel(sampler_linear_clamp, wdHydroUV(c, g), 0.0).r; }
+float wdOldFill(int2 c)        { return _Hydro0[c].y; }
+
+// Oceans and map boundaries are drainage outlets.
+bool wdOutlet(int2 c, int2 g, float h)
+{
+    return h < _WD_SeaLevel || any(c == 0) || any(c == g - 1);
+}
+
+// Virtual drainage elevation: fills depressions until water can escape (terrain itself unchanged).
+float wdNextFill(int2 c, int2 g, float h)
+{
+    if (wdOutlet(c, g, h)) return max(h, _WD_SeaLevel);
+    float best = HYDRO_UNREACHED;
+    [unroll] for (int i = 0; i < 8; i++)
+    {
+        int2 q = c + D8[i];
+        if (!wdHydroInside(q, g)) continue;
+        float stepCost = _WD_HydroEps * length(float2(D8[i]));   // tiny gradient across flat lakes
+        best = min(best, wdOldFill(q) + stepCost);
+    }
+    return max(h, best);
+}
+
+int wdDownstream(int2 c, int2 g, float h)
+{
+    if (wdOutlet(c, g, h)) return -1;
+    float filledHeight = wdOldFill(c);
+    if (filledHeight >= HYDRO_UNREACHED) return -1;
+
+    int dir = -1;
+    float best = 0.0;
+    [unroll] for (int i = 0; i < 8; i++)
+    {
+        int2 q = c + D8[i];
+        if (!wdHydroInside(q, g)) continue;
+        float slope = (filledHeight - wdOldFill(q)) / length(float2(D8[i]));
+        if (slope > best) { best = slope; dir = i; }
+    }
+    return dir;
+}
+
+[numthreads(8, 8, 1)]
+void WorldHydrology(uint3 id : SV_DispatchThreadID)
+{
+    int2 g = _WD_HydroSize;
+    int2 c = int2(id.xy);
+    if (any(c >= g)) return;
+
+    float2 uv = wdHydroUV(c, g);
+    float h = wdGround(c, g);
+    bool ocean = h < _WD_SeaLevel;
+
+    // initialisation
+    float fill = wdOutlet(c, g, h) ? max(h, _WD_SeaLevel) : HYDRO_UNREACHED;
+    if (_WD_Reset != 0)
+    {
+        _Hydro0Out[c] = float2(0.0, fill);
+        _Hydro1Out[c] = 0.0;
+        _Hydro2Out[c] = 0.0;
+        return;
+    }
+
+    // drainage surface
+    fill = wdNextFill(c, g, h);
+    int dir = wdDownstream(c, g, h);
+    float lakeDepth = (fill < HYDRO_UNREACHED && !ocean) ? max(fill - h, 0.0) : 0.0;
+
+    // oceans are outlets and accumulate nothing
+    if (ocean)
+    {
+        _Hydro0Out[c] = float2(0.0, fill);
+        _Hydro1Out[c] = 0.0;
+        _Hydro2Out[c] = 0.0;
+        return;
+    }
+
+    // surface runoff
+    float4 climate = _Climate.SampleLevel(sampler_linear_clamp, uv, 0.0);
+    float wetness = wdMoistureAvailability(climate.g, climate.r);
+    float slope = _Terrain.SampleLevel(sampler_linear_clamp, uv, 0.0).r;
+    float runoff = climate.g
+                 * lerp(0.20, 0.80, wetness)
+                 * lerp(0.20, 1.0, smoothstep(0.10, 0.30, climate.r));
+    runoff /= float(g.x) * float(g.y);   // normalise by map area
+
+    // water accumulation from every neighbour that drains into this cell
+    float flow = runoff;
+    float incomingSediment = 0.0;
+    [unroll] for (int i = 0; i < 8; i++)
+    {
+        int2 q = c + D8[i];
+        if (!wdHydroInside(q, g)) continue;
+        float2 upstream = _Hydro1[q];
+        int upstreamDir = int(round(upstream.x * 8.0)) - 1;
+        if (upstreamDir == (i + 4) & 7)
+        {
+            flow += _Hydro0[q].x;
+            incomingSediment += upstream.y;
+        }
+    }
+    flow = saturate(flow);
+
+    // sediment pick-up (an estimate; the heightmap is not modified)
+    float eroded = runoff * slope * 0.65;
+    float available = incomingSediment + eroded;
+
+    // transport capacity
+    float capacity = 0.0;
+    if (dir >= 0)
+    {
+        int2 q = c + D8[dir];
+        float hNext = wdGround(q, g);
+        float distance = length(float2(D8[dir]) / float2(g) / wdWorldUVScale(_WD_Resolution));
+        float grade = max(h - hNext, 0.0) / max(distance, 0.00001);
+        capacity = flow * (0.025 + 0.90 * smoothstep(0.0, 1.0, grade));
+        if (lakeDepth > _WD_LakeMinDepth) capacity *= 0.08;   // slow lake water deposits
+        if (hNext < _WD_SeaLevel) capacity *= 0.15;           // river mouths, deltas
+    }
+    if (wdOutlet(c, g, h)) capacity = available;               // open map edge: sediment leaves the world
+
+    float carried = min(available, capacity);
+    float deposition = max(available - carried, 0.0);          // SEDIMENT DEPOSITS
+
+    // no accumulation where the drainage outlet is not resolved yet
+    if (wdOldFill(c) >= HYDRO_UNREACHED)
+    {
+        flow = runoff;
+        carried = 0.0;
+        deposition = 0.0;
+    }
+
+    _Hydro0Out[c] = float2(flow, fill);
+    _Hydro1Out[c] = float2(float(dir + 1) / 8.0, carried);
+    _Hydro2Out[c] = float2(deposition, lakeDepth);
+}
+
+// =====================================================================================================================
+// Buffer D: climate (temperature, semi-Lagrangian vapour transport, orographic rain)
+// =====================================================================================================================
+float2 wdSampleWind(float2 uv) { return _Wind.SampleLevel(sampler_linear_clamp, saturate(uv), 0.0); }
+
+float2 wdTraceUpwind(float2 uv, float2 scale)
+{
+    const int STEPS = 3;
+    float dt = _WD_TransportStep / float(STEPS);
+    float2 q = uv;
+    [unroll] for (int i = 0; i < STEPS; i++)
+    {
+        float2 v = wdSampleWind(q);
+        float2 mid = saturate(q - v * scale * dt * 0.5);
+        q = saturate(q - wdSampleWind(mid) * scale * dt);
+    }
+    return q;
+}
+
+[numthreads(8, 8, 1)]
+void WorldClimate(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_WD_Resolution)) return;
+    float2 uv = (float2(id.xy) + 0.5) / _WD_Resolution;
+    float2 scale = wdWorldUVScale(_WD_Resolution);
+    float2 p = uv / scale;
+
+    float height = wdSampleHeight(uv);
+    bool ocean = height < _WD_SeaLevel;
+    float4 terrain = _Terrain.SampleLevel(sampler_linear_clamp, uv, 0.0);
+
+    // baseline climate
+    float temperature = wdTemperature(uv, p, height);
+    float baseRain = wdBasePrecipitation(uv, p, height, terrain.b);
+
+    // 1. moisture transport
+    float2 upstream = wdTraceUpwind(uv, scale);
+    float vapor = saturate(_Climate.SampleLevel(sampler_linear_clamp, upstream, 0.0).b);
+    if (_WD_Reset != 0)
+        vapor = ocean ? 0.95 : 0.10 + 0.25 * baseRain;
+
+    // 2. evaporation
+    float latitude = abs(uv.y * 2.0 - 1.0);
+    float surfaceWarmth = 1.0 - latitude;
+    float landEvaporation = 0.003 + baseRain * 0.015 * lerp(0.25, 1.0, temperature);
+    float evaporation = ocean ? lerp(0.10, 0.25, surfaceWarmth) : landEvaporation;
+    vapor += (1.0 - vapor) * evaporation;
+
+    // 3. orographic lift
+    float fromHeight = max(wdSampleHeight(upstream) - _WD_SeaLevel, 0.0);
+    float toHeight = max(height - _WD_SeaLevel, 0.0);
+    float rise = max(toHeight - fromHeight, 0.0);
+    float lift = ocean ? 0.0 : 1.0 - exp(-28.0 * rise);
+    float speed = length(wdSampleWind(uv));
+    lift *= smoothstep(0.02, 0.25, speed);
+
+    // 4. condensation and precipitation
+    float condensation = 0.012 + 0.022 * baseRain + _WD_UpliftStrength * lift;
+    float rainAmount = vapor * condensation;
+    vapor = saturate(vapor - rainAmount);
+
+    // 5. final precipitation
+    float simulatedRain = 1.0 - exp(-rainAmount * _WD_RainVisualScale);
+    float precipitation = lerp(baseRain, simulatedRain, _WD_TransportBlend);
+
+    // 6. difference to the baseline (-1 drier .. +1 wetter)
+    float difference = clamp((precipitation - baseRain) / 0.45, -1.0, 1.0);
+
+    _ClimateOut[id.xy] = float4(temperature, precipitation, vapor, difference * 0.5 + 0.5);
+}
+
+// =====================================================================================================================
+// Image: view modes
+// =====================================================================================================================
+float3 wdHeightColor(float h)
+{
+    float d = (max(h, 0.0) - _WD_SeaLevel) * 12.0;
+    return saturate(lerp(float3(0.0, 0.2, 0.3), float3(0.3, 0.4, 0.1), d));
+}
+
+float3 wdTemperatureColor(float t)
+{
+    float3 cold = float3(0.05, 0.15, 1.0);
+    float3 cool = float3(0.2, 0.8, 1.0);
+    float3 warm = float3(1.0, 0.85, 0.1);
+    float3 hot  = float3(1.0, 0.1, 0.0);
+    if (t < 0.33) return lerp(cold, cool, t / 0.33);
+    if (t < 0.66) return lerp(cool, warm, (t - 0.33) / 0.33);
+    return lerp(warm, hot, (t - 0.66) / 0.34);
+}
+
+float3 wdRainColor(float t)
+{
+    float3 dry = float3(0.85, 0.35, 0.08);
+    float3 moderate = float3(0.55, 0.65, 0.15);
+    float3 wet = float3(0.02, 0.65, 0.65);
+    if (t < 0.5) return lerp(dry, moderate, t * 2.0);
+    return lerp(moderate, wet, t * 2.0 - 1.0);
+}
+
+float wdSegmentDistance(float2 p, float2 a, float2 b)
+{
+    float2 d = b - a;
+    float t = saturate(dot(p - a, d) / max(dot(d, d), 0.00001));
+    return length(p - a - t * d);
+}
+
+float2 wdHydroLoad(int2 c, int tile)
+{
+    if (tile == 0) return _Hydro0[c];
+    if (tile == 1) return _Hydro1[c];
+    return _Hydro2[c];
+}
+
+float2 wdSampleHydrology(float2 uv, int2 g, int tile)
+{
+    float2 p = clamp(uv * float2(g), 0.5, float2(g) - 0.5);
+    float2 t = p / float2(g);
+    if (tile == 0) return _Hydro0.SampleLevel(sampler_linear_clamp, t, 0.0);
+    if (tile == 1) return _Hydro1.SampleLevel(sampler_linear_clamp, t, 0.0);
+    return _Hydro2.SampleLevel(sampler_linear_clamp, t, 0.0);
+}
+
+float3 wdHydrologyColor(float2 uv, float2 fragCoord, float h, float3 sea)
+{
+    if (h < _WD_SeaLevel) return sea;
+    int2 g = _WD_HydroSize;
+    int2 c = min(int2(uv * float2(g)), g - 1);
+
+    float3 color = lerp(float3(0.06, 0.17, 0.10), float3(0.44, 0.49, 0.37), saturate((h - _WD_SeaLevel) * 5.0));
+
+    // lakes
+    float2 lake = wdSampleHydrology(uv, g, 2);
+    float lakeMask = smoothstep(_WD_LakeMinDepth, _WD_LakeMinDepth * 1.5, lake.y);
+    color = lerp(color, float3(0.04, 0.33, 0.72), lakeMask);
+
+    // major rivers and their deposits
+    float river = 0.0;
+    float deposits = 0.0;
+    [loop] for (int y = -1; y <= 1; y++)
+    [loop] for (int x = -1; x <= 1; x++)
+    {
+        int2 q = c + int2(x, y);
+        if (!wdHydroInside(q, g)) continue;
+        float flow = wdHydroLoad(q, 0).x;
+        if (flow < _WD_MajorRiverFlow) continue;
+
+        int dir = int(round(wdHydroLoad(q, 1).x * 8.0)) - 1;
+        float2 a = wdHydroUV(q, g) * _WD_Resolution;
+        float width = lerp(0.75, 2.0, smoothstep(_WD_MajorRiverFlow, _WD_MajorRiverFlow * 10.0, flow));
+
+        if (dir >= 0 && dir < 8)
+        {
+            float2 b = wdHydroUV(q + D8[dir], g) * _WD_Resolution;
+            float distance = wdSegmentDistance(fragCoord, a, b);
+            river = max(river, 1.0 - smoothstep(width, width + 0.7, distance));
+        }
+
+        float sediment = wdHydroLoad(q, 2).x;
+        float strength = smoothstep(_WD_DepositThreshold, _WD_DepositThreshold * 4.0, sediment);
+        float d = length(fragCoord - a);
+        deposits = max(deposits, strength * (1.0 - smoothstep(width + 1.0, width + 3.0, d)));
+    }
+
+    color = lerp(color, float3(0.03, 0.48, 0.95), river);
+    color = lerp(color, float3(1.0, 0.85, 0.05), deposits);   // yellow = sediment deposits
+    return color;
+}
+
+float3 wdWindArrows(float2 fragCoord, float height)
+{
+    const float SPACING = 28.0;
+    float2 center = (floor(fragCoord / SPACING) + 0.5) * SPACING;
+    float2 uv = saturate(center / _WD_Resolution);
+    float2 velocity = _Wind.SampleLevel(sampler_linear_clamp, uv, 0.0);
+
+    float speed = length(velocity);
+    float2 dir = velocity / max(speed, 0.00001);
+    float2 perp = float2(-dir.y, dir.x);
+    float len = lerp(3.0, 9.0, speed);
+    float2 q = fragCoord - center;
+    float2 tip = dir * len;
+
+    float d = wdSegmentDistance(q, -tip, tip);
+    d = min(d, wdSegmentDistance(q, tip, tip - dir * 4.0 + perp * 3.0));
+    d = min(d, wdSegmentDistance(q, tip, tip - dir * 4.0 - perp * 3.0));
+
+    float arrow = (1.0 - smoothstep(0.6, 1.5, d)) * smoothstep(0.02, 0.12, speed);
+    float3 color = lerp(float3(0.4, 0.7, 1.0), float3(1.0, 0.85, 0.4), speed);
+    return lerp(wdHeightColor(height) * 0.35, color, arrow);
+}
+
+float3 wdSrgbToLinear(float3 c)
+{
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+[numthreads(8, 8, 1)]
+void WorldView(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_WD_Resolution)) return;
+    float2 fragCoord = float2(id.xy) + 0.5;
+    float2 uv = fragCoord / _WD_Resolution;
+
+    float4 world = _World.SampleLevel(sampler_linear_clamp, uv, 0.0);
+    float4 terrain = _Terrain.SampleLevel(sampler_linear_clamp, uv, 0.0);
+    float2 wind = _Wind.SampleLevel(sampler_linear_clamp, uv, 0.0);
+    float4 climate = _Climate.SampleLevel(sampler_linear_clamp, uv, 0.0);
+
+    float h = world.r;
+    bool ocean = h < _WD_SeaLevel;
+    float3 sea = float3(0.02, 0.05, 0.15);
+    float3 color = wdHeightColor(h);
+    int mode = _WD_ViewMode;
+
+    if (mode == 0) color = wdHeightColor(h);                                       // elevation
+    else if (mode == 1) color = wdTemperatureColor(climate.r);                     // temperature
+    else if (mode == 2) color = ocean ? sea : wdRainColor(climate.g);              // final precipitation
+    else if (mode == 3)                                                            // volcanism
+    {
+        float v = world.g;
+        float3 volcanic = lerp(float3(0.6, 0.05, 0.0), float3(1.0, 0.65, 0.05), v);
+        color = lerp(wdHeightColor(h) * 0.45, volcanic, smoothstep(0.15, 0.8, v));
+    }
+    else if (mode == 4) color = ocean ? sea : terrain.rrr;                         // slope
+    else if (mode == 5) color = wdHeightColor(h);                                  // biomes (reserved)
+    else if (mode == 6)                                                            // ruggedness
+        color = ocean ? sea : lerp(float3(0.08, 0.25, 0.08), float3(1.0, 0.85, 0.3), terrain.g);
+    else if (mode == 7)                                                            // coastal proximity
+        color = ocean ? sea : lerp(float3(0.02, 0.05, 0.12), float3(1.0, 0.85, 0.3), pow(1.0 - terrain.b, 3.0));
+    else if (mode == 8)                                                            // precipitation difference
+    {
+        float effect = climate.a * 2.0 - 1.0;
+        float3 target = effect < 0.0 ? float3(1.0, 0.35, 0.05) : float3(0.05, 0.75, 1.0);
+        color = ocean ? sea : lerp(float3(0.17, 0.17, 0.17), target, pow(abs(effect), 0.75));
+    }
+    else if (mode == 9)                                                            // atmospheric pressure
+    {
+        float p = terrain.a;
+        float3 low = float3(0.05, 0.25, 0.9);
+        float3 neutral = float3(0.85, 0.85, 0.85);
+        float3 high = float3(0.95, 0.2, 0.05);
+        color = p < 0.5 ? lerp(low, neutral, p * 2.0) : lerp(neutral, high, p * 2.0 - 1.0);
+    }
+    else if (mode == 10) color = wdWindArrows(fragCoord, h);                       // wind directions
+    else if (mode == 11) color = length(wind).xxx;                                 // wind speed
+    else if (mode == 12)                                                           // atmospheric moisture
+        color = lerp(float3(0.65, 0.28, 0.07), float3(0.04, 0.75, 1.0), climate.b);
+    else if (mode == 13)                                                           // baseline precipitation
+    {
+        float baseRain = wdBasePrecipitation(uv, uv / wdWorldUVScale(_WD_Resolution), h, terrain.b);
+        color = ocean ? sea : wdRainColor(baseRain);
+    }
+    else if (mode == 14)                                                           // moisture availability
+        color = ocean ? sea : wdRainColor(wdMoistureAvailability(climate.g, climate.r));
+    else if (mode == 15) color = ocean ? sea : wdHeightColor(h);                   // elevation, flat sea
+    else if (mode == 16) color = wdHydrologyColor(uv, fragCoord, h, sea);          // rivers, lakes, deposits
+    else if (mode == 17)                                                           // flow accumulation
+    {
+        float flow = wdSampleHydrology(uv, _WD_HydroSize, 0).x;
+        color = ocean ? sea : (1.0 - exp(-flow / _WD_MajorRiverFlow)).xxx;
+    }
+    else if (mode == 18)                                                           // lake depth
+    {
+        float depth = wdSampleHydrology(uv, _WD_HydroSize, 2).y;
+        color = ocean ? sea : float3(0.04, 0.55, 1.0) * smoothstep(0.0, 0.06, depth);
+    }
+
+    if (_WD_LinearOutput != 0) color = wdSrgbToLinear(saturate(color));
+    _ViewOut[id.xy] = float4(color, 1.0);
+}

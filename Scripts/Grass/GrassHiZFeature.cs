@@ -61,10 +61,16 @@ public sealed class GrassHiZFeature : ScriptableRendererFeature
         // Fresh only: built during the previous frame's render (Execute stamps Time.frameCount there; CSCull runs from
         // Update, before this frame's pass, so it sees frameCount - 1) or this frame's. A pass that stopped running
         // (feature inactive, no depth, camera not rendering) leaves an old depth + VP that would cull visible grass.
-        if (p.builtFrame < Time.frameCount - 1) return false;
+        // F2 freeze cull (PlantCullFreeze): the frozen camera's pass stops rebuilding, and its kept pyramid stays fresh
+        // only while that freeze lasts; after Release the old pyramid is refused until the pass rebuilds it.
+        if (!IsFresh(p.builtFrame, Time.frameCount, PlantCullFreeze.IsFrozen(cam))) return false;
         pyramid = p;
         return true;
     }
+
+    // A pyramid built in frame builtFrame may cull frame frameCount's plants: always while its camera is frozen, else
+    // only if it was built last frame or this one.
+    public static bool IsFresh(int builtFrame, int frameCount, bool frozen) => frozen || builtFrame >= frameCount - 1;
 
     HiZPass _pass;
 
@@ -142,6 +148,7 @@ public sealed class GrassHiZFeature : ScriptableRendererFeature
             Camera cam = cameraData.camera;
             if (compute == null || cam == null || cameraData.cameraType != CameraType.Game || cameraData.renderType != CameraRenderType.Base) return;
             if (cameraData.xr != null && cameraData.xr.enabled) return;
+            if (PlantCullFreeze.IsFrozen(cam)) return;   // F2: keep the frozen view's pyramid and its viewProj
             TextureHandle depth = resources.cameraDepthTexture;
             if (!depth.IsValid()) return;
             int w = cameraData.cameraTargetDescriptor.width, h = cameraData.cameraTargetDescriptor.height;

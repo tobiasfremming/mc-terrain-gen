@@ -8,9 +8,9 @@
 //   coverage  one bilinear sample of _GrassCoverageTex (GrassCoverageBake.compute: the main layer's GrassGroundCoverage
 //             baked at 10 cm texels over the lab by GrassLab after every main scatter), 1 outside _GrassCoverageRect or
 //             when nothing is bound. Meadow variety Task 1 (the mix traced the clump cells): read through a slow domain
-//             warp (_CoverageWarp: 2.5 m period, 0.9 m amplitude), at least _CoverageBlur (0.6 m) wide (stretched
+//             warp (_CoverageWarp: 3 m period, 0.85 m amplitude), at least _CoverageBlur (1 m) wide (stretched
 //             gradients -> coarser mip), and mixed with an independent macro noise (_CoverageNoise 0.35, ~4 m):
-//             dense = smoothstep(_CoverageRange.x, _CoverageRange.y, lerp(coverage, macro, _CoverageNoise)); the
+//             dense = smoothstep(_CoverageRange.x, _CoverageRange.y, coverage + _CoverageNoise x 2 x (macro - 0.5)) (a centred offset); the
 //             under-grass darkening uses the coverage alone.
 //   layers    (CC0 ambientCG sets in Textures/Ground, see SOURCES.md; each albedo sRGB + normal (OpenGL) + mask
 //             R roughness G AO B height)
@@ -306,7 +306,7 @@ Shader "MarchingCubes/GrassLabGround"
             // 2nd octave: the warp's x channel (free; ~2.5 m against the ~4 m first octave)
             half macro = (half)(GrassValueNoise(xz * invMac, 0x4B12) * 0.32 + warpN.x * 0.18 + 0.5);
             float2 range = float2(_CoverageRange.x, max(_CoverageRange.y, _CoverageRange.x + 1e-3));
-            // centred (review): the noise moves the coverage both ways, so dense grass stays dense on average (no mud under it)
+            // centred offset: cov + _CoverageNoise x 2 x (macro - 0.5) moves the coverage both ways, so dense grass stays dense on average (no mud under it)
             half dense = (half)smoothstep(range.x, range.y, cov + _CoverageNoise * 2.0h * (macro - 0.5h));
             half shade = (half)smoothstep(range.x, range.y, cov);   // the blades' shade: the coverage alone
             half bald = 1.0h - dense;

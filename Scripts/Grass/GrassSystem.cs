@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using UnityEngine;
+using UnityEngine.Profiling;
 using UnityEngine.Rendering;
 
 // GPU-resident grass. Owns the blade pool, the compute pipeline
@@ -40,6 +41,12 @@ public sealed class GrassSystem : System.IDisposable
     [StructLayout(LayoutKind.Sequential)]
     struct SlotRef { public uint slot, bladeBase, flags, pad1; }   // flags: SlotMain | SlotShadow (= GRASS_SLOT_*)
     const uint SlotMain = 1u, SlotShadow = 2u;
+
+    // The GPU sampler around the per-frame cull (CSClearArgs, CSCull, CSFinalizeArgs, the args copy): GrassLabPerf reads
+    // its Recorder (shrub GPU system plan, Task 1). Every layer records into the same sampler (one total per frame).
+    public const string CullSamplerName = "Grass.Cull";
+    static CustomSampler s_cullSampler;
+    static CustomSampler CullSampler => s_cullSampler ??= CustomSampler.Create(CullSamplerName, true);
 
     // GoT LOD (grass-ghost Task 6): 0 = high (7 segments, 15 vertices, morphs; GrassSettings.highLodSegments per layer,
     // Task 4), 1 = low (3 segments, 7 vertices).
@@ -81,7 +88,7 @@ public sealed class GrassSystem : System.IDisposable
     public static int LowSegmentsOf(GrassSettings s) => s.meadowLod ? Mathf.Min(LowStrip(s).Segments, MaxHighSegments) : LowSegments;
     public static int FarSegmentsOf(GrassSettings s) => s.meadowLod ? Mathf.Min(FarStrip(s).Segments, MaxHighSegments) : LowSegments;
     // The level the shadow bin draws: grass the 3-segment low strip (shadowFullStrip: the high one); a meadowLod layer its
-    // low strip (shadowFullStrip: collapsed heads still cast) or its far one (the plain straws' 3-segment stem, as before).
+    // low strip (shadowFullStrip: collapsed heads still cast) or its far one (the plain straws' 4-segment stem with a 2-row head).
     public static int ShadowLevelOf(GrassSettings s) => s.meadowLod ? (s.shadowFullStrip ? 1 : FarLevel) : (s.shadowFullStrip ? 0 : 1);
     // Vertices of level l's strip (2 x segments + 1).
     public static int LevelVertices(GrassSettings s, int l) =>
@@ -166,6 +173,7 @@ public sealed class GrassSystem : System.IDisposable
     readonly int _capacity, _maxSlots, _lodCapacity;
 
     GraphicsBuffer _blades, _slotCounts, _slotExpected, _visibleSlots, _visibleBlades, _counters, _args, _indices;
+    CommandBuffer _cullCmd;   // Render's cull, reused every frame (inside the Grass.Cull sampler)
     readonly int _kClearSlot, _kMeasure, _kScatter, _kClearArgs, _kCull, _kFinalize;
 
     readonly Slot[] _slots;
@@ -190,6 +198,9 @@ public sealed class GrassSystem : System.IDisposable
     public bool HiZActive { get; private set; }
     // Per-instance switch on top of GrassSettings.occlusionCulling (GrassLab's H key; never writes the asset).
     public bool occlusionEnabled = true;
+    // The one camera this system's draws go to (shrub GPU system plan, Task 2: GrassLab's 6 key turns "extra cameras" off
+    // by setting it to the Game camera). Null: every camera draws the list (the Scene view and reflections included).
+    public Camera drawCamera;
     // Grass ground pass Task 2 (the thatch layer): the layer whose bald spots this one fills (GrassSettings.baldDensityBoost
     // > 0). Its clump field and type map go to this system's scatter as _GrassMain*. Null, or boost 0: no bald boost.
     public GrassSettings coverageSource;
@@ -970,7 +981,9 @@ public sealed class GrassSystem : System.IDisposable
         float fadeEnd = _settings.fadeEnd;
         Vector4 pixelFloor = PixelFloor(cam, _settings);
         float pad = MaxBladeHeight(_settings) * 1.2f;   // tallest blade plus its lean
-        GeometryUtility.CalculateFrustumPlanes(cam, _planes);
+        // F2 freeze cull: the frozen camera keeps its eye (cull, LOD, thinning, draw bounds) and planes; else live.
+        eye = PlantCullFreeze.CullEye(cam, eye);
+        PlantCullFreeze.CullPlanes(cam, _planes);
         for (int i = 0; i < 6; i++)
         {
             var pn = _planes[i].normal;
@@ -1013,47 +1026,55 @@ public sealed class GrassSystem : System.IDisposable
         DispatchedSlots = n;
         CulledThreads = n * _capacity;
 
-        _cs.SetBuffer(_kClearArgs, kCounters, _counters);
-        _cs.Dispatch(_kClearArgs, 1, 1, 1);
+        // The cull, recorded into one reused CommandBuffer inside the Grass.Cull GPU sampler and executed right away
+        // (Graphics.ExecuteCommandBuffer: the same kernels in the same order as the direct dispatches it replaces).
+        var cmd = _cullCmd ??= new CommandBuffer { name = CullSamplerName + " cmd" };   // not the sampler's name: no nested same-named scope
+        cmd.Clear();
+        cmd.BeginSample(CullSampler);
+        cmd.SetComputeBufferParam(_cs, _kClearArgs, kCounters, _counters);
+        cmd.DispatchCompute(_cs, _kClearArgs, 1, 1, 1);
 
         if (n > 0)
         {
-            _visibleSlots.SetData(_slotRefs, 0, 0, n);
-            _cs.SetBuffer(_kCull, kVisibleSlots, _visibleSlots);
-            _cs.SetBuffer(_kCull, kSlotCounts, _slotCounts);
-            _cs.SetBuffer(_kCull, kBlades, _blades);
-            _cs.SetBuffer(_kCull, kVisibleBlades, _visibleBlades);
-            _cs.SetBuffer(_kCull, kCounters, _counters);
-            _cs.SetInt(kVisibleSlotCount, n);
-            _cs.SetInt(kSlotCapacity, _capacity);
-            _cs.SetInt(kLodCapacity, _lodCapacity);
-            _cs.SetVectorArray(kFrustumPlanes, _planeVec);
-            _cs.SetVector(kCamPos, eye);
-            _cs.SetFloat(kThinStart, _settings.thinStart);
-            _cs.SetFloat(kFadeEnd, fadeEnd);
-            _cs.SetFloat(kHighLodDist, _settings.highLodDistance);
+            cmd.SetBufferData(_visibleSlots, _slotRefs, 0, 0, n);
+            cmd.SetComputeBufferParam(_cs, _kCull, kVisibleSlots, _visibleSlots);
+            cmd.SetComputeBufferParam(_cs, _kCull, kSlotCounts, _slotCounts);
+            cmd.SetComputeBufferParam(_cs, _kCull, kBlades, _blades);
+            cmd.SetComputeBufferParam(_cs, _kCull, kVisibleBlades, _visibleBlades);
+            cmd.SetComputeBufferParam(_cs, _kCull, kCounters, _counters);
+            cmd.SetComputeIntParam(_cs, kVisibleSlotCount, n);
+            cmd.SetComputeIntParam(_cs, kSlotCapacity, _capacity);
+            cmd.SetComputeIntParam(_cs, kLodCapacity, _lodCapacity);
+            cmd.SetComputeVectorArrayParam(_cs, kFrustumPlanes, _planeVec);
+            cmd.SetComputeVectorParam(_cs, kCamPos, eye);
+            cmd.SetComputeFloatParam(_cs, kThinStart, _settings.thinStart);
+            cmd.SetComputeFloatParam(_cs, kFadeEnd, fadeEnd);
+            cmd.SetComputeFloatParam(_cs, kHighLodDist, _settings.highLodDistance);
             // meadow pass Task 6: grass never reaches the far bin (no dither: its binning is exactly as before)
-            _cs.SetFloat(kFarLodDist, _meadow ? Mathf.Max(_settings.farLodDistance, _settings.highLodDistance) : 1e30f);
-            _cs.SetFloat(kLodDither, _meadow ? Mathf.Max(0f, _settings.lodDither) : 0f);
-            _cs.SetInt(kShadowRegion, _shadowRegion);
-            _cs.SetFloat(kShortBladeHeight, _settings.shortBladeHeight);
-            _cs.SetFloat(kBoundsRadius, pad);
-            _cs.SetVector(kPixelFloor, pixelFloor);
-            _cs.SetVector(kShadowParams, new Vector4(shadows ? _settings.shadowDistance : 0f, _settings.shadowFadeBand, 0f, 0f));
-            _cs.SetVector(kShadowSweep, new Vector4(shadowDir.x, shadowDir.y, shadowDir.z, sweep));
-            BindHiZ(cam);
-            _cs.Dispatch(_kCull, (n * _capacity + 63) / 64, 1, 1);
+            cmd.SetComputeFloatParam(_cs, kFarLodDist, _meadow ? Mathf.Max(_settings.farLodDistance, _settings.highLodDistance) : 1e30f);
+            cmd.SetComputeFloatParam(_cs, kLodDither, _meadow ? Mathf.Max(0f, _settings.lodDither) : 0f);
+            cmd.SetComputeIntParam(_cs, kShadowRegion, _shadowRegion);
+            cmd.SetComputeFloatParam(_cs, kShortBladeHeight, _settings.shortBladeHeight);
+            cmd.SetComputeFloatParam(_cs, kBoundsRadius, pad);
+            cmd.SetComputeVectorParam(_cs, kPixelFloor, pixelFloor);
+            cmd.SetComputeVectorParam(_cs, kShadowParams, new Vector4(shadows ? _settings.shadowDistance : 0f, _settings.shadowFadeBand, 0f, 0f));
+            cmd.SetComputeVectorParam(_cs, kShadowSweep, new Vector4(shadowDir.x, shadowDir.y, shadowDir.z, sweep));
+            BindHiZ(cmd, cam);
+            cmd.DispatchCompute(_cs, _kCull, (n * _capacity + 63) / 64, 1, 1);
 
-            _cs.SetBuffer(_kFinalize, kCounters, _counters);
-            _cs.SetInt(kLodCapacity, _lodCapacity);
-            _cs.Dispatch(_kFinalize, 1, 1, 1);
-            Graphics.CopyBuffer(_counters, _args);
+            cmd.SetComputeBufferParam(_cs, _kFinalize, kCounters, _counters);
+            cmd.SetComputeIntParam(_cs, kLodCapacity, _lodCapacity);
+            cmd.DispatchCompute(_cs, _kFinalize, 1, 1, 1);
+            cmd.CopyBuffer(_counters, _args);
         }
+        cmd.EndSample(CullSampler);
+        Graphics.ExecuteCommandBuffer(cmd);
 
         if (n == 0) { for (int l = 0; l < LodCount; l++) VisibleCounts[l] = 0; OccludedCount = 0; ShadowCasterCount = 0; return; }
 
         var rp = new RenderParams(_material)
         {
+            camera = drawCamera,   // null: every camera
             worldBounds = new Bounds(eye, Vector3.one * (fadeEnd * 2f + 100f)),
             // the LOD draws never cast: the shadow bin below does (blades the camera cannot see still cast)
             shadowCastingMode = ShadowCastingMode.Off,
@@ -1089,6 +1110,7 @@ public sealed class GrassSystem : System.IDisposable
         // so cascades that cannot hold a caster skip it.
         var srp = new RenderParams(_material)
         {
+            camera = drawCamera,
             worldBounds = new Bounds(eye, Vector3.one * (2f * shadowReach)),
             shadowCastingMode = ShadowCastingMode.ShadowsOnly,
             receiveShadows = false,
@@ -1194,23 +1216,23 @@ public sealed class GrassSystem : System.IDisposable
 
     // Last frame's pyramid for this camera (GrassHiZFeature), or _GrassHiZSize = 0 so CSCull skips occlusion. The
     // kernel always needs a texture bound, so the off case binds a 1x1 stand-in.
-    void BindHiZ(Camera cam)
+    void BindHiZ(CommandBuffer cmd, Camera cam)
     {
         GrassHiZFeature.Pyramid p = null;
         bool on = _settings.occlusionCulling && occlusionEnabled && GrassHiZFeature.TryGet(cam, out p);
         HiZActive = on;
         if (!on)
         {
-            _cs.SetTexture(_kCull, kGrassHiZ, Texture2D.whiteTexture);
-            _cs.SetVector(kGrassHiZSize, Vector4.zero);
+            cmd.SetComputeTextureParam(_cs, _kCull, kGrassHiZ, Texture2D.whiteTexture);
+            cmd.SetComputeVectorParam(_cs, kGrassHiZSize, Vector4.zero);
             return;
         }
-        _cs.SetTexture(_kCull, kGrassHiZ, p.atlas);
-        _cs.SetMatrix(kGrassHiZViewProj, p.viewProj);
-        _cs.SetVector(kGrassHiZSize, new Vector4(p.depthWidth * 0.5f, p.depthHeight * 0.5f, p.mipCount, 0f));
-        _cs.SetVectorArray(kGrassHiZMips, p.mips);
-        _cs.SetVector(kGrassHiZParams, new Vector4(p.reversedZ ? 1f : 0f, Mathf.Max(0f, _settings.occlusionDepthMargin), p.flipY ? 1f : 0f, _settings.bladeWidth));
-        _cs.SetVector(kGrassHiZCamFwd, p.camForward);
+        cmd.SetComputeTextureParam(_cs, _kCull, kGrassHiZ, p.atlas);
+        cmd.SetComputeMatrixParam(_cs, kGrassHiZViewProj, p.viewProj);
+        cmd.SetComputeVectorParam(_cs, kGrassHiZSize, new Vector4(p.depthWidth * 0.5f, p.depthHeight * 0.5f, p.mipCount, 0f));
+        cmd.SetComputeVectorArrayParam(_cs, kGrassHiZMips, p.mips);
+        cmd.SetComputeVectorParam(_cs, kGrassHiZParams, new Vector4(p.reversedZ ? 1f : 0f, Mathf.Max(0f, _settings.occlusionDepthMargin), p.flipY ? 1f : 0f, _settings.bladeWidth));
+        cmd.SetComputeVectorParam(_cs, kGrassHiZCamFwd, p.camForward);
     }
 
     // The per-draw layer uniforms (Grass.shader), shared by every bin:
@@ -1268,5 +1290,6 @@ public sealed class GrassSystem : System.IDisposable
         _counters?.Dispose(); _counters = null;
         _args?.Dispose(); _args = null;
         _indices?.Dispose(); _indices = null;
+        _cullCmd?.Release(); _cullCmd = null;
     }
 }

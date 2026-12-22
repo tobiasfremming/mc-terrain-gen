@@ -1,0 +1,411 @@
+using System;
+using System.Threading;
+using NUnit.Framework;
+using UnityEngine;
+
+namespace TerrainGen.Tests
+{
+    // The layered wind's maths (Scripts/WindSystem). Unity-free: also runs offline, Tools~/WindHarness. One seed.
+    public class WindModelTests
+    {
+        sealed class Terrain : IWindTerrain
+        {
+            public Func<double, double, float> f;
+            public float Height(double mx, double mz, float filter) => f(mx, mz);
+        }
+
+        // A map from a height function (0..1, sea 0.67) and an optional pressure function; all land by default.
+        static WindMapData Map(Func<float, float, float> height = null, Func<float, float, float> pressure = null, float vapour = 0.5f)
+        {
+            const int w = 160, h = 90;
+            var m = new WindMapData
+            {
+                width = w, height = h, seaLevel = 0.67f, worldScale = 1.75f, maxCoastDistance = 0.35f, settingsHash = 7,
+                elevation = new float[w * h], coast = new float[w * h], pressure = new float[w * h],
+                temperature = new float[w * h], precipitation = new float[w * h], vapour = new float[w * h],
+            };
+            for (int j = 0; j < h; j++)
+                for (int i = 0; i < w; i++)
+                {
+                    float u = (i + 0.5f) / w, v = (j + 0.5f) / h; int c = j * w + i;
+                    m.elevation[c] = height != null ? height(u, v) : 0.69f;
+                    m.pressure[c] = pressure != null ? pressure(u, v) : 0.5f + 0.2f * Mathf.Cos(9f * v);
+                    m.coast[c] = 1f; m.temperature[c] = 0.5f; m.precipitation[c] = 0.4f; m.vapour[c] = vapour;
+                }
+            return m;
+        }
+
+        static WindParams P() => new WindParams();
+
+        static WindWorldState Uniform(WindModel m, Vector2 v)
+        {
+            var s = m.NewState();
+            for (int i = 0; i < s.wind.Length; i++) s.wind[i] = v;
+            return s;
+        }
+
+        // The centre of a local tile near the middle of the map, so test terrain can be placed in it.
+        static void Centre(WindModel m, out double x, out double z)
+        {
+            x = Math.Round(m.frame.WidthM * 0.5 / m.local.Spacing) * m.local.Spacing;
+            z = Math.Round(m.frame.HeightM * 0.7 / m.local.Spacing) * m.local.Spacing;
+        }
+
+        static (WindModel m, double x, double z) Local(Func<double, double, float> f, Action<WindParams> tune = null)
+        {
+            var p = P(); tune?.Invoke(p);
+            var map = Map();
+            Centre(new WindModel(map, p), out double x, out double z);
+            return (new WindModel(map, p, new Terrain { f = (a, b) => f(a - x, b - z) }), x, z);
+        }
+
+        const WindTerms kFlow = WindTerms.TerrainFlow;
+
+        // ---- world
+
+        [Test]
+        public void World_IsPureFunctionOfTime()
+        {
+            var m = new WindModel(Map(), P());
+            var a = m.NewState(); var b = m.NewState();
+            m.world.Evaluate(5000, a);
+            m.world.Evaluate(91234, b); m.world.Evaluate(12, b); m.world.Evaluate(5000, b);
+            CollectionEqual(a.wind, b.wind);
+        }
+
+        static void CollectionEqual(Vector2[] a, Vector2[] b)
+        {
+            for (int i = 0; i < a.Length; i++) Assert.IsTrue(a[i].x == b[i].x && a[i].y == b[i].y, "cell " + i);
+        }
+
+        [Test]
+        public void World_ChangesSmoothly()
+        {
+            var m = new WindModel(Map(), P());
+            var a = m.NewState(); var b = m.NewState();
+            float worst = 0f, moved = 0f;
+            for (int k = 0; k < 40; k++)
+            {
+                double t = 300.0 + k * 997.0;
+                m.world.Evaluate(t, a); m.world.Evaluate(t + 0.5, b);
+                for (int i = 0; i < a.wind.Length; i++) worst = Mathf.Max(worst, (a.wind[i] - b.wind[i]).magnitude);
+                m.world.Evaluate(t + 60.0, b);
+                for (int i = 0; i < a.wind.Length; i++) moved += (a.wind[i] - b.wind[i]).magnitude / a.wind.Length / 40f;
+            }
+            Assert.Less(worst, 0.5f, "largest change in half a second, m/s");
+            Assert.Greater(moved, 0.02f, "mean change in a minute, m/s");
+        }
+
+        [Test]
+        public void World_StormsBornAndDieAtZero()
+        {
+            var p = P();
+            float grownMax = 0f;
+            for (int slot = 0; slot < p.stormSlots; slot++)
+            {
+                var prev = WindWorldLayer.StormAt(slot, 0, p, 1.78f);
+                for (double t = 5; t < 40000; t += 5)
+                {
+                    var s = WindWorldLayer.StormAt(slot, t, p, 1.78f);
+                    if ((s.pos - prev.pos).magnitude > 0.05f) Assert.Less(Mathf.Max(s.grown, prev.grown), 1e-3f, $"slot {slot} jumped at {t} while visible");
+                    grownMax = Mathf.Max(grownMax, s.grown);
+                    prev = s;
+                }
+            }
+            Assert.Greater(grownMax, 0.99f);
+        }
+
+        [Test]
+        public void World_SeasonFlipsHemispheres()
+        {
+            // land in the west half, sea in the east
+            var p = P();
+            var m = new WindModel(Map((u, v) => u < 0.5f ? 0.72f : 0.6f, (u, v) => 0.5f), p);
+            var s = m.NewState();
+            double quarter = p.yearDays * p.DaySeconds * 0.25;
+            float LandMinusSea(float v)
+            {
+                int j = (int)(v * s.h);
+                return s.pressure[j * s.w + s.w / 5] - s.pressure[j * s.w + s.w * 4 / 5];
+            }
+            m.world.Evaluate(quarter, s, WindTerms.Season);
+            Assert.Less(LandMinusSea(0.8f), -0.05f, "northern summer: low over northern land");
+            Assert.Greater(LandMinusSea(0.2f), 0.05f, "southern winter: high over southern land");
+            m.world.Evaluate(3 * quarter, s, WindTerms.Season);
+            Assert.Greater(LandMinusSea(0.8f), 0.05f, "half a year later it is the other way round");
+        }
+
+        [Test]
+        public void World_OutsideMapIsFinite()
+        {
+            var m = new WindModel(Map(), P());
+            var s = m.NewState(); m.world.Evaluate(100, s);
+            foreach (var q in new[] { new Vector2(-50000f, -50000f), new Vector2(1e7f, 1000f), new Vector2(0f, 0f), new Vector2((float)m.frame.WidthM, (float)m.frame.HeightM) })
+            {
+                var w = m.Sample(s, q.x, q.y, 2f);
+                Assert.IsTrue(IsFinite(w.velocity) && w.Speed < 60f, $"{q}: {w.velocity}");
+            }
+        }
+
+        static bool IsFinite(Vector3 v) => !(float.IsNaN(v.x + v.y + v.z) || float.IsInfinity(v.x + v.y + v.z));
+
+        [Test]
+        public void MapData_BytesRoundTrip()
+        {
+            var a = Map((u, v) => 0.5f + 0.4f * u * v);
+            var b = WindMapData.FromBytes(a.ToBytes());
+            Assert.IsNotNull(b);
+            Assert.AreEqual(a.settingsHash, b.settingsHash);
+            for (int i = 0; i < a.elevation.Length; i += 97)
+            {
+                Assert.AreEqual(a.elevation[i], b.elevation[i], 0f);
+                Assert.AreEqual(a.pressure[i], b.pressure[i], 1e-4f);
+            }
+            Assert.IsNull(WindMapData.FromBytes(new byte[] { 1, 2, 3 }), "junk is refused");
+            Assert.IsNull(WindMapData.FromBytes(null));
+        }
+
+        [Test]
+        public void Moisture_SurvivesTimeJumps()
+        {
+            var m = new WindModel(Map(), P());
+            var s = m.NewState(); var q = new WindMoisture(m);
+            foreach (double t in new[] { 0.0, 0.5, 1.0, 1.0, 500000.0, 3.0, 63.0 })
+            {
+                m.world.Evaluate(t, s); q.Advance(s);
+                foreach (float v in s.moisture) Assert.IsTrue(v >= 0f && v <= 1f, "t " + t);
+            }
+        }
+
+        // ---- the solve
+
+        static float[] Layer(int n, Func<int, int, float> h)
+        {
+            var a = new float[n * n];
+            for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) a[j * n + i] = h(i, j);
+            return a;
+        }
+
+        [Test]
+        public void Solve_FlatReturnsInput()
+        {
+            var r = new float[64 * 64 * 4];
+            WindFlowSolver.Solve(Layer(64, (i, j) => 400f), 64, 64, r);
+            for (int c = 0; c < 64 * 64; c += 31)
+            {
+                Assert.AreEqual(1f, r[c * 4], 1e-4f); Assert.AreEqual(0f, r[c * 4 + 1], 1e-4f);
+                Assert.AreEqual(0f, r[c * 4 + 2], 1e-4f); Assert.AreEqual(1f, r[c * 4 + 3], 1e-4f);
+            }
+        }
+
+        [Test]
+        public void Solve_ConservesFlow()
+        {
+            var r = new float[128 * 128 * 4];
+            float err = WindFlowSolver.Solve(Layer(128, (i, j) => 400f - 260f * Mathf.Exp(-((i - 64) * (i - 64) + (j - 50) * (j - 50)) / 200f)), 128, 128, r);
+            Assert.Less(err, 0.02f);
+        }
+
+        [Test]
+        public void Solve_CrestAndPassFasterThanOpen()
+        {
+            // a north-south ridge across an east wind, with a gap in it
+            var r = new float[128 * 128 * 4];
+            WindFlowSolver.Solve(Layer(128, (i, j) => 400f - 250f * Mathf.Exp(-(i - 64) * (i - 64) / 40f) * (1f - Mathf.Exp(-(j - 64) * (j - 64) / 60f))), 128, 128, r);
+            float open = r[(64 * 128 + 12) * 4], pass = r[(64 * 128 + 64) * 4], crest = r[(24 * 128 + 64) * 4];
+            Assert.Greater(pass, 1.15f * open, "pass");
+            Assert.Greater(crest, 1.15f * open, "crest");
+        }
+
+        // ---- terrain
+
+        [Test]
+        public void Terrain_LeeCalmerThanWindward()
+        {
+            var (m, x, z) = Local((a, b) => 350f * (float)Math.Exp(-a * a / (2 * 250.0 * 250.0)));
+            var s = Uniform(m, new Vector2(10f, 0f));
+            const WindTerms noHeat = WindTerms.All & ~(WindTerms.Slope | WindTerms.Coast);   // t = 0 is midnight: downslope wind in the lee
+            float lee = m.Sample(s, x + 450, z, 2f, true, noHeat).Speed, windward = m.Sample(s, x - 450, z, 2f, true, noHeat).Speed, crest = m.Sample(s, x, z, 2f, true, noHeat).Speed;
+            Assert.Less(lee, 0.7f * windward, $"lee {lee}, windward {windward}");
+            Assert.Greater(crest, windward, $"crest {crest}");
+        }
+
+        [Test]
+        public void Terrain_ValleyTurnsObliqueWind()
+        {
+            // a valley running north, wind from the south-west at 45 degrees
+            var (m, x, z) = Local((a, b) => 300f * (1f - (float)Math.Exp(-a * a / (2 * 300.0 * 300.0))));
+            var s = Uniform(m, new Vector2(7f, 7f));
+            Vector2 v = m.Sample(s, x, z, 2f, true, WindTerms.TerrainFlow | WindTerms.Valley).Horizontal;
+            float toAxis = Mathf.Atan2(Mathf.Abs(v.x), Mathf.Abs(v.y)) * Mathf.Rad2Deg;
+            Assert.Less(toAxis, 45f * 0.7f, $"degrees from the valley axis, wind {v}");
+            Vector2 across = m.Sample(Uniform(m, new Vector2(10f, 0f)), x, z, 2f, true, WindTerms.Valley).Horizontal;
+            Assert.Greater(across.magnitude, 5f, "a wind straight across does not die");
+        }
+
+        [Test]
+        public void Terrain_ShelterFloor()
+        {
+            var p = P();
+            var (m, x, z) = Local((a, b) => a < 0 ? 900f : 0f);   // a cliff upwind
+            float v = m.Sample(Uniform(m, new Vector2(10f, 0f)), x + 60, z, 2f, true, WindTerms.Shelter).Speed;
+            Assert.AreEqual(10f * p.shelterFloor, v, 0.4f);
+        }
+
+        static float Hills(double a, double b) => 120f * (float)(Math.Sin(a / 310.0) * Math.Cos(b / 270.0) + 0.5 * Math.Sin(a / 130.0 + b / 170.0));
+
+        [Test]
+        public void Tiles_Seamless()
+        {
+            var (m, x, z) = Local(Hills);
+            var s = Uniform(m, new Vector2(8f, 5f));
+            float worst = 0f; Vector3 prev = default;
+            for (int i = 0; i <= 3000; i++)   // 6 km in 2 m steps, over several tile edges
+            {
+                Vector3 v = m.Sample(s, x - 3000 + i * 2.0, z + 13, 2f).velocity;
+                if (i > 0) worst = Mathf.Max(worst, (v - prev).magnitude);
+                prev = v;
+            }
+            Assert.Less(worst, 0.6f, "largest change over 2 m, m/s");
+        }
+
+        [Test]
+        public void Tiles_OrderIndependent()
+        {
+            var (a, x, z) = Local(Hills); var (b, _, _) = Local(Hills);
+            var sa = Uniform(a, new Vector2(8f, 5f));
+            for (int i = 0; i < 6; i++) a.Sample(sa, x + 9000 - 3000 * i, z + 2500 * i, 2f);   // arrive from far away
+            Vector3 va = a.Sample(sa, x + 77, z - 33, 2f).velocity, vb = b.Sample(sa, x + 77, z - 33, 2f).velocity;
+            Assert.IsTrue(va.x == vb.x && va.y == vb.y && va.z == vb.z, $"{va} / {vb}");
+        }
+
+        [Test]
+        public void Tiles_EvictionKeepsAnswer()
+        {
+            var (m, x, z) = Local(Hills, p => p.maxTiles = 9);
+            var s = Uniform(m, new Vector2(8f, 5f));
+            Vector3 a = m.Sample(s, x, z, 2f).velocity;
+            for (int i = 0; i < 8; i++) m.Sample(s, x + 6000 + 5000 * i, z, 2f);
+            Vector3 b = m.Sample(s, x, z, 2f).velocity;
+            Assert.IsTrue(a.x == b.x && a.z == b.z);
+        }
+
+        [Test]
+        public void Grid_MatchesSample()
+        {
+            var (m, x, z) = Local(Hills);
+            var s = Uniform(m, new Vector2(8f, 5f));
+            var g = new WindGrid(m, WindLayer.Local, x, z, 40, 20, 10);
+            var d = new WindSample[200];
+            g.Compose(s, 2f, d);
+            for (int k = 0; k < 200; k += 7)
+            {
+                Vector3 v = m.Sample(s, x + (k % 20 + 0.5) * 40, z + (k / 20 + 0.5) * 40, 2f).velocity;
+                Assert.IsTrue(v.x == d[k].velocity.x && v.z == d[k].velocity.z);
+            }
+        }
+
+        [Test]
+        public void MapSize_FlatWindUnchanged()
+        {
+            var a = P(); var b = P(); b.mapHeightKm = 100f;
+            var ma = new WindModel(Map(), a); var mb = new WindModel(Map(), b);
+            var sa = ma.NewState(); var sb = mb.NewState();
+            ma.world.Evaluate(4000, sa); mb.world.Evaluate(4000, sb);
+            foreach (float v in new[] { 0.2f, 0.45f, 0.8f })
+            {
+                float va = ma.Sample(sa, ma.frame.WidthM * 0.4, ma.frame.HeightM * v, 2f).Speed, vb = mb.Sample(sb, mb.frame.WidthM * 0.4, mb.frame.HeightM * v, 2f).Speed;
+                Assert.AreEqual(va, vb, 0.05f * va + 0.05f, $"at {v}");
+            }
+        }
+
+        [Test]
+        public void Height_ApproachesWorldWind()
+        {
+            var (m, x, z) = Local((a, b) => 350f * (float)Math.Exp(-a * a / (2 * 250.0 * 250.0)));
+            var s = Uniform(m, new Vector2(10f, 3f));
+            var hi = m.Sample(s, x + 400, z, 2000f);
+            Assert.Less((hi.Horizontal - hi.world).magnitude, 0.1f * hi.world.magnitude);
+            Assert.Less(m.Sample(s, x + 400, z, 2f).Speed, 0.7f * hi.Speed, "slower near the ground");
+        }
+
+        // ---- heat
+
+        [Test]
+        public void Slope_DayUpNightDown()
+        {
+            var (m, x, z) = Local((a, b) => (float)Math.Max(0.0, Math.Min(500.0, 250.0 + 0.3 * a)));   // rises to the east
+            var s = Uniform(m, Vector2.zero);
+            s.time = m.p.DaySeconds * 15 / 24.0;
+            Assert.Greater(m.Sample(s, x, z, 2f).velocity.x, 0.3f, "afternoon: upslope");
+            s.time = m.p.DaySeconds * 2.5 / 24.0;
+            Assert.Less(m.Sample(s, x, z, 2f).velocity.x, -0.3f, "night: downslope");
+            float worst = 0f, prev = 0f;
+            for (int i = 0; i <= 2880; i++)
+            {
+                s.time = m.p.DaySeconds * i / 2880.0;
+                float v = m.Sample(s, x, z, 2f).velocity.x;
+                if (i > 0) worst = Mathf.Max(worst, Mathf.Abs(v - prev));
+                prev = v;
+            }
+            Assert.Less(worst, 0.05f, "no flip at sunrise (change per half minute of the day)");
+        }
+
+        [Test]
+        public void Coast_DayInlandNightSeaward()
+        {
+            // land in the east half; the coast distance is |u - 0.5| in noise units / maxCoastDistance
+            var map = Map((u, v) => 0.67f + 0.3f * (u - 0.5f));
+            for (int j = 0; j < map.height; j++)
+                for (int i = 0; i < map.width; i++)
+                    map.coast[j * map.width + i] = Mathf.Min(1f, Mathf.Abs((i + 0.5f) / map.width - 0.5f) * map.Aspect * map.worldScale / map.maxCoastDistance);
+            var m = new WindModel(map, P());
+            var s = Uniform(m, Vector2.zero);
+            double x = m.frame.WidthM * 0.5, z = m.frame.HeightM * 0.6;
+            foreach (double off in new[] { 6000.0, -6000.0 })
+            {
+                s.time = m.p.DaySeconds * 15 / 24.0;
+                Assert.Greater(m.Sample(s, x + off, z, 2f, true, WindTerms.Coast).velocity.x, 0.3f, $"day, {off} m from the coast: toward land");
+                s.time = m.p.DaySeconds * 2.5 / 24.0;
+                Assert.Less(m.Sample(s, x + off, z, 2f, true, WindTerms.Coast).velocity.x, -0.3f, "night: toward the sea");
+            }
+        }
+
+        // ---- trees
+
+        [Test]
+        public void Exposure_IndependentOfTimeAndOrder()
+        {
+            var (a, x, z) = Local(Hills); var (b, _, _) = Local(Hills);
+            var s = a.NewState();
+            a.world.Evaluate(77777, s); a.Sample(s, x + 5000, z, 2f); a.LongTermWind(x + 9000, z + 300);
+            Vector2 ea = a.LongTermWind(x + 10, z + 20), eb = b.LongTermWind(x + 10, z + 20);
+            Assert.IsTrue(ea.x == eb.x && ea.y == eb.y, $"{ea} / {eb}");
+            Assert.Greater(ea.x, ea.y, "strong above mean");
+        }
+
+        [Test]
+        public void Exposure_CrestAboveValley()
+        {
+            var (m, x, z) = Local((a, b) => 150f * (float)Math.Cos(a / 200.0));   // ridges 1.26 km apart
+            float crest = m.LongTermWind(x, z).x, valley = m.LongTermWind(x + Math.PI * 200.0, z).x;
+            Assert.Greater(crest, 1.4f * valley, $"crest {crest}, valley {valley}");
+            float limit = 0.5f * (crest + valley);
+            Assert.Greater(m.Suitability(x + Math.PI * 200.0, z, limit, 1f), 0.9f);
+            Assert.Less(m.Suitability(x, z, limit, 1f), 0.1f);
+            Assert.AreEqual(1f, m.Suitability(x, z, 0f, 1f), 0f, "0 = rule off");
+        }
+
+        [Test]
+        public void Exposure_ParallelCallersAgree()
+        {
+            var (m, x, z) = Local(Hills);
+            var got = new Vector2[8]; var threads = new Thread[8];
+            for (int i = 0; i < 8; i++) { int k = i; threads[k] = new Thread(() => got[k] = m.LongTermWind(x + 5, z + 5)); }
+            foreach (var t in threads) t.Start();
+            foreach (var t in threads) t.Join();
+            for (int i = 1; i < 8; i++) Assert.IsTrue(got[i].x == got[0].x && got[i].y == got[0].y);
+            Assert.AreEqual(4, m.local.Baked, "each tile baked once");
+        }
+    }
+}

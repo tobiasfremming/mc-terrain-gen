@@ -13,12 +13,19 @@ using UnityEngine.Rendering;
 //   O occluder wall (placed in front of the camera), H Hi-Z occlusion culling on/off (for measuring it),
 //   B three wandering test benders (rolling spheres that trample the grass like characters; B again clears them),
 //   T the thatch layer (short, dense under-grass near the camera; grass ground pass Task 2) on/off,
-//   Y the straw layer (sparse tufts of dry stems in eight kinds near the camera; straws/thatch/ground pass Task 4, meadow pass Task 2) on/off,
+//   Y the straw layers (sparse tufts of dry stems, five kinds, plus the hanging-head layer: oats, reed plumes, foxtail barley = eight kinds; straws/thatch/ground pass Task 4, meadow pass Task 2) on/off,
 //   U the flower layer (sparse patches of simple flowers in eight kinds near the camera; straws/thatch/ground pass Task 6) on/off,
 //   I the tall-grass stands (large patches of wheat/rye/barley-like stems and a few wild oats; meadow pass Task 2) on/off,
 //   P the meadow weeds (plantain and dandelion leaf rosettes, small ferns, sorrel; meadow pass Task 4) on/off,
 //   J the six procedural hazel shrubs (procedural shrub plan Task 4; fixed seeds, in the meadow near the start view) on/off,
-//   K the shrub debug view: off -> colour by branch level (leaves green) -> wind response as heat -> off
+//   K the shrub debug view: off -> colour by branch level (leaves green) -> wind response as heat -> off,
+//   1-6 A/B part toggles (shrub GPU system plan, Task 2): 1 bark, 2 leaves, 3 leaf shadows, 4 bark shadows, 5 wind step,
+//   6 extra cameras (off: shrubs and grass draw for the Game camera only, no Scene view / reflection),
+//   F4 the A/B sweep (every toggle off in turn + H, round robin x3, 1 s settle + 2 s median each; table on the HUD and
+//   in the log once; F4 again cancels; the toggles come back as they were; while it runs the load keys 1-6, H, R, O, B, T,
+//   Y, U, I, P, J, K and F2 are ignored),
+//   F2 freeze cull (Task 3): the grass and shrub culls keep the camera's eye, planes and Hi-Z pyramid of that moment (the
+//   frozen frustum drawn in yellow); fly away to see what was drawn; F2 again releases
 public class GrassLab : MonoBehaviour
 {
     public GrassSettings settings;
@@ -54,7 +61,7 @@ public class GrassLab : MonoBehaviour
     public float thatchTileMargin = 6f;
 
     [Header("Straw layer (Y)")]
-    [Tooltip("Sparse tufts of dry stems (wheat ears, plain reeds, foxtail heads, broken straws, nodding oats, reed plumes, foxtail barley, timothy) near the camera, more where the grass is bald: a third GrassSystem in cluster mode, drawn with Materials/GrassStraw.mat. Empty: settings.strawLayer (Config/GrassStrawSettings.asset).")]
+    [Tooltip("Sparse tufts of dry stems (wheat ears, plain reeds, foxtail heads, broken straws, timothy; the hanging-head kinds are settings.strawHeadLayer) near the camera, more where the grass is bald: a third GrassSystem in cluster mode, drawn with Materials/GrassStraw.mat. Empty: settings.strawLayer (Config/GrassStrawSettings.asset).")]
     public GrassSettings strawSettings;
     [Tooltip("Draw the straw layer (Y toggles).")]
     public bool strawsEnabled = true;
@@ -161,6 +168,9 @@ public class GrassLab : MonoBehaviour
     // stall or a domain reload leaves behind, unlike a running average.
     readonly float[] _frameMs = new float[120];
     int _frameCursor;
+    // GPU / CPU thread times + our compute's and URP's pass samplers (shrub GPU system plan, Task 1): ticked at the end
+    // of Update, printed under the HUD's first line.
+    GrassLabPerf _perf;
     bool _needScatter = true;
     int _settingsVersion = int.MinValue;   // GrassSettings.version last scattered with
 
@@ -215,6 +225,122 @@ public class GrassLab : MonoBehaviour
     float _shrubStatsAt = -10f;
     int[] _shrubCounts = new int[5];
     string _shrubLods = "";
+    int _shrubBarkVerts, _shrubBarkCasters, _shrubSegsStepped, _shrubCamsCulled;
+    // A/B part toggles (shrub GPU system plan, Task 2): keys 1-6, kept across a respawn; F4 sweeps them.
+    bool _tBark = true, _tLeaves = true, _tLeafShadows = true, _tBarkShadows = true, _tWind = true, _tExtraCams = true;
+
+    // Keys 1-6 -> every shrub (and 6 -> the grass systems' drawCamera, applied each frame in Update / NearLayer.Update).
+    void ApplyShrubToggles()
+    {
+        ShrubRenderer.ExtraCameras = _tExtraCams;
+        foreach (var s in _shrubs) if (s != null) ApplyShrubToggles(s);
+    }
+
+    void ApplyShrubToggles(ShrubRenderer s)
+    {
+        s.drawBark = _tBark;
+        s.drawLeaves = _tLeaves;
+        s.leafShadows = _tLeafShadows;
+        s.barkShadows = _tBarkShadows;
+        s.windStep = _tWind;
+    }
+
+    // H: Hi-Z occlusion of the grass and the shrubs (the near layers follow _sys every frame).
+    bool OcclusionOn => _sys != null ? _sys.occlusionEnabled : _shrubs.Count == 0 || _shrubs[0] == null || _shrubs[0].occlusionCulling;
+
+    void SetOcclusion(bool on)
+    {
+        if (_sys != null) _sys.occlusionEnabled = on;
+        foreach (var s in _shrubs) if (s != null) s.occlusionCulling = on;   // the O wall measures both
+    }
+
+    void SetToggles(bool bark, bool leaves, bool leafShadows, bool barkShadows, bool wind, bool extraCams)
+    {
+        _tBark = bark; _tLeaves = leaves; _tLeafShadows = leafShadows; _tBarkShadows = barkShadows; _tWind = wind; _tExtraCams = extraCams;
+        ApplyShrubToggles();
+    }
+
+    // The F4 rows: every part on (the base row), then one part off per row, then Hi-Z occlusion off.
+    List<GrassLabPerf.SweepConfig> BuildSweepConfigs()
+    {
+        var list = new List<GrassLabPerf.SweepConfig>(8);
+        void Add(string name, bool bark, bool leaves, bool leafSh, bool barkSh, bool wind, bool cams, bool occ) =>
+            list.Add(new GrassLabPerf.SweepConfig { name = name, apply = () => { SetToggles(bark, leaves, leafSh, barkSh, wind, cams); SetOcclusion(occ); } });
+        Add("all on",            true,  true,  true,  true,  true,  true,  true);
+        Add("1 bark off",        false, true,  true,  true,  true,  true,  true);
+        Add("2 leaves off",      true,  false, true,  true,  true,  true,  true);
+        Add("3 leaf shadows off", true, true,  false, true,  true,  true,  true);
+        Add("4 bark shadows off", true, true,  true,  false, true,  true,  true);
+        Add("5 wind off",        true,  true,  true,  true,  false, true,  true);
+        Add("6 extra cameras off", true, true, true,  true,  true,  false, true);
+        Add("H occlusion off",   true,  true,  true,  true,  true,  true,  false);
+        return list;
+    }
+
+    void ToggleSweep()
+    {
+        _perf ??= new GrassLabPerf();
+        if (_perf.Sweeping) { _perf.CancelSweep(); return; }
+        bool b = _tBark, l = _tLeaves, ls = _tLeafShadows, bs = _tBarkShadows, w = _tWind, c = _tExtraCams, occ = OcclusionOn;
+        _perf.StartSweep(BuildSweepConfigs(), () => { SetToggles(b, l, ls, bs, w, c); SetOcclusion(occ); });
+    }
+
+    static string OnOff(bool v) => v ? "on" : "off";
+
+    // ---- F2 freeze cull (shrub GPU system plan, Task 3): the grass and shrub culls keep _cam's view; fly out and look ----
+    bool _frozeCull;   // this lab froze PlantCullFreeze (so only it releases it)
+    Material _freezeLineMat;
+    readonly Vector3[] _freezeCorners = new Vector3[8];
+
+    void ToggleFreezeCull()
+    {
+        if (_frozeCull) { ReleaseFreezeCull(); return; }
+        PlantCullFreeze.Freeze(_cam);
+        _frozeCull = PlantCullFreeze.Active;
+        if (_frozeCull) RenderPipelineManager.endCameraRendering += DrawFrozenFrustum;
+    }
+
+    void ReleaseFreezeCull()
+    {
+        if (!_frozeCull) return;
+        _frozeCull = false;
+        RenderPipelineManager.endCameraRendering -= DrawFrozenFrustum;
+        if (PlantCullFreeze.Camera == _cam) PlantCullFreeze.Release();
+    }
+
+    // The frozen frustum's 12 edges as GL lines, over every Game / Scene view camera's finished frame (no depth test).
+    void DrawFrozenFrustum(ScriptableRenderContext ctx, Camera cam)
+    {
+        if (!PlantCullFreeze.Active || cam == null) return;
+        if (cam.cameraType != CameraType.Game && cam.cameraType != CameraType.SceneView) return;
+        if (_freezeLineMat == null)
+        {
+            var sh = Shader.Find("Hidden/Internal-Colored");
+            if (sh == null) return;
+            _freezeLineMat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave };
+            _freezeLineMat.SetInt("_SrcBlend", (int)BlendMode.SrcAlpha);
+            _freezeLineMat.SetInt("_DstBlend", (int)BlendMode.OneMinusSrcAlpha);
+            _freezeLineMat.SetInt("_Cull", (int)CullMode.Off);
+            _freezeLineMat.SetInt("_ZWrite", 0);
+            _freezeLineMat.SetInt("_ZTest", (int)CompareFunction.Always);
+        }
+        PlantCullFreeze.FrustumCorners(_freezeCorners);
+        GL.PushMatrix();
+        GL.LoadProjectionMatrix(cam.projectionMatrix);
+        GL.modelview = cam.worldToCameraMatrix;
+        _freezeLineMat.SetPass(0);
+        GL.Begin(GL.LINES);
+        GL.Color(new Color(1f, 0.85f, 0.1f, 0.9f));
+        for (int i = 0; i < 4; i++)
+        {
+            int j = (i + 1) & 3;
+            GL.Vertex(_freezeCorners[i]); GL.Vertex(_freezeCorners[j]);           // near rectangle
+            GL.Vertex(_freezeCorners[4 + i]); GL.Vertex(_freezeCorners[4 + j]);   // far rectangle
+            GL.Vertex(_freezeCorners[i]); GL.Vertex(_freezeCorners[4 + i]);       // side edge
+        }
+        GL.End();
+        GL.PopMatrix();
+    }
 
     void FillShrubDefaults()
     {
@@ -279,6 +405,8 @@ public class GrassLab : MonoBehaviour
             sr.drawEnabled = shrubsEnabled;
             sr.debugView = _shrubDebug;                                      // keep K and H across a respawn
             if (_sys != null) sr.occlusionCulling = _sys.occlusionEnabled;
+            sr.statsCamera = _cam;                                           // stats from the Game camera's cull only
+            ApplyShrubToggles(sr);                                           // keep 1-5 across a respawn
             go.SetActive(true);
             _shrubs.Add(sr);
         }
@@ -294,21 +422,24 @@ public class GrassLab : MonoBehaviour
     void UpdateShrubs()
     {
         if (_shrubRoot == null) return;
-        if (Input.GetKeyDown(KeyCode.J))
+        bool sweeping = Sweeping;   // F4 running: J and K (load changes) are ignored
+        if (Input.GetKeyDown(KeyCode.J) && !sweeping)
         {
             shrubsEnabled = !shrubsEnabled;
             foreach (var s in _shrubs) if (s != null) s.drawEnabled = shrubsEnabled;   // buffers and meshes stay: no rebuild hitch
         }
-        if (Input.GetKeyDown(KeyCode.K))
+        if (Input.GetKeyDown(KeyCode.K) && !sweeping)
         {
             _shrubDebug = (_shrubDebug + 1) % 3;
             foreach (var s in _shrubs) if (s != null) s.debugView = _shrubDebug;
         }
-        // stats: a few small GPU readbacks, twice a second and only while the HUD is up
+        // stats: a few small GPU readbacks, twice a second and only while the HUD is up (all from the Game camera:
+        // statsCamera = _cam)
         if (showStats && shrubsEnabled && Time.unscaledTime - _shrubStatsAt > 0.5f)
         {
             _shrubStatsAt = Time.unscaledTime;
             System.Array.Clear(_shrubCounts, 0, _shrubCounts.Length);
+            _shrubBarkVerts = _shrubBarkCasters = _shrubSegsStepped = 0;
             var lods = new System.Text.StringBuilder();
             foreach (var s in _shrubs)
             {
@@ -316,10 +447,33 @@ public class GrassLab : MonoBehaviour
                 var c = s.ReadCounts();
                 if (c != null) for (int i = 0; i < c.Length; i++) _shrubCounts[i] += c[i];
                 lods.Append(lods.Length > 0 ? "," : "").Append(s.BarkLod0);
+                _shrubBarkVerts += s.BarkVertsSubmitted;
+                _shrubBarkCasters += s.BarkShadowCasters;
+                _shrubSegsStepped += s.SegmentsStepped;
             }
             _shrubLods = lods.ToString();
+            _shrubCamsCulled = ShrubRenderer.CamerasCulled;
         }
     }
+
+    // 1-6: A/B part toggles (ignored while the F4 sweep drives them). Works without shrubs (6 also drives the grass).
+    void UpdateToggleKeys()
+    {
+        if (_perf != null && _perf.Sweeping) return;
+        bool changed = true;
+        if (Input.GetKeyDown(KeyCode.Alpha1)) _tBark = !_tBark;
+        else if (Input.GetKeyDown(KeyCode.Alpha2)) _tLeaves = !_tLeaves;
+        else if (Input.GetKeyDown(KeyCode.Alpha3)) _tLeafShadows = !_tLeafShadows;
+        else if (Input.GetKeyDown(KeyCode.Alpha4)) _tBarkShadows = !_tBarkShadows;
+        else if (Input.GetKeyDown(KeyCode.Alpha5)) _tWind = !_tWind;
+        else if (Input.GetKeyDown(KeyCode.Alpha6)) _tExtraCams = !_tExtraCams;
+        else changed = false;
+        if (changed) ApplyShrubToggles();
+        ShrubRenderer.ExtraCameras = _tExtraCams;   // a static: re-asserted every frame (OnDisable puts it back to true)
+    }
+
+    string ToggleLine() =>
+        $"toggles: 1 bark {OnOff(_tBark)}  2 leaves {OnOff(_tLeaves)}  3 leaf shadows {OnOff(_tLeafShadows)}  4 bark shadows {OnOff(_tBarkShadows)}  5 wind {OnOff(_tWind)}  6 extra cameras {OnOff(_tExtraCams)}  F4 sweep{(_perf != null && _perf.Sweeping ? " (running, F4 cancels)" : "")}";
 
     string ShrubStats()
     {
@@ -334,11 +488,21 @@ public class GrassLab : MonoBehaviour
             if (dt.Bark != null) tris += (int)(dt.Bark.GetIndexCount(0) / 3);
         }
         string[] dbg = { "off", "branch level", "wind response" };
-        return $"shrubs on (J): {_shrubs.Count}, leaves built {built:N0} -> drawn near {_shrubCounts[0]:N0} / far {_shrubCounts[1]:N0}, shadow casters {_shrubCounts[2]:N0}, frustum culled {_shrubCounts[3]:N0}, occluded {_shrubCounts[4]:N0}   bark LOD per shrub [{_shrubLods}] (LOD0 {tris:N0} tris total)   occlusion {(_shrubs[0] != null && _shrubs[0].occlusionCulling ? "on" : "off")} (H)   debug (K): {dbg[_shrubDebug]}";
+        string leaves = _tLeaves
+            ? $"leaves built {built:N0} -> drawn near {_shrubCounts[0]:N0} / far {_shrubCounts[1]:N0}, frustum culled {_shrubCounts[3]:N0}, occluded {_shrubCounts[4]:N0}"
+            : $"leaves built {built:N0}, not culled or drawn (2)";
+        string leafCasters = !_tLeaves ? "0 (leaves off)" : !_tLeafShadows ? "0 (3 off)" : _shrubCounts[2].ToString("N0");
+        string bark = _tBark ? $"bark verts submitted {_shrubBarkVerts:N0}" : "bark off (1)";
+        return $"shrubs on (J): {_shrubs.Count}, {leaves}   {bark}, LOD per shrub [{_shrubLods}] (LOD0 {tris:N0} tris total)\n" +
+               $"   shadow casters: leaves {leafCasters}, bark meshes {_shrubBarkCasters}   wind {OnOff(_tWind)}, {_shrubSegsStepped:N0} segments stepped   cameras culled {_shrubCamsCulled}   occlusion {(_shrubs[0] != null && _shrubs[0].occlusionCulling ? "on" : "off")} (H)   debug (K): {dbg[_shrubDebug]}";
     }
 
     void OnDisable()
     {
+        _perf?.Dispose(); _perf = null;   // a running sweep is cancelled (toggles restored)
+        ReleaseFreezeCull();   // F2: live culls and the Hi-Z freshness rule back
+        if (_freezeLineMat != null) { Destroy(_freezeLineMat); _freezeLineMat = null; }
+        ShrubRenderer.ExtraCameras = true;   // the static outlives the lab: leave other scenes' shrubs drawing everywhere
         DestroyShrubs();
         _sys?.Dispose(); _sys = null;
         _coverage?.Dispose(); _coverage = null;
@@ -557,30 +721,41 @@ public class GrassLab : MonoBehaviour
         _needScatter = true;
     }
 
+    bool Sweeping => _perf != null && _perf.Sweeping;
+
     void Update()
     {
+        UpdateToggleKeys();   // 1-6
         UpdateShrubs();   // J / K work without grass settings
-        if (settings == null || settings.compute == null || settings.material == null || _cam == null) return;
+        if (settings == null || settings.compute == null || settings.material == null || _cam == null)
+        {
+            if (Sweeping) _perf.CancelSweep();   // Tick below cannot run: a sweep would stall with keys 1-6 locked
+            return;
+        }
+        if (Input.GetKeyDown(KeyCode.F4)) ToggleSweep();   // only here: the sweep needs the Tick at the end of Update
         if (_sys != null && !_sys.MatchesBudget(settings)) { _sys.Dispose(); _sys = null; _slots.Clear(); _needScatter = true; }
         _sys ??= new GrassSystem(settings);
 
-        if (Input.GetKeyDown(KeyCode.R)) _needScatter = true;
+        // While the F4 sweep runs, every key that changes the load is ignored (1-6 and H too): the rows stay comparable.
+        bool sweeping = Sweeping;
+        if (Input.GetKeyDown(KeyCode.R) && !sweeping) _needScatter = true;
         // The scatter bakes height/width/facing/tilt into the blades: an inspector edit of the settings rescatters.
         if (settings.version != _settingsVersion) { _settingsVersion = settings.version; _needScatter = true; }
         if (Input.GetKeyDown(KeyCode.F1)) showStats = !showStats;
+        if (Input.GetKeyDown(KeyCode.F2) && !sweeping) ToggleFreezeCull();
         if (Input.GetKeyDown(KeyCode.G) && gustParticles != null) gustParticles.enabled = !gustParticles.enabled;
-        if (Input.GetKeyDown(KeyCode.O)) ToggleOccluder();
-        if (Input.GetKeyDown(KeyCode.H))
+        if (Input.GetKeyDown(KeyCode.O) && !sweeping) ToggleOccluder();
+        if (Input.GetKeyDown(KeyCode.H) && !sweeping) SetOcclusion(!_sys.occlusionEnabled);
+        _sys.drawCamera = _tExtraCams ? null : _cam;   // key 6 (the near layers copy it)
+        if (!sweeping)
         {
-            _sys.occlusionEnabled = !_sys.occlusionEnabled;
-            foreach (var s in _shrubs) if (s != null) s.occlusionCulling = _sys.occlusionEnabled;   // the O wall measures both
+            if (Input.GetKeyDown(KeyCode.B)) ToggleTestBenders();
+            if (Input.GetKeyDown(KeyCode.T)) thatchEnabled = !thatchEnabled;
+            if (Input.GetKeyDown(KeyCode.Y)) strawsEnabled = !strawsEnabled;
+            if (Input.GetKeyDown(KeyCode.U)) flowersEnabled = !flowersEnabled;
+            if (Input.GetKeyDown(KeyCode.I)) standsEnabled = !standsEnabled;
+            if (Input.GetKeyDown(KeyCode.P)) weedsEnabled = !weedsEnabled;
         }
-        if (Input.GetKeyDown(KeyCode.B)) ToggleTestBenders();
-        if (Input.GetKeyDown(KeyCode.T)) thatchEnabled = !thatchEnabled;
-        if (Input.GetKeyDown(KeyCode.Y)) strawsEnabled = !strawsEnabled;
-        if (Input.GetKeyDown(KeyCode.U)) flowersEnabled = !flowersEnabled;
-        if (Input.GetKeyDown(KeyCode.I)) standsEnabled = !standsEnabled;
-        if (Input.GetKeyDown(KeyCode.P)) weedsEnabled = !weedsEnabled;
         MoveTestBenders(Time.deltaTime);
 
         var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
@@ -618,7 +793,8 @@ public class GrassLab : MonoBehaviour
 
         EnsureWind();
         PublishFarColor();
-        Vector3 eye = _cam.transform.position;
+        // F2: the frozen eye, also for the near layers' keep / drop, so the frozen view keeps its tiles while you fly out
+        Vector3 eye = PlantCullFreeze.CullEye(_cam, _cam.transform.position);
         _sys.Render(_cam, eye, Vector4.zero, biome, _slots);
         _thatch.Update(this, Thatch, thatchEnabled, thatchTileMargin, biome, eye);
         _straws.Update(this, Straws, strawsEnabled, strawTileMargin, biome, eye);
@@ -629,6 +805,8 @@ public class GrassLab : MonoBehaviour
         _weeds.Update(this, Weeds, weedsEnabled, weedTileMargin, biome, eye);
 
         _frameMs[_frameCursor++ % _frameMs.Length] = Time.unscaledDeltaTime * 1000f;
+        if (showStats || (_perf != null && _perf.Sweeping)) (_perf ??= new GrassLabPerf()).Tick();   // a sweep keeps ticking with F1 off
+        else if (_perf != null) { _perf.Dispose(); _perf = null; }   // HUD off (F1): no recorders, no ticking
     }
 
     // The ground's coverage texture (straws/thatch/ground pass Task 3): the main layer's GrassGroundCoverage baked over
@@ -687,6 +865,7 @@ public class GrassLab : MonoBehaviour
             }
             sys.coverageSource = main;
             sys.occlusionEnabled = lab._sys.occlusionEnabled;
+            sys.drawCamera = lab._sys.drawCamera;   // key 6
 
             bool dirty = false;
             if (rescatter || ls.version != _version || main.version != _mainVersion)
@@ -773,6 +952,8 @@ public class GrassLab : MonoBehaviour
         }
     }
 
+    float _hudHeight, _hudHeightAt = -10f;   // HUD box height from the wrapped text, refreshed 4x a second
+
     void OnGUI()
     {
         if (!showStats || _sys == null) return;
@@ -780,7 +961,8 @@ public class GrassLab : MonoBehaviour
         for (int l = 0; l < GrassSystem.LodCount; l++) vis += _sys.VisibleCounts[l];
         float ms = MedianMs;
         string s =
-            $"GrassLab  {ms:F2} ms/frame median ({(1000f / Mathf.Max(0.01f, ms)):F0} fps)\n" +
+            $"GrassLab  CPU {ms:F2} ms/frame median ({(1000f / Mathf.Max(0.01f, ms)):F0} fps)\n" +
+            (_perf != null ? _perf.HudLines() + "\n" : "") +
             $"tiles {_slots.Count}  dispatched slots {_sys.DispatchedSlots}  cull threads {_sys.CulledThreads / 1000}k\n" +
             $"visible blades {vis:N0}   (7-seg {_sys.VisibleCounts[0]:N0} / 3-seg {_sys.VisibleCounts[1]:N0}, short blades count twice)   shadow casters {(settings.castShadows ? _sys.ShadowCasterCount.ToString("N0") : "off")}\n" +
             $"pool {_sys.PoolBytes / (1024 * 1024)} MB, {settings.slotCapacity:N0} blades/slot, density {density}/m^2\n" +
@@ -793,10 +975,19 @@ public class GrassLab : MonoBehaviour
             FlowerStats() + "\n" +
             StandStats() + "\n" +
             WeedStats() + "\n" +
+            MeadowLodStats() + "\n" +
             ShrubStats() + "\n" +
-            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, Y straws, U flowers, I stands, P weeds, J shrubs, K shrub debug view, R rescatter, F1 stats";
-        GUI.Box(new Rect(8, 8, 900, 244), "");
-        GUI.Label(new Rect(16, 12, 890, 238), s);
+            ToggleLine() + "\n" +
+            (PlantCullFreeze.Active ? "cull frozen (F2): grass and shrubs keep the frozen eye, planes and Hi-Z pyramid (yellow frustum); F2 releases\n" : "") +
+            (_perf != null && !string.IsNullOrEmpty(_perf.SweepTable) ? "F4 sweep:\n" + _perf.SweepTable + "\n" : "") +
+            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, Y straws, U flowers, I stands, P weeds, J shrubs, K shrub debug view, 1-6 part toggles, F2 freeze cull, F4 sweep (load keys ignored while it runs), R rescatter, F1 stats";
+        if (Time.unscaledTime - _hudHeightAt > 0.25f || _hudHeight <= 0f)
+        {
+            _hudHeight = GUI.skin.label.CalcHeight(new GUIContent(s), 890f);
+            _hudHeightAt = Time.unscaledTime;
+        }
+        GUI.Box(new Rect(8, 8, 900, _hudHeight + 12f), "");
+        GUI.Label(new Rect(16, 12, 890, _hudHeight), s);
     }
 
     string ThatchStats()
@@ -843,6 +1034,34 @@ public class GrassLab : MonoBehaviour
         var sys = _weeds.sys;
         if (sys == null) return "weeds: not built";
         return $"weeds on (P): visible {_weeds.Visible:N0} ({2 * GrassSystem.HighSegmentsOf(wd) + 1} vertices each)   shadow casters {(wd.castShadows ? sys.ShadowCasterCount.ToString("N0") : "off")}   tiles {_weeds.slots.Count}   pool {sys.PoolBytes / (1024 * 1024)} MB   patches every {wd.clusterCellSize:F1} m x {wd.clusterChance:F2}, {wd.clusterStems.x}-{wd.clusterStems.y} plants";
+    }
+
+    // Meadow LOD (task 6): per layer the visible counts per level (full / low / far, from the existing readback, no new
+    // GetData) and the vertex total sum(VisibleCounts[l] x LevelVertices(settings, l)). The grass bins stay "7-seg / 3-seg".
+    string MeadowLodStats()
+    {
+        var sb = new System.Text.StringBuilder("meadow LOD full/low/far (vertices): ");
+        long total = 0;
+        bool any = false;
+        void Add(string name, bool on, NearLayer nl, GrassSettings st)
+        {
+            if (!on || st == null || nl.sys == null) return;
+            long v = 0;
+            for (int l = 0; l < GrassSystem.LodCount; l++) v += (long)nl.sys.VisibleCounts[l] * GrassSystem.LevelVertices(st, l);
+            total += v;
+            if (any) sb.Append("   ");
+            any = true;
+            var c = nl.sys.VisibleCounts;
+            sb.Append(name).Append(' ').Append(c[0]).Append('/').Append(c[1]).Append('/').Append(c[2]).Append(" (").Append(v / 1000).Append("k)");
+        }
+        Add("straws", strawsEnabled, _straws, Straws);
+        Add("heads", strawsEnabled, _strawHeads, StrawHeads);
+        Add("stands", standsEnabled, _stands, Stands);
+        Add("awned", standsEnabled, _standAwns, StandAwns);
+        Add("flowers", flowersEnabled, _flowers, Flowers);
+        Add("weeds", weedsEnabled, _weeds, Weeds);
+        if (!any) return "meadow LOD: no layer on";
+        return sb.Append("   total ").Append(total / 1000).Append("k").ToString();
     }
 
     string FlowerStats()
