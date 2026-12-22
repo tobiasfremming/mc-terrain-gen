@@ -1,5 +1,5 @@
 // Shrub wind + leaf shape, shared by Shaders/Compute/ShrubWind.compute and Shaders/Shrub.shader (procedural shrub plan,
-// Task 3; Scripts/Shrub/ShrubWind.cs is the CPU mirror of every function marked "mirror", keep them in step).
+// Task 3; Scripts/Shrub/ShrubWindModel.cs is the CPU mirror of every function marked "mirror", keep them in step).
 //
 // Buffers (object space of the shrub, metres; std430):
 //   ShrubSegment / ShrubLeafVolume / ShrubLeaf   the build (ShrubData.cs; layouts mirrored here)
@@ -75,7 +75,7 @@ struct ShrubVolState
     float4 windPrev;     // last frame's
 };
 
-// ---- wind model constants (mirror: ShrubWind.cs) ------------------------------------------------------------------
+// ---- wind model constants (mirror: Scripts/Shrub/ShrubWindModel.cs) ------------------------------------------------------------------
 // Per branch level 0 stem, 1 branch, 2 twig, 3 volume leader, 4 volume side twig.
 // Frequency rises and the bend per metre (compliance) rises up the hierarchy: stems barely move, twigs bounce.
 static const float kShrubHz[5]    = { 0.90, 1.55, 2.45, 3.40, 4.20 };   // spring natural frequency (Hz), x 0.88..1.12 by hash
@@ -102,32 +102,37 @@ static const float kShrubTrample[5] = { 0.05, 0.10, 0.18, 0.22, 0.22 }; // tramp
 #define SHRUB_SWAY_PERIOD 256.0  // = GRASS_SWAY_PERIOD: _WindSwayTime wraps by it, frequencies snap to whole cycles
 
 // ---- quaternions (xyz, w) -------------------------------------------------------------------------------------------
+// precise throughout the position chain: with depth priming the Forward pass runs ZTest Equal against the
+// DepthNormals prepass, so all five passes must rebuild every position bit for bit (Tools~/ShaderParity checks it).
 float4 ShrubQMul(float4 a, float4 b)
 {
-    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+    precise float4 q = float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+    return q;
 }
 
 float3 ShrubQRotate(float4 q, float3 v)
 {
-    float3 t = 2.0 * cross(q.xyz, v);
-    return v + q.w * t + cross(q.xyz, t);
+    precise float3 t = 2.0 * cross(q.xyz, v);
+    precise float3 r = v + q.w * t + cross(q.xyz, t);
+    return r;
 }
 
 float4 ShrubQFromRotVec(float3 r)
 {
-    float a = length(r);
+    precise float a = length(r);
     if (a < 1e-7) return normalize(float4(0.5 * r, 1.0));
-    float s, c;
-    sincos(0.5 * a, s, c);
-    return float4(r * (s / a), c);
+    precise float s = sin(0.5 * a), c = cos(0.5 * a);
+    precise float4 q = float4(r * (s / a), c);
+    return q;
 }
 
 float4 ShrubQNlerp(float4 a, float4 b, float t)
 {
     if (dot(a, b) < 0.0) b = -b;
-    float4 q = lerp(a, b, t);
-    float l = length(q);
-    return l > 1e-8 ? q / l : float4(0.0, 0.0, 0.0, 1.0);
+    precise float4 q = lerp(a, b, t);
+    precise float l = length(q);
+    precise float4 n = l > 1e-8 ? q / l : float4(0.0, 0.0, 0.0, 1.0);
+    return n;
 }
 
 float ShrubSnapHz(float hz)
@@ -192,7 +197,14 @@ void ShrubSpringStep(inout float3 rot, inout float3 vel, float3 target, float hz
         vel += h * (-k * (rot - target) - c * vel);
         vel = ShrubClampLen(vel, SHRUB_MAX_VEL);
         rot += h * vel;
-        rot = ShrubClampLen(rot, maxAngle);
+        float ra = length(rot);
+        if (ra > maxAngle)
+        {
+            // at the clamp: drop the velocity's outward part (it would keep pushing into the limit and ring there)
+            float3 rd = rot / ra;
+            rot = rd * maxAngle;
+            vel -= rd * max(dot(vel, rd), 0.0);
+        }
     }
     if (!ShrubFinite3(rot) || !ShrubFinite3(vel)) { rot = 0.0; vel = 0.0; }
 }
@@ -226,7 +238,8 @@ float3 ShrubLocalRotation(float3 springRot, float3 volRot, float distFactor)
 // The moved position of rest point x on segment s at t (bark vertices, leaf petiole bases, the twig line).
 float3 ShrubMovePoint(float4 q0, float4 q1, float3 pivot, ShrubSegment s, float t, float3 x)
 {
-    return pivot + ShrubQRotate(ShrubQNlerp(q0, q1, saturate(t)), x - s.pivotLength.xyz);
+    precise float3 p = pivot + ShrubQRotate(ShrubQNlerp(q0, q1, saturate(t)), x - s.pivotLength.xyz);
+    return p;
 }
 
 float4 ShrubFrameAt(float4 q0, float4 q1, float t) { return ShrubQNlerp(q0, q1, saturate(t)); }
@@ -260,7 +273,7 @@ float3 ShrubLeafNormal(float3 tip, float roll)
 }
 
 // ---- the blade outline (normalised by blade length: x across, y along, 0 = blade base, 1 = tip) ---------------------
-// Hazel: broadly ovate, widest ~0.45 up, cordate base (two lobes beside the petiole), short acuminate tip, doubly
+// Hazel: broadly ovate, widest ~0.55 up, cordate base (two lobes beside the petiole), short acuminate tip, doubly
 // serrate. The vertex rows' half-widths (kShrubLeafRowW) were fitted offline so the strip always contains this outline.
 float ShrubSmin(float a, float b, float k)
 {
@@ -271,7 +284,7 @@ float ShrubSmin(float a, float b, float k)
 float ShrubBladeHalfWidth(float y)
 {
     float yy = saturate(y);
-    float g = sqrt(yy + 0.06) * pow(max(1.0 - yy, 0.0), 0.55) * (0.5 / 0.514);
+    float g = sqrt(yy + 0.06) * pow(max(1.0 - yy, 0.0), 0.369) * (0.5 / 0.582);   // max 0.5 at y = 0.55
     g *= 1.0 - 0.3 * smoothstep(0.7, 0.97, yy);
     return max(ShrubSmin(g, 1.5 * (1.0 - yy), 0.03), 0.0);
 }
@@ -290,7 +303,7 @@ float ShrubLeafCoverage(float2 p, float widthRatio, float petiole, float teeth, 
     if (p.y < 0.0 && p.y > -yl)
     {
         float u = -p.y / yl;
-        float g0 = R * ShrubBladeHalfWidth(0.0);
+        float g0 = R * 0.2104;   // = ShrubBladeHalfWidth(0) (a literal: fxc warns folding it)
         lobe = min(g0 * (1.0 - 0.4 * u * u) - ax, ax - g0 * 0.6 * sqrt(u));
     }
     // blade with double serration pointing to the tip (a slow rise, then a sharp drop)

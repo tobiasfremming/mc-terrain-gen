@@ -115,9 +115,9 @@ Shader "MarchingCubes/Shrub"
         #define SHRUB_LEAF_PRESS 0.45    // rad at full lean: upwind leaves turn to face it (pressed flat)
 
         static const float kLeafRowY[5] = { -0.05, 0.18, 0.42, 0.66, 0.86 };
-        static const float kLeafRowW[5] = { 0.2473, 0.4576, 0.5260, 0.5107, 0.2228 };   // x width ratio (fitted)
+        static const float kLeafRowW[5] = { 0.2168, 0.4158, 0.5201, 0.5075, 0.2168 };   // x width ratio (fitted)
         static const float kLeafFarRowY[3] = { -0.05, 0.36, 0.72 };
-        static const float kLeafFarRowW[3] = { 0.3063, 0.5577, 0.4435 };
+        static const float kLeafFarRowW[3] = { 0.2604, 0.5731, 0.4686 };
 
         struct ShrubVIn
         {
@@ -146,16 +146,17 @@ Shader "MarchingCubes/Shrub"
             float level;
         };
 
-        float3 ShrubToWorld(float3 p, bool prev) { return mul(prev ? _ShrubO2WPrev : _ShrubO2W, float4(p, 1.0)).xyz; }
+        float3 ShrubToWorld(float3 p, bool prev) { precise float3 w = mul(prev ? _ShrubO2WPrev : _ShrubO2W, float4(p, 1.0)).xyz; return w; }
         float3 ShrubToWorldDir(float3 d) { return normalize(mul((float3x3)_ShrubO2W, d)); }
         float ShrubQAngleOf(float4 q) { return 2.0 * acos(saturate(abs(q.w))); }
 
         void ShrubFrame(uint seg, bool prev, out float4 q0, out float4 q1, out float3 pivot)
         {
             ShrubSegFrame f = _SegFrames[seg];
-            q0 = prev ? f.q0Prev : f.q0;
-            q1 = prev ? f.q1Prev : f.q1;
-            pivot = prev ? f.pivotPrev.xyz : f.pivot.xyz;
+            precise float4 a0 = prev ? f.q0Prev : f.q0;
+            precise float4 a1 = prev ? f.q1Prev : f.q1;
+            precise float3 ap = prev ? f.pivotPrev.xyz : f.pivot.xyz;
+            q0 = a0; q1 = a1; pivot = ap;
         }
 
     #if !defined(_SHRUB_LEAF)
@@ -166,10 +167,11 @@ Shader "MarchingCubes/Shrub"
             ShrubSegment s = _Segments[seg];
             float4 q0, q1; float3 pivot;
             ShrubFrame(seg, prev, q0, q1, pivot);
-            float4 q = ShrubFrameAt(q0, q1, t);
-            float3 p = pivot + ShrubQRotate(q, v.positionOS - s.pivotLength.xyz);
+            precise float4 q = ShrubFrameAt(q0, q1, t);
+            precise float3 p = pivot + ShrubQRotate(q, v.positionOS - s.pivotLength.xyz);
             ShrubV o;
-            o.posWS = ShrubToWorld(p, prev);
+            precise float3 pw = ShrubToWorld(p, prev);
+            o.posWS = pw;
             o.normalWS = ShrubToWorldDir(ShrubQRotate(q, v.normalOS));
             o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(q, v.tangentOS.xyz)), v.tangentOS.w);
             o.uv = float4(v.uv0.xyz, v.uv1.z);
@@ -198,8 +200,19 @@ Shader "MarchingCubes/Shrub"
             }
             else if (vid < 41u)
             {
+                // the far strip has no petiole pair: its row 0 goes down to the twig (y = -petiole), its width taken
+                // off the fitted row 0 -> row 1 edge extended down (the edge above y0 unchanged, so the envelope holds),
+                // never narrower than the stalk the clip keeps
                 uint kf = vid - 32u, rf = kf / 3u, cf = kf - 3u * rf;
-                xy = float2(((float)cf - 1.0) * (kLeafFarRowW[rf] * R + 0.003), rf == 0u ? y0 : kLeafFarRowY[rf]);
+                float w = kLeafFarRowW[rf] * R + 0.003;
+                float y = kLeafFarRowY[rf];
+                if (rf == 0u)
+                {
+                    float w1 = kLeafFarRowW[1] * R + 0.003, y1 = kLeafFarRowY[1];
+                    y = -petiole;
+                    w = max(w1 + (w - w1) * (y1 - y) / max(y1 - y0, 1e-3), 0.017);
+                }
+                xy = float2(((float)cf - 1.0) * w, y);
             }
             return xy;
         }
@@ -211,8 +224,8 @@ Shader "MarchingCubes/Shrub"
             uint vi = l.volumeRank & 0xFFFFu;
             uint seg = l.segmentT & 0xFFFFFu;
             float t = (l.segmentT >> 20) * (1.0 / 4095.0);
-            float L = f16tof32(l.sizePetiole & 0xFFFFu);
-            float pet = f16tof32(l.sizePetiole >> 16);
+            precise float L = f16tof32(l.sizePetiole & 0xFFFFu);
+            precise float pet = f16tof32(l.sizePetiole >> 16);
             float3 tip0 = ShrubOctDecode(l.tipOct);
             float roll = (l.rollHash & 0xFFFFu) * (6.2831853 / 65535.0);
             uint hash = l.rollHash >> 16;
@@ -225,11 +238,11 @@ Shader "MarchingCubes/Shrub"
             ShrubFrame(seg, prev, q0, q1, pivot);
 
             // petiole base: on the twig's line at t, moved with the twig (never off it)
-            float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
-            float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
-            float4 qt = ShrubFrameAt(q0, q1, t);
-            float3 T = ShrubQRotate(qt, tip0);
-            float3 N = ShrubQRotate(qt, n0);
+            precise float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
+            precise float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
+            precise float4 qt = ShrubFrameAt(q0, q1, t);
+            precise float3 T = ShrubQRotate(qt, tip0);
+            precise float3 N = ShrubQRotate(qt, n0);
 
             // distance thinning per volume: kept leaves grow so the volume keeps its cover
             float3 cW = ShrubToWorld(vol.centreRadius.xyz, false);
@@ -253,9 +266,9 @@ Shader "MarchingCubes/Shrub"
             float aS = SHRUB_LEAF_STREAM * lean * (0.3 + 0.7 * sLeaf) * (0.35 + 0.65 * saturate(side + 0.3));
             float4 qb = ShrubQFromRotVec(cross(T, dir) * aS);
             // press: on the upwind side the face that meets the wind turns to it
-            float3 faceW = dot(N, dir) < 0.0 ? N : -N;
+            // (continuous: the face's sign weight goes through 0 edge-on instead of flipping)
             float aP = SHRUB_LEAF_PRESS * lean * saturate(-side) * (0.4 + 0.6 * sLeaf);
-            qb = ShrubQMul(ShrubQFromRotVec(cross(faceW, -dir) * aP), qb);
+            qb = ShrubQMul(ShrubQFromRotVec(cross(N, -dir) * (aP * clamp(-4.0 * dot(N, dir), -1.0, 1.0))), qb);   // turns N toward -dir (re-review fix)
             // flutter: twist about the petiole + a flap, growing outward; a second, faster oscillator takes over in gusts
             float tau = prev ? _WindSwayTime.y : _WindSwayTime.x;
             float f1 = ShrubSnapHz(lerp(2.8, 4.6, hs1)), f2 = ShrubSnapHz(lerp(5.0, 7.5, hs2));
@@ -263,26 +276,26 @@ Shader "MarchingCubes/Shrub"
             float osc = lerp(sin(6.2831853 * f1 * tau + ph), sin(6.2831853 * f2 * tau + 2.0 * ph), gust);
             float flap = sin(6.2831853 * ShrubSnapHz(f1 * 1.31) * tau + 3.0 * ph);
             float amp = min((0.03 * saturate(U) + 0.26 * ShrubLean(U) + 0.3 * gust * sqrt(ShrubLean(U))) * (0.35 + 0.65 * sLeaf), 0.6);
-            float3 Tb = ShrubQRotate(qb, T), Nb = ShrubQRotate(qb, N);
-            float3 Xb = normalize(cross(Nb, Tb));
-            float4 qf = ShrubQMul(ShrubQFromRotVec(Tb * (amp * osc)), ShrubQFromRotVec(Xb * (0.55 * amp * flap)));
+            precise float3 Tb = ShrubQRotate(qb, T), Nb = ShrubQRotate(qb, N);
+            precise float3 Xb = normalize(cross(Nb, Tb));
+            precise float4 qf = ShrubQMul(ShrubQFromRotVec(Tb * (amp * osc)), ShrubQFromRotVec(Xb * (0.55 * amp * flap)));
             T = ShrubQRotate(qf, Tb);
             N = ShrubQRotate(qf, Nb);
 
             // --- billboard blend: far leaves turn toward the eye (continuous: an edge-on leaf turns by its sign)
             float bb = _BillboardMax * smoothstep(_ShrubShade.z, _ShrubShade.w, dist);
-            float3 Vo = normalize(_ShrubEyeObj.xyz - base);
-            float nv = dot(N, Vo);
+            precise float3 Vo = normalize(_ShrubEyeObj.xyz - base);
+            precise float nv = dot(N, Vo);
             N = normalize(N + Vo * (2.0 * bb * clamp(nv * 4.0, -1.0, 1.0)));
             T = normalize(T - N * dot(T, N));
-            float3 X = cross(N, T);
+            precise float3 X = cross(N, T);
 
             // --- the vertex
             float fold = lerp(0.08, 0.2, hs1), cup = lerp(0.05, 0.16, hs2), arch = lerp(0.04, 0.15, hs3);
             float petFrac = pet / max(L, 1e-4);
             float2 xy = ShrubLeafVertexXY(v.vid, petFrac, _WidthRatio);
-            float z = ShrubLeafShape(float2(xy.x, xy.y), fold, cup, arch).x;
-            float3 p = base + T * (pet + xy.y * L) + X * (xy.x * L) + N * (z * L);
+            precise float z = ShrubLeafShape(float2(xy.x, xy.y), fold, cup, arch).x;
+            precise float3 p = base + T * (pet + xy.y * L) + X * (xy.x * L) + N * (z * L);
 
             // --- the volume's ellipsoid now (it rides on its attach segment)
             ShrubSegment as = _Segments[vol.attachSegment];
@@ -290,13 +303,16 @@ Shader "MarchingCubes/Shrub"
             ShrubFrame((uint)vol.attachSegment, prev, a0, a1, ap);
             float4 qa = ShrubFrameAt(a0, a1, vol.radii.w);
             float3 attachNow = ap + ShrubQRotate(qa, vol.attachPoint.xyz - as.pivotLength.xyz);
-            float4 qv = ShrubQMul(qa, vol.rotation);
-            float3 centreNow = attachNow + ShrubQRotate(qa, vol.centreRadius.xyz - vol.attachPoint.xyz);
+            // + about half the volume's own deformation (its twigs bend by it in steps, the outer ones most)
+            float4 dq = ShrubQFromRotVec(0.5 * vs.rot.xyz);
+            float4 qv = ShrubQMul(dq, ShrubQMul(qa, vol.rotation));
+            float3 centreNow = attachNow + ShrubQRotate(dq, ShrubQRotate(qa, vol.centreRadius.xyz - vol.attachPoint.xyz));
             float3 loc = ShrubQRotate(float4(-qv.xyz, qv.w), base - centreNow) / max(vol.radii.xyz, 1e-3);
             float3 volN = ShrubQRotate(qv, normalize(loc / max(vol.radii.xyz, 1e-3) + 1e-6));
 
             ShrubV o;
-            o.posWS = ShrubToWorld(p, prev);
+            precise float3 pw = ShrubToWorld(p, prev);
+            o.posWS = pw;
             o.normalWS = ShrubToWorldDir(N);
             o.tangentWS = float4(ShrubToWorldDir(T), 1.0);
             o.uv = float4(xy, petFrac, smoothstep(_ShrubShade.x, _ShrubShade.y, dist));
@@ -310,7 +326,7 @@ Shader "MarchingCubes/Shrub"
     #endif
 
         // Bark LOD cross-fade (ShrubRenderer draws two bark LODs over a short distance band, complementary dithers, so
-        // nothing pops; every view pass applies it, the ShadowCaster does not: one LOD casts).
+        // nothing pops; every pass applies it, the ShadowCaster too: both LODs cast, together one full shadow).
         void ShrubLodClip(float4 positionCS)
         {
         #if !defined(_SHRUB_LEAF)
@@ -410,7 +426,7 @@ Shader "MarchingCubes/Shrub"
             {
                 ShrubV b = ShrubBuildVertex(v, false);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.posFog = float4(b.posWS, ComputeFogFactor(o.positionCS.z));
                 o.normalWS = b.normalWS;
                 o.tangentWS = b.tangentWS;
@@ -597,8 +613,10 @@ Shader "MarchingCubes/Shrub"
 
             half4 ShadowFrag(Varyings i) : SV_Target
             {
+                // both cross-fading bark LODs cast, with the same complementary dithers (no shadow pop)
+                ShrubLodClip(i.positionCS);
             #if defined(_SHRUB_LEAF)
-                clip(ShrubLeafCoverage(i.uv.xy, _WidthRatio, i.uv.z, _Teeth, 0.0, _DamageFrac, i.hash));
+                clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);
             #endif
                 return 0;
             }
@@ -629,7 +647,7 @@ Shader "MarchingCubes/Shrub"
             {
                 ShrubV b = ShrubBuildVertex(v, false);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.uv = b.uv;
                 o.hash = b.hash;
                 return o;
@@ -678,7 +696,7 @@ Shader "MarchingCubes/Shrub"
             {
                 ShrubV b = ShrubBuildVertex(v, false);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.normalWS = b.normalWS;
                 o.tangentWS = b.tangentWS;
                 o.uv = b.uv;
@@ -742,7 +760,7 @@ Shader "MarchingCubes/Shrub"
                 ShrubV b = ShrubBuildVertex(v, false);
                 ShrubV p = ShrubBuildVertex(v, true);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(b.posWS);
+                precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
                 o.curCS = mul(_NonJitteredViewProjMatrix, float4(b.posWS, 1.0));
                 o.prevCS = mul(_PrevViewProjMatrix, float4(p.posWS, 1.0));
                 o.uv = b.uv;

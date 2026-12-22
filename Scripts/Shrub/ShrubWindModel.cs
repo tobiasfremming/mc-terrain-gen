@@ -139,7 +139,13 @@ public static class ShrubWindModel
             vel += h * (-k * (rot - target) - c * vel);
             vel = ClampLen(vel, MaxVel);
             rot += h * vel;
-            rot = ClampLen(rot, maxAngle);
+            float ra = rot.magnitude;
+            if (ra > maxAngle)
+            {
+                Vector3 rd = rot / ra;
+                rot = rd * maxAngle;
+                vel -= rd * Math.Max(Vector3.Dot(vel, rd), 0f);
+            }
         }
         if (!Finite(rot) || !Finite(vel)) { rot = Vector3.zero; vel = Vector3.zero; }
     }
@@ -238,8 +244,11 @@ public static class ShrubWindModel
             if (!(dt > 0f)) continue;
             var s = segs[i];
             Vector4 w = windAt(s.PointAt(0.5f));
-            Vector3 tr = trampleAt != null ? trampleAt(i) : Vector3.zero;
-            Vector3 target = SegmentTarget(s, new Vector3(w.x, w.y, w.z), w.w, time, tr);
+            // into the segment's sprout frame (last step's composed q0, inverted), as CSStep
+            Vector4 q0 = st.frames[i].q0;
+            Vector4 q0inv = Vector4.Dot(q0, q0) > 0.5f ? new Vector4(-q0.x, -q0.y, -q0.z, q0.w) : QIdentity;
+            Vector3 tr = trampleAt != null ? QRotate(q0inv, trampleAt(i)) : Vector3.zero;
+            Vector3 target = SegmentTarget(s, QRotate(q0inv, new Vector3(w.x, w.y, w.z)), w.w, time, tr);
             SpringStep(ref st.rot[i], ref st.vel[i], target, SegmentHz(s.level, s.wind.z), Zeta[Mathf.Clamp(s.level, 0, 4)], dt, MaxLocal);
         }
         // 2: volumes, from last step's frames

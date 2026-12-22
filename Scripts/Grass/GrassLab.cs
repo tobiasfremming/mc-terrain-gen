@@ -15,7 +15,10 @@ using UnityEngine.Rendering;
 //   T the thatch layer (short, dense under-grass near the camera; grass ground pass Task 2) on/off,
 //   Y the straw layer (sparse tufts of dry stems in eight kinds near the camera; straws/thatch/ground pass Task 4, meadow pass Task 2) on/off,
 //   U the flower layer (sparse patches of simple flowers in eight kinds near the camera; straws/thatch/ground pass Task 6) on/off,
-//   I the tall-grass stands (large patches of wheat/rye/barley-like stems and a few wild oats; meadow pass Task 2) on/off
+//   I the tall-grass stands (large patches of wheat/rye/barley-like stems and a few wild oats; meadow pass Task 2) on/off,
+//   P the meadow weeds (plantain and dandelion leaf rosettes, small ferns, sorrel; meadow pass Task 4) on/off,
+//   J the six procedural hazel shrubs (procedural shrub plan Task 4; fixed seeds, in the meadow near the start view) on/off,
+//   K the shrub debug view: off -> colour by branch level (leaves green) -> wind response as heat -> off
 public class GrassLab : MonoBehaviour
 {
     public GrassSettings settings;
@@ -74,6 +77,31 @@ public class GrassLab : MonoBehaviour
     [Tooltip("Metres, as thatchTileMargin, for the stands.")]
     public float standTileMargin = 6f;
 
+    [Header("Meadow weeds (P)")]
+    [Tooltip("Low weeds in loose patches near the camera, likeliest where the grass is thin: plantain rosettes with seed spikes, dandelion leaf rosettes, small ferns, sorrel with rust-red seed panicles. A GrassSystem in patch mode drawn with Materials/GrassFlower.mat (the flower variant's weed heads). Empty: settings.weedLayer (Config/GrassWeedSettings.asset).")]
+    public GrassSettings weedSettings;
+    [Tooltip("Draw the weeds (P toggles).")]
+    public bool weedsEnabled = true;
+    [Tooltip("Metres, as thatchTileMargin, for the weeds.")]
+    public float weedTileMargin = 6f;
+
+    [Header("Hazel shrubs (J, K)")]
+    [Tooltip("Six procedural shrubs (ShrubRenderer) at fixed seeds on the lab ground, grounded at the terrain height. Empty species / compute / materials: found in the Editor under Config/Shrub, Shaders/Compute and Materials (Play in the Editor); in a build assign them.")]
+    public ShrubSpecies shrubSpecies;
+    public ComputeShader shrubCompute;
+    public Material shrubBarkMaterial;
+    public Material shrubLeafMaterial;
+    [Tooltip("Draw the shrubs (J toggles).")]
+    public bool shrubsEnabled = true;
+    [Tooltip("x = bearing in degrees from the start view's forward, y = distance in metres from the start camera (z unused). Six entries; a spot on a steep slope slides outward until it is gentle.")]
+    public Vector3[] shrubSpots =
+    {
+        new Vector3(-28f, 9f, 0f), new Vector3(22f, 12f, 0f), new Vector3(-6f, 17f, 0f),
+        new Vector3(10f, 22f, 0f), new Vector3(-20f, 26f, 0f), new Vector3(34f, 31f, 0f),
+    };
+    [Tooltip("Steepest ground (rise over run across 1 m) a shrub may stand on.")]
+    public float shrubMaxSlope = 0.22f;
+
     [Header("Camera")]
     public bool showStats = true;
 
@@ -115,6 +143,7 @@ public class GrassLab : MonoBehaviour
     // meadow pass Task 2 fix round 1: the kinds with hanging pieces are their own layers (only they pay the long strip),
     // drawn and toggled with their partners (Y straws, I stands)
     readonly NearLayer _strawHeads = new NearLayer(), _standAwns = new NearLayer();
+    readonly NearLayer _weeds = new NearLayer();   // meadow pass Task 4 (P)
     Material _runtimeGround;
     GrassCoverageBake _coverage;   // the ground's baked coverage texture (rebaked with every main scatter)
     Camera _cam;
@@ -145,8 +174,19 @@ public class GrassLab : MonoBehaviour
         }
     }
 
+    bool _started;
+
+    // A disable/enable cycle rebuilds the ground (OnDisable destroys it) and respawns the shrubs.
+    void OnEnable()
+    {
+        if (!_started) return;
+        if (_tiles.Count == 0) BuildGround();
+        if (_shrubRoot == null) SpawnShrubs();
+    }
+
     void Start()
     {
+        _started = true;
         _cam = Camera.main;
         BuildGround();
         if (_cam != null)
@@ -165,10 +205,141 @@ public class GrassLab : MonoBehaviour
         if (gustParticles == null) gustParticles = GetComponent<WindGustParticles>();
         if (gustParticles == null) gustParticles = gameObject.AddComponent<WindGustParticles>();
         if (settings != null) EnsureWind();
+        SpawnShrubs();
+    }
+
+    // ---- hazel shrubs (J, K) ----
+    readonly List<ShrubRenderer> _shrubs = new();
+    GameObject _shrubRoot;
+    int _shrubDebug;
+    float _shrubStatsAt = -10f;
+    int[] _shrubCounts = new int[5];
+    string _shrubLods = "";
+
+    void FillShrubDefaults()
+    {
+#if UNITY_EDITOR
+        const string root = "Assets/TerrainGen/";
+        if (shrubSpecies == null) shrubSpecies = UnityEditor.AssetDatabase.LoadAssetAtPath<ShrubSpecies>(root + "Config/Shrub/HazelShrub.asset");
+        if (shrubCompute == null) shrubCompute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(root + "Shaders/Compute/ShrubWind.compute");
+        if (shrubBarkMaterial == null) shrubBarkMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubBark.mat");
+        if (shrubLeafMaterial == null) shrubLeafMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubLeaf.mat");
+#endif
+    }
+
+    // Six shrubs along bearings from the start view, each at its terrain height; a steep spot slides outward in 1.5 m steps.
+    void SpawnShrubs()
+    {
+        FillShrubDefaults();
+        if (_cam == null || shrubSpecies == null || shrubCompute == null || shrubBarkMaterial == null || shrubLeafMaterial == null)
+        {
+            Debug.LogWarning("GrassLab: shrubs need a species, the wind compute and both materials (none found).", this);
+            return;
+        }
+        Vector3 o = _cam.transform.position;
+        Vector3 fwd = _cam.transform.forward;
+        fwd.y = 0f;
+        fwd = fwd.sqrMagnitude > 1e-6f ? fwd.normalized : Vector3.forward;
+        float half = FieldHalfExtent - 4f;
+        _shrubRoot = new GameObject("GrassLabShrubs");
+        _shrubRoot.transform.SetParent(transform, false);
+        var seeds = shrubSpecies.variantSeeds != null && shrubSpecies.variantSeeds.Length > 0 ? shrubSpecies.variantSeeds : new[] { 23u };
+        for (int i = 0; i < shrubSpots.Length; i++)
+        {
+            float ang = shrubSpots[i].x, dist = shrubSpots[i].y;
+            Vector3 dir = Quaternion.Euler(0f, ang, 0f) * fwd;
+            float x = o.x, z = o.z;
+            for (int tries = 0; tries < 10; tries++)
+            {
+                x = o.x + dir.x * dist;
+                z = o.z + dir.z * dist;
+                float gx = GroundHeight(x + 1f, z) - GroundHeight(x - 1f, z), gz = GroundHeight(x, z + 1f) - GroundHeight(x, z - 1f);
+                if (Mathf.Sqrt(gx * gx + gz * gz) * 0.5f <= shrubMaxSlope) break;
+                dist += 1.5f;
+            }
+            float cx = Mathf.Clamp(x, -half, half), cz = Mathf.Clamp(z, -half, half);
+            bool clamped = cx != x || cz != z;
+            x = cx; z = cz;
+            {
+                float gx = GroundHeight(x + 1f, z) - GroundHeight(x - 1f, z), gz = GroundHeight(x, z + 1f) - GroundHeight(x, z - 1f);
+                float slope = Mathf.Sqrt(gx * gx + gz * gz) * 0.5f;
+                if (slope > shrubMaxSlope || clamped)
+                    Debug.LogWarning($"GrassLab: shrub {i} stands on a slope of {slope:F2} (max {shrubMaxSlope:F2}){(clamped ? " after the field-edge clamp" : "")}; adjust shrubSpots.", this);
+            }
+            var go = new GameObject("Shrub" + i);
+            go.transform.SetParent(_shrubRoot.transform, false);
+            go.transform.position = new Vector3(x, GroundHeight(x, z), z);
+            go.SetActive(false);   // so the fields are set before OnEnable builds
+            var sr = go.AddComponent<ShrubRenderer>();
+            sr.species = shrubSpecies;
+            sr.seed = seeds[i % seeds.Length];
+            sr.windCompute = shrubCompute;
+            sr.barkMaterial = shrubBarkMaterial;
+            sr.leafMaterial = shrubLeafMaterial;
+            sr.drawEnabled = shrubsEnabled;
+            sr.debugView = _shrubDebug;                                      // keep K and H across a respawn
+            if (_sys != null) sr.occlusionCulling = _sys.occlusionEnabled;
+            go.SetActive(true);
+            _shrubs.Add(sr);
+        }
+    }
+
+    void DestroyShrubs()
+    {
+        if (_shrubRoot != null) Destroy(_shrubRoot);
+        _shrubRoot = null;
+        _shrubs.Clear();
+    }
+
+    void UpdateShrubs()
+    {
+        if (_shrubRoot == null) return;
+        if (Input.GetKeyDown(KeyCode.J))
+        {
+            shrubsEnabled = !shrubsEnabled;
+            foreach (var s in _shrubs) if (s != null) s.drawEnabled = shrubsEnabled;   // buffers and meshes stay: no rebuild hitch
+        }
+        if (Input.GetKeyDown(KeyCode.K))
+        {
+            _shrubDebug = (_shrubDebug + 1) % 3;
+            foreach (var s in _shrubs) if (s != null) s.debugView = _shrubDebug;
+        }
+        // stats: a few small GPU readbacks, twice a second and only while the HUD is up
+        if (showStats && shrubsEnabled && Time.unscaledTime - _shrubStatsAt > 0.5f)
+        {
+            _shrubStatsAt = Time.unscaledTime;
+            System.Array.Clear(_shrubCounts, 0, _shrubCounts.Length);
+            var lods = new System.Text.StringBuilder();
+            foreach (var s in _shrubs)
+            {
+                if (s == null) continue;
+                var c = s.ReadCounts();
+                if (c != null) for (int i = 0; i < c.Length; i++) _shrubCounts[i] += c[i];
+                lods.Append(lods.Length > 0 ? "," : "").Append(s.BarkLod0);
+            }
+            _shrubLods = lods.ToString();
+        }
+    }
+
+    string ShrubStats()
+    {
+        if (!shrubsEnabled) return "shrubs off (J)";
+        if (_shrubs.Count == 0) return "shrubs: none built (species / compute / materials missing)";
+        int built = 0, tris = 0;
+        foreach (var s in _shrubs)
+        {
+            var dt = s != null ? s.Data : null;
+            if (dt == null) continue;
+            built += dt.Leaves.Length;
+            if (dt.Bark != null) tris += (int)(dt.Bark.GetIndexCount(0) / 3);
+        }
+        string[] dbg = { "off", "branch level", "wind response" };
+        return $"shrubs on (J): {_shrubs.Count}, leaves built {built:N0} -> drawn near {_shrubCounts[0]:N0} / far {_shrubCounts[1]:N0}, shadow casters {_shrubCounts[2]:N0}, frustum culled {_shrubCounts[3]:N0}, occluded {_shrubCounts[4]:N0}   bark LOD per shrub [{_shrubLods}] (LOD0 {tris:N0} tris total)   occlusion {(_shrubs[0] != null && _shrubs[0].occlusionCulling ? "on" : "off")} (H)   debug (K): {dbg[_shrubDebug]}";
     }
 
     void OnDisable()
     {
+        DestroyShrubs();
         _sys?.Dispose(); _sys = null;
         _coverage?.Dispose(); _coverage = null;
         _thatch.Dispose();
@@ -177,6 +348,7 @@ public class GrassLab : MonoBehaviour
         _stands.Dispose();
         _strawHeads.Dispose();
         _standAwns.Dispose();
+        _weeds.Dispose();
         _slots.Clear();
         foreach (var m in _meshes) if (m != null) Destroy(m);
         _meshes.Clear();
@@ -387,6 +559,7 @@ public class GrassLab : MonoBehaviour
 
     void Update()
     {
+        UpdateShrubs();   // J / K work without grass settings
         if (settings == null || settings.compute == null || settings.material == null || _cam == null) return;
         if (_sys != null && !_sys.MatchesBudget(settings)) { _sys.Dispose(); _sys = null; _slots.Clear(); _needScatter = true; }
         _sys ??= new GrassSystem(settings);
@@ -397,12 +570,17 @@ public class GrassLab : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.F1)) showStats = !showStats;
         if (Input.GetKeyDown(KeyCode.G) && gustParticles != null) gustParticles.enabled = !gustParticles.enabled;
         if (Input.GetKeyDown(KeyCode.O)) ToggleOccluder();
-        if (Input.GetKeyDown(KeyCode.H)) _sys.occlusionEnabled = !_sys.occlusionEnabled;
+        if (Input.GetKeyDown(KeyCode.H))
+        {
+            _sys.occlusionEnabled = !_sys.occlusionEnabled;
+            foreach (var s in _shrubs) if (s != null) s.occlusionCulling = _sys.occlusionEnabled;   // the O wall measures both
+        }
         if (Input.GetKeyDown(KeyCode.B)) ToggleTestBenders();
         if (Input.GetKeyDown(KeyCode.T)) thatchEnabled = !thatchEnabled;
         if (Input.GetKeyDown(KeyCode.Y)) strawsEnabled = !strawsEnabled;
         if (Input.GetKeyDown(KeyCode.U)) flowersEnabled = !flowersEnabled;
         if (Input.GetKeyDown(KeyCode.I)) standsEnabled = !standsEnabled;
+        if (Input.GetKeyDown(KeyCode.P)) weedsEnabled = !weedsEnabled;
         MoveTestBenders(Time.deltaTime);
 
         var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
@@ -415,6 +593,7 @@ public class GrassLab : MonoBehaviour
             _stands.rescatter = true;
             _strawHeads.rescatter = true;
             _standAwns.rescatter = true;
+            _weeds.rescatter = true;
             while (_slots.Count < _meshes.Count)
             {
                 var s = _sys.Acquire();
@@ -447,6 +626,7 @@ public class GrassLab : MonoBehaviour
         _stands.Update(this, Stands, standsEnabled, standTileMargin, biome, eye);
         _strawHeads.Update(this, StrawHeads, strawsEnabled, strawTileMargin, biome, eye);
         _standAwns.Update(this, StandAwns, standsEnabled, standTileMargin, biome, eye);
+        _weeds.Update(this, Weeds, weedsEnabled, weedTileMargin, biome, eye);
 
         _frameMs[_frameCursor++ % _frameMs.Length] = Time.unscaledDeltaTime * 1000f;
     }
@@ -469,6 +649,7 @@ public class GrassLab : MonoBehaviour
     GrassSettings Stands => standSettings != null ? standSettings : settings != null ? settings.standLayer : null;
     GrassSettings StrawHeads => settings != null ? settings.strawHeadLayer : null;
     GrassSettings StandAwns => settings != null ? settings.standAwnLayer : null;
+    GrassSettings Weeds => weedSettings != null ? weedSettings : settings != null ? settings.weedLayer : null;
 
     // A near layer (grass ground pass Task 2, the thatch; straws/thatch/ground pass Task 4, the straws): a GrassSystem with
     // its own settings, scattered only on the tiles near the eye (it fades out by its fadeEnd) and drawn after the main
@@ -611,9 +792,11 @@ public class GrassLab : MonoBehaviour
             StrawStats() + "\n" +
             FlowerStats() + "\n" +
             StandStats() + "\n" +
-            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, Y straws, U flowers, I stands, R rescatter, F1 stats";
-        GUI.Box(new Rect(8, 8, 900, 212), "");
-        GUI.Label(new Rect(16, 12, 890, 206), s);
+            WeedStats() + "\n" +
+            ShrubStats() + "\n" +
+            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, Y straws, U flowers, I stands, P weeds, J shrubs, K shrub debug view, R rescatter, F1 stats";
+        GUI.Box(new Rect(8, 8, 900, 244), "");
+        GUI.Label(new Rect(16, 12, 890, 238), s);
     }
 
     string ThatchStats()
@@ -650,6 +833,16 @@ public class GrassLab : MonoBehaviour
         var aw = StandAwns;
         string awns = aw != null && _standAwns.sys != null ? $" + awned {_standAwns.Visible:N0} ({2 * GrassSystem.HighSegmentsOf(aw) + 1} vertices each)" : "";
         return $"stands on (I): visible {_stands.Visible:N0} stems ({2 * GrassSystem.HighSegmentsOf(st) + 1} vertices each){awns}   shadow casters {(st.castShadows ? sys.ShadowCasterCount.ToString("N0") : "off")}   tiles {_stands.slots.Count}   pool {sys.PoolBytes / (1024 * 1024)} MB   patches every {st.clusterCellSize:F1} m x {st.clusterChance:F2}, {st.clusterStemsPerM2:F0} stems/m^2";
+    }
+
+    string WeedStats()
+    {
+        if (!weedsEnabled) return "weeds off (P)";
+        var wd = Weeds;
+        if (wd == null) return "weeds: no settings (GrassLab.weedSettings or GrassSettings.weedLayer)";
+        var sys = _weeds.sys;
+        if (sys == null) return "weeds: not built";
+        return $"weeds on (P): visible {_weeds.Visible:N0} ({2 * GrassSystem.HighSegmentsOf(wd) + 1} vertices each)   shadow casters {(wd.castShadows ? sys.ShadowCasterCount.ToString("N0") : "off")}   tiles {_weeds.slots.Count}   pool {sys.PoolBytes / (1024 * 1024)} MB   patches every {wd.clusterCellSize:F1} m x {wd.clusterChance:F2}, {wd.clusterStems.x}-{wd.clusterStems.y} plants";
     }
 
     string FlowerStats()

@@ -25,6 +25,7 @@ namespace TerrainGen.Tests
         const string kStand = "Assets/TerrainGen/Config/GrassStandSettings.asset";
         const string kStandAwn = "Assets/TerrainGen/Config/GrassStandAwnSettings.asset";
         const string kStrawHead = "Assets/TerrainGen/Config/GrassStrawHeadSettings.asset";
+        const string kWeed = "Assets/TerrainGen/Config/GrassWeedSettings.asset";
 
         readonly List<System.IDisposable> _dispose = new();
         readonly List<Object> _objects = new();
@@ -286,9 +287,10 @@ namespace TerrainGen.Tests
             Assert.AreEqual(FlowerHead.Daisy, fl.TypeAt(0).flowerHead);
             Assert.AreEqual(FlowerHead.Ball, fl.TypeAt(3).flowerHead);
             Assert.AreEqual(4, fl.clusterLegacyKinds, "appended kinds never reshuffle the old four");
-            float oldW = 0f, allW = 0f;
-            for (int i = 0; i < fl.TypeCount; i++) { allW += fl.TypeAt(i).density; if (i < 4) oldW += fl.TypeAt(i).density; }
-            Assert.Greater(oldW / allW, 0.55f, "the old kinds stay the majority");
+            // fix round 1: the patches of the old chance keep their kinds exactly; only the raise's patches are new kinds
+            Assert.That(fl.clusterLegacyChance, Is.InRange(0.55f, 0.65f), "the old chance (0.6)");
+            Assert.Less(fl.clusterLegacyChance, fl.clusterChance);
+            Assert.That(fl.flowerSizeScale, Is.InRange(1.1f, 1.5f), "the user: 'all flowers are a little bit too small'");
             Assert.That(fl.clusterMixedPatchChance, Is.InRange(0.1f, 0.35f), "some mixed patches");
             for (int i = 4; i < fl.TypeCount; i++)
                 Assert.That(fl.TypeAt(i).flowerHeadRadius, Is.InRange(0.01f, 0.04f), "head size " + fl.TypeAt(i).name);
@@ -375,26 +377,28 @@ namespace TerrainGen.Tests
             }
         }
 
-        // Meadow pass Task 3: appending four flower kinds behind the old four (clusterLegacyKinds 4) moves no flower and
-        // keeps every patch either on its old kind or on one of the new ones; a mixed-patch layer is still tiling-invariant.
-        // One seed.
+        // Meadow pass Task 3 (fix round 1): appending four flower kinds behind the old four (clusterLegacyKinds 4) and
+        // raising the chance 0.6 -> 0.9 with clusterLegacyChance 0.6 leaves every flower the 0.6 layer had exactly as it was
+        // (record for record: root, kind, size, colours, per-stem re-picks); the added patches are new kinds; a mixed-patch
+        // layer is still rescatter- and tiling-invariant. One seed.
         [Test, Category("GPU")]
         public void Flower_NewKindsDeterministic()
         {
             if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
-            System.Func<GrassType[], int, float, GrassSettings> make = (types, legacy, mixed) =>
+            System.Func<GrassType[], int, float, float, float, GrassSettings> make = (types, legacy, mixed, chance, legacyChance) =>
             {
                 var s = NewSettings();
                 s.maxSlots = 8;
                 s.slotCapacity = 16384;
                 s.layerSeed = 3;
                 s.clusterCellSize = 2.5f;
-                s.clusterChance = 1f;
+                s.clusterChance = chance;
                 s.clusterOwnEachStem = true;
                 s.clusterStems = new Vector2Int(5, 30);
                 s.clusterRadius = new Vector2(0.5f, 1.5f);
-                s.clusterKindMix = 0f;
+                s.clusterKindMix = 0.1f;
                 s.clusterLegacyKinds = legacy;
+                s.clusterLegacyChance = legacyChance;
                 s.clusterMixedPatchChance = mixed;
                 s.types = types;
                 return s;
@@ -406,30 +410,26 @@ namespace TerrainGen.Tests
             var biome = GrassSystem.BiomeParams.Uniform(60f, Color.green, Color.yellow);
             var big = FlatTile(8, 8f);
 
-            var sysOld = new GrassSystem(make(old4, 0, 0f)); _dispose.Add(sysOld);
-            var sysNew = new GrassSystem(make(all8, 4, 0f)); _dispose.Add(sysNew);
-            var before = new Dictionary<string, uint>();
-            foreach (var w in Stems(sysOld, big, Matrix4x4.identity, biome))
-            {
-                var f = w.Split(',');
-                before[f[0] + "," + f[2]] = (uint.Parse(f[6]) >> 16) & 0xFFu;
-            }
+            var sysOld = new GrassSystem(make(old4, 0, 0f, 0.6f, 0f)); _dispose.Add(sysOld);
+            var sysNew = new GrassSystem(make(all8, 4, 0.3f, 0.9f, 0.6f)); _dispose.Add(sysNew);
+            var before = Stems(sysOld, big, Matrix4x4.identity, biome);
             var after = Stems(sysNew, big, Matrix4x4.identity, biome);
-            Assert.AreEqual(before.Count, after.Count, "the same flowers (kinds never move a root)");
-            int kept = 0, newer = 0;
+            Assert.Greater(before.Count, 4 * 5, "patches grow");
+            var afterSet = new HashSet<string>(after);
+            foreach (var w in before) Assert.IsTrue(afterSet.Contains(w), "an old flower changed: " + w);
+            var beforeSet = new HashSet<string>(before);
+            int added = 0, addedNew = 0;
             foreach (var w in after)
             {
-                var f = w.Split(',');
-                Assert.IsTrue(before.TryGetValue(f[0] + "," + f[2], out uint k0), "a root moved");
-                uint k1 = (uint.Parse(f[6]) >> 16) & 0xFFu;
-                Assert.IsTrue(k1 == k0 || k1 >= 4u, "an old patch took another old kind: " + k0 + " -> " + k1);
-                if (k1 == k0) kept++; else newer++;
+                if (beforeSet.Contains(w)) continue;
+                added++;
+                if (((uint.Parse(w.Split(',')[6]) >> 16) & 0xFFu) >= 4u) addedNew++;
             }
-            Assert.Greater(kept, after.Count / 3, "most old patches keep their kind");
-            Assert.Greater(newer, 0, "the new kinds appear");
+            Assert.Greater(added, 0, "the raise adds patches");
+            Assert.Greater(addedNew, added / 2, "the added patches are mostly the new kinds (some stems re-pick an old one)");
 
             // mixed patches: the same flowers whatever the tiling, and a rescatter gives the same words
-            var sysMix = new GrassSystem(make(all8, 4, 0.5f)); _dispose.Add(sysMix);
+            var sysMix = new GrassSystem(make(all8, 4, 0.5f, 0.9f, 0.6f)); _dispose.Add(sysMix);
             var one = Stems(sysMix, big, Matrix4x4.identity, biome);
             CollectionAssert.AreEqual(one, Stems(sysMix, big, Matrix4x4.identity, biome), "a rescatter gives the same flowers");
             var four = new List<string>();
@@ -489,6 +489,150 @@ namespace TerrainGen.Tests
             var fine = Stems(sys, FlatTile(32, 8f), Matrix4x4.identity, biome);
             fine.Sort(System.StringComparer.Ordinal);
             CollectionAssert.AreEqual(one, fine, "the same stems on a finer mesh: none dropped or doubled on shared edges");
+            var roots = new HashSet<string>();
+            foreach (var w in one)
+            {
+                var f = w.Split(',');
+                Assert.IsTrue(roots.Add(f[0] + "," + f[2]), "a root owned twice");
+            }
+        }
+
+        // Meadow pass Task 4: the weed layer's wiring and budget. Near only (fade ~20-25 m), the flower variant's strip (one
+        // LOD), patch mode leaning to thin grass, its own seed, 3-4 weed kinds (every one a weed head, distinct), low
+        // (rosettes 5-25 cm, fern 20-40 cm, spikes 30-60 cm), the per-blade cull bound holding a rosette's leaves, a worst
+        // case under a quarter of the grass's vertices, and the uniforms: a weed's leaf length in _GrassFlowerKind.y, its
+        // _GrassWeedKind set; the flower layer's kinds stay flowers with zero weed uniforms (their output unchanged).
+        [Test]
+        public void WeedAsset_LowNearOnlyAndCheap()
+        {
+            var main = Load<GrassSettings>(kMain);
+            var wd = Load<GrassSettings>(kWeed);
+            Assert.AreSame(wd, main.weedLayer, "GrassSettings.weedLayer is the weed layer");
+            var fm = Load<Material>(kFlowerMat);
+            Assert.AreSame(fm, wd.material, "drawn with the flower material");
+            Assert.IsTrue(fm.IsKeywordEnabled("_GRASS_FLOWER"));
+            Assert.That(wd.fadeEnd, Is.InRange(18f, 26f), "near only");
+            Assert.Less(wd.thinStart, wd.fadeEnd);
+            Assert.Greater(wd.highLodDistance, wd.fadeEnd, "one LOD to the fade (Task 6 adds the low / far strips)");
+            Assert.AreEqual(GrassSystem.FlowerSegments, GrassSystem.HighSegmentsOf(wd), "the flower strip: stem + 12 lobes");
+            Assert.IsTrue(wd.shadowFullStrip, "leaves cast too");
+            Assert.LessOrEqual(wd.shadowDistance, wd.fadeEnd);
+            Assert.AreEqual(0f, wd.minBladePixels);
+            Assert.AreEqual(0f, wd.shortBladeHeight, "no twins");
+            Assert.IsTrue(wd.clusterOwnEachStem, "patch mode");
+            Assert.Greater(wd.clusterCoverageWidth, 0f);
+            var fl = Load<GrassSettings>(kFlower);
+            Assert.Less(wd.clusterCoveragePreferred, fl.clusterCoveragePreferred, "mostly where the grass is thinner than the flowers like");
+            Assert.Greater(wd.baldDensityBoost, 0f, "more on bald ground");
+            Assert.Greater(GrassSystem.PatchExtent(wd), 1f, "loose patches (the user: 'a little less clusters')");
+            foreach (var other in new[] { main, Load<GrassSettings>(kThatch), Load<GrassSettings>(kStraw), fl, Load<GrassSettings>(kStand),
+                                          Load<GrassSettings>(kStandAwn), Load<GrassSettings>(kStrawHead) })
+                Assert.AreNotEqual(other.layerSeed, wd.layerSeed, "own seed vs " + other.name);
+
+            Assert.That(wd.TypeCount, Is.InRange(3, 4), "3-4 weed kinds");
+            var heads = new HashSet<FlowerHead>();
+            float scale = Mathf.Clamp(wd.flowerSizeScale, 0.5f, 2f);
+            for (int i = 0; i < wd.TypeCount; i++)
+            {
+                var t = wd.TypeAt(i);
+                Assert.IsTrue(GrassSystem.IsWeed(t.flowerHead), t.name + " is a weed head");
+                Assert.Greater(t.density, 0f, "kind weight " + t.name);
+                heads.Add(t.flowerHead);
+                float stalk = wd.bladeHeight * t.heightScale;
+                float leaf = t.weedLeafLength * scale;
+                if (t.flowerHead == FlowerHead.Plantain || t.flowerHead == FlowerHead.Sorrel)
+                    Assert.That(stalk, Is.InRange(0.28f, 0.6f), "seed spike stalk " + t.name);
+                if (t.flowerHead == FlowerHead.Fern)
+                    Assert.That(stalk, Is.InRange(0.2f, 0.4f), "fern frond " + t.name);
+                else
+                    Assert.That(leaf, Is.InRange(0.05f, 0.25f), "rosette leaf " + t.name);
+                // CSCull's Hi-Z sphere (centre half a record height up, radius 1.25 heights) at the shortest record (height
+                // jitter, clump variation, the patch rim's 0.85) holds the longest leaf lying flat: +15 % per plant, +15 %
+                // per leaf, and a far survivor's widen growth capped at weedLeafWidenCap (fix round 1; was uncapped sqrt(2))
+                float hMin = stalk * (1f - wd.heightVariation) * (1f - wd.clumpHeightVariation) * 0.85f;
+                float cap = GrassSystem.WeedUniform(wd).y;
+                Assert.That(cap, Is.InRange(1f, 1.4f), "the leaves' widen growth is capped");
+                float reach = Mathf.Sqrt(Mathf.Pow(leaf * 1.15f * 1.15f * cap, 2f) + Mathf.Pow(0.5f * hMin, 2f));
+                Assert.Less(reach, GrassHiZCpu.RadiusPerHeight * hMin, "cull bound holds the leaves of " + t.name);
+            }
+            Assert.AreEqual(wd.TypeCount, heads.Count, "every kind its own head");
+
+            // uniforms
+            var k1 = new Vector4[GrassSettings.MaxTypes]; var k2 = new Vector4[GrassSettings.MaxTypes]; var k3 = new Vector4[GrassSettings.MaxTypes];
+            var ce = new Vector4[GrassSettings.MaxTypes]; var ac = new Vector4[GrassSettings.MaxTypes]; var wk = new Vector4[GrassSettings.MaxTypes];
+            GrassSystem.FlowerUniforms(wd, Vector3.up, out _, out _, out _, k1, k2, k3, ce, ac, wk);
+            for (int i = 0; i < wd.TypeCount; i++)
+            {
+                Assert.AreEqual((float)(int)wd.TypeAt(i).flowerHead, k1[i].x);
+                Assert.AreEqual(wd.TypeAt(i).weedLeafLength * scale, k1[i].y, 1e-6f, "a weed's kind.y is its leaf length");
+                Assert.AreEqual(wd.TypeAt(i).weedRibs, (int)wk[i].z);
+            }
+            GrassSystem.FlowerUniforms(fl, Vector3.up, out _, out _, out _, k1, k2, k3, ce, ac, wk);
+            for (int i = 0; i < fl.TypeCount; i++)
+            {
+                Assert.IsFalse(GrassSystem.IsWeed(fl.TypeAt(i).flowerHead), "flower kinds stay flowers");
+                Assert.AreEqual(Vector4.zero, wk[i], "no weed uniforms on a flower kind");
+                Assert.AreEqual(fl.TypeAt(i).flowerHeadRadius * Mathf.Clamp(fl.flowerSizeScale, 0.5f, 2f), k1[i].y, 1e-6f);
+            }
+
+            const float kLabDensity = 60f;   // GrassLab.density
+            // worst case: every cell a patch of the most plants (chance x bald boost can pass 1: all cells)
+            float worst = Mathf.Min(1f, wd.clusterChance * (1f + wd.baldDensityBoost)) / (wd.clusterCellSize * wd.clusterCellSize) * wd.clusterStems.y;
+            Assert.Less(worst * (2f * GrassSystem.FlowerSegments + 1f), 0.25f * kLabDensity * main.densityScale * (2f * GrassSystem.HighSegments + 1f),
+                "weed vertices stay under 25 % of the grass's, worst case");
+        }
+
+        // Meadow pass Task 4: the weed layer's loose patches of the four weed kinds are world-keyed with per-stem
+        // ownership: one 8 m tile, four 4 m tiles and a 4x finer mesh give the same plants, a rescatter the same words, no
+        // root twice, every kind byte one of the layer's. One seed.
+        [Test, Category("GPU")]
+        public void Weed_PatchDeterministic()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            var s = NewSettings();
+            s.maxSlots = 8;
+            s.slotCapacity = 16384;
+            s.layerSeed = 8;
+            s.clusterCellSize = 2f;
+            s.clusterChance = 1f;
+            s.clusterOwnEachStem = true;
+            s.clusterStems = new Vector2Int(3, 12);
+            s.clusterRadius = new Vector2(0.35f, 1f);
+            s.clusterKindMix = 0.25f;
+            s.clusterMixedPatchChance = 0.3f;
+            s.clusterRagged = 0.4f; s.clusterFalloff = 0.5f; s.clusterStrayFraction = 0.35f; s.clusterStrayReach = 2.5f;
+            s.types = new[]
+            {
+                new GrassType { name = "plantain", density = 0.34f, flowerHead = FlowerHead.Plantain },
+                new GrassType { name = "dandelion rosette", density = 0.28f, flowerHead = FlowerHead.DandelionRosette },
+                new GrassType { name = "fern", density = 0.2f, flowerHead = FlowerHead.Fern, tiltScale = 2.6f },
+                new GrassType { name = "sorrel", density = 0.18f, flowerHead = FlowerHead.Sorrel },
+            };
+            Assert.AreEqual(2.5f, GrassSystem.PatchExtent(s));
+            var sys = new GrassSystem(s); _dispose.Add(sys);
+            var biome = GrassSystem.BiomeParams.Uniform(60f, Color.green, Color.yellow);
+
+            var one = Stems(sys, FlatTile(8, 8f), Matrix4x4.identity, biome);
+            Assert.Greater(one.Count, 4 * 3, "patches grow");
+            CollectionAssert.AreEqual(one, Stems(sys, FlatTile(8, 8f), Matrix4x4.identity, biome), "a rescatter gives the same plants");
+            var kinds = new HashSet<uint>();
+            foreach (var w in one)
+            {
+                uint kind = (uint.Parse(w.Split(',')[6]) >> 16) & 0xFFu;
+                Assert.Less(kind, 4u, "a kind of the layer");
+                kinds.Add(kind);
+            }
+            Assert.GreaterOrEqual(kinds.Count, 3, "the kinds mix over a few patches");
+            var four = new List<string>();
+            for (int z = 0; z < 2; z++)
+                for (int x = 0; x < 2; x++)
+                    four.AddRange(Stems(sys, FlatTile(4, 4f), Matrix4x4.Translate(new Vector3(4f * x, 0f, 4f * z)), biome));
+            one.Sort(System.StringComparer.Ordinal);
+            four.Sort(System.StringComparer.Ordinal);
+            CollectionAssert.AreEqual(one, four, "the same plants whatever the tiling (strays cross the borders)");
+            var fine = Stems(sys, FlatTile(32, 8f), Matrix4x4.identity, biome);
+            fine.Sort(System.StringComparer.Ordinal);
+            CollectionAssert.AreEqual(one, fine, "the same plants on a finer mesh: none dropped or doubled on shared edges");
             var roots = new HashSet<string>();
             foreach (var w in one)
             {

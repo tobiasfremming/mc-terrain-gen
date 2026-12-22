@@ -196,6 +196,10 @@ Shader "MarchingCubes/Grass"
         //                      normals lean this much toward the viewer: a card ball shades like a sphere), w 0
         //   _GrassFlowerCentre sRGB rgb centre colour (disc, cup centre, the clover's pale floret bases), a 0
         //   _GrassFlowerAccent sRGB rgb accent colour (petal tips), a 0
+        //   _GrassWeedKind     weeds (meadow pass Task 4, head types 8 plantain, 9 dandelion rosette, 10 fern, 11 sorrel; their
+        //                      _GrassFlowerKind.y is the leaf length, .z the leaves, .w their rise, _GrassFlowerKind3.x a leaf's half
+        //                      width x its length, .y the spike / panicle's share of the stalk or the fern's bare stipe): x spike
+        //                      radius / seed branch half width (m), y leaf sag, z ribs, w second stalk / frond chance
         // The record's base colour is the stem's, its tip colour the petals' (both chosen at scatter, GrassScatterPatches).
         #if defined(_GRASS_FLOWER)
         float4 _GrassFlower;
@@ -206,6 +210,9 @@ Shader "MarchingCubes/Grass"
         float4 _GrassFlowerKind3[GRASS_MAX_TYPES];
         float4 _GrassFlowerCentre[GRASS_MAX_TYPES];
         float4 _GrassFlowerAccent[GRASS_MAX_TYPES];
+        float4 _GrassWeedKind[GRASS_MAX_TYPES];   // meadow pass Task 4, weed heads: GrassWeedPoint
+        float4 _GrassWeed;                         // weeds: x the layer's upBlend (ground normal), y rosette leaf widen cap
+        static float g_GrassHeadWiden = 1.0;       // sqrt(widen) of the blade being built (BuildBladeCore; weed leaf cap)
         // as the straw variant: the ShadowCaster turns the stems (and pedicels) to the light and widens them
         static float4 g_GrassFaceDir = float4(0.0, 0.0, 0.0, 0.0);
         static float g_GrassMinHalfWidth = 0.0;
@@ -597,6 +604,8 @@ Shader "MarchingCubes/Grass"
             float stem;      // the stem colour (pedicels, leaves),
             float accent;    // the accent colour; the rest is the petal colour
             float sided;     // 1: a flat two-sided part (its normal mirrors to the side the camera sees), 0: radial / facing
+            float ribs;      // weed leaves (meadow pass Task 4): paler veins drawn per pixel (1 midrib, 3 / 5 / 7 parallel), 0 none
+            float shade;     // weed leaves: the colour darkened by this (older outer leaves)
         };
 
         // Petal profile over its 5 rows: radius fraction (r0 .. 1) and half width (x the petal's), zero at both ends.
@@ -669,8 +678,9 @@ Shader "MarchingCubes/Grass"
         static const float kGrassStrapW[5] = { 0.0, 0.85, 1.0, 0.9, 0.0 };
         static const float kGrassPoppyR[5] = { 0.0, 0.3, 0.68, 0.95, 1.0 };
         static const float kGrassPoppyW[5] = { 0.0, 0.62, 1.0, 0.82, 0.0 };
-        static const float kGrassFunnelR[5] = { 0.0, 0.42, 0.7, 1.0, 1.1 };
+        static const float kGrassFunnelR[5] = { 0.0, 0.38, 0.64, 0.9, 1.15 };
         static const float kGrassFunnelW[5] = { 0.0, 0.28, 0.5, 1.0, 0.0 };
+        static const float kGrassFunnelS[5] = { 0.0, 0.0, 0.0, 0.0, 1.0 };   // the tooth's shift (only the tip row)
 
         // GrassFlowerPetal with the row's radius fraction rk and half width wk given (a profile table's row k), and shift
         // (x pw) moving the row across the petal (a lopsided tip).
@@ -918,7 +928,7 @@ Shader "MarchingCubes/Grass"
                 {
                     float ang = phi0 + (GRASS_TWO_PI / (float)florets) * ((float)(lobe - 1u) + (j01 - 0.5) * 0.5);
                     float lift = fk.w * lerp(0.7, 1.3, j02);
-                    float tooth = k == 4u ? (j02 - 0.5) * 1.6 : 0.0;
+                    float tooth = kGrassFunnelS[k] * (j02 - 0.5) * 1.6;
                     GrassFlowerPetalT(ang, 0.12, lerp(0.8, 1.1, j02), 0.04, lift, (j01 - 0.5) * 0.15, fk3.x * lerp(0.8, 1.2, j01),
                                       kGrassFunnelR[k], kGrassFunnelW[k], tooth, side, p);
                     p.centre = 0.4 * saturate(1.0 - 1.6 * kGrassFunnelR[k]);
@@ -956,6 +966,309 @@ Shader "MarchingCubes/Grass"
             return p;
         }
 
+        // ------------------------------------------------------------------ weeds (meadow pass Task 4)
+        // Low meadow weeds (Config/GrassWeedSettings.asset) are head types 8..11 of the flower strip: the same stem rows and
+        // 12 lobes of 5 rows with zero-width ends (zero-area joins). Unlike a flower head, a weed's lobes are placed in world
+        // space around the plant (GrassWeedPoint): rosette leaves in the ground frame at the root (the record's up, sideDir,
+        // facingDir), spikes, seed branches and fern pinnae on the stalk's own Bezier (the curve the stem rows draw, so they
+        // never detach from it), a second stalk or frond on a sibling curve (the record's control points turned about up,
+        // GrassWeedSibling). Lobe order is by importance, so a shorter strip keeping the first lobes (Task 6's LOD) keeps a
+        // coherent plant: spikes / the main frond first, then the second stalk / frond, then the leaves.
+        #define GRASS_WEED_FIRST 7.5           // _GrassFlowerKind.x above this: a weed (FlowerHead.Plantain ..)
+        #define GRASS_WEED_LEAF_LIFT 0.012     // m: rosette leaves start this far above the (1 cm sunk) root
+        #define GRASS_WEED_LEAF_WIND 0.2       // a rosette leaf's tip takes this share of the stalk's tip push (x r^2)
+        #define GRASS_WEED_GOLDEN 2.39996323   // rad: the golden angle between successive leaves
+        #define GRASS_WEED_LEAF_STEP 0.002     // m: each successive rosette leaf starts this much higher (no z-fighting overlaps)
+        #define GRASS_WEED_SINUS_W 0.1         // the dandelion sinus rows' half width (x the leaf's): a narrow midrib wing
+        // Leaf profiles over a lobe's 5 rows (radius fraction, half width; zero width at both ends): the plantain's petiole +
+        // broad oval blade; the dandelion's inner segment (a winged petiole, then a tooth hooked back) and its end segment
+        // (a back-pointing barb pair right after the sinus, then the arrow-head end lobe); the sorrel's arrow leaf (petiole,
+        // barbs swept back behind its top, blade). A row behind the previous one is fine (a barb: the quad folds back).
+        static const float kGrassPlantainR[5] = { 0.0, 0.3, 0.52, 0.8, 1.0 };
+        static const float kGrassPlantainW[5] = { 0.0, 0.16, 1.0, 0.82, 0.0 };
+        static const float kGrassToothInR[5] = { 0.0, 0.5, 0.46, 0.82, 1.0 };
+        static const float kGrassToothInW[5] = { 0.0, 0.15, 0.75, 0.35, 0.0 };
+        static const float kGrassToothR[5] = { 0.0, -0.04, 0.42, 0.76, 1.0 };
+        static const float kGrassToothW[5] = { 0.0, 1.0, 0.7, 0.38, 0.0 };
+        static const float kGrassArrowR[5] = { 0.0, 0.38, 0.3, 0.72, 1.0 };
+        static const float kGrassArrowW[5] = { 0.0, 0.12, 1.0, 0.5, 0.0 };
+        // Along a ribbon (spike, stalk, seed branch): the rows' fraction of its length, and widths (spike, seed branch).
+        static const float kGrassRowS[5] = { 0.0, 0.04, 0.4, 0.78, 1.0 };
+        static const float kGrassSpikeW[5] = { 0.0, 1.0, 1.0, 0.8, 0.0 };
+        static const float kGrassBranchW[5] = { 0.0, 0.7, 1.0, 0.65, 0.0 };
+
+        // Vein lines across a weed leaf (Forward): x 0 on the midrib .. 1 at the edge, aa its screen-space rate, n veins in
+        // all (1 = the midrib alone; 3 / 5 / 7: the midrib + 1 / 2 / 3 a side, the outermost at 82 % of the half width).
+        // 1 on a vein, 0 between them.
+        float GrassWeedRibs(float x, float aa, float n)
+        {
+            float m = floor(max(n - 1.0, 0.0) * 0.5);
+            float spacing = 0.82 / max(m, 1.0);
+            float f = x / spacing;
+            float d = m > 0.0 ? abs(f - min(round(f), m)) * spacing : x;
+            float w = 0.05;
+            return 1.0 - smoothstep(w - aa, w + aa + 1e-4, d);
+        }
+
+        // A rosette leaf in the ground frame (gx, gy, gz at root): azimuth ang, length len (m), rising at rise (rad) and
+        // arching back down by sag x r^2 (never more than 4 mm below its base), half width pw (x len); rk, wk: the row's
+        // radius fraction and half width from a profile. windTip: the push on its tip (m), x r^2. n: the unit normal of the
+        // arch (up side), across: the unit width direction.
+        void GrassWeedLeaf(float3 root, float3 gx, float3 gy, float3 gz, float ang, float len, float rise, float sag, float pw,
+                           float rk, float wk, float side, float lift, float3 windTip, out float3 pos, out float3 n, out float3 across)
+        {
+            precise float3 dA = gx * cos(ang) + gy * sin(ang);
+            precise float3 dB = cross(gz, dA);
+            precise float cr = cos(rise), sr = sin(rise);
+            precise float z = max(len * (rk * sr - sag * rk * rk), -0.004);
+            precise float3 p = root + gz * (GRASS_WEED_LEAF_LIFT + lift + z) + dA * (len * rk * cr) + dB * (wk * side * pw * len) + windTip * (rk * rk);
+            pos = p;
+            n = normalize(gz * cr - dA * (sr - 2.0 * sag * rk));
+            across = dB;
+        }
+
+        // A ribbon facing the camera (the light in the ShadowCaster) at c along tangent, half width hw: a round stalk, spike
+        // or seed branch (GrassStrawFrame: sideDir / up are its tie-breakers).
+        void GrassWeedRibbon(float3 c, float3 tangent, float hw, float side, float3 sideDir, float3 up,
+                             out float3 pos, out float3 faceN, out float3 acrossN)
+        {
+            precise float3 V = GrassStrawFacingV(c);
+            precise float3 T, B, N;
+            GrassStrawFrame(tangent, V, sideDir, up, T, B, N);
+            precise float3 p = c + B * (hw * side);
+            pos = p;
+            GrassRoundedNormalParts(N, B, side, faceN, acrossN);
+        }
+
+        // A sibling stalk / frond from the same root: the record's control points with its tilt direction turned about up
+        // by turn, its height x hk and its tilt x tk (at least tiltMin rad, so an upright pair never coincides); the same
+        // wind, sway and stiffness.
+        void GrassWeedSibling(GrassBladeParams bp, float3 wind, float3 sway, float turn, float hk, float tk, float tiltMin,
+                              out float3 q0, out float3 q1, out float3 q2, out float3 q3)
+        {
+            GrassBladeParams b2 = bp;
+            b2.tiltDir = GrassRotateAbout(bp.tiltDir, bp.up, turn);
+            b2.height = bp.height * hk;
+            b2.tilt = clamp(bp.tilt * tk, tiltMin, 1.4);
+            GrassStrawControlPoints(b2, wind, sway, _GrassFlower3.x, q0, q1, q2, q3);
+        }
+
+        // The ground normal under a weed, recovered from its record's up v = normalize(lerp(n, G, b)) (CSScatter: n the ground
+        // normal, G gravity up, b = upBlend): (1 - b) n = k v - b G with |n| = 1 gives k = b (v.G) + sqrt(b^2 (v.G)^2 + (1 - b)^2
+        // - b^2). Rosette leaves lie on the ground in this frame; stalks and fronds keep the record's up.
+        float3 GrassWeedGroundNormal(float3 v, float3 root, float b)
+        {
+            precise float3 G = _PlanetCenter.w > 0.5 ? normalize(root - _PlanetCenter.xyz) : float3(0.0, 1.0, 0.0);
+            precise float vg = dot(v, G);
+            precise float disc = max(b * b * vg * vg + (1.0 - b) * (1.0 - b) - b * b, 0.0);
+            precise float k = b * vg + sqrt(disc);
+            precise float3 n = k * v - b * G;
+            float nl = length(n);
+            return (b < 0.95 && nl > 1e-4) ? n / nl : v;
+        }
+
+        // Row k of lobe 'lobe' of a weed, in world space. p0..p3: the stalk's control points (the stem rows' curve), built
+        // from wind and sway; L: the leaf length (m, with the far shrink and sqrt(widen)); leafK: x L for rosette leaves (the
+        // widen capped at _GrassWeed.y, so thinned-out survivors' leaves stay inside the cull's per-blade bound); headScale:
+        // the far shrink x sqrt(widen) (spikes, seed branches); stemHW: the stalk's half width (m); h: the record's hash.
+        // Unused lobes collapse onto the root. Leaves come first (largest first) so a shorter strip keeps the rosette.
+        //   8 plantain   lobes 0.. the leaves (fk.z, at most 9; outer first: longest, flattest), ribbed (wk.z); 9 the seed
+        //                spike on the stalk's top (fk3.y of it), 10 + 11 a second stalk and its spike (chance wk.w)
+        //   9 dandelion  no stalk; leaves (fk.z, at most 6) of two runcinate segments: lobe 2i the inner, 2i + 1 the end
+        //   rosette      segment; the join between them (a narrow midrib wing, both rows the same) is the deep sinus
+        //   10 fern      lobes 0..5 pinna pairs up the record's frond (its rachis = the stem rows) above the bare stipe
+        //                (fk3.y); 6 a second frond's rachis and 7..11 its pinna pairs (chance wk.w)
+        //   11 sorrel    lobes 0..3 arrow leaves (fk.z, at most 4) rising steeply, 4..11 rust seed branches up the stalk's
+        //                top fk3.y (lowest first, longest; seeds in the centre colour)
+        void GrassWeedPoint(GrassBladeParams bp, float3 p0, float3 p1, float3 p2, float3 p3, float3 wind, float3 sway,
+                            float4 fk, float4 fk2, float4 fk3, float4 wk, uint h, float L, float leafK, float headScale, float stemHW,
+                            uint lobe, uint k, float side,
+                            out float3 outPos, out float3 outFaceN, out float3 outAcrossN, inout GrassFlowerPt fp)
+        {
+            uint type = (uint)(fk.x + 0.5);
+            float phi0 = GrassHash01(h ^ 0x3E5F7A91u) * GRASS_TWO_PI;
+            uint lh = GrassHash(h ^ (lobe * 0x9E3779B9u + 0x7F4A7C15u));   // per lobe
+            float j01 = GrassHash01(lh);
+            float j02 = GrassHash01(lh ^ 0x2C1B3C6Du);
+            // rosette leaves: the ground frame (ground normal, the record's sideDir projected into it)
+            precise float3 gz = GrassWeedGroundNormal(bp.up, bp.root, _GrassWeed.x);
+            precise float3 gx0 = bp.sideDir - gz * dot(bp.sideDir, gz);
+            float gxl = length(gx0);
+            precise float3 gx = gxl > 1e-4 ? gx0 / gxl : bp.sideDir;
+            precise float3 gy = cross(gx, gz);
+            precise float Lf = L * leafK;   // rosette leaf length (capped widen)
+            precise float3 windTip = (wind + sway) * (Lf * GRASS_WEED_LEAF_WIND);
+            precise float3 pos = bp.root;   // unused lobes: every row on the root (zero area)
+            float3 nF = gz, nA = (float3)0.0;
+            fp.sided = 1.0;
+            uint leaves = (uint)clamp(fk.z, 1.0, 11.0);
+            float rise = fk.w, sag = wk.y, pw = fk3.x;
+            bool second = GrassHash01(h ^ 0x6D2B79F5u) < wk.w;
+            bool ripe = GrassHash01(h ^ 0x51B3C7E5u) < fk2.w;
+            float tTop = 1.0 - clamp(fk3.y, 0.05, 0.6);   // plantain spike / sorrel panicle start (t)
+            float s = kGrassRowS[k];
+            if (type == 8u)
+            {
+                uint nLeaves = min(leaves, 9u);
+                if (lobe == 9u || (lobe >= 10u && second))
+                {
+                    precise float3 q0 = p0, q1 = p1, q2 = p2, q3 = p3;
+                    [branch] if (lobe > 9u)
+                        GrassWeedSibling(bp, wind, sway, 2.2 + 1.8 * GrassHash01(h ^ 0x1F123BB5u), lerp(0.7, 0.92, GrassHash01(h ^ 0x5F356495u)),
+                                         1.0, 0.18, q0, q1, q2, q3);
+                    bool stalk = lobe == 10u;
+                    precise float3 c, tg;
+                    GrassBezier(q0, q1, q2, q3, stalk ? s : lerp(tTop, 1.0, s), c, tg);
+                    float lump = 1.0 + 0.2 * (GrassHash01(lh ^ (k * 0x85EBCA6Bu + 0x165667B1u)) - 0.5);
+                    float hw = stalk ? max(stemHW, g_GrassMinHalfWidth) * kGrassSpikeW[k] : wk.x * headScale * kGrassSpikeW[k] * lump;
+                    // a spike sits a little toward the viewer, over the stalk it sheathes
+                    precise float3 cc = c + GrassStrawFacingV(c) * (stalk ? 0.0 : 0.6 * wk.x * headScale);
+                    GrassWeedRibbon(cc, tg, hw, side, bp.sideDir, bp.up, pos, nF, nA);
+                    fp.sided = 0.0;
+                    fp.stem = stalk ? 1.0 : 0.0;
+                    fp.centre = stalk ? 0.0 : 1.0;
+                    fp.accent = (!stalk && ripe) ? lerp(1.0, 0.35, s) : 0.0;   // ripening from the bottom up
+                }
+                else if (lobe < nLeaves)
+                {
+                    uint i = lobe;
+                    float a = (float)i / max((float)nLeaves - 1.0, 1.0);   // 0 outer .. 1 inner (younger)
+                    float ang = phi0 + GRASS_WEED_GOLDEN * (float)i + (j01 - 0.5) * 0.5;
+                    precise float len = Lf * lerp(1.0, 0.62, a) * lerp(0.85, 1.15, j02);
+                    float3 nAc;
+                    GrassWeedLeaf(bp.root, gx, gy, gz, ang, len, rise * lerp(0.8, 1.6, a), sag * lerp(1.0, 0.4, a), pw * lerp(0.9, 1.1, j01),
+                                  kGrassPlantainR[k], kGrassPlantainW[k], side, GRASS_WEED_LEAF_STEP * (float)i, windTip, pos, nF, nAc);
+                    nA = nAc * (-0.3 * side);   // a shallow channel: the halves face in a little
+                    fp.ribs = wk.z;
+                    fp.shade = 0.14 * (1.0 - a) * j02;   // the old outer leaves a little darker
+                }
+            }
+            else if (type == 9u)
+            {
+                uint i = lobe >> 1;
+                uint seg = lobe & 1u;
+                uint nLeaves = min(leaves, 6u);
+                if (i < nLeaves)
+                {
+                    uint lh2 = GrassHash(h ^ (i * 0x9E3779B9u + 0x2545F491u));   // per leaf (both segments)
+                    float lj1 = GrassHash01(lh2), lj2 = GrassHash01(lh2 ^ 0x68E31DA4u);
+                    float a = (float)i / max((float)nLeaves - 1.0, 1.0);
+                    float ang = phi0 + GRASS_WEED_GOLDEN * (float)i + (lj1 - 0.5) * 0.5;
+                    precise float len = Lf * lerp(1.0, 0.7, a) * lerp(0.85, 1.15, lj2);
+                    float rj = lerp(0.42, 0.55, lj1);   // the sinus between the two segments
+                    float rk = seg == 0u ? kGrassToothInR[k] * rj : lerp(rj, 1.0, kGrassToothR[k]);
+                    float wv = seg == 0u ? kGrassToothInW[k] * 0.8 : kGrassToothW[k] * 1.15;
+                    // the sinus: the inner segment's last row and the end segment's first row are the same point with the
+                    // same narrow wing, so the midrib wing is continuous and the join quad stays zero-area
+                    if ((seg == 0u && k == 4u) || (seg == 1u && k == 0u)) wv = GRASS_WEED_SINUS_W;
+                    float3 nAc;
+                    GrassWeedLeaf(bp.root, gx, gy, gz, ang, len, rise * lerp(0.8, 1.6, a), sag * lerp(1.0, 0.5, a), pw * lerp(0.9, 1.1, lj2),
+                                  rk, wv, side, GRASS_WEED_LEAF_STEP * (float)i, windTip, pos, nF, nAc);
+                    nA = nAc * (0.12 * side);
+                    fp.ribs = wk.z;
+                    fp.shade = 0.12 * (1.0 - a) * lj1;
+                }
+            }
+            else if (type == 10u)
+            {
+                uint f = lobe < 6u ? 0u : 1u;
+                if (f == 0u || second)
+                {
+                    precise float3 q0 = p0, q1 = p1, q2 = p2, q3 = p3;
+                    float3 tiltD = bp.tiltDir;
+                    [branch] if (f == 1u)
+                    {
+                        float turn = 2.3 + 1.7 * GrassHash01(h ^ 0x1F123BB5u);
+                        GrassWeedSibling(bp, wind, sway, turn, lerp(0.72, 0.92, GrassHash01(h ^ 0x5F356495u)), lerp(0.8, 1.2, GrassHash01(h ^ 0x7FEB352Du)),
+                                         0.35, q0, q1, q2, q3);
+                        tiltD = GrassRotateAbout(bp.tiltDir, bp.up, turn);
+                    }
+                    if (lobe == 6u)
+                    {
+                        // the second frond's rachis (the first one's is the stem rows)
+                        precise float3 c, tg;
+                        GrassBezier(q0, q1, q2, q3, s, c, tg);
+                        GrassWeedRibbon(c, tg, max(stemHW, g_GrassMinHalfWidth) * kGrassSpikeW[k], side, bp.sideDir, bp.up, pos, nF, nA);
+                        fp.sided = 0.0;
+                        fp.stem = 1.0;
+                    }
+                    else
+                    {
+                        // a pinna pair across the rachis: rows 0-1 the left pinna (tip, middle), 2 on the rachis, 3-4 the right
+                        // one, so one 5-row lobe is both; the width runs along the rachis
+                        uint j = f == 0u ? lobe : lobe - 7u;
+                        float pairs = f == 0u ? 6.0 : 5.0;
+                        float fj = ((float)j + 0.5) / pairs;
+                        float stipe = clamp(fk3.y, 0.05, 0.6);   // the bare stipe's share of the frond
+                        float tj = lerp(stipe, 0.94, saturate(((float)j + 0.3 * (j01 - 0.5)) / (pairs - 1.0)));
+                        precise float3 A, tg;
+                        GrassBezier(q0, q1, q2, q3, tj, A, tg);
+                        precise float3 T = normalize(tg + bp.up * 1e-6);
+                        precise float3 lat0 = cross(bp.up, tiltD);   // across the frond (its blade holds the rachis and this)
+                        precise float3 lat1 = lat0 - T * dot(lat0, T);
+                        precise float latL = length(lat1);
+                        precise float3 lat = latL > 1e-4 ? lat1 / latL : bp.sideDir;
+                        precise float3 nFr = normalize(cross(T, lat));   // the frond's upper face
+                        // outline: longest a third of the way up, short at the tip
+                        precise float outline = 0.3 + 0.7 * pow(sin(3.14159265 * (0.18 + 0.8 * fj)), 0.8);
+                        precise float P = Lf * outline * lerp(0.88, 1.12, j02);
+                        float sdir = k < 2u ? -1.0 : 1.0;
+                        float along = k == 2u ? 0.0 : ((k == 1u || k == 3u) ? 0.5 : 1.0);
+                        precise float3 dir = normalize(lat * sdir + T * 0.42 - nFr * 0.12);
+                        precise float3 c = A + dir * (P * along) - nFr * (sag * P * along * along);
+                        precise float3 wdir = k == 2u ? T : normalize(T - dir * dot(T, dir));
+                        float wv = k == 2u ? 0.55 : (along < 0.75 ? 1.0 : 0.0);
+                        precise float3 pp = c + wdir * (wv * pw * P * side);
+                        pos = pp;
+                        nF = nFr;
+                        nA = wdir * (0.15 * side);
+                        fp.ribs = wk.z;
+                        fp.shade = 0.1 * j01;
+                    }
+                }
+            }
+            else
+            {
+                if (lobe >= 4u)
+                {
+                    float fj = (float)(lobe - 4u) / 7.0;
+                    precise float3 A, tg;
+                    GrassBezier(p0, p1, p2, p3, lerp(tTop, 0.97, fj), A, tg);
+                    precise float3 T = normalize(tg + bp.up * 1e-6);
+                    precise float3 rad0 = GrassTangentDir(bp.up, phi0 + GRASS_WEED_GOLDEN * (float)lobe);
+                    precise float3 rad1 = rad0 - T * dot(rad0, T);
+                    precise float radL = length(rad1);
+                    precise float3 rad = radL > 1e-4 ? rad1 / radL : bp.sideDir;
+                    precise float spread = lerp(0.5, 0.15, fj);   // rad from the stalk: the low branches stand out most
+                    precise float3 d = T * cos(spread) + rad * sin(spread);
+                    precise float len = (1.0 - tTop) * bp.height * lerp(0.4, 0.14, fj) * lerp(0.8, 1.2, j01);
+                    precise float3 c = A + d * (len * s);
+                    float lump = 1.0 + 0.3 * (GrassHash01(lh ^ (k * 0x85EBCA6Bu + 0x165667B1u)) - 0.5);
+                    GrassWeedRibbon(c, d, wk.x * headScale * kGrassBranchW[k] * lump, side, bp.sideDir, bp.up, pos, nF, nA);
+                    fp.sided = 0.0;
+                    fp.centre = k <= 1u ? 0.6 : 1.0;
+                    fp.stem = k <= 1u ? 0.4 : 0.0;
+                    fp.accent = ripe ? 0.7 * j02 : 0.0;
+                }
+                else if (lobe < min(leaves, 4u))
+                {
+                    uint i = lobe;
+                    float a = (float)i / max((float)min(leaves, 4u) - 1.0, 1.0);
+                    float ang = phi0 + GRASS_WEED_GOLDEN * (float)i + (j01 - 0.5) * 0.6;
+                    precise float len = Lf * lerp(1.0, 0.75, a) * lerp(0.85, 1.15, j02);
+                    float3 nAc;
+                    GrassWeedLeaf(bp.root, gx, gy, gz, ang, len, rise * lerp(0.85, 1.25, a), sag, pw * lerp(0.9, 1.1, j01),
+                                  kGrassArrowR[k], kGrassArrowW[k], side, GRASS_WEED_LEAF_STEP * (float)i, windTip, pos, nF, nAc);
+                    nA = nAc * (0.12 * side);
+                    fp.ribs = wk.z;
+                    fp.shade = 0.1 * (1.0 - a) * j02;
+                }
+            }
+            outPos = pos;
+            outFaceN = nF;   // leaves: unit; ribbons: the rounded normal's face part (as the stem rows)
+            outAcrossN = nA;
+        }
+
         // = GrassStrawPoint for a flower. Stem rows: a stiff, camera-facing strip (the straw's control points and frame,
         // the wind's p2 share _GrassFlower3.x), its top row zero-width. Head rows: the head's origin is the stem's top; it
         // faces up, toward the sun (_GrassFlower.w), a random tilt, nods with the stem's top tangent (wind, bend) and bobs
@@ -987,43 +1300,70 @@ Shader "MarchingCubes/Grass"
                 outN = N;
                 fp.n = float3(0.0, 0.0, 1.0);
                 fp.stem = 1.0;
+                // weeds (meadow pass Task 4): the dandelion rosette has no stalk (its rows sit on the root: zero area); the
+                // sorrel's stalk reddens into its seed panicle (toward the centre colour)
+                float4 fkS = _GrassFlowerKind[kind];
+                [branch] if (fkS.x > GRASS_WEED_FIRST)
+                {
+                    uint wtype = (uint)(fkS.x + 0.5);
+                    if (wtype == 9u) outPos = bp.root;
+                    else if (wtype == 11u)
+                    {
+                        float tTop = 1.0 - clamp(_GrassFlowerKind3[kind].y, 0.05, 0.6);
+                        float red = 0.85 * smoothstep(tTop - 0.12, tTop + 0.05, fr.t);
+                        fp.centre = 1.0;
+                        fp.stem = 1.0 - red;
+                    }
+                }
             }
             else
             {
                 float4 fk = _GrassFlowerKind[kind], fk2 = _GrassFlowerKind2[kind], fk3 = _GrassFlowerKind3[kind];
-                precise float3 T1 = normalize(tangent + bp.up * 1e-6);
-                precise float3 dir0 = bp.up * cos(bp.tilt) + bp.tiltDir * sin(bp.tilt);   // the stem's straight rest axis
-                precise float3 sunH = _GrassFlower.xyz - bp.up * dot(_GrassFlower.xyz, bp.up);
-                float tiltAz = GrassHash01(h ^ 0x2F1A6B3Du) * GRASS_TWO_PI;
-                precise float3 hn = normalize(bp.up + sunH * _GrassFlower.w + GrassTangentDir(bp.up, tiltAz) * (fk2.z * GrassHash01(h ^ 0x6C8E9CF5u)));
-                hn += T1 - dir0;   // the stem's nod carries the head
-                // bob: a nod along the facing and a smaller one across, at two snapped frequencies
-                float bh = GrassHash01(h ^ 0x4BEF3A1Du);
-                float hz = GrassSwayHz(_GrassFlower2.w * (1.0 + 0.25 * (2.0 * bh - 1.0)));
-                float hz2 = GrassSwayHz(_GrassFlower2.w * 1.37 * (1.0 + 0.25 * (1.0 - 2.0 * bh)));
-                precise float amp = (_GrassFlower2.y + _GrassFlower2.z * sw.wind01) * _GrassLayer.x;
-                precise float nodF = sin(GRASS_TWO_PI * frac(hz * sw.time) + bh * GRASS_TWO_PI);
-                precise float nodS = 0.5 * sin(GRASS_TWO_PI * frac(hz2 * sw.time) + bh * 4.1);
-                hn += (bp.facingDir * nodF + bp.sideDir * nodS) * amp;
-                hn = normalize(hn + bp.up * 1e-4);
-                float faceK = g_GrassFaceDir.w > 0.5 ? 0.0 : _GrassFlower2.x * smoothstep(GRASS_FLOWER_FACE_NEAR, GRASS_FLOWER_FACE_FAR, eyeDist);
-                precise float3 Vh = normalize(_WorldSpaceCameraPos - p3);
-                hn = normalize(lerp(hn, Vh, faceK) + bp.up * 1e-4);
+                [branch] if (fk.x > GRASS_WEED_FIRST)
+                {
+                    // a weed (meadow pass Task 4): its lobes around the plant, in world space (GrassWeedPoint)
+                    float leafL = fk.y * lerp(0.85, 1.15, GrassHash01(h ^ 0x19F3C2A7u)) * headScale;
+                    float leafK = min(g_GrassHeadWiden, max(_GrassWeed.y, 1.0)) / max(g_GrassHeadWiden, 1e-4);
+                    GrassWeedPoint(bp, p0, p1, p2, p3, wind, sway, fk, fk2, fk3, _GrassWeedKind[kind], h, leafL, leafK, headScale, halfWidth,
+                                   fr.lobe, fr.k, side, outPos, outFaceN, outAcrossN, fp);
+                    outN = outFaceN;
+                }
+                else
+                {
+                    precise float3 T1 = normalize(tangent + bp.up * 1e-6);
+                    precise float3 dir0 = bp.up * cos(bp.tilt) + bp.tiltDir * sin(bp.tilt);   // the stem's straight rest axis
+                    precise float3 sunH = _GrassFlower.xyz - bp.up * dot(_GrassFlower.xyz, bp.up);
+                    float tiltAz = GrassHash01(h ^ 0x2F1A6B3Du) * GRASS_TWO_PI;
+                    precise float3 hn = normalize(bp.up + sunH * _GrassFlower.w + GrassTangentDir(bp.up, tiltAz) * (fk2.z * GrassHash01(h ^ 0x6C8E9CF5u)));
+                    hn += T1 - dir0;   // the stem's nod carries the head
+                    // bob: a nod along the facing and a smaller one across, at two snapped frequencies
+                    float bh = GrassHash01(h ^ 0x4BEF3A1Du);
+                    float hz = GrassSwayHz(_GrassFlower2.w * (1.0 + 0.25 * (2.0 * bh - 1.0)));
+                    float hz2 = GrassSwayHz(_GrassFlower2.w * 1.37 * (1.0 + 0.25 * (1.0 - 2.0 * bh)));
+                    precise float amp = (_GrassFlower2.y + _GrassFlower2.z * sw.wind01) * _GrassLayer.x;
+                    precise float nodF = sin(GRASS_TWO_PI * frac(hz * sw.time) + bh * GRASS_TWO_PI);
+                    precise float nodS = 0.5 * sin(GRASS_TWO_PI * frac(hz2 * sw.time) + bh * 4.1);
+                    hn += (bp.facingDir * nodF + bp.sideDir * nodS) * amp;
+                    hn = normalize(hn + bp.up * 1e-4);
+                    float faceK = g_GrassFaceDir.w > 0.5 ? 0.0 : _GrassFlower2.x * smoothstep(GRASS_FLOWER_FACE_NEAR, GRASS_FLOWER_FACE_FAR, eyeDist);
+                    precise float3 Vh = normalize(_WorldSpaceCameraPos - p3);
+                    hn = normalize(lerp(hn, Vh, faceK) + bp.up * 1e-4);
 
-                precise float3 hx = bp.sideDir - hn * dot(bp.sideDir, hn);
-                float hxl = length(hx);
-                hx = hxl > 1e-4 ? hx / hxl : normalize(cross(hn, abs(hn.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
-                precise float3 hy = cross(hn, hx);
-                precise float R = fk.y * lerp(0.85, 1.15, GrassHash01(h ^ 0x19F3C2A7u)) * headScale;
-                float3 tl = float3(dot(T1, hx), dot(T1, hy), dot(T1, hn));
-                float3 vw = GrassStrawFacingV(p3);
-                float3 vl = float3(dot(vw, hx), dot(vw, hy), dot(vw, hn));
-                fp = GrassFlowerHeadPt((uint)fk.x, fr.lobe, fr.k, side, h, fk, fk2, fk3, (0.75 * halfWidth) / max(R, 1e-4), tl, vl);
-                precise float3 lp = fp.pos;
-                outPos = p3 + (hx * lp.x + hy * lp.y + hn * lp.z) * R;
-                outFaceN = normalize(hx * fp.n.x + hy * fp.n.y + hn * fp.n.z);
-                outAcrossN = (hx * fp.across.x + hy * fp.across.y + hn * fp.across.z) * (0.25 * side * fp.sided);
-                outN = outFaceN;
+                    precise float3 hx = bp.sideDir - hn * dot(bp.sideDir, hn);
+                    float hxl = length(hx);
+                    hx = hxl > 1e-4 ? hx / hxl : normalize(cross(hn, abs(hn.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+                    precise float3 hy = cross(hn, hx);
+                    precise float R = fk.y * lerp(0.85, 1.15, GrassHash01(h ^ 0x19F3C2A7u)) * headScale;
+                    float3 tl = float3(dot(T1, hx), dot(T1, hy), dot(T1, hn));
+                    float3 vw = GrassStrawFacingV(p3);
+                    float3 vl = float3(dot(vw, hx), dot(vw, hy), dot(vw, hn));
+                    fp = GrassFlowerHeadPt((uint)fk.x, fr.lobe, fr.k, side, h, fk, fk2, fk3, (0.75 * halfWidth) / max(R, 1e-4), tl, vl);
+                    precise float3 lp = fp.pos;
+                    outPos = p3 + (hx * lp.x + hy * lp.y + hn * lp.z) * R;
+                    outFaceN = normalize(hx * fp.n.x + hy * fp.n.y + hn * fp.n.z);
+                    outAcrossN = (hx * fp.across.x + hy * fp.across.y + hn * fp.across.z) * (0.25 * side * fp.sided);
+                    outN = outFaceN;
+                }
             }
         }
         #endif
@@ -1143,6 +1483,7 @@ Shader "MarchingCubes/Grass"
         #elif defined(_GRASS_FLOWER)
             float3 flowerN;
             GrassFlowerPt fp;
+            g_GrassHeadWiden = sqrt(widen);   // weed leaves cap their share of it (GrassWeedPoint)
             GrassFlowerPoint(bp, min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u), GrassBladeHash(b), wind, sw, halfWidth,
                              heightScale * sqrt(widen), eyeDist, fr, side, posWS, faceN, acrossN, flowerN, fp);
         #else
@@ -1244,12 +1585,14 @@ Shader "MarchingCubes/Grass"
                 c = lerp(c, accentC, (half)saturate(fp.accent));
                 c = lerp(c, base * (fr.head ? 1.05h : 1.0h), (half)saturate(fp.stem));
                 c *= fr.head ? lerp(1.0h, tint, 0.5h) : tint;
+                c *= 1.0h - (half)fp.shade;   // weed leaves (0 for every flower part)
                 albedo = c * layerTint;
                 meanAlbedo = (fr.head ? c : base) * layerTint;
                 float4 fk2 = _GrassFlowerKind2[kind];
                 float smooth = lerp(lerp(fk2.x, 0.3, saturate(fp.centre)), _GrassFlower3.y, saturate(fp.stem));
                 float trans = lerp(lerp(fk2.y, 0.5 * fk2.y, saturate(fp.centre)), 0.6, saturate(fp.stem));
-                o.flowerLook = float4(smooth, trans, fr.head ? fp.sided : 0.0, fr.head ? 1.0 : 0.0);
+                // w: 0 stem, 1 head part, 1 + ribs a ribbed weed leaf (meadow pass Task 4)
+                o.flowerLook = float4(smooth, trans, fr.head ? fp.sided : 0.0, fr.head ? 1.0 + fp.ribs : 0.0);
                 o.normalWS = flowerN;   // stems face the camera (the light in the ShadowCaster): bias along it
                 o.restFacing = flowerN;
             }
@@ -1393,12 +1736,22 @@ Shader "MarchingCubes/Grass"
             #endif
             #if defined(_GRASS_FLOWER)
                 vein = 1.0h;   // no leaf veins; the heads keep their own colours (no world colour map on them)
-                colourMul = lerp(colourMul, (half3)1.0, (half)i.flowerLook.w);
+                colourMul = lerp(colourMul, (half3)1.0, (half)saturate(i.flowerLook.w));
+                // weed leaves (meadow pass Task 4): flowerLook.w - 1 paler veins (a midrib; 3 / 5 / 7 parallel ones), from u
+                // across the strip, so they converge at the leaf's ends as real parallel veins do; anti-aliased by the
+                // screen-space rate of u (no branch before it), gone with the far flatten
+                {
+                    float ribN = (float)i.flowerLook.w - 1.0;
+                    float ribX = abs(u - 0.5) * 2.0;
+                    float ribAA = fwidth(ribX);
+                    float rib = ribN > 0.5 ? GrassWeedRibs(ribX, ribAA, ribN) : 0.0;
+                    vein = (half)(1.0 + 0.22 * rib * saturate(1.0 - 3.0 * ribAA) * (1.0 - (float)farFlat));
+                }
             #endif
                 half gloss = SAMPLE_TEXTURE2D(_GrassGlossTex, sampler_GrassGlossTex, float2(u, 0.5)).r;
             #if defined(_GRASS_FLOWER)
                 // heads keep their own colour far away too: no world colour map in their far target
-                half3 farTarget = lerp(GrassFarFlattenTarget(posWS, i.meanAlbedo), i.meanAlbedo, (half)i.flowerLook.w);
+                half3 farTarget = lerp(GrassFarFlattenTarget(posWS, i.meanAlbedo), i.meanAlbedo, (half)saturate(i.flowerLook.w));
                 half3 albedo = lerp(i.color.rgb * colourMul * vein, farTarget, farFlat);
             #else
                 half3 albedo = lerp(i.color.rgb * colourMul * vein, GrassFarFlattenTarget(posWS, i.meanAlbedo), farFlat);

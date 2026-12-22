@@ -83,3 +83,4 @@ MonoBehaviour:
   standLayer: {fileID: 11400000, guid: dc29bb85432b49eeba555c9b22379817, type: 2}
   strawHeadLayer: {fileID: 11400000, guid: a9e36ab6fa1143a2a17d680ee1612dda, type: 2}
   standAwnLayer: {fileID: 11400000, guid: 70c364b37a454acebf2a432a8b232099, type: 2}
+  weedLayer: {fileID: 11400000, guid: b3275984d8379fb090e7df2c41397818, type: 2}

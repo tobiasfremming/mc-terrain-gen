@@ -134,8 +134,8 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
       reach the patch disc tests each stem's own root and emits those inside it, so roots lie on the real ground (no float on hills).
       Chance 0.9 (meadow pass Task 3, was 0.6: the keep test is monotone, so every old patch stays), radius 0.5-1.5 m, 5-30 flowers,
       `clusterKindMix` 0.1 (10 % re-picked to another kind), `clusterMixedPatchChance` 0.2 (a fifth of the patches re-pick half their
-      stems: mixed patches), `clusterLegacyKinds` 4 (the four new kinds are appended; an old patch keeps its exact kind with p = 1.0 / 1.6,
-      else takes a new one), coverage preference: a Gaussian
+      stems: mixed patches), `clusterLegacyKinds` 4 + `clusterLegacyChance` 0.6 (fix round 1: the patches the 0.6 chance kept stay exactly
+      as they were - kind, stems, re-picks; the patches the raise added take the appended kinds and are the only mixed ones), coverage preference: a Gaussian
       around main coverage `clusterCoveragePreferred` 0.55, width 0.3, floor 15 % of chance. `layerSeed` 3, no bald boost.
     - **Head:** the strip is the stem (5 segments) plus 12 lobes of 5 rows (petal, disc, pedicel, leaf; unused lobes collapse to zero area):
       65 segments, 131 vertices (`highLodSegments` cap 65). `shadowFullStrip` makes the shadow bin use the full strip. Heads face up, turn
@@ -151,7 +151,8 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
       and a hanging green ovoid, `flowerAccentChance` = bud chance), cornflower (0.14; nine funnel florets with a lopsided tooth, random
       length/flare, dark purple centre, green involucre below), yarrow (0.13; flat umbel of nine domed floret-cluster discs, white to cream
       per cluster, three rays below; `flowerPetalWidth` = a cluster's radius). Profiles: `kGrassStrapR/W`, `kGrassPoppyR/W`,
-      `kGrassFunnelR/W` (zero width at both ends, so the lobe joins stay zero-area), drawn by `GrassFlowerPetalT`.
+      `kGrassFunnelR/W/S` (zero width at both ends, so the lobe joins stay zero-area), drawn by `GrassFlowerPetalT`. Size: `flowerSizeScale`
+      1.3 x every head radius (one knob, in `GrassSystem.FlowerUniforms`); stems `bladeHeight` 0.59 m (was 0.52).
     - **Limits:** ~0.37 flowers/m^2 expected (meadow pass Task 3; was 0.25); worst case 1.08/m^2 x 131 = under 20 % of the grass's vertices (was 15 %). Shadows add the same again: with `shadowFullStrip` every flower within 20 m casts a 131-vertex strip per shadow cascade.
       The patch keep test reads coverage at the centre only. `GrassPatchKept` assumes world-Y up (derive up from the patch centre before TerrainGrass
       draws flowers on a curved world). Ownership is in the grid plane, so overhanging ground can own a root twice. ShadowCaster does not apply the far
@@ -173,11 +174,45 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
     - Loose patches (meadow pass Task 3, the user: "the clusters a little less clusters"; `_GrassCluster6`, `GrassPatchLooseR`): ragged
       outline `clusterRagged` 0.35 (radius x 1 +- 0.35 by a 2- and 3-lobed angular wave per patch), `clusterFalloff` 0.6 (the radial
       spread blended toward the (1 - r^2) areal profile: density fades to the rim, same stem count), `clusterStrayFraction` 0.2 of the
-      stems scattered evenly per area out to `clusterStrayReach` 2 x the radius (they take the rim height). Ownership stays per stem: the
+      stems (the patch's last ones: triangles that miss the core radius x (1 + ragged) loop only those) scattered evenly per area out to `clusterStrayReach` 2 x the radius (they take the rim height). Ownership stays per stem: the
       cell reach and the disc-vs-triangle test widen by `GrassSystem.PatchExtent` (2 here, 1 for every hard-disc layer). Slots 10496 /
       8960 (a 16 m tile at the stands' density bound). All 0 = the hard disc (flowers, every other layer: output-identical).
     - Limits: GRASS_CLUSTER_MAX_CELLS 8 is far away (2 cells per triangle with the 2x reach); per-triangle patch loop up to ~4 patches x 800 stems
       x 2 passes (once per tile scatter). Ownership as the flowers (grid plane, world-Y up).
+
+12. **Meadow weeds** (`GrassSettings.weedLayer` -> `Config/GrassWeedSettings.asset`, `Materials/GrassFlower.mat`, meadow pass Task 4):
+    low broadleaf weeds in loose patches, likeliest where the grass is thin. Lab only (**P** toggles).
+    - **Drawn by the flower variant:** head types 8-11 (`FlowerHead.Plantain`, `DandelionRosette`, `Fern`, `Sorrel`) of the same
+      65-segment strip (stem rows + 12 lobes of 5 rows, zero-width ends). `GrassWeedPoint` places the lobes in world space around the
+      plant instead of on a head: rosette leaves in the ground frame at the root (the ground normal recovered from the record's up and
+      `_GrassWeed.x` = upBlend, `GrassWeedGroundNormal`; sideDir projected into it; `GrassWeedLeaf`: an
+      arch rising at `flowerCupDeg` and sagging back by `weedLeafSag` x r^2, 1.2 cm above the sunk root, the tip pushed by 20 % of the
+      stalk's wind), spikes / seed branches / fern pinnae on the stalk's own Bezier (never detached), a second stalk or frond on a sibling
+      curve (`GrassWeedSibling`: the record's control points turned about up). Lobe order (fix round 1): the leaves first, largest first,
+      then spikes / seed branches (fern: main frond, then the second), so a shorter strip keeping the first lobes keeps the rosette (Task 6
+      LOD). Each successive leaf starts 2 mm higher (no z-fighting); leaves and pinnae grow at most `weedLeafWidenCap` 1.3 (not sqrt(widen),
+      up to 2x) on far survivors, so they stay inside the per-blade Hi-Z bound.
+      Grass and straw variants byte-identical; the flower kinds' output unchanged (the weed path is a branch on `_GrassFlowerKind.x > 7.5`;
+      `flowerLook.w` is saturated where it was read, `GrassFlowerPt.ribs/shade` are 0 for flower parts).
+    - **Kinds:** plantain (0.34; 7 broad oval ribbed leaves, 5 veins, a thin green-brown spike on a 30 cm stalk, 45 % a second stalk, 40 %
+      ripe-brown spikes), dandelion leaf rosette (0.28; 6 flat runcinate leaves of two segments each - a back-hooked tooth, the sinus as
+      the join (both rows the same point with a 0.1 midrib wing, the join quad zero-area), an arrow-head end lobe; no stalk: its stem rows sit on the root), small fern (0.2; an arching 34 cm frond of 6
+      pinna pairs above a bare stipe - one 5-row lobe is a whole pair across the rachis - and 85 % a second frond of 5 pairs on its own
+      rachis lobe), sorrel (0.18; 3 arrow leaves rising steeply, a 52 cm stalk reddening into a panicle of 8 rust seed branches, 35 % darker
+      ripe). Colours: `strawColor` the stalk, `headColor` -> `flowerPetalColor2` the leaves (per patch), `flowerCentreColor` the spike /
+      seeds, `flowerAccentColor` ripe. Per kind `weedLeafLength`, `weedLeafSag`, `weedRibs` (veins drawn per pixel from u across the
+      strip, so they converge at the leaf's ends; anti-aliased, gone with the far flatten), `weedSpikeRadius`, `weedSecondChance`
+      (`_GrassWeedKind`); a weed's `_GrassFlowerKind.y` is its leaf length.
+    - **Patches:** cell 2.8 m, chance 0.75 x bald boost 0.8 x a coverage preference around 0.2 (width 0.3: bald to thin cover), radius
+      0.35-1 m, 3-12 plants, loose (ragged 0.4, falloff 0.5, 35 % strays out to 2.5 x the radius), 25 % re-picked kinds, 30 % mixed
+      patches, `layerSeed` 8. `upBlend` 0.4 (rosettes follow the ground more than flowers).
+    - **Distance / budget:** thin 14, end 22 (one LOD), shadows (full strip) within 12 m, pool 48 x 1024 x 32 B = 1.5 MB. Worst case (every
+      cell a 12-plant patch) 1.53 plants/m^2 x 131 vertices = 22 % of the grass's vertices (`WeedAsset_LowNearOnlyAndCheap`); expected
+      ~0.3/m^2 where the grass is thin, far fewer in dense cover. The cull's per-blade Hi-Z sphere (1.25 x record height) must hold the
+      rosette's leaves: rosette kinds keep a record height above the capped leaf reach (plantain heightScale 0.9, dandelion rosette 1.05;
+      the asset test models +-15 % per plant and per leaf and the widen cap).
+    - **Limits:** rosettes lie on the root triangle's interpolated ground normal (a plane), so on curved ground leaf tips can lift
+      or touch a little; the dandelion rosette's empty stem rows still run (12 vertices at the root). No CPU mirror of the weed geometry (as the flower heads).
 
 ## Where the knobs live
 | What | Where |
@@ -200,6 +235,7 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 | tall-grass stands | `Config/GrassStandSettings.asset` + `GrassStandAwnSettings.asset` (patch cell/chance/radius, `clusterStemsPerM2`, `clusterEdgeHeight`, `clusterCoveragePreferred`, `strawSwayCoherence`/`strawSwayWave`, `types` kinds incl. pendants); I toggles |
 | straw pendants | per kind `pendantCount`/`Start`/`SplayDeg`/`Droop`/`Pedicel`/`Length`/`Width`/`Spread`/`Swing`/`Flutter`/`Curve`; per layer `pendantFlutterHz` and `highLodSegments` = 12 + 5 x the most pieces (`Config/GrassStrawHeadSettings.asset`); `clusterLegacyKinds` when appending kinds |
 | flower layer | `Config/GrassFlowerSettings.asset` (patch cell/chance/radius/count, `clusterCoveragePreferred`, `clusterKindMix`, flower look header, `types` kinds); `Materials/GrassFlower.mat`; U toggles |
+| meadow weeds | `Config/GrassWeedSettings.asset` (patch cell/chance/radius/count, loose-patch knobs, `clusterCoveragePreferred` 0.2, `baldDensityBoost`, `types` kinds: `flowerHead` Plantain..Sorrel, `weedLeafLength`/`weedLeafSag`/`weedRibs`/`weedSpikeRadius`/`weedSecondChance`, `flowerPetals` = leaves, `flowerCupDeg` = leaf rise, `flowerPetalWidth`, `flowerCentreSize` = spike share / fern stipe); `Materials/GrassFlower.mat`; P toggles |
 | wind | `Config/WindSettings.asset` (WIND.md) |
 | textures | `Tools~/GrassTextures/gen_grass_textures.py` (`python -I`, deterministic) |
 
@@ -237,8 +273,8 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
       reach the patch disc tests each stem's own root and emits those inside it, so roots lie on the real ground (no float on hills).
       Chance 0.9 (meadow pass Task 3, was 0.6: the keep test is monotone, so every old patch stays), radius 0.5-1.5 m, 5-30 flowers,
       `clusterKindMix` 0.1 (10 % re-picked to another kind), `clusterMixedPatchChance` 0.2 (a fifth of the patches re-pick half their
-      stems: mixed patches), `clusterLegacyKinds` 4 (the four new kinds are appended; an old patch keeps its exact kind with p = 1.0 / 1.6,
-      else takes a new one), coverage preference: a Gaussian
+      stems: mixed patches), `clusterLegacyKinds` 4 + `clusterLegacyChance` 0.6 (fix round 1: the patches the 0.6 chance kept stay exactly
+      as they were - kind, stems, re-picks; the patches the raise added take the appended kinds and are the only mixed ones), coverage preference: a Gaussian
       around main coverage `clusterCoveragePreferred` 0.55, width 0.3, floor 15 % of chance. `layerSeed` 3, no bald boost.
     - **Head:** the strip is the stem (5 segments) plus 12 lobes of 5 rows (petal, disc, pedicel, leaf; unused lobes collapse to zero area):
       65 segments, 131 vertices (`highLodSegments` cap 65). `shadowFullStrip` makes the shadow bin use the full strip. Heads face up, turn
@@ -254,7 +290,8 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
       and a hanging green ovoid, `flowerAccentChance` = bud chance), cornflower (0.14; nine funnel florets with a lopsided tooth, random
       length/flare, dark purple centre, green involucre below), yarrow (0.13; flat umbel of nine domed floret-cluster discs, white to cream
       per cluster, three rays below; `flowerPetalWidth` = a cluster's radius). Profiles: `kGrassStrapR/W`, `kGrassPoppyR/W`,
-      `kGrassFunnelR/W` (zero width at both ends, so the lobe joins stay zero-area), drawn by `GrassFlowerPetalT`.
+      `kGrassFunnelR/W/S` (zero width at both ends, so the lobe joins stay zero-area), drawn by `GrassFlowerPetalT`. Size: `flowerSizeScale`
+      1.3 x every head radius (one knob, in `GrassSystem.FlowerUniforms`); stems `bladeHeight` 0.59 m (was 0.52).
     - **Limits:** ~0.37 flowers/m^2 expected (meadow pass Task 3; was 0.25); worst case 1.08/m^2 x 131 = under 20 % of the grass's vertices (was 15 %). Shadows add the same again: with `shadowFullStrip` every flower within 20 m casts a 131-vertex strip per shadow cascade.
       The patch keep test reads coverage at the centre only. `GrassPatchKept` assumes world-Y up (derive up from the patch centre before TerrainGrass
       draws flowers on a curved world). Ownership is in the grid plane, so overhanging ground can own a root twice. ShadowCaster does not apply the far

@@ -209,7 +209,7 @@ public sealed class GrassSystem : System.IDisposable
         kFlower = Shader.PropertyToID("_GrassFlower"), kFlower2 = Shader.PropertyToID("_GrassFlower2"), kFlower3 = Shader.PropertyToID("_GrassFlower3"),
         kFlowerKind = Shader.PropertyToID("_GrassFlowerKind"), kFlowerKind2 = Shader.PropertyToID("_GrassFlowerKind2"),
         kFlowerKind3 = Shader.PropertyToID("_GrassFlowerKind3"), kFlowerCentre = Shader.PropertyToID("_GrassFlowerCentre"),
-        kFlowerAccent = Shader.PropertyToID("_GrassFlowerAccent"),
+        kFlowerAccent = Shader.PropertyToID("_GrassFlowerAccent"), kWeedKind = Shader.PropertyToID("_GrassWeedKind"), kWeed = Shader.PropertyToID("_GrassWeed"),
         kCluster5 = Shader.PropertyToID("_GrassCluster5"), kCluster6 = Shader.PropertyToID("_GrassCluster6"), kGrassStraw2 = Shader.PropertyToID("_GrassStraw2"),
         kKindPendant = Shader.PropertyToID("_GrassKindPendant"), kKindPendant2 = Shader.PropertyToID("_GrassKindPendant2"),
         kKindPendant3 = Shader.PropertyToID("_GrassKindPendant3");
@@ -228,7 +228,7 @@ public sealed class GrassSystem : System.IDisposable
     readonly Vector4[] _kindPendant = new Vector4[GrassSettings.MaxTypes], _kindPendant2 = new Vector4[GrassSettings.MaxTypes],
         _kindPendant3 = new Vector4[GrassSettings.MaxTypes];
     readonly Vector4[] _flKind = new Vector4[GrassSettings.MaxTypes], _flKind2 = new Vector4[GrassSettings.MaxTypes], _flKind3 = new Vector4[GrassSettings.MaxTypes],
-        _flCentre = new Vector4[GrassSettings.MaxTypes], _flAccent = new Vector4[GrassSettings.MaxTypes];
+        _flCentre = new Vector4[GrassSettings.MaxTypes], _flAccent = new Vector4[GrassSettings.MaxTypes], _weedKind = new Vector4[GrassSettings.MaxTypes];
 
     static Texture2D Solid1x1(string name, Color c)
     {
@@ -582,12 +582,22 @@ public sealed class GrassSystem : System.IDisposable
     //   _GrassFlower       xyz unit direction toward the sun, w sun facing
     //   _GrassFlower2      x far turn toward the camera, y head bob calm (rad), z bob added at full wind (rad), w bob Hz
     //   _GrassFlower3      x stem wind share on p2, y stem smoothness, z sway slowdown, w ShadowCaster min stem width (m)
-    //   _GrassFlowerKind   per kind: head type, head radius (m), petals / heads, cup angle (rad)
+    //   _GrassFlowerKind   per kind: head type, head radius (m, x the layer's flowerSizeScale), petals / heads, cup angle (rad)
     //   _GrassFlowerKind2  per kind: petal smoothness, petal translucency, random head tilt (sin), accent chance
     //   _GrassFlowerKind3  per kind: petal half width (x radius), centre radius (x radius), ball bulge, 0
     //   _GrassFlowerCentre / _GrassFlowerAccent  per kind: sRGB rgb, a 0
+    //   _GrassWeedKind     per kind (meadow pass Task 4; weed heads only, may be null): spike radius / seed branch half width
+    //                      (m, x flowerSizeScale), leaf sag, ribs, second stalk / frond chance. A weed's _GrassFlowerKind.y is
+    //                      its leaf length (weedLeafLength x flowerSizeScale) instead of a head radius.
+    public static bool IsWeed(FlowerHead h) => (int)h >= (int)FlowerHead.Plantain;
+
+    // _GrassWeed (weed heads; meadow pass Task 4 fix round 1): x the layer's upBlend (the shader recovers the ground normal
+    // from the record's up for the rosette leaves), y the rosette leaf / pinna widen cap.
+    public static Vector4 WeedUniform(GrassSettings s) =>
+        new Vector4(Mathf.Clamp01(s.upBlend), Mathf.Clamp(s.weedLeafWidenCap, 1f, 2f), 0f, 0f);
+
     public static void FlowerUniforms(GrassSettings s, Vector3 towardSun, out Vector4 f1, out Vector4 f2, out Vector4 f3,
-        Vector4[] kind, Vector4[] kind2, Vector4[] kind3, Vector4[] centre, Vector4[] accent)
+        Vector4[] kind, Vector4[] kind2, Vector4[] kind3, Vector4[] centre, Vector4[] accent, Vector4[] weed = null)
     {
         Vector3 sun = towardSun.sqrMagnitude > 1e-8f ? towardSun.normalized : Vector3.up;
         f1 = new Vector4(sun.x, sun.y, sun.z, Mathf.Clamp01(s.flowerSunFacing));
@@ -596,7 +606,11 @@ public sealed class GrassSystem : System.IDisposable
         for (int i = 0; i < GrassSettings.MaxTypes; i++)
         {
             var t = s.TypeAt(i < s.TypeCount ? i : 0);
-            kind[i] = new Vector4((int)t.flowerHead, Mathf.Max(0.001f, t.flowerHeadRadius), Mathf.Clamp(t.flowerPetals, 1, 11), t.flowerCupDeg * Mathf.Deg2Rad);
+            float size = Mathf.Clamp(s.flowerSizeScale, 0.5f, 2f);
+            bool isWeed = IsWeed(t.flowerHead);
+            kind[i] = new Vector4((int)t.flowerHead, Mathf.Max(0.001f, (isWeed ? t.weedLeafLength : t.flowerHeadRadius) * size), Mathf.Clamp(t.flowerPetals, 1, 11), t.flowerCupDeg * Mathf.Deg2Rad);
+            if (weed != null)
+                weed[i] = isWeed ? new Vector4(Mathf.Max(0.0005f, t.weedSpikeRadius * size), Mathf.Clamp01(t.weedLeafSag), Mathf.Clamp(t.weedRibs, 0, 7), Mathf.Clamp01(t.weedSecondChance)) : Vector4.zero;
             kind2[i] = new Vector4(Mathf.Clamp(t.headSmoothness, 0f, 0.9f), Mathf.Max(0f, t.headTranslucency),
                 Mathf.Sin(Mathf.Clamp(t.flowerHeadTiltDeg, 0f, 60f) * Mathf.Deg2Rad), Mathf.Clamp01(t.flowerAccentChance));
             kind3[i] = new Vector4(Mathf.Max(0.01f, t.flowerPetalWidth), Mathf.Max(0.05f, t.flowerCentreSize), Mathf.Max(0f, t.flowerBallBulge), 0f);
@@ -622,7 +636,10 @@ public sealed class GrassSystem : System.IDisposable
         a = new Vector4(cell, Mathf.Clamp01(s.clusterChance), Mathf.Max(0f, s.clusterRadius.x), Mathf.Max(s.clusterRadius.x, s.clusterRadius.y));
         int sMin = Mathf.Clamp(s.clusterStems.x, 1, GrassSettings.MaxClusterStems);
         b = new Vector4(sMin, Mathf.Clamp(s.clusterStems.y, sMin, GrassSettings.MaxClusterStems), Mathf.Clamp01(s.clusterTilt.x), Mathf.Clamp01(s.clusterTilt.y));
-        c = new Vector4(s.TypeCount, Mathf.Clamp01(s.clusterColorVariation), Mathf.Clamp01(s.clusterBiomeTint), 0f);
+        // w: the legacy chance (meadow pass Task 3 fix round 1), patch layers whose legacy kinds are on only
+        int legacy = Mathf.Clamp(s.clusterLegacyKinds, 0, GrassSettings.MaxTypes);
+        bool legacyOn = s.clusterOwnEachStem && cell > 0f && legacy > 0 && legacy < s.TypeCount;
+        c = new Vector4(s.TypeCount, Mathf.Clamp01(s.clusterColorVariation), Mathf.Clamp01(s.clusterBiomeTint), legacyOn ? Mathf.Clamp01(s.clusterLegacyChance) : 0f);
     }
 
     // Per kind (type) sRGB stem colour with a = head length, and sRGB head colour (CSScatter bakes them into the record).
@@ -835,7 +852,7 @@ public sealed class GrassSystem : System.IDisposable
         // Straws (Task 4): read only by the _GRASS_STRAW variant (a straw layer's material).
         StrawUniforms(_settings, out var straw4, out var strawNode, out var straw2, _kindShape, _kindKink, _kindHead, _kindPendant, _kindPendant2, _kindPendant3);
         // Flowers (Task 6): read only by the _GRASS_FLOWER variant (a flower layer's material).
-        FlowerUniforms(_settings, TowardSun(), out var fl1, out var fl2, out var fl3, _flKind, _flKind2, _flKind3, _flCentre, _flAccent);
+        FlowerUniforms(_settings, TowardSun(), out var fl1, out var fl2, out var fl3, _flKind, _flKind2, _flKind3, _flCentre, _flAccent, _weedKind);
 
         // Shadow casters: the low LOD's strip, never morphing (_GrassLod.z 0), ShadowsOnly, bounded by the cast reach
         // so cascades that cannot hold a caster skip it.
@@ -883,6 +900,8 @@ public sealed class GrassSystem : System.IDisposable
             m.SetVectorArray(kFlowerKind3, _flKind3);
             m.SetVectorArray(kFlowerCentre, _flCentre);
             m.SetVectorArray(kFlowerAccent, _flAccent);
+            m.SetVectorArray(kWeedKind, _weedKind);
+            m.SetVector(kWeed, WeedUniform(_settings));
             if (shadowBin) { srp.matProps = m; Graphics.RenderPrimitivesIndexedIndirect(srp, MeshTopology.Triangles, _indices, _args, 1, l); }
             else { rp.matProps = m; Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _indices, _args, 1, l); }
         }

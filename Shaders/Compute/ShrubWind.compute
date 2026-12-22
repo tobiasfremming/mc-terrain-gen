@@ -118,7 +118,7 @@ float3 ToWorld(float3 p) { return mul(_ShrubO2W, float4(p, 1.0)).xyz; }
 
 // The trample at world point pw as a rotation vector for a segment with this axis (object space): each bender pushes the
 // point away from its foot (and its trail), (1 - u)^2 falloff, fading out above the foot over _ShrubBenderY.y.
-float3 TrampleRot(float3 pw, float3 axisObj, int level)
+float3 TrampleRot(float3 pw, float3 axisObj, int level, float4 q0inv)
 {
     float3 sum = 0.0;
     for (uint b = 0; b < _ShrubBenderCount && b < SHRUB_MAX_BENDERS; b++)
@@ -140,7 +140,7 @@ float3 TrampleRot(float3 pw, float3 axisObj, int level)
         float w = (1.0 - u) * (1.0 - u) * a.w * hFade * (1.0 - 0.6 * tt);
         float2 dir = dl > 1e-4 ? d / dl : float2(0.0, 0.0);
         dir = normalize(dir + tr.zw * 0.5 + 1e-6);
-        float3 pushObj = ToObjectDir(float3(dir.x, 0.0, dir.y));
+        float3 pushObj = ShrubQRotate(q0inv, ToObjectDir(float3(dir.x, 0.0, dir.y)));   // into the parent's frame
         sum += cross(axisObj, pushObj) * (kShrubTrample[clamp(level, 0, 4)] * min(w, 1.5));
     }
     return sum;
@@ -170,8 +170,12 @@ void CSStep(uint3 gtid : SV_GroupThreadID)
             float3 midObj = s.pivotLength.xyz + s.axisRadius0.xyz * (0.5 * s.pivotLength.w);
             float3 midW = ToWorld(midObj);
             float4 w = WindSample(midW);
-            float3 windObj = ToObjectDir(w.xyz) * _Step.z;
-            float3 tr = TrampleRot(midW, s.axisRadius0.xyz, s.level);
+            // the spring's rotation is local to the segment's sprout frame (q1 = q0 x local), so the wind and the push go
+            // into that frame: last step's composed q0, inverted (a bent parent no longer turns its twigs off downwind)
+            float4 q0 = _SegFrames[i].q0;
+            float4 q0inv = dot(q0, q0) > 0.5 ? float4(-q0.xyz, q0.w) : float4(0.0, 0.0, 0.0, 1.0);
+            float3 windObj = ShrubQRotate(q0inv, ToObjectDir(w.xyz) * _Step.z);
+            float3 tr = TrampleRot(midW, s.axisRadius0.xyz, s.level, q0inv);
             float3 target = ShrubSegmentTarget(s, windObj, w.w, time, tr);
             float3 rot = st.rot.xyz, vel = st.vel.xyz;
             ShrubSpringStep(rot, vel, target, ShrubSegmentHz(s.level, s.wind.z), kShrubZeta[clamp(s.level, 0, 4)], dt, SHRUB_MAX_LOCAL);
@@ -303,7 +307,8 @@ void CSLeafCull(uint3 id : SV_DispatchThreadID)
     }
     if (!ShrubInFrustum(c, r)) { InterlockedAdd(_LeafCounters[15], 1u, slot); return; }
     if (ShrubHiZOccluded(c, r)) { InterlockedAdd(_LeafCounters[16], 1u, slot); return; }
-    uint lod = dist >= _ShrubThin.z ? 1u : 0u;
+    // near / far by distance, the switch dithered per leaf over +-1.5 m (no visible ring where the strip changes)
+    uint lod = dist >= _ShrubThin.z + 3.0 * (ShrubHash01(i * 0x2C1B3C6Du + 0x297A2D39u) - 0.5) ? 1u : 0u;
     InterlockedAdd(_LeafCounters[lod * 5u + 1u], 1u, slot);
     _VisibleLeaves[lod * _LeafCount + slot] = i;
 }

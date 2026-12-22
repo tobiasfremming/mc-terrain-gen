@@ -1,0 +1,313 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 1bb92a7eff5745ee87f0ed25def62c3f, type: 3}
+  m_Name: GrassWeedSettings
+  m_EditorClassIdentifier: 
+  bladeHeight: 0.4
+  bladeWidth: 0.003
+  heightVariation: 0.2
+  widthVariation: 0.2
+  lean: 0
+  upBlend: 0.4
+  slopeBend: 0.2
+  clumpCellSize: 1.8
+  clumpWarp: 0.35
+  clumpFacingStrength: 0
+  clumpPull: 0
+  clumpHeightVariation: 0.15
+  clumpEdgeHeight: 1
+  clumpEdgeBand: 0.5
+  clumpAwayStrength: 0
+  grassMap: {fileID: 0}
+  grassMapTile: 40
+  types:
+  - name: plantain
+    heightScale: 0.9
+    widthScale: 0.9
+    tiltScale: 0.5
+    bendScale: 0.3
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.34
+    strawColor: {r: 0.36, g: 0.46, b: 0.2, a: 1}
+    headColor: {r: 0.2, g: 0.38, b: 0.12, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.45
+    headTranslucency: 0.8
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    pendantCount: 0
+    pendantStart: 0.72
+    pendantSplayDeg: 50
+    pendantDroop: 0.8
+    pendantPedicel: 0.03
+    pendantLength: 0.022
+    pendantWidth: 0.005
+    pendantSpread: 1
+    pendantSwing: 1.5
+    pendantFlutter: 0.15
+    pendantCurve: 0.5
+    flowerHead: 8
+    flowerHeadRadius: 0.02
+    flowerPetals: 7
+    flowerCupDeg: 22
+    flowerPetalWidth: 0.3
+    flowerCentreSize: 0.42
+    flowerCentreColor: {r: 0.42, g: 0.44, b: 0.24, a: 1}
+    flowerPetalColor2: {r: 0.3, g: 0.44, b: 0.15, a: 1}
+    flowerAccentColor: {r: 0.36, g: 0.25, b: 0.13, a: 1}
+    flowerAccentChance: 0.4
+    flowerHeadTiltDeg: 0
+    flowerBallBulge: 0
+    weedLeafLength: 0.13
+    weedLeafSag: 0.3
+    weedRibs: 5
+    weedSpikeRadius: 0.0035
+    weedSecondChance: 0.45
+  - name: dandelion rosette
+    heightScale: 1.05
+    widthScale: 1
+    tiltScale: 0
+    bendScale: 0
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.28
+    strawColor: {r: 0.3, g: 0.42, b: 0.14, a: 1}
+    headColor: {r: 0.18, g: 0.4, b: 0.12, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.35
+    headTranslucency: 0.9
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    pendantCount: 0
+    pendantStart: 0.72
+    pendantSplayDeg: 50
+    pendantDroop: 0.8
+    pendantPedicel: 0.03
+    pendantLength: 0.022
+    pendantWidth: 0.005
+    pendantSpread: 1
+    pendantSwing: 1.5
+    pendantFlutter: 0.15
+    pendantCurve: 0.5
+    flowerHead: 9
+    flowerHeadRadius: 0.02
+    flowerPetals: 6
+    flowerCupDeg: 14
+    flowerPetalWidth: 0.18
+    flowerCentreSize: 0.3
+    flowerCentreColor: {r: 0.3, g: 0.42, b: 0.14, a: 1}
+    flowerPetalColor2: {r: 0.26, g: 0.46, b: 0.14, a: 1}
+    flowerAccentColor: {r: 0.3, g: 0.42, b: 0.14, a: 1}
+    flowerAccentChance: 0
+    flowerHeadTiltDeg: 0
+    flowerBallBulge: 0
+    weedLeafLength: 0.15
+    weedLeafSag: 0.22
+    weedRibs: 1
+    weedSpikeRadius: 0.004
+    weedSecondChance: 0
+  - name: fern
+    heightScale: 0.85
+    widthScale: 0.8
+    tiltScale: 2.6
+    bendScale: 2.5
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.2
+    strawColor: {r: 0.32, g: 0.36, b: 0.16, a: 1}
+    headColor: {r: 0.24, g: 0.46, b: 0.13, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.25
+    headTranslucency: 1.5
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    pendantCount: 0
+    pendantStart: 0.72
+    pendantSplayDeg: 50
+    pendantDroop: 0.8
+    pendantPedicel: 0.03
+    pendantLength: 0.022
+    pendantWidth: 0.005
+    pendantSpread: 1
+    pendantSwing: 1.5
+    pendantFlutter: 0.15
+    pendantCurve: 0.5
+    flowerHead: 10
+    flowerHeadRadius: 0.02
+    flowerPetals: 6
+    flowerCupDeg: 0
+    flowerPetalWidth: 0.2
+    flowerCentreSize: 0.28
+    flowerCentreColor: {r: 0.32, g: 0.36, b: 0.16, a: 1}
+    flowerPetalColor2: {r: 0.36, g: 0.52, b: 0.16, a: 1}
+    flowerAccentColor: {r: 0.32, g: 0.36, b: 0.16, a: 1}
+    flowerAccentChance: 0
+    flowerHeadTiltDeg: 0
+    flowerBallBulge: 0
+    weedLeafLength: 0.075
+    weedLeafSag: 0.35
+    weedRibs: 1
+    weedSpikeRadius: 0.004
+    weedSecondChance: 0.85
+  - name: sorrel
+    heightScale: 1.3
+    widthScale: 1.1
+    tiltScale: 0.5
+    bendScale: 0.2
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.18
+    strawColor: {r: 0.38, g: 0.4, b: 0.18, a: 1}
+    headColor: {r: 0.22, g: 0.4, b: 0.13, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.3
+    headTranslucency: 1
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    pendantCount: 0
+    pendantStart: 0.72
+    pendantSplayDeg: 50
+    pendantDroop: 0.8
+    pendantPedicel: 0.03
+    pendantLength: 0.022
+    pendantWidth: 0.005
+    pendantSpread: 1
+    pendantSwing: 1.5
+    pendantFlutter: 0.15
+    pendantCurve: 0.5
+    flowerHead: 11
+    flowerHeadRadius: 0.02
+    flowerPetals: 3
+    flowerCupDeg: 50
+    flowerPetalWidth: 0.22
+    flowerCentreSize: 0.42
+    flowerCentreColor: {r: 0.62, g: 0.2, b: 0.1, a: 1}
+    flowerPetalColor2: {r: 0.3, g: 0.42, b: 0.14, a: 1}
+    flowerAccentColor: {r: 0.42, g: 0.18, b: 0.1, a: 1}
+    flowerAccentChance: 0.35
+    flowerHeadTiltDeg: 0
+    flowerBallBulge: 0
+    weedLeafLength: 0.09
+    weedLeafSag: 0.25
+    weedRibs: 1
+    weedSpikeRadius: 0.0035
+    weedSecondChance: 0
+  typeMap: {fileID: 0}
+  typeMapTile: 64
+  wind: {fileID: 11400000, guid: 9196c0ebefee95e95701e3f21c1497bd, type: 2}
+  slopeStartDeg: 22
+  slopeEndDeg: 45
+  densityScale: 1
+  levelDensity:
+  - 1
+  - 0.3
+  maxLevel: 0
+  thinStart: 14
+  fadeEnd: 22
+  highLodDistance: 23
+  morphRange: 0.5
+  vertexTipBias: 1.6
+  highLodSegments: 65
+  shortBladeHeight: 0
+  minBladePixels: 0
+  maxPixelWiden: 3
+  occlusionCulling: 1
+  occlusionDepthMargin: 1
+  trampleRadius: 1.1
+  slotCapacity: 1024
+  maxSlots: 48
+  maxVisiblePerLod: 16384
+  scattersPerFrame: 8
+  material: {fileID: 2100000, guid: b071c4bf86c649a0af1efb31e21702f9, type: 2}
+  compute: {fileID: 7200000, guid: e0f06f91da464ac1afc861d2b94e8337, type: 3}
+  castShadows: 1
+  receiveShadows: 1
+  shadowDistance: 12
+  shadowFadeBand: 2
+  shadowDepthOffset: 0.02
+  shadowFakeStrength: 0
+  shadowFullStrip: 1
+  groundMaterial: {fileID: 0}
+  groundCoverageBake: {fileID: 0}
+  underLayer: {fileID: 0}
+  layerTint: {r: 1, g: 1, b: 1, a: 1}
+  layerWindScale: 0.6
+  layerSpecScale: 1
+  layerOliveVariation: 0
+  layerDryFraction: 0
+  layerDryColor: {r: 0.82, g: 0.72, b: 0.44, a: 1}
+  layerTwinHeightVariation: 0
+  layerSeed: 8
+  baldDensityBoost: 0.8
+  strawLayer: {fileID: 0}
+  flowerLayer: {fileID: 0}
+  clusterCellSize: 2.8
+  clusterChance: 0.75
+  clusterRadius: {x: 0.35, y: 1}
+  clusterStems: {x: 3, y: 12}
+  clusterTilt: {x: 0.08, y: 0.18}
+  clusterColorVariation: 0.5
+  clusterGreenColor: {r: 0.26, g: 0.42, b: 0.14, a: 1}
+  clusterBleachColor: {r: 0.48, g: 0.54, b: 0.22, a: 1}
+  clusterBiomeTint: 0.3
+  clusterOwnEachStem: 1
+  clusterCoveragePreferred: 0.2
+  clusterCoverageWidth: 0.3
+  clusterKindMix: 0.25
+  clusterStemsPerM2: 0
+  clusterEdgeHeight: 0
+  clusterLegacyKinds: 0
+  clusterLegacyChance: 0
+  clusterMixedPatchChance: 0.3
+  clusterRagged: 0.4
+  clusterFalloff: 0.5
+  clusterStrayFraction: 0.35
+  clusterStrayReach: 2.5
+  strawRoundness: 1.4
+  strawSwaySlowdown: 0.25
+  strawWindMid: 0.2
+  strawSmoothness: 0.78
+  strawNodeWiden: 0.3
+  strawNodeDarken: 0.12
+  strawRootDarken: 0.3
+  strawShadowMinWidth: 0.015
+  flowerSizeScale: 1
+  flowerSunFacing: 0
+  flowerFarFaceCamera: 0
+  flowerHeadBob: {x: 0.02, y: 0.08}
+  flowerHeadBobHz: 1.3
+  flowerStemWindMid: 0.35
+  flowerStemSmoothness: 0.35
+  flowerSwaySlowdown: 0.2
+  flowerShadowMinWidth: 0.008
+  weedLeafWidenCap: 1.3

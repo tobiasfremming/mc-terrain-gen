@@ -15,9 +15,13 @@ using UnityEngine.Rendering.Universal;
 //   CSLeafClear / CSLeafCull   per leaf, like the grass: distance thinning per volume, frustum, Hi-Z occlusion against
 //                the grass's pyramid (GrassHiZFeature.TryGet, read only), near / far LOD lists + a shadow-caster list
 //                (frustum swept along the light, within the shadow distance); counts CopyBuffer'd into the args
-//   draws        bark: one of three LOD meshes by distance, two over a short band with complementary dithers (only
-//                the nearer casts shadows); leaves: near (18 verts) + far (10 verts) camera draws without shadows,
+//   draws        bark: one of three LOD meshes by distance, two over a short band with complementary dithers (both
+//                cast, with the same dithers); leaves: near (18 verts) + far (10 verts) camera draws without shadows,
 //                one ShadowsOnly draw of the casters (10 verts)
+// The wind steps once per frame (LateUpdate); the leaf cull and the draws run per camera (beginCameraRendering, each draw
+// bound to that camera by RenderParams.camera), so the Scene view and a second Game camera cull for their own view; a
+// Scene view camera skips Hi-Z (the grass builds no pyramid for it). Plays only: there is no [ExecuteAlways], so the
+// shrub draws nothing in Edit mode.
 [DisallowMultipleComponent]
 public class ShrubRenderer : MonoBehaviour
 {
@@ -33,7 +37,7 @@ public class ShrubRenderer : MonoBehaviour
     [Tooltip("Shrub.shader with _SHRUB_LEAF (Materials/ShrubLeaf.mat).")]
     public Material leafMaterial;
     public ShadowCastingMode shadows = ShadowCastingMode.On;
-    [Tooltip("Eye for culling, thinning, LOD and the billboard blend. Empty: Camera.main.")]
+    [Tooltip("Empty: every Game camera draws the shrub (each culls, thins and LODs for its own eye). Set: only this Game camera (the Scene view always draws).")]
     public Camera targetCamera;
     [Tooltip("Skip leaves behind last frame's depth (the grass's Hi-Z pyramid, when the camera has one).")]
     public bool occlusionCulling = true;
@@ -67,6 +71,9 @@ public class ShrubRenderer : MonoBehaviour
     [Tooltip("m: width of the dithered cross-fade band around each switch.")]
     public float barkLodFade = 2f;
 
+    [Tooltip("false: no wind step and no draws, but buffers and meshes stay (GrassLab's J toggles this, so there is no rebuild hitch).")]
+    public bool drawEnabled = true;
+
     [Header("Debug")]
     [Tooltip("0 off, 1 colour by branch level (leaves green), 2 the wind response as heat.")]
     [Range(0, 2)] public int debugView;
@@ -77,15 +84,18 @@ public class ShrubRenderer : MonoBehaviour
 
     const int SegStateStride = 48, SegFrameStride = 96, VolStateStride = 96;
     const int NearIndexCount = 63, FarIndexCount = 30;
-    const int MaxBenders = 8, CounterWords = 17, ArgWords = 15;
+    const int MaxBenders = 8, CounterWords = 17;   // 15 args words (3 x 5) + 2 stats; _args is the same size (CopyBuffer)
 
     ShrubData _data;
     GraphicsBuffer _segments, _depthStart, _segState, _segFrames, _volumes, _volState, _leaves, _visible, _counters, _args, _leafIndices;
     MaterialPropertyBlock _mpbNear, _mpbFar, _mpbShadow, _mpbBarkA, _mpbBarkB;
     int _kStep = -1, _kClear = -1, _kCull = -1;
     bool _reset = true;
-    Matrix4x4 _prevO2W;
-    bool _hasPrev;
+    bool _freezeNext;   // the first step after drawEnabled comes back: dt = 0 (prev frames = current, no stale motion)
+    // this frame's draw state (LateUpdate), used by every camera's OnBeginCamera
+    Matrix4x4 _drawO2W, _drawW2O, _drawPrevO2W;
+    Bounds _drawBounds;
+    bool _hasFrame;
     int _barkLodA;
     readonly Vector4[] _benders = new Vector4[MaxBenders * 2];
     readonly Vector4[] _benderY = new Vector4[MaxBenders];
@@ -135,8 +145,17 @@ public class ShrubRenderer : MonoBehaviour
         if (isActiveAndEnabled) Build();
     }
 
-    void OnEnable() => Build();
-    void OnDisable() => Release();
+    void OnEnable()
+    {
+        Build();
+        RenderPipelineManager.beginCameraRendering += OnBeginCamera;
+    }
+
+    void OnDisable()
+    {
+        RenderPipelineManager.beginCameraRendering -= OnBeginCamera;
+        Release();
+    }
 
     void OnValidate()
     {
@@ -192,8 +211,9 @@ public class ShrubRenderer : MonoBehaviour
         _leaves.SetData(_data.Leaves.Length > 0 ? _data.Leaves : new ShrubLeaf[1]);
         _visible = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3 * nl, 4);
         _counters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, CounterWords, 4);
-        _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, ArgWords, 4);
-        _args.SetData(new uint[ArgWords]);
+        // CopyBuffer needs equal sizes: the args buffer mirrors all 17 counter words (the last 2 are never read as args)
+        _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
+        _args.SetData(new uint[CounterWords]);
         _leafIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, NearIndexCount + FarIndexCount, 2);
         _leafIndices.SetData(LeafIndices());
 
@@ -203,11 +223,13 @@ public class ShrubRenderer : MonoBehaviour
         _mpbNear = new MaterialPropertyBlock(); _mpbFar = new MaterialPropertyBlock(); _mpbShadow = new MaterialPropertyBlock();
         _mpbBarkA = new MaterialPropertyBlock(); _mpbBarkB = new MaterialPropertyBlock();
         _reset = true;
-        _hasPrev = false;
+        _freezeNext = false;
+        _hasFrame = false;
     }
 
     void Release()
     {
+        _countsGen++; _countsPending = false; _countsCache = null;
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
         R(ref _segments); R(ref _depthStart); R(ref _segState); R(ref _segFrames); R(ref _volumes); R(ref _volState);
         R(ref _leaves); R(ref _visible); R(ref _counters); R(ref _args); R(ref _leafIndices);
@@ -251,24 +273,41 @@ public class ShrubRenderer : MonoBehaviour
     {
         if (_data != null && _builtSpecies == null) { Release(); Build(); }   // inspector change
         if (_data == null || _segments == null) return;
-        Camera cam = targetCamera != null ? targetCamera : Camera.main;
-        Vector3 eye = cam != null ? cam.transform.position : transform.position + new Vector3(0f, 1.6f, -6f);
+        if (!drawEnabled) { _hasFrame = false; _freezeNext = true; return; }   // OnBeginCamera needs _hasFrame
         Matrix4x4 o2w = transform.localToWorldMatrix, w2o = transform.worldToLocalMatrix;
-        if (!_hasPrev) { _prevO2W = o2w; _hasPrev = true; }
+        _drawPrevO2W = _hasFrame ? _drawO2W : o2w;   // the matrix the last frame drew with (motion vectors)
+        _drawO2W = o2w;
+        _drawW2O = w2o;
+        _hasFrame = true;
 
+        // the farthest the wind can carry a tip (composed bends up to ~2 rad at the top): Expand grows the size, so this is 1 x reach on every side
         Bounds lb = _data.Bounds;
-        lb.Expand(0.8f);   // the farthest the wind can carry a tip
-        Bounds wb = TransformBounds(o2w, lb);
-        Step(cam, eye, o2w, w2o, wb);
-        Draw(eye, o2w, w2o, wb);
-        _prevO2W = o2w;
+        float reach = 0.35f * _data.Height + 0.5f;
+        lb.Expand(2f * reach);
+        _drawBounds = TransformBounds(o2w, lb);
+        Step(o2w, w2o);
     }
 
-    void Step(Camera cam, Vector3 eye, Matrix4x4 o2w, Matrix4x4 w2o, Bounds wb)
+    // Per camera: cull the leaves for this view and draw (the wind already stepped this frame).
+    void OnBeginCamera(ScriptableRenderContext ctx, Camera cam)
+    {
+        if (_data == null || _segments == null || !_hasFrame || cam == null) return;
+        bool scene = cam.cameraType == CameraType.SceneView;
+        if (!scene && cam.cameraType != CameraType.Game) return;   // previews, reflection probes
+        if (!scene && targetCamera != null && cam != targetCamera) return;
+        if ((cam.cullingMask & (1 << gameObject.layer)) == 0) return;
+        Vector3 eye = cam.transform.position;
+        Cull(cam, eye, _drawBounds, !scene);
+        Draw(cam, eye, _drawO2W, _drawW2O, _drawBounds);
+    }
+
+    void Step(Matrix4x4 o2w, Matrix4x4 w2o)
     {
         var cs = windCompute;
         int n = _data.Segments.Length;
-        float dt = Application.isPlaying ? Time.deltaTime : 0f;
+        // resuming after drawEnabled was off: one frozen step (no reset) so every Prev (frames, volume wind) = now
+        float dt = Application.isPlaying && !_freezeNext ? Time.deltaTime : 0f;
+        _freezeNext = false;
         Vector4 sway = Shader.GetGlobalVector(kWindSwayTime);
         Texture windTex = Shader.GetGlobalTexture(kWindTex);
         Vector4 windOrigin = Shader.GetGlobalVector(kWindOrigin);
@@ -297,8 +336,15 @@ public class ShrubRenderer : MonoBehaviour
         cs.SetBuffer(_kStep, kVolState, _volState);
         cs.Dispatch(_kStep, 1, 1, 1);
         _reset = false;
+    }
 
-        // --- leaf cull
+    // The leaf cull for one camera (hiZ: may use the grass's pyramid; the Scene view has none).
+    void Cull(Camera cam, Vector3 eye, Bounds wb, bool hiZ)
+    {
+        var cs = windCompute;
+        cs.SetMatrix(kO2W, _drawO2W);
+        cs.SetMatrix(kW2O, _drawW2O);
+        cs.SetInt(kLeafCount, _data.Leaves.Length);
         cs.SetInts(kIndexCounts, NearIndexCount, FarIndexCount, NearIndexCount, 0);
         cs.SetBuffer(_kClear, kCounters, _counters);
         cs.Dispatch(_kClear, 1, 1, 1);
@@ -334,7 +380,7 @@ public class ShrubRenderer : MonoBehaviour
             cs.SetVectorArray(kFrustum, _planeVec);
             cs.SetVector(kShadowSweep, new Vector4(sunDir.x, sunDir.y, sunDir.z, shadowVisible ? sweep : 0f));
             cs.SetFloat(kShadowDist, shadowDist);
-            BindHiZ(cam, camVisible);
+            BindHiZ(cam, camVisible && hiZ);
             cs.SetBuffer(_kCull, kLeaves, _leaves);
             cs.SetBuffer(_kCull, kVolumes, _volumes);
             cs.SetBuffer(_kCull, kSegments, _segments);
@@ -433,7 +479,7 @@ public class ShrubRenderer : MonoBehaviour
         m.SetBuffer(kVisible, _visible);
         m.SetInteger(kShrubLeafCount, _data.Leaves.Length);
         m.SetMatrix(kO2W, o2w);
-        m.SetMatrix(kO2WPrev, _prevO2W);
+        m.SetMatrix(kO2WPrev, _drawPrevO2W);
         m.SetVector(kEye, eye);
         m.SetVector(kEyeObj, w2o.MultiplyPoint3x4(eye));
         m.SetVector(kThin, ThinParams());
@@ -470,10 +516,11 @@ public class ShrubRenderer : MonoBehaviour
     Mesh BarkMesh(int lod) =>
         lod <= 0 ? _data.Bark : (_data.BarkLods != null && lod - 1 < _data.BarkLods.Length ? _data.BarkLods[lod - 1] : _data.Bark);
 
-    void Draw(Vector3 eye, Matrix4x4 o2w, Matrix4x4 w2o, Bounds wb)
+    void Draw(Camera cam, Vector3 eye, Matrix4x4 o2w, Matrix4x4 w2o, Bounds wb)
     {
         var rp = new RenderParams(barkMaterial)
         {
+            camera = cam,   // this camera only: its own cull (the args) and LOD
             worldBounds = wb,
             shadowCastingMode = shadows,
             receiveShadows = true,
@@ -489,7 +536,7 @@ public class ShrubRenderer : MonoBehaviour
         if (lb < 0)
         {
             rp.matProps = _mpbBarkA;
-            if (ma != null) Graphics.RenderMesh(rp, ma, 0, o2w, _prevO2W);
+            if (ma != null) Graphics.RenderMesh(rp, ma, 0, o2w, _drawPrevO2W);
         }
         else
         {
@@ -497,12 +544,11 @@ public class ShrubRenderer : MonoBehaviour
             _mpbBarkA.SetVector(kLodFade, new Vector4(f, 1f, 0f, 0f));
             _mpbBarkB.SetVector(kLodFade, new Vector4(f, 2f, 0f, 0f));
             Mesh mb = BarkMesh(lb);
+            // both cast: the ShadowCaster applies the same complementary dithers (one full shadow, no pop)
             rp.matProps = _mpbBarkA;
-            rp.shadowCastingMode = f >= 0.5f ? shadows : ShadowCastingMode.Off;
-            if (ma != null) Graphics.RenderMesh(rp, ma, 0, o2w, _prevO2W);
+            if (ma != null) Graphics.RenderMesh(rp, ma, 0, o2w, _drawPrevO2W);
             rp.matProps = _mpbBarkB;
-            rp.shadowCastingMode = f < 0.5f ? shadows : ShadowCastingMode.Off;
-            if (mb != null) Graphics.RenderMesh(rp, mb, 0, o2w, _prevO2W);
+            if (mb != null) Graphics.RenderMesh(rp, mb, 0, o2w, _drawPrevO2W);
         }
 
         // --- leaves: near + far camera lists without shadows, then the shadow casters
@@ -529,12 +575,29 @@ public class ShrubRenderer : MonoBehaviour
     }
 
     // Counts of the last cull (a GPU readback: debug / lab stats only): near, far, shadow casters, frustum culled, occluded.
+    // Asynchronous (no GPU flush): requests a readback if none is pending and returns the last completed result
+    // (null until the first one lands; a few frames old).
+    int[] _countsCache;
+    bool _countsPending;
+    int _countsGen;
     public int[] ReadCounts()
     {
         if (_counters == null) return null;
-        var c = new uint[CounterWords];
-        _counters.GetData(c);
-        return new[] { (int)c[1], (int)c[6], (int)c[11], (int)c[15], (int)c[16] };
+        if (!_countsPending)
+        {
+            _countsPending = true;
+            int gen = _countsGen;
+            AsyncGPUReadback.Request(_counters, req =>
+            {
+                if (gen != _countsGen) return;   // released / rebuilt meanwhile
+                _countsPending = false;
+                if (req.hasError) return;
+                var c = req.GetData<uint>();
+                if (c.Length < CounterWords) return;
+                _countsCache = new[] { (int)c[1], (int)c[6], (int)c[11], (int)c[15], (int)c[16] };
+            });
+        }
+        return _countsCache;
     }
 
     static Bounds TransformBounds(Matrix4x4 m, Bounds b)

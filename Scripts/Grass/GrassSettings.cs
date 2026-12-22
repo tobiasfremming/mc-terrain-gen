@@ -4,7 +4,13 @@ using UnityEngine;
 // (GrassSettings.typeMap) and stores its index in the record's type byte. Everything scales the shared settings.
 // Straws (Task 4) and flowers (Task 6) reuse the type id as their kind. TODO(flora): pampas.
 // The head a flower kind draws (Grass.shader _GRASS_FLOWER, GrassFlowerHeadPt; = _GrassFlowerKind.x).
-public enum FlowerHead { Daisy = 0, Cup = 1, Clustered = 2, Ball = 3, Dandelion = 4, Poppy = 5, Cornflower = 6, Yarrow = 7 }
+// Meadow pass Task 4: 8..11 are low meadow weeds (Config/GrassWeedSettings.asset), drawn by the same variant from the same
+// strip, their lobes placed around the plant instead of on a head (GrassWeedPoint).
+public enum FlowerHead
+{
+    Daisy = 0, Cup = 1, Clustered = 2, Ball = 3, Dandelion = 4, Poppy = 5, Cornflower = 6, Yarrow = 7,
+    Plantain = 8, DandelionRosette = 9, Fern = 10, Sorrel = 11,
+}
 
 [System.Serializable]
 public class GrassType
@@ -85,7 +91,7 @@ public class GrassType
     // type as a flower kind: strawColor is the stem's colour, headColor the petals', headSmoothness / headTranslucency the
     // petals' look. Grass and straw layers ignore these.
     [Header("Flower kind (patch layers drawn with a _GRASS_FLOWER material; grass and straws ignore these)")]
-    [Tooltip("Daisy: a raised yellow disc and flat petals. Cup: broad petals rising around a small centre (buttercup). Clustered: 1-3 small ball heads, the side ones on pedicels. Ball: a round head of crossed discs over three leaflets (clover). Dandelion: a full flat head of strap florets in two rings (flowerAccentChance of them a white seed clock). Poppy: four broad petals in a cup, dark blotches and stamens, a green capsule (flowerAccentChance of them a nodding bud). Cornflower: a ring of ragged funnel florets over a green involucre. Yarrow: a flat umbel of nine small white floret clusters (flowerPetalWidth = a cluster's radius).")]
+    [Tooltip("Daisy: a raised yellow disc and flat petals. Cup: broad petals rising around a small centre (buttercup). Clustered: 1-3 small ball heads, the side ones on pedicels. Ball: a round head of crossed discs over three leaflets (clover). Dandelion: a full flat head of strap florets in two rings (flowerAccentChance of them a white seed clock). Poppy: four broad petals in a cup, dark blotches and stamens, a green capsule (flowerAccentChance of them a nodding bud). Cornflower: a ring of ragged funnel florets over a green involucre. Yarrow: a flat umbel of nine small white floret clusters (flowerPetalWidth = a cluster's radius). Weeds (meadow pass Task 4, the weed layer): Plantain = a rosette of broad ribbed leaves + a thin seed spike (sometimes two); DandelionRosette = flat toothed leaves, no stalk; Fern = one or two arching fronds of pinna pairs; Sorrel = arrow leaves + a tall stalk with a rust-red seed panicle.")]
     public FlowerHead flowerHead = FlowerHead.Daisy;
     [Tooltip("Metres: the head's radius (petal tip / ball radius; clustered: each small head's), +-15 % per flower.")]
     [Range(0.002f, 0.06f)] public float flowerHeadRadius = 0.02f;
@@ -109,6 +115,23 @@ public class GrassType
     [Range(0f, 60f)] public float flowerHeadTiltDeg = 18f;
     [Tooltip("Ball heads (clustered, clover) are crossed cards whose rows all sit on the rim, so their radial normals lie in each card's plane: they lean this far toward the viewer (the light in the ShadowCaster), so the head shades like a sphere instead of flat cones. 0 = plain radial normals.")]
     [Range(0f, 1f)] public float flowerBallBulge = 0.8f;
+
+    // Meadow pass Task 4: the weed heads (FlowerHead.Plantain .. Sorrel). Colours: strawColor = the stalk / rachis,
+    // headColor -> flowerPetalColor2 = the leaves (per patch), flowerCentreColor = the spike / seed panicle,
+    // flowerAccentColor = ripe spikes (flowerAccentChance of them). flowerPetals = leaves (plantain 3..9, dandelion rosette
+    // 3..6, sorrel 1..4), flowerCupDeg = the leaves' rise, flowerPetalWidth = a leaf's (fern: a pinna's) half width x its
+    // length, flowerCentreSize = the spike / panicle's share of the stalk (fern: the bare stipe's share of the frond).
+    [Header("Weed kind (FlowerHead Plantain .. Sorrel; flowers ignore these)")]
+    [Tooltip("Metres: a rosette leaf's length (fern: the longest pinna's), +-15 % per plant, x the layer's flowerSizeScale. Inner (younger) leaves are shorter.")]
+    [Range(0.02f, 0.3f)] public float weedLeafLength = 0.12f;
+    [Tooltip("How far a leaf arches back down toward its tip (x r^2 of its length; about sin(flowerCupDeg) lays the tip on the ground). Fern: the pinnae's droop.")]
+    [Range(0f, 1f)] public float weedLeafSag = 0.3f;
+    [Tooltip("Paler veins along each leaf, converging at its ends (per pixel): 1 = a midrib, 3 / 5 / 7 = parallel veins (plantain). 0 = none.")]
+    [Range(0, 7)] public int weedRibs = 1;
+    [Tooltip("Metres. Plantain: the seed spike's radius. Sorrel: a seed branch's half width (x flowerSizeScale).")]
+    [Range(0.001f, 0.012f)] public float weedSpikeRadius = 0.004f;
+    [Tooltip("Plantain: chance of a second flower stalk with its own spike. Fern: chance of a second frond. Others: unused.")]
+    [Range(0f, 1f)] public float weedSecondChance = 0.5f;
 }
 
 // Everything that tunes the GPU grass, as an asset shared by TerrainGrass (the
@@ -277,6 +300,8 @@ public class GrassSettings : ScriptableObject
     public GrassSettings strawHeadLayer;
     [Tooltip("The awned stands (meadow pass Task 2 fix round 1, Config/GrassStandAwnSettings.asset): fewer patches of barley, bearded wheat and wild oats among the wheat stands. Their own layer so the wheat keeps the short strip. GrassLab draws it with the stands (I). Only read on the main layer.")]
     public GrassSettings standAwnLayer;
+    [Tooltip("The meadow weeds (meadow pass Task 4, Config/GrassWeedSettings.asset): low plantain and dandelion leaf rosettes, small ferns and sorrel in loose patches, likeliest where the grass is thin. Flower material and variant (weed heads), patch mode. GrassLab draws it (P toggles). Only read on the main layer.")]
+    public GrassSettings weedLayer;
 
     [Header("Cluster scatter (straws, Task 4; flowers reuse it)")]
     [Tooltip("Metres. Above 0 this layer scatters tufts instead of a lawn: cluster centres on a jittered world grid of this cell size (one per cell at most), each with a stem count, radius, kind, height and dryness of its own. 0 = off (every grass layer).")]
@@ -313,6 +338,8 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 1f)] public float clusterEdgeHeight = 0f;
     [Tooltip("Cluster / patch layers whose kinds were appended to: the number of kinds the layer had before. A cluster keeps its old kind with probability oldWeights / allWeights (the same kind it had, from the same hash) and otherwise takes one of the appended kinds, so adding kinds never reshuffles the old ones. 0 = off (every kind picked by one weighted hash).")]
     [Range(0, 8)] public int clusterLegacyKinds = 0;
+    [Tooltip("Patch layers with clusterLegacyKinds: the layer's clusterChance before it was raised. The patches that chance kept (the same patches, same hash) keep exactly their old kind, stems and per-stem re-picks; only the patches added by the raise take the appended kinds (and only they can be mixed patches). 0 = off (every patch picks by clusterLegacyKinds' weight split).")]
+    [Range(0f, 1f)] public float clusterLegacyChance = 0f;
     [Tooltip("Patch layers (meadow pass Task 3): chance a patch is a mixed one, half its stems re-picked to any kind (the rest re-pick clusterKindMix). 0 = off.")]
     [Range(0f, 1f)] public float clusterMixedPatchChance = 0f;
 
@@ -327,6 +354,8 @@ public class GrassSettings : ScriptableObject
     [Range(1f, 3f)] public float clusterStrayReach = 2f;
 
     [Header("Flower look (drawn with a _GRASS_FLOWER material: Materials/GrassFlower.mat)")]
+    [Tooltip("Every flower kind's head size (petals, discs, balls, umbels, clocks, buds) x this, proportions kept: the layer-wide size knob (the stems' height is bladeHeight).")]
+    [Range(0.5f, 2f)] public float flowerSizeScale = 1f;
     [Tooltip("How far heads turn toward the sun (the main light) from up, by its horizontal part (a low sun turns them most).")]
     [Range(0f, 1f)] public float flowerSunFacing = 0.35f;
     [Tooltip("Far heads turn this far toward the camera (from 4 m, fully by 16 m), so they read as colour dots instead of edge-on slivers.")]
@@ -343,6 +372,8 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 0.9f)] public float flowerSwaySlowdown = 0.15f;
     [Tooltip("Metres: the ShadowCaster draws a stem at least this wide.")]
     [Range(0f, 0.05f)] public float flowerShadowMinWidth = 0.01f;
+    [Tooltip("Weed layers (meadow pass Task 4): far survivors of the thinning grow their heads by sqrt(widen) (up to 2x); rosette leaves and fern pinnae grow at most this much, so they stay inside the cull's per-blade bound (1.25 x the record height).")]
+    [Range(1f, 2f)] public float weedLeafWidenCap = 1.3f;
 
     [Header("Straw shape (drawn with a _GRASS_STRAW material: Materials/GrassStraw.mat)")]
     [Tooltip("Radians: the tube normal at the strip's edges is turned this far from the facing (rebuilt per pixel as a circle profile, so ~0.45 pi reads as a round stem). The grass blade uses 0.4.")]
