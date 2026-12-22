@@ -2,7 +2,10 @@ using UnityEngine;
 
 // One grass sub-type (look pass 1 Task 2, Ghost of Tsushima). CSScatter picks a type per blade from the type map
 // (GrassSettings.typeMap) and stores its index in the record's type byte. Everything scales the shared settings.
-// TODO(flora): flowers, wheat and pampas come later and reuse the type id.
+// Straws (Task 4) and flowers (Task 6) reuse the type id as their kind. TODO(flora): pampas.
+// The head a flower kind draws (Grass.shader _GRASS_FLOWER, GrassFlowerHeadPt; = _GrassFlowerKind.x).
+public enum FlowerHead { Daisy = 0, Cup = 1, Clustered = 2, Ball = 3 }
+
 [System.Serializable]
 public class GrassType
 {
@@ -50,6 +53,35 @@ public class GrassType
     [Range(0f, 1f)] public float brokenChance = 0f;
     [Tooltip("Degrees a broken stem folds at its node (+-15 % by hash).")]
     [Range(0f, 150f)] public float brokenFoldDeg = 95f;
+
+    // Straws/thatch/ground pass Task 6: a patch layer (clusterOwnEachStem) drawn with a _GRASS_FLOWER material treats each
+    // type as a flower kind: strawColor is the stem's colour, headColor the petals', headSmoothness / headTranslucency the
+    // petals' look. Grass and straw layers ignore these.
+    [Header("Flower kind (patch layers drawn with a _GRASS_FLOWER material; grass and straws ignore these)")]
+    [Tooltip("Daisy: a raised yellow disc and flat petals. Cup: broad petals rising around a small centre (buttercup). Clustered: 1-3 small ball heads, the side ones on pedicels. Ball: a round head of crossed discs over three leaflets (clover).")]
+    public FlowerHead flowerHead = FlowerHead.Daisy;
+    [Tooltip("Metres: the head's radius (petal tip / ball radius; clustered: each small head's), +-15 % per flower.")]
+    [Range(0.002f, 0.06f)] public float flowerHeadRadius = 0.02f;
+    [Tooltip("Daisy / cup: petals (3..11). Clustered: small heads per stem (1..3). Ball: unused.")]
+    [Range(1, 11)] public int flowerPetals = 9;
+    [Tooltip("Degrees. Cup: how far the petals rise (a buttercup ~50). Daisy: their slight rise (+- a per-petal jitter).")]
+    [Range(-30f, 80f)] public float flowerCupDeg = 6f;
+    [Tooltip("A petal's half width x the head radius (daisy strap ~0.14, buttercup ~0.5).")]
+    [Range(0.03f, 0.8f)] public float flowerPetalWidth = 0.14f;
+    [Tooltip("The centre's radius x the head radius (daisy disc, cup centre).")]
+    [Range(0.05f, 0.6f)] public float flowerCentreSize = 0.3f;
+    [Tooltip("sRGB centre colour: the daisy's disc, the cup's centre and petal bases, the clustered heads' undersides, the clover's pale floret bases.")]
+    public Color flowerCentreColor = new Color(0.95f, 0.72f, 0.10f, 1f);
+    [Tooltip("sRGB second petal colour: each patch's petals sit between headColor and this (mostly per patch, a little per flower).")]
+    public Color flowerPetalColor2 = new Color(0.98f, 0.96f, 0.88f, 1f);
+    [Tooltip("sRGB accent on the petal tips of some flowers (flowerAccentChance): the pink-tipped daisy.")]
+    public Color flowerAccentColor = new Color(0.86f, 0.45f, 0.55f, 1f);
+    [Tooltip("Chance a flower has accent-tipped petals (daisy only).")]
+    [Range(0f, 1f)] public float flowerAccentChance = 0f;
+    [Tooltip("Degrees: the most a head tilts away from up at random (per flower, by hash; on top of the sun turn and the stem's nod).")]
+    [Range(0f, 60f)] public float flowerHeadTiltDeg = 18f;
+    [Tooltip("Ball heads (clustered, clover) are crossed cards whose rows all sit on the rim, so their radial normals lie in each card's plane: they lean this far toward the viewer (the light in the ShadowCaster), so the head shades like a sphere instead of flat cones. 0 = plain radial normals.")]
+    [Range(0f, 1f)] public float flowerBallBulge = 0.8f;
 }
 
 // Everything that tunes the GPU grass, as an asset shared by TerrainGrass (the
@@ -134,8 +166,8 @@ public class GrassSettings : ScriptableObject
     public float morphRange = 4f;
     [Tooltip("Vertex rows toward the blade tip (GoT): row r of N sits at t = 1 - (1 - r/N)^bias along the blade, so the bend is smoother near the tip. 1 = even rows. Both LODs.")]
     [Range(1f, 2.5f)] public float vertexTipBias = 1.6f;
-    [Tooltip("Segments of the high-LOD strip (vertices = 2 x this + 1). 7 for grass; a straw layer uses more (its head and its nodes each want rows). Per layer: the index buffer is built per GrassSystem.")]
-    [Range(3, 16)] public int highLodSegments = 7;
+    [Tooltip("Segments of the high-LOD strip (vertices = 2 x this + 1). 7 for grass; a straw layer uses more (its head and its nodes each want rows), a flower layer GrassSystem.FlowerSegments (its stem and head lobes). Per layer: the index buffer is built per GrassSystem.")]
+    [Range(3, GrassSystem.MaxHighSegments)] public int highLodSegments = 7;
     [Tooltip("Metres. Within highLodDistance, blades shorter than this draw as two 3-segment blades (the second re-hashed, offset 6 cm) instead of one 7-segment blade.")]
     public float shortBladeHeight = 0.3f;
     [Tooltip("Anti-aliasing: a blade is never drawn narrower than this many pixels. Blades farther out widen and the cull keeps the same fraction of them, so the covered ground stays the same (fewer, wider blades) instead of sub-pixel blades sparkling as the camera moves. 0 = off.")]
@@ -178,6 +210,8 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 0.2f)] public float shadowDepthOffset = 0.03f;
     [Tooltip("Beyond shadowDistance blades cast nothing, so they would look brighter than the self-shadowed near field. This darkens their sun light toward the root, x (1 - t), by up to this much, faded in over the same band. 0 = off.")]
     [Range(0f, 1f)] public float shadowFakeStrength = 0.3f;
+    [Tooltip("The shadow bin draws the full high-LOD strip instead of the 3-segment one (a flower layer: its heads are rows past the stem, so a 3-segment caster would drop them). Off for grass (the main layer leaves it off).")]
+    public bool shadowFullStrip = false;
 
     [Tooltip("GrassLab's ground when its own groundMaterial is empty: soil near, the grass colour painted in far away (GrassLabGround.shader). TODO(sandterrain): the real terrain shader gets GrassFarColor later.")]
     public Material groundMaterial;
@@ -208,6 +242,8 @@ public class GrassSettings : ScriptableObject
 
     [Tooltip("The straw layer (straws/thatch/ground pass Task 4, Config/GrassStrawSettings.asset): sparse tufts of dry stems in several kinds. GrassLab draws it (Y toggles). Only read on the main layer.")]
     public GrassSettings strawLayer;
+    [Tooltip("The flower layer (straws/thatch/ground pass Task 6, Config/GrassFlowerSettings.asset): sparse patches of simple flowers (daisy, buttercup, clustered violet heads, clover). GrassLab draws it (U toggles). Only read on the main layer.")]
+    public GrassSettings flowerLayer;
 
     [Header("Cluster scatter (straws, Task 4; flowers reuse it)")]
     [Tooltip("Metres. Above 0 this layer scatters tufts instead of a lawn: cluster centres on a jittered world grid of this cell size (one per cell at most), each with a stem count, radius, kind, height and dryness of its own. 0 = off (every grass layer).")]
@@ -228,6 +264,34 @@ public class GrassSettings : ScriptableObject
     public Color clusterBleachColor = new Color(0.93f, 0.89f, 0.74f, 1f);
     [Tooltip("Moves the stem colour (the kind's, after the cluster variation) this far toward the biome's grass tip colour, so the biome still leads the palette (TerrainGrass). 0 = the kind colours only. Cluster layers only.")]
     [Range(0f, 1f)] public float clusterBiomeTint = 0.25f;
+
+    [Header("Patches (flowers, Task 6; cluster layers only)")]
+    [Tooltip("Every triangle a cluster's disc reaches emits the stems whose own roots fall inside it (exactly on the ground, for patches up to ~1.5 m wide), instead of the one triangle under the centre emitting the whole tuft on its own plane (fine for small straw tufts). Off for grass and straws.")]
+    public bool clusterOwnEachStem = false;
+    [Tooltip("Patch layers: the main grass coverage (GrassGroundCoverage, 0 bald .. 1 full) where patches are likeliest.")]
+    [Range(0f, 1f)] public float clusterCoveragePreferred = 0.55f;
+    [Tooltip("Patch layers: how far from clusterCoveragePreferred the chance falls off (a Gaussian of this width; never below 15 %). 0 = no preference. Needs the main layer as the coverage source (GrassLab sets it).")]
+    [Range(0f, 1f)] public float clusterCoverageWidth = 0f;
+    [Tooltip("Patch layers: the fraction of stems (by hash) of another kind than their patch's (patches are mostly one kind). 0 = every patch is one kind.")]
+    [Range(0f, 0.5f)] public float clusterKindMix = 0f;
+
+    [Header("Flower look (drawn with a _GRASS_FLOWER material: Materials/GrassFlower.mat)")]
+    [Tooltip("How far heads turn toward the sun (the main light) from up, by its horizontal part (a low sun turns them most).")]
+    [Range(0f, 1f)] public float flowerSunFacing = 0.35f;
+    [Tooltip("Far heads turn this far toward the camera (from 4 m, fully by 16 m), so they read as colour dots instead of edge-on slivers.")]
+    [Range(0f, 1f)] public float flowerFarFaceCamera = 0.4f;
+    [Tooltip("Radians: head bob in calm air (x) and added at full wind (y).")]
+    public Vector2 flowerHeadBob = new Vector2(0.04f, 0.16f);
+    [Tooltip("Hz of the head bob (+-25 % per flower; a second, smaller nod across runs 1.37x faster).")]
+    [Range(0.1f, 5f)] public float flowerHeadBobHz = 1.3f;
+    [Tooltip("The share of the wind's tip push that the stem's middle (p2) gets: low = stiff, bending near the head.")]
+    [Range(0f, 1f)] public float flowerStemWindMid = 0.35f;
+    [Tooltip("The stem's smoothness.")]
+    [Range(0f, 0.9f)] public float flowerStemSmoothness = 0.45f;
+    [Tooltip("Flowers sway slower than grass: the bob and flutter frequencies x (1 - this).")]
+    [Range(0f, 0.9f)] public float flowerSwaySlowdown = 0.15f;
+    [Tooltip("Metres: the ShadowCaster draws a stem at least this wide.")]
+    [Range(0f, 0.05f)] public float flowerShadowMinWidth = 0.01f;
 
     [Header("Straw shape (drawn with a _GRASS_STRAW material: Materials/GrassStraw.mat)")]
     [Tooltip("Radians: the tube normal at the strip's edges is turned this far from the facing (rebuilt per pixel as a circle profile, so ~0.45 pi reads as a round stem). The grass blade uses 0.4.")]
@@ -294,7 +358,7 @@ public class GrassSettings : ScriptableObject
         {
             var t = TypeAt(i);
             h = System.HashCode.Combine(h, t.heightScale, t.widthScale, t.tiltScale, t.bendScale, t.tipYellow, t.clumpCellScale, t.density);
-            h = System.HashCode.Combine(h, t.strawColor, t.headColor, t.headLength);   // cluster layers bake these too
+            h = System.HashCode.Combine(h, t.strawColor, t.headColor, t.headLength, t.flowerPetalColor2);   // cluster layers bake these too
         }
         return h;
     }
@@ -325,7 +389,7 @@ public class GrassSettings : ScriptableObject
         clusterCellSize = Mathf.Max(0f, clusterCellSize);
         clusterRadius = new Vector2(Mathf.Max(0f, clusterRadius.x), Mathf.Max(clusterRadius.x, clusterRadius.y));
         clusterStems = new Vector2Int(Mathf.Clamp(clusterStems.x, 1, 64), Mathf.Clamp(clusterStems.y, Mathf.Clamp(clusterStems.x, 1, 64), 64));
-        highLodSegments = Mathf.Clamp(highLodSegments, 3, 16);
+        highLodSegments = Mathf.Clamp(highLodSegments, 3, GrassSystem.MaxHighSegments);
         version++;
     }
 }

@@ -1,0 +1,238 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 1bb92a7eff5745ee87f0ed25def62c3f, type: 3}
+  m_Name: GrassFlowerSettings
+  m_EditorClassIdentifier: 
+  bladeHeight: 0.52
+  bladeWidth: 0.0035
+  heightVariation: 0.15
+  widthVariation: 0.2
+  lean: 0
+  upBlend: 0.85
+  slopeBend: 0.25
+  clumpCellSize: 1.8
+  clumpWarp: 0.35
+  clumpFacingStrength: 0
+  clumpPull: 0
+  clumpHeightVariation: 0.15
+  clumpEdgeHeight: 1
+  clumpEdgeBand: 0.5
+  clumpAwayStrength: 0
+  grassMap: {fileID: 0}
+  grassMapTile: 40
+  types:
+  - name: daisy
+    heightScale: 0.95
+    widthScale: 1
+    tiltScale: 1
+    bendScale: 0.3
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.35
+    strawColor: {r: 0.34, g: 0.5, b: 0.18, a: 1}
+    headColor: {r: 0.94, g: 0.94, b: 0.91, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.3
+    headTranslucency: 1.3
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    flowerHead: 0
+    flowerHeadRadius: 0.02
+    flowerPetals: 11
+    flowerCupDeg: 8
+    flowerPetalWidth: 0.13
+    flowerCentreSize: 0.3
+    flowerCentreColor: {r: 0.96, g: 0.74, b: 0.12, a: 1}
+    flowerPetalColor2: {r: 0.98, g: 0.95, b: 0.84, a: 1}
+    flowerAccentColor: {r: 0.86, g: 0.42, b: 0.55, a: 1}
+    flowerAccentChance: 0.2
+    flowerHeadTiltDeg: 15
+    flowerBallBulge: 0.8
+  - name: buttercup
+    heightScale: 1.15
+    widthScale: 0.9
+    tiltScale: 1.1
+    bendScale: 0.35
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.3
+    strawColor: {r: 0.36, g: 0.52, b: 0.17, a: 1}
+    headColor: {r: 0.98, g: 0.82, b: 0.1, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.72
+    headTranslucency: 1.2
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    flowerHead: 1
+    flowerHeadRadius: 0.013
+    flowerPetals: 5
+    flowerCupDeg: 50
+    flowerPetalWidth: 0.5
+    flowerCentreSize: 0.28
+    flowerCentreColor: {r: 0.72, g: 0.66, b: 0.16, a: 1}
+    flowerPetalColor2: {r: 0.96, g: 0.7, b: 0.06, a: 1}
+    flowerAccentColor: {r: 0.98, g: 0.82, b: 0.1, a: 1}
+    flowerAccentChance: 0
+    flowerHeadTiltDeg: 20
+    flowerBallBulge: 0.8
+  - name: violet cluster
+    heightScale: 1.05
+    widthScale: 0.85
+    tiltScale: 1
+    bendScale: 0.5
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.2
+    strawColor: {r: 0.3, g: 0.45, b: 0.17, a: 1}
+    headColor: {r: 0.48, g: 0.3, b: 0.8, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.25
+    headTranslucency: 1
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    flowerHead: 2
+    flowerHeadRadius: 0.0075
+    flowerPetals: 3
+    flowerCupDeg: 0
+    flowerPetalWidth: 0.14
+    flowerCentreSize: 0.3
+    flowerCentreColor: {r: 0.28, g: 0.18, b: 0.5, a: 1}
+    flowerPetalColor2: {r: 0.32, g: 0.4, b: 0.86, a: 1}
+    flowerAccentColor: {r: 0.48, g: 0.3, b: 0.8, a: 1}
+    flowerAccentChance: 0
+    flowerHeadTiltDeg: 12
+    flowerBallBulge: 0.8
+  - name: clover
+    heightScale: 0.7
+    widthScale: 1.15
+    tiltScale: 1.2
+    bendScale: 0.4
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.15
+    strawColor: {r: 0.3, g: 0.46, b: 0.16, a: 1}
+    headColor: {r: 0.84, g: 0.38, b: 0.62, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.2
+    headTranslucency: 0.8
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    flowerHead: 3
+    flowerHeadRadius: 0.011
+    flowerPetals: 1
+    flowerCupDeg: 0
+    flowerPetalWidth: 0.42
+    flowerCentreSize: 0.3
+    flowerCentreColor: {r: 0.96, g: 0.84, b: 0.88, a: 1}
+    flowerPetalColor2: {r: 0.9, g: 0.52, b: 0.72, a: 1}
+    flowerAccentColor: {r: 0.84, g: 0.38, b: 0.62, a: 1}
+    flowerAccentChance: 0
+    flowerHeadTiltDeg: 10
+    flowerBallBulge: 0.8
+  typeMap: {fileID: 0}
+  typeMapTile: 64
+  wind: {fileID: 11400000, guid: 9196c0ebefee95e95701e3f21c1497bd, type: 2}
+  slopeStartDeg: 22
+  slopeEndDeg: 45
+  densityScale: 1
+  levelDensity:
+  - 1
+  - 0.3
+  maxLevel: 0
+  thinStart: 24
+  fadeEnd: 32
+  highLodDistance: 33
+  morphRange: 0.5
+  vertexTipBias: 1.6
+  highLodSegments: 65
+  shortBladeHeight: 0
+  minBladePixels: 0
+  maxPixelWiden: 3
+  occlusionCulling: 1
+  occlusionDepthMargin: 1
+  trampleRadius: 1.1
+  slotCapacity: 1024
+  maxSlots: 48
+  maxVisiblePerLod: 16384
+  scattersPerFrame: 8
+  material: {fileID: 2100000, guid: b071c4bf86c649a0af1efb31e21702f9, type: 2}
+  compute: {fileID: 7200000, guid: e0f06f91da464ac1afc861d2b94e8337, type: 3}
+  castShadows: 1
+  receiveShadows: 1
+  shadowDistance: 20
+  shadowFadeBand: 3
+  shadowDepthOffset: 0.02
+  shadowFakeStrength: 0
+  shadowFullStrip: 1
+  groundMaterial: {fileID: 0}
+  groundCoverageBake: {fileID: 0}
+  underLayer: {fileID: 0}
+  layerTint: {r: 1, g: 1, b: 1, a: 1}
+  layerWindScale: 0.75
+  layerSpecScale: 1
+  layerOliveVariation: 0
+  layerDryFraction: 0
+  layerDryColor: {r: 0.82, g: 0.72, b: 0.44, a: 1}
+  layerTwinHeightVariation: 0
+  layerSeed: 3
+  baldDensityBoost: 0
+  strawLayer: {fileID: 0}
+  flowerLayer: {fileID: 0}
+  clusterCellSize: 5
+  clusterChance: 0.6
+  clusterRadius: {x: 0.5, y: 1.5}
+  clusterStems: {x: 5, y: 30}
+  clusterTilt: {x: 0.03, y: 0.14}
+  clusterColorVariation: 0.5
+  clusterGreenColor: {r: 0.26, g: 0.42, b: 0.14, a: 1}
+  clusterBleachColor: {r: 0.5, g: 0.58, b: 0.22, a: 1}
+  clusterBiomeTint: 0.4
+  clusterOwnEachStem: 1
+  clusterCoveragePreferred: 0.55
+  clusterCoverageWidth: 0.3
+  clusterKindMix: 0.1
+  strawRoundness: 1.4
+  strawSwaySlowdown: 0.25
+  strawWindMid: 0.2
+  strawSmoothness: 0.78
+  strawNodeWiden: 0.3
+  strawNodeDarken: 0.12
+  strawRootDarken: 0.3
+  strawShadowMinWidth: 0.015
+  flowerSunFacing: 0.35
+  flowerFarFaceCamera: 0.4
+  flowerHeadBob: {x: 0.04, y: 0.16}
+  flowerHeadBobHz: 1.3
+  flowerStemWindMid: 0.35
+  flowerStemSmoothness: 0.45
+  flowerSwaySlowdown: 0.15
+  flowerShadowMinWidth: 0.01

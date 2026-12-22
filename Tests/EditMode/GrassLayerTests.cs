@@ -20,6 +20,8 @@ namespace TerrainGen.Tests
         const string kStraw = "Assets/TerrainGen/Config/GrassStrawSettings.asset";
         const string kGrassMat = "Assets/TerrainGen/Materials/Grass.mat";
         const string kStrawMat = "Assets/TerrainGen/Materials/GrassStraw.mat";
+        const string kFlower = "Assets/TerrainGen/Config/GrassFlowerSettings.asset";
+        const string kFlowerMat = "Assets/TerrainGen/Materials/GrassFlower.mat";
 
         readonly List<System.IDisposable> _dispose = new();
         readonly List<Object> _objects = new();
@@ -132,12 +134,13 @@ namespace TerrainGen.Tests
         struct Vert { public Vector3 pos; public Vector3 normal; public Vector4 color; }
 
         // A flat tile with MarchingChunk's 40-byte layout and Raw buffers (as GrassLab builds them).
-        Mesh FlatTile(int n, float size)
+        // height: optional y(x, z) at the grid vertices (each cell's two triangles are planar wherever it is linear).
+        Mesh FlatTile(int n, float size, System.Func<float, float, float> height = null)
         {
             var verts = new Vert[(n + 1) * (n + 1)];
             for (int z = 0; z <= n; z++)
                 for (int x = 0; x <= n; x++)
-                    verts[z * (n + 1) + x] = new Vert { pos = new Vector3(x * size / n, 0f, z * size / n), normal = Vector3.up, color = new Vector4(0f, 0f, 0f, 1f) };
+                    verts[z * (n + 1) + x] = new Vert { pos = new Vector3(x * size / n, height != null ? height(x * size / n, z * size / n) : 0f, z * size / n), normal = Vector3.up, color = new Vector4(0f, 0f, 0f, 1f) };
             var idx = new List<uint>();
             for (int z = 0; z < n; z++)
                 for (int x = 0; x < n; x++)
@@ -225,7 +228,138 @@ namespace TerrainGen.Tests
             GrassSystem.ClusterParams(thatch, out var tc, out _, out _);
             Assert.AreEqual(0f, tc.x, "the thatch scatters as before");
             Assert.AreEqual(GrassSystem.HighSegments, GrassSystem.HighSegmentsOf(thatch));
+
+            // Flowers (Task 6): the patch mode, the full-strip shadow bin and the flower variant stay off for the main
+            // layer, the thatch and the straws (_GrassCluster4 = 0 even with a coverage source).
+            Assert.AreEqual(Vector4.zero, GrassSystem.ClusterParams4(main, true), "main: _GrassCluster4 = 0");
+            Assert.AreEqual(Vector4.zero, GrassSystem.ClusterParams4(thatch, true), "thatch: _GrassCluster4 = 0");
+            Assert.AreEqual(0f, GrassSystem.ClusterParams4(Load<GrassSettings>(kStraw), true).x, "straws stay centre-owned");
+            Assert.IsFalse(main.shadowFullStrip, "main: 3-segment shadow casters");
+            Assert.IsFalse(thatch.shadowFullStrip);
+            Assert.IsFalse(gm.IsKeywordEnabled("_GRASS_FLOWER"), "Grass.mat is not the flower variant");
+            Assert.IsFalse(Load<Material>(kStrawMat).IsKeywordEnabled("_GRASS_FLOWER"), "nor the straw material");
         }
+
+        // The flower layer's wiring and budget: near only (fade ~30 m), one LOD with the full head strip (and the same
+        // strip casting), no pixel-floor thinning (sparse colour dots must not thin), patch mode with 0.5-1.5 m patches of
+        // 5-30 flowers, mostly one kind, preferring medium coverage, its own seed, four distinct heads; worst case tiny.
+        [Test]
+        public void FlowerAsset_PatchesNearOnly()
+        {
+            var main = Load<GrassSettings>(kMain);
+            var fl = Load<GrassSettings>(kFlower);
+            Assert.AreSame(fl, main.flowerLayer, "GrassSettings.flowerLayer is the flower layer");
+            var fm = Load<Material>(kFlowerMat);
+            Assert.AreSame(fm, fl.material);
+            Assert.IsTrue(fm.IsKeywordEnabled("_GRASS_FLOWER"), "drawn by the flower variant");
+            Assert.IsFalse(fm.IsKeywordEnabled("_GRASS_STRAW"));
+            Assert.That(fl.fadeEnd, Is.InRange(25f, 35f), "fade by about 30 m");
+            Assert.Greater(fl.highLodDistance, fl.fadeEnd, "every flower in the high bin: no morph");
+            Assert.AreEqual(GrassSystem.FlowerSegments, GrassSystem.HighSegmentsOf(fl), "stem + head lobes");
+            Assert.IsTrue(fl.shadowFullStrip, "heads cast too");
+            Assert.AreEqual(0f, fl.minBladePixels, "no pixel-floor thinning");
+            Assert.AreEqual(0f, fl.shortBladeHeight, "no twins");
+            Assert.IsTrue(fl.clusterOwnEachStem, "patch mode");
+            Assert.Greater(fl.clusterCellSize, 0f);
+            Assert.That(fl.clusterRadius.x, Is.InRange(0.4f, 0.6f));
+            Assert.That(fl.clusterRadius.y, Is.InRange(1.2f, 1.6f));
+            Assert.AreEqual(5, fl.clusterStems.x);
+            Assert.AreEqual(30, fl.clusterStems.y);
+            Assert.That(fl.clusterKindMix, Is.InRange(0.01f, 0.25f), "mostly one kind per patch");
+            Assert.Greater(fl.clusterCoverageWidth, 0f, "prefers medium coverage");
+            Assert.That(fl.clusterCoveragePreferred, Is.InRange(0.3f, 0.7f));
+            Assert.AreNotEqual(main.layerSeed, fl.layerSeed);
+            Assert.AreNotEqual(Load<GrassSettings>(kStraw).layerSeed, fl.layerSeed);
+            Assert.AreNotEqual(Load<GrassSettings>(kThatch).layerSeed, fl.layerSeed);
+            var heads = new HashSet<FlowerHead>();
+            for (int i = 0; i < fl.TypeCount; i++)
+            {
+                Assert.Greater(fl.TypeAt(i).density, 0f, "kind weight " + i);
+                heads.Add(fl.TypeAt(i).flowerHead);
+            }
+            Assert.AreEqual(4, heads.Count, "daisy, cup, clustered, ball");
+
+            const float kLabDensity = 60f;   // GrassLab.density
+            float worst = fl.clusterChance / (fl.clusterCellSize * fl.clusterCellSize) * fl.clusterStems.y;
+            // worst case: every cell a patch of the most flowers (expected ~1/3 of it: mean stems, the coverage preference)
+            Assert.Less(worst * (2f * GrassSystem.FlowerSegments + 1f), 0.15f * kLabDensity * main.densityScale * (2f * GrassSystem.HighSegments + 1f),
+                "flower vertices stay under 15 % of the grass's, worst case");
+        }
+
+        // Flowers (Task 6): patches are world-keyed with per-stem ownership. One 8 m tile and the same ground as four 4 m
+        // tiles give the same flowers (patches of up to 1.5 m straddle the 4 m borders: each stem comes from the triangle
+        // under its own root), a rescatter gives the same words, and every root sits on the ground. One seed.
+        [Test, Category("GPU")]
+        public void Flower_PatchDeterministic()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            var s = NewSettings();
+            s.maxSlots = 8;
+            s.slotCapacity = 16384;
+            s.layerSeed = 3;
+            s.clusterCellSize = 2.5f;   // patches every 2.5 m: many cross the 4 m tile borders
+            s.clusterChance = 1f;
+            s.clusterOwnEachStem = true;
+            s.clusterStems = new Vector2Int(5, 30);
+            s.clusterRadius = new Vector2(0.5f, 1.5f);
+            s.clusterKindMix = 0.1f;
+            s.types = new[]
+            {
+                new GrassType { name = "a", density = 1f, flowerHead = FlowerHead.Daisy },
+                new GrassType { name = "b", density = 1f, flowerHead = FlowerHead.Ball },
+            };
+            var sys = new GrassSystem(s); _dispose.Add(sys);
+            var biome = GrassSystem.BiomeParams.Uniform(60f, Color.green, Color.yellow);
+
+            var big = FlatTile(8, 8f);
+            var small = FlatTile(4, 4f);
+            var one = Stems(sys, big, Matrix4x4.identity, biome);
+            var again = Stems(sys, big, Matrix4x4.identity, biome);
+            var four = new List<string>();
+            for (int z = 0; z < 2; z++)
+                for (int x = 0; x < 2; x++)
+                    four.AddRange(Stems(sys, small, Matrix4x4.Translate(new Vector3(4f * x, 0f, 4f * z)), biome));
+
+            Assert.Greater(one.Count, 4 * 5, "patches grow (at least a few patches x 5 flowers)");
+            CollectionAssert.AreEqual(one, again, "a rescatter gives the same flowers");
+            foreach (var w in one)
+            {
+                var f = w.Split(',');
+                float y = System.BitConverter.ToSingle(System.BitConverter.GetBytes(uint.Parse(f[1])), 0);
+                Assert.AreEqual(-0.01f, y, 1e-4f, "the root sits on the ground (sunk 1 cm)");
+            }
+            one.Sort(System.StringComparer.Ordinal);
+            four.Sort(System.StringComparer.Ordinal);
+            CollectionAssert.AreEqual(one, four, "the same flowers whatever the tiling");
+
+            // Every root is owned exactly once: a 4x finer triangulation of the same flat ground (four times the shared
+            // edges, many roots within a hair of one) gives the same flowers, and no root appears twice. (A root exactly on
+            // an edge cannot be forced through the hashes; the top-left rule of GrassEdgeOwns decides those.)
+            var fine = Stems(sys, FlatTile(32, 8f), Matrix4x4.identity, biome);
+            fine.Sort(System.StringComparer.Ordinal);
+            CollectionAssert.AreEqual(one, fine, "the same flowers on a finer mesh: no root dropped or doubled on shared edges");
+            var roots = new HashSet<string>();
+            foreach (var w in one)
+            {
+                var f = w.Split(',');
+                Assert.IsTrue(roots.Add(f[0] + "," + f[2]), "a root owned twice");
+            }
+
+            // Two tilted planes meeting in a ridge at x = 4 (patches straddle it): each root sits on the plane of the
+            // triangle under it, not on the plane of the triangle under its patch's centre (that was up to ~0.5 m off).
+            System.Func<float, float, float> ridge = (x, z) => (x <= 4f ? 0.3f * x : 1.2f - 0.2f * (x - 4f)) + 0.1f * z;
+            var tilted = Stems(sys, FlatTile(8, 8f, ridge), Matrix4x4.identity, biome);
+            Assert.Greater(tilted.Count, 4 * 5, "patches grow on the tilted tile");
+            foreach (var w in tilted)
+            {
+                var f = w.Split(',');
+                float px = AsFloat(f[0]), py = AsFloat(f[1]), pz = AsFloat(f[2]);
+                // vertex normals are up and so is the blade up: the root is the plane point sunk 1 cm straight down
+                Assert.AreEqual(ridge(px, pz) - 0.01f, py, 2e-4f, "root on its own triangle's plane at " + px + ", " + pz);
+            }
+        }
+
+        static float AsFloat(string word) => System.BitConverter.ToSingle(System.BitConverter.GetBytes(uint.Parse(word)), 0);
 
         // The straw layer's wiring and budget: near only (fade ~30 m, past the main thinning start), one LOD out to the
         // fade (the straw rows never morph), casts within the shadow distance, the stiffer wind, its own seed, four kinds

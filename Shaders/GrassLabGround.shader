@@ -7,15 +7,20 @@
 //
 //   coverage  one bilinear sample of _GrassCoverageTex (GrassCoverageBake.compute: the main layer's GrassGroundCoverage
 //             baked at 10 cm texels over the lab by GrassLab after every main scatter), 1 outside _GrassCoverageRect or
-//             when nothing is bound. dense = smoothstep(_CoverageRange.x, _CoverageRange.y, coverage).
+//             when nothing is bound. Meadow variety Task 1 (the mix traced the clump cells): read through a slow domain
+//             warp (_CoverageWarp: 2.5 m period, 0.9 m amplitude), at least _CoverageBlur (0.6 m) wide (stretched
+//             gradients -> coarser mip), and mixed with an independent macro noise (_CoverageNoise 0.35, ~4 m):
+//             dense = smoothstep(_CoverageRange.x, _CoverageRange.y, lerp(coverage, macro, _CoverageNoise)); the
+//             under-grass darkening uses the coverage alone.
 //   layers    (CC0 ambientCG sets in Textures/Ground, see SOURCES.md; each albedo sRGB + normal (OpenGL) + mask
 //             R roughness G AO B height)
-//               DryGrass   flattened dry grass     dense x _DryGrassMix (+- a slow noise)
+//               DryGrass   flattened dry grass     dense x _DryGrassMix (a slow warped noise, _DryMixSoftness wide)
 //               Soil       dark soil / dirt        dense x the rest, and the bald spots outside the mud patches
 //               CrackedMud dried cracked mud       bald-to-medium cover x macro patches (2-octave noise, _MudScale m)
-//               Moss       optional, low default   dense cover below _MossMaxHeight (damp hollows), taken from Soil
+//               Moss       on (_MossAmount 0.4)    its own patch noise (_MossScale m) x coverage above _MossMinCoverage
+//                                                  (patches wherever there is grass, no height gate), taken from all
 //             At most 3 layers (the smallest weight is subtracted); a layer with zero weight is not sampled ([branch]).
-//             Dry grass / dark soil under dense grass and the mud patches are sharp masks, so most pixels read 1 layer.
+//             The masks are soft now, so transition bands (~0.5-2 m) read 2-3 layers.
 //   height    score = weight x (1 + height x contrast), the top within a softness band survives, x the weight again
 //             (classic height blend that fades out with its weight), so the borders follow cracks, clods and straws.
 //   tiling    a slow noise (~4 m) picks hashed rotation/offset variants per layer; neighbouring variants blend over a
@@ -62,6 +67,7 @@ Shader "MarchingCubes/GrassLabGround"
         _MudTint ("Mud tint: the grey scan toward a warm dry earth", Color) = (0.88, 0.78, 0.64, 1)
         _MudAmount ("Mud patch amount (fraction of the thin-grass ground)", Range(0, 1)) = 0.45
         _MudScale ("Mud patch scale (m)", Range(1, 12)) = 5
+        _MudSoftness ("Mud patch border softness (noise units; 0.12 = sharp, 0.3 = fades over ~1-2 m)", Range(0.02, 0.6)) = 0.3
 
         [Header(Dry grass (flattened straw under the dense grass))]
         [NoScaleOffset] _DryAlbedo ("Dry grass albedo (sRGB)", 2D) = "grey" {}
@@ -69,23 +75,31 @@ Shader "MarchingCubes/GrassLabGround"
         [NoScaleOffset] _DryMask ("Dry grass mask (R rough, G AO, B height; linear)", 2D) = "white" {}
         _DryTile ("Dry grass tile size (m)", Range(0.5, 6)) = 1.5
         _DryTint ("Dry grass tint", Color) = (0.92, 0.95, 0.82, 1)
-        _DryGrassMix ("Dry grass share under dense grass (area of sharp patches; rest is dark soil)", Range(0, 1)) = 0.7
+        _DryGrassMix ("Dry grass share under dense grass (area of the patches; rest is dark soil)", Range(0, 1)) = 0.7
+        _DryMixSoftness ("Dry grass / soil border softness (noise units; 0.1 = sharp, 0.35 = fades over ~1 m)", Range(0.02, 0.6)) = 0.45
 
-        [Header(Moss (optional, damp dense hollows))]
+        [Header(Moss (patches wherever there is grass))]
         [NoScaleOffset] _MossAlbedo ("Moss albedo (sRGB)", 2D) = "grey" {}
         [NoScaleOffset] _MossNormal ("Moss normal (OpenGL)", 2D) = "bump" {}
         [NoScaleOffset] _MossMask ("Moss mask (R rough, G AO, B height; linear)", 2D) = "white" {}
         _MossTile ("Moss tile size (m)", Range(0.5, 6)) = 2
-        _MossTint ("Moss tint (the scan is bright green)", Color) = (0.7, 0.75, 0.55, 1)
-        _MossAmount ("Moss amount (0 = off, never sampled; opt-in)", Range(0, 1)) = 0
-        _MossMaxHeight ("Moss below this world height (m, fades over 1.5 m)", Float) = 0
+        _MossTint ("Moss tint (the scan is a bright yellow-green; this pulls it to a dark olive moss)", Color) = (0.58, 0.7, 0.56, 1)
+        _MossAmount ("Moss patch amount (fraction of the grassy ground; 0 = off, never sampled)", Range(0, 1)) = 0.4
+        _MossScale ("Moss patch scale (m)", Range(1, 12)) = 3.5
+        _MossMinCoverage ("Moss only where the baked coverage is above this (fades over +-0.15)", Range(0, 1)) = 0.3
 
         [Header(Blend)]
-        _CoverageRange ("Coverage range: x bald at or below, y dense at or above (baked GrassGroundCoverage)", Vector) = (0.45, 0.9, 0, 0)
-        _HeightBlend ("Height-blend sharpness (0 = soft weight blend, 1 = edges follow the height maps)", Range(0, 1)) = 0.7
+        _CoverageRange ("Coverage range: x bald at or below, y dense at or above (blurred, warped, noise-mixed coverage)", Vector) = (0.2, 0.9, 0, 0)
+        _CoverageBlur ("Coverage blur (m): the baked coverage is read at least this wide, so clump-cell edges fade", Range(0, 2)) = 1
+        _CoverageWarp ("Coverage warp: x period (m), y amplitude (m) of a slow domain warp of the coverage read (amplitude < period / 3.4 never folds)", Vector) = (3, 0.85, 0, 0)
+        _CoverageNoise ("Coverage noise: share of an independent macro noise mixed into the coverage (0 = coverage only)", Range(0, 1)) = 0.35
+        _CoverageNoiseScale ("Coverage noise scale (m)", Range(1, 12)) = 4
+        _HeightBlend ("Height-blend sharpness (0 = soft weight blend, 1 = edges follow the height maps)", Range(0, 1)) = 0.3
         _UnderDarken ("Under-grass darkening: albedo x this where the grass is dense (AO-like)", Range(0.3, 1)) = 0.6
         _NormalStrength ("Normal strength", Range(0, 2)) = 1
         _RoughnessMul ("Roughness multiplier (masks' roughness x this)", Range(0.5, 1.5)) = 1.1
+        _RoughnessMin ("Roughness floor (ground is matte: the masks' roughness is remapped into floor..1)", Range(0, 1)) = 0.85
+        _GroundSpecular ("Specular strength (direct highlight scale; 1 = physical f0 0.04)", Range(0, 1)) = 0.35
         [Toggle] _AntiTile ("Anti-tiling: hashed rotation/offset variants picked by a slow noise (off = one plain tap)", Float) = 1
         _TintVariation ("Low-frequency tint variation", Range(0, 0.5)) = 0.12
         [Toggle(_GROUND_DEPTHNORMALS_TEXTURED)] _DepthNormalsTextured ("DepthNormals: textured normal for SSAO (dominant layer, one tap; off = geometric)", Float) = 0
@@ -108,16 +122,22 @@ Shader "MarchingCubes/GrassLabGround"
         float4 _GrassColorTex_ST;
         float _SoilTile, _MudTile, _DryTile, _MossTile;
         half4 _SoilTint, _MudTint, _DryTint, _MossTint;
-        half _MudAmount;
+        half _MudAmount, _MudSoftness;
         float _MudScale;
         half _DryGrassMix;
+        half _DryMixSoftness;
         half _MossAmount;
-        float _MossMaxHeight;
+        float _MossScale;
+        half _MossMinCoverage;
         float4 _CoverageRange;
+        float _CoverageBlur;
+        float4 _CoverageWarp;
+        half _CoverageNoise;
+        float _CoverageNoiseScale;
         half _HeightBlend;
         half _UnderDarken;
         half _NormalStrength;
-        half _RoughnessMul;
+        half _RoughnessMul, _RoughnessMin, _GroundSpecular;
         half _AntiTile;
         half _TintVariation;
         CBUFFER_END
@@ -156,6 +176,21 @@ Shader "MarchingCubes/GrassLabGround"
             if (any(uv < 0.0) || any(uv > 1.0)) return 1.0h;
             return (half)SAMPLE_TEXTURE2D_GRAD(_GrassCoverageTex, sampler_GrassCoverageTex, uv,
                                                dxz * _GrassCoverageRect.zw, dyz * _GrassCoverageRect.zw).r;
+        }
+
+        // Value noise with two independent channels from one lattice (one hash per corner, split 16/16 bits), -1..1;
+        // the smoothstep interpolation of GrassValueNoise. The coverage warp's x and y.
+        float2 GroundValueNoise2(float2 p, int salt)
+        {
+            float2 fl = floor(p);
+            int x = (int)fl.x, y = (int)fl.y;
+            float2 f = p - fl;
+            float2 u = f * f * (3.0 - 2.0 * f);
+            uint ha = GrassHashInt3(int3(x, y, salt)), hb = GrassHashInt3(int3(x + 1, y, salt));
+            uint hc = GrassHashInt3(int3(x, y + 1, salt)), hd = GrassHashInt3(int3(x + 1, y + 1, salt));
+            float2 a = float2(ha & 0xFFFFu, ha >> 16), b = float2(hb & 0xFFFFu, hb >> 16);
+            float2 c = float2(hc & 0xFFFFu, hc >> 16), d = float2(hd & 0xFFFFu, hd >> 16);
+            return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y) * (2.0 / 65535.0) - 1.0;
         }
 
         // A layer's taps summed: slope = the tangent normal's xy turned into world xz (each tap's rotation undone), nz its
@@ -255,30 +290,54 @@ Shader "MarchingCubes/GrassLabGround"
         GroundWeights GroundWeightsAt(float3 posWS, float2 dxz, float2 dyz)
         {
             float2 xz = posWS.xz;
-            half cov = GroundCoverageBaked(xz, dxz, dyz);
-            half dense = (half)smoothstep(_CoverageRange.x, max(_CoverageRange.y, _CoverageRange.x + 1e-3), cov);
+            // Meadow variety Task 1: the clump field is read softly. A slow domain warp moves the read point (the cell
+            // shapes wander and stop lining up with the blades' clumps), the read is at least _CoverageBlur wide (the
+            // gradients are stretched, so the hardware picks a coarser mip of GrassCoverageBake's chain), and an
+            // independent 2-octave macro noise is mixed in (_CoverageNoise), so borders fade over ~0.5-2 m and the mix
+            // still follows the grass on average.
+            float2 warpN = GroundValueNoise2(xz * (1.0 / max(_CoverageWarp.x, 0.1)), 0x4B10);
+            float2 xzW = xz + _CoverageWarp.y * warpN;
+            float blur = max(_CoverageBlur, 1e-3);
+            float lx = length(dxz), ly = length(dyz);
+            float2 gx = lx > 1e-6 ? dxz * max(1.0, blur / lx) : float2(blur, 0.0);
+            float2 gy = ly > 1e-6 ? dyz * max(1.0, blur / ly) : float2(0.0, blur);
+            half cov = GroundCoverageBaked(xzW, gx, gy);
+            float invMac = 1.0 / max(_CoverageNoiseScale, 0.1);
+            // 2nd octave: the warp's x channel (free; ~2.5 m against the ~4 m first octave)
+            half macro = (half)(GrassValueNoise(xz * invMac, 0x4B12) * 0.32 + warpN.x * 0.18 + 0.5);
+            float2 range = float2(_CoverageRange.x, max(_CoverageRange.y, _CoverageRange.x + 1e-3));
+            // centred (review): the noise moves the coverage both ways, so dense grass stays dense on average (no mud under it)
+            half dense = (half)smoothstep(range.x, range.y, cov + _CoverageNoise * 2.0h * (macro - 0.5h));
+            half shade = (half)smoothstep(range.x, range.y, cov);   // the blades' shade: the coverage alone
             half bald = 1.0h - dense;
 
-            // Macro masks (value noise -1..1, world-keyed). Dry grass vs dark soil under dense grass is a sharp patch mask
-            // (most dense pixels read one layer), _DryGrassMix its area fraction.
+            // Macro masks (value noise -1..1, world-keyed). Dry grass vs dark soil under dense grass: a soft patch mask
+            // (_DryMixSoftness wide, read through the same warp), _DryGrassMix its area fraction. Mud keeps its own shape.
             float invMud = 1.0 / max(_MudScale, 0.1);
             float mudN = GrassValueNoise(xz * invMud, 0x4B01) * 0.65 + GrassValueNoise(xz * (invMud * 2.3), 0x4B02) * 0.35;
             float mudTh = lerp(0.6, -0.6, _MudAmount);
-            half mudP = (half)smoothstep(mudTh - 0.12, mudTh + 0.12, mudN) * (half)step(0.001, _MudAmount);
-            float dryN = GrassValueNoise(xz * 0.45, 0x4B03);
+            half mudP = (half)smoothstep(mudTh - _MudSoftness, mudTh + _MudSoftness, mudN) * (half)step(0.001, _MudAmount);
+            float dryN = GrassValueNoise(xzW * 0.45, 0x4B03);
             float dryTh = lerp(0.75, -0.75, _DryGrassMix);
-            half dryMix = (half)smoothstep(dryTh - 0.1, dryTh + 0.1, dryN);
+            half dryMix = (half)smoothstep(dryTh - _DryMixSoftness, dryTh + _DryMixSoftness, dryN);
 
             half wDry = dense * dryMix;
             half wMud = bald * mudP;
             half wSoil = dense * (1.0h - dryMix) + bald * (1.0h - mudP);
             half wMoss = 0.0h;
+            // Moss (user 2026-12-22: "in patches wherever there is grass"): its own 2-octave patch noise x grass presence
+            // (any coverage above _MossMinCoverage), no height gate; it takes its share from every other layer.
             [branch] if (_MossAmount > 0.0h)
             {
-                half low = saturate((half)((_MossMaxHeight - posWS.y) / 1.5 + 0.5));
-                half mossP = (half)smoothstep(0.1, 0.5, -dryN);   // the patches where the dry grass is sparse
-                wMoss = min(wSoil, _MossAmount * 2.0h * dense * low * mossP);
-                wSoil -= wMoss;
+                float invMoss = 1.0 / max(_MossScale, 0.1);
+                // 2nd octave: the dry-grass mask noise, negated (moss leans to where the dry straw is sparse; no extra noise)
+                float mossN = GrassValueNoise(xz * invMoss, 0x4B14) * 0.65 - dryN * 0.35;
+                float mossTh = lerp(0.7, -0.7, _MossAmount);
+                half mossP = (half)smoothstep(mossTh - 0.25, mossTh + 0.25, mossN);
+                half present = (half)smoothstep(_MossMinCoverage - 0.15, _MossMinCoverage + 0.15, cov);
+                wMoss = mossP * present * saturate(_MossAmount * 10.0h);   // continuous from 0 (no pop)
+                half keep = 1.0h - wMoss;
+                wSoil *= keep; wMud *= keep; wDry *= keep;
             }
             // At most 3 layers: subtract the smallest weight (continuous; 0 unless all four are present), renormalise.
             half4 w4 = half4(wSoil, wMud, wDry, wMoss);
@@ -287,7 +346,7 @@ Shader "MarchingCubes/GrassLabGround"
 
             GroundWeights o;
             o.w = w4;
-            o.dense = dense;
+            o.dense = shade;
             float v = (GrassValueNoise(xz * 0.27, 0x4B04) * 0.5 + 0.5) * GROUND_VARIANTS;
             o.tiling.variant = floor(v);
             o.tiling.on = _AntiTile > 0.5h;
@@ -347,7 +406,7 @@ Shader "MarchingCubes/GrassLabGround"
             s.albedo = albedo;
             // Whiteout onto the geometric normal (top-down projection: tangent x = world x, tangent y = world z).
             s.normalWS = normalize(float3(slope.x + nGeo.x, nz * nGeo.y, slope.y + nGeo.z));
-            s.roughness = saturate(mask.r * _RoughnessMul);
+            s.roughness = lerp(_RoughnessMin, 1.0h, saturate(mask.r * _RoughnessMul));
             s.occlusion = mask.g * lerp(1.0h, 0.8h, gw.dense);
             return s;
         }
@@ -464,6 +523,7 @@ Shader "MarchingCubes/GrassLabGround"
                 BRDFData brdf;
                 half alpha = 1.0h;
                 InitializeBRDFData(albedo, 0.0h, half3(0.0h, 0.0h, 0.0h), 1.0h - s.roughness, alpha, brdf);
+                brdf.specular *= _GroundSpecular;   // matte soil: dim the GGX lobe
                 half3 V = GetWorldSpaceNormalizeViewDir(i.posWS);
                 half vertexAO = lerp(0.6h, 1.0h, i.aoFog.x);
                 half3 direct = LightingPhysicallyBased(brdf, L, n, V) * lerp(1.0h, s.occlusion, 0.5h);

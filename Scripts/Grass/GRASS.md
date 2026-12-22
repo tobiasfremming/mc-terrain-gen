@@ -75,26 +75,65 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
    - The analytic `GrassGroundCoverage` jumps where the second-nearest clump point switches inside the pull band; the bake
      softens those jumps over one texel (`Ground_BakedCoverageMatchesAnalytic` checks the continuous parts).
 
-8. **Thatch layer** (grass ground pass Task 2): a second `GrassSystem` (`GrassSettings.underLayer` -> `Config/GrassThatchSettings.asset`):
-   short (0.12 m), floppy, dense (`densityScale` 2.5 = 150/m^2 in the lab) under-grass that fills the gaps between the main
-   clumps. Same `Grass.mat` and shader; everything per layer (pool, args, distances, LOD, shadows, MaterialPropertyBlock) lives
-   on the instance, so the two share no buffers. Settings (Layer header): `layerTint` (0.80, 0.64, 0.42, x the biome colour),
-   `layerWindScale` 0.4, `layerSpecScale` 0.45, `layerSeed` 1 (shifts the clump lookup so its roots never sit on the main
-   blades; the main stays 0), `baldDensityBoost` 0.6. It fades earlier than the main layer (`thinStart` 10, `fadeEnd` 18 vs
-   24 / 70), every blade is one 3-segment blade (`highLodDistance` 0, `shortBladeHeight` 0), no shadow casting, receives shadows.
-   - **Bald boost:** the main system is `coverageSource`; the scatter reads the main clump field (`_GrassMain*`) and multiplies
-     the density by `1 + baldDensityBoost x (1 - GrassGroundCoverage)` (mean over the triangle's corners and centroid), then
-     rejection-samples each blade (up to 4 tries) toward the bald parts. A main layer (boost 0) scatters bit for bit as before.
-   - **Wind / trample rule:** per draw `_GrassLayer` (x wind scale, y spec scale) and `_GrassLayerTint`. Only the steady wind
-     lean, bob, flutter and fine noise scale with `layerWindScale`; the spring's deviation from rest (trample, gust overshoot)
-     stays at 1x, so every `GrassBender` flattens the thatch fully.
-   - **Per-layer cap:** `_MaxPerTri` is a scatter uniform (`GrassSystem.MaxPerTriangle`): 96 for a main layer, 192 for an
-     under-layer (bald thatch triangles reach ~120).
-   - **Pool:** GrassLab keeps thatch only on tiles within `fadeEnd` + `thatchTileMargin` (6 m) of the eye (released past +12 m),
-     `maxSlots` 24 x 49152 blades x 32 B = 36 MB, `scattersPerFrame` 6 (the first frame / R spreads over ~4 frames).
-   - GrassLab: **T** toggles it. TerrainGrass does not draw `underLayer` yet (lab only).
-   - A hand-made MaterialPropertyBlock that draws Grass.shader must set `_GrassLayer` (1, 1) and `_GrassLayerTint` white, or the
-     albedo reads black.
+8. **Thatch layer v2** (`GrassSettings.underLayer` -> `Config/GrassThatchSettings.asset`): a second `GrassSystem` of short (0.12 m), floppy,
+   dense (`densityScale` 2.5 = 150/m^2 in the lab) under-grass filling the gaps between the main clumps. Same `Grass.mat` and
+   shader; pool, args, distances, LOD, shadows and MaterialPropertyBlock live on the instance.
+   - **Two stems per record:** the short-blade twin path is on (`shortBladeHeight` 0.5, `highLodDistance` 14, `morphRange` 4): each
+     record draws 2 x 3-segment blades within 14 m (the second shrinks away 10..14 m; `layerTwinHeightVariation` 0.35 makes it
+     shorter by up to 35 %). Beyond 14 m one blade; thins 10, gone 18 (`thinStart`/`fadeEnd`). `bladeWidth` 0.03, no shadow casting.
+   - **Green / dry mix** (per-layer, neutral for the main layer): `layerTint` (1.05, 1.06, 0.95) is an HDR green tint;
+     `layerOliveVariation` 0.6 (per-blade olive shift); `layerDryFraction` 0.3 of blades are hashed dry, lerping 0.6..1 toward
+     `layerDryColor` (0.84, 0.74, 0.46 sRGB straw; the tip-yellow ramp only partly carries over). `GrassSystem.LayerUniforms`
+     builds `_GrassLayer` (wind, spec, olive, twin height) / `_GrassLayerTint` / `_GrassLayerDry` and is reused by every layer.
+   - `layerWindScale` 0.4, `layerSpecScale` 0.85, `layerSeed` 1 (roots never sit on main blades), `baldDensityBoost` 0.6.
+   - **Bald boost:** the main system is `coverageSource`; the density is multiplied by `1 + baldDensityBoost x (1 - GrassGroundCoverage)`
+     and each blade is rejection-sampled (up to 4 tries) toward bald ground. Main (boost 0) scatters bit for bit as before.
+   - **Wind / trample rule:** only the steady lean, bob, flutter and fine noise scale with `layerWindScale`; the spring's deviation
+     (trample, gust overshoot) stays 1x.
+   - **Caps / pool:** `_MaxPerTri` 96 main, 192 under-layer. Tiles within `fadeEnd` + `thatchTileMargin` (6 m), `maxSlots` 24 x 49152
+     x 32 B = 36 MB, `scattersPerFrame` 6. Worst-case visible about 392k of 524k (`Thatch_TwinsWithinCapacity`). **T** toggles.
+   - Lab only: TerrainGrass does not draw `underLayer`. A hand-made MaterialPropertyBlock for Grass.shader must set `_GrassLayer`
+     (1, 1) and `_GrassLayerTint` white (unset `_GrassLayerDry` = no dry blades, fine).
+
+9. **Straw layer** (`GrassSettings.strawLayer` -> `Config/GrassStrawSettings.asset`, material `Materials/GrassStraw.mat`, keyword
+   `_GRASS_STRAW`): upright round stems with nodes and heads, in tufts. Lab only (**Y** toggles).
+   - **Variant:** `#pragma shader_feature_local _ _GRASS_STRAW _GRASS_FLOWER` (exclusive). The grass variant's DXBC is byte-identical to
+     the thatch v2 build (output-identical for the main layer since the look pass); straw maths exist only in the straw variant. Straw look knobs that are material properties live on GrassStraw.mat
+     (`_Translucency` 0.25, `_Specular` 1.2, `_SpecNormalUp` 0.15, `_RootDarken` 0, `_FarFlatten` 0.6, `_TipYellow` 0).
+   - **Cluster scatter** (`clusterCellSize` > 0 turns it on, `_GrassCluster.x`): centres on a jittered world grid (cell hash + `layerSeed`);
+     the one triangle whose grid-plane projection holds the centre emits all of its stems (canonical edge-ownership test, so exactly one
+     owner, also across tiles). Cell 3.5 m, chance 0.5 x bald boost (`baldDensityBoost` 1.2), radius 0.12-0.3 m, 6-20 stems (denser
+     toward the centre), tilt 0.04 centre .. 0.42 edge, per-cluster height x (1 +- 0.25), `clusterColorVariation` 0.8 between
+     `clusterGreenColor` and `clusterBleachColor`, `clusterBiomeTint` 0.25. CSMeasure is skipped in cluster mode.
+   - **Stem:** `bladeHeight` 0.75, `bladeWidth` 5 mm, 12 segments (`highLodSegments`, 25 vertices; rows sit on each node and over the head),
+     round tube normals rebuilt per pixel, wind on the top third (`strawWindMid` 0.2), `layerWindScale` 0.6, sway 25 % slower.
+     Fade: thin 20, end 30; shadows within 25 m, stems drawn at least `strawShadowMinWidth` 1.5 cm wide in the caster.
+   - **Kinds** (`types[i]`, `density` = per-cluster pick weight, one kind per cluster): wheat ear (0.3), dry reed (0.25, 1.3x tall, no
+     head), foxtail (0.3, back-lit cylinder head), broken straw (0.15, folds ~105 deg at a node, fans wide). Colours are baked into the
+     record (base = stem, tip = head).
+   - **Limits:** `GRASS_CLUSTER_MAX_CELLS` 8: a triangle wider than 8 cells (28 m) silently drops clusters; ownership assumes shared-edge
+     vertices are bitwise identical (true for lab tiles; chunks with inexact origins or planet frames can double or drop a tuft ~1e-6
+     per cluster). Stems sit on the owning triangle's plane (1 cm sunk), so on strongly curved ground outer roots can float or sink a few cm.
+   - Pool 48 x 4096 x 32 B = 6 MB. Stats line in the F1 HUD.
+
+10. **Flower layer** (`GrassSettings.flowerLayer` -> `Config/GrassFlowerSettings.asset`, material `Materials/GrassFlower.mat`, keyword
+    `_GRASS_FLOWER`): simple procedural flowers in patches. Lab only (**U** toggles).
+    - **Patch scatter** (`clusterCellSize` 5, `clusterOwnEachStem` on, `_GrassCluster4.x`): like clusters, but every triangle whose bounds
+      reach the patch disc tests each stem's own root and emits those inside it, so roots lie on the real ground (no float on hills).
+      Chance 0.6, radius 0.5-1.5 m, 5-30 flowers, `clusterKindMix` 0.1 (10 % re-picked to another kind), coverage preference: a Gaussian
+      around main coverage `clusterCoveragePreferred` 0.55, width 0.3, floor 15 % of chance. `layerSeed` 3, no bald boost.
+    - **Head:** the strip is the stem (5 segments) plus 12 lobes of 5 rows (petal, disc, pedicel, leaf; unused lobes collapse to zero area):
+      65 segments, 131 vertices (`highLodSegments` cap 65). `shadowFullStrip` makes the shadow bin use the full strip. Heads face up, turn
+      35 % toward the sun, nod with the stem tip, bob (0.04 rad calm + 0.16 at full wind, 1.3 Hz); from 4 m they turn up to 40 % toward the
+      camera (fully by 16 m) so far heads read as dots. Flat parts are two-sided (normal mirrored per pixel).
+    - **Stems:** 0.52 m, 3.5 mm, stiff (`layerWindScale` 0.75, sway 15 % slower), `minBladePixels` 0, thin 24, end 32 (one LOD), shadows within 20 m.
+    - **Kinds:** daisy (0.35; 11 strap petals, yellow disc, 20 % pink tips), buttercup (0.30; 5 petal glossy cup), violet cluster (0.20; three
+      small crossed-disc balls), clover (0.15; ball of 6 crossed discs over 3 leaflets). Ball heads shade like spheres via a per-vertex view bulge
+      (`flowerBallBulge` 0.8).
+    - **Limits:** ~0.25 flowers/m^2 expected (about 50k vertices in view); worst case 0.72/m^2 x 131 = under 15 % of the grass's vertices. Shadows add the same again: with `shadowFullStrip` every flower within 20 m casts a 131-vertex strip per shadow cascade.
+      The patch keep test reads coverage at the centre only. `GrassPatchKept` assumes world-Y up (derive up from the patch centre before TerrainGrass
+      draws flowers on a curved world). Ownership is in the grid plane, so overhanging ground can own a root twice. ShadowCaster does not apply the far
+      camera turn. Pool 48 x 1024 x 32 B = 1.5 MB.
 
 ## Where the knobs live
 | What | Where |
@@ -112,7 +151,9 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 | specular, translucency, tip yellow, colour map | `Materials/Grass.mat`: `_Specular` 1.3, `_SpecNormalUp` 0.45, `_Translucency`, `_RootDarken`, `_TipYellow` 0.35, `_ColorTile` 25 |
 | far ground colour | `Materials/GrassLabGround.mat`; `_FarMul` 0.85 on the ground material |
 | near ground under the grass | `GrassLabGround.mat`: layer textures + tile sizes (`_SoilTile` 2, `_MudTile` 3, `_DryTile` 1.5, `_MossTile` 2 m), tints, `_MudAmount` 0.45, `_MudScale` 5, `_DryGrassMix` 0.7, `_MossAmount` 0 (opt-in), `_HeightBlend` 0.7, `_UnderDarken` 0.6, `_NormalStrength` 1, `_RoughnessMul` 1.1, `_AntiTile` on, `_TintVariation` 0.12, `_BiomeTint` 0.15, `_DepthNormalsTextured` off, `_CoverageRange` (0.45, 0.9); coverage texel `GrassLab.coverageTexel` 0.1 m |
-| thatch layer | `Config/GrassThatchSettings.asset` (height, density, `layerTint`, `layerWindScale`, `layerSpecScale`, `baldDensityBoost`, `thinStart`/`fadeEnd`); `GrassLab.thatchTileMargin`; T toggles |
+| thatch layer | `Config/GrassThatchSettings.asset` (height, density, `layerTint`, `layerOliveVariation`, `layerDryFraction`/`layerDryColor`, `layerTwinHeightVariation`, `highLodDistance` 14, `layerWindScale`, `layerSpecScale`, `baldDensityBoost`, `thinStart`/`fadeEnd`); `GrassLab.thatchTileMargin`; T toggles |
+| straw layer | `Config/GrassStrawSettings.asset` (cluster cell/chance/radius/stems/tilt/colours, `types` kinds, `strawRoundness`, `strawWindMid`, `strawShadowMinWidth`); `Materials/GrassStraw.mat`; Y toggles |
+| flower layer | `Config/GrassFlowerSettings.asset` (patch cell/chance/radius/count, `clusterCoveragePreferred`, `clusterKindMix`, flower look header, `types` kinds); `Materials/GrassFlower.mat`; U toggles |
 | wind | `Config/WindSettings.asset` (WIND.md) |
 | textures | `Tools~/GrassTextures/gen_grass_textures.py` (`python -I`, deterministic) |
 

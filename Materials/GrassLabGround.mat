@@ -80,28 +80,37 @@ Material:
     - _AntiTile: 1
     - _BiomeTint: 0.15
     - _ColorTile: 25
+    - _CoverageBlur: 1
+    - _CoverageNoise: 0.35
+    - _CoverageNoiseScale: 4
     - _DepthNormalsTextured: 0
     - _DryGrassMix: 0.7
+    - _DryMixSoftness: 0.45
     - _DryTile: 1.5
     - _FarMul: 0.85
     - _GrassCoverage: 1
-    - _HeightBlend: 0.7
-    - _MossAmount: 0
-    - _MossMaxHeight: 0
+    - _HeightBlend: 0.3
+    - _MossAmount: 0.4
+    - _MossMinCoverage: 0.3
+    - _MossScale: 3.5
     - _MossTile: 2
     - _MudAmount: 0.45
     - _MudScale: 5
+    - _MudSoftness: 0.3
     - _MudTile: 3
     - _NormalStrength: 1
     - _RoughnessMul: 1.1
+    - _RoughnessMin: 0.85
+    - _GroundSpecular: 0.35
     - _SoilTile: 2
     - _TintVariation: 0.12
     - _TipYellow: 0.35
     - _UnderDarken: 0.6
     m_Colors:
-    - _CoverageRange: {r: 0.45, g: 0.9, b: 0, a: 0}
+    - _CoverageRange: {r: 0.2, g: 0.9, b: 0, a: 0}
+    - _CoverageWarp: {r: 3, g: 0.85, b: 0, a: 0}
     - _DryTint: {r: 0.92, g: 0.95, b: 0.82, a: 1}
-    - _MossTint: {r: 0.7, g: 0.75, b: 0.55, a: 1}
+    - _MossTint: {r: 0.58, g: 0.7, b: 0.56, a: 1}
     - _MudTint: {r: 0.88, g: 0.78, b: 0.64, a: 1}
     - _SoilColor: {r: 0.14, g: 0.19, b: 0.09, a: 1}
     - _SoilTint: {r: 1, g: 1, b: 1, a: 1}
