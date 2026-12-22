@@ -21,6 +21,7 @@ public sealed class WindWorker : IDisposable
         public int terrainRevision;   // raised when tiles were invalidated, so the grid is fetched again
         public double originX, originZ;   // the asker's scene origin on the map; only handed back
         public WindMapPaint paint;
+        public WindWorldState given;      // draw this moment instead of working one out (not written to; keep it still meanwhile)
 
         public bool SameGrid(in Request o) => model == o.model && layer == o.layer && x0 == o.x0 && z0 == o.z0 && cell == o.cell && nx == o.nx && nz == o.nz && terrainRevision == o.terrainRevision;
     }
@@ -82,7 +83,7 @@ public sealed class WindWorker : IDisposable
 
     void Loop()
     {
-        WindGrid grid = null; WindMoisture moisture = null; Request last = default;
+        WindGrid grid = null; WindMoisture moisture = null; WindLevels levels = null; Request last = default;
         while (true)
         {
             Request q; Result r;
@@ -100,13 +101,18 @@ public sealed class WindWorker : IDisposable
                 var sw = Stopwatch.StartNew();
                 if (grid == null || !q.SameGrid(last)) grid = new WindGrid(q.model, q.layer, q.x0, q.z0, q.cell, q.nx, q.nz);
                 if (moisture == null || last.model != q.model) moisture = new WindMoisture(q.model);
+                if (levels == null || last.model != q.model) levels = new WindLevels(q.model);
                 last = q;
                 r.gridMs = (float)sw.Elapsed.TotalMilliseconds; sw.Restart();
                 if (r.state == null || r.state.w != q.model.world.w || r.state.h != q.model.world.h) r.state = q.model.NewState();
                 if (r.samples == null || r.samples.Length != q.nx * q.nz) r.samples = new WindSample[q.nx * q.nz];
-                q.model.world.Evaluate(q.time, r.state, q.terms);
-                moisture.Advance(r.state);
-                grid.Compose(r.state, q.height, r.samples, q.terms);
+                if (q.given == null)
+                {
+                    q.model.world.Evaluate(q.time, r.state, q.terms);
+                    moisture.Advance(r.state);
+                    levels.Advance(r.state, q.x0 + 0.5 * q.nx * q.cell, q.z0 + 0.5 * q.nz * q.cell, q.layer, q.terms);
+                }
+                grid.Compose(q.given ?? r.state, q.height, r.samples, q.terms);
                 r.windMs = (float)sw.Elapsed.TotalMilliseconds;
                 r.longTerm = null;
                 if (q.longTerm && q.layer == WindLayer.Local)
@@ -127,7 +133,7 @@ public sealed class WindWorker : IDisposable
                 }
                 lock (gate) { if (done != null && pool.Count < 4) pool.Push(done); done = r; }
             }
-            catch (Exception e) { grid = null; moisture = null; last = default; lock (gate) error = e; }
+            catch (Exception e) { grid = null; moisture = null; levels = null; last = default; lock (gate) error = e; }
         }
     }
 }

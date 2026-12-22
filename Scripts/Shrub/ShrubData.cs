@@ -34,6 +34,11 @@ public sealed class ShrubData
     public ShrubBarkGeometry[] BarkLodGeometry;
     public Mesh[] BarkLods;
 
+    // Bark tube strands (shrub GPU system plan, Task 6; ShrubTubeCpu mirrors the tube vertex shader): every axis chain cut
+    // into runs of <= ShrubTubeCpu.MaxStrandSegments consecutive segments, axis by axis in segment order. Filled by every
+    // build (after the LOD0 sweep, so the seam sides are recorded); ShrubSystem draws them when barkMode is Tubes.
+    public ShrubTube[] Tubes;
+
     public Bounds Bounds;           // bark + volumes
     public float Height;            // top of the bark or of a volume, metres
     public float Width;             // largest horizontal extent, metres
@@ -245,16 +250,19 @@ public struct ShrubInstance
     public const uint FlagAlive = 1u;
 }
 
-// One bark tube strand (Task 6 fills these; ShrubSystemCpu.Pack carries them, empty until then). 32 bytes.
+// One bark tube strand (shrub GPU system plan, Task 6). 32 bytes. A strand is <= 4 consecutive segments of one axis
+// (segment ids are not contiguous: Segments are sorted by chainDepth), drawn as one instance of a fixed per-bin ring
+// template (Shrub.shader _SHRUB_TUBE; CPU mirror ShrubTubeCpu). Ids are variant-local.
 //
 //   HLSL mirror:
 //   struct ShrubTube {
-//       uint segs01, segs23;   // 16-bit segment ids along one axis (0xFFFF unused)
-//       uint nextPrev;         // 16-bit next segment (end tangent) | 16-bit previous (start tangent), 0xFFFF none
-//       uint sinkParentR;      // f16 sink | f16 parent radius at the sprout
-//       uint flags;            // level 3 bits, root, straight, collar, count 3 bits, firstOfAxis, endsAxis
-//       float maxRadius;
-//       uint axisStart;
+//       uint segs01, segs23;   // 16-bit segment ids along one axis (low half first; 0xFFFF unused)
+//       uint nextPrev;         // 16-bit next segment after the strand (end tangent) | 16-bit previous (start tangent << 16), 0xFFFF none
+//       uint sinkParentR;      // f16 sink of the axis start ring | f16 parent radius at the sprout << 16 (0 for a root)
+//       uint flags;            // bits 0-2 level (min 7), 3 root, 4 straight, 5 collar, 6-8 count (1..4), 9 firstOfAxis, 10 endsAxis
+//       float maxRadius;       // reach of the bark around the strand's moved centreline end points (m, object space):
+//                              // radius x (1 + collar / flare) x (1 + lumps) x (1 + ovality) + the Hermite bulge + the sink
+//       uint axisStart;        // the axis's first segment (own radius, arc length at the pivot)
 //       uint pad;
 //   };
 [Serializable, StructLayout(LayoutKind.Sequential)]
@@ -269,6 +277,27 @@ public struct ShrubTube
     public uint pad;
 
     public const int Stride = 32;
+    public const uint None = 0xFFFFu;
+    public const uint FlagRoot = 1u << 3, FlagStraight = 1u << 4, FlagCollar = 1u << 5, FlagFirst = 1u << 9, FlagEnds = 1u << 10;
+
+    public int Level => (int)(flags & 7u);
+    public int Count => (int)((flags >> 6) & 7u);
+    public bool Root => (flags & FlagRoot) != 0u;
+    public bool Straight => (flags & FlagStraight) != 0u;
+    public bool Collar => (flags & FlagCollar) != 0u;
+    public bool FirstOfAxis => (flags & FlagFirst) != 0u;
+    public bool EndsAxis => (flags & FlagEnds) != 0u;
+    // k-th segment (0..3), or -1 past Count
+    public int Segment(int k)
+    {
+        uint w = k < 2 ? segs01 : segs23;
+        uint id = (k & 1) == 0 ? w & 0xFFFFu : w >> 16;
+        return k < Count && id != None ? (int)id : -1;
+    }
+    public int Next => (nextPrev & 0xFFFFu) == None ? -1 : (int)(nextPrev & 0xFFFFu);
+    public int Prev => (nextPrev >> 16) == None ? -1 : (int)(nextPrev >> 16);
+    public float Sink => ShrubPack.HalfToFloat((ushort)(sinkParentR & 0xFFFFu));
+    public float ParentRadius => ShrubPack.HalfToFloat((ushort)(sinkParentR >> 16));
 }
 
 // Bit packing shared by the build and its tests. Managed only (no Unity

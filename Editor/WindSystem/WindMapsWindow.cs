@@ -28,13 +28,13 @@ public class WindMapsWindow : EditorWindow
     double rebuildAt = double.MaxValue, lastTick, lastPost;
     WindWorker worker;
     WindWorker.Result shown;
+    WindWorldState gameState;
     bool stale = true, waiting;
     string status = "";
     Texture2D tex;
     Color32[] pixels;
     int scale = 4;
-    readonly Vector3[] parts = new Vector3[kStreaks];   // xy pixels, z life left
-    System.Random rng = new System.Random(3);
+    readonly WindStreaks drift = new WindStreaks(kStreaks);
     Vector2 scroll;
     Rect mapRect;
     Vector2? hover;
@@ -141,7 +141,16 @@ public class WindMapsWindow : EditorWindow
             q.longTerm = layer == WindLayer.Local && (view == WindMapView.StrongWind || view == WindMapView.TreeSuitability);
         }
         var live = Live;
-        if (live != null) q.terrainRevision = live.TerrainRevision;
+        if (live != null)
+        {
+            q.terrainRevision = live.TerrainRevision;
+            if (live.Latest != null && live.contributions == terms)   // the very wind the game has, gusts and all
+            {
+                if (gameState == null || gameState.w != live.Latest.state.w || gameState.h != live.Latest.state.h) gameState = live.Latest.req.model.NewState();
+                gameState.CopyFrom(live.Latest.state);
+                q.given = gameState;
+            }
+        }
         q.paint = new WindMapPaint
         {
             scale = layer == WindLayer.World ? 4 : 6, view = view, arrowSpacing = arrows ? 26 : 0, arrowFull = layer == WindLayer.World ? 18f : 12f,
@@ -160,10 +169,7 @@ public class WindMapsWindow : EditorWindow
         if (tex != null) DestroyImmediate(tex);
         tex = new Texture2D(w, h, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
         pixels = new Color32[w * h];
-        for (int i = 0; i < kStreaks; i++) Spawn(i, w, h);
     }
-
-    void Spawn(int i, int w, int h) => parts[i] = new Vector3((float)rng.NextDouble() * w, (float)rng.NextDouble() * h, 0.5f + 2.5f * (float)rng.NextDouble());
 
     // Streaks drift with the wind shown: faster wind, longer streak.
     void DrawOverlay(float dt)
@@ -172,17 +178,7 @@ public class WindMapsWindow : EditorWindow
         Array.Copy(shown.pixels, pixels, pixels.Length);
         if (streaks)
         {
-            int w = tex.width, h = tex.height;
-            float px = layer == WindLayer.World ? 2.2f : 5f;   // pixels per second per m/s
-            for (int i = 0; i < kStreaks; i++)
-            {
-                var p = parts[i];
-                Vector2 v = WindMapPainter.WindAt(shown, scale, p.x, p.y) * px;
-                p.x += v.x * dt; p.y += v.y * dt; p.z -= dt;
-                if (p.z <= 0f || p.x < 0f || p.y < 0f || p.x >= w || p.y >= h) { Spawn(i, w, h); continue; }
-                parts[i] = p;
-                WindMapPainter.Line(pixels, w, h, new Vector2(p.x, p.y) - v * 0.22f, p, Color.white, 0.55f * Mathf.Clamp01(p.z * 2f));
-            }
+            drift.Draw(shown, scale, dt, layer == WindLayer.World ? 2.2f : 5f, pixels, Color.white);
         }
         tex.SetPixelData(pixels, 0);
         tex.Apply(false);

@@ -358,14 +358,17 @@ public class WindField : MonoBehaviour
         if (_hasDir && dir != _dir) RebaseGust(new Vector2(tp.x, tp.z), _dir, dir, ref _gustScroll, ref _gustAcross);
         _dir = dir; _gvec = gvec; _hasDir = true;
         Vector3 scroll = s.pressureScroll;
+        float drift = layered != null ? DriftCap(speed, s.globalSpeed) : 1f;
         for (int l = 0; l < 3; l++)
         {
-            _advX[l] += gvec.x * (double)scroll[l] * dt;
-            _advZ[l] += gvec.y * (double)scroll[l] * dt;
+            // the large layer goes with the wind; what the others run ahead of it by stops growing past globalSpeed (else strong wind buzzes)
+            double rate = 1.0 + (scroll[l] - 1.0) * drift;
+            _advX[l] += gvec.x * rate * dt;
+            _advZ[l] += gvec.y * rate * dt;
         }
         _gustScroll += speed * (double)dt;
         // fine noise: fineNoiseSpeed x the global wind, in cells, wrapped by the noise's period (seamless: the hash repeats)
-        double fineStep = s.fineNoiseSpeed * (double)dt / s.fineNoiseScale;
+        double fineStep = s.fineNoiseSpeed * drift * (double)dt / s.fineNoiseScale;
         _fineX = WrapFine(_fineX + gvec.x * fineStep);
         _fineZ = WrapFine(_fineZ + gvec.y * fineStep);
         _finePrev = _hasPrev ? _fine : Vector4.zero;
@@ -414,7 +417,7 @@ public class WindField : MonoBehaviour
         _cs.SetVector(kGlobal, new Vector4(gvec.x, gvec.y, _noiseSpeed, strengthScale));
         var inv = new Vector3(1f / s.pressureScaleLarge, 1f / s.pressureScaleMid, 1f / s.pressureScaleSmall);
         _cs.SetVector(kPressure, new Vector4(s.pressureGain, s.coriolis, s.pressureSoftness, s.pressureWarp));
-        _cs.SetVector(kPressureInv, new Vector4(inv.x, inv.y, inv.z, 0f));
+        _cs.SetVector(kPressureInv, new Vector4(inv.x, inv.y, inv.z, layered != null ? s.frontStrength : 0f));
         _cs.SetVector(kPressureW, new Vector4(s.pressureWeights.x, s.pressureWeights.y, s.pressureWeights.z, 0f));
         _cs.SetInts(kOctaves, PressureOctaves(s.pressureScaleLarge, texel), PressureOctaves(s.pressureScaleMid, texel),
             PressureOctaves(s.pressureScaleSmall, texel), 0);
@@ -430,7 +433,7 @@ public class WindField : MonoBehaviour
         GustParams gp = GustParamsFor(s, dir, _gustScroll, _gustAcross, _time);
         _cs.SetVector(kGust, new Vector4(gp.dir.x, gp.dir.y, gp.invAlong, gp.invAcross));
         _cs.SetVector(kGust2, new Vector4(gp.scroll, gp.time, gp.offset, s.gustStrength));
-        _cs.SetVector(kGust3, new Vector4(gp.tap, gp.halfBand, gp.across, 0f));
+        _cs.SetVector(kGust3, new Vector4(gp.tap, gp.halfBand, gp.across, s.gustScale / s.frontScale));
         int substeps = Mathf.Clamp(Mathf.CeilToInt(dt * 120f), 1, 12);   // <= 1/120 s per spring step
         SpringCoefficients(s.responseHz, s.responseDamping, out float springK, out float springC);
         _cs.SetVector(kSpring, new Vector4(springK, springC, s.maxDisplacement, substeps));
@@ -609,6 +612,9 @@ public class WindField : MonoBehaviour
         scroll += (px * d1.x + py * d1.y) - (px * d0.x + py * d0.y);
         across -= (py * d1.x - px * d1.y) - (py * d0.x - px * d0.y);
     }
+
+    // Keeps speed x this at most 'tuned' m/s.
+    public static float DriftCap(float speed, float tuned) => Mathf.Min(1f, tuned / Mathf.Max(speed, 0.01f));
 
     public const float MinNoiseSpeed = 1f;   // m/s
 

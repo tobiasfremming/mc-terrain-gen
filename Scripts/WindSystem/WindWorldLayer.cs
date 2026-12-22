@@ -10,6 +10,15 @@ public sealed class WindWorldState
     public readonly float[] storm;       // 0..1
     public float[] moisture;             // 0..1, from WindMoisture (null: the settled climate)
     public double time;
+    public readonly WindEddyField region = new WindEddyField(), local = new WindEddyField();   // the live levels (WindLevels)
+
+    public void CopyFrom(WindWorldState o)
+    {
+        Array.Copy(o.wind, wind, wind.Length); Array.Copy(o.pressure, pressure, pressure.Length); Array.Copy(o.storm, storm, storm.Length);
+        if (o.moisture == null) moisture = null;
+        else { if (moisture == null) moisture = new float[o.moisture.Length]; Array.Copy(o.moisture, moisture, moisture.Length); }
+        time = o.time; region.CopyFrom(o.region); local.CopyFrom(o.local);
+    }
 
     public WindWorldState(int w, int h)
     {

@@ -13,11 +13,23 @@ World wind -> region (32 km tiles) -> local (4 km tiles), each blown by the one 
 ground drag, height. `WindFlowSolver` solves each tile for a unit east and a unit north wind; any wind is a blend of the two, which is why the
 wind can change every tick without solving again. Tiles overlap by half and are blended, so there are no seams.
 
+## Live levels
+
+`WindEddies` / `WindLevels`: region and local each run a small simulation on a 128 x 128 grid round the viewer. A level is given the wind of the
+one above, bent by its own terrain, and keeps its **own pressure map**: highs and lows of its size that are born, drift with the wind and die
+(`eddySize`). Pressure gradient + Coriolis turn them into wind (`eddyStrength`), which carries itself and is kept from piling up as in GPU Gems
+38. The result is what the next level down is given, so a gust of the region reaches the grass. It lives in `WindWorldState`, so maps, grass and
+`Sample()` see the same gusts. Runs on the worker, on the world clock (WindLab: x8). `WindTerms.Eddies` switches it; trees never read it. The
+Pressure view of the Region and Local maps shows the level's own highs and lows.
+
 ## Using it
 
 - `WindSystem.Active.Sample(scenePos, heightAboveGround, out WindSample s)`: wind, updraft, storm, pressure, moisture, turbulence, any height
   (clouds, gliders). Main thread, never blocks.
-- `WindSystem.Active.BaseAt(x, z)`: what the grass gets, 2 m up.
+- `WindSystem.Active.BaseAt(x, z)`: what the grass gets, 2 m up. Squeezed toward `grassSpeed` (4 m/s, what the grass look is tuned for) by
+  `grassResponse`: unsqueezed, 1-2 m/s only jitters the grass and 8+ pins it flat. `Sample()` and the maps are the real wind.
+- Gust fronts (`WindSettings.frontScale`, `frontStrength`; `WindFront` in WindField.compute): ~140 m swells and lulls that carry the
+  gusts, only with a WindSystem. Fine noise stops speeding up past `globalSpeed` (`WindField.DriftCap`).
 - `Model.LongTermWind(mx, mz)`: x strong, y mean wind over the years, 10 m up. Independent of today's weather and of who asks first. Any thread;
   blocks while its tile bakes. `Model.Suitability(...)` turns it into 0..1.
 - Plants: `PlantSpecies.maxWind` (0 = off, the default) and `windSoftness`; read by `PlantScatter` on flat worlds with a WindSystem.

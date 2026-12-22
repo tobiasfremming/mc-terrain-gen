@@ -18,7 +18,7 @@ public class WindSystem : MonoBehaviour
     [Min(0f)] public float timeScale = 1f;
     [Tooltip("Hour of the day at Play.")]
     [Range(0f, 24f)] public float startHour = 11f;
-    public WindTerms terms = WindTerms.All;
+    public WindTerms contributions = WindTerms.All;   // not "terms": scenes saved before Eddies existed would switch them off
 
     public static WindSystem Active { get; private set; }
 
@@ -182,7 +182,7 @@ public class WindSystem : MonoBehaviour
         for (int i = 0; i < _pixels.Length; i++)
         {
             var s = _next.samples[i];
-            _pixels[i] = new Vector4(s.velocity.x, s.velocity.z, s.velocity.y, s.turbulence);
+            _pixels[i] = ForGrass(s);
         }
         Upload(_nextTex);
         if (_prev != null) return;
@@ -191,6 +191,12 @@ public class WindSystem : MonoBehaviour
     }
 
     Vector4 Before => new Vector4(before.x, before.y, 0f, 0.5f);   // turbulence 0.5: WindField's noise as without a WindSystem
+
+    Vector4 ForGrass(in WindSample s)
+    {
+        float k = WindTimeline.GrassFactor(Mathf.Sqrt(s.velocity.x * s.velocity.x + s.velocity.z * s.velocity.z), settings.grassSpeed, settings.grassResponse);
+        return new Vector4(s.velocity.x * k, s.velocity.z * k, s.velocity.y, s.turbulence);
+    }
 
     void Upload(int k)
     {
@@ -210,13 +216,13 @@ public class WindSystem : MonoBehaviour
         _worker.Post(new WindWorker.Request
         {
             model = Model, layer = WindLayer.Local, x0 = _cx - half, z0 = _cz - half, cell = cell, nx = GridSize, nz = GridSize,
-            time = _time.PostTime(timeScale, tick), height = kHeight, terms = terms, terrainRevision = TerrainRevision, originX = OriginX, originZ = OriginZ,
+            time = _time.PostTime(timeScale, tick), height = kHeight, terms = contributions, terrainRevision = TerrainRevision, originX = OriginX, originZ = OriginZ,
         });
     }
 
     // ---- asking -------------------------------------------------------------------------------------------------------
 
-    // xy horizontal wind (m/s, world x / z), z up, w turbulence, 2 m above the ground: what the grass gets. Clamped to the grid.
+    // xy horizontal wind (m/s, world x / z), z up, w turbulence, 2 m above the ground: what the grass gets (squeezed: grassResponse; Sample() is the real wind). Clamped to the grid.
     public Vector4 BaseAt(float x, float z)
     {
         if (_next == null) return Vector4.zero;
@@ -229,7 +235,7 @@ public class WindSystem : MonoBehaviour
         float fx = Mathf.Clamp((float)((r.req.originX + x - r.req.x0) / r.req.cell) - 0.5f, 0f, r.req.nx - 1.001f);
         float fz = Mathf.Clamp((float)((r.req.originZ + z - r.req.z0) / r.req.cell) - 0.5f, 0f, r.req.nz - 1.001f);
         int i = (int)fx, j = (int)fz, c = j * r.req.nx + i; float tx = fx - i, tz = fz - j;
-        Vector4 T(int k) { var s = r.samples[k]; return new Vector4(s.velocity.x, s.velocity.z, s.velocity.y, s.turbulence); }
+        Vector4 T(int k) => ForGrass(r.samples[k]);
         return Vector4.LerpUnclamped(Vector4.LerpUnclamped(T(c), T(c + 1), tx), Vector4.LerpUnclamped(T(c + r.req.nx), T(c + r.req.nx + 1), tx), tz);
     }
 
@@ -239,7 +245,7 @@ public class WindSystem : MonoBehaviour
     {
         s = default;
         if (_next == null) return false;
-        s = _next.req.model.Sample(_next.state, _next.req.originX + scene.x, _next.req.originZ + scene.z, heightAboveGround, false, terms);
+        s = _next.req.model.Sample(_next.state, _next.req.originX + scene.x, _next.req.originZ + scene.z, heightAboveGround, false, contributions);
         return true;
     }
 

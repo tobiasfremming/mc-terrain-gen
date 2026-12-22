@@ -36,7 +36,7 @@ public static class WindMapPainter
     public static (float lo, float hi, string unit) Range(WindMapView v, WindLayer layer) => v switch
     {
         WindMapView.Speed => (0f, layer == WindLayer.World ? 20f : 15f, "m/s"),
-        WindMapView.Pressure => (0.1f, 0.9f, "low to high"),
+        WindMapView.Pressure => layer == WindLayer.World ? (0.1f, 0.9f, "low to high") : (-0.8f, 0.8f, "this level's own lows and highs"),
         WindMapView.Elevation => (0f, 3000f, "m"),
         WindMapView.Updraft => (-4f, 4f, "m/s"),
         WindMapView.StrongWind => (0f, 25f, "m/s"),
@@ -81,7 +81,8 @@ public static class WindMapPainter
             for (int i = 0; i < nx; i++)
             {
                 int c = j * nx + i;
-                float v = Value(view, r.samples[c], r.longTerm != null ? r.longTerm[c] : default, maxWind, softness);
+                float v = view == WindMapView.Pressure && r.req.layer != WindLayer.World ? r.samples[c].ownPressure
+                    : Value(view, r.samples[c], r.longTerm != null ? r.longTerm[c] : default, maxWind, softness);
                 Color o = sea && r.samples[c].roughness < -0.5f ? kSea : LegendColor(view, (v - lo) / (hi - lo));
                 float gx = r.samples[j * nx + Math.Min(i + 1, nx - 1)].ground - r.samples[j * nx + Math.Max(i - 1, 0)].ground;
                 float gz = r.samples[Math.Min(j + 1, nz - 1) * nx + i].ground - r.samples[Math.Max(j - 1, 0) * nx + i].ground;
@@ -141,7 +142,31 @@ public static class WindMapPainter
             int x = (int)(a.x + (b.x - a.x) * t), y = (int)(a.y + (b.y - a.y) * t);
             if (x < 0 || y < 0 || x >= w || y >= h) continue;
             Color32 o = dst[y * w + x];
-            dst[y * w + x] = new Color32((byte)(o.r + (c.r * 255f - o.r) * alpha), (byte)(o.g + (c.g * 255f - o.g) * alpha), (byte)(o.b + (c.b * 255f - o.b) * alpha), 255);
+            dst[y * w + x] = new Color32((byte)(o.r + (c.r * 255f - o.r) * alpha), (byte)(o.g + (c.g * 255f - o.g) * alpha), (byte)(o.b + (c.b * 255f - o.b) * alpha), (byte)(o.a + (255 - o.a) * alpha));
+        }
+    }
+}
+
+// Streaks that drift with a wind grid: what makes a map read as moving air. dst: the picture's size.
+public sealed class WindStreaks
+{
+    readonly Vector3[] parts;   // xy pixels, z life left
+    readonly System.Random rng = new System.Random(3);
+
+    public WindStreaks(int count) { parts = new Vector3[count]; }
+
+    // pixelsPerMs: pixels per second of a 1 m/s wind.
+    public void Draw(WindWorker.Result r, int scale, float dt, float pixelsPerMs, Color32[] dst, Color colour)
+    {
+        int w = r.req.nx * scale, h = r.req.nz * scale;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            var p = parts[i];
+            if (p.z <= 0f || p.x < 0f || p.y < 0f || p.x >= w || p.y >= h) p = new Vector3((float)rng.NextDouble() * w, (float)rng.NextDouble() * h, 0.5f + 2.5f * (float)rng.NextDouble());
+            Vector2 v = WindMapPainter.WindAt(r, scale, p.x, p.y) * pixelsPerMs;
+            p.x += v.x * dt; p.y += v.y * dt; p.z -= dt;
+            parts[i] = p;
+            WindMapPainter.Line(dst, w, h, new Vector2(p.x, p.y) - v * 0.22f, p, colour, 0.55f * Mathf.Clamp01(p.z * 2f));
         }
     }
 }

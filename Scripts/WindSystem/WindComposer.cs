@@ -7,6 +7,7 @@ public struct WindSample
     public Vector3 velocity;        // m/s, world x / up / z, at the height asked for
     public Vector2 world, region;   // the layers above, m/s
     public float pressure, storm, moisture;
+    public float ownPressure;       // the deepest live level's own highs and lows, about -1..1
     public float turbulence;        // 0..1
     public float shelter;           // 0..1 for the wind blowing now
     public float roughness;         // 0..1, -1 = sea
@@ -75,7 +76,7 @@ public static class WindComposer
 
     // region / local: blended tile cells; local may be empty (not baked, or the region map).
     public static WindSample Compose(Vector2 world, float storm, in WindEnv env, ReadOnlySpan<float> region, ReadOnlySpan<float> local,
-                                     float heightAboveGround, WindParams p, WindTerms terms)
+                                     float heightAboveGround, WindParams p, WindTerms terms, Vector2 regionEddy = default, Vector2 localEddy = default)
     {
         var o = new WindSample { world = world, storm = storm };
         bool hasLocal = local.Length > 0;
@@ -85,13 +86,14 @@ public static class WindComposer
 
         // --- terrain, layer by layer; "open" is the wind left by shelter, floored over both layers together
         float open = 1f;
-        Vector2 r = Layer(world, region, p, terms, ref open);
+        Vector2 r = Layer(world, region, p, terms, ref open) + regionEddy;   // the local terrain bends the region's live wind
         float openRegion = Mathf.Max(p.shelterFloor, open);
         o.region = r * openRegion;
         Vector2 near = r;
         if (hasLocal) near = Layer(r, local, p, terms, ref open);
         open = Mathf.Max(p.shelterFloor, open);
-        near = CapSpeedUp(near, world.magnitude, p.totalSpeedUp) * open;
+        near = CapSpeedUp(near, world.magnitude + regionEddy.magnitude, p.totalSpeedUp);
+        near = (near + localEddy) * open;
         o.shelter = 1f - open;
 
         // --- heat: sea breeze over the region, slope wind on the local ground; both drown in a strong wind

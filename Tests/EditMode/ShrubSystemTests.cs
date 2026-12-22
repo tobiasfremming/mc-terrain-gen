@@ -209,5 +209,34 @@ namespace TerrainGen.Tests
                 prev = r;
             }
         }
+
+        // Review minor (Task 5): an instance that leaves while still ramping in (age < 1) and comes back must continue from
+        // the wind level it had (smoothstep is not multiplicative: the new age is its inverse of that level).
+        [Test]
+        public void WindSlots_ReentryWhileRampingInIsContinuous()
+        {
+            var pos = new[] { new Vector3(0f, 0f, 0f) };
+            var alive = new[] { true };
+            var slotOf = new[] { -1 };
+            var inst = new[] { -1 };
+            var age = new float[1];
+            var leave = new[] { -1f };
+            void Assign(Vector3 e, float dt) => ShrubSystemCpu.AssignWindSlots(e, pos, alive, 20f, 1, slotOf, inst, age, leave, dt);
+
+            Assign(new Vector3(5f, 0f, 0f), 0f);       // slotted, age 0
+            Assert.That(slotOf[0], Is.EqualTo(0));
+            Assign(new Vector3(5f, 0f, 0f), 0.4f);     // age 0.4: still ramping in
+            Assign(new Vector3(25f, 0f, 0f), 0.1f);    // leaves (held)
+            Assign(new Vector3(25f, 0f, 0f), 0.3f);    // 0.3 s into the ramp-out
+            Assert.That(age[0], Is.LessThan(1f));
+            float before = ShrubSystemCpu.SlotRamp(age[0], leave[0]);
+            Assert.That(before, Is.GreaterThan(0f).And.LessThan(ShrubSystemCpu.WindRamp(0.4f)), "partly ramped out");
+            Assign(new Vector3(5f, 0f, 0f), 0f);       // back within windDistance - ReentryHysteresis
+            Assert.That(slotOf[0], Is.EqualTo(0), "keeps its slot");
+            Assert.That(leave[0], Is.EqualTo(-1f));
+            Assert.That(ShrubSystemCpu.SlotRamp(age[0], leave[0]), Is.EqualTo(before).Within(1e-4f), "no jump on re-entry at age < 1");
+            for (int k = 0; k <= 20; k++)
+                Assert.That(ShrubSystemCpu.WindRamp(ShrubSystemCpu.WindRampInverse(k / 20f)), Is.EqualTo(k / 20f).Within(1e-5f), "inverse " + k);
+        }
     }
 }

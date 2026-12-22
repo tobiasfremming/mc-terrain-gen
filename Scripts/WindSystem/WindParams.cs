@@ -16,7 +16,8 @@ public enum WindTerms
     Turbulence = 128,
     Season = 256,
     Weather = 512,
-    All = 1023,
+    Eddies = 1024,     // the live highs, lows and gusts of the region and local levels
+    All = 2047,
 }
 
 // Every tunable of the layered wind, plain data (the worker thread reads a clone). Asset: WindSystemSettings.
@@ -59,6 +60,12 @@ public class WindParams
     public float stormLifeRadii = 6f;
     [Tooltip("Typical storm wind at mid latitudes, m/s: only used for the long-term wind trees react to.")]
     public float climateStormWind = 8f;
+
+    [Header("Live levels (each level's own highs, lows and gusts, drifting with the wind)")]
+    [Tooltip("Metres across one high or low: region (32 km map), local (4 km map).")]
+    public Vector2 eddySize = new Vector2(3000f, 380f);
+    [Tooltip("How strongly a level's own pressure bends the wind it is given: region, local. 0 = the level only follows the one above.")]
+    public Vector2 eddyStrength = new Vector2(0.6f, 0.8f);
 
     [Header("Terrain response")]
     [Tooltip("Region cell, m (tiles are 128 cells).")]

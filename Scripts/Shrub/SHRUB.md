@@ -3,6 +3,9 @@
 A hazel-like multi-stem shrub grown with the project's L-system, drawn with its own shader and moved by the scene's
 Ghost-of-Tsushima wind field. Offline-verified only (tests UNRUN, nothing seen in the Editor). Plan and spec:
 `docs/superpowers/plans|specs/2026-12-22-procedural-shrub*.md`. Place it with `GrassLab` (J, K).
+Drawn two ways (GrassLab F3): six `ShrubRenderer`s (the original path, status quo and the F3 baseline) or one instanced
+`ShrubSystem` (shrub GPU system plan, `docs/superpowers/plans|specs/2026-12-22-shrub-gpu-system-and-occlusion*.md`) with
+the instanced mesh bark or procedural tube bark. The ShrubRenderer stays the default until the user's F4 sweep says otherwise.
 
 ## Pipeline
 
@@ -10,10 +13,14 @@ Ghost-of-Tsushima wind field. Offline-verified only (tests UNRUN, nothing seen i
    (11, 23, 37, 41, 59, 73), build knobs (`ShrubBuildSettings`), look knobs (bark/leaf colours, translucency, teeth).
 2. **Build** (`ShrubBuild.Build(species, seed)`, CPU, once per shrub): grammar -> skeleton -> branch table, leaf volumes,
    leaf records, bark mesh + two bark LOD meshes. Deterministic per seed.
-3. **Renderer** (`ShrubRenderer`, a MonoBehaviour): uploads the tables, steps the wind once per frame (LateUpdate,
+3. **Renderer** (`ShrubRenderer`, a MonoBehaviour; the F3 baseline, deleted with `ShrubWind.compute` once the user signs off the ShrubSystem): uploads the tables, steps the wind once per frame (LateUpdate,
    `ShrubWind.compute` CSStep), and per camera (`beginCameraRendering`) culls leaves (CSLeafCull) and draws:
    bark (one LOD, or two cross-fading), near and far leaf strips (indirect, no shadows) and one ShadowsOnly draw of the casters.
-4. **Shader** (`Shaders/Shrub.shader`): bark, and leaves with keyword `_SHRUB_LEAF`. Passes: Forward, ShadowCaster, DepthOnly,
+3b. **ShrubSystem** (a plain class, one per species; section below): the same build per variant, every instance through one
+   wind dispatch, one cull command buffer and one indirect draw per pass / bin.
+4. **Shader** (`Shaders/Shrub.shader`): bark, and leaves with keyword `_SHRUB_LEAF`; the ShrubSystem paths add
+   `_SHRUB_INSTANCED` (instance + slot frames from the part list) and `_SHRUB_TUBE` (procedural tubes; implies the instanced
+   data path). The `''` / `_SHRUB_LEAF` variants stay byte-identical (identity base 566ccde3, PlantGates README). Passes: Forward, ShadowCaster, DepthOnly,
    DepthNormals (SSAO needs it), MotionVectors. Both read the same frames the compute wrote, so bark and leaves move as one.
 
 ## Data layouts (std430; mirrors in `ShrubData.cs` and `Shaders/Compute/ShrubCommon.hlsl`)
@@ -58,6 +65,85 @@ Wind is sampled from WindCommon at each segment's middle and each volume centre;
   cross-faded with complementary dithers over `barkLodFade` (both cast). LOD2 drops the volume twigs.
 - A shrub no camera or sun can see skips the cull dispatch.
 
+## ShrubSystem (one manager for every shrub of a species)
+
+`Scripts/Shrub/ShrubSystem.cs` (+ `ShrubSystemCpu.cs` mirror, `ShrubTubeCpu.cs`), `Shaders/Compute/ShrubSystem.compute`,
+`Materials/ShrubBarkInstanced.mat` (`_SHRUB_INSTANCED`), `ShrubLeafInstanced.mat` (`_SHRUB_LEAF` + `_SHRUB_INSTANCED`),
+`ShrubTube.mat` (`_SHRUB_TUBE`). Owner creates it, calls `Tick(dt)` from LateUpdate and `Dispose()`; GrassLab does all three.
+
+**API.** `new ShrubSystem(species, compute, barkInstanced, leafInstanced, tube (may be null), settings)`;
+`int AddVariant(uint seed)` (ShrubBuild once; add every variant before the instances: a late one repacks and resets every
+wind slot); `int AddInstance(variant, pos, rot, scale)` (-1 when full; free list, sub-range SetData); `RemoveInstance(id)`;
+`SetWindDistance(m)`; toggles `drawEnabled, drawBark, drawLeaves, leafShadows, barkShadows, windStep, occlusionCulling,
+debugView, barkMode (Mesh | Tubes), statsCamera`; `Stats` (`ShrubSystemStats`, read back twice a second from the stats camera).
+
+**Buffers / records** (std430; C# `ShrubData.cs`, HLSL `ShrubCommon.hlsl`, CPU mirror `ShrubSystemCpu` / `ShrubTubeCpu`):
+| Buffer | Record | Lab size |
+|---|---|---|
+| `_Variants` | `ShrubVariant` 64 B: first / count of segments, depth entries, volumes, leaves, tubes + rest AABB centre / extents | 6 |
+| `_Segments`, `_DepthStart`, `_Volumes`, `_Leaves`, `_SegVolume` | the ShrubRenderer records concatenated per variant; ids stay variant-local (tube segment ids 16 bit, leaf segment id 20 bit: `Pack` rejects more) | 7,525 / 856 / 8,052 |
+| `_Tubes` | `ShrubTube` 32 B: up to 4 segment ids of one axis, next / previous segment, f16 sink + parent radius, flags (level, root, straight, collar, count, firstOfAxis, endsAxis), maxRadius, axisStart | 3,313 strands |
+| `_Instances` | `ShrubInstance` 48 B: posScale, rotation quat, variant, windSlot (0xFFFFFFFF = rest pose), world-keyed hash, flags (bit 0 alive) | 6 (capacity 1024) |
+| wind pool | per slot x the largest variant: `ShrubSegState` 48 B + frames 96 B per segment, volume state 96 B | `windPool` 16 slots |
+| `_ShrubPartList` | `uint2` (instance, local part) per list: leaves near / far / shadow, tube bins 0-2 + tube shadow, per-(variant, LOD) bark instance lists | capacities in settings |
+| counters | 43 words (Structured + CopySource): draws 0-6 x 5 args words (0-2 tube bins, 3 tube shadow, 4 leaf near, 5 leaf far, 6 leaf shadow), then [35] instances visible, [36] occluded, [37] frustum culled, [38] shadow-only, [39] leaves frustum, [40] leaves occluded, [41] tubes frustum, [42] tubes occluded; CopyBuffer into a 43-word IndirectArguments + CopyDestination args buffer | < 1 KB |
+| dispatch | 6 words: leaf cull (x, y = listed instances, 1), tube cull (x, y, 1); args the same size, DispatchIndirect at byte 0 / 12 | |
+| mesh lists | list = (variant x 3 + LOD) x 2 + shadowOnly, 5 args words each (`RenderMeshIndirect`, start command = list) | 36 |
+
+**Frame flow.**
+- `Tick` (LateUpdate, "Shrub.Wind"): `ShrubSystemCpu.AssignWindSlots(.., slotLeave)` picks wind slots for instances within
+  `windDistance` of the stats camera's eye (nearest first, kept while in range); a new slot resets to rest and ramps in over
+  1 s (`SlotRamp`); one leaving the range ramps out over `RampOutSeconds` 1 and is freed at `ReleaseSeconds` 2.5; coming back
+  within windDistance - `ReentryHysteresis` (2 m) keeps the slot and ramps back continuously. Then ONE CSStep dispatch, one
+  256-thread group per active slot (the chain-depth barriers stay inside a group). Unslotted instances draw the rest pose.
+- `beginCameraRendering` (Game cameras, Scene view / reflection only with toggle 6 on), one command buffer timed
+  "Shrub.Cull": CSShrubClear; CSInstanceCull (one thread per instance: rest AABB x transform grown by the wind reach
+  `0.35 H + 0.5`; frustum, Hi-Z box margin 0.05, shadow sweep without Hi-Z, distance -> listed instances + bark LOD lists
+  with the dithered cross-fade); CopyBuffer dispatch args; CSLeafCull and CSTubeCull via DispatchIndirect (x = part chunk
+  of 64, y = listed instance; per part frustum, Hi-Z box, shadow sweep, LOD bin); CSFinalize clamps every count to its
+  capacity; CopyBuffer the draw / mesh args (+ the stats copy for the stats camera). Draws: mesh bark `RenderMeshIndirect` per
+  (variant, LOD) list in use (a CPU estimate from instance distances picks which lists to submit), or the tube bins 0-2 +
+  tube shadow; leaves near / far / shadow `RenderPrimitivesIndexedIndirect`.
+- Part tests = "slot then blade" of the grass: the instance Hi-Z gates the part pass; per-part Hi-Z runs only for listed instances.
+
+**World-scale hooks (not built).** Instance add / remove (streaming adds per chunk); far instances carry no wind state; a
+reserved far list in CSInstanceCull for impostors; GPU-side wind-slot assignment (or priority stealing with ramp-out) when the
+pool is full or instance counts outgrow the CPU pass (a full pool leaves in-range instances at rest until a slot frees, >=
+`ReleaseSeconds` after one leaves); the per-camera CPU list estimate in DrawBark is O(instances).
+
+## Bark tubes (`barkMode = Tubes`, keyword `_SHRUB_TUBE`)
+
+- **Strands** (`ShrubBuild.BuildTubes`, after the LOD0 sweep): every axis chain cut into runs of <= 4 consecutive segments.
+- **Bins** (`ShrubTubeCpu`): bin 0 8 sides x 4 rings a segment (154 vertices a strand), bin 1 5 x 2 (55), bin 2 3 x 1 (21);
+  never more sides than the level allows (`MinBin`). Pick in pixels of the strand's thickest radius from its REST first pivot
+  (no sway flicker): drop under `tubeDropPixels` 0.5 (dithered x 0.6-1.4 per strand), bin 0 from `tubeBinPixels.x` 4, bin 1
+  from `.y` 1.5 (dither x 0.8-1.2). The shadow list uses `tubeShadowBin` (1) and the same drop.
+- **Topology.** One template index buffer per bin; `SV_VertexID` -> (template ring, side). The template is stored end first,
+  so the tip cap hangs off ring 0; rings unused by strands under 4 segments, and caps inside an axis, are NaN positions
+  (the rasteriser drops them, the VS still runs them).
+- **Shape.** Ring centre / tangent from the same Hermite as SweepAxis, radius from ShrubBuild's `RingRadius` (taper, collar,
+  root flare, lumps with the same hash, ovality), normal tilted by an analytic dr/ds (the mesh uses a central difference),
+  seam from the segment's recorded side; UVs as the mesh bark; every ring vertex moves by its own segment's frame at its t.
+- **Joints.** A strand's first ring is evaluated from the segment that ends there at exactly t = 1, so both strands compute it
+  from identical inputs (bit-equal: `Tube_JointsBitEqual`); forks keep the sunk start ring + collar flare (`StartRingAt`).
+- **Fallback.** No tube material, no tube lists (`tubeListCapacity` 0) or no tubes in the variants: `Tubes` draws the mesh bark.
+- **Cost model** (harness `tVerts`, not measured): nothing dropped 1.29x the LOD0 mesh's vertices, at 5 m 0.27x (because ~70 %
+  of the strands, the 1-2.5 mm twigs, are dropped), 15 m 0.11x, 30 m 0.07x; the tube VS is ~3.7x the instanced mesh VS in
+  DXBC instructions. Next step if tubes must win without the drop: a per-(variant, bin, ring) rest-ring cache.
+
+## Measurement (GrassLab HUD, F1)
+
+- **GPU ms**: `GrassLabPerf` reads `FrameTimingManager` (`GPU x.xx ms (FrameTimingManager)` or `GPU n/a`: Player > Frame
+  Timing Stats is off; turning it on is the user's call, else a Development build or the Profiler's GPU module), CPU main /
+  render thread, and GPU Recorder samplers `Grass.Cull`, `Shrub.Wind`, `Shrub.Cull` + URP pass totals. Measure with the
+  Scene view closed and the Game view maximised.
+- **Toggles**: 1 bark, 2 leaves, 3 leaf shadows, 4 bark shadows, 5 wind step, 6 extra cameras; H Hi-Z; F2 freeze cull
+  (`PlantCullFreeze`: culls keep the frozen eye, planes and pyramid, yellow frustum lines); F3 shrub path (renderers ->
+  system mesh bark -> system tubes); F4 sweep (each row 1 s settle + 2 s median, round robin x 3; rows: all on, 1-6 off,
+  H off, blade occlusion on / off, shrub path renderers / system mesh / system tubes; table on the HUD and in the log).
+- **Decision rule**: a path or part becomes default-on only if its row is <= the row it replaces at all four views (start,
+  among the shrubs, behind the O wall / a hill, ~40 m), noise band +-0.05 ms, three repeats.
+
 ## Knobs
 
 - `ShrubSpecies`: `build` (heightRange, radiusScale, ringSidesByLevel, lumpAmplitude, collar, rootFlare, volumeScale/Flatten/Ahead/Lift,
@@ -65,6 +151,12 @@ Wind is sampled from WindCommon at each segment's middle and each volume centre;
   `teethPerSide` 14, `yellowingFraction` 0.18, `damageFraction` 0.12.
 - `ShrubRenderer`: `windScale`, `trampleScale`, `trampleHeight`, thinning, `lodDistance`, `farShading`, `billboard`, `barkLodDistances`,
   `barkLodFade`, `occlusionCulling`, `shadows`, `targetCamera`, `debugView`.
+- `ShrubSystemSettings` (GrassLab `shrubSystemSettings`, read when the system is built): `windDistance` 40, `windPool` 16,
+  `windScale`, `trampleScale`, `trampleHeight`, leaf thinning / LOD / shading as ShrubRenderer, `barkLodDistances` (10, 24),
+  `barkLodFade` 2, `occlusionDepthMargin` 0.05, `shadows`, `layer`, capacities (`instanceCapacity` 1024, `leafListCapacity`
+  16384, `barkListCapacity` 256, `tubeListCapacity` 16384), tubes (`tubeShadowBin` 1, `tubeDropPixels` 0.5, `tubeBinPixels`
+  (4, 1.5)); `ShrubSystem.barkMode` Mesh (default) / Tubes.
+- `GrassLab.shrubPath`: Renderers (default) / SystemMesh / SystemTubes (F3).
 - Grammar: `Config/Shrub/HazelShrubGrammar.asset` (stem count, kinks, arch, laterals, volume markers).
 
 ## Debug view
@@ -80,7 +172,15 @@ heat. GrassLab: **K** cycles it.
 - Cameras share the buffers and rely on URP rendering cameras one after another.
 - The shadow list comes from the drawing camera's own frustum swept along the sun (every camera culls for itself), so a shadow from far outside that view can be missing.
 - The water reflection camera culls and draws the shrubs too (extra cull + draw per reflection render).
-- Lab stats are read back from whichever camera culled last (the Scene view, if open), so they may not match the Game view.
+- Lab stats come from the Game camera only (`statsCamera`); with `statsCamera` empty, from whichever camera culled last.
 - Wind above about 30 m/s reads as a storm (volume twig tips reach about 100 degrees).
-- Bark up to about 37k triangles per shrub at LOD0; leaves 1400 at most. GPU cost not measured.
+- Bark up to about 37k triangles per shrub at LOD0; leaves 1400 at most. GPU cost: read it with the GrassLab HUD and F4 sweep (no numbers recorded yet).
 - No scatter, no impostor: this is the lab shrub, six at fixed seeds.
+- ShrubSystem: one species per system (the species' bark / leaf look constants are per system); instances do not move (add /
+  remove only); the wind eye is one camera (statsCamera, else Camera.main); stats are the stats camera's; tube shadows are
+  per camera (its own swept frustum), like the leaves.
+- The F3 baseline (`ShrubRenderer`, `ShrubWind.compute`, the `''` / `_SHRUB_LEAF` byte-identity gate) is deleted after the
+  user signs off the ShrubSystem paths.
+- Nothing of the ShrubSystem has run on a GPU yet (tests UNRUN): RenderMeshIndirect with a start command, the static instance
+  context in the shader, DispatchIndirect with y = listed instances, NaN-culled template rings, the `_SHRUB_TUBE` ->
+  `_SHRUB_INSTANCED` define, the f16 sink, MotionVectors' previous frames.

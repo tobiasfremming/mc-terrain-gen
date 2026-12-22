@@ -28,6 +28,14 @@
 // buffers), frames and volume state come from the instance's wind slot (slot x stride + id), or the rest pose without
 // one; the instance's transform (position, rotation, scale; prev = now) replaces the object matrices. All of it sits
 // inside #if defined(_SHRUB_INSTANCED): the '' and _SHRUB_LEAF variants compile to the same DXBC as before.
+//
+// _SHRUB_TUBE (shrub GPU system plan, Task 6; Materials/ShrubTube.mat; implies the _SHRUB_INSTANCED data path): the bark
+// as instanced procedural tubes, Graphics.RenderPrimitivesIndexedIndirect per LOD bin with a fixed ring template (template
+// index buffer per bin, ShrubTubeCpu.TemplateIndices). An entry is (instance, local tube) of a ShrubTube strand (<= 4
+// segments of one axis); SV_VertexID -> (template ring, side) per _ShrubTubeBin; the ring is rebuilt from the segment
+// table as SweepAxis builds it (Hermite centre, recorded seam side, RingRadius with the same lumps), every ring vertex moved
+// by its own segment's frame at its t, the joint ring from the segment that ends there (bit-equal across strands). CPU
+// mirror ShrubTubeCpu. The bark fragment shading is the mesh bark's (the same !_SHRUB_LEAF code).
 Shader "MarchingCubes/Shrub"
 {
     Properties
@@ -67,6 +75,9 @@ Shader "MarchingCubes/Shrub"
         Cull [_Cull]
 
         HLSLINCLUDE
+        #if defined(_SHRUB_TUBE) && !defined(_SHRUB_INSTANCED)
+        #define _SHRUB_INSTANCED   // the tubes read the ShrubSystem buffers like the instanced mesh bark
+        #endif
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Compute/WindCommon.hlsl"
         #include "Compute/ShrubCommon.hlsl"
@@ -147,6 +158,14 @@ Shader "MarchingCubes/Shrub"
             return vs;
         }
     #endif
+    #if defined(_SHRUB_TUBE)
+        StructuredBuffer<ShrubTube> _ShrubTubes;   // ShrubSystemCpu.Packed.tubes (variant-local ids, + the variant's firstTube)
+        uint _ShrubTubeBin;                        // this draw's template: 0 (8 sides, 4 rings a segment), 1 (5, 2), 2 (3, 1)
+        float4 _ShrubTubeBark0;                    // the species' build: lumpAmplitude, lumpLength, ovality, collar
+        float4 _ShrubTubeBark1;                    // collarLength, rootFlare, minRadius, 0
+        static const uint kTubeSides[3] = { 8u, 5u, 3u };   // = ShrubTubeCpu.BinSides
+        static const uint kTubeRings[3] = { 4u, 2u, 1u };   // = ShrubTubeCpu.BinRingsPerSegment
+    #endif
 
         #define SHRUB_LEAF_STREAM 0.55   // rad at full lean: downwind leaves turn their tips with the wind
         #define SHRUB_LEAF_PRESS 0.45    // rad at full lean: upwind leaves turn to face it (pressed flat)
@@ -159,6 +178,9 @@ Shader "MarchingCubes/Shrub"
         struct ShrubVIn
         {
         #if defined(_SHRUB_LEAF)
+            uint vid : SV_VertexID;
+            uint iid : SV_InstanceID;
+        #elif defined(_SHRUB_TUBE)
             uint vid : SV_VertexID;
             uint iid : SV_InstanceID;
         #else
@@ -223,7 +245,133 @@ Shader "MarchingCubes/Shrub"
         }
     #endif
 
-    #if !defined(_SHRUB_LEAF)
+    #if defined(_SHRUB_TUBE)
+        // One vertex of a tube strand (= ShrubTubeCpu.RingPoint; template ring j = forward ring count x R - j, the cap
+        // after the last template ring). Unused template rings (a strand of fewer than 4 segments) and the cap of a strand
+        // that does not end its axis are NaN: the rasteriser drops every triangle that touches one.
+        ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
+        {
+            uint2 entry = _ShrubPartList[_ShrubListOffset + v.iid];
+            ShrubBindInstance(entry.x);
+            ShrubTube tb = _ShrubTubes[(uint)s_ShrubVar.firstTube + entry.y];
+            uint bin = min(_ShrubTubeBin, 2u);
+            uint S = kTubeSides[bin], R = kTubeRings[bin], W = S + 1u;
+            uint count = (tb.flags >> 6) & 7u;
+            uint last = count * R;
+            bool cap = v.vid >= (1u + 4u * R) * W;
+            uint j = cap ? 0u : v.vid / W;
+            uint side = cap ? 0u : v.vid - j * W;
+            ShrubV o;
+            o.normalWS = float3(0.0, 1.0, 0.0);
+            o.tangentWS = float4(1.0, 0.0, 0.0, 1.0);
+            o.uv = 0.0;
+            o.volN = 0.0;
+            o.ao = 1.0;
+            o.hash = 0u;
+            o.debug = 0.0;
+            o.level = 0.0;
+            o.lodFade = 0.0;
+            o.posWS = asfloat(0x7FC00000u).xxx;   // NaN: culled (unused template ring, or a cap inside the axis)
+            [branch] if (j <= last && (!cap || (tb.flags & SHRUB_TUBE_ENDS) != 0u))
+            {
+
+                // which segment and t (ShrubTubeCpu.RingSpec)
+                uint fs = (uint)s_ShrubVar.firstSegment;
+                uint i = last - j;
+                bool sunk = false;
+                uint seg;
+                float t;
+                uint prevId = tb.nextPrev >> 16, nextId = tb.nextPrev & 0xFFFFu;
+                uint pi = SHRUB_TUBE_NONE, ni = SHRUB_TUBE_NONE;
+                if (i == 0u)
+                {
+                    sunk = (tb.flags & SHRUB_TUBE_FIRST) != 0u;
+                    seg = sunk ? ShrubTubeSegment(tb, 0u) : prevId;
+                    t = sunk ? 0.0 : 1.0;
+                    if (!sunk) ni = ShrubTubeSegment(tb, 0u);   // the previous segment's end: t = 1 reads only its next
+                }
+                else
+                {
+                    uint k = (i - 1u) / R, q = i - 1u - k * R + 1u;
+                    seg = ShrubTubeSegment(tb, k);
+                    t = q == R ? 1.0 : (float)q / (float)R;   // exactly 1 at a segment end on every GPU (the joint's t >= 1 path)
+                    if (k == 0u && (tb.flags & SHRUB_TUBE_COLLAR) != 0u) t = t * t;
+                    pi = k > 0u ? ShrubTubeSegment(tb, k - 1u) : prevId;
+                    ni = k + 1u < count ? ShrubTubeSegment(tb, k + 1u) : nextId;
+                }
+                ShrubSegment g = _Segments[fs + seg];
+                float3 ax = g.axisRadius0.xyz;
+                float3 axPrev = pi != SHRUB_TUBE_NONE ? _Segments[fs + pi].axisRadius0.xyz : ax;
+                float3 axNext = ni != SHRUB_TUBE_NONE ? _Segments[fs + ni].axisRadius0.xyz : ax;
+
+                // the axis constants (ShrubTubeCpu.AxisOf)
+                ShrubSegment a0 = _Segments[fs + tb.axisStart];
+                bool root = (tb.flags & SHRUB_TUBE_ROOT) != 0u;
+                bool straight = (tb.flags & SHRUB_TUBE_STRAIGHT) != 0u;
+                float flare = root ? _ShrubTubeBark1.y : _ShrubTubeBark0.w;
+                float ownR = max(_ShrubTubeBark1.z, a0.sideRadius1.w);
+                float sink = f16tof32(tb.sinkParentR & 0xFFFFu), parentR = f16tof32(tb.sinkParentR >> 16);
+                float axisHash = g.wind.z;
+                float len = g.pivotLength.w;
+
+                // the rest ring (ShrubTubeCpu.RestRing)
+                precise float3 c;
+                precise float3 T;
+                precise float r;
+                float slope = 0.0;
+                float alongM;
+                if (sunk)
+                {
+                    T = ShrubTubeNorm(ax + ax, ax);
+                    c = g.pivotLength.xyz - T * sink;
+                    alongM = a0.wind.y - sink;
+                    float dummy;
+                    r = ShrubTubeRadius(g.axisRadius0.w, 0.0, -sink, flare, ownR, parentR, root, alongM, axisHash, _ShrubTubeBark0, _ShrubTubeBark1, dummy);
+                }
+                else
+                {
+                    ShrubTubeCentre(g, axPrev, axNext, straight, t, c, T);
+                    alongM = g.wind.y + t * len;
+                    precise float baseR = g.axisRadius0.w + (g.sideRadius1.w - g.axisRadius0.w) * t;
+                    float dBase = len > 1e-5 ? (g.sideRadius1.w - g.axisRadius0.w) / len : 0.0;
+                    r = ShrubTubeRadius(baseR, dBase, alongM - a0.wind.y, flare, ownR, parentR, root, alongM, axisHash, _ShrubTubeBark0, _ShrubTubeBark1, slope);
+                    if (!(len > 1e-5)) slope = 0.0;
+                }
+                precise float3 u = ShrubTubeSeam(g.sideRadius1.xyz, T);
+                precise float3 vv = cross(T, u);
+                uint kk = side >= S ? 0u : side;
+                precise float ang = (float)kk * (6.2831853 / (float)S);
+                precise float ca = cos(ang), sa = sin(ang);
+                precise float3 dir = u * ca + vv * sa;
+                float phase = alongM * 5.3 + axisHash * 6.2831853;
+                precise float ov = 1.0 + _ShrubTubeBark0.z * cos(2.0 * ang + phase);
+                float tipR = max(_ShrubTubeBark1.z, g.sideRadius1.w);
+                precise float3 pRest = cap ? c + T * (tipR * 1.3) : c + dir * (r * ov);
+                float sk = slope * ov - r * _ShrubTubeBark0.z * sin(2.0 * ang + phase) * 5.3;
+                float3 nRest = cap ? T : normalize(dir - T * sk);
+                float3 tRest = cap ? u : cross(T, dir);
+                float girth = cap ? 0.0 : 6.2831853 * r;
+
+                // moved by the segment's own frame at t
+                float4 q0, q1; float3 pivot;
+                ShrubFrame(seg, prev, q0, q1, pivot);
+                precise float4 q = ShrubFrameAt(q0, q1, t);
+                precise float3 p = pivot + ShrubQRotate(q, pRest - g.pivotLength.xyz);
+                precise float3 pw = ShrubToWorld(p, prev);
+                o.posWS = pw;
+                o.normalWS = ShrubToWorldDir(ShrubQRotate(q, nRest));
+                o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(q, tRest)), 1.0);
+                float level = (float)(tb.flags & 7u);
+                o.uv = float4(cap ? 0.0 : (float)side / (float)S * girth, cap ? g.wind.y + len + tipR * 1.3 : alongM, girth, level);
+                o.volN = 0.0;
+                o.ao = lerp(0.55, 1.0, smoothstep(-0.02, 0.7, p.y));
+                o.hash = 0u;
+                o.debug = ShrubQAngleOf(ShrubQMul(float4(-q0.xyz, q0.w), q1));
+                o.level = level;
+            }
+            return o;
+        }
+    #elif !defined(_SHRUB_LEAF)
         ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
         {
         #if defined(_SHRUB_INSTANCED)
@@ -505,7 +653,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex Vert
             #pragma fragment Frag
@@ -688,7 +836,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
@@ -761,7 +909,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
@@ -812,7 +960,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
@@ -891,7 +1039,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex MotionVert
             #pragma fragment MotionFrag

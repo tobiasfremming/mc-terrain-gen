@@ -58,6 +58,12 @@ public class WindSettings : ScriptableObject
     [Tooltip("How fast the gust pattern changes shape (noise units per second), on top of scrolling with the wind. 0.02: a gust lives ~50 s, longer than it takes to cross the 160 m field at 4 m/s.")]
     public float gustEvolve = 0.02f;
 
+    [Header("Gust fronts (only with a WindSystem in the scene): swells and lulls that carry the gusts")]
+    [Tooltip("m. Width of a front across the wind; its depth is this x gustStretch (70 m: ~17 s to pass at 4 m/s).")]
+    [Min(10f)] public float frontScale = 140f;
+    [Tooltip("Wind x (1 - this) in a lull .. (1 + this) in a front. The layered wind's turbulence takes it from 0.7 to 1.3 of this.")]
+    [Range(0f, 0.75f)] public float frontStrength = 0.5f;
+
     [Header("Vorticles (local events and particles; the gust layer carries the gusts)")]
     [Tooltip("Ambient straight-gust vorticles spawned upwind of the target, per second.")]
     [FormerlySerializedAs("gustSpawnPerSecond")]

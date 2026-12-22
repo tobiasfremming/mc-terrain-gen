@@ -47,8 +47,16 @@ public class ShrubSystemSettings
     public int leafListCapacity = 16384;
     [Tooltip("Instances per mesh-bark list (one per variant x LOD x camera / shadow-only).")]
     public int barkListCapacity = 256;
-    [Tooltip("Entries per tube list (Task 6; 0 = no tube lists).")]
-    public int tubeListCapacity = 0;
+    [Tooltip("Entries per tube list (bins 0-2 and the shadow list; 0 = no tube lists, barkMode Tubes then draws the mesh bark).")]
+    public int tubeListCapacity = 16384;
+
+    [Header("Bark tubes (barkMode Tubes)")]
+    [Tooltip("The ring template the tube shadow list is drawn with: 1 (5 sides, 2 rings a segment) or 2 (3 sides, 1 ring; cheaper, coarser shadow).")]
+    [Range(1, 2)] public int tubeShadowBin = 1;
+    [Tooltip("A strand whose thickest radius covers fewer pixels than this is not drawn (dithered per strand x 0.6 .. 1.4). Default = ShrubTubeCpu.DropPixels (the harness's tVerts use the default). Lower keeps more thin twigs.")]
+    public float tubeDropPixels = ShrubTubeCpu.DropPixels;
+    [Tooltip("Radius in pixels from which a strand takes bin 0 (8 sides, 4 rings a segment; x) and bin 1 (5 sides, 2 rings; y); below: bin 3 sides, 1 ring. Never more sides than the level allows (ShrubTubeCpu.MinBin). Defaults = ShrubTubeCpu.Bin0Pixels / Bin1Pixels.")]
+    public Vector2 tubeBinPixels = new Vector2(ShrubTubeCpu.Bin0Pixels, ShrubTubeCpu.Bin1Pixels);
 }
 
 // Last stats read back (twice a second) from the stats camera's cull.
@@ -94,7 +102,10 @@ public sealed class ShrubSystem : IDisposable
     const int SegStateStride = 48, SegFrameStride = 96, VolStateStride = 96;
 
     // ---- public toggles (GrassLab 1-6, F3; Task 7 wires them) ----
-    public BarkMode barkMode = BarkMode.Mesh;   // Tubes falls back to Mesh until Task 6
+    // Tubes (Task 6): the bark as instanced procedural tubes (_SHRUB_TUBE), culled and LOD-binned per strand. Off by default:
+    // the mesh bark stays the default until the user's F4 sweep says otherwise. Without a tube material, tube lists or
+    // tubes in the variants, Tubes draws the mesh bark.
+    public BarkMode barkMode = BarkMode.Mesh;
     public bool drawEnabled = true, drawBark = true, drawLeaves = true, leafShadows = true, barkShadows = true, windStep = true;
     public bool occlusionCulling = true;
     [Tooltip("0 off, 1 colour by branch level, 2 the wind response as heat.")]
@@ -118,7 +129,7 @@ public sealed class ShrubSystem : IDisposable
     readonly ComputeShader _cs;
     readonly Material _barkMat, _leafMat, _tubeMat;
     readonly ShrubSystemSettings _settings;
-    readonly int _kStep, _kClear, _kInstCull, _kLeafCull, _kFinalize;
+    readonly int _kStep, _kClear, _kInstCull, _kLeafCull, _kFinalize, _kTubeCull;
 
     // variants (CPU)
     readonly List<ShrubData> _variants = new List<ShrubData>();
@@ -145,13 +156,16 @@ public sealed class ShrubSystem : IDisposable
     bool _windFrozen, _freezeNext;
     // GPU
     GraphicsBuffer _variantBuf, _segments, _depthStart, _segVolume, _volumes, _leaves, _segState, _segFrames, _volState;
-    GraphicsBuffer _instanceBuf, _windSlots, _listed, _partList, _leafIndices;
+    GraphicsBuffer _instanceBuf, _windSlots, _listed, _partList, _leafIndices, _tubes;
+    readonly GraphicsBuffer[] _tubeIdx = new GraphicsBuffer[ShrubTubeCpu.Bins];   // template index buffer per bin
     GraphicsBuffer _counters, _args, _dispatch, _dispatchArgs, _meshCounters, _meshArgs, _meshInit;
     GraphicsBuffer _statsCounters, _statsMesh;
     CommandBuffer _windCmd, _cullCmd;
     int _offNear, _offFar, _offShadow, _offTube, _offBark;
     MaterialPropertyBlock _mpbNear, _mpbFar, _mpbShadow;
     MaterialPropertyBlock[] _mpbBark;
+    readonly MaterialPropertyBlock[] _mpbTube = new MaterialPropertyBlock[4];   // bins 0-2, shadow
+    readonly ShrubInstance[] _one = new ShrubInstance[1];   // UploadDirty's sub-range scratch
     bool[] _listUsed, _listUsedStats;   // this camera's draw estimate; the stats camera's copy (FillStats)
     readonly int[] _i4LeafIdx = new int[4], _i4TubeIdx = new int[4], _i4Offsets = new int[4], _i4TubeOff = new int[4], _i4Caps = new int[4], _i4Dispatch = new int[4];
     readonly Plane[] _planes = new Plane[6];
@@ -205,9 +219,13 @@ public sealed class ShrubSystem : IDisposable
         kLeafUnder = Shader.PropertyToID("_LeafUnder"), kLeafAutumn = Shader.PropertyToID("_LeafAutumn"),
         kTranslucency = Shader.PropertyToID("_Translucency"), kYellow = Shader.PropertyToID("_YellowFrac"),
         kDamage = Shader.PropertyToID("_DamageFrac"), kWidth = Shader.PropertyToID("_WidthRatio"),
-        kTeeth = Shader.PropertyToID("_Teeth");
+        kTeeth = Shader.PropertyToID("_Teeth"),
+        // tubes (Task 6)
+        kTubes = Shader.PropertyToID("_Tubes"), kTubeLod = Shader.PropertyToID("_ShrubTubeLod"),
+        kShTubes = Shader.PropertyToID("_ShrubTubes"), kShTubeBin = Shader.PropertyToID("_ShrubTubeBin"),
+        kShTubeBark0 = Shader.PropertyToID("_ShrubTubeBark0"), kShTubeBark1 = Shader.PropertyToID("_ShrubTubeBark1");
 
-    // tube may be null until Task 6.
+    // tube: Materials/ShrubTube.mat (_SHRUB_TUBE); may be null (barkMode Tubes then draws the mesh bark).
     public ShrubSystem(ShrubSpecies species, ComputeShader compute, Material barkInstanced, Material leafInstanced, Material tube,
                        ShrubSystemSettings settings)
     {
@@ -223,6 +241,8 @@ public sealed class ShrubSystem : IDisposable
             Debug.LogWarning("ShrubSystem: the bark material has no _SHRUB_INSTANCED (Materials/ShrubBarkInstanced.mat)");
         if (_leafMat != null && !(_leafMat.IsKeywordEnabled("_SHRUB_INSTANCED") && _leafMat.IsKeywordEnabled("_SHRUB_LEAF")))
             Debug.LogWarning("ShrubSystem: the leaf material needs _SHRUB_LEAF and _SHRUB_INSTANCED (Materials/ShrubLeafInstanced.mat)");
+        if (_tubeMat != null && !_tubeMat.IsKeywordEnabled("_SHRUB_TUBE"))
+            Debug.LogWarning("ShrubSystem: the tube material has no _SHRUB_TUBE (Materials/ShrubTube.mat)");
         if (_cs != null)
         {
             _kStep = _cs.FindKernel("CSStep");
@@ -230,6 +250,7 @@ public sealed class ShrubSystem : IDisposable
             _kInstCull = _cs.FindKernel("CSInstanceCull");
             _kLeafCull = _cs.FindKernel("CSLeafCull");
             _kFinalize = _cs.FindKernel("CSFinalize");
+            _kTubeCull = _cs.FindKernel("CSTubeCull");
         }
         int cap = Mathf.Clamp(_settings.instanceCapacity, 1, 65535);
         _slotOf = new int[cap];
@@ -355,6 +376,11 @@ public sealed class ShrubSystem : IDisposable
             _dispatchArgs.SetData(new uint[DispatchWords]);
             _leafIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, NearIndexCount + FarIndexCount, 2);
             _leafIndices.SetData(ShrubRenderer.LeafIndices());
+            for (int b = 0; b < ShrubTubeCpu.Bins; b++)
+            {
+                _tubeIdx[b] = new GraphicsBuffer(GraphicsBuffer.Target.Index, ShrubTubeCpu.IndexCount(b), 2);
+                _tubeIdx[b].SetData(ShrubTubeCpu.TemplateIndices(b));
+            }
             _mpbNear = new MaterialPropertyBlock(); _mpbFar = new MaterialPropertyBlock(); _mpbShadow = new MaterialPropertyBlock();
         }
         if (_variantsDirty) RebuildVariantBuffers();
@@ -368,7 +394,7 @@ public sealed class ShrubSystem : IDisposable
         _variantsDirty = false;
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
         R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves);
-        R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _partList);
+        R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _partList); R(ref _tubes);
         R(ref _meshCounters); R(ref _meshArgs); R(ref _meshInit); R(ref _statsMesh);
         _statsGen++; _statsPending = false;
 
@@ -396,6 +422,8 @@ public sealed class ShrubSystem : IDisposable
         if (p.volumes.Length > 0) _volumes.SetData(p.volumes);
         _leaves = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.leaves.Length), ShrubLeaf.Stride);
         if (p.leaves.Length > 0) _leaves.SetData(p.leaves);
+        _tubes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.tubes.Length), ShrubTube.Stride);
+        if (p.tubes.Length > 0) _tubes.SetData(p.tubes);
         // wind pools (zeroed: CSStep resets a slot when it is assigned; the compose's fresh test handles zero frames)
         _segState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool * p.segStride, SegStateStride);
         _segState.SetData(new Vector4[pool * p.segStride * 3]);
@@ -479,12 +507,11 @@ public sealed class ShrubSystem : IDisposable
     void UploadDirty()
     {
         if (_instanceBuf == null || _dirty.Count == 0) return;
-        var one = new ShrubInstance[1];
         foreach (int id in _dirty)
         {
             if (id < 0 || id >= _instances.Count) continue;
-            one[0] = _instances[id];
-            _instanceBuf.SetData(one, 0, id, 1);
+            _one[0] = _instances[id];
+            _instanceBuf.SetData(_one, 0, id, 1);
         }
         _dirty.Clear();
     }
@@ -523,6 +550,11 @@ public sealed class ShrubSystem : IDisposable
         for (int i = 0; i < n; i++)
         {
             int s = _slotOf[i];
+            // Unchanged, which includes an instance that took back its own just-released slot in the same call (it was
+            // freed ReleaseSeconds after leaving, then was the nearest unslotted in-range one). That one is NOT reset
+            // (review minor b): the slot's state is still its own (same variant and strides), its ramp is 0 on both sides
+            // of the hand-over (SlotRamp is 0 past RampOutSeconds, WindRamp(0) = 0), so it continues from its settled
+            // pose; a reset would snap the residual settle to rest.
             if (s == _slotOfBefore[i]) continue;
             var r = _instances[i];
             r.windSlot = s >= 0 ? (uint)s : ShrubInstance.RestPose;
@@ -682,6 +714,9 @@ public sealed class ShrubSystem : IDisposable
         bool leafCast = casts && leafShadows && drawLeaves;
         bool barkCast = casts && barkShadows && drawBark;
         bool leaves = drawLeaves && p.maxLeaves > 0;
+        bool tubes = drawBark && TubesActive;
+        bool tubeCast = tubes && barkCast;
+        int shadowBin = Mathf.Clamp(_settings.tubeShadowBin, 1, 2);
 
         cmd.SetComputeIntParam(cs, kInstanceCount, _instances.Count);
         cmd.SetComputeIntParam(cs, kSegStride, p.segStride);
@@ -689,17 +724,24 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeIntParam(cs, kMeshWords, _meshLists * DrawWords);
         // cached int[4]s (SetComputeIntParams' params array would allocate every call)
         cmd.SetComputeIntParams(cs, kLeafIndexCounts, Set4(_i4LeafIdx, NearIndexCount, FarIndexCount, NearIndexCount, 0));
-        cmd.SetComputeIntParams(cs, kTubeIndexCounts, Set4(_i4TubeIdx, 0, 0, 0, 0));
+        if (tubes)
+            cmd.SetComputeIntParams(cs, kTubeIndexCounts, Set4(_i4TubeIdx, ShrubTubeCpu.IndexCount(0), ShrubTubeCpu.IndexCount(1),
+                                                              ShrubTubeCpu.IndexCount(2), ShrubTubeCpu.IndexCount(shadowBin)));
+        else cmd.SetComputeIntParams(cs, kTubeIndexCounts, Set4(_i4TubeIdx, 0, 0, 0, 0));
         cmd.SetComputeIntParams(cs, kListOffsets, Set4(_i4Offsets, _offNear, _offFar, _offShadow, _offBark));
         cmd.SetComputeIntParams(cs, kTubeOffsets, Set4(_i4TubeOff, _offTube, _offTube + tubeCap, _offTube + 2 * tubeCap, _offTube + 3 * tubeCap));
         cmd.SetComputeIntParams(cs, kCaps, Set4(_i4Caps, leafCap, tubeCap, barkCap, _slotOf.Length));
-        cmd.SetComputeIntParams(cs, kDispatchInit, Set4(_i4Dispatch, leaves ? (p.maxLeaves + 63) / 64 : 0, 0, 0, 0));
+        cmd.SetComputeIntParams(cs, kDispatchInit, Set4(_i4Dispatch, leaves ? (p.maxLeaves + 63) / 64 : 0, tubes ? (p.maxTubes + 63) / 64 : 0, 0, 0));
         cmd.SetComputeVectorParam(cs, kBarkLod, BarkLodParams());
         cmd.SetComputeVectorParam(cs, kEye, eye);
         cmd.SetComputeVectorParam(cs, kThin, ThinParams());
         cmd.SetComputeVectorArrayParam(cs, kFrustum, _planeVec);
         cmd.SetComputeVectorParam(cs, kSun, new Vector4(sun.x, sun.y, sun.z, leafCast || barkCast ? 1f : 0f));
-        cmd.SetComputeVectorParam(cs, kShadow, new Vector4(shadowDist, leafCast ? 1f : 0f, 0f, 0f));
+        cmd.SetComputeVectorParam(cs, kShadow, new Vector4(shadowDist, leafCast ? 1f : 0f, tubeCast ? 1f : 0f, 0f));
+        // the tube bin pick in pixels (ShrubTubeCpu.PickBin); an orthographic camera is binned as a 60 deg one
+        float pixelAngle = ShrubTubeCpu.PixelAngle(cam != null && !cam.orthographic ? cam.fieldOfView : 60f, cam != null ? cam.pixelHeight : 1080);
+        cmd.SetComputeVectorParam(cs, kTubeLod, new Vector4(pixelAngle, Mathf.Max(0f, _settings.tubeDropPixels),
+                                                            _settings.tubeBinPixels.x, Mathf.Min(_settings.tubeBinPixels.y, _settings.tubeBinPixels.x)));
         cmd.SetComputeFloatParam(cs, kReach0, ShrubSystemCpu.WindReach(0f));
         cmd.SetComputeFloatParam(cs, kReachK, ShrubSystemCpu.WindReach(1f) - ShrubSystemCpu.WindReach(0f));
 
@@ -738,6 +780,21 @@ public sealed class ShrubSystem : IDisposable
             cmd.DispatchCompute(cs, _kLeafCull, _dispatchArgs, 0);
         }
 
+        // bark tube strands of the listed instances (dispatch words 3-5: x = tube groups, y = listed instances)
+        if (tubes)
+        {
+            BindHiZ(cmd, cam, _kTubeCull, hiZ);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kVariants, _variantBuf);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kInstances, _instanceBuf);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kSegments, _segments);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kTubes, _tubes);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kSegFramesRO, _segFrames);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kCounters, _counters);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kPartList, _partList);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kListed, _listed);
+            cmd.DispatchCompute(cs, _kTubeCull, _dispatchArgs, 3 * 4);   // byte offset of word 3
+        }
+
         cmd.SetComputeBufferParam(cs, _kFinalize, kCounters, _counters);
         cmd.SetComputeBufferParam(cs, _kFinalize, kMeshCounters, _meshCounters);
         cmd.DispatchCompute(cs, _kFinalize, (Mathf.Max(Draws, _meshLists) + 63) / 64, 1, 1);
@@ -773,8 +830,12 @@ public sealed class ShrubSystem : IDisposable
 
     static int[] Set4(int[] a, int x, int y, int z, int w) { a[0] = x; a[1] = y; a[2] = z; a[3] = w; return a; }
 
+    // Tubes are drawn this frame (else the mesh bark): the mode, a tube material, tubes in the variants, tube lists.
+    bool TubesActive => barkMode == BarkMode.Tubes && _tubeMat != null && _tubes != null && _packed.maxTubes > 0 && _settings.tubeListCapacity > 0;
+
     // Without RenderSettings.sun the brightest shadowed directional light, searched once a second (Light.GetLights
-    // allocates an array).
+    // allocates an array), also when there is none (review minor c: no search every frame in a scene without one); at
+    // once only when the cached light was disabled.
     static Light s_sunCache;
     static float s_sunCacheTime = -10f;
 
@@ -783,7 +844,8 @@ public sealed class ShrubSystem : IDisposable
         Light sun = RenderSettings.sun;
         if (sun == null || !sun.isActiveAndEnabled)
         {
-            if (Time.unscaledTime - s_sunCacheTime > 1f || s_sunCache == null || !s_sunCache.isActiveAndEnabled)
+            bool lost = s_sunCache != null && !s_sunCache.isActiveAndEnabled;
+            if (Time.unscaledTime - s_sunCacheTime > 1f || lost)
             {
                 s_sunCacheTime = Time.unscaledTime;
                 s_sunCache = null;
@@ -839,7 +901,11 @@ public sealed class ShrubSystem : IDisposable
             motionVectorMode = MotionVectorGenerationMode.Object,
         };
         bool casts = _settings.shadows != ShadowCastingMode.Off;
-        if (drawBark) DrawBark(rp, eye, casts && barkShadows);   // barkMode Tubes: mesh until Task 6
+        if (drawBark)
+        {
+            if (TubesActive) DrawTubes(rp, eye, casts && barkShadows);
+            else DrawBark(rp, eye, casts && barkShadows);
+        }
 
         if (!drawLeaves || _packed.maxLeaves == 0) return;
         SetCommon(_mpbNear, eye); _mpbNear.SetInteger(kShListOffset, _offNear);
@@ -911,6 +977,35 @@ public sealed class ShrubSystem : IDisposable
         }
     }
 
+    // Tube bins 0-2 (camera lists; they do not cast: the swept shadow list does) and the tube shadow list, one indirect
+    // draw each over every instance (args commands 0-3). The species' bark build constants go to the tube shader here
+    // (one species per system), so the rings are rebuilt with the same lumps, collar and flare as the mesh.
+    void DrawTubes(RenderParams rp, Vector3 eye, bool cast)
+    {
+        int tubeCap = Mathf.Max(0, _settings.tubeListCapacity);
+        var b = _species != null && _species.build != null ? _species.build : new ShrubBuildSettings();
+        var bark0 = new Vector4(b.lumpAmplitude, b.lumpLength, b.ovality, b.collar);
+        var bark1 = new Vector4(b.collarLength, b.rootFlare, b.minRadius, 0f);
+        rp.material = _tubeMat;
+        int shadowBin = Mathf.Clamp(_settings.tubeShadowBin, 1, 2);
+        for (int k = 0; k < 4; k++)
+        {
+            bool shadow = k == DrawTubeShadow;
+            if (shadow && !cast) continue;
+            int bin = shadow ? shadowBin : k;
+            var mpb = _mpbTube[k] ??= new MaterialPropertyBlock();
+            SetCommon(mpb, eye);
+            mpb.SetBuffer(kShTubes, _tubes);
+            mpb.SetInteger(kShTubeBin, bin);
+            mpb.SetVector(kShTubeBark0, bark0);
+            mpb.SetVector(kShTubeBark1, bark1);
+            mpb.SetInteger(kShListOffset, _offTube + k * tubeCap);
+            rp.matProps = mpb;
+            rp.shadowCastingMode = shadow ? ShadowCastingMode.ShadowsOnly : ShadowCastingMode.Off;
+            Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _tubeIdx[bin], _args, 1, DrawTube0 + k);
+        }
+    }
+
     // ---- stats (async readback of the stats camera's copy, twice a second) ------------------------------------------
     void PumpStats()
     {
@@ -972,6 +1067,13 @@ public sealed class ShrubSystem : IDisposable
                 else s.barkShadowOnlyDrawn += n;
             }
         s.barkListFull = maxList / (float)barkCap;
+        if (barkMode == BarkMode.Tubes && TubesActive)
+        {
+            // tube vertices per pass: each camera bin's strands x its template (unused template rings included: the
+            // vertex shader runs them, as NaN)
+            s.barkVertsSubmitted = drawBark ? s.tubesBin0 * ShrubTubeCpu.VerticesPerInstance(0) + s.tubesBin1 * ShrubTubeCpu.VerticesPerInstance(1)
+                                              + s.tubesBin2 * ShrubTubeCpu.VerticesPerInstance(2) : 0;
+        }
         _stats = s;
     }
 
@@ -985,7 +1087,9 @@ public sealed class ShrubSystem : IDisposable
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
         R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves);
         R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _instanceBuf); R(ref _windSlots); R(ref _listed);
-        R(ref _partList); R(ref _leafIndices); R(ref _counters); R(ref _args); R(ref _dispatch); R(ref _dispatchArgs);
+        R(ref _partList); R(ref _leafIndices); R(ref _tubes); R(ref _counters);
+        for (int b = 0; b < _tubeIdx.Length; b++) R(ref _tubeIdx[b]);
+        R(ref _args); R(ref _dispatch); R(ref _dispatchArgs);
         R(ref _meshCounters); R(ref _meshArgs); R(ref _meshInit); R(ref _statsCounters); R(ref _statsMesh);
         _windCmd?.Release(); _windCmd = null;
         _cullCmd?.Release(); _cullCmd = null;

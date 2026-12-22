@@ -31,6 +31,35 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
    it never pops), frustum, Hi-Z occlusion against last frame's depth (`GrassHiZFeature` on PC_Renderer, `GrassHiZ.compute`),
    then the LOD bin: 7-segment (15 vertices) within `highLodDistance`, else 3-segment (7 vertices); blades under
    `shortBladeHeight` near the camera draw as two 3-segment blades. Culled by the occlusion pass are counted for the stats.
+   **Occlusion in two levels** (shrub GPU system plan, Task 4; mirror `GrassHiZCpu`):
+   - **Box bound.** The Hi-Z test takes a box `(c, e)` instead of a cube (same 9 projections, 4 loads; the cube is e = (r, r, r),
+     so `IsOccluded` is unchanged). A blade's box (`BladeBox`) is the cylinder around its up `u` that holds the upper
+     hemisphere of radius h: radius 1.12 h + w + 0.06 (+ `_GrassHeadReach` for meadow heads / pendants / weed leaves),
+     half-height 0.56 h + w + 0.06, centre root + u h / 2; nearest depth pulled toward the eye by `dot(|fwd|, e) + margin`.
+     The box top is ~1.2 h above the root (the old cube ~1.8 h), so near a crest the rect is smaller and picks a finer mip.
+   - **Slot test first** (`CSSlotCull`, one thread per listed slot; `GrassHiZCpu.IsSlotOccluded`): the slot's AABB, padded by
+     the blade pad + far widen + head reach, against the pyramid. An occluded slot loses `SLOT_MAIN` only (its `SLOT_SHADOW`
+     stays: shadow lists never use Hi-Z, so a hidden slot within 25 m still casts); the kept slots are compacted into
+     `_CulledSlots`, `CSSlotFinalize` writes the dispatch counts, `CopyBuffer` into `_slotCullArgs` and CSCull runs as
+     `DispatchIndirect` (kept x capacity threads instead of listed x capacity). With no pyramid (H off, no feature, first
+     frame, stale pyramid) the slot kernels are skipped and CSCull dispatches directly as before (zero added cost).
+   - **`bladeOcclusion`** (per layer, default true = status quo): the per-blade box test inside CSCull over the slot test.
+     Hidden blades already skip pixel shading through depth priming, so the blade test only saves vertex work where a slot
+     straddles a crest; the F4 rows "blade occlusion on / off" decide its default (expected off).
+   - **F2 freeze cull** (`PlantCullFreeze`): the grass and shrub culls keep the camera's eye, planes and Hi-Z pyramid of that
+     moment (yellow frustum lines); fly away to see what was culled. `GrassHiZFeature.IsFresh` accepts the frozen pyramid only
+     while frozen; release restores the live view and the freshness rule.
+   **Why grass behind a hill can still draw** (user report 2026-12-22, by design, not a bug): the test is conservative.
+   (1) `occlusionDepthMargin` is 1 m: a blade must sit more than ~1 m + its box depth (~1.2 h) behind the depth the hill wrote,
+   and the GrassLab hills are gentle (+-2.5 m over 45 m) seen from eye height, so most grass "behind" a crest is only a few
+   metres behind it in depth, or pokes over it on screen. (2) A 16 m lab tile is rarely wholly hidden: one corner over the
+   crest keeps the whole slot (then the blade test, if on, works per blade). (3) Near a crest a lookup's 2x2 texels (farthest depth
+   wins) often include sky, which reads as the far plane: not occluded. (4) The Scene view builds no Hi-Z pyramid of its own: the grass is culled once a frame for the Game
+   camera and every camera draws that list, so a Scene view camera standing behind a hill sees grass the Game camera kept
+   (shrubs cull per camera and get no Hi-Z test in the Scene view at all); judge occlusion in the Game view or with F2.
+   (5) Shadow casters within 25 m are kept on purpose (they still draw in the shadow pass). To check: F1, the
+   `occlusion` line must read `on` (not `on, no Hi-Z yet`); stand behind a hill, F2, fly up and look; try
+   `occlusionDepthMargin` 0.25 with F2; the O wall is the clear case (everything behind it goes, "Hi-Z occluded" > 0).
    **Shadow casters** (look pass 1 Task 7) go in a third list/bin first (grass; meadow layers use bin 3 / region 3, section 13), before the camera tests: blades within
    `shadowDistance` (25 m; each blade's cutoff dithered over `shadowFadeBand`) whose bound, swept along the sun's forward
    by pad / sin(elevation), still touches the camera frustum. No camera frustum, no Hi-Z: off-screen and hidden blades still
@@ -256,7 +285,7 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 | LOD / thinning / fade (grass) | `highLodDistance` 14, `morphRange` 4, `shortBladeHeight` 0.3, `thinStart` 24, `fadeEnd` 70 |
 | meadow LOD (straws / heads / stands / flowers / weeds) | `meadowLod`, `highLodDistance` 12-13, `farLodDistance` 16.5-22, `lodDither` 2 (weeds 1.5), `morphRange` 1.5 (weeds 1.25), `lowLod*` / `farLod*` strips (section 13) |
 | pixel floor | `minBladePixels`, `maxPixelWiden` |
-| occlusion | `occlusionCulling`, `occlusionDepthMargin` (1 m); `flipY` on GrassHiZFeature |
+| occlusion | `occlusionCulling` (H), `occlusionDepthMargin` 1 m (per layer; try 0.5 / 0.25 with F2: smaller culls more behind crests, risk: grass revealed behind swaying grass), `bladeOcclusion` true (per-blade test over the slot test; F4 rows decide); `flipY` on GrassHiZFeature; GrassLab HUD: `dispatched slots`, `Hi-Z occluded`, `cull threads`, `blade test`, `margin`; F2 freeze cull |
 | trample | `trampleRadius` (the viewer's GrassBender radius); every character with a `GrassBender` tramples (WIND.md); push and spring in WindSettings. GrassLab: B toggles 3 rolling test benders |
 | shadows | `castShadows` (on), `shadowDistance` 25, `shadowFadeBand` 3, `shadowDepthOffset` 0.03, `shadowFakeStrength` 0.3; `receiveShadows` |
 | specular, translucency, tip yellow, colour map | `Materials/Grass.mat`: `_Specular` 1.3, `_SpecNormalUp` 0.45, `_Translucency`, `_RootDarken`, `_TipYellow` 0.35, `_ColorTile` 25 |
@@ -274,6 +303,6 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 ## Rules
 - Blade positions are world-keyed and `precise`; Forward, DepthOnly and DepthNormals must stay position-identical:
   run `python Tools~/ShaderParity/shader_parity.py Grass` after shader edits.
-- Keep the C# mirrors (`GrassBladeCpu`, `GrassClumpCpu`, `GrassTypeCpu`, `GrassHiZCpu`) in sync with the HLSL.
+- Keep the C# mirrors (`GrassBladeCpu`, `GrassClumpCpu`, `GrassTypeCpu`, `GrassHiZCpu`: `IsOccluded`, `IsOccludedBox` / `BladeBox`, and the slot test `IsSlotOccluded` = `CSSlotCull`) in sync with the HLSL.
 - D3D11: an indirect-args buffer has no raw/structured view (counters are mirrored in a structured buffer and CopyBuffer'd).
 - Look checklist and the UNRUN Editor tests: docs/grass-research/2026-12-21-LOOK-CHECKLIST.md (parent repo).

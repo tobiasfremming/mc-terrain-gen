@@ -40,15 +40,16 @@ public static class ShrubSystemCpu
     public static Packed Pack(IReadOnlyList<ShrubData> variants)
     {
         if (variants == null) throw new ArgumentNullException(nameof(variants));
-        int ns = 0, nd = 0, nv = 0, nl = 0, maxSeg = 0, maxVol = 0, maxLeaf = 0;
+        int ns = 0, nd = 0, nv = 0, nl = 0, nt = 0, maxSeg = 0, maxVol = 0, maxLeaf = 0, maxTube = 0;
         for (int k = 0; k < variants.Count; k++)
         {
             var d = variants[k] ?? throw new ArgumentException("variant " + k + " is null");
             int s = Len(d.Segments), v = Len(d.Volumes);
             if (s > MaxSegmentsPerVariant) throw new ArgumentException($"variant {k}: {s} segments > {MaxSegmentsPerVariant} (16-bit tube / leaf segment ids)");
             if (v > MaxVolumesPerVariant) throw new ArgumentException($"variant {k}: {v} volumes > {MaxVolumesPerVariant} (16-bit leaf volume ids)");
-            ns += s; nd += d.DepthStart != null ? d.DepthStart.Length : 2; nv += v; nl += Len(d.Leaves);
+            ns += s; nd += d.DepthStart != null ? d.DepthStart.Length : 2; nv += v; nl += Len(d.Leaves); nt += Len(d.Tubes);
             maxSeg = Math.Max(maxSeg, s); maxVol = Math.Max(maxVol, v); maxLeaf = Math.Max(maxLeaf, Len(d.Leaves));
+            maxTube = Math.Max(maxTube, Len(d.Tubes));
         }
         var p = new Packed
         {
@@ -57,22 +58,23 @@ public static class ShrubSystemCpu
             depthStart = new int[nd],
             volumes = new ShrubLeafVolume[nv],
             leaves = new ShrubLeaf[nl],
-            tubes = new ShrubTube[0],
+            tubes = new ShrubTube[nt],
             segStride = AlignUp(maxSeg, StrideAlign),
             volStride = AlignUp(maxVol, StrideAlign),
             maxLeaves = maxLeaf,
-            maxTubes = 0,
+            maxTubes = maxTube,
         };
-        int os = 0, od = 0, ov = 0, ol = 0;
+        int os = 0, od = 0, ov = 0, ol = 0, ot = 0;
         for (int k = 0; k < variants.Count; k++)
         {
             var d = variants[k];
-            int s = Len(d.Segments), v = Len(d.Volumes), l = Len(d.Leaves);
+            int s = Len(d.Segments), v = Len(d.Volumes), l = Len(d.Leaves), t = Len(d.Tubes);
             int[] ds = d.DepthStart ?? new[] { 0, s };
             if (s > 0) Array.Copy(d.Segments, 0, p.segments, os, s);
             Array.Copy(ds, 0, p.depthStart, od, ds.Length);
             if (v > 0) Array.Copy(d.Volumes, 0, p.volumes, ov, v);
             if (l > 0) Array.Copy(d.Leaves, 0, p.leaves, ol, l);
+            if (t > 0) Array.Copy(d.Tubes, 0, p.tubes, ot, t);   // segment ids stay variant-local
             RestBounds(d, out Vector3 c, out Vector3 e);
             p.variants[k] = new ShrubVariant
             {
@@ -80,10 +82,10 @@ public static class ShrubSystemCpu
                 firstDepth = od, depthCount = ds.Length,
                 firstVolume = ov, volumeCount = v,
                 firstLeaf = ol, leafCount = l,
-                firstTube = 0, tubeCount = 0,
+                firstTube = ot, tubeCount = t,
                 restCentre = c, restExtents = e,
             };
-            os += s; od += ds.Length; ov += v; ol += l;
+            os += s; od += ds.Length; ov += v; ol += l; ot += t;
         }
         return p;
     }
@@ -180,9 +182,10 @@ public static class ShrubSystemCpu
                 }
                 if (d2 <= back2)
                 {
-                    // back in range: ramp in again from the level it is at (smoothstep(1 - x) = 1 - smoothstep(x))
-                    float x = Math.Min(slotLeave[s] / RampOutSeconds, 1f);
-                    slotAge[s] = Math.Min(slotAge[s], 1f) * (1f - x);
+                    // back in range: ramp in again from the level it is at. That level is WindRamp(age) x (1 - WindRamp(x))
+                    // (also while the ramp-in was not finished, age < 1); smoothstep is not multiplicative, so the new
+                    // age is the smoothstep's inverse of that level (review fix: continuous at any age).
+                    slotAge[s] = WindRampInverse(SlotRamp(slotAge[s], slotLeave[s]));
                     slotLeave[s] = -1f;
                     continue;
                 }
@@ -222,6 +225,14 @@ public static class ShrubSystemCpu
     // The wind scale of a slot: ramped in by its age, ramped out once its instance left (0 after RampOutSeconds).
     public static float SlotRamp(float age, float leave) =>
         WindRamp(age) * (leave < 0f ? 1f : 1f - WindRamp(leave / RampOutSeconds));
+
+    // The age whose WindRamp is `level` (0..1): the inverse of smoothstep, t = 1/2 - sin(asin(1 - 2 level) / 3).
+    public static float WindRampInverse(float level)
+    {
+        if (!(level > 0f)) return 0f;
+        if (level >= 1f) return 1f;
+        return 0.5f - (float)Math.Sin(Math.Asin(1.0 - 2.0 * level) / 3.0);
+    }
 
     // The wind a newly slotted instance feels: 0 at assignment (it starts from rest), full after 1 s, smooth.
     public static float WindRamp(float age)

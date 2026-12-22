@@ -15,4 +15,7 @@ public sealed class WindTimeline
 
     // The moment to compute next: where the clock will be when that grid is fully shown.
     public double PostTime(double timeScale, double tick) => Clock + (2.0 - Blend) * tick * Math.Max(0.0, timeScale);
+
+    // What to multiply a wind of 'speed' m/s by for the grass: 1 at 'tuned', more below it, less above.
+    public static float GrassFactor(float speed, float tuned, float response) => (float)Math.Pow(Math.Max(speed, 0.05f) / tuned, response - 1f);
 }

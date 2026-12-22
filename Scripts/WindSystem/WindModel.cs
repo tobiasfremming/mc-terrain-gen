@@ -219,7 +219,14 @@ public sealed class WindModel
     {
         var uv = frame.UV(mx, mz);
         float storm = WindMapData.Bilinear(s.storm, s.w, s.h, uv);
-        var o = WindComposer.Compose(s.Wind(uv), storm, Env(s.time, mz), r, l, heightAboveGround, p, terms);
+        Vector2 re = default, le = default; float own = 0f;
+        if ((terms & WindTerms.Eddies) != 0)
+        {
+            re = s.region.At(mx, mz, out own);
+            if (l.Length > 0 && s.local.on) le = s.local.At(mx, mz, out own);
+        }
+        var o = WindComposer.Compose(s.Wind(uv), storm, Env(s.time, mz), r, l, heightAboveGround, p, terms, re, le);
+        o.ownPressure = own;
         o.pressure = WindMapData.Bilinear(s.pressure, s.w, s.h, uv);
         o.moisture = s.moisture != null ? WindMapData.Bilinear(s.moisture, s.w, s.h, uv) : map.Bilinear(map.vapour, uv);
         return o;

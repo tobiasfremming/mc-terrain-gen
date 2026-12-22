@@ -259,6 +259,8 @@ public static class ShrubBuild
         // Distance LODs (ShrubRenderer cross-fades them): fewer ring sides and rings, then the thinnest axes and the
         // twigs inside the leaf volumes dropped. Same UV1 (segment id, t) streams, so every LOD sways identically.
         var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid()), SweepBark(S, cont, segs, along, P, s, BarkLod.Far()) };
+        // Tube strands (ShrubSystem's _SHRUB_TUBE bark): after the LOD0 sweep, which recorded every seam side.
+        ShrubTube[] tubes = BuildTubes(S, cont, segs, along, s);
 
         // -- volumes and leaves, with sorted segment indices ------------------------------
         var vols = new ShrubLeafVolume[V.Count];
@@ -309,6 +311,7 @@ public static class ShrubBuild
             Leaves = leaves,
             BarkGeometry = bark,
             BarkLodGeometry = barkLods,
+            Tubes = tubes,
             Bounds = new Bounds((lo + hi) * 0.5f, hi - lo),
             Height = hi.y,
             Width = Mathf.Max(hi.x - lo.x, hi.z - lo.z),
@@ -637,6 +640,93 @@ public static class ShrubBuild
         };
     }
 
+    // ---- tube strands (shrub GPU system plan, Task 6) ---------------------------------------------------------------
+    // Every axis chain (as SweepBark walks them, LOD0: nothing dropped) cut into strands of <= ShrubTubeCpu.MaxStrandSegments
+    // consecutive segments, in chain order. A strand carries the axis constants SweepAxis uses (root, straight, level, sink,
+    // parent radius, the axis start) and its neighbours' ids for the end tangents, so the vertex shader rebuilds the same
+    // rings (ShrubTubeCpu) from the segment table alone; maxRadius is a build-time bound of everything the strand draws
+    // around its moved centreline end points (CSTubeCull's box pad).
+    static ShrubTube[] BuildTubes(WSeg[] S, int[] cont, ShrubSegment[] segs, float[] along, ShrubBuildSettings s)
+    {
+        var tubes = new List<ShrubTube>();
+        var chain = new List<int>();
+        int n = S.Length;
+        const int M = ShrubTubeCpu.MaxStrandSegments;
+        for (int s0 = 0; s0 < n; s0++)
+        {
+            if (S[s0].cont && S[s0].parent >= 0) continue;   // not an axis start
+            chain.Clear();
+            for (int c = s0; c >= 0; c = cont[c]) chain.Add(c);
+            WSeg first = S[s0];
+            bool isRoot = first.parent < 0;
+            bool straight = first.volumeTwig || first.r0 < s.straightBelowRadius;   // = SweepAxis at LOD0
+            float parentR = 0f;
+            if (!isRoot)
+            {
+                ShrubSegment ps = segs[first.parent];
+                parentR = Mathf.Lerp(ps.axisRadius0.w, ps.sideRadius1.w, first.attachT);
+            }
+            float sink = isRoot ? s.rootSink : 0.6f * parentR;
+            float flare = isRoot ? s.rootFlare : s.collar;
+            float ownR = Mathf.Max(s.minRadius, first.r1);
+            int level = Mathf.Clamp(first.level, 0, 7);
+            int nc = chain.Count;
+            for (int k0 = 0; k0 < nc; k0 += M)
+            {
+                int count = Mathf.Min(M, nc - k0);
+                bool firstOfAxis = k0 == 0, ends = k0 + count >= nc;
+                var ids = new uint[M];
+                for (int k = 0; k < M; k++) ids[k] = k < count ? (uint)chain[k0 + k] : ShrubTube.None;
+                uint next = ends ? ShrubTube.None : (uint)chain[k0 + count];
+                uint prev = firstOfAxis ? ShrubTube.None : (uint)chain[k0 - 1];
+
+                // reach around the moved end points: the thickest ring (flare at the strand's start, lumps, ovality),
+                // the Hermite bulge off the chord (<= 4/27 len (|m0/len - axis| + |m1/len - axis|)), the wind's arc
+                // between a segment's moved ends (a point at t turns with nlerp(q0, q1, t): off the chord by up to
+                // len x theta / 4, theta = its own spring + volume deformation <= ~0.75 rad: 0.2 len), the sunk ring, the tip cap
+                float rMax = 0f, bulge = 0f, lenMax = 0f;
+                for (int k = 0; k < count; k++)
+                {
+                    int si = chain[k0 + k];
+                    ShrubSegment g = segs[si];
+                    rMax = Mathf.Max(rMax, Mathf.Max(g.axisRadius0.w, g.sideRadius1.w));
+                    lenMax = Mathf.Max(lenMax, g.pivotLength.w);
+                    if (straight) continue;
+                    Vector3 ax = g.axisRadius0;
+                    Vector3 axP = k0 + k > 0 ? (Vector3)segs[chain[k0 + k - 1]].axisRadius0 : ax;
+                    Vector3 axN = k0 + k + 1 < nc ? (Vector3)segs[chain[k0 + k + 1]].axisRadius0 : ax;
+                    Vector3 t0 = (axP + ax).sqrMagnitude > 1e-8f ? (axP + ax).normalized : ax;
+                    Vector3 t1 = (ax + axN).sqrMagnitude > 1e-8f ? (ax + axN).normalized : ax;
+                    bulge = Mathf.Max(bulge, 4f / 27f * g.pivotLength.w * ((t0 - ax).magnitude + (t1 - ax).magnitude));
+                }
+                float dStart = Mathf.Max(0f, along[chain[k0]] - along[s0]);
+                float f = 1f + flare * Mathf.Exp(-dStart / Mathf.Max(1e-4f, s.collarLength * ownR));
+                float reach = Mathf.Max(s.minRadius, rMax * f) * (1f + s.lumpAmplitude) * (1f + s.ovality) + bulge + 0.2f * lenMax;
+                if (firstOfAxis) reach += sink;
+                if (ends) reach += 1.3f * Mathf.Max(s.minRadius, segs[chain[nc - 1]].sideRadius1.w);
+
+                uint flags = (uint)level | ((uint)count << 6);
+                if (isRoot) flags |= ShrubTube.FlagRoot;
+                if (straight) flags |= ShrubTube.FlagStraight;
+                if (firstOfAxis && !straight) flags |= ShrubTube.FlagCollar;   // the collar rings (SweepAxis: !straight)
+                if (firstOfAxis) flags |= ShrubTube.FlagFirst;
+                if (ends) flags |= ShrubTube.FlagEnds;
+                tubes.Add(new ShrubTube
+                {
+                    segs01 = ids[0] | (ids[1] << 16),
+                    segs23 = ids[2] | (ids[3] << 16),
+                    nextPrev = next | (prev << 16),
+                    sinkParentR = ShrubPack.FloatToHalf(sink) | ((uint)ShrubPack.FloatToHalf(parentR) << 16),
+                    flags = flags,
+                    maxRadius = reach,
+                    axisStart = (uint)s0,
+                    pad = 0u,
+                });
+            }
+        }
+        return tubes.ToArray();
+    }
+
     static ShrubBarkGeometry SweepBark(WSeg[] S, int[] cont, ShrubSegment[] segs, float[] along,
                                        List<Vector3> P, ShrubBuildSettings s, BarkLod lod)
     {
@@ -824,7 +914,7 @@ public static class ShrubBuild
         }
     }
 
-    static float RingRadius(float baseR, float t, float distFromPivot, float flare, float ownR, float parentR,
+    internal static float RingRadius(float baseR, float t, float distFromPivot, float flare, float ownR, float parentR,
                             bool isRoot, float alongM, float axisHash, ShrubBuildSettings s)
     {
         float d = Mathf.Max(0f, distFromPivot);
@@ -875,7 +965,7 @@ public static class ShrubBuild
         }
     }
 
-    static void Hermite(Vector3 p0, Vector3 p1, Vector3 m0, Vector3 m1, float t, out Vector3 p, out Vector3 d)
+    internal static void Hermite(Vector3 p0, Vector3 p1, Vector3 m0, Vector3 m1, float t, out Vector3 p, out Vector3 d)
     {
         float t2 = t * t, t3 = t2 * t;
         p = (2f * t3 - 3f * t2 + 1f) * p0 + (t3 - 2f * t2 + t) * m0 + (-2f * t3 + 3f * t2) * p1 + (t3 - t2) * m1;

@@ -23,9 +23,11 @@ using UnityEngine.Rendering;
 //   6 extra cameras (off: shrubs and grass draw for the Game camera only, no Scene view / reflection),
 //   F4 the A/B sweep (every toggle off in turn + H, round robin x3, 1 s settle + 2 s median each; table on the HUD and
 //   in the log once; F4 again cancels; the toggles come back as they were; while it runs the load keys 1-6, H, R, O, B, T,
-//   Y, U, I, P, J, K and F2 are ignored),
+//   Y, U, I, P, J, K, F2 and F3 are ignored; Task 7 adds the rows "shrub path renderers / system mesh / system tubes"),
 //   F2 freeze cull (Task 3): the grass and shrub culls keep the camera's eye, planes and Hi-Z pyramid of that moment (the
-//   frozen frustum drawn in yellow); fly away to see what was drawn; F2 again releases
+//   frozen frustum drawn in yellow); fly away to see what was drawn; F2 again releases,
+//   F3 the shrub path (Task 7): six ShrubRenderers (status quo) -> one ShrubSystem with the instanced mesh bark -> the
+//   ShrubSystem with the procedural tube bark -> back; 1-6, J, K and H follow whichever path draws
 public class GrassLab : MonoBehaviour
 {
     public GrassSettings settings;
@@ -108,6 +110,25 @@ public class GrassLab : MonoBehaviour
     };
     [Tooltip("Steepest ground (rise over run across 1 m) a shrub may stand on.")]
     public float shrubMaxSlope = 0.22f;
+
+    // Shrub GPU system plan, Task 7: the same six shrubs drawn three ways, all built at Start so F3 switches without a
+    // hitch. Renderers = six ShrubRenderers (the status quo and the F3 baseline); SystemMesh / SystemTubes = one
+    // ShrubSystem (six variants, six instances) with the instanced mesh bark or the procedural tube bark.
+    public enum ShrubPath { Renderers, SystemMesh, SystemTubes }
+
+    [Header("Shrub GPU system (F3)")]
+    [Tooltip("Which path draws the shrubs (F3 cycles). Renderers stays the default until the user's F4 sweep (rows 'shrub path ...') says otherwise.")]
+    public ShrubPath shrubPath = ShrubPath.Renderers;
+    [Tooltip("Shaders/Compute/ShrubSystem.compute. Empty: found in the Editor.")]
+    public ComputeShader shrubSystemCompute;
+    [Tooltip("Materials/ShrubBarkInstanced.mat (_SHRUB_INSTANCED). Empty: found in the Editor.")]
+    public Material shrubBarkInstancedMaterial;
+    [Tooltip("Materials/ShrubLeafInstanced.mat (_SHRUB_LEAF + _SHRUB_INSTANCED). Empty: found in the Editor.")]
+    public Material shrubLeafInstancedMaterial;
+    [Tooltip("Materials/ShrubTube.mat (_SHRUB_TUBE). Empty: found in the Editor; still empty, SystemTubes draws the mesh bark.")]
+    public Material shrubTubeMaterial;
+    [Tooltip("The ShrubSystem's knobs (wind distance and pool, leaf / bark LOD, Hi-Z margin, list capacities, tube drop / bin pixels). Read when the system is built (Start, or a disable / enable).")]
+    public ShrubSystemSettings shrubSystemSettings = new ShrubSystemSettings();
 
     [Header("Camera")]
     public bool showStats = true;
@@ -220,6 +241,7 @@ public class GrassLab : MonoBehaviour
 
     // ---- hazel shrubs (J, K) ----
     readonly List<ShrubRenderer> _shrubs = new();
+    ShrubSystem _shrubSystem;   // the F3 system paths (null when its compute / materials are missing)
     GameObject _shrubRoot;
     int _shrubDebug;
     float _shrubStatsAt = -10f;
@@ -230,10 +252,20 @@ public class GrassLab : MonoBehaviour
     bool _tBark = true, _tLeaves = true, _tLeafShadows = true, _tBarkShadows = true, _tWind = true, _tExtraCams = true;
 
     // Keys 1-6 -> every shrub (and 6 -> the grass systems' drawCamera, applied each frame in Update / NearLayer.Update).
+    // Both shrub paths get them (the inactive one does not draw), so F3 switches with the toggles as they are; the
+    // ShrubSystem reads 6 from the same static (ShrubRenderer.ExtraCameras).
     void ApplyShrubToggles()
     {
         ShrubRenderer.ExtraCameras = _tExtraCams;
         foreach (var s in _shrubs) if (s != null) ApplyShrubToggles(s);
+        if (_shrubSystem != null)
+        {
+            _shrubSystem.drawBark = _tBark;
+            _shrubSystem.drawLeaves = _tLeaves;
+            _shrubSystem.leafShadows = _tLeafShadows;
+            _shrubSystem.barkShadows = _tBarkShadows;
+            _shrubSystem.windStep = _tWind;
+        }
     }
 
     void ApplyShrubToggles(ShrubRenderer s)
@@ -245,13 +277,39 @@ public class GrassLab : MonoBehaviour
         s.windStep = _tWind;
     }
 
+    // F3 / J: only the selected path draws (inactive renderers and an inactive system get drawEnabled = false: no wind
+    // step, no cull, no draws; their buffers stay, so switching back is instant).
+    bool SystemPath => shrubPath != ShrubPath.Renderers;
+
+    void ApplyShrubPath()
+    {
+        bool renderers = shrubsEnabled && !SystemPath;
+        foreach (var s in _shrubs) if (s != null) s.drawEnabled = renderers;
+        if (_shrubSystem != null)
+        {
+            _shrubSystem.drawEnabled = shrubsEnabled && SystemPath;
+            _shrubSystem.barkMode = shrubPath == ShrubPath.SystemTubes ? ShrubSystem.BarkMode.Tubes : ShrubSystem.BarkMode.Mesh;
+        }
+    }
+
+    void SetShrubPath(ShrubPath p)
+    {
+        shrubPath = p;
+        ApplyShrubPath();
+    }
+
+    static string PathName(ShrubPath p) => p == ShrubPath.Renderers ? "renderers" : p == ShrubPath.SystemMesh ? "system mesh bark" : "system tubes";
+
     // H: Hi-Z occlusion of the grass and the shrubs (the near layers follow _sys every frame).
-    bool OcclusionOn => _sys != null ? _sys.occlusionEnabled : _shrubs.Count == 0 || _shrubs[0] == null || _shrubs[0].occlusionCulling;
+    bool OcclusionOn => _sys != null ? _sys.occlusionEnabled
+        : _shrubSystem != null ? _shrubSystem.occlusionCulling
+        : _shrubs.Count == 0 || _shrubs[0] == null || _shrubs[0].occlusionCulling;
 
     void SetOcclusion(bool on)
     {
         if (_sys != null) _sys.occlusionEnabled = on;
         foreach (var s in _shrubs) if (s != null) s.occlusionCulling = on;   // the O wall measures both
+        if (_shrubSystem != null) _shrubSystem.occlusionCulling = on;
     }
 
     void SetToggles(bool bark, bool leaves, bool leafShadows, bool barkShadows, bool wind, bool extraCams)
@@ -268,12 +326,17 @@ public class GrassLab : MonoBehaviour
     }
 
     // The F4 rows: every part on (the base row), then one part off per row, then Hi-Z occlusion off, then the per-blade
-    // test on / off over the slot test (Task 4: the cheaper of the two at all four views becomes bladeOcclusion's default).
-    List<GrassLabPerf.SweepConfig> BuildSweepConfigs()
+    // test on / off over the slot test (Task 4: the cheaper of the two at all four views becomes bladeOcclusion's default),
+    // then the three shrub paths (Task 7: a system path becomes the default only if its row is <= "shrub path renderers"
+    // at all four views). The other rows run on the path selected when F4 was pressed.
+    List<GrassLabPerf.SweepConfig> BuildSweepConfigs(ShrubPath basePath)
     {
-        var list = new List<GrassLabPerf.SweepConfig>(10);
-        void Add(string name, bool bark, bool leaves, bool leafSh, bool barkSh, bool wind, bool cams, bool occ, bool? blade = null) =>
-            list.Add(new GrassLabPerf.SweepConfig { name = name, apply = () => { SetToggles(bark, leaves, leafSh, barkSh, wind, cams); SetOcclusion(occ); SetBladeOcclusion(blade); } });
+        var list = new List<GrassLabPerf.SweepConfig>(13);
+        void Add(string name, bool bark, bool leaves, bool leafSh, bool barkSh, bool wind, bool cams, bool occ, bool? blade = null, ShrubPath? path = null)
+        {
+            ShrubPath p = path ?? basePath;
+            list.Add(new GrassLabPerf.SweepConfig { name = name, apply = () => { SetToggles(bark, leaves, leafSh, barkSh, wind, cams); SetOcclusion(occ); SetBladeOcclusion(blade); SetShrubPath(p); } });
+        }
         Add("all on",            true,  true,  true,  true,  true,  true,  true);
         Add("1 bark off",        false, true,  true,  true,  true,  true,  true);
         Add("2 leaves off",      true,  false, true,  true,  true,  true,  true);
@@ -284,6 +347,9 @@ public class GrassLab : MonoBehaviour
         Add("H occlusion off",   true,  true,  true,  true,  true,  true,  false);
         Add("blade occlusion on",  true, true, true,  true,  true,  true,  true,  true);
         Add("blade occlusion off", true, true, true,  true,  true,  true,  true,  false);
+        Add("shrub path renderers",   true, true, true, true, true, true, true, null, ShrubPath.Renderers);
+        Add("shrub path system mesh", true, true, true, true, true, true, true, null, ShrubPath.SystemMesh);
+        Add("shrub path system tubes", true, true, true, true, true, true, true, null, ShrubPath.SystemTubes);
         return list;
     }
 
@@ -296,7 +362,8 @@ public class GrassLab : MonoBehaviour
         ReleaseFreezeCull();
         bool b = _tBark, l = _tLeaves, ls = _tLeafShadows, bs = _tBarkShadows, w = _tWind, c = _tExtraCams, occ = OcclusionOn;
         bool? blade = _sys != null ? _sys.bladeOcclusionOverride : null;
-        _perf.StartSweep(BuildSweepConfigs(), () => { SetToggles(b, l, ls, bs, w, c); SetOcclusion(occ); SetBladeOcclusion(blade); });
+        ShrubPath path = shrubPath;
+        _perf.StartSweep(BuildSweepConfigs(path), () => { SetToggles(b, l, ls, bs, w, c); SetOcclusion(occ); SetBladeOcclusion(blade); SetShrubPath(path); });
     }
 
     static string OnOff(bool v) => v ? "on" : "off";
@@ -364,66 +431,110 @@ public class GrassLab : MonoBehaviour
         if (shrubCompute == null) shrubCompute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(root + "Shaders/Compute/ShrubWind.compute");
         if (shrubBarkMaterial == null) shrubBarkMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubBark.mat");
         if (shrubLeafMaterial == null) shrubLeafMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubLeaf.mat");
+        // the ShrubSystem paths (F3)
+        if (shrubSystemCompute == null) shrubSystemCompute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(root + "Shaders/Compute/ShrubSystem.compute");
+        if (shrubBarkInstancedMaterial == null) shrubBarkInstancedMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubBarkInstanced.mat");
+        if (shrubLeafInstancedMaterial == null) shrubLeafInstancedMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubLeafInstanced.mat");
+        if (shrubTubeMaterial == null) shrubTubeMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubTube.mat");
 #endif
     }
 
-    // Six shrubs along bearings from the start view, each at its terrain height; a steep spot slides outward in 1.5 m steps.
+    // Spot i of shrubSpots: along its bearing from the start view at its distance, at the terrain height; a steep spot
+    // slides outward in 1.5 m steps, then the field-edge clamp. False (with a warning) when it still stands too steep or
+    // was clamped; pos is set either way.
+    bool ShrubSpot(int i, Vector3 o, Vector3 fwd, out Vector3 pos)
+    {
+        float half = FieldHalfExtent - 4f;
+        float ang = shrubSpots[i].x, dist = shrubSpots[i].y;
+        Vector3 dir = Quaternion.Euler(0f, ang, 0f) * fwd;
+        float x = o.x, z = o.z;
+        for (int tries = 0; tries < 10; tries++)
+        {
+            x = o.x + dir.x * dist;
+            z = o.z + dir.z * dist;
+            float gx = GroundHeight(x + 1f, z) - GroundHeight(x - 1f, z), gz = GroundHeight(x, z + 1f) - GroundHeight(x, z - 1f);
+            if (Mathf.Sqrt(gx * gx + gz * gz) * 0.5f <= shrubMaxSlope) break;
+            dist += 1.5f;
+        }
+        float cx = Mathf.Clamp(x, -half, half), cz = Mathf.Clamp(z, -half, half);
+        bool clamped = cx != x || cz != z;
+        x = cx; z = cz;
+        float sx = GroundHeight(x + 1f, z) - GroundHeight(x - 1f, z), sz = GroundHeight(x, z + 1f) - GroundHeight(x, z - 1f);
+        float slope = Mathf.Sqrt(sx * sx + sz * sz) * 0.5f;
+        pos = new Vector3(x, GroundHeight(x, z), z);
+        if (slope > shrubMaxSlope || clamped)
+        {
+            Debug.LogWarning($"GrassLab: shrub {i} stands on a slope of {slope:F2} (max {shrubMaxSlope:F2}){(clamped ? " after the field-edge clamp" : "")}; adjust shrubSpots.", this);
+            return false;
+        }
+        return true;
+    }
+
+    // Both shrub paths are built here (F3 switches without a hitch): six ShrubRenderers (one per spot, seed
+    // variantSeeds[i % n]) and one ShrubSystem (one variant per seed, one instance per spot at the same place, identity
+    // rotation, scale 1). Only the path shrubPath selects draws.
     void SpawnShrubs()
     {
         FillShrubDefaults();
-        if (_cam == null || shrubSpecies == null || shrubCompute == null || shrubBarkMaterial == null || shrubLeafMaterial == null)
+        if (_cam == null || shrubSpecies == null)
         {
-            Debug.LogWarning("GrassLab: shrubs need a species, the wind compute and both materials (none found).", this);
+            Debug.LogWarning("GrassLab: shrubs need a species (none found).", this);
             return;
         }
+        bool renderers = shrubCompute != null && shrubBarkMaterial != null && shrubLeafMaterial != null;
+        bool system = shrubSystemCompute != null && shrubBarkInstancedMaterial != null && shrubLeafInstancedMaterial != null;
+        if (!renderers) Debug.LogWarning("GrassLab: the ShrubRenderer path (F3 renderers) needs ShrubWind.compute, ShrubBark.mat and ShrubLeaf.mat (not found).", this);
+        if (!system) Debug.LogWarning("GrassLab: the ShrubSystem paths (F3 system mesh / tubes) need ShrubSystem.compute, ShrubBarkInstanced.mat and ShrubLeafInstanced.mat (not found).", this);
+        if (!renderers && !system) return;
         Vector3 o = _cam.transform.position;
         Vector3 fwd = _cam.transform.forward;
         fwd.y = 0f;
         fwd = fwd.sqrMagnitude > 1e-6f ? fwd.normalized : Vector3.forward;
-        float half = FieldHalfExtent - 4f;
         _shrubRoot = new GameObject("GrassLabShrubs");
         _shrubRoot.transform.SetParent(transform, false);
         var seeds = shrubSpecies.variantSeeds != null && shrubSpecies.variantSeeds.Length > 0 ? shrubSpecies.variantSeeds : new[] { 23u };
+        int[] variantOfSeed = null;
+        if (system)
+        {
+            _shrubSystem = new ShrubSystem(shrubSpecies, shrubSystemCompute, shrubBarkInstancedMaterial, shrubLeafInstancedMaterial,
+                                           shrubTubeMaterial, shrubSystemSettings);
+            variantOfSeed = new int[seeds.Length];
+            for (int k = 0; k < seeds.Length; k++) variantOfSeed[k] = _shrubSystem.AddVariant(seeds[k]);   // variants before instances
+            _shrubSystem.statsCamera = _cam;                                 // stats and wind slots from the Game camera
+            _shrubSystem.debugView = _shrubDebug;
+            if (_sys != null) _shrubSystem.occlusionCulling = _sys.occlusionEnabled;
+        }
         for (int i = 0; i < shrubSpots.Length; i++)
         {
-            float ang = shrubSpots[i].x, dist = shrubSpots[i].y;
-            Vector3 dir = Quaternion.Euler(0f, ang, 0f) * fwd;
-            float x = o.x, z = o.z;
-            for (int tries = 0; tries < 10; tries++)
+            ShrubSpot(i, o, fwd, out Vector3 pos);
+            if (renderers)
             {
-                x = o.x + dir.x * dist;
-                z = o.z + dir.z * dist;
-                float gx = GroundHeight(x + 1f, z) - GroundHeight(x - 1f, z), gz = GroundHeight(x, z + 1f) - GroundHeight(x, z - 1f);
-                if (Mathf.Sqrt(gx * gx + gz * gz) * 0.5f <= shrubMaxSlope) break;
-                dist += 1.5f;
+                var go = new GameObject("Shrub" + i);
+                go.transform.SetParent(_shrubRoot.transform, false);
+                go.transform.position = pos;
+                go.SetActive(false);   // so the fields are set before OnEnable builds
+                var sr = go.AddComponent<ShrubRenderer>();
+                sr.species = shrubSpecies;
+                sr.seed = seeds[i % seeds.Length];
+                sr.windCompute = shrubCompute;
+                sr.barkMaterial = shrubBarkMaterial;
+                sr.leafMaterial = shrubLeafMaterial;
+                sr.drawEnabled = shrubsEnabled && !SystemPath;
+                sr.debugView = _shrubDebug;                                      // keep K and H across a respawn
+                if (_sys != null) sr.occlusionCulling = _sys.occlusionEnabled;
+                sr.statsCamera = _cam;                                           // stats from the Game camera's cull only
+                ApplyShrubToggles(sr);                                           // keep 1-5 across a respawn
+                go.SetActive(true);
+                _shrubs.Add(sr);
             }
-            float cx = Mathf.Clamp(x, -half, half), cz = Mathf.Clamp(z, -half, half);
-            bool clamped = cx != x || cz != z;
-            x = cx; z = cz;
+            if (system)
             {
-                float gx = GroundHeight(x + 1f, z) - GroundHeight(x - 1f, z), gz = GroundHeight(x, z + 1f) - GroundHeight(x, z - 1f);
-                float slope = Mathf.Sqrt(gx * gx + gz * gz) * 0.5f;
-                if (slope > shrubMaxSlope || clamped)
-                    Debug.LogWarning($"GrassLab: shrub {i} stands on a slope of {slope:F2} (max {shrubMaxSlope:F2}){(clamped ? " after the field-edge clamp" : "")}; adjust shrubSpots.", this);
+                int v = variantOfSeed[i % seeds.Length];
+                if (v >= 0) _shrubSystem.AddInstance(v, pos, Quaternion.identity, 1f);
             }
-            var go = new GameObject("Shrub" + i);
-            go.transform.SetParent(_shrubRoot.transform, false);
-            go.transform.position = new Vector3(x, GroundHeight(x, z), z);
-            go.SetActive(false);   // so the fields are set before OnEnable builds
-            var sr = go.AddComponent<ShrubRenderer>();
-            sr.species = shrubSpecies;
-            sr.seed = seeds[i % seeds.Length];
-            sr.windCompute = shrubCompute;
-            sr.barkMaterial = shrubBarkMaterial;
-            sr.leafMaterial = shrubLeafMaterial;
-            sr.drawEnabled = shrubsEnabled;
-            sr.debugView = _shrubDebug;                                      // keep K and H across a respawn
-            if (_sys != null) sr.occlusionCulling = _sys.occlusionEnabled;
-            sr.statsCamera = _cam;                                           // stats from the Game camera's cull only
-            ApplyShrubToggles(sr);                                           // keep 1-5 across a respawn
-            go.SetActive(true);
-            _shrubs.Add(sr);
         }
+        ApplyShrubToggles();
+        ApplyShrubPath();
     }
 
     void DestroyShrubs()
@@ -431,25 +542,36 @@ public class GrassLab : MonoBehaviour
         if (_shrubRoot != null) Destroy(_shrubRoot);
         _shrubRoot = null;
         _shrubs.Clear();
+        _shrubSystem?.Dispose(); _shrubSystem = null;
+    }
+
+    // The ShrubSystem's wind step, once a frame after every Update (ShrubRenderer steps in its own LateUpdate). Inactive
+    // (drawEnabled false) it returns at once.
+    void LateUpdate()
+    {
+        _shrubSystem?.Tick(Time.deltaTime);
     }
 
     void UpdateShrubs()
     {
         if (_shrubRoot == null) return;
-        bool sweeping = Sweeping;   // F4 running: J and K (load changes) are ignored
+        bool sweeping = Sweeping;   // F4 running: J, K and F3 (load changes) are ignored
         if (Input.GetKeyDown(KeyCode.J) && !sweeping)
         {
             shrubsEnabled = !shrubsEnabled;
-            foreach (var s in _shrubs) if (s != null) s.drawEnabled = shrubsEnabled;   // buffers and meshes stay: no rebuild hitch
+            ApplyShrubPath();   // buffers and meshes stay: no rebuild hitch
         }
+        if (Input.GetKeyDown(KeyCode.F3) && !sweeping)
+            SetShrubPath((ShrubPath)(((int)shrubPath + 1) % 3));
         if (Input.GetKeyDown(KeyCode.K) && !sweeping)
         {
             _shrubDebug = (_shrubDebug + 1) % 3;
             foreach (var s in _shrubs) if (s != null) s.debugView = _shrubDebug;
+            if (_shrubSystem != null) _shrubSystem.debugView = _shrubDebug;
         }
         // stats: a few small GPU readbacks, twice a second and only while the HUD is up (all from the Game camera:
-        // statsCamera = _cam)
-        if (showStats && shrubsEnabled && Time.unscaledTime - _shrubStatsAt > 0.5f)
+        // statsCamera = _cam). Only the renderer path is read here; the ShrubSystem reads its own back in Tick.
+        if (showStats && shrubsEnabled && !SystemPath && Time.unscaledTime - _shrubStatsAt > 0.5f)
         {
             _shrubStatsAt = Time.unscaledTime;
             System.Array.Clear(_shrubCounts, 0, _shrubCounts.Length);
@@ -491,8 +613,9 @@ public class GrassLab : MonoBehaviour
 
     string ShrubStats()
     {
-        if (!shrubsEnabled) return "shrubs off (J)";
-        if (_shrubs.Count == 0) return "shrubs: none built (species / compute / materials missing)";
+        if (!shrubsEnabled) return $"shrubs off (J), path {PathName(shrubPath)} (F3)";
+        if (SystemPath) return ShrubSystemStatsLine();
+        if (_shrubs.Count == 0) return "shrubs, path renderers (F3): none built (species / ShrubWind.compute / materials missing)";
         int built = 0, tris = 0;
         foreach (var s in _shrubs)
         {
@@ -507,8 +630,33 @@ public class GrassLab : MonoBehaviour
             : $"leaves built {built:N0}, not culled or drawn (2)";
         string leafCasters = !_tLeaves ? "0 (leaves off)" : !_tLeafShadows ? "0 (3 off)" : _shrubCounts[2].ToString("N0");
         string bark = _tBark ? $"bark verts submitted {_shrubBarkVerts:N0}" : "bark off (1)";
-        return $"shrubs on (J): {_shrubs.Count}, {leaves}   {bark}, LOD per shrub [{_shrubLods}] (LOD0 {tris:N0} tris total)\n" +
+        return $"shrubs on (J), path renderers (F3): {_shrubs.Count}, {leaves}   {bark}, LOD per shrub [{_shrubLods}] (LOD0 {tris:N0} tris total)\n" +
                $"   shadow casters: leaves {leafCasters}, bark meshes {_shrubBarkCasters}   wind {OnOff(_tWind)}, {_shrubSegsStepped:N0} segments stepped   cameras culled {_shrubCamsCulled}   occlusion {(_shrubs[0] != null && _shrubs[0].occlusionCulling ? "on" : "off")} (H)   debug (K): {dbg[_shrubDebug]}";
+    }
+
+    // F3 system paths: the ShrubSystem's own stats (Game camera's cull, read back twice a second in Tick).
+    string ShrubSystemStatsLine()
+    {
+        string path = PathName(shrubPath);
+        if (_shrubSystem == null) return $"shrubs, path {path} (F3): no ShrubSystem (ShrubSystem.compute / ShrubBarkInstanced.mat / ShrubLeafInstanced.mat missing)";
+        var st = _shrubSystem.Stats;
+        if (!st.valid) return $"shrubs on (J), path {path} (F3): {_shrubSystem.InstanceCount} instances, waiting for the first stats readback";
+        string[] dbg = { "off", "branch level", "wind response" };
+        bool tubes = shrubPath == ShrubPath.SystemTubes;
+        string tubeNote = tubes && (shrubTubeMaterial == null || shrubSystemSettings == null || shrubSystemSettings.tubeListCapacity <= 0)
+            ? " (no ShrubTube.mat / tube lists: mesh bark drawn)" : "";
+        string leaves = _tLeaves
+            ? $"leaves drawn near {st.leavesNear:N0} / far {st.leavesFar:N0}, frustum culled {st.leavesFrustum:N0}, occluded {st.leavesOccluded:N0}"
+            : "leaves not culled or drawn (2)";
+        string bark = !_tBark ? "bark off (1)"
+            : tubes && tubeNote.Length == 0
+                ? $"tubes drawn bin0/1/2 {st.tubesBin0:N0}/{st.tubesBin1:N0}/{st.tubesBin2:N0}, frustum culled {st.tubesFrustum:N0}, occluded {st.tubesOccluded:N0}"
+                : $"bark instances drawn {st.barkInstancesDrawn}, shadow-only {st.barkShadowOnlyDrawn}";
+        string leafCasters = !_tLeaves ? "0 (leaves off)" : !_tLeafShadows ? "0 (3 off)" : st.leavesShadow.ToString("N0");
+        string barkCasters = tubes && tubeNote.Length == 0 ? $"tube strands {st.tubesShadow:N0}" : $"shadow-only bark instances {st.barkShadowOnlyDrawn}";
+        return $"shrubs on (J), path {path} (F3){tubeNote}: instances {st.instances}, visible {st.instancesVisible}, frustum culled {st.instancesFrustum}, occluded {st.instancesOccluded}, shadow only {st.instancesShadowOnly}\n" +
+               $"   parts: {leaves}   {bark}   bark verts submitted {st.barkVertsSubmitted:N0}\n" +
+               $"   shadow casters: leaves {leafCasters}, {barkCasters}   wind {OnOff(_tWind)}, slots {_shrubSystem.WindSlotsActive}, {_shrubSystem.SegmentsStepped:N0} segments stepped   lists full: leaf {st.leafListFull * 100f:F0}%  bark {st.barkListFull * 100f:F0}%  tube {st.tubeListFull * 100f:F0}%   occlusion {OnOff(_shrubSystem.occlusionCulling)} (H)   debug (K): {dbg[Mathf.Clamp(_shrubDebug, 0, 2)]}";
     }
 
     void OnDisable()
@@ -999,7 +1147,7 @@ public class GrassLab : MonoBehaviour
             ToggleLine() + "\n" +
             (PlantCullFreeze.Active ? "cull frozen (F2): grass and shrubs keep the frozen eye, planes and Hi-Z pyramid (yellow frustum); F2 releases\n" : "") +
             (_perf != null && !string.IsNullOrEmpty(_perf.SweepTable) ? "F4 sweep:\n" + _perf.SweepTable + "\n" : "") +
-            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, Y straws, U flowers, I stands, P weeds, J shrubs, K shrub debug view, 1-6 part toggles, F2 freeze cull, F4 sweep (load keys ignored while it runs), R rescatter, F1 stats";
+            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, Y straws, U flowers, I stands, P weeds, J shrubs, K shrub debug view, 1-6 part toggles, F2 freeze cull, F3 shrub path, F4 sweep (load keys ignored while it runs), R rescatter, F1 stats";
         if (Time.unscaledTime - _hudHeightAt > 0.25f || _hudHeight <= 0f)
         {
             _hudHeight = GUI.skin.label.CalcHeight(new GUIContent(s), 890f);

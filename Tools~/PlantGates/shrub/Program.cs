@@ -25,10 +25,84 @@ public static class Program {
         var d2 = ShrubBuild.BuildFromSkeleton(sk2, s, seed, false);
         bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
         Console.WriteLine("     deterministic " + same + "  bytes seg " + d.Segments.Length*80 + " leaves " + d.Leaves.Length*32 + " vols " + d.Volumes.Length*80 + " leafSize " + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeaf>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegment>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeafVolume>()); }
+      TubeVerts(d);
+      if (seed == 11u) TubeChecks(d, s);
       if (args.Length > 1) Dump(d, args[1] + "/dump_" + seed + ".txt");
     }
     return 0;
   }
+  // Task 6: modelled bark vertices per pass, tubes (ShrubTubeCpu.PickBin at a 1080p, 60 deg camera, drops excluded; the
+  // whole template counted, as the GPU runs it) vs the LOD mesh ShrubSystem would draw at that distance (10 / 24 m bands).
+  static void TubeVerts(ShrubData d) {
+    float pa = ShrubTubeCpu.PixelAngle(60f, 1080f);
+    var sb = new System.Text.StringBuilder("     tVerts");
+    foreach (float D in new[] { 5f, 15f, 30f }) {
+      int verts = 0, used = 0, drop = 0; var bins = new int[3];
+      for (int ti = 0; ti < d.Tubes.Length; ti++) { var tb = d.Tubes[ti];
+        float r0 = d.Segments[tb.Segment(0)].axisRadius0.w;
+        int bin = ShrubTubeCpu.PickBin(D, r0, pa, tb.Level, ShrubTubeCpu.PartHash(0u, ti), out bool dr);
+        if (dr) { drop++; continue; }
+        bins[bin]++; verts += ShrubTubeCpu.VerticesPerInstance(bin); used += ShrubTubeCpu.UsedVertices(bin, tb.Count); }
+      var mg = D < 10f ? d.BarkGeometry : D < 24f ? d.BarkLodGeometry[0] : d.BarkLodGeometry[1];
+      sb.Append($" | {D,2:F0} m tube {verts,6} (used {used,6}; bins {bins[0]}/{bins[1]}/{bins[2]} drop {drop}) mesh {mg.Positions.Length,6}");
+    }
+    int c1 = 0, c2 = 0, c3 = 0, c4 = 0; foreach (var tb in d.Tubes) { if (tb.Count == 1) c1++; else if (tb.Count == 2) c2++; else if (tb.Count == 3) c3++; else c4++; }
+    int lod0All = 0; foreach (var tb in d.Tubes) lod0All += ShrubTubeCpu.VerticesPerInstance(ShrubTubeCpu.MinBin(tb.Level));
+    sb.Append($" | strands {d.Tubes.Length} (count 1/2/3/4: {c1}/{c2}/{c3}/{c4}) all-near {lod0All} vs mesh LOD0 {d.BarkGeometry.Positions.Length} = x{lod0All / (float)Math.Max(1, d.BarkGeometry.Positions.Length):F2}");
+    Console.WriteLine(sb.ToString());
+  }
+
+  // Task 6: the three ShrubTubeTests checks on the harness build settings (not the species asset): rings vs the LOD0
+  // mesh, joints bit-equal at rest and after 1 s of 20 m/s, leaf bases on the centreline.
+  static void TubeChecks(ShrubData d, ShrubBuildSettings s) {
+    var g = d.BarkGeometry; int n = g.Positions.Length, rings = 0, sunk = 0; float wc = 0, wr = 0; string at = "";
+    for (int i = 0; i < n;) {
+      if (g.Uv0[i].z == 0f) { i++; continue; }
+      int j = i + 1; while (j < n && g.Uv1[j] == g.Uv1[i] && g.Uv0[j].y == g.Uv0[i].y && g.Uv0[j].z != 0f) j++;
+      int sides = j - i - 1; Vector3 mean = Vector3.zero; for (int k = 0; k < sides; k++) mean += g.Positions[i + k]; mean /= sides;
+      float rm = 0; for (int k = 0; k < sides; k++) rm += (g.Positions[i + k] - mean).magnitude; rm /= sides;
+      int seg = (int)(g.Uv1[i].x + 0.5f); float t = g.Uv1[i].y; var sg = d.Segments[seg];
+      bool isSunk = g.Uv0[i].y < sg.wind.y + t * sg.Length - 1e-5f; Vector3 c; float r;
+      if (isSunk) { ShrubTubeCpu.StartRingAt(d, s, seg, null, out c, out _, out r); sunk++; } else ShrubTubeCpu.RingAt(d, s, seg, t, null, out c, out _, out r);
+      float ec = (c - mean).magnitude, er = Math.Abs(r - rm); if (ec > wc || er > wr) at = $"seg {seg} t {t:F3} sunk {isSunk} sides {sides}";
+      wc = Math.Max(wc, ec); wr = Math.Max(wr, er); rings++; i = j; }
+    var st = ShrubWindModel.CreateState(d); float dt = 1f / 60f;
+    ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true);
+    for (int k = 0; k < 60; k++) ShrubWindModel.Step(d, st, p => new Vector4(20f, 0f, 0f, 0.5f), dt, k * dt, false);
+    int joints = 0, bad = 0, order = 0; float moved = 0;
+    for (int ti = 1; ti < d.Tubes.Length; ti++) { var tb = d.Tubes[ti]; if (tb.FirstOfAxis) continue; var b4 = d.Tubes[ti - 1];
+      if (b4.axisStart != tb.axisStart || b4.Segment(b4.Count - 1) != tb.Prev) order++;
+      for (int bin = 0; bin < 3; bin++) { int R = ShrubTubeCpu.BinRingsPerSegment[bin], S = ShrubTubeCpu.BinSides[bin];
+        for (int side = 0; side <= S; side++) foreach (var state in new[] { null, st }) {
+          Vector3 a = ShrubTubeCpu.RingPoint(d, s, ti, 0, side, bin, state), b = ShrubTubeCpu.RingPoint(d, s, ti - 1, b4.Count * R, side, bin, state);
+          if (!(a.x == b.x && a.y == b.y && a.z == b.z)) bad++;
+          if (state != null) moved = Math.Max(moved, (a - ShrubTubeCpu.RingPoint(d, s, ti, 0, side, bin, null)).magnitude); } }
+      joints++; }
+    float wl = 0; foreach (var l in d.Leaves) { var bb = ShrubWindModel.LeafBase(d, ShrubWindModel.CreateState(d), l);
+      ShrubTubeCpu.RingAt(d, s, l.Segment, l.T, null, out Vector3 c, out _, out _); wl = Math.Max(wl, (bb - c).magnitude); }
+    int nanT = 0; for (int ti = 0; ti < d.Tubes.Length; ti++) { var tb = d.Tubes[ti]; for (int bin = 0; bin < 3; bin++) {
+      int R = ShrubTubeCpu.BinRingsPerSegment[bin]; for (int ring = 0; ring <= tb.Count * R; ring++) { var p = ShrubTubeCpu.RingPoint(d, s, ti, ring, 1, bin, st); if (float.IsNaN(p.x + p.y + p.z)) nanT++; } } }
+    // CSTubeCull's box: the moved end points + maxRadius must hold every ring point, at rest, after the 20 m/s run and
+    // after 3 s of a gusting 30 m/s (WindProg's stress wind)
+    var st2 = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, st2, p => Vector4.zero, dt, 0f, true);
+    for (int k = 0; k < 180; k++) { float tt = k * dt; ShrubWindModel.Step(d, st2, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(tt * 3f + p.x)), 0, 9f * Mathf.Cos(tt * 2.3f), 1f), dt, tt, false); }
+    int outBox = 0; float worstOut = 0f, minSlack = 1e9f;
+    foreach (var state in new[] { null, st, st2 })
+      for (int ti = 0; ti < d.Tubes.Length; ti++) { var tb = d.Tubes[ti];
+        Vector3 lo = new Vector3(1e9f, 1e9f, 1e9f), hi = -lo;
+        for (int k = 0; k < tb.Count; k++) { int sg = tb.Segment(k); var seg = d.Segments[sg];
+          Vector3 pv = state == null ? seg.Pivot : state.frames[sg].pivot; lo = Vector3.Min(lo, pv); hi = Vector3.Max(hi, pv);
+          if (k + 1 == tb.Count) { Vector3 e = state == null ? seg.End : ShrubWindModel.MovePoint(state.frames[sg], seg, 1f, seg.End); lo = Vector3.Min(lo, e); hi = Vector3.Max(hi, e); } }
+        lo -= Vector3.one * tb.maxRadius; hi += Vector3.one * tb.maxRadius;
+        for (int bin = 0; bin < 2; bin++) { int R = ShrubTubeCpu.BinRingsPerSegment[bin], S = ShrubTubeCpu.BinSides[bin];
+          for (int ring = 0; ring <= tb.Count * R; ring++) for (int side = 0; side < S; side++) {
+            var p = ShrubTubeCpu.RingPoint(d, s, ti, ring, side, bin, state);
+            float o = Math.Max(Math.Max(Math.Max(lo.x - p.x, p.x - hi.x), Math.Max(lo.y - p.y, p.y - hi.y)), Math.Max(lo.z - p.z, p.z - hi.z));
+            if (o > 0f) { outBox++; worstOut = Math.Max(worstOut, o); } else minSlack = Math.Min(minSlack, -o); } } }
+    Console.WriteLine($"     TUBEBOX outside {outBox} worst {worstOut * 1000f:F3} mm (rest, 20 m/s, 30 m/s gusts; bins 0-1)");
+    Console.WriteLine($"     TUBETEST rings {rings} (sunk {sunk}) worst centre {wc * 1000f:F4} mm radius {wr * 1000f:F4} mm at {at} | joints {joints} bad {bad} order {order} (wind moved them up to {moved * 100f:F1} cm) | leaf base {wl * 1000f:F3} mm | NaN {nanT}");
+  }
+
   static void Dump(ShrubData d, string path) {
     var sb = new System.Text.StringBuilder();
     foreach (var x in d.Segments) { var a = x.Pivot; var b = x.End; sb.AppendLine($"S {a.x} {a.y} {a.z} {b.x} {b.y} {b.z} {x.axisRadius0.w} {x.level}"); }

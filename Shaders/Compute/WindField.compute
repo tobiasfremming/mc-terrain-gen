@@ -54,7 +54,7 @@ float4 _InteractOriginCs; // interaction: the same
 int4 _InteractShift;      // xy: last frame's texel = this frame's + shift
 float4 _Global;           // xy global vector (m/s, x strengthScale), z globalSpeed, w strengthScale
 float4 _Pressure;         // x gain, y coriolis, z softness (v / (1 + softness |v|)), w large-layer warp (noise units)
-float4 _PressureInv;      // xyz 1 / scale of the large, mid, small layer (1 / m)
+float4 _PressureInv;      // xyz 1 / scale of the large, mid, small layer (1 / m), w front strength (0 without a WindSystem)
 float4 _PressureW;        // xyz layer weights
 int4 _Octaves;            // xyz fBm sub-octaves per layer (those of at least 2.5 texels; 0 = layer off)
 float4 _Advect;           // xy large-layer offset, zw mid-layer offset (noise units)
@@ -62,7 +62,7 @@ float4 _Advect2;          // xy small-layer offset (noise units)
 float4 _Evolve;           // xyz evolve time per layer (noise units)
 float4 _Gust;             // xy global wind direction (unit, world x / z), z 1 / along scale, w 1 / across scale (1 / m)
 float4 _Gust2;            // x scroll (along noise units), y evolve time, z coverage offset, w gustStrength
-float4 _Gust3;            // x tail tap distance (along noise units), y band half-width (gustBand / 2), z shift across the wind (noise units)
+float4 _Gust3;            // x tail tap distance (along noise units), y band half-width (gustBand / 2), z shift across the wind (noise units), w gustScale / frontScale
 float4 _Spring;           // x k = (2 pi responseHz)^2, y damping 2 zeta omega, z max |push|, w substeps
 float4 _Lean;             // x leanMax (rad), y 1 / leanU0^2
 float _Dt;
@@ -179,6 +179,16 @@ float WindGust(float2 xz)
     return s;
 }
 
+// The swell at world x/z: 1 - amp (lull) .. 1 + amp (front). The gust layer's wind frame, _Gust3.w = gustScale / frontScale as fine, so the
+// fronts travel and turn with the gusts.
+float WindFront(float2 xz, float amp)
+{
+    float2 d = _Gust.xy;
+    float2 g = float2(dot(xz, d) * _Gust.z + _Gust2.x, (xz.y * d.x - xz.x * d.y) * _Gust.w + _Gust3.z) * _Gust3.w;
+    float n = WindValueNoise3(float3(g + float2(71.3, 19.7), _Gust2.y + 57.9));
+    return 1.0 + amp * (2.0 * smoothstep(0.25, 0.75, n) - 1.0);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void CSAdvectVorticles(uint3 id : SV_DispatchThreadID)
@@ -205,7 +215,9 @@ void CSWind(uint3 id : SV_DispatchThreadID)
     {
         float4 b = WindBaseSample(xz);
         steady = b.xy;
-        speed = max(length(b.xy), _WindBaseParams.w * _WindBaseParams.y) * lerp(0.6, 1.4, saturate(b.w));
+        float front = WindFront(xz, _PressureInv.w * lerp(0.7, 1.3, saturate(b.w)));
+        steady *= front;
+        speed = max(length(b.xy), _WindBaseParams.w * _WindBaseParams.y) * lerp(0.6, 1.4, saturate(b.w)) * front;
     }
     float2 wind = (steady + WindNoiseVelocity(xz, speed)) * (1.0 + _Gust2.w * gust);
     float2 vort = 0.0;

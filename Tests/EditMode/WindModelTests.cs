@@ -64,6 +64,16 @@ namespace TerrainGen.Tests
         // ---- world
 
         [Test]
+        public void Grass_CalmStirsStormDoesNotPin()
+        {
+            float Felt(float u) => u * WindTimeline.GrassFactor(u, 4f, 0.5f);
+            Assert.AreEqual(4f, Felt(4f), 1e-4f, "the tuned wind is untouched");
+            Assert.Greater(Felt(1.4f), 2.2f); Assert.Less(Felt(9f), 6.1f); Assert.Less(Felt(0f), 0.5f);
+            for (float u = 0f; u < 20f; u += 0.5f) Assert.Greater(Felt(u + 0.5f), Felt(u), "more wind is always more");
+            Assert.AreEqual(9f, 9f * WindTimeline.GrassFactor(9f, 4f, 1f), 1e-4f, "response 1 is the real wind");
+        }
+
+        [Test]
         public void World_IsPureFunctionOfTime()
         {
             var m = new WindModel(Map(), P());
@@ -353,6 +363,72 @@ namespace TerrainGen.Tests
         {
             for (int i = 0; i < 3000; i++) { if (w.TryTake(out var r)) return r; Thread.Sleep(10); }
             Assert.Fail("the worker never answered"); return null;
+        }
+
+        // ---- the live levels
+
+        static WindWorker.Result Grid(WindWorker w, WindModel m, double x, double z, double t, WindTerms terms = WindTerms.All)
+        {
+            double cell = m.p.localCell;
+            w.Post(new WindWorker.Request { model = m, layer = WindLayer.Local, x0 = x - 64 * cell, z0 = z - 64 * cell, cell = cell, nx = 128, nz = 128, time = t, height = 2f, terms = terms });
+            return Wait(w);
+        }
+
+        static float Alike(float[] a, float[] b, int shift = 0)
+        {
+            double ma = 0, mb = 0, ab = 0, aa = 0, bb = 0; int n = 0;
+            for (int j = 16; j < 112; j++) for (int i = 24; i < 104; i++) { ma += a[j * 128 + i]; mb += b[j * 128 + i + shift]; n++; }
+            ma /= n; mb /= n;
+            for (int j = 16; j < 112; j++) for (int i = 24; i < 104; i++) { double p = a[j * 128 + i] - ma, q = b[j * 128 + i + shift] - mb; ab += p * q; aa += p * p; bb += q * q; }
+            return (float)(ab / Math.Sqrt(aa * bb + 1e-12));
+        }
+
+        static float[] Speeds(WindWorker.Result r) => Array.ConvertAll(r.samples, s => s.Speed);
+
+        [Test]
+        public void Eddies_LocalMapChangesWithinTwoMinutes_AndStaysBounded()
+        {
+            var (m, x, z) = Local(Hills);
+            using (var w = new WindWorker())
+            {
+                float[] start = null; float most = 0f, mean = 0f;
+                for (int k = 0; k <= 60; k++)
+                {
+                    var v = Speeds(Grid(w, m, x, z, 900 + 8 * k));
+                    if (k == 45) start = v;
+                    if (k >= 45) foreach (float s in v) { Assert.IsFalse(float.IsNaN(s)); most = Mathf.Max(most, s); mean += s / (v.Length * 16); }
+                    if (k == 60) Assert.Less(Alike(start, v), 0.8f, "the pattern moves on in two minutes of world time");
+                }
+                var calm = Speeds(Grid(w, m, x, z, 1320, WindTerms.All & ~WindTerms.Eddies)); float before = 0f; foreach (float s in calm) before += s / calm.Length;
+                Assert.Less(Mathf.Abs(mean - before), 0.35f * before, "gusts come and go; the general wind stays what the level above says");
+                Assert.Less(most, 5f * before);
+            }
+        }
+
+        [Test]
+        public void Eddies_RegionWindReachesTheLocalLevel()
+        {
+            var (m, x, z) = Local((a, b) => 0f);
+            var s = m.NewState(); m.world.Evaluate(900, s);
+            Vector2 alone = m.Sample(s, x, z, 2f).Horizontal;
+            s.region.on = true; s.region.cell = 250; s.region.x0 = x - 64 * 250; s.region.z0 = z - 64 * 250;
+            for (int c = 0; c < s.region.wind.Length; c++) s.region.wind[c] = new Vector2(0f, 3f);
+            Vector2 pushed = m.Sample(s, x, z, 2f).Horizontal;
+            Assert.Greater(pushed.y - alone.y, 0.8f, "a gust of the region is felt at the ground of the local level");
+        }
+
+        [Test]
+        public void Eddies_DriftDownwindAndSurviveTheViewerMoving()
+        {
+            var p = P(); var given = new Vector2(6f, 0f); const double cell = 32;
+            var e = new WindEddies(cell, 380f, 0.8f, p, 5);
+            for (int k = 0; k <= 40; k++) e.Advance(8 * k, 0, 0, 0.5f, (a, b) => given);
+            var a0 = (float[])e.now.pressure.Clone();
+            for (int k = 1; k <= 4; k++) e.Advance(320 + 8 * k, 0, 0, 0.5f, (a, b) => given);
+            Assert.Greater(Alike(a0, e.now.pressure, 6), Alike(a0, e.now.pressure, -6) + 0.2f, "32 s at 6 m/s: six cells downwind");
+            var b0 = (Vector2[])e.now.wind.Clone();
+            e.Advance(352, 10 * cell, 0, 0.5f, (a, b) => given);
+            Assert.IsTrue(e.now.wind[64 * 128 + 50] == b0[64 * 128 + 60], "the air stays where it is on the map");
         }
 
         [Test]

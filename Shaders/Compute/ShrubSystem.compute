@@ -22,6 +22,14 @@
 //                 leafCount exit. As ShrubWind.compute's CSLeafCull per leaf (thinning, the sphere as a box, frustum,
 //                 Hi-Z, near / far LOD), the shadow list for every listed instance that may cast, the camera lists only
 //                 for camera-visible ones. Entries uint2 (instance, local leaf).
+// CSTubeCull      (Task 6) DispatchIndirect like CSLeafCull, x = ceil(maxTubes / 64), y = listed instance; threads past
+//                 the variant's tubeCount exit. Per bark strand (ShrubTube): the box of its moved centreline end points
+//                 (each segment's moved pivot + the last one's moved end) grown by the build's maxRadius (x scale); the bin
+//                 pick (ShrubTubeCpu.PickBin: pixels of the strand's thickest radius, dithered per part; below ~0.5 px
+//                 dropped, from the shadow list too); the shadow list (drawn with ShrubSystemSettings.tubeShadowBin's
+//                 template) for every listed instance that may cast, swept along the light (no Hi-Z); for camera-visible
+//                 instances frustum, Hi-Z box, then the bin. Entries uint2 (instance, local tube) into tube bins 0-2 and
+//                 the tube shadow list.
 // CSFinalize      clamps every count to its list's capacity (entries past it were never written).
 //
 // D3D11: counters are Structured | CopySource buffers, CopyBuffer'd into IndirectArguments | CopyDestination buffers of
@@ -31,6 +39,7 @@
 #pragma kernel CSInstanceCull
 #pragma kernel CSLeafCull
 #pragma kernel CSFinalize
+#pragma kernel CSTubeCull
 
 #define MC_AA_NO_DERIVATIVES
 #define WIND_NO_BASE   // its textures are bound by hand
@@ -68,6 +77,7 @@ StructuredBuffer<int> _DepthStart;            // per variant: depthCount entries
 StructuredBuffer<float2> _SegVolume;          // per packed segment: x its local volume (-1 none), y distance factor
 StructuredBuffer<ShrubLeafVolume> _Volumes;
 StructuredBuffer<ShrubLeaf> _Leaves;
+StructuredBuffer<ShrubTube> _Tubes;
 StructuredBuffer<uint4> _WindSlots;           // per CSStep group: (instance, reset, asuint(ramp), 0)
 RWStructuredBuffer<ShrubSegState> _SegState;  // wind pool: slot x _SegStride + local segment
 RWStructuredBuffer<ShrubSegFrame> _SegFrames;
@@ -101,7 +111,8 @@ float4 _ShrubEye;          // xyz eye (world)
 float4 _ShrubThin;         // ShrubKeepFraction
 float4 _ShrubFrustum[6];   // world planes (xyz normal pointing in, w distance)
 float4 _ShrubSun;          // xyz the direction shadows fall, w 1 = instances may cast (bark or leaves), 0 none
-float4 _ShrubShadow;       // x shadow distance (m), y 1 = leaves cast
+float4 _ShrubShadow;       // x shadow distance (m), y 1 = leaves cast, z 1 = bark tubes cast (Task 6)
+float4 _ShrubTubeLod;      // x pixel angle (rad per pixel of the camera), y drop px, z bin 0 px, w bin 1 px (ShrubTubeCpu)
 float _ShrubWindReach0;    // = ShrubSystemCpu.WindReach: x height + this (0.5)
 float _ShrubWindReachK;    // 0.35
 
@@ -505,6 +516,80 @@ void CSLeafCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint lod = dist >= _ShrubThin.z + 3.0 * (ShrubHash01(li * 0x2C1B3C6Du + 0x297A2D39u + inst.hash) - 0.5) ? 1u : 0u;
     InterlockedAdd(_ShrubCounters[(SHRUB_DRAW_LEAF_NEAR + lod) * 5u + 1u], 1u, slot);
     if (slot < _ShrubCaps.x) _ShrubPartList[(lod == 0u ? _ShrubListOffsets.x : _ShrubListOffsets.y) + slot] = uint2(listed.x, li);
+}
+
+// ---- bark tubes (Task 6) -------------------------------------------------------------------------------------------
+// = ShrubTubeCpu.PickBin
+uint ShrubTubeMinBin(uint level) { return level <= 1u ? 0u : level == 2u ? 1u : 2u; }
+
+int ShrubTubePickBin(float dist, float radius, uint level, uint hash)
+{
+    float h = ShrubHash01(hash);
+    float px = radius / max(dist * _ShrubTubeLod.x, 1e-9);
+    if (px < _ShrubTubeLod.y * (0.6 + 0.8 * h)) return -1;
+    float jit = 0.8 + 0.4 * h;
+    uint bin = px >= _ShrubTubeLod.z * jit ? 0u : px >= _ShrubTubeLod.w * jit ? 1u : 2u;
+    return (int)max(bin, ShrubTubeMinBin(level));
+}
+
+[numthreads(64, 1, 1)]
+void CSTubeCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint2 listed = _ShrubListedInstances[gid.y];
+    ShrubInstance inst = _Instances[listed.x];
+    ShrubVariant v = _Variants[inst.variant];
+    uint ti = gid.x * 64u + gtid.x;
+    if (ti >= (uint)v.tubeCount) return;
+    ShrubTube tb = _Tubes[(uint)v.firstTube + ti];
+    uint count = (tb.flags >> 6) & 7u;
+    uint fs = (uint)v.firstSegment;
+
+    // the moved centreline: every segment's moved pivot (= the previous one's moved end) and the last one's moved end
+    float3 lo = 1e30, hi = -1e30;
+    float r0 = 0.0;
+    float3 restPivot0 = 0.0;
+    [unroll] for (uint k = 0u; k < 4u; k++)
+    {
+        if (k >= count) break;
+        uint seg = ShrubTubeSegment(tb, k);
+        ShrubSegment s = _Segments[fs + seg];
+        ShrubSegFrame f = ShrubSlotFrameRO(inst.windSlot, seg, s);
+        lo = min(lo, f.pivot.xyz); hi = max(hi, f.pivot.xyz);
+        if (k == 0u) { r0 = s.axisRadius0.w; restPivot0 = s.pivotLength.xyz; }
+        if (k + 1u == count)
+        {
+            float3 e = FramePoint(f, s, 1.0);
+            lo = min(lo, e); hi = max(hi, e);
+        }
+    }
+    float sc = inst.posScale.w;
+    float3 co = 0.5 * (lo + hi);
+    float3 eo = 0.5 * (hi - lo) * sc;
+    float3 c = ShrubInstancePoint(inst, co);
+    float3 e = abs(ShrubInstanceDir(inst, float3(eo.x, 0.0, 0.0))) + abs(ShrubInstanceDir(inst, float3(0.0, eo.y, 0.0)))
+             + abs(ShrubInstanceDir(inst, float3(0.0, 0.0, eo.z))) + tb.maxRadius * sc;
+    // the box (above) moves with the wind; the LOD distance is from the strand's REST first pivot, so the drop / bin
+    // only changes when the camera moves (no flicker at the sway frequency near a threshold; review fix 1)
+    float dist = distance(ShrubInstancePoint(inst, restPivot0), _ShrubEye.xyz);
+    // below ~0.5 px on screen the strand is dropped from the camera bins AND the shadow list (its shadow is as thin)
+    int bin = ShrubTubePickBin(dist, r0 * sc, tb.flags & 7u, ShrubTubePartHash(inst.hash, ti));
+    if (bin < 0) return;
+
+    uint slot;
+    if ((listed.y & SHRUB_VIS_SHADOW) != 0u && _ShrubShadow.z > 0.5 && dist < _ShrubShadow.x + length(e))
+    {
+        float3 hs = _ShrubSun.xyz * (0.5 * ShrubShadowSweep(inst, v));
+        if (ShrubInFrustumBox(c + hs, e + abs(hs)))
+        {
+            InterlockedAdd(_ShrubCounters[SHRUB_DRAW_TUBE_SHADOW * 5u + 1u], 1u, slot);
+            if (slot < _ShrubCaps.y) _ShrubPartList[_ShrubTubeOffsets.w + slot] = uint2(listed.x, ti);
+        }
+    }
+    if ((listed.y & SHRUB_VIS_CAMERA) == 0u) return;
+    if (!ShrubInFrustumBox(c, e)) { InterlockedAdd(_ShrubCounters[SHRUB_C_TUBE_FRUSTUM], 1u, slot); return; }
+    if (ShrubHiZOccludedBox(c, e)) { InterlockedAdd(_ShrubCounters[SHRUB_C_TUBE_OCCLUDED], 1u, slot); return; }
+    InterlockedAdd(_ShrubCounters[(SHRUB_DRAW_TUBE0 + (uint)bin) * 5u + 1u], 1u, slot);
+    if (slot < _ShrubCaps.y) _ShrubPartList[_ShrubTubeOffsets[(uint)bin] + slot] = uint2(listed.x, ti);
 }
 
 [numthreads(64, 1, 1)]

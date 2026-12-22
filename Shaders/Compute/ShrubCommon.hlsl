@@ -97,14 +97,15 @@ struct ShrubInstance
     uint flags;          // bit 0 alive
 };
 
-struct ShrubTube        // filled by Task 6
+// One bark strand (Task 6; mirror ShrubData.cs ShrubTube, CPU mirror ShrubTubeCpu.cs): <= 4 consecutive segments of an axis.
+struct ShrubTube
 {
-    uint segs01, segs23;
-    uint nextPrev;
-    uint sinkParentR;
-    uint flags;
-    float maxRadius;
-    uint axisStart;
+    uint segs01, segs23;   // 16-bit segment ids (low half first), 0xFFFF unused
+    uint nextPrev;         // 16-bit next segment after the strand | previous one << 16, 0xFFFF none
+    uint sinkParentR;      // f16 sink | f16 parent radius at the sprout << 16
+    uint flags;            // 0-2 level, 3 root, 4 straight, 5 collar, 6-8 count, 9 firstOfAxis, 10 endsAxis
+    float maxRadius;       // reach around the moved centreline end points (object space, m)
+    uint axisStart;        // the axis's first segment
     uint pad;
 };
 
@@ -291,6 +292,132 @@ float3 ShrubInstanceToObject(ShrubInstance inst, float3 w)
     return ShrubQRotate(float4(-inst.rotation.xyz, inst.rotation.w), w - inst.posScale.xyz) / max(inst.posScale.w, 1e-6);
 }
 float3 ShrubInstanceToObjectDir(ShrubInstance inst, float3 d) { return ShrubQRotate(float4(-inst.rotation.xyz, inst.rotation.w), d); }
+
+// ---- bark tubes (Task 6; mirror: ShrubTubeCpu.cs and ShrubBuild.RingRadius / Hermite / Hash / ValueNoise) -------------
+#define SHRUB_TUBE_NONE 0xFFFFu
+#define SHRUB_TUBE_ROOT (1u << 3)
+#define SHRUB_TUBE_STRAIGHT (1u << 4)
+#define SHRUB_TUBE_COLLAR (1u << 5)
+#define SHRUB_TUBE_FIRST (1u << 9)
+#define SHRUB_TUBE_ENDS (1u << 10)
+
+uint ShrubTubeSegment(ShrubTube tb, uint k)
+{
+    uint w = k < 2u ? tb.segs01 : tb.segs23;
+    return (k & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16);
+}
+
+// = ShrubTubeCpu.PartHash (the bin pick's per-part dither)
+uint ShrubTubePartHash(uint instanceHash, uint tube) { return tube * 0x9E3779B9u + instanceHash; }
+
+// = ShrubBuild.Hash / Hash01 (bit-compatible integer hash: the lumps land where the mesh bark has them)
+uint ShrubBuildHash(uint a, uint b)
+{
+    uint h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u) * 0x85EBCA77u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du;
+    h ^= h >> 12; h *= 0x297A2D39u;
+    h ^= h >> 15;
+    return h;
+}
+float ShrubBuildHash01(uint h) { return (float)(h >> 8) * (1.0 / 16777216.0); }
+
+// = ShrubBuild.ValueNoise, + its derivative
+float ShrubTubeValueNoise(float x, out float dndx)
+{
+    precise float fl = floor(x);
+    precise float f = x - fl;
+    int i = (int)fl;
+    float a = ShrubBuildHash01(ShrubBuildHash((uint)i, 0x10A0u)), b = ShrubBuildHash01(ShrubBuildHash((uint)(i + 1), 0x10A0u));
+    precise float sm = f * f * (3.0 - 2.0 * f);
+    dndx = (b - a) * 6.0 * f * (1.0 - f);
+    precise float n = a + (b - a) * sm;
+    return n;
+}
+
+// = ShrubBuild.RingRadius (taper, collar / root flare, the parent clamp, lumps), + dr/ds along the axis for the normal
+// (analytic: the mesh takes a central difference). bark0 = (lumpAmplitude, lumpLength, ovality, collar), bark1 =
+// (collarLength, rootFlare, minRadius, 0): the species' build constants (ShrubSystem, per system). dBase = d baseR / ds.
+float ShrubTubeRadius(float baseR, float dBase, float distFromPivot, float flare, float ownR, float parentR, bool isRoot,
+                      float alongM, float axisHash, float4 bark0, float4 bark1, out float slope)
+{
+    precise float d = max(0.0, distFromPivot);
+    precise float L = max(1e-4, bark1.x * ownR);
+    precise float ex = exp(-d / L);
+    precise float f = 1.0 + flare * ex;
+    precise float r = baseR * f;
+    float dr = dBase * f + (distFromPivot > 0.0 ? -baseR * flare * ex / L : 0.0);
+    if (!isRoot && parentR > 0.0)
+    {
+        precise float cap = max(baseR, 0.75 * parentR);
+        if (r > cap) dr = baseR >= 0.75 * parentR ? dBase : 0.0;
+        r = min(r, cap);
+    }
+    float ll = max(1e-3, bark0.y);
+    float dn;
+    precise float n = ShrubTubeValueNoise(alongM / ll + axisHash * 97.31, dn);
+    precise float lump = 1.0 + bark0.x * (2.0 * n - 1.0);
+    precise float rr = r * lump;
+    slope = rr > bark1.z ? clamp(dr * lump + r * bark0.x * 2.0 * dn / ll, -2.0, 2.0) : 0.0;
+    precise float o = max(bark1.z, rr);
+    return o;
+}
+
+float3 ShrubTubeNorm(float3 v, float3 fallback)
+{
+    precise float l2 = dot(v, v);
+    precise float3 n = l2 > 1e-8 ? v / sqrt(l2) : fallback;
+    return n;
+}
+
+// = ShrubBuild.Hermite
+void ShrubTubeHermite(float3 p0, float3 p1, float3 m0, float3 m1, float t, out float3 p, out float3 dv)
+{
+    precise float t2 = t * t, t3 = t2 * t;
+    precise float3 pp = (2.0 * t3 - 3.0 * t2 + 1.0) * p0 + (t3 - 2.0 * t2 + t) * m0 + (-2.0 * t3 + 3.0 * t2) * p1 + (t3 - t2) * m1;
+    precise float3 dd = (6.0 * t2 - 6.0 * t) * p0 + (3.0 * t2 - 4.0 * t + 1.0) * m0 + (-6.0 * t2 + 6.0 * t) * p1 + (3.0 * t2 - 2.0 * t) * m1;
+    p = pp; dv = dd;
+}
+
+// = ShrubTubeCpu.Centre: rest centre and unit tangent at t (SweepAxis's Hermite, node tangent = the normalised mean of the
+// adjacent axes; straight axes: the segment line). t >= 1 reads only the segment and axNext: both strands at a joint
+// rebuild the same bits.
+void ShrubTubeCentre(ShrubSegment g, float3 axPrev, float3 axNext, bool straight, float t, out float3 c, out float3 T)
+{
+    precise float3 a = g.pivotLength.xyz;
+    precise float3 ax = g.axisRadius0.xyz;
+    precise float len = g.pivotLength.w;
+    precise float3 b = a + ax * len;
+    bool isLine = straight || len < 1e-6;
+    if (t >= 1.0)
+    {
+        c = b;
+        T = isLine ? ax : ShrubTubeNorm(ax + axNext, ax);
+    }
+    else if (isLine)
+    {
+        precise float3 cl = a + (b - a) * t;
+        c = cl;
+        T = ax;
+    }
+    else
+    {
+        precise float3 m0 = ShrubTubeNorm(axPrev + ax, ax) * len;
+        precise float3 m1 = ShrubTubeNorm(ax + axNext, ax) * len;
+        float3 dv;
+        ShrubTubeHermite(a, b, m0, m1, t, c, dv);
+        T = ShrubTubeNorm(dv, ax);
+    }
+}
+
+// = ShrubTubeCpu.Seam: the recorded seam side projected onto the ring plane
+float3 ShrubTubeSeam(float3 side, float3 T)
+{
+    precise float3 u = side - T * dot(side, T);
+    if (dot(u, u) < 1e-10) u = float3(1.0, 0.0, 0.0) - T * T.x;
+    if (dot(u, u) < 1e-10) u = float3(0.0, 0.0, 1.0) - T * T.z;
+    precise float3 n = ShrubTubeNorm(u, float3(1.0, 0.0, 0.0));
+    return n;
+}
 
 // ---- leaf thinning with distance (per volume; the cull kernel and the vertex shader agree) --------------------------
 // thin: x start (m), y end (m), z LOD distance (m), w keep fraction at the end

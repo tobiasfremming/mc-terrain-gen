@@ -23,7 +23,7 @@ public class WindLab : MonoBehaviour
     public float treeSpacing = 13f, treeRadius = 700f;
 
     const int kMap = 4;   // screen pixels per grid cell
-    static readonly WindMapView[] kViews = { WindMapView.Speed, WindMapView.Shelter, WindMapView.Turbulence, WindMapView.Updraft, WindMapView.Elevation };
+    static readonly WindMapView[] kViews = { WindMapView.Speed, WindMapView.Pressure, WindMapView.Shelter, WindMapView.Turbulence, WindMapView.Updraft, WindMapView.Elevation };
 
     WindSystem _wind;
     IWindTerrain _terrain;
@@ -34,7 +34,9 @@ public class WindLab : MonoBehaviour
     GameObject _hills; Mesh _hillMesh; Material _hillMat;
     bool _showMap = true; int _view;
     // the map is computed and painted on its own worker, the main thread only uploads it
-    WindWorker _mapWorker; Texture2D _map; WindWorker.Request _mapShown; WindWorker.Result _mapOf; int _mapView = -1;
+    WindWorker _mapWorker; WindWorker.Result _mapOf; int _mapView = -1;
+    Texture2D _map, _mapBefore, _streakTex; WindWorker.Result _mapShown; WindWorldState _mapState; float _mapAt, _streakAt;
+    readonly WindStreaks _streaks = new WindStreaks(450); Color32[] _streakPixels;
 
     const float kLod1 = 30f, kLod2 = 80f, kNoCard = 130f;   // m from the camera: LOD1, LOD2, then impostor cards (without cards: nothing past kNoCard)
     volatile List<Matrix4x4>[] _placed;   // by variant; written once by the planting thread
@@ -58,6 +60,7 @@ public class WindLab : MonoBehaviour
             return;
         }
         if (grassLab != null) { grassLab.groundOverride = Height; grassLab.showStats = false; }   // its text lies under ours; F1 shows it
+        _wind.timeScale = weatherSpeed;
         _wind.SetClock(BreezyDay());
         DynamicGI.UpdateEnvironment();   // the scene has no baked light: without this the shade is black
         BuildHills();
@@ -65,6 +68,9 @@ public class WindLab : MonoBehaviour
         var cam = Camera.main;
         if (cam != null) cam.farClipPlane = Mathf.Max(cam.farClipPlane, 5000f);
     }
+
+    [Tooltip("Weather speed at Play ([ and ] change it). At 1 the wind takes many minutes to turn.")]
+    [Min(0f)] public float weatherSpeed = 8f;
 
     // The moment to start at: startHour of the day, of twelve over the year, whose wind here is nearest a fresh breeze (a calm day shows little).
     double BreezyDay()
@@ -195,7 +201,7 @@ public class WindLab : MonoBehaviour
         Interlocked.Increment(ref _treeJob);
         if (_hillMesh != null) Destroy(_hillMesh);
         if (_hillMat != null) Destroy(_hillMat);
-        if (_map != null) Destroy(_map);
+        foreach (var t in new[] { _map, _mapBefore, _streakTex }) if (t != null) Destroy(t);
         _mapWorker?.Dispose(); _mapWorker = null;
         if (_wind != null) _wind.placer = null;
     }
@@ -279,18 +285,34 @@ public class WindLab : MonoBehaviour
             if (_mapWorker.TryTake(out var r))
             {
                 int w = r.req.nx * kMap, h = r.req.nz * kMap;
-                if (_map == null) _map = new Texture2D(w, h, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+                Texture2D New() => new Texture2D(w, h, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+                bool cut = _mapShown == null || _mapShown.req.paint.view != r.req.paint.view;
+                if (_map == null) { _map = New(); _mapBefore = New(); _streakTex = New(); _streakPixels = new Color32[w * h]; }
+                (_map, _mapBefore) = (_mapBefore, _map);   // the picture before fades into the new one
                 _map.SetPixelData(r.pixels, 0);
                 _map.Apply(false);
-                _mapShown = r.req;
-                _mapWorker.Recycle(r);
+                _mapAt = cut ? -10f : Time.unscaledTime;
+                _mapWorker.Recycle(_mapShown);
+                _mapShown = r;
             }
         }
         catch (System.InvalidOperationException e) { Debug.LogException(e, this); _showMap = false; return; }
+        if (_mapShown != null && Time.unscaledTime - _streakAt > 0.033f)
+        {
+            float dt = Mathf.Min(Time.unscaledTime - _streakAt, 0.1f); _streakAt = Time.unscaledTime;
+            System.Array.Clear(_streakPixels, 0, _streakPixels.Length);
+            _streaks.Draw(_mapShown, kMap, dt, 5f, _streakPixels, Color.white);
+            _streakTex.SetPixelData(_streakPixels, 0);
+            _streakTex.Apply(false);
+        }
         if (!_mapWorker.Idle || _mapOf == _wind.Latest && _mapView == _view) return;
         _mapOf = _wind.Latest; _mapView = _view;
         var q = _mapOf.req;
-        q.paint = new WindMapPaint { scale = kMap, view = kViews[_view], arrowSpacing = 24, arrowFull = 12f };
+        q.paint = new WindMapPaint { scale = kMap, view = kViews[_view], arrowSpacing = 0, arrowFull = 12f };
+        _mapState ??= _wind.Model.NewState();
+        if (_mapState.w != _mapOf.state.w || _mapState.h != _mapOf.state.h) _mapState = _mapOf.req.model.NewState();
+        _mapState.CopyFrom(_mapOf.state);   // the very wind the grass gets
+        q.given = _mapState;
         _mapWorker.Post(q);
     }
 
@@ -314,13 +336,16 @@ public class WindLab : MonoBehaviour
         if (!_showMap || _map == null) return;
         float size = 420f;
         var r = new Rect(Screen.width - size - pad, box.yMax + 6f, size, size);
-        GUI.DrawTexture(r, _map);
+        float fade = Mathf.Clamp01((Time.unscaledTime - _mapAt) / Mathf.Max(0.05f, _wind.settings.wind.tickSeconds));
+        GUI.DrawTexture(r, fade < 1f ? _mapBefore : _map);
+        if (fade < 1f) { GUI.color = new Color(1f, 1f, 1f, fade); GUI.DrawTexture(r, _map); GUI.color = Color.white; }
+        GUI.DrawTexture(r, _streakTex);
         if (cam != null)
         {
-            var q = _mapShown; float ext = (float)(q.cell * q.nx);
+            var q = _mapShown.req; float ext = (float)(q.cell * q.nx);
             float u = (float)(q.originX + cam.transform.position.x - q.x0) / ext, v = (float)(q.originZ + cam.transform.position.z - q.z0) / ext;
             GUI.Label(new Rect(r.x + u * size - 5f, r.y + (1f - v) * size - 11f, 20f, 22f), "+");
         }
-        GUI.Label(new Rect(r.x + 6f, r.y + 4f, size, 20f), _mapShown.paint.view + ", 4 km, north up");
+        GUI.Label(new Rect(r.x + 6f, r.y + 4f, size, 20f), _mapShown.req.paint.view + (_mapShown.req.paint.view == WindMapView.Pressure ? " (local lows blue, highs red)" : "") + ", 4 km, north up");
     }
 }

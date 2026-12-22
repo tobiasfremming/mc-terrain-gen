@@ -12,6 +12,11 @@ public class WindSystemSettings : ScriptableObject
     public DensityField detailTerrain;
     [Tooltip("Height of detailTerrain, x. The mountains at full height are too steep for grass almost everywhere (it is gone at 45 degrees). A scene with its own terrain world is never scaled.")]
     [Range(0.05f, 1f)] public float detailScale = 0.4f;
+    [Header("Grass")]
+    [Tooltip("m/s. The wind the grass look (WindSettings) is tuned for: the real wind is squeezed toward it before the grass gets it. The maps and Sample() keep the real wind.")]
+    [Min(0.1f)] public float grassSpeed = 4f;
+    [Tooltip("1: the grass gets the real wind (calm days only jitter, storms lie flat). 0: always grassSpeed. 0.5: 1.4 m/s feels like 2.4, 9 like 6.")]
+    [Range(0f, 1f)] public float grassResponse = 0.5f;
     [Tooltip("Where the scene's origin is, as a share of the map (0..1 east, 0..1 north), so it stays put when the map size changes. (0, 0): a hilly place is picked. Click the map in the Wind Maps window to set it.")]
     public Vector2 position;
     public WindParams wind = new WindParams();
