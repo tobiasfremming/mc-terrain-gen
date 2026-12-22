@@ -1,0 +1,297 @@
+using System;
+using System.Runtime.InteropServices;
+using UnityEngine;
+
+// What ShrubBuild produces for one (species, seed): the skeleton as a branch
+// table the GPU can read, the leaf volumes, one compact record per leaf and
+// the bark mesh. Built once per variant on the CPU; the renderer (Task 3)
+// uploads Segments / Volumes / Leaves as StructuredBuffers and draws the bark
+// mesh and the procedural leaves from the SAME branch table, so wind moves
+// them as one.
+//
+// Everything is in the shrub's object space, rest pose, metres, +Y up, the
+// stool at the origin.
+public sealed class ShrubData
+{
+    // Parents before children: Segments[i].parent < i for every i. The array
+    // is stably sorted by chainDepth (number of ancestors), so all segments of
+    // chain depth d sit in [DepthStart[d], DepthStart[d + 1]). A per-level
+    // compose kernel can run one dispatch per depth; a per-vertex walk up the
+    // parent chain works too.
+    public ShrubSegment[] Segments;
+    public int[] DepthStart;
+    public ShrubLeafVolume[] Volumes;
+    // Grouped by volume: Volumes[v].firstLeaf .. + leafCount.
+    public ShrubLeaf[] Leaves;
+    // The raw streams of Bark, kept so tests and tools can read them without
+    // a GPU round trip.
+    public ShrubBarkGeometry BarkGeometry;
+    // Null when built through ShrubBuild.BuildFromSkeleton(..., createMesh: false).
+    public Mesh Bark;
+    // Distance LODs of the bark (ShrubBuild): [0] ~1/3 of Bark's triangles (fewer sides and rings, the side twigs in
+    // the leaf volumes dropped), [1] ~1/10 (the volume twigs and the thinnest side axes dropped too). Same vertex
+    // streams as Bark (UV1 = segment id, t), so the wind moves every LOD the same way. Meshes null without createMesh.
+    public ShrubBarkGeometry[] BarkLodGeometry;
+    public Mesh[] BarkLods;
+
+    public Bounds Bounds;           // bark + volumes
+    public float Height;            // top of the bark or of a volume, metres
+    public float Width;             // largest horizontal extent, metres
+    public float FitScale;          // uniform scale applied to the grammar's output to land in the species height range
+    public int MaxLevel;            // 0 stems .. 4 volume side twigs
+    public int GrammarSegmentCount; // segments from the L-system (the rest are volume twigs)
+    public bool Truncated;          // the rewriter hit MaxModules (should never be true)
+    public uint Seed;
+}
+
+public sealed class ShrubBarkGeometry
+{
+    public Vector3[] Positions;
+    public Vector3[] Normals;
+    // xyz = around the girth (direction of increasing UV0.x), w = +1:
+    // bitangent = cross(normal, tangent) * w points along the branch (+UV0.y).
+    public Vector4[] Tangents;
+    // x = metres around the girth from the seam (0 .. girth), y = metres along
+    // the axis from the stool, z = girth of this ring in metres (2 pi r; 0 on
+    // tip-cap vertices), w = 0. Isotropic: one UV unit is one metre in both
+    // directions at every radius, so the shader picks the tile size
+    // (ShrubSpecies.barkTileMetres) and thin twigs are never stretched. The
+    // seam (x = 0 == x = girth) runs along the underside; the shader can hide
+    // it by blending tex(x) with tex(x - girth) over the last few percent of
+    // the girth.
+    public Vector4[] Uv0;
+    // x = segment index (exact as float), y = t along that segment 0..1 (the
+    // sunk start ring of a lateral is t = 0 and sits inside its parent),
+    // z = branch level, w = 0.
+    public Vector4[] Uv1;
+    public int[] Indices;
+}
+
+// One skeleton segment, as the GPU reads it. 80 bytes, std430-friendly
+// (four float4s, then an int4).
+//
+//   HLSL mirror:
+//   struct ShrubSegment {
+//       float4 pivotLength;  // xyz pivot = rest start point, w = length (m)
+//       float4 axisRadius0;  // xyz unit axis (pivot -> end), w = radius at the pivot (m)
+//       float4 sideRadius1;  // xyz unit side vector ⟂ axis (the bark ring's seam direction), w = radius at the end
+//       float4 wind;         // x stiffness 0..1, y arc length from the stool to the pivot (m),
+//                            // z per-axis hash 0..1 (phase), w = t on the parent where this segment starts
+//       int    parent;       // -1 for a stem's first segment; always < own index
+//       int    level;        // 0 stem, 1 side branch, 2 twig (grammar); 3 leader twig run into a leaf
+//                            // volume, 4 side twig off a leader (ShrubBuild); never lower than the parent's
+//       int    chainDepth;   // number of ancestors (parent's + 1)
+//       int    axisStart;    // index of the first segment of the axis (branch) this segment belongs to
+//   };
+//
+// A segment either CONTINUES its parent's axis (same level, wind.w = 1,
+// starts at the parent's end) or STARTS a new axis off it (level + 1, wind.w
+// = where along the parent it sprouts; 1 for grammar laterals, which sprout
+// at a node). Stiffness is (r0 / r0max)^2: 1 at the base of the thickest
+// stem, ~0.01 on twigs; the renderer maps it to spring constants.
+[Serializable, StructLayout(LayoutKind.Sequential)]
+public struct ShrubSegment
+{
+    public Vector4 pivotLength;
+    public Vector4 axisRadius0;
+    public Vector4 sideRadius1;
+    public Vector4 wind;
+    public int parent;
+    public int level;
+    public int chainDepth;
+    public int axisStart;
+
+    public const int Stride = 80;
+
+    public Vector3 Pivot => pivotLength;
+    public Vector3 Axis => axisRadius0;
+    public float Length => pivotLength.w;
+    public Vector3 End => (Vector3)pivotLength + (Vector3)axisRadius0 * pivotLength.w;
+    public Vector3 PointAt(float t) => (Vector3)pivotLength + (Vector3)axisRadius0 * (pivotLength.w * t);
+}
+
+// A soft ellipsoid of foliage riding on a branch segment. 80 bytes.
+//
+//   HLSL mirror:
+//   struct ShrubLeafVolume {
+//       float4 centreRadius;  // xyz rest centre, w = largest radius
+//       float4 radii;         // xyz radii in the volume frame (x side, y up, z along the twig), w = attach t
+//       float4 rotation;      // quaternion xyzw, volume frame -> object space
+//       float4 attachPoint;   // xyz rest attach point (lies on the attach segment), w = marker radius r (m)
+//       int    attachSegment; // the segment it rides on (the twig the grammar ended in V)
+//       int    firstLeaf;     // Leaves[firstLeaf .. firstLeaf + leafCount)
+//       int    leafCount;
+//       uint   hash;
+//   };
+//
+// The attach point is the twig tip; the centre sits ahead of it along the
+// twig, so leaf motion can scale with distance from the attach point (the
+// user's "volumes deform" idea: outer leaves swing farther and lag).
+[Serializable, StructLayout(LayoutKind.Sequential)]
+public struct ShrubLeafVolume
+{
+    public Vector4 centreRadius;
+    public Vector4 radii;
+    public Vector4 rotation;
+    public Vector4 attachPoint;
+    public int attachSegment;
+    public int firstLeaf;
+    public int leafCount;
+    public uint hash;
+
+    public const int Stride = 80;
+
+    public Vector3 Centre => centreRadius;
+    public Vector3 Radii => radii;
+    public Vector3 AttachPoint => attachPoint;
+    public Quaternion Rotation => new Quaternion(rotation.x, rotation.y, rotation.z, rotation.w);
+}
+
+// One leaf. 32 bytes.
+//
+//   HLSL mirror:
+//   struct ShrubLeaf {
+//       uint   volumeRank;   // bits 0..15 volume index, 16..31 thinning rank (unorm16; keep if rank < keepFraction)
+//       uint   segmentT;     // bits 0..19 the twig segment the petiole sits on, 20..31 t along it (unorm12)
+//       float3 localPos;     // petiole base minus the volume's attach point, object axes, rest pose (m)
+//       uint   sizePetiole;  // f16 blade length (m) | f16 petiole length (m) << 16
+//       uint   tipOct;       // blade tip direction, octahedral, snorm16 x | snorm16 y << 16 (object space, rest)
+//       uint   rollHash;     // bits 0..15 roll of the blade normal about the tip (unorm16 of 2 pi), 16..31 hash
+//   };
+//
+// Blade normal from tip T and roll r (DecodeNormal mirrors it):
+//   R = abs(T.y) < 0.999 ? (0,1,0) : (0,0,1); X = normalize(cross(R, T)); Y = cross(T, X);
+//   N = Y * cos(r) + X * sin(r)       // roll 0 = as close to world up as the tip allows
+// The petiole base lies exactly on segment segmentT (at t), which is one of
+// the thin twigs ShrubBuild runs into the volume, so a renderer that pins the
+// base to that twig can never let a leaf come off.
+[Serializable, StructLayout(LayoutKind.Sequential)]
+public struct ShrubLeaf
+{
+    public uint volumeRank;
+    public uint segmentT;
+    public Vector3 localPos;
+    public uint sizePetiole;
+    public uint tipOct;
+    public uint rollHash;
+
+    public const int Stride = 32;
+
+    public int Volume => (int)(volumeRank & 0xFFFFu);
+    public float Rank => (volumeRank >> 16) / 65535f;
+    public int Segment => (int)(segmentT & 0xFFFFFu);
+    public float T => (segmentT >> 20) / 4095f;
+    public float BladeLength => ShrubPack.HalfToFloat((ushort)(sizePetiole & 0xFFFFu));
+    public float PetioleLength => ShrubPack.HalfToFloat((ushort)(sizePetiole >> 16));
+    public Vector3 Tip => ShrubPack.OctDecode(tipOct);
+    public float Roll => (rollHash & 0xFFFFu) / 65535f * (2f * Mathf.PI);
+    public uint Hash16 => rollHash >> 16;
+    public Vector3 Normal => ShrubPack.DecodeNormal(Tip, Roll);
+}
+
+// Bit packing shared by the build and its tests. Managed only (no Unity
+// native calls), so it also runs in an offline harness.
+public static class ShrubPack
+{
+    public static uint Unorm(float v, int bits)
+    {
+        uint max = (1u << bits) - 1u;
+        float c = v < 0f ? 0f : (v > 1f ? 1f : v);
+        return (uint)Math.Round(c * max);
+    }
+
+    static uint Snorm16(float v)
+    {
+        float c = v < -1f ? -1f : (v > 1f ? 1f : v);
+        int i = (int)Math.Round(c * 32767f);
+        return (uint)(i & 0xFFFF);
+    }
+
+    static float FromSnorm16(uint bits)
+    {
+        short s = unchecked((short)(bits & 0xFFFFu));
+        return Math.Max(-1f, s / 32767f);
+    }
+
+    public static uint OctEncode(Vector3 n)
+    {
+        float l1 = Math.Abs(n.x) + Math.Abs(n.y) + Math.Abs(n.z);
+        if (l1 < 1e-12f) return OctEncode(Vector3.up);
+        float px = n.x / l1, py = n.y / l1;
+        if (n.z < 0f)
+        {
+            float ox = (1f - Math.Abs(py)) * (px >= 0f ? 1f : -1f);
+            float oy = (1f - Math.Abs(px)) * (py >= 0f ? 1f : -1f);
+            px = ox; py = oy;
+        }
+        return Snorm16(px) | (Snorm16(py) << 16);
+    }
+
+    public static Vector3 OctDecode(uint packed)
+    {
+        float px = FromSnorm16(packed), py = FromSnorm16(packed >> 16);
+        float z = 1f - Math.Abs(px) - Math.Abs(py);
+        if (z < 0f)
+        {
+            float ox = (1f - Math.Abs(py)) * (px >= 0f ? 1f : -1f);
+            float oy = (1f - Math.Abs(px)) * (py >= 0f ? 1f : -1f);
+            px = ox; py = oy;
+        }
+        var v = new Vector3(px, py, z);
+        return v.normalized;
+    }
+
+    // The frame the roll angle is measured in; see ShrubLeaf.
+    public static void RollFrame(Vector3 tip, out Vector3 x, out Vector3 y)
+    {
+        Vector3 r = Math.Abs(tip.y) < 0.999f ? Vector3.up : Vector3.forward;
+        x = Vector3.Cross(r, tip).normalized;
+        y = Vector3.Cross(tip, x);
+    }
+
+    public static Vector3 DecodeNormal(Vector3 tip, float roll)
+    {
+        RollFrame(tip, out Vector3 x, out Vector3 y);
+        return y * (float)Math.Cos(roll) + x * (float)Math.Sin(roll);
+    }
+
+    public static float EncodeRoll(Vector3 tip, Vector3 normal)
+    {
+        RollFrame(tip, out Vector3 x, out Vector3 y);
+        float a = (float)Math.Atan2(Vector3.Dot(normal, x), Vector3.Dot(normal, y));
+        if (a < 0f) a += 2f * (float)Math.PI;
+        return a;
+    }
+
+    // IEEE 754 binary16, round to nearest; enough for sizes in metres.
+    public static ushort FloatToHalf(float f)
+    {
+        uint x = BitConverter.ToUInt32(BitConverter.GetBytes(f), 0);
+        uint sign = (x >> 16) & 0x8000u;
+        int exp = (int)((x >> 23) & 0xFF) - 127 + 15;
+        uint mant = x & 0x7FFFFFu;
+        if (exp <= 0)
+        {
+            if (exp < -10) return (ushort)sign;
+            mant |= 0x800000u;
+            int shift = 14 - exp;
+            uint half = mant >> shift;
+            if (((mant >> (shift - 1)) & 1u) != 0u) half++;
+            return (ushort)(sign | half);
+        }
+        if (exp >= 31) return (ushort)(sign | 0x7C00u);
+        uint h = sign | ((uint)exp << 10) | (mant >> 13);
+        if ((mant & 0x1000u) != 0u) h++;
+        return (ushort)h;
+    }
+
+    public static float HalfToFloat(ushort h)
+    {
+        int sign = (h >> 15) & 1, exp = (h >> 10) & 0x1F, mant = h & 0x3FF;
+        float v;
+        if (exp == 0) v = mant * (1f / 16777216f);                  // subnormal: mant * 2^-24
+        else if (exp == 31) v = float.PositiveInfinity;
+        else v = (1f + mant / 1024f) * (float)Math.Pow(2, exp - 15);
+        return sign != 0 ? -v : v;
+    }
+}

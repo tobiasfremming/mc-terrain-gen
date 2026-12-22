@@ -393,4 +393,68 @@ public static class GrassBladeCpu
         }
         return pos;
     }
+
+    // ------------------------------------------------------------------ straw pendants (meadow pass Task 2)
+    // = Grass.shader's GrassStrawPiecePoint, the piece's centre line (no strip widening, no camera): row k (0..4) of piece
+    // idx. kp / kp2 / kp3 = _GrassKindPendant / 2 / 3 of the kind (GrassSystem.StrawUniforms); h the record's hash;
+    // windSway = the stem's wind push + sway at the attachment (blade heights; zero at rest); fl the flutter (0 at rest);
+    // G gravity up. Returns the point; attach = the attachment on the stem (= StrawCenter at the piece's t).
+    public const float StrawPieceTop = 0.985f;   // = GRASS_STRAW_PIECE_TOP
+    static readonly float[] kPieceS = { 0f, 0f, 0.35f, 0.72f, 1f };   // = kGrassStrawPieceS
+
+    // room: the pieces the strip has room for (GrassSystem.StrawPiecesOf)
+    public static float StrawPieceT(uint h, int idx, Vector4 kp, int room = 10)
+    {
+        uint ph = GrassClumpCpu.Hash(h ^ ((uint)idx * 0x9E3779B9u + 0x5851F42Du));
+        float j0 = GrassClumpCpu.Hash01(ph);
+        float n = Mathf.Max(Mathf.Min(kp.x, room), 1f);
+        return Mathf.Lerp(Mathf.Clamp01(kp.y), StrawPieceTop, Mathf.Clamp01((idx + 0.5f + (j0 - 0.5f) * 0.6f) / n));
+    }
+
+    // = StrawCenter, with the tangent
+    public static Vector3 StrawCenterTangent(in Params b, in StrawShape sh, Vector3 windVec, Vector3 sway, float midShare, float t, out Vector3 tangent)
+    {
+        StrawControlPoints(b, windVec, sway, midShare, out var p0, out var p1, out var p2, out var p3);
+        Bezier(p0, p1, p2, p3, t, out var pos, out tangent);
+        if (sh.angB != 0f)
+        {
+            Bezier(p0, p1, p2, p3, sh.nodeB, out var pv, out _);
+            StrawNode(pv, sh.axisB, sh.angB, sh.nodeB, t, ref pos, ref tangent);
+        }
+        if (sh.angA != 0f)
+        {
+            Bezier(p0, p1, p2, p3, sh.nodeA, out var pv, out _);
+            StrawNode(pv, sh.axisA, sh.angA, sh.nodeA, t, ref pos, ref tangent);
+        }
+        return pos;
+    }
+
+    public static Vector3 StrawPiecePoint(in Params b, in StrawShape sh, Vector4 kp, Vector4 kp2, Vector4 kp3, uint h, int idx, int k,
+                                          float midShare, Vector3 windSway, float fl, Vector3 G, float lenScale, out Vector3 attach, int room = 10)
+    {
+        uint ph = GrassClumpCpu.Hash(h ^ ((uint)idx * 0x9E3779B9u + 0x5851F42Du));
+        float j1 = GrassClumpCpu.Hash01(ph ^ 0x68E31DA4u), j2 = GrassClumpCpu.Hash01(ph ^ 0xB5297A4Du), j3 = GrassClumpCpu.Hash01(ph ^ 0x1B56C4E9u);
+        float ta = StrawPieceT(h, idx, kp, room);
+        attach = StrawCenterTangent(b, sh, windSway, Vector3.zero, midShare, ta, out var tangent);
+        Vector3 A = attach;
+        Vector3 T = (tangent + b.up * 1e-6f).normalized;
+        Vector3 D = b.tiltDir - T * Vector3.Dot(b.tiltDir, T);
+        D = D.magnitude > 1e-4f ? D.normalized : Vector3.Cross(T, Mathf.Abs(T.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+        Vector3 E2 = Vector3.Cross(T, D);
+        float phi = (Frac(idx * 0.618034f + j1 * 0.2f + GrassClumpCpu.Hash01(h ^ 0x3E5F7A91u)) - 0.5f) * TwoPi * Mathf.Clamp01(kp2.w);
+        Vector3 outDir = D * Mathf.Cos(phi) + E2 * Mathf.Sin(phi);
+        float alpha = kp.z * Mathf.Lerp(0.8f, 1.2f, j2);
+        Vector3 d0 = T * Mathf.Cos(alpha) + outDir * Mathf.Sin(alpha);
+        float js = Mathf.Lerp(0.85f, 1.15f, j3);
+        float Lp = kp2.x * lenScale * js, Ls = kp2.y * lenScale * js;
+        Vector3 hang = (Vector3.LerpUnclamped(d0, -G, Mathf.Clamp01(kp.w)) + outDir * 1e-3f).normalized;
+        Vector3 fDir = Vector3.Cross(G, hang);
+        fDir = fDir.magnitude > 1e-4f ? fDir.normalized : E2;
+        Vector3 swing = windSway * kp3.x + fDir * fl;
+        Vector3 dP = (d0 - G * (Mathf.Clamp01(kp.w) * (Mathf.Max(Vector3.Dot(d0, G), 0f) + 0.6f)) + swing * 0.35f + G * 1e-5f).normalized;
+        Vector3 hdir = (hang + swing + G * 1e-5f).normalized;
+        Vector3 E = A + dP * Lp;
+        float sk = kPieceS[k];
+        return k == 0 ? A : E + (hdir * sk + (dP - hdir) * (sk * (1f - sk) * kp3.z)) * Ls;
+    }
 }

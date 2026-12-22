@@ -1,0 +1,69 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 5d870be16b91315f4879489f9c8472ff, type: 3}
+  m_Name: HazelShrub
+  m_EditorClassIdentifier: 
+  grammar: {fileID: 11400000, guid: 85f2dd8c0b2e6e49d4190fd8c3756ab7, type: 2}
+  iterationsOverride: -1
+  variantSeeds:
+  - 11
+  - 23
+  - 37
+  - 41
+  - 59
+  - 73
+  build:
+    radiusScale: 1
+    heightRange: {x: 1.5, y: 2.5}
+    ringSidesByLevel:
+    - 9
+    - 7
+    - 5
+    - 4
+    - 3
+    ringSpacingMin: 0.045
+    ringSpacingRadii: 3.5
+    maxRingsPerSegment: 4
+    minRadius: 0.0009
+    lumpAmplitude: 0.07
+    lumpLength: 0.11
+    ovality: 0.05
+    collar: 0.55
+    collarLength: 2.2
+    rootFlare: 0.45
+    rootSink: 0.06
+    straightBelowRadius: 0.004
+    volumeScale: 1
+    volumeFlatten: 0.62
+    volumeAhead: 0.42
+    volumeLift: 0.12
+    twigsPerVolume: {x: 2, y: 5}
+    volumeTwigRadius: {x: 0.0026, y: 0.0011}
+    maxLeaves: 1400
+    leavesPerSquareMetre: 70
+    minLeavesPerVolume: 4
+    bladeLength: {x: 0.065, y: 0.12}
+    petioleLength: {x: 0.007, y: 0.015}
+    leafSpread: {x: 50, y: 80}
+    faceOutward: 0.35
+    faceJitter: 22
+  barkTileMetres: 0.22
+  barkTint: {r: 0.78, g: 0.7, b: 0.62, a: 1}
+  youngBarkTint: {r: 0.55, g: 0.48, b: 0.3, a: 1}
+  leafTop: {r: 0.2, g: 0.33, b: 0.09, a: 1}
+  leafUnder: {r: 0.38, g: 0.47, b: 0.24, a: 1}
+  leafAutumn: {r: 0.62, g: 0.52, b: 0.16, a: 1}
+  yellowingFraction: 0.18
+  damageFraction: 0.12
+  translucency: 0.55
+  bladeWidthRatio: 0.82
+  teethPerSide: 14

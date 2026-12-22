@@ -1,0 +1,194 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 1bb92a7eff5745ee87f0ed25def62c3f, type: 3}
+  m_Name: GrassStrawHeadSettings
+  m_EditorClassIdentifier: 
+  bladeHeight: 0.75
+  bladeWidth: 0.005
+  heightVariation: 0.15
+  widthVariation: 0.2
+  lean: 0
+  upBlend: 0.85
+  slopeBend: 0.3
+  clumpCellSize: 1.8
+  clumpWarp: 0.35
+  clumpFacingStrength: 0
+  clumpPull: 0
+  clumpHeightVariation: 0.25
+  clumpEdgeHeight: 1
+  clumpEdgeBand: 0.5
+  clumpAwayStrength: 0
+  grassMap: {fileID: 0}
+  grassMapTile: 40
+  types:
+  - name: nodding oat
+    heightScale: 1.05
+    widthScale: 0.8
+    tiltScale: 1
+    bendScale: 0.9
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.22
+    strawColor: {r: 0.8, g: 0.77, b: 0.52, a: 1}
+    headColor: {r: 0.86, g: 0.8, b: 0.56, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.35
+    headTranslucency: 1.6
+    tipTaper: 0.55
+    nodeKinkDeg: 5
+    secondNodeChance: 0.5
+    brokenChance: 0.03
+    brokenFoldDeg: 95
+    pendantCount: 8
+    pendantStart: 0.7
+    pendantSplayDeg: 55
+    pendantDroop: 0.85
+    pendantPedicel: 0.035
+    pendantLength: 0.022
+    pendantWidth: 0.0055
+    pendantSpread: 1
+    pendantSwing: 1.8
+    pendantFlutter: 0.22
+    pendantCurve: 0.5
+  - name: reed plume
+    heightScale: 1.55
+    widthScale: 1.25
+    tiltScale: 0.6
+    bendScale: 0.8
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.12
+    strawColor: {r: 0.74, g: 0.7, b: 0.5, a: 1}
+    headColor: {r: 0.66, g: 0.56, b: 0.5, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.2
+    headTranslucency: 2.2
+    tipTaper: 0.5
+    nodeKinkDeg: 3
+    secondNodeChance: 0.7
+    brokenChance: 0.02
+    brokenFoldDeg: 95
+    pendantCount: 10
+    pendantStart: 0.76
+    pendantSplayDeg: 30
+    pendantDroop: 0.55
+    pendantPedicel: 0.012
+    pendantLength: 0.13
+    pendantWidth: 0.008
+    pendantSpread: 0.3
+    pendantSwing: 1.4
+    pendantFlutter: 0.12
+    pendantCurve: 0.6
+  - name: foxtail barley
+    heightScale: 0.8
+    widthScale: 0.75
+    tiltScale: 1
+    bendScale: 1
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.18
+    strawColor: {r: 0.78, g: 0.74, b: 0.5, a: 1}
+    headColor: {r: 0.88, g: 0.76, b: 0.68, a: 1}
+    headLength: 0.09
+    headWidth: 2
+    headShape: 0.35
+    headSmoothness: 0.35
+    headTranslucency: 2.2
+    tipTaper: 0.3
+    nodeKinkDeg: 4
+    secondNodeChance: 0.4
+    brokenChance: 0.02
+    brokenFoldDeg: 95
+    pendantCount: 8
+    pendantStart: 0.915
+    pendantSplayDeg: 25
+    pendantDroop: 0.12
+    pendantPedicel: 0
+    pendantLength: 0.07
+    pendantWidth: 0.0012
+    pendantSpread: 1
+    pendantSwing: 1.3
+    pendantFlutter: 0.1
+    pendantCurve: 0.35
+  typeMap: {fileID: 0}
+  typeMapTile: 64
+  wind: {fileID: 11400000, guid: 9196c0ebefee95e95701e3f21c1497bd, type: 2}
+  slopeStartDeg: 22
+  slopeEndDeg: 45
+  densityScale: 1
+  levelDensity:
+  - 1
+  - 0.3
+  maxLevel: 0
+  thinStart: 20
+  fadeEnd: 30
+  highLodDistance: 31
+  morphRange: 0.5
+  vertexTipBias: 1.6
+  highLodSegments: 62
+  shortBladeHeight: 0
+  minBladePixels: 0.5
+  maxPixelWiden: 3
+  occlusionCulling: 1
+  occlusionDepthMargin: 1
+  trampleRadius: 1.1
+  slotCapacity: 4096
+  maxSlots: 48
+  maxVisiblePerLod: 65536
+  scattersPerFrame: 8
+  material: {fileID: 2100000, guid: 1ec5f73d8092f8dc6694508e8e706efb, type: 2}
+  compute: {fileID: 7200000, guid: e0f06f91da464ac1afc861d2b94e8337, type: 3}
+  castShadows: 1
+  receiveShadows: 1
+  shadowDistance: 15
+  shadowFadeBand: 3
+  shadowDepthOffset: 0.03
+  shadowFakeStrength: 0
+  shadowFullStrip: 1
+  groundMaterial: {fileID: 0}
+  groundCoverageBake: {fileID: 0}
+  underLayer: {fileID: 0}
+  layerTint: {r: 1, g: 1, b: 1, a: 1}
+  layerWindScale: 0.6
+  layerSpecScale: 1
+  layerOliveVariation: 0
+  layerDryFraction: 0
+  layerDryColor: {r: 0.82, g: 0.72, b: 0.44, a: 1}
+  layerTwinHeightVariation: 0
+  layerSeed: 6
+  baldDensityBoost: 1.2
+  strawLayer: {fileID: 0}
+  clusterCellSize: 4.5
+  clusterChance: 0.4
+  clusterRadius: {x: 0.12, y: 0.3}
+  clusterStems: {x: 6, y: 16}
+  clusterTilt: {x: 0.04, y: 0.42}
+  clusterColorVariation: 0.8
+  clusterGreenColor: {r: 0.58, g: 0.62, b: 0.34, a: 1}
+  clusterBleachColor: {r: 0.93, g: 0.89, b: 0.74, a: 1}
+  clusterBiomeTint: 0.25
+  clusterLegacyKinds: 0
+  strawRoundness: 1.4
+  strawSwaySlowdown: 0.25
+  strawWindMid: 0.2
+  strawSmoothness: 0.78
+  strawNodeWiden: 0.3
+  strawNodeDarken: 0.12
+  strawRootDarken: 0.3
+  strawShadowMinWidth: 0.015
+  strawSwayCoherence: 0
+  strawSwayWave: 0.06
+  pendantFlutterHz: 2.6

@@ -161,6 +161,19 @@ float4 _GrassKindHeadColor[GRASS_MAX_TYPES];  // per kind: sRGB rgb head colour
 float4 _GrassCluster4;       // x 1 = per-stem ownership (patches), y preferred main coverage, z its width (0 = no
                              // preference), w the fraction of stems (hash) of another kind than the patch's
 float4 _GrassKindPetal2[GRASS_MAX_TYPES];     // per kind: sRGB rgb second petal colour (per patch toward it)
+// Stands (meadow pass Task 2, patch layers only): x stems per m^2 of patch disc (0 = the stem count is picked from
+// _GrassCluster2.xy as before; above 0 it follows the patch's area, x 0.85..1.15 by hash, clamped to _GrassCluster2.xy),
+// y the height at the patch edge (0 = the flowers' linear 1 .. 0.85 over the radius; above 0: full height out to 55 % of
+// the radius, then a smooth fall to this at the rim), z the layer's original kind count for GrassPickClusterKind (0 = off;
+// cluster and patch layers), w the chance a patch is a mixed one (meadow pass Task 3: GRASS_PATCH_MIXED of its stems
+// re-picked instead of _GrassCluster4.w; 0 = off).
+float4 _GrassCluster5;
+// Loose patches (meadow pass Task 3, patch layers only; all 0 = off, the hard disc as before): x ragged outline (the
+// radius x 1 +- this by a low-frequency angular wave per patch), y radial falloff (0 = the old pow(u, 0.6) spread .. 1 =
+// a density falling smoothly to zero at the rim, (1 - r^2) per area; the same stem count), z the fraction of stems that
+// are strays (scattered sparsely between the radius and w x the radius), w the strays' outer radius (x the radius).
+float4 _GrassCluster6;
+#define GRASS_PATCH_MIXED 0.5          // a mixed patch (_GrassCluster5.w) re-picks this fraction of its stems
 #define GRASS_PATCH_PREF_FLOOR 0.15    // the coverage preference never drops a patch's chance below this x
 #define GRASS_CLUSTER_MAX_CELLS 8      // cluster cells per axis one triangle visits: a triangle wider than 8 cells (28 m at
                                        // the straws' 3.5 m) silently drops the clusters past that. Fine for lab / LOD0
@@ -340,6 +353,37 @@ uint GrassPickKind(float hash01, uint count)
     return pick;
 }
 
+// A cluster's kind (meadow pass Task 2, review fix 5). _GrassCluster5.z = n0, the kinds the layer had before kinds were
+// appended (0 = off): a second hash first tests oldTotal / newTotal of the weights; below it the cluster takes the old pick
+// over the first n0 kinds with its original hash (exactly the kind it had before), else one of the appended kinds by the
+// second hash. So appending kinds only converts some clusters to the new kinds; off, it is GrassPickKind as before.
+uint GrassPickClusterKind(uint h, uint count)
+{
+    float hash01 = GrassHash01(h ^ GRASS_TYPE_PICK_SALT);
+    uint n0 = (uint)max(_GrassCluster5.z, 0.0);
+    [branch] if (n0 == 0u || n0 >= count) return GrassPickKind(hash01, count);
+    float oldT = 0.0, newT = 0.0;
+    [loop] for (uint i = 0u; i < count; i++)
+    {
+        float w = max(_GrassTypeParams2[i].z, 0.0);
+        newT += w;
+        if (i < n0) oldT += w;
+    }
+    if (!(newT > 0.0)) return GRASS_TYPE_GRASS;
+    float r = GrassHash01(h ^ 0x4B1D5E37u) * newT;
+    if (r < oldT) return GrassPickKind(hash01, n0);
+    r -= oldT;
+    float acc = 0.0;
+    uint pick = n0;
+    [loop] for (uint j = n0; j < count; j++)
+    {
+        float w = max(_GrassTypeParams2[j].z, 0.0);
+        acc += w;
+        if (w > 0.0) { pick = j; if (r < acc) break; }
+    }
+    return pick;
+}
+
 // The cluster of one grid cell, if this triangle owns its centre and it is kept. tri2: the triangle's corners in the
 // grid plane; gate: the biome/slope chance factor of the triangle.
 bool GrassClusterOfCell(int2 cell, uint axis, float2 a2, float2 b2, float2 c2, float orient, float gate,
@@ -359,7 +403,7 @@ bool GrassClusterOfCell(int2 cell, uint axis, float2 a2, float2 b2, float2 c2, f
     float sMin = max(_GrassCluster2.x, 1.0), sMax = max(_GrassCluster2.y, sMin);
     ci.stems = (uint)(sMin + floor(GrassHash01(h ^ 0x2F6B7C3Du) * (sMax - sMin + 1.0 - 1e-3)));
     ci.radius = lerp(_GrassCluster.z, _GrassCluster.w, GrassHash01(h ^ 0x7A1C5E3Bu));
-    ci.kind = GrassPickKind(GrassHash01(h ^ GRASS_TYPE_PICK_SALT), (uint)clamp(_GrassCluster3.x, 1.0, (float)GRASS_MAX_TYPES));
+    ci.kind = GrassPickClusterKind(h, (uint)clamp(_GrassCluster3.x, 1.0, (float)GRASS_MAX_TYPES));
     return true;
 }
 
@@ -488,7 +532,9 @@ GrassClusterInfo GrassPatchOfCell(int2 cell, uint axis)
     float sMin = max(_GrassCluster2.x, 1.0), sMax = max(_GrassCluster2.y, sMin);
     ci.stems = (uint)(sMin + floor(GrassHash01(h ^ 0x2F6B7C3Du) * (sMax - sMin + 1.0 - 1e-3)));
     ci.radius = max(lerp(_GrassCluster.z, _GrassCluster.w, GrassHash01(h ^ 0x7A1C5E3Bu)), 1e-3);
-    ci.kind = GrassPickKind(GrassHash01(h ^ GRASS_TYPE_PICK_SALT), (uint)clamp(_GrassCluster3.x, 1.0, (float)GRASS_MAX_TYPES));
+    ci.kind = GrassPickClusterKind(h, (uint)clamp(_GrassCluster3.x, 1.0, (float)GRASS_MAX_TYPES));
+    [branch] if (_GrassCluster5.x > 0.0)   // a stand: as dense everywhere, whatever its radius
+        ci.stems = (uint)clamp(round(3.14159265 * ci.radius * ci.radius * _GrassCluster5.x * lerp(0.85, 1.15, GrassHash01(h ^ 0x2F6B7C3Du))), sMin, sMax);
     return ci;
 }
 
@@ -517,13 +563,46 @@ bool GrassPatchKept(GrassClusterInfo ci, uint axis, float3 up)
 // root there can be emitted twice (once per layer of ground); fine for the lab's heightfield, not for every terrain.
 // Stem j of a patch: its root (grid plane), hash and radius fraction; true when this triangle owns the root and its
 // biome/slope gate keeps it. Stems spread over the disc a little denser toward the centre.
+// Loose patches (_GrassCluster6): how far past ci.radius a stem can sit (1 when off), for the cell reach and disc tests.
+float GrassPatchExtent()
+{
+    return max(1.0 + max(_GrassCluster6.x, 0.0), _GrassCluster6.z > 0.0 ? max(_GrassCluster6.w, 1.0) : 1.0);
+}
+
+// A loose patch's stem (_GrassCluster6), from its old radius fraction r01 (= pow(u, 0.6)) and hash: rPos, its distance
+// from the centre in patch radii, and r01 becomes its fraction of its own edge (the rim height and the fan; strays > 1).
+void GrassPatchLooseR(GrassClusterInfo ci, uint s, float ang, float u, inout float r01, out float rPos)
+{
+    rPos = r01;
+    // ragged outline: a 2- and a 3-lobed wave of the radius, phases per patch
+    float wave = 0.6 * sin(2.0 * ang + GRASS_TWO_PI * GrassHash01(ci.hash ^ 0x2B7E1516u))
+               + 0.4 * sin(3.0 * ang + GRASS_TWO_PI * GrassHash01(ci.hash ^ 0x28AED2A6u));
+    float edge = max(1.0 + max(_GrassCluster6.x, 0.0) * wave, 0.2);
+    [branch] if (GrassHash01(s ^ 0x7B4A3F19u) < _GrassCluster6.z)
+    {
+        // a stray: uniform per area over the ring from the radius out to w x the radius (sparse)
+        float w = max(_GrassCluster6.w, 1.0);
+        rPos = sqrt(lerp(1.0, w * w, GrassHash01(s ^ 0x5E1F2C3Bu)));
+        r01 = rPos;
+        return;
+    }
+    // falloff: the quantile of the (1 - r^2) areal profile, blended with the old spread (same stem count)
+    float soft = sqrt(saturate(1.0 - sqrt(saturate(1.0 - u))));
+    r01 = lerp(r01, soft, saturate(_GrassCluster6.y));
+    rPos = r01 * edge;
+}
+
 bool GrassPatchStem(GrassClusterInfo ci, uint j, float2 a2, float2 b2, float2 c2, float orient, float gate,
                     out float2 q, out float2 off, out uint s, out float r01)
 {
     s = GrassHash(ci.hash + (j + 1u) * 0x9E3779B9u);
     float ang = GrassHash01(s) * GRASS_TWO_PI;
-    r01 = pow(GrassHash01(s ^ 0x68BC21EBu), 0.6);
-    off = (r01 * ci.radius) * float2(cos(ang), sin(ang));
+    float u = GrassHash01(s ^ 0x68BC21EBu);
+    r01 = pow(u, 0.6);
+    float rPos = r01;
+    [branch] if (_GrassCluster6.x + _GrassCluster6.y + _GrassCluster6.z > 0.0)
+        GrassPatchLooseR(ci, s, ang, u, r01, rPos);
+    off = (rPos * ci.radius) * float2(cos(ang), sin(ang));
     q = ci.centre + off;
     if (!GrassTriangleOwns(a2, b2, c2, q, orient)) return false;
     return GrassHash01(s ^ 0x3A8F05C5u) < gate;
@@ -544,7 +623,8 @@ void GrassScatterPatches(float3 p0, float3 p1, float3 p2, float3 n0, float3 n1, 
     float orient = area2 > 0.0 ? 1.0 : -1.0;
     float2 bmin = min(min(pa, pb), pc), bmax = max(max(pa, pb), pc);
     float cs = max(_GrassCluster.x, 1e-3);
-    float reach = max(_GrassCluster.w, _GrassCluster.z);
+    float ext = GrassPatchExtent();   // loose patches reach past the radius (1 when off)
+    float reach = max(_GrassCluster.w, _GrassCluster.z) * ext;
     int2 lo = (int2)floor((bmin - reach) / cs);
     int2 hi = (int2)floor((bmax + reach) / cs);
     hi = min(hi, lo + GRASS_CLUSTER_MAX_CELLS - 1);
@@ -558,7 +638,8 @@ void GrassScatterPatches(float3 p0, float3 p1, float3 p2, float3 n0, float3 n1, 
     {
         GrassClusterInfo ci = GrassPatchOfCell(int2(cx, cy), axis);
         float2 dq = max(max(bmin - ci.centre, ci.centre - bmax), 0.0);
-        if (dot(dq, dq) > ci.radius * ci.radius) continue;   // the disc misses the triangle's bounds
+        float rr = ci.radius * ext;
+        if (dot(dq, dq) > rr * rr) continue;   // the disc (loose: its farthest stray) misses the triangle's bounds
         if (!GrassPatchKept(ci, axis, up)) continue;
         [loop] for (uint j = 0u; j < ci.stems; j++)
             if (GrassPatchStem(ci, j, pa, pb, pc, orient, gate, q, off, s, r01)) count++;
@@ -576,11 +657,15 @@ void GrassScatterPatches(float3 p0, float3 p1, float3 p2, float3 n0, float3 n1, 
     {
         GrassClusterInfo ci = GrassPatchOfCell(int2(cx2, cy2), axis);
         float2 dq = max(max(bmin - ci.centre, ci.centre - bmax), 0.0);
-        if (dot(dq, dq) > ci.radius * ci.radius) continue;
+        float rr = ci.radius * ext;
+        if (dot(dq, dq) > rr * rr) continue;
         if (!GrassPatchKept(ci, axis, up)) continue;
         float clusterH = 1.0 + _GrassClumpParams.w * (2.0 * GrassHash01(ci.hash ^ 0xA511E9B3u) - 1.0);
         float clusterV = (2.0 * GrassHash01(ci.hash ^ 0xCC9E2D51u) - 1.0) * _GrassCluster3.y;
         float petalV = GrassHash01(ci.hash ^ 0xD1B54A32u);
+        float mix = _GrassCluster4.w;
+        [branch] if (_GrassCluster5.w > 0.0 && GrassHash01(ci.hash ^ 0x3F84D5B5u) < _GrassCluster5.w)
+            mix = GRASS_PATCH_MIXED;   // a mixed patch
         [loop] for (uint j = 0u; j < ci.stems && k < last; j++)
         {
             if (!GrassPatchStem(ci, j, pa, pb, pc, orient, gate, q, off, s, r01)) continue;
@@ -598,19 +683,21 @@ void GrassScatterPatches(float3 p0, float3 p1, float3 p2, float3 n0, float3 n1, 
             float3 pos = GrassLiftToPlane(q, axis, p0, faceN) - bladeUp * GRASS_CLUSTER_SINK;
 
             uint kind = ci.kind;
-            if (GrassHash01(s ^ 0x5D2A8C17u) < _GrassCluster4.w) kind = GrassPickKind(GrassHash01(s ^ 0x0E4B9A71u), kinds);
+            if (GrassHash01(s ^ 0x5D2A8C17u) < mix) kind = GrassPickKind(GrassHash01(s ^ 0x0E4B9A71u), kinds);
             float4 tp = _GrassTypeParams[kind];    // height, width, tilt, bend scales
             float4 kc = _GrassKindColor[kind];
 
             float jitterH = lerp(1.0 - _GrassBladeParams.z, 1.0 + _GrassBladeParams.z, GrassHash01(s ^ 0x3C6EF372u));
-            float height = _GrassBladeParams.x * tp.x * clusterH * jitterH * lerp(1.0, 0.85, r01);   // outer stems shorter
+            // outer stems shorter: the flowers' linear 0.85 at the rim, or a stand's soft edge (_GrassCluster5.y)
+            float edgeH = _GrassCluster5.y > 0.0 ? lerp(1.0, _GrassCluster5.y, smoothstep(0.55, 1.0, r01)) : lerp(1.0, 0.85, min(r01, 1.0));
+            float height = _GrassBladeParams.x * tp.x * clusterH * jitterH * edgeH;
             float width = _GrassBladeParams.y * tp.y * lerp(1.0 - _GrassBladeParams.w, 1.0 + _GrassBladeParams.w, GrassHash01(s ^ 0xA54FF53Au));
             float facing = GrassHash01(s ^ 0x510E527Fu) * GRASS_TWO_PI;
 
             // a slight fan away from the centre (more toward the edge), then downhill as grass
             float3 away3 = GrassClumpPlaneToWorld(off, axis);
             float az = atan2(dot(away3, tb), dot(away3, ta)) + (GrassHash01(s ^ 0x6A09E667u) - 0.5) * 1.2;
-            float tiltMag = lerp(_GrassCluster2.z, _GrassCluster2.w, r01) * tp.z * lerp(0.5, 1.5, GrassHash01(s ^ 0x9B05688Cu));
+            float tiltMag = lerp(_GrassCluster2.z, _GrassCluster2.w, min(r01, 1.0)) * tp.z * lerp(0.5, 1.5, GrassHash01(s ^ 0x9B05688Cu));
             float2 tv = tiltMag * float2(cos(az), sin(az));
             tv += _GrassTiltParams.y * float2(dot(downhill, ta), dot(downhill, tb));
             float tiltSin = saturate(length(tv));

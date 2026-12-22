@@ -80,3 +80,6 @@ MonoBehaviour:
   underLayer: {fileID: 11400000, guid: 191f14cd46bd7fb87758f2e6c9b3cf9f, type: 2}
   strawLayer: {fileID: 11400000, guid: ff13085234dbf44d2d9d789cd1ce4678, type: 2}
   flowerLayer: {fileID: 11400000, guid: ea2c04a2be1c401ca838ecb6ffc7908c, type: 2}
+  standLayer: {fileID: 11400000, guid: dc29bb85432b49eeba555c9b22379817, type: 2}
+  strawHeadLayer: {fileID: 11400000, guid: a9e36ab6fa1143a2a17d680ee1612dda, type: 2}
+  standAwnLayer: {fileID: 11400000, guid: 70c364b37a454acebf2a432a8b232099, type: 2}

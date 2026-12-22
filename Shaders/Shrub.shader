@@ -1,0 +1,764 @@
+// Procedural hazel shrub (procedural shrub plan, Task 3). Two variants of one shader:
+//   bark (no keyword, Materials/ShrubBark.mat)   the ShrubBuild bark mesh, drawn with Graphics.RenderMesh; every vertex
+//              moves with its segment's composed wind frame (UV1 = segment id, t): pivot + nlerp(q0, q1, t) (x - pivot),
+//              so a fork's sunk start ring (t = 0) moves exactly with its parent and no gap opens in any wind
+//   _SHRUB_LEAF (Materials/ShrubLeaf.mat)        procedural leaves, Graphics.RenderPrimitivesIndexedIndirect, no mesh:
+//              each instance is one 32-byte ShrubLeaf record; 18 vertices near (petiole + 5 rows of 3 across the
+//              midrib + tip), 10 far (3 rows + tip), the toothed ovate outline, holes and bites cut per pixel (clip)
+//
+// Wind (ShrubWind.compute, ShrubCommon.hlsl): _SegFrames holds every segment's composed frame this and last frame.
+// A leaf's petiole base is its twig's line point at its t, moved with the twig's frame (it never leaves the twig);
+// only the body turns about that base: stream downwind / press upwind (more toward the volume's outside), flutter and
+// twist about the petiole (growing outward, faster in gusts), and with distance the billboard blend.
+//
+// Shading (hand-lit like Grass.shader: wrap diffuse, SH ambient, main-light shadows, GGX on low-gloss surfaces):
+//   bark     the Bark_Hazel set in metres (UV0 / _BarkTile; the girth seam blended with tex(x - girth)), tinted toward
+//            hazel grey-brown (_BarkTint, the pale grey-green scan desaturated first), twigs toward _YoungBarkTint;
+//            mask R roughness, G AO; matte (roughness >= 0.6, F0 0.035)
+//   leaves   per-pixel normal across the midrib fold, cup, arch and sunken veins; paler, greyer underside; edge
+//            yellowing and damage by hash; translucency (back-lit, veins darker); low top gloss, none beneath; inner
+//            leaves of a volume darker; the shading normal blends toward the volume's ellipsoid normal (more far away)
+// Passes: Forward, ShadowCaster (punctual variant), DepthOnly, DepthNormals (SSAO), MotionVectors (last frame's frames,
+// volume wind and sway clock, last frame's object matrix).
+Shader "MarchingCubes/Shrub"
+{
+    Properties
+    {
+        [Enum(UnityEngine.Rendering.CullMode)] _Cull ("Cull (bark Back, leaves Off)", Float) = 2
+        _BarkAlbedo ("Bark albedo (sRGB)", 2D) = "white" {}
+        [Normal] _BarkNormal ("Bark normal (GL)", 2D) = "bump" {}
+        _BarkMask ("Bark mask (R rough, G AO, B height; linear)", 2D) = "white" {}
+        _BarkNormalScale ("Bark normal strength", Range(0, 2)) = 1
+        _BarkTile ("Bark tile (m)", Float) = 0.22
+        _BarkTint ("Bark tint", Color) = (0.78, 0.70, 0.62, 1)
+        _YoungBarkTint ("Young twig tint", Color) = (0.55, 0.48, 0.30, 1)
+        _BarkDesaturate ("Bark scan desaturation before the tint", Range(0, 1)) = 0.55
+        _BarkSpecular ("Bark specular", Range(0, 1)) = 0.35
+        _LeafTop ("Leaf top", Color) = (0.20, 0.33, 0.09, 1)
+        _LeafUnder ("Leaf underside", Color) = (0.38, 0.47, 0.24, 1)
+        _LeafAutumn ("Leaf yellowing", Color) = (0.62, 0.52, 0.16, 1)
+        _Translucency ("Translucency", Range(0, 1)) = 0.55
+        _YellowFrac ("Yellowing leaves (fraction)", Range(0, 1)) = 0.18
+        _DamageFrac ("Damaged leaves (fraction)", Range(0, 1)) = 0.12
+        _WidthRatio ("Blade width / length", Range(0.3, 1.2)) = 0.82
+        _Teeth ("Teeth per edge", Range(0, 30)) = 14
+        _LeafGloss ("Leaf top smoothness", Range(0, 1)) = 0.5
+        _LeafSpecular ("Leaf specular", Range(0, 2)) = 0.6
+        _Wrap ("Wrap lighting", Range(0, 1)) = 0.3
+        _AmbientFloor ("Ambient floor", Range(0, 1)) = 0.06
+        _VolumeNormalNear ("Volume normal blend near", Range(0, 1)) = 0.25
+        _VolumeNormalFar ("Volume normal blend far", Range(0, 1)) = 0.8
+        _BillboardMax ("Billboard blend far", Range(0, 1)) = 0.75
+        _InnerShade ("Inner leaf darkening", Range(0, 1)) = 0.5
+    }
+
+    SubShader
+    {
+        // AlwaysRenderMotionVectors: the shrub moves in the wind while its draw matrix stays put
+        Tags { "RenderType" = "Opaque" "Queue" = "Geometry" "RenderPipeline" = "UniversalPipeline" "AlwaysRenderMotionVectors" = "true" }
+        Cull [_Cull]
+
+        HLSLINCLUDE
+        #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+        #include "Compute/WindCommon.hlsl"
+        #include "Compute/ShrubCommon.hlsl"
+        #include "AntiAliasing.hlsl"
+
+        CBUFFER_START(UnityPerMaterial)
+        float _Cull;
+        float4 _BarkAlbedo_ST;
+        float4 _BarkNormal_ST;
+        float4 _BarkMask_ST;
+        half _BarkNormalScale;
+        float _BarkTile;
+        half4 _BarkTint;
+        half4 _YoungBarkTint;
+        half _BarkDesaturate;
+        half _BarkSpecular;
+        half4 _LeafTop;
+        half4 _LeafUnder;
+        half4 _LeafAutumn;
+        half _Translucency;
+        half _YellowFrac;
+        half _DamageFrac;
+        float _WidthRatio;
+        float _Teeth;
+        half _LeafGloss;
+        half _LeafSpecular;
+        half _Wrap;
+        half _AmbientFloor;
+        half _VolumeNormalNear;
+        half _VolumeNormalFar;
+        half _BillboardMax;
+        half _InnerShade;
+        CBUFFER_END
+
+        // Per shrub (ShrubRenderer's property block).
+        StructuredBuffer<ShrubSegment> _Segments;
+        StructuredBuffer<ShrubSegFrame> _SegFrames;
+        StructuredBuffer<ShrubLeafVolume> _Volumes;
+        StructuredBuffer<ShrubVolState> _VolState;
+        StructuredBuffer<ShrubLeaf> _Leaves;
+        StructuredBuffer<uint> _VisibleLeaves;   // near list, far list, shadow-caster list (ShrubWind.compute CSLeafCull)
+        uint _ShrubLeafCount;
+        uint _ShrubLeafRegion;   // this draw's list: 0 near, N far, 2N shadow casters (ShrubRenderer, per draw)
+        float4 _ShrubLodFade;    // bark LOD cross-fade, per draw: x f, y 0 off / 1 keep where dither < f / 2 keep where dither >= f
+        float4x4 _ShrubO2W;
+        float4x4 _ShrubO2WPrev;
+        float4 _ShrubEye;     // xyz the eye the leaf cull used (world): thinning, LOD and billboard agree in every pass
+        float4 _ShrubEyeObj;  // xyz the same eye in object space
+        float4 _ShrubThin;    // ShrubKeepFraction: x start, y end, z LOD distance, w keep fraction at the end
+        float4 _ShrubShade;   // x far-shading start (m), y end (m), z billboard start (m), w billboard end (m)
+        float _ShrubDebug;    // 0 off, 1 branch level colours, 2 wind response (heat)
+
+        #define SHRUB_LEAF_STREAM 0.55   // rad at full lean: downwind leaves turn their tips with the wind
+        #define SHRUB_LEAF_PRESS 0.45    // rad at full lean: upwind leaves turn to face it (pressed flat)
+
+        static const float kLeafRowY[5] = { -0.05, 0.18, 0.42, 0.66, 0.86 };
+        static const float kLeafRowW[5] = { 0.2473, 0.4576, 0.5260, 0.5107, 0.2228 };   // x width ratio (fitted)
+        static const float kLeafFarRowY[3] = { -0.05, 0.36, 0.72 };
+        static const float kLeafFarRowW[3] = { 0.3063, 0.5577, 0.4435 };
+
+        struct ShrubVIn
+        {
+        #if defined(_SHRUB_LEAF)
+            uint vid : SV_VertexID;
+            uint iid : SV_InstanceID;
+        #else
+            float3 positionOS : POSITION;
+            float3 normalOS : NORMAL;
+            float4 tangentOS : TANGENT;
+            float4 uv0 : TEXCOORD0;
+            float4 uv1 : TEXCOORD1;
+        #endif
+        };
+
+        struct ShrubV
+        {
+            float3 posWS;
+            float3 normalWS;     // bark: vertex normal; leaf: the blade's top normal (geometric, before the fold)
+            float4 tangentWS;    // bark: around the girth, w sign; leaf: xyz the blade's tip direction
+            float4 uv;           // bark: UV0 metres around, along, girth, level; leaf: x across, y along (blade lengths), z petiole / blade, w far 0..1
+            float3 volN;         // leaf: the volume's ellipsoid normal (world)
+            float ao;            // leaf: inner darkening; bark: stool darkening
+            uint hash;           // leaf hash (16 bits)
+            float debug;         // wind response, radians (debug view)
+            float level;
+        };
+
+        float3 ShrubToWorld(float3 p, bool prev) { return mul(prev ? _ShrubO2WPrev : _ShrubO2W, float4(p, 1.0)).xyz; }
+        float3 ShrubToWorldDir(float3 d) { return normalize(mul((float3x3)_ShrubO2W, d)); }
+        float ShrubQAngleOf(float4 q) { return 2.0 * acos(saturate(abs(q.w))); }
+
+        void ShrubFrame(uint seg, bool prev, out float4 q0, out float4 q1, out float3 pivot)
+        {
+            ShrubSegFrame f = _SegFrames[seg];
+            q0 = prev ? f.q0Prev : f.q0;
+            q1 = prev ? f.q1Prev : f.q1;
+            pivot = prev ? f.pivotPrev.xyz : f.pivot.xyz;
+        }
+
+    #if !defined(_SHRUB_LEAF)
+        ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
+        {
+            uint seg = (uint)(v.uv1.x + 0.5);
+            float t = v.uv1.y;
+            ShrubSegment s = _Segments[seg];
+            float4 q0, q1; float3 pivot;
+            ShrubFrame(seg, prev, q0, q1, pivot);
+            float4 q = ShrubFrameAt(q0, q1, t);
+            float3 p = pivot + ShrubQRotate(q, v.positionOS - s.pivotLength.xyz);
+            ShrubV o;
+            o.posWS = ShrubToWorld(p, prev);
+            o.normalWS = ShrubToWorldDir(ShrubQRotate(q, v.normalOS));
+            o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(q, v.tangentOS.xyz)), v.tangentOS.w);
+            o.uv = float4(v.uv0.xyz, v.uv1.z);
+            o.volN = 0.0;
+            o.ao = lerp(0.55, 1.0, smoothstep(-0.02, 0.7, p.y));   // the stool and the bare interior read darker
+            o.hash = 0u;
+            o.debug = ShrubQAngleOf(ShrubQMul(float4(-q0.xyz, q0.w), q1));
+            o.level = v.uv1.z;
+            return o;
+        }
+    #else
+        // Near (vid 0..17): 0, 1 the petiole base; 2 + 3 row + column (5 rows: left edge, midrib, right edge); 17 the tip.
+        // Far (vid 32..41): 32 + 3 row + column (3 rows), 41 the tip. Row 0 sits behind the blade base (the lobes).
+        float2 ShrubLeafVertexXY(uint vid, float petiole, float R)
+        {
+            float y0 = -min(0.05, 0.5 * petiole);
+            float2 xy = float2(0.0, 1.0);
+            if (vid < 32u)
+            {
+                if (vid < 2u) xy = float2(vid == 0u ? -0.02 : 0.02, -petiole);
+                else if (vid < 17u)
+                {
+                    uint k = vid - 2u, r = k / 3u, c = k - 3u * r;
+                    xy = float2(((float)c - 1.0) * (kLeafRowW[r] * R + 0.003), r == 0u ? y0 : kLeafRowY[r]);
+                }
+            }
+            else if (vid < 41u)
+            {
+                uint kf = vid - 32u, rf = kf / 3u, cf = kf - 3u * rf;
+                xy = float2(((float)cf - 1.0) * (kLeafFarRowW[rf] * R + 0.003), rf == 0u ? y0 : kLeafFarRowY[rf]);
+            }
+            return xy;
+        }
+
+        ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
+        {
+            uint li = _VisibleLeaves[_ShrubLeafRegion + v.iid];
+            ShrubLeaf l = _Leaves[li];
+            uint vi = l.volumeRank & 0xFFFFu;
+            uint seg = l.segmentT & 0xFFFFFu;
+            float t = (l.segmentT >> 20) * (1.0 / 4095.0);
+            float L = f16tof32(l.sizePetiole & 0xFFFFu);
+            float pet = f16tof32(l.sizePetiole >> 16);
+            float3 tip0 = ShrubOctDecode(l.tipOct);
+            float roll = (l.rollHash & 0xFFFFu) * (6.2831853 / 65535.0);
+            uint hash = l.rollHash >> 16;
+            float3 n0 = ShrubLeafNormal(tip0, roll);
+
+            ShrubSegment s = _Segments[seg];
+            ShrubLeafVolume vol = _Volumes[vi];
+            ShrubVolState vs = _VolState[vi];
+            float4 q0, q1; float3 pivot;
+            ShrubFrame(seg, prev, q0, q1, pivot);
+
+            // petiole base: on the twig's line at t, moved with the twig (never off it)
+            float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
+            float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
+            float4 qt = ShrubFrameAt(q0, q1, t);
+            float3 T = ShrubQRotate(qt, tip0);
+            float3 N = ShrubQRotate(qt, n0);
+
+            // distance thinning per volume: kept leaves grow so the volume keeps its cover
+            float3 cW = ShrubToWorld(vol.centreRadius.xyz, false);
+            float dist = distance(cW, _ShrubEye.xyz);
+            float keep = ShrubKeepFraction(dist, _ShrubThin);
+            float grow = min(rsqrt(max(keep, 0.05)), 1.7);
+            L *= grow;
+            pet *= lerp(1.0, grow, 0.5);
+
+            // --- the body about the petiole base: stream / press / flutter (the volume's wind, this or last frame)
+            float4 wv = prev ? vs.windPrev : vs.wind;
+            float U = length(wv.xyz);
+            float3 dir = U > 1e-4 ? wv.xyz / U : float3(0.0, 0.0, 0.0);
+            float gust = saturate(wv.w);
+            float lean = ShrubLean(U) * (1.0 + SHRUB_GUST_GAIN * gust);
+            float sLeaf = saturate(length(l.localPos) / max(vol.centreRadius.w, 1e-3));
+            float3 rel = ShrubQRotate(qt, l.localPos);
+            float side = dot(rel, dir) / max(length(rel), 1e-4);      // +1 downwind side .. -1 upwind side
+            float hs1 = ShrubHash01(hash * 0x9E37u + 1u), hs2 = ShrubHash01(hash * 0x85EBu + 7u), hs3 = ShrubHash01(hash * 0xC2B2u + 3u);
+            // stream: the tip turns with the wind, most on the downwind / outer side
+            float aS = SHRUB_LEAF_STREAM * lean * (0.3 + 0.7 * sLeaf) * (0.35 + 0.65 * saturate(side + 0.3));
+            float4 qb = ShrubQFromRotVec(cross(T, dir) * aS);
+            // press: on the upwind side the face that meets the wind turns to it
+            float3 faceW = dot(N, dir) < 0.0 ? N : -N;
+            float aP = SHRUB_LEAF_PRESS * lean * saturate(-side) * (0.4 + 0.6 * sLeaf);
+            qb = ShrubQMul(ShrubQFromRotVec(cross(faceW, -dir) * aP), qb);
+            // flutter: twist about the petiole + a flap, growing outward; a second, faster oscillator takes over in gusts
+            float tau = prev ? _WindSwayTime.y : _WindSwayTime.x;
+            float f1 = ShrubSnapHz(lerp(2.8, 4.6, hs1)), f2 = ShrubSnapHz(lerp(5.0, 7.5, hs2));
+            float ph = 6.2831853 * hs3;
+            float osc = lerp(sin(6.2831853 * f1 * tau + ph), sin(6.2831853 * f2 * tau + 2.0 * ph), gust);
+            float flap = sin(6.2831853 * ShrubSnapHz(f1 * 1.31) * tau + 3.0 * ph);
+            float amp = min((0.03 * saturate(U) + 0.26 * ShrubLean(U) + 0.3 * gust * sqrt(ShrubLean(U))) * (0.35 + 0.65 * sLeaf), 0.6);
+            float3 Tb = ShrubQRotate(qb, T), Nb = ShrubQRotate(qb, N);
+            float3 Xb = normalize(cross(Nb, Tb));
+            float4 qf = ShrubQMul(ShrubQFromRotVec(Tb * (amp * osc)), ShrubQFromRotVec(Xb * (0.55 * amp * flap)));
+            T = ShrubQRotate(qf, Tb);
+            N = ShrubQRotate(qf, Nb);
+
+            // --- billboard blend: far leaves turn toward the eye (continuous: an edge-on leaf turns by its sign)
+            float bb = _BillboardMax * smoothstep(_ShrubShade.z, _ShrubShade.w, dist);
+            float3 Vo = normalize(_ShrubEyeObj.xyz - base);
+            float nv = dot(N, Vo);
+            N = normalize(N + Vo * (2.0 * bb * clamp(nv * 4.0, -1.0, 1.0)));
+            T = normalize(T - N * dot(T, N));
+            float3 X = cross(N, T);
+
+            // --- the vertex
+            float fold = lerp(0.08, 0.2, hs1), cup = lerp(0.05, 0.16, hs2), arch = lerp(0.04, 0.15, hs3);
+            float petFrac = pet / max(L, 1e-4);
+            float2 xy = ShrubLeafVertexXY(v.vid, petFrac, _WidthRatio);
+            float z = ShrubLeafShape(float2(xy.x, xy.y), fold, cup, arch).x;
+            float3 p = base + T * (pet + xy.y * L) + X * (xy.x * L) + N * (z * L);
+
+            // --- the volume's ellipsoid now (it rides on its attach segment)
+            ShrubSegment as = _Segments[vol.attachSegment];
+            float4 a0, a1; float3 ap;
+            ShrubFrame((uint)vol.attachSegment, prev, a0, a1, ap);
+            float4 qa = ShrubFrameAt(a0, a1, vol.radii.w);
+            float3 attachNow = ap + ShrubQRotate(qa, vol.attachPoint.xyz - as.pivotLength.xyz);
+            float4 qv = ShrubQMul(qa, vol.rotation);
+            float3 centreNow = attachNow + ShrubQRotate(qa, vol.centreRadius.xyz - vol.attachPoint.xyz);
+            float3 loc = ShrubQRotate(float4(-qv.xyz, qv.w), base - centreNow) / max(vol.radii.xyz, 1e-3);
+            float3 volN = ShrubQRotate(qv, normalize(loc / max(vol.radii.xyz, 1e-3) + 1e-6));
+
+            ShrubV o;
+            o.posWS = ShrubToWorld(p, prev);
+            o.normalWS = ShrubToWorldDir(N);
+            o.tangentWS = float4(ShrubToWorldDir(T), 1.0);
+            o.uv = float4(xy, petFrac, smoothstep(_ShrubShade.x, _ShrubShade.y, dist));
+            o.volN = ShrubToWorldDir(volN);
+            o.ao = lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc)));
+            o.hash = hash;
+            o.debug = length(vs.rot.xyz) * sLeaf + amp * 0.5;
+            o.level = 5.0;
+            return o;
+        }
+    #endif
+
+        // Bark LOD cross-fade (ShrubRenderer draws two bark LODs over a short distance band, complementary dithers, so
+        // nothing pops; every view pass applies it, the ShadowCaster does not: one LOD casts).
+        void ShrubLodClip(float4 positionCS)
+        {
+        #if !defined(_SHRUB_LEAF)
+            if (_ShrubLodFade.y < 0.5) return;
+            float d = frac(52.9829189 * frac(dot(positionCS.xy, float2(0.06711056, 0.00583715))));
+            clip(_ShrubLodFade.y < 1.5 ? _ShrubLodFade.x - d : d - _ShrubLodFade.x + 1e-4);
+        #endif
+        }
+
+        // ---- leaf surface (fragment) ------------------------------------------------------------------------------
+        struct ShrubLeafSurf
+        {
+            float cov;      // > 0 inside
+            float3 dz;      // x height, y dz/dx, z dz/dy (blade lengths)
+            float vein;     // 0..1 lateral veins
+            float midrib;   // 0..1
+        };
+
+        ShrubLeafSurf ShrubLeafSurface(float2 p, float petFrac, uint hash, float footprint)
+        {
+            ShrubLeafSurf o;
+            float toothFade = MC_AADetailFade(footprint, 2.0 * _Teeth);
+            o.cov = ShrubLeafCoverage(p, _WidthRatio, petFrac, _Teeth, toothFade, _DamageFrac, hash);
+            float hs1 = ShrubHash01(hash * 0x9E37u + 1u), hs2 = ShrubHash01(hash * 0x85EBu + 7u), hs3 = ShrubHash01(hash * 0xC2B2u + 3u);
+            float3 sh = ShrubLeafShape(p, lerp(0.08, 0.2, hs1), lerp(0.05, 0.16, hs2), lerp(0.04, 0.15, hs3));
+            // pinnate lateral veins: ~7 straight pairs running forward from the midrib at ~53 deg; sunken on top
+            float ax = abs(p.x);
+            float sx = p.x >= 0.0 ? 1.0 : -1.0;
+            float veinFade = MC_AADetailFade(footprint, 7.5) * smoothstep(0.03, 0.07, ax) * step(0.0, p.y) * (1.0 - smoothstep(0.85, 0.97, p.y));
+            float q = (p.y - 0.75 * ax) * 7.5 + 0.35;
+            float c = saturate(0.5 + 0.5 * cos(6.2831853 * q));
+            float c9 = pow(c, 9.0);
+            o.vein = c9 * c * veinFade;
+            float dVdq = -10.0 * c9 * 0.5 * 6.2831853 * sin(6.2831853 * q) * veinFade;
+            float mr = exp(-(p.x * p.x) / (0.012 * 0.012)) * step(0.0, p.y) * (1.0 - smoothstep(0.8, 0.98, p.y));
+            o.midrib = mr * MC_AADetailFade(footprint, 25.0);
+            const float veinDepth = 0.004, ribDepth = 0.006;
+            float dzdx = sh.y - veinDepth * dVdq * (-0.75 * sx * 7.5) + ribDepth * (2.0 * p.x / (0.012 * 0.012)) * o.midrib;
+            float dzdy = sh.z - veinDepth * dVdq * 7.5;
+            o.dz = float3(sh.x, dzdx, dzdy);
+            return o;
+        }
+
+        float ShrubLeafFootprint(float2 p)
+        {
+            float2 dx = ddx(p), dy = ddy(p);
+            return sqrt(max(dot(dx, dx), dot(dy, dy)));
+        }
+
+        // The debug colours (Task 4's debug key): branch level, or the wind response as heat.
+        half3 ShrubDebugColour(float level, float response)
+        {
+            if (_ShrubDebug > 1.5)
+            {
+                float h = saturate(response / 0.35);
+                return (half3)lerp(lerp(float3(0.05, 0.1, 0.6), float3(0.1, 0.9, 0.2), saturate(h * 2.0)), float3(1.0, 0.2, 0.05), saturate(h * 2.0 - 1.0));
+            }
+            static const float3 kLv[6] = { float3(0.55, 0.3, 0.15), float3(0.9, 0.6, 0.1), float3(0.2, 0.7, 0.9), float3(0.85, 0.2, 0.7), float3(0.95, 0.95, 0.3), float3(0.2, 0.8, 0.2) };
+            return (half3)kLv[clamp((int)(level + 0.5), 0, 5)];
+        }
+        ENDHLSL
+
+        Pass
+        {
+            Name "Forward"
+            Tags { "LightMode" = "UniversalForward" }
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #pragma multi_compile_fragment _ _SHADOWS_SOFT
+            #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+
+            TEXTURE2D(_BarkAlbedo); SAMPLER(sampler_BarkAlbedo);
+            TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
+            TEXTURE2D(_BarkMask);   SAMPLER(sampler_BarkMask);
+
+            #define SHRUB_SPEC_CAP 8.0
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float4 posFog : TEXCOORD0;      // xyz world, w fog
+                float3 normalWS : TEXCOORD1;
+                float4 tangentWS : TEXCOORD2;
+                float4 uv : TEXCOORD3;
+                float4 volNAo : TEXCOORD4;      // xyz volume normal (leaves), w ao
+                float2 dbg : TEXCOORD5;         // x wind response, y level
+                nointerpolation uint hash : TEXCOORD6;
+            };
+
+            Varyings Vert(ShrubVIn v)
+            {
+                ShrubV b = ShrubBuildVertex(v, false);
+                Varyings o;
+                o.positionCS = TransformWorldToHClip(b.posWS);
+                o.posFog = float4(b.posWS, ComputeFogFactor(o.positionCS.z));
+                o.normalWS = b.normalWS;
+                o.tangentWS = b.tangentWS;
+                o.uv = b.uv;
+                o.volNAo = float4(b.volN, b.ao);
+                o.dbg = float2(b.debug, b.level);
+                o.hash = b.hash;
+                return o;
+            }
+
+            // GGX x Schlick (as Grass.shader), capped in float.
+            float ShrubSpec(float3 n, float3 L, float3 V, float rough, float f0, float variance)
+            {
+                float a2 = MC_SpecAAAlpha2(rough * rough * rough * rough, variance);
+                float3 H = normalize(L + V);
+                float nh = saturate(dot(n, H));
+                float lh = saturate(dot(L, H));
+                float d = nh * nh * (a2 - 1.0) + 1.00001;
+                float ggx = a2 / ((d * d) * max(0.1, lh * lh) * (sqrt(a2) * 4.0 + 2.0));
+                float fl = 1.0 - lh;
+                float fresnel = f0 + (1.0 - f0) * ((fl * fl) * (fl * fl) * fl);
+                return min(ggx * fresnel * saturate(dot(n, L)), SHRUB_SPEC_CAP);
+            }
+
+            Light ShrubMainLight(float3 posWS)
+            {
+                float4 shadowCoord = TransformWorldToShadowCoord(posWS);
+            #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
+                Light L = GetMainLight(shadowCoord);
+            #else
+                Light L = GetMainLight();
+                [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
+                    L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);
+            #endif
+                return L;
+            }
+
+            half4 Frag(Varyings i) : SV_Target
+            {
+                ShrubLodClip(i.positionCS);
+                float3 posWS = i.posFog.xyz;
+                float3 V = normalize(_WorldSpaceCameraPos - posWS);
+                Light L = ShrubMainLight(posWS);
+                float3 Ld = L.direction;
+                half3 rgb;
+            #if !defined(_SHRUB_LEAF)
+                // --- bark: metres -> tiles; the girth seam blended with the sample one girth back
+                float girth = i.uv.z;
+                float2 uvA = i.uv.xy / max(_BarkTile, 1e-3);
+                float2 uvB = uvA - float2(girth / max(_BarkTile, 1e-3), 0.0);
+                float band = min(0.25 * girth, 0.03);
+                float ws = girth > 1e-4 ? smoothstep(girth - band, girth, i.uv.x) : 0.0;
+                half3 alb = lerp(SAMPLE_TEXTURE2D(_BarkAlbedo, sampler_BarkAlbedo, uvA).rgb, SAMPLE_TEXTURE2D(_BarkAlbedo, sampler_BarkAlbedo, uvB).rgb, (half)ws);
+                half4 nA = SAMPLE_TEXTURE2D(_BarkNormal, sampler_BarkNormal, uvA), nB = SAMPLE_TEXTURE2D(_BarkNormal, sampler_BarkNormal, uvB);
+                half3 tn = normalize(lerp(UnpackNormalScale(nA, _BarkNormalScale), UnpackNormalScale(nB, _BarkNormalScale), (half)ws));
+                half4 mask = lerp(SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkMask, uvA), SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkMask, uvB), (half)ws);
+                float3 nG = normalize(i.normalWS);
+                float3 tG = normalize(i.tangentWS.xyz - nG * dot(i.tangentWS.xyz, nG));
+                float3 bG = cross(nG, tG) * i.tangentWS.w;
+                float3 n = normalize(tG * tn.x + bG * tn.y + nG * tn.z);
+                float specVar = MC_NormalVariance(n);
+                // hazel grey-brown: the pale grey-green scan desaturated, then tinted; twigs toward the young olive-brown
+                half lum = dot(alb, half3(0.2126h, 0.7152h, 0.0722h));
+                half young = (half)saturate((i.uv.w - 1.0) * 0.6);
+                half3 tint = lerp(_BarkTint.rgb, _YoungBarkTint.rgb, young);
+                half3 albedo = lerp(alb, lum.xxx * 1.15h, _BarkDesaturate) * tint;
+                half occ = mask.g * (half)i.volNAo.w;
+                float rough = max(0.6, (float)mask.r);
+                half ndl = (half)dot(n, Ld);
+                half diffuse = max(saturate((ndl + _Wrap * 0.5h) / (1.0h + _Wrap * 0.5h)), _AmbientFloor);
+                half3 sun = L.color * (L.shadowAttenuation * diffuse);
+                float spec = ShrubSpec(n, Ld, V, rough, 0.035, specVar) * _BarkSpecular * L.shadowAttenuation * occ;
+                rgb = albedo * (sun * lerp(0.7h, 1.0h, occ) + SampleSH((half3)n) * occ) + (half3)(L.color * spec);
+            #else
+                // --- leaf
+                float2 p = i.uv.xy;
+                float fp = ShrubLeafFootprint(p);
+                ShrubLeafSurf sf = ShrubLeafSurface(p, i.uv.z, i.hash, fp);
+                clip(sf.cov);
+                float far = i.uv.w;
+                float3 N = normalize(i.normalWS);
+                float3 T = normalize(i.tangentWS.xyz - N * dot(i.tangentWS.xyz, N));
+                float3 X = cross(N, T);
+                float3 nTop = normalize(N - X * sf.dz.y - T * sf.dz.z);
+                bool top = dot(N, V) >= 0.0;
+                float3 nFace = top ? nTop : -nTop;
+                float3 nGeoV = top ? N : -N;                // the geometric normal on the side we see
+                float vb = lerp((float)_VolumeNormalNear, (float)_VolumeNormalFar, far);
+                float3 n = normalize(lerp(nFace, normalize(i.volNAo.xyz), vb));
+                float specVar = MC_NormalVariance(n);
+
+                // colour: per leaf tint, paler veins, the paler underside, edge yellowing, damage rims
+                float h1 = ShrubHash01((uint)i.hash * 31u + 17u), h2 = ShrubHash01((uint)i.hash * 57u + 3u);
+                half3 tintL = (half3)(lerp(0.86, 1.12, h1) * lerp(float3(1.0, 1.0, 1.0), float3(1.12, 1.05, 0.7), 0.35 * h2));
+                half3 albedo = (top ? _LeafTop.rgb : _LeafUnder.rgb) * tintL;
+                albedo *= (half)(1.0 + (top ? 0.16 : 0.3) * sf.vein + (top ? 0.3 : 0.4) * sf.midrib);
+                half yellowAmt = 0.0h;
+                if (h2 < _YellowFrac)
+                {
+                    float edge = 1.0 - smoothstep(0.0, 0.07 + 0.1 * h1, sf.cov);
+                    float blotch = smoothstep(0.55, 0.9, sin(p.x * 23.0 + h1 * 9.0) * sin(p.y * 17.0 + h2 * 13.0));
+                    yellowAmt = (half)saturate((edge + 0.5 * blotch) * lerp(0.55, 1.0, h1));
+                }
+                albedo = lerp(albedo, _LeafAutumn.rgb * tintL, yellowAmt);
+                if (ShrubHash01((uint)i.hash * 3u + 11u) < _DamageFrac)
+                    albedo = lerp(albedo, _LeafAutumn.rgb * 0.45h, (half)(0.7 * (1.0 - smoothstep(0.0, 0.015, sf.cov))));
+                // far: the vein / tint contrast flattens to the mean
+                albedo = lerp(albedo, (top ? _LeafTop.rgb : _LeafUnder.rgb) * 1.05h, (half)(far * 0.5));
+
+                half occ = (half)i.volNAo.w;
+                half ndl = (half)dot(n, Ld);
+                half diffuse = max(saturate((ndl + _Wrap) / (1.0h + _Wrap)), _AmbientFloor);
+                half3 sun = L.color * (L.shadowAttenuation * diffuse);
+                // translucency: light through the blade from the other side, warmer and brighter, veins block it
+                half backlit = (half)saturate(-dot(nGeoV, Ld));
+                half forward = (half)pow(saturate(dot(V, -Ld)), 4.0);
+                half3 transCol = saturate(albedo * half3(1.5h, 1.75h, 0.6h) + half3(0.02h, 0.03h, 0.0h));
+                half3 trans = transCol * (_Translucency * (0.65h * backlit + 0.55h * forward) * (1.0h - 0.45h * (half)sf.vein - 0.5h * (half)sf.midrib))
+                            * (L.shadowAttenuation * lerp(0.6h, 1.0h, occ));
+                // gloss on the top only (hazel is softly hairy beneath), low: a waxy sheen, not a mirror
+                float smooth = top ? (float)_LeafGloss * (1.0 - 0.6 * (float)yellowAmt) : 0.2;
+                float rough = lerp(1.0 - smooth, 0.65, far);
+                float spec = top ? ShrubSpec(n, Ld, V, rough, 0.04, specVar) * _LeafSpecular * L.shadowAttenuation * occ : 0.0;
+                rgb = albedo * (sun * lerp(0.6h, 1.0h, occ) + SampleSH((half3)n) * occ) + L.color * trans + (half3)(L.color * spec);
+            #endif
+                if (_ShrubDebug > 0.5) rgb = ShrubDebugColour(i.dbg.y, i.dbg.x) * (0.35h + 0.65h * (half)saturate(dot(normalize(i.normalWS), Ld) * 0.5 + 0.5));
+                rgb = MixFog(rgb, i.posFog.w);
+                return half4(rgb, 1.0h);
+            }
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "ShadowCaster"
+            Tags { "LightMode" = "ShadowCaster" }
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma vertex ShadowVert
+            #pragma fragment ShadowFrag
+            #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+
+            float3 _LightDirection;
+            float3 _LightPosition;
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float4 uv : TEXCOORD0;
+                nointerpolation uint hash : TEXCOORD1;
+            };
+
+            Varyings ShadowVert(ShrubVIn v)
+            {
+                ShrubV b = ShrubBuildVertex(v, false);
+            #if _CASTING_PUNCTUAL_LIGHT_SHADOW
+                float3 lightDir = normalize(_LightPosition - b.posWS);
+            #else
+                float3 lightDir = _LightDirection;
+            #endif
+                // a two-sided leaf biases along the normal that faces the light (as the grass)
+                float3 nL = b.normalWS;
+            #if defined(_SHRUB_LEAF)
+                nL = dot(nL, lightDir) < 0.0 ? -nL : nL;
+            #endif
+                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(b.posWS, nL, lightDir));
+            #if UNITY_REVERSED_Z
+                positionCS.z = min(positionCS.z, UNITY_NEAR_CLIP_VALUE);
+            #else
+                positionCS.z = max(positionCS.z, UNITY_NEAR_CLIP_VALUE);
+            #endif
+                Varyings o;
+                o.positionCS = positionCS;
+                o.uv = b.uv;
+                o.hash = b.hash;
+                return o;
+            }
+
+            half4 ShadowFrag(Varyings i) : SV_Target
+            {
+            #if defined(_SHRUB_LEAF)
+                clip(ShrubLeafCoverage(i.uv.xy, _WidthRatio, i.uv.z, _Teeth, 0.0, _DamageFrac, i.hash));
+            #endif
+                return 0;
+            }
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "DepthOnly"
+            Tags { "LightMode" = "DepthOnly" }
+            ZWrite On
+            ColorMask R
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma vertex DepthVert
+            #pragma fragment DepthFrag
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float4 uv : TEXCOORD0;
+                nointerpolation uint hash : TEXCOORD1;
+            };
+
+            Varyings DepthVert(ShrubVIn v)
+            {
+                ShrubV b = ShrubBuildVertex(v, false);
+                Varyings o;
+                o.positionCS = TransformWorldToHClip(b.posWS);
+                o.uv = b.uv;
+                o.hash = b.hash;
+                return o;
+            }
+
+            half DepthFrag(Varyings i) : SV_Target
+            {
+                ShrubLodClip(i.positionCS);
+            #if defined(_SHRUB_LEAF)
+                clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);
+            #endif
+                return 0;
+            }
+            ENDHLSL
+        }
+
+        // SSAO runs from depth + normals: URP fills _CameraDepthTexture from this pass (DepthNormalsOut.hlsl).
+        Pass
+        {
+            Name "DepthNormals"
+            Tags { "LightMode" = "DepthNormals" }
+            ZWrite On
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma vertex DepthNormalsVert
+            #pragma fragment DepthNormalsFrag
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #include "DepthNormalsOut.hlsl"
+
+            TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 normalWS : TEXCOORD0;
+                float4 tangentWS : TEXCOORD1;
+                float4 uv : TEXCOORD2;
+                float3 volN : TEXCOORD3;
+                float3 posWS : TEXCOORD4;
+                nointerpolation uint hash : TEXCOORD5;
+            };
+
+            Varyings DepthNormalsVert(ShrubVIn v)
+            {
+                ShrubV b = ShrubBuildVertex(v, false);
+                Varyings o;
+                o.positionCS = TransformWorldToHClip(b.posWS);
+                o.normalWS = b.normalWS;
+                o.tangentWS = b.tangentWS;
+                o.uv = b.uv;
+                o.volN = b.volN;
+                o.posWS = b.posWS;
+                o.hash = b.hash;
+                return o;
+            }
+
+            half4 DepthNormalsFrag(Varyings i) : SV_Target
+            {
+                ShrubLodClip(i.positionCS);
+                float3 nG = normalize(i.normalWS);
+            #if !defined(_SHRUB_LEAF)
+                // the same mapped normal as Forward (without the seam blend: SSAO cannot see it)
+                float2 uvA = i.uv.xy / max(_BarkTile, 1e-3);
+                half3 tn = UnpackNormalScale(SAMPLE_TEXTURE2D(_BarkNormal, sampler_BarkNormal, uvA), _BarkNormalScale);
+                float3 tG = normalize(i.tangentWS.xyz - nG * dot(i.tangentWS.xyz, nG));
+                float3 bG = cross(nG, tG) * i.tangentWS.w;
+                return MC_DepthNormalsOut(normalize(tG * tn.x + bG * tn.y + nG * tn.z));
+            #else
+                ShrubLeafSurf sf = ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy));
+                clip(sf.cov);
+                float3 T = normalize(i.tangentWS.xyz - nG * dot(i.tangentWS.xyz, nG));
+                float3 X = cross(nG, T);
+                float3 nTop = normalize(nG - X * sf.dz.y - T * sf.dz.z);
+                bool top = dot(nG, _WorldSpaceCameraPos - i.posWS) >= 0.0;
+                float vb = lerp((float)_VolumeNormalNear, (float)_VolumeNormalFar, i.uv.w);
+                return MC_DepthNormalsOut(normalize(lerp(top ? nTop : -nTop, normalize(i.volN), vb)));
+            #endif
+            }
+            ENDHLSL
+        }
+
+        // TAA motion: the shrub this frame and with last frame's segment frames, volume wind, sway clock and object
+        // matrix, both through the non-jittered matrices. ShrubRenderer draws with motionVectorMode Object and the
+        // SubShader's AlwaysRenderMotionVectors tag, so URP runs this pass every frame.
+        Pass
+        {
+            Name "MotionVectors"
+            Tags { "LightMode" = "MotionVectors" }
+            ColorMask RG
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma shader_feature_local _ _SHRUB_LEAF
+            #pragma vertex MotionVert
+            #pragma fragment MotionFrag
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float4 curCS : TEXCOORD0;
+                float4 prevCS : TEXCOORD1;
+                float4 uv : TEXCOORD2;
+                nointerpolation uint hash : TEXCOORD3;
+            };
+
+            Varyings MotionVert(ShrubVIn v)
+            {
+                ShrubV b = ShrubBuildVertex(v, false);
+                ShrubV p = ShrubBuildVertex(v, true);
+                Varyings o;
+                o.positionCS = TransformWorldToHClip(b.posWS);
+                o.curCS = mul(_NonJitteredViewProjMatrix, float4(b.posWS, 1.0));
+                o.prevCS = mul(_PrevViewProjMatrix, float4(p.posWS, 1.0));
+                o.uv = b.uv;
+                o.hash = b.hash;
+                return o;
+            }
+
+            float4 MotionFrag(Varyings i) : SV_Target
+            {
+                ShrubLodClip(i.positionCS);
+            #if defined(_SHRUB_LEAF)
+                clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);
+            #endif
+                return float4(MC_MotionVector(i.curCS, i.prevCS), 0.0, 0.0);
+            }
+            ENDHLSL
+        }
+    }
+}

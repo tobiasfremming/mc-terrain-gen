@@ -128,12 +128,29 @@ Shader "MarchingCubes/Grass"
         //   _GrassKindHead   x head smoothness, y head translucency (x the material's), zw -
         // The record's base colour is the stem's, its tip colour the head's (headless kinds: the bleached tip), both
         // chosen per cluster at scatter (GrassScatterClusters).
+        // Pendant pieces (meadow pass Task 2): a straw strip of GRASS_STRAW_STEM_SEGS + n x GRASS_STRAW_PIECE_SEGS segments
+        // draws the stem on its first 12 segments (the same rows as a 12-segment straw; the top row zero-width) and then n
+        // pieces of 5 rows each, every piece starting and ending in a zero-width row, so the joins are zero-area (as the
+        // flower head's lobes). A piece hangs from the stem's top: a pedicel out from the stem, then a body (a spikelet, a
+        // plume branch or an awn) that droops under gravity, swings with the wind and flutters (GrassStrawPiecePoint).
+        // Kinds without pieces (and unused pieces) put their rows on one point (the root): zero area, a cheap early out.
+        //   _GrassStraw2        x sway coherence (0 = every stem its own bob/flutter phase; a stand: one frequency and a slow
+        //                       world-space phase wave), y that wave's spatial frequency (cycles/m), z piece flutter Hz, w 0
+        //   _GrassKindPendant   per kind: x pieces (0 = none), y t where they start along the stem, z splay from the stem
+        //                       (rad), w droop (0 along the splay .. 1 straight down)
+        //   _GrassKindPendant2  per kind: x pedicel length (m), y body length (m), z body width (m), w azimuth spread
+        //                       (1 all around the stem .. 0 one-sided, toward the stem's tilt / nod)
+        //   _GrassKindPendant3  per kind: x wind swing (x the stem's push), y flutter amplitude, z body curve, w 0
         #if defined(_GRASS_STRAW)
         float4 _GrassStraw;
         float4 _GrassStrawNode;
+        float4 _GrassStraw2;
         float4 _GrassKindShape[GRASS_MAX_TYPES];
         float4 _GrassKindKink[GRASS_MAX_TYPES];
         float4 _GrassKindHead[GRASS_MAX_TYPES];
+        float4 _GrassKindPendant[GRASS_MAX_TYPES];
+        float4 _GrassKindPendant2[GRASS_MAX_TYPES];
+        float4 _GrassKindPendant3[GRASS_MAX_TYPES];
         // Which way the strips face: w 0 the camera, 1 the direction xyz, 2 toward the position xyz. The ShadowCaster
         // turns them to the light, so a stem casts its full width.
         static float4 g_GrassFaceDir = float4(0.0, 0.0, 0.0, 0.0);
@@ -169,11 +186,13 @@ Shader "MarchingCubes/Grass"
         //                      (rad) in calm air, z bob added at full wind (rad), w bob Hz
         //   _GrassFlower3      x the wind's share on the stem's p2, y stem smoothness, z sway slowdown, w the ShadowCaster's
         //                      narrowest stem (m)
-        //   _GrassFlowerKind   x head type (0 daisy, 1 cup, 2 clustered heads, 3 ball), y head radius (m), z petals (daisy,
-        //                      cup) / heads (clustered), w cup angle (rad; daisy: the petals' slight rise)
+        //   _GrassFlowerKind   x head type (0 daisy, 1 cup, 2 clustered heads, 3 ball; meadow pass Task 3: 4 dandelion, 5 poppy,
+        //                      6 cornflower, 7 yarrow), y head radius (m), z petals (daisy, cup) / heads (clustered) / florets
+        //                      (cornflower), w cup angle (rad; daisy, dandelion: the petals' slight rise; cornflower: the flare)
         //   _GrassFlowerKind2  x petal smoothness, y petal translucency (x the material's), z random head tilt (sin), w accent
-        //                      chance (daisy: pink-tipped petals)
-        //   _GrassFlowerKind3  x petal half width (x head radius), y centre radius (x head radius), z ball bulge (radial
+        //                      chance (daisy: pink-tipped petals; dandelion: a seed clock instead; poppy: a nodding bud instead)
+        //   _GrassFlowerKind3  x petal half width (x head radius; yarrow: a floret cluster's radius), y centre radius (x head
+        //                      radius), z ball bulge (radial
         //                      normals lean this much toward the viewer: a card ball shades like a sphere), w 0
         //   _GrassFlowerCentre sRGB rgb centre colour (disc, cup centre, the clover's pale floret bases), a 0
         //   _GrassFlowerAccent sRGB rgb accent colour (petal tips), a 0
@@ -319,12 +338,42 @@ Shader "MarchingCubes/Grass"
         // g_GrassMinHalfWidth). outFaceN / outAcrossN: the strip's unit N and B; the fragment rebuilds the tube normal
         // from them (GrassStrawTubeParts).
         // +-_GrassStraw.x across it. outN: the strip's unit facing (the shadow bias normal).
+        // The straw's bob (x) and flutter (y) at t, blade heights, at the layer's lower frequencies. _GrassStraw2.x 0 (the
+        // straw layer): GrassBob / GrassFlutter with each stem's own hashes, as before. Above 0 (a stand): every stem shares
+        // one frequency (no drift between neighbours) and a phase that drifts slowly over the ground (a wave of
+        // _GrassStraw2.y cycles/m) plus (1 - c) x its own; frac(c x wave) only ever jumps by whole cycles.
+        float2 GrassStrawBobFlutter(GrassBladeParams bp, GrassSway sw, float t)
+        {
+            float fm = 1.0 - _GrassStraw.y;
+            float2 r;
+            [branch] if (_GrassStraw2.x > 0.0)
+            {
+                float c = saturate(_GrassStraw2.x);
+                float wave = dot(bp.root.xz, float2(0.83, 0.56)) * _GrassStraw2.y;
+                // one frequency for every stem (any spread drifts neighbours apart within seconds): GrassSwayHz of the same
+                // value snaps them all to the same whole number of cycles per 256 s; only the phase keeps a per-stem part
+                float hb = 0.5, hf = 0.5;
+                float pb = sw.hashBob * (1.0 - c) + frac(c * wave);
+                float pf = sw.hashFlut * (1.0 - c) + frac(c * wave + 0.37);
+                float hzB = GrassSwayHz(_WindGrassBob.x * fm * (1.0 + GRASS_BOB_HZ_VAR * (2.0 * hb - 1.0)));
+                float hzF = GrassSwayHz(_WindGrassBob.w * fm * (1.0 + GRASS_FLUTTER_HZ_VAR * (2.0 * hf - 1.0)));
+                r.x = sin(GRASS_TWO_PI * frac(hzB * sw.time) + pb * GRASS_TWO_PI - t * GRASS_BOB_LAG) * (_WindGrassBob.y + _WindGrassBob.z * sw.wind01);
+                r.y = sin(GRASS_TWO_PI * frac(hzF * sw.time) + pf * GRASS_TWO_PI) * (_WindGrassFlutter.x + _WindGrassFlutter.y * saturate(sw.gust));
+            }
+            else
+            {
+                r.x = GrassBob(sw.time, sw.hashBob, t, sw.wind01, float4(_WindGrassBob.x * fm, _WindGrassBob.yzw));
+                r.y = GrassFlutter(sw.time, sw.hashFlut, sw.gust, _WindGrassBob.w * fm, _WindGrassFlutter.x, _WindGrassFlutter.y);
+            }
+            return r * _GrassLayer.x;
+        }
+
         void GrassStrawPoint(GrassBladeParams bp, GrassStrawShape ss, float3 wind, GrassSway sw, float halfWidth,
                              float t, float side, out float3 outPos, out float3 outFaceN, out float3 outAcrossN, out float3 outN)
         {
-            float fm = 1.0 - _GrassStraw.y;
-            precise float bob = GrassBob(sw.time, sw.hashBob, t, sw.wind01, float4(_WindGrassBob.x * fm, _WindGrassBob.yzw)) * _GrassLayer.x;
-            precise float flutter = GrassFlutter(sw.time, sw.hashFlut, sw.gust, _WindGrassBob.w * fm, _WindGrassFlutter.x, _WindGrassFlutter.y) * _GrassLayer.x;
+            precise float2 bf = GrassStrawBobFlutter(bp, sw, t);
+            precise float bob = bf.x;
+            precise float flutter = bf.y;
             precise float3 sway = bp.facingDir * bob + bp.sideDir * flutter;
 
             precise float3 p0, p1, p2, p3;
@@ -354,6 +403,141 @@ Shader "MarchingCubes/Grass"
             outFaceN = N;
             outAcrossN = B;
             outN = N;
+        }
+
+        // ---- pendant pieces (meadow pass Task 2; the header above _GrassStraw2)
+        #define GRASS_STRAW_STEM_SEGS 12u     // a pendant strip's stem segments (the straw layer's old strip; row 12 = its top)
+        #define GRASS_STRAW_PIECE_SEGS 5u     // per piece: the zero-area join from the previous row + 4 inside its 5 rows
+        #define GRASS_STRAW_PIECES_MAX 10u    // 12 + 10 x 5 = 62 segments (GrassSystem.MaxHighSegments 65)
+        #define GRASS_STRAW_PIECE_TOP 0.985   // the last attachment's t (pieces sit along [start, this])
+        #define GRASS_STRAW_PIECE_MIN_PX 0.35 // a piece's body is never narrower than this many pixels (awns, pedicels)
+
+        // Piece rows: k 0 the attachment on the stem (zero width), 1 the pedicel's end (the body's base), 2..4 the body
+        // (s along it), 4 zero width. Half widths x the body's.
+        static const float kGrassStrawPieceS[5] = { 0.0, 0.0, 0.35, 0.72, 1.0 };
+        static const float kGrassStrawPieceW[5] = { 0.0, 0.2, 1.0, 0.72, 0.0 };
+
+        struct GrassStrawRow
+        {
+            bool piece;      // a piece row (row > GRASS_STRAW_STEM_SEGS of a pendant strip)
+            bool top;        // the stem's zero-width top row of a pendant strip
+            uint idx;        // piece index
+            uint k;          // row inside the piece (0..4)
+            uint stemSegs;   // the stem's segments (GrassStrawRowT): 12 on a pendant strip, else the strip's own
+            uint pieces;     // pieces the strip has room for
+        };
+
+        // A strip of fewer than 12 + 5 segments (the straw layer before Task 2, the 3-segment shadow caster) is all stem,
+        // exactly as before.
+        GrassStrawRow GrassStrawRowOf(uint row, uint segs)
+        {
+            GrassStrawRow r;
+            bool full = segs >= GRASS_STRAW_STEM_SEGS + GRASS_STRAW_PIECE_SEGS;
+            r.stemSegs = full ? GRASS_STRAW_STEM_SEGS : segs;
+            r.pieces = full ? min((segs - GRASS_STRAW_STEM_SEGS) / GRASS_STRAW_PIECE_SEGS, GRASS_STRAW_PIECES_MAX) : 0u;
+            r.piece = full && row > GRASS_STRAW_STEM_SEGS;
+            r.top = full && row == GRASS_STRAW_STEM_SEGS;
+            uint q = r.piece ? row - GRASS_STRAW_STEM_SEGS - 1u : 0u;
+            r.idx = q / GRASS_STRAW_PIECE_SEGS;
+            r.k = q - r.idx * GRASS_STRAW_PIECE_SEGS;
+            return r;
+        }
+
+        // An unused piece row (a kind without pieces, or past its count): every such vertex of the record sits on its
+        // root, so the joins to it and its own triangles have zero area; nothing else is computed.
+        BladeVertex GrassStrawUnusedVertex(Blade b)
+        {
+            BladeVertex o = (BladeVertex)0;
+            o.posWS = b.pos;
+            o.normalWS = float3(0.0, 1.0, 0.0);
+            o.faceN = float3(0.0, 1.0, 0.0);
+            o.up = float3(0.0, 1.0, 0.0);
+            o.restFacing = float3(0.0, 1.0, 0.0);
+            o.t = 1.0h;
+            o.ao = 1.0h;
+            return o;
+        }
+
+        // Row k of piece idx of a straw (kind's _GrassKindPendant*). The attachment is the stem's own centre line at the
+        // piece's t (the same sway, control points and nodes as GrassStrawPoint), so a piece never leaves the stem, at any
+        // fade (lenScale = the stem's far / edge shrink) or wind. From there a pedicel leaves at the splay angle (sagging
+        // a little), and the body hangs from its end toward lerp(splay direction, down, droop), curved by the body curve,
+        // pushed by the stem's wind and sway x the swing and fluttering across (its own snapped frequency). Gravity is
+        // world up (the planet's radial up on a globe), not the blade's up. The strip faces the camera (the light in the
+        // ShadowCaster) like the stem; outFaceN / outAcrossN: its unit N and B (the fragment's tube normal).
+        void GrassStrawPiecePoint(GrassBladeParams bp, GrassStrawShape ss, uint kind, uint h, float3 wind, GrassSway sw,
+                                  float lenScale, float widthScale, float eyeDist, uint idx, uint k, uint room, float side,
+                                  out float3 outPos, out float3 outFaceN, out float3 outAcrossN, out float3 outN)
+        {
+            float4 kp = _GrassKindPendant[kind], kp2 = _GrassKindPendant2[kind], kp3 = _GrassKindPendant3[kind];
+            uint ph = GrassHash(h ^ (idx * 0x9E3779B9u + 0x5851F42Du));
+            float j0 = GrassHash01(ph), j1 = GrassHash01(ph ^ 0x68E31DA4u), j2 = GrassHash01(ph ^ 0xB5297A4Du), j3 = GrassHash01(ph ^ 0x1B56C4E9u);
+            float n = max(min(kp.x, (float)room), 1.0);   // the pieces drawn: the kind's, at most the strip's room
+            float ta = lerp(saturate(kp.y), GRASS_STRAW_PIECE_TOP, saturate(((float)idx + 0.5 + (j0 - 0.5) * 0.6) / n));
+
+            // the attachment: the stem's centre at ta
+            precise float2 bf = GrassStrawBobFlutter(bp, sw, ta);
+            precise float3 sway = bp.facingDir * bf.x + bp.sideDir * bf.y;
+            precise float3 p0, p1, p2, p3;
+            GrassStrawControlPoints(bp, wind, sway, _GrassStraw.z, p0, p1, p2, p3);
+            precise float3 A, tangent;
+            GrassBezier(p0, p1, p2, p3, ta, A, tangent);
+            [branch] if (ss.angB != 0.0)
+            {
+                precise float3 pv, tv;
+                GrassBezier(p0, p1, p2, p3, ss.nodeB, pv, tv);
+                GrassStrawNode(pv, ss.axisB, ss.angB, ss.nodeB, ta, A, tangent);
+            }
+            [branch] if (ss.angA != 0.0)
+            {
+                precise float3 pv, tv;
+                GrassBezier(p0, p1, p2, p3, ss.nodeA, pv, tv);
+                GrassStrawNode(pv, ss.axisA, ss.angA, ss.nodeA, ta, A, tangent);
+            }
+
+            // directions around the stem: azimuth 0 = the stem's tilt (its nod), so a one-sided plume hangs over the nod
+            precise float3 T = normalize(tangent + bp.up * 1e-6);
+            precise float3 D = bp.tiltDir - T * dot(bp.tiltDir, T);
+            float dl = length(D);
+            D = dl > 1e-4 ? D / dl : normalize(cross(T, abs(T.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+            precise float3 E2 = cross(T, D);
+            float phi = (frac((float)idx * 0.618034 + j1 * 0.2 + GrassHash01(h ^ 0x3E5F7A91u)) - 0.5) * GRASS_TWO_PI * saturate(kp2.w);
+            precise float3 outDir = D * cos(phi) + E2 * sin(phi);
+            precise float3 G = _PlanetCenter.w > 0.5 ? normalize(A - _PlanetCenter.xyz) : float3(0.0, 1.0, 0.0);
+            float alpha = kp.z * lerp(0.8, 1.2, j2);
+            precise float3 d0 = T * cos(alpha) + outDir * sin(alpha);
+            float js = lerp(0.85, 1.15, j3);
+            float Lp = kp2.x * lenScale * js, Ls = kp2.y * lenScale * js;
+            float W = 0.5 * kp2.z * widthScale * js;
+
+            // wind: the stem's push + sway x swing, and a flutter across the hanging direction
+            float hz = GrassSwayHz(_GrassStraw2.z * lerp(0.8, 1.25, j1));
+            precise float fl = sin(GRASS_TWO_PI * frac(hz * sw.time) + j0 * GRASS_TWO_PI) * kp3.y
+                             * (0.3 + 0.7 * sw.wind01 + 0.5 * saturate(sw.gust)) * _GrassLayer.x;
+            precise float3 hang = normalize(lerp(d0, -G, saturate(kp.w)) + outDir * 1e-3);
+            precise float3 fDir = cross(G, hang);
+            float fdl = length(fDir);
+            fDir = fdl > 1e-4 ? fDir / fdl : E2;
+            precise float3 swing = (wind + sway) * kp3.x + fDir * fl;
+            // the pedicel loses its rise and sags by the droop (an oat's pedicels arch out, then down)
+            precise float3 dP = normalize(d0 - G * (saturate(kp.w) * (max(dot(d0, G), 0.0) + 0.6)) + swing * 0.35 + G * 1e-5);
+            precise float3 hdir = normalize(hang + swing + G * 1e-5);
+            precise float3 E = A + dP * Lp;
+            float sk = kGrassStrawPieceS[k];
+            float c = kp3.z;
+            precise float3 P = k == 0u ? A : E + (hdir * sk + (dP - hdir) * (sk * (1.0 - sk) * c)) * Ls;
+            precise float3 dirk = k <= 1u ? dP : normalize(hdir + (dP - hdir) * ((1.0 - 2.0 * sk) * c) + G * 1e-5);
+            precise float w = kGrassStrawPieceW[k] * W;
+            w = w > 0.0 ? max(w, 0.5 * GRASS_STRAW_PIECE_MIN_PX * _PixelFloor.x * eyeDist) : 0.0;
+
+            precise float3 V = GrassStrawFacingV(P);
+            precise float3 acr = cross(dirk, V);
+            float al = length(acr);
+            acr = al > 1e-5 ? acr / al : E2;
+            outPos = P + acr * (w * side);
+            outFaceN = normalize(cross(acr, dirk) + V * 1e-5);
+            outAcrossN = acr;
+            outN = outFaceN;
         }
         #endif
 
@@ -478,6 +662,32 @@ Shader "MarchingCubes/Grass"
 
         float3 GrassFlowerDir(float ang) { precise float3 d = float3(cos(ang), sin(ang), 0.0); return d; }
 
+        // Petal profiles of the meadow pass Task 3 kinds (radius fraction, half width over the 5 rows; zero width at both
+        // ends, so the lobe joins stay zero-area): the dandelion's blunt strap, the poppy's broad rounded petal, the
+        // cornflower's funnel floret (narrow tube, flared mouth, its tip row past the mouth: the tooth).
+        static const float kGrassStrapR[5] = { 0.0, 0.3, 0.64, 0.92, 1.0 };
+        static const float kGrassStrapW[5] = { 0.0, 0.85, 1.0, 0.9, 0.0 };
+        static const float kGrassPoppyR[5] = { 0.0, 0.3, 0.68, 0.95, 1.0 };
+        static const float kGrassPoppyW[5] = { 0.0, 0.62, 1.0, 0.82, 0.0 };
+        static const float kGrassFunnelR[5] = { 0.0, 0.42, 0.7, 1.0, 1.1 };
+        static const float kGrassFunnelW[5] = { 0.0, 0.28, 0.5, 1.0, 0.0 };
+
+        // GrassFlowerPetal with the row's radius fraction rk and half width wk given (a profile table's row k), and shift
+        // (x pw) moving the row across the petal (a lopsided tip).
+        void GrassFlowerPetalT(float ang, float r0, float rScale, float z0, float lift, float droop, float pw, float rk, float wk,
+                               float shift, float side, inout GrassFlowerPt p)
+        {
+            precise float ca = cos(ang), sa = sin(ang);
+            precise float3 dA = float3(ca, sa, 0.0), dB = float3(-sa, ca, 0.0);
+            precise float r = lerp(r0, 1.0, rk);
+            precise float rad = r - 0.35 * lift * r * r;
+            precise float z = z0 + lift * r * r + droop * r;
+            p.pos = (dA * rad + float3(0.0, 0.0, z)) * rScale + dB * ((wk * side + shift) * pw * rScale);
+            p.n = normalize(float3(0.0, 0.0, 1.0) * max(1.0 - 0.7 * lift * r, 0.05) - dA * (2.0 * lift * r + droop));
+            p.across = dB;
+            p.sided = 1.0;
+        }
+
         // Row k of lobe 'lobe' of a head of type 'type' (head space). h: the record's hash; stemHW: the stem's half width in
         // head radii; tl / vl: the stem's top tangent and the view direction in head space. Unused lobes collapse onto the
         // head's origin (zero area).
@@ -558,7 +768,7 @@ Shader "MarchingCubes/Grass"
                     }
                 }
             }
-            else
+            else if (type == 3u)
             {
                 // ball (clover): six crossed discs around one centre (a horizontal one, three upright ones 60 deg apart,
                 // two at 45 deg), radial normals, the florets paler toward the bottom; three leaflets under the head
@@ -582,6 +792,165 @@ Shader "MarchingCubes/Grass"
                     float ang = phi0 + 1.0471976 + 2.0943951 * (float)(lobe - 6u) + (j01 - 0.5) * 0.4;
                     GrassFlowerPetal(ang, 0.12, 2.0, -0.2, -0.04, -0.06 - 0.06 * j02, 0.42, k, side, p);
                     p.stem = 1.0;
+                }
+            }
+            else if (type == 4u)
+            {
+                // dandelion (meadow pass Task 3): a full, flat head of blunt strap florets in two rings (8 outer, 3 shorter
+                // inner ones rising over the centre) around a small domed disc, the inner florets and the bases deeper yellow.
+                // A fraction fk2.w of the flowers (hash) is a seed clock instead: a white ball of six crossed discs (radial
+                // normals bulged toward the viewer, so it shades as a sphere) with five fine filaments poking out of it, so
+                // the outline is fuzzy instead of an octagon; translucent like the florets (it glows against the sun).
+                bool clock = GrassHash01(h ^ 0x5A17C3E9u) < fk2.w;
+                [branch] if (!clock)
+                {
+                    float c = max(fk3.y, 0.05);
+                    if (lobe == 0u)
+                    {
+                        GrassFlowerDisc(float3(0.0, 0.0, 0.1), GrassFlowerDir(phi0), GrassFlowerDir(phi0 + 1.5707963), c, 1.0, 0.6, false, (float3)0.0, k, side, p);
+                        p.centre = 1.0;
+                    }
+                    else if (lobe < 9u)
+                    {
+                        float ang = phi0 + 0.78539816 * ((float)(lobe - 1u) + (j01 - 0.5) * 0.35);
+                        GrassFlowerPetalT(ang, 0.15, 1.0, 0.0, fk.w + (j02 - 0.5) * 0.2, (j01 - 0.5) * 0.1, fk3.x * lerp(0.85, 1.15, j02),
+                                          kGrassStrapR[k], kGrassStrapW[k], 0.0, side, p);
+                        p.centre = 0.25 * (1.0 - kGrassStrapR[k]);
+                    }
+                    else if (lobe < 12u)
+                    {
+                        float ang = phi0 + 2.0943951 * ((float)(lobe - 9u) + 0.5 + (j01 - 0.5) * 0.3);
+                        GrassFlowerPetalT(ang, 0.1, 0.62, 0.06, 0.35 + 0.15 * j02, 0.0, fk3.x * 0.9, kGrassStrapR[k], kGrassStrapW[k], 0.0, side, p);
+                        p.centre = 0.55;
+                    }
+                }
+                else
+                {
+                    float3 cb = float3(0.0, 0.0, 1.0);
+                    float rho = 1.15;
+                    if (lobe < 6u)
+                    {
+                        float3 a, bd;
+                        if (lobe == 0u) { a = GrassFlowerDir(phi0); bd = GrassFlowerDir(phi0 + 1.5707963); }
+                        else if (lobe < 4u) { a = Z; bd = GrassFlowerDir(phi0 + 1.0471976 * (float)(lobe - 1u)); }
+                        else
+                        {
+                            float th = phi0 + 0.5235988 + 3.14159265 * (float)(lobe - 4u);
+                            a = normalize(Z + GrassFlowerDir(th));
+                            bd = GrassFlowerDir(th + 1.5707963);
+                        }
+                        GrassFlowerDisc(cb, a, bd, rho, 1.0, 0.0, true, vl * fk3.z, k, side, p);
+                        p.accent = 1.0;
+                    }
+                    else if (lobe < 11u)
+                    {
+                        // a filament: from inside the ball out past its rim (golden-angle azimuths, random elevation)
+                        float th = phi0 + 2.3999632 * (float)(lobe - 6u);
+                        float el = (j01 - 0.4) * 2.2;
+                        float ce = cos(el);
+                        float3 d = float3(cos(th) * ce, sin(th) * ce, sin(el));
+                        GrassFlowerPedicel(cb + d * (rho * 0.55), cb + d * (rho * (1.2 + 0.25 * j02)), stemHW * 0.7, vl, k, side, p);
+                        p.stem = 0.0;
+                        p.accent = 1.0;
+                    }
+                }
+            }
+            else if (type == 5u)
+            {
+                // poppy: four broad, blunt petals (an outer pair and a slightly smaller, higher inner pair across it) rising
+                // as a cup (fk.w), each with a dark blotch at its base (the centre colour), around a ring of dark stamens
+                // and a pale green seed capsule (the stem colour). A fraction fk2.w (hash) is a nodding bud instead: the
+                // stem top hooks over and the hairy green ovoid hangs from it (in head space, like the clustered heads'
+                // pedicels: no extra strip, the hook just bends the head's own frame down).
+                bool bud = GrassHash01(h ^ 0x5A17C3E9u) < fk2.w;
+                [branch] if (!bud)
+                {
+                    float c = max(fk3.y, 0.05);
+                    if (lobe == 0u)
+                    {
+                        GrassFlowerDisc(float3(0.0, 0.0, 0.16), GrassFlowerDir(phi0), GrassFlowerDir(phi0 + 1.5707963), c * 0.55, 1.0, 0.9, false, (float3)0.0, k, side, p);
+                        p.stem = 0.8;
+                    }
+                    else if (lobe == 1u)
+                    {
+                        GrassFlowerDisc(float3(0.0, 0.0, 0.07), GrassFlowerDir(phi0 + 0.3926991), GrassFlowerDir(phi0 + 1.9634954), c, 1.0, 0.3, false, (float3)0.0, k, side, p);
+                        p.centre = 1.0;
+                    }
+                    else if (lobe < 6u)
+                    {
+                        uint i = lobe - 2u;
+                        bool inner = i >= 2u;
+                        float ang = phi0 + 3.14159265 * (float)(i & 1u) + (inner ? 1.5707963 : 0.0) + (j01 - 0.5) * 0.3;
+                        float lift = sin(fk.w) * lerp(0.8, 1.05, j02) * (inner ? 1.15 : 1.0);
+                        GrassFlowerPetalT(ang, 0.06, inner ? 0.88 : 1.0, inner ? 0.03 : 0.0, lift, (j02 - 0.5) * 0.2,
+                                          fk3.x * lerp(0.9, 1.1, j01), kGrassPoppyR[k], kGrassPoppyW[k], 0.0, side, p);
+                        p.centre = saturate(1.0 - 2.6 * kGrassPoppyR[k]);
+                    }
+                }
+                else
+                {
+                    float3 dh = GrassFlowerDir(phi0);
+                    float3 cbud = dh * 1.2 - Z * 0.36;
+                    if (lobe == 0u)
+                        GrassFlowerPedicel((float3)0.0, dh * 0.55 + Z * 0.6, stemHW, vl, k, side, p);
+                    else if (lobe == 1u)
+                        GrassFlowerPedicel(dh * 0.55 + Z * 0.6, dh * 1.15 + Z * 0.08, stemHW, vl, k, side, p);
+                    else if (lobe < 5u)
+                    {
+                        GrassFlowerDisc(cbud, Z, GrassFlowerDir(phi0 + 1.0471976 * (float)(lobe - 2u)), 0.3, 1.45, 0.0, true, vl * fk3.z, k, side, p);
+                        p.stem = 1.0;
+                    }
+                }
+            }
+            else if (type == 6u)
+            {
+                // cornflower: a ring of fk.z funnel florets flaring out and up (fk.w), each ending in a lopsided tooth, of
+                // random length and angle (ragged), their throats toward the centre colour; a small dark purple centre;
+                // under the head a green involucre (two crossed radial discs, the stem colour)
+                uint florets = (uint)clamp(fk.z, 5.0, 9.0);
+                float c = max(fk3.y, 0.05);
+                if (lobe == 0u)
+                {
+                    GrassFlowerDisc(float3(0.0, 0.0, 0.12), GrassFlowerDir(phi0), GrassFlowerDir(phi0 + 1.5707963), c, 1.0, 0.6, false, (float3)0.0, k, side, p);
+                    p.centre = 1.0;
+                }
+                else if (lobe <= florets)
+                {
+                    float ang = phi0 + (GRASS_TWO_PI / (float)florets) * ((float)(lobe - 1u) + (j01 - 0.5) * 0.5);
+                    float lift = fk.w * lerp(0.7, 1.3, j02);
+                    float tooth = k == 4u ? (j02 - 0.5) * 1.6 : 0.0;
+                    GrassFlowerPetalT(ang, 0.12, lerp(0.8, 1.1, j02), 0.04, lift, (j01 - 0.5) * 0.15, fk3.x * lerp(0.8, 1.2, j01),
+                                      kGrassFunnelR[k], kGrassFunnelW[k], tooth, side, p);
+                    p.centre = 0.4 * saturate(1.0 - 1.6 * kGrassFunnelR[k]);
+                }
+                else if (lobe >= 10u)
+                {
+                    GrassFlowerDisc(float3(0.0, 0.0, -0.3), Z, GrassFlowerDir(phi0 + 1.5707963 * (float)(lobe - 10u)), 0.34, 1.25, 0.0, true, vl * fk3.z, k, side, p);
+                    p.stem = 1.0;
+                }
+            }
+            else
+            {
+                // yarrow: a flat-topped umbel: nine small domed discs (floret clusters, radius fk3.x; one central, eight
+                // around it at slightly varied heights and angles), each a little white to cream (the centre colour) by
+                // hash, over three rays (pedicels) from below the stem top
+                if (lobe < 9u)
+                {
+                    float3 cc;
+                    if (lobe == 0u) cc = float3(0.0, 0.0, 0.32);
+                    else
+                    {
+                        float ang = phi0 + 0.78539816 * ((float)(lobe - 1u) + (j01 - 0.5) * 0.45);
+                        cc = GrassFlowerDir(ang) * (0.62 * lerp(0.85, 1.1, j02)) + float3(0.0, 0.0, 0.24 + 0.1 * (j01 - 0.5));
+                    }
+                    float ph = phi0 + GRASS_TWO_PI * j02;
+                    GrassFlowerDisc(cc, GrassFlowerDir(ph), GrassFlowerDir(ph + 1.5707963), fk3.x * lerp(0.85, 1.15, j01), 1.0, 0.45, false, (float3)0.0, k, side, p);
+                    p.centre = 0.7 * j02;
+                }
+                else if (lobe < 12u)
+                {
+                    float ang = phi0 + 2.0943951 * (float)(lobe - 9u) + 0.4;
+                    GrassFlowerPedicel(-tl * 1.2, GrassFlowerDir(ang) * 0.42 + float3(0.0, 0.0, 0.12), stemHW, vl, k, side, p);
                 }
             }
             return p;
@@ -662,7 +1031,7 @@ Shader "MarchingCubes/Grass"
         // windTime: _WindSwayTime.x for this frame, .y for the motion-vector pass' previous position (both the wind
         // clock wrapped by GRASS_SWAY_PERIOD; the sway snaps its frequencies to it, GrassSwayHz);
         // prevWind picks WindSamplePrev for that pass.
-        BladeVertex BuildBladeAt(uint vid, uint iid, float windTime, bool prevWind)
+        BladeVertex BuildBladeCore(uint vid, uint iid, float windTime, bool prevWind)
         {
             uint entry = _VisibleBlades[_LodOffset + iid];
             bool second = (entry & GRASS_SECOND_BLADE) != 0u;
@@ -674,6 +1043,12 @@ Shader "MarchingCubes/Grass"
             float side = tip ? 0.0 : ((vid & 1u) ? 1.0 : -1.0);
             float u = (float)row / (float)segs;       // the row's fraction (the LOD morph is in this space)
             float t = GrassTipT(u, _TipBias);         // true arc parameter: taper, colour, AO, wind and the curve use this
+        #if defined(_GRASS_STRAW)
+            // pendant strips (meadow pass Task 2): the stem's top row is zero-width (the join to the pieces); a row of an
+            // unused piece never gets here (BuildBladeAt sends it to GrassStrawUnusedVertex)
+            GrassStrawRow sr = GrassStrawRowOf(row, segs);
+            if (sr.top) side = 0.0;
+        #endif
 
             // --- far density and LOD (GrassCommon.hlsl), from the first blade's root and the eye CSCull measured from,
             // so the widen, the shrink and the morph agree with the cull's keep and bin for this blade.
@@ -717,7 +1092,7 @@ Shader "MarchingCubes/Grass"
         #if defined(_GRASS_STRAW)
             // straws: their own rows (one on each node, the head's rows over its length), from the shape of this record
             GrassStrawShape ss = GrassStrawShapeOf(b, up, tiltDir);
-            t = GrassStrawRowT(row, segs, ss);
+            t = sr.piece ? 1.0 : GrassStrawRowT(row, sr.stemSegs, ss);
         #endif
         #if defined(_GRASS_FLOWER)
             // flowers: the stem's rows, then the head's lobes (GrassFlowerRowOf)
@@ -760,7 +1135,11 @@ Shader "MarchingCubes/Grass"
             float3 faceN, acrossN;
         #if defined(_GRASS_STRAW)
             float3 strawN;
-            GrassStrawPoint(bp, ss, wind, sw, halfWidth, t, side, posWS, faceN, acrossN, strawN);
+            [branch] if (sr.piece)
+                GrassStrawPiecePoint(bp, ss, min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u), GrassBladeHash(b), wind, sw,
+                                     heightScale, widen, eyeDist, sr.idx, sr.k, sr.pieces, side, posWS, faceN, acrossN, strawN);
+            else
+                GrassStrawPoint(bp, ss, wind, sw, halfWidth, t, side, posWS, faceN, acrossN, strawN);
         #elif defined(_GRASS_FLOWER)
             float3 flowerN;
             GrassFlowerPt fp;
@@ -842,6 +1221,14 @@ Shader "MarchingCubes/Grass"
                 uint kind = min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u);
                 float4 kh = _GrassKindHead[kind];
                 o.strawLook = float4(lerp(_GrassStraw.w, kh.x, (float)headM), lerp(1.0, kh.y, (float)headM), ss.nodeA, ss.nodeB);
+                [branch] if (sr.piece)
+                {
+                    // a piece: the pedicel in the stem colour, the body in the head colour, the head's look
+                    half bodyK = sr.k >= 2u ? 1.0h : (sr.k == 1u ? 0.3h : 0.0h);
+                    albedo = lerp(base * 1.05h, tipC, bodyK) * tint * layerTint;
+                    meanAlbedo = lerp(base, tipC, 0.75h) * layerTint;
+                    o.strawLook = float4(lerp(_GrassStraw.w, kh.x, (float)bodyK), lerp(1.0, kh.y, (float)bodyK), ss.nodeA, ss.nodeB);
+                }
                 o.normalWS = strawN;     // the strip faces the camera (the light in the ShadowCaster): bias along it
                 o.restFacing = strawN;
             }
@@ -874,6 +1261,26 @@ Shader "MarchingCubes/Grass"
             o.far = (half)smoothstep(_FadeParams.x, _FadeParams.y, eyeDist);
             return o;
         }
+
+    #if defined(_GRASS_STRAW)
+        // Straws: a row of an unused pendant piece (a kind without pieces, or past its count) goes straight to the root
+        // (GrassStrawUnusedVertex: zero area, nothing else computed); every other row is BuildBladeCore's.
+        BladeVertex BuildBladeAt(uint vid, uint iid, float windTime, bool prevWind)
+        {
+            Blade b = _Blades[_VisibleBlades[_LodOffset + iid] & ~GRASS_SECOND_BLADE];
+            uint segs = max(_Segments, 1u);
+            GrassStrawRow sr = GrassStrawRowOf(vid >= segs * 2u ? segs : (vid >> 1), segs);
+            uint pieces = (uint)clamp(_GrassKindPendant[min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u)].x, 0.0, (float)GRASS_STRAW_PIECES_MAX);
+            BladeVertex o;
+            [branch] if (sr.piece && sr.idx >= min(pieces, sr.pieces))
+                o = GrassStrawUnusedVertex(b);
+            else
+                o = BuildBladeCore(vid, iid, windTime, prevWind);
+            return o;
+        }
+    #else
+        BladeVertex BuildBladeAt(uint vid, uint iid, float windTime, bool prevWind) { return BuildBladeCore(vid, iid, windTime, prevWind); }
+    #endif
 
         BladeVertex BuildBlade(uint vid, uint iid) { return BuildBladeAt(vid, iid, _WindSwayTime.x, false); }
         ENDHLSL

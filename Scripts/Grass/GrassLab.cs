@@ -13,8 +13,9 @@ using UnityEngine.Rendering;
 //   O occluder wall (placed in front of the camera), H Hi-Z occlusion culling on/off (for measuring it),
 //   B three wandering test benders (rolling spheres that trample the grass like characters; B again clears them),
 //   T the thatch layer (short, dense under-grass near the camera; grass ground pass Task 2) on/off,
-//   Y the straw layer (sparse tufts of dry stems in four kinds near the camera; straws/thatch/ground pass Task 4) on/off,
-//   U the flower layer (sparse patches of simple flowers in four kinds near the camera; straws/thatch/ground pass Task 6) on/off
+//   Y the straw layer (sparse tufts of dry stems in eight kinds near the camera; straws/thatch/ground pass Task 4, meadow pass Task 2) on/off,
+//   U the flower layer (sparse patches of simple flowers in eight kinds near the camera; straws/thatch/ground pass Task 6) on/off,
+//   I the tall-grass stands (large patches of wheat/rye/barley-like stems and a few wild oats; meadow pass Task 2) on/off
 public class GrassLab : MonoBehaviour
 {
     public GrassSettings settings;
@@ -50,7 +51,7 @@ public class GrassLab : MonoBehaviour
     public float thatchTileMargin = 6f;
 
     [Header("Straw layer (Y)")]
-    [Tooltip("Sparse tufts of dry stems (wheat/oat with ears, plain reeds, foxtail heads, broken straws) near the camera, more where the grass is bald: a third GrassSystem in cluster mode, drawn with Materials/GrassStraw.mat. Empty: settings.strawLayer (Config/GrassStrawSettings.asset).")]
+    [Tooltip("Sparse tufts of dry stems (wheat ears, plain reeds, foxtail heads, broken straws, nodding oats, reed plumes, foxtail barley, timothy) near the camera, more where the grass is bald: a third GrassSystem in cluster mode, drawn with Materials/GrassStraw.mat. Empty: settings.strawLayer (Config/GrassStrawSettings.asset).")]
     public GrassSettings strawSettings;
     [Tooltip("Draw the straw layer (Y toggles).")]
     public bool strawsEnabled = true;
@@ -58,12 +59,20 @@ public class GrassLab : MonoBehaviour
     public float strawTileMargin = 6f;
 
     [Header("Flower layer (U)")]
-    [Tooltip("Sparse patches (0.5-1.5 m) of simple procedural flowers (daisies, buttercups, clustered violet heads, clover) near the camera, likeliest where the grass is medium-dense: a fourth GrassSystem in patch mode, drawn with Materials/GrassFlower.mat. Empty: settings.flowerLayer (Config/GrassFlowerSettings.asset).")]
+    [Tooltip("Sparse patches (0.5-1.5 m) of simple procedural flowers (daisies, buttercups, clustered violet heads, clover, dandelions and seed clocks, poppies and buds, cornflowers, yarrow) near the camera, likeliest where the grass is medium-dense: a fourth GrassSystem in patch mode, drawn with Materials/GrassFlower.mat. Empty: settings.flowerLayer (Config/GrassFlowerSettings.asset).")]
     public GrassSettings flowerSettings;
     [Tooltip("Draw the flower layer (U toggles).")]
     public bool flowersEnabled = true;
     [Tooltip("Metres, as thatchTileMargin, for the flower layer.")]
     public float flowerTileMargin = 6f;
+
+    [Header("Tall-grass stands (I)")]
+    [Tooltip("Large patches (1.5-3.2 m) of tall wheat/rye/barley-like stems and a few wild oats that cover areas like a small wild cereal field, likeliest where the grass is bald to medium: a fifth GrassSystem in patch mode, drawn with Materials/GrassStraw.mat. Empty: settings.standLayer (Config/GrassStandSettings.asset).")]
+    public GrassSettings standSettings;
+    [Tooltip("Draw the stands (I toggles).")]
+    public bool standsEnabled = true;
+    [Tooltip("Metres, as thatchTileMargin, for the stands.")]
+    public float standTileMargin = 6f;
 
     [Header("Camera")]
     public bool showStats = true;
@@ -102,7 +111,10 @@ public class GrassLab : MonoBehaviour
     readonly List<GrassSystem.Slot> _slots = new();
     GrassSystem _sys;
     // The near layers (thatch, straws): each its own system (own pool, args, property blocks) over the tiles near the eye.
-    readonly NearLayer _thatch = new NearLayer(), _straws = new NearLayer(), _flowers = new NearLayer();
+    readonly NearLayer _thatch = new NearLayer(), _straws = new NearLayer(), _flowers = new NearLayer(), _stands = new NearLayer();
+    // meadow pass Task 2 fix round 1: the kinds with hanging pieces are their own layers (only they pay the long strip),
+    // drawn and toggled with their partners (Y straws, I stands)
+    readonly NearLayer _strawHeads = new NearLayer(), _standAwns = new NearLayer();
     Material _runtimeGround;
     GrassCoverageBake _coverage;   // the ground's baked coverage texture (rebaked with every main scatter)
     Camera _cam;
@@ -162,6 +174,9 @@ public class GrassLab : MonoBehaviour
         _thatch.Dispose();
         _straws.Dispose();
         _flowers.Dispose();
+        _stands.Dispose();
+        _strawHeads.Dispose();
+        _standAwns.Dispose();
         _slots.Clear();
         foreach (var m in _meshes) if (m != null) Destroy(m);
         _meshes.Clear();
@@ -387,6 +402,7 @@ public class GrassLab : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.T)) thatchEnabled = !thatchEnabled;
         if (Input.GetKeyDown(KeyCode.Y)) strawsEnabled = !strawsEnabled;
         if (Input.GetKeyDown(KeyCode.U)) flowersEnabled = !flowersEnabled;
+        if (Input.GetKeyDown(KeyCode.I)) standsEnabled = !standsEnabled;
         MoveTestBenders(Time.deltaTime);
 
         var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
@@ -396,6 +412,9 @@ public class GrassLab : MonoBehaviour
             _thatch.rescatter = true;
             _straws.rescatter = true;
             _flowers.rescatter = true;
+            _stands.rescatter = true;
+            _strawHeads.rescatter = true;
+            _standAwns.rescatter = true;
             while (_slots.Count < _meshes.Count)
             {
                 var s = _sys.Acquire();
@@ -425,6 +444,9 @@ public class GrassLab : MonoBehaviour
         _thatch.Update(this, Thatch, thatchEnabled, thatchTileMargin, biome, eye);
         _straws.Update(this, Straws, strawsEnabled, strawTileMargin, biome, eye);
         _flowers.Update(this, Flowers, flowersEnabled, flowerTileMargin, biome, eye);
+        _stands.Update(this, Stands, standsEnabled, standTileMargin, biome, eye);
+        _strawHeads.Update(this, StrawHeads, strawsEnabled, strawTileMargin, biome, eye);
+        _standAwns.Update(this, StandAwns, standsEnabled, standTileMargin, biome, eye);
 
         _frameMs[_frameCursor++ % _frameMs.Length] = Time.unscaledDeltaTime * 1000f;
     }
@@ -444,6 +466,9 @@ public class GrassLab : MonoBehaviour
     GrassSettings Thatch => thatchSettings != null ? thatchSettings : settings != null ? settings.underLayer : null;
     GrassSettings Straws => strawSettings != null ? strawSettings : settings != null ? settings.strawLayer : null;
     GrassSettings Flowers => flowerSettings != null ? flowerSettings : settings != null ? settings.flowerLayer : null;
+    GrassSettings Stands => standSettings != null ? standSettings : settings != null ? settings.standLayer : null;
+    GrassSettings StrawHeads => settings != null ? settings.strawHeadLayer : null;
+    GrassSettings StandAwns => settings != null ? settings.standAwnLayer : null;
 
     // A near layer (grass ground pass Task 2, the thatch; straws/thatch/ground pass Task 4, the straws): a GrassSystem with
     // its own settings, scattered only on the tiles near the eye (it fades out by its fadeEnd) and drawn after the main
@@ -585,9 +610,10 @@ public class GrassLab : MonoBehaviour
             ThatchStats() + "\n" +
             StrawStats() + "\n" +
             FlowerStats() + "\n" +
-            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, Y straws, U flowers, R rescatter, F1 stats";
-        GUI.Box(new Rect(8, 8, 900, 196), "");
-        GUI.Label(new Rect(16, 12, 890, 190), s);
+            StandStats() + "\n" +
+            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, Y straws, U flowers, I stands, R rescatter, F1 stats";
+        GUI.Box(new Rect(8, 8, 900, 212), "");
+        GUI.Label(new Rect(16, 12, 890, 206), s);
     }
 
     string ThatchStats()
@@ -609,7 +635,21 @@ public class GrassLab : MonoBehaviour
         if (sys == null) return "straws: not built";
         int main = 0;
         for (int l = 0; l < GrassSystem.LodCount; l++) main += _sys.VisibleCounts[l];
-        return $"straws on (Y): visible {_straws.Visible:N0} stems ({_straws.Visible * 100f / Mathf.Max(1, main):F1}% of the grass blades, {2 * GrassSystem.HighSegmentsOf(st) + 1} vertices each)   shadow casters {(st.castShadows ? sys.ShadowCasterCount.ToString("N0") : "off")}   tiles {_straws.slots.Count}   pool {sys.PoolBytes / (1024 * 1024)} MB   clusters every {st.clusterCellSize:F1} m x {st.clusterChance:F2}";
+        var hd = StrawHeads;
+        string heads = hd != null && _strawHeads.sys != null ? $" + hanging heads {_strawHeads.Visible:N0} ({2 * GrassSystem.HighSegmentsOf(hd) + 1} vertices each)" : "";
+        return $"straws on (Y){heads}: visible {_straws.Visible:N0} stems ({_straws.Visible * 100f / Mathf.Max(1, main):F1}% of the grass blades, {2 * GrassSystem.HighSegmentsOf(st) + 1} vertices each)   shadow casters {(st.castShadows ? sys.ShadowCasterCount.ToString("N0") : "off")}   tiles {_straws.slots.Count}   pool {sys.PoolBytes / (1024 * 1024)} MB   clusters every {st.clusterCellSize:F1} m x {st.clusterChance:F2}";
+    }
+
+    string StandStats()
+    {
+        if (!standsEnabled) return "stands off (I)";
+        var st = Stands;
+        if (st == null) return "stands: no settings (GrassLab.standSettings or GrassSettings.standLayer)";
+        var sys = _stands.sys;
+        if (sys == null) return "stands: not built";
+        var aw = StandAwns;
+        string awns = aw != null && _standAwns.sys != null ? $" + awned {_standAwns.Visible:N0} ({2 * GrassSystem.HighSegmentsOf(aw) + 1} vertices each)" : "";
+        return $"stands on (I): visible {_stands.Visible:N0} stems ({2 * GrassSystem.HighSegmentsOf(st) + 1} vertices each){awns}   shadow casters {(st.castShadows ? sys.ShadowCasterCount.ToString("N0") : "off")}   tiles {_stands.slots.Count}   pool {sys.PoolBytes / (1024 * 1024)} MB   patches every {st.clusterCellSize:F1} m x {st.clusterChance:F2}, {st.clusterStemsPerM2:F0} stems/m^2";
     }
 
     string FlowerStats()

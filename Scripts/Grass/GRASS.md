@@ -109,8 +109,20 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
      round tube normals rebuilt per pixel, wind on the top third (`strawWindMid` 0.2), `layerWindScale` 0.6, sway 25 % slower.
      Fade: thin 20, end 30; shadows within 25 m, stems drawn at least `strawShadowMinWidth` 1.5 cm wide in the caster.
    - **Kinds** (`types[i]`, `density` = per-cluster pick weight, one kind per cluster): wheat ear (0.3), dry reed (0.25, 1.3x tall, no
-     head), foxtail (0.3, back-lit cylinder head), broken straw (0.15, folds ~105 deg at a node, fans wide). Colours are baked into the
-     record (base = stem, tip = head).
+     head), foxtail (0.3, back-lit cylinder head), broken straw (0.15, folds ~105 deg at a node, fans wide); meadow pass Task 2 added
+     nodding oat (0.22, 8 spikelets on pedicels from the top 30 %), reed plume (0.12, 1.55x tall, 8 feathery branches hanging to one
+     side over the nod), foxtail barley (0.18, a short ear with 8 long silky awns), timothy (0.2, 1.3x tall, long upright cylinder).
+     Colours are baked into the record (base = stem, tip = head). The weights renormalise (sum 1.0 -> 1.72): the same cells keep their
+     tufts (chance 0.5 -> 0.56 only adds cells), but a tuft can now pick another kind.
+   - **Pendant pieces** (meadow pass Task 2, `GrassType.pendant*`, `_GrassKindPendant*`): a strip of 12 + 5n segments
+     (`GrassSystem.StrawPendantSegments`; straw heads 62 = 10 pieces) draws the stem on its first 12 segments (the old 12-segment rows; row 12
+     zero-width) and then n pieces of 5 rows, each starting and ending in a zero-width row (zero-area joins, as the flower lobes). A piece:
+     attachment on the stem's own centre line at its t (same sway, control points, nodes), a pedicel at the splay angle that loses its
+     rise and sags by the droop, a body (spikelet / plume branch / awn) hanging toward lerp(splay, down, droop), curved, swung by the
+     stem's wind push + sway x `pendantSwing` and fluttering across (`pendantFlutterHz`, amplitude 30 % calm + wind + gust); gravity is
+     world (planet) up. Lengths shrink with the stem's fade, widths widen with it; bodies are never under 0.35 px. Rows of kinds without
+     pieces (and unused pieces) go to the root in `BuildBladeAt` (zero area, no work). The 3-segment shadow strip is all stem; layers with pieces use `shadowFullStrip`. A kind's count is clamped to the strip's room.
+     CPU mirror: `GrassBladeCpu.StrawPiecePoint`.
    - **Limits:** `GRASS_CLUSTER_MAX_CELLS` 8: a triangle wider than 8 cells (28 m) silently drops clusters; ownership assumes shared-edge
      vertices are bitwise identical (true for lab tiles; chunks with inexact origins or planet frames can double or drop a tuft ~1e-6
      per cluster). Stems sit on the owning triangle's plane (1 cm sunk), so on strongly curved ground outer roots can float or sink a few cm.
@@ -120,7 +132,10 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
     `_GRASS_FLOWER`): simple procedural flowers in patches. Lab only (**U** toggles).
     - **Patch scatter** (`clusterCellSize` 5, `clusterOwnEachStem` on, `_GrassCluster4.x`): like clusters, but every triangle whose bounds
       reach the patch disc tests each stem's own root and emits those inside it, so roots lie on the real ground (no float on hills).
-      Chance 0.6, radius 0.5-1.5 m, 5-30 flowers, `clusterKindMix` 0.1 (10 % re-picked to another kind), coverage preference: a Gaussian
+      Chance 0.9 (meadow pass Task 3, was 0.6: the keep test is monotone, so every old patch stays), radius 0.5-1.5 m, 5-30 flowers,
+      `clusterKindMix` 0.1 (10 % re-picked to another kind), `clusterMixedPatchChance` 0.2 (a fifth of the patches re-pick half their
+      stems: mixed patches), `clusterLegacyKinds` 4 (the four new kinds are appended; an old patch keeps its exact kind with p = 1.0 / 1.6,
+      else takes a new one), coverage preference: a Gaussian
       around main coverage `clusterCoveragePreferred` 0.55, width 0.3, floor 15 % of chance. `layerSeed` 3, no bald boost.
     - **Head:** the strip is the stem (5 segments) plus 12 lobes of 5 rows (petal, disc, pedicel, leaf; unused lobes collapse to zero area):
       65 segments, 131 vertices (`highLodSegments` cap 65). `shadowFullStrip` makes the shadow bin use the full strip. Heads face up, turn
@@ -129,11 +144,40 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
     - **Stems:** 0.52 m, 3.5 mm, stiff (`layerWindScale` 0.75, sway 15 % slower), `minBladePixels` 0, thin 24, end 32 (one LOD), shadows within 20 m.
     - **Kinds:** daisy (0.35; 11 strap petals, yellow disc, 20 % pink tips), buttercup (0.30; 5 petal glossy cup), violet cluster (0.20; three
       small crossed-disc balls), clover (0.15; ball of 6 crossed discs over 3 leaflets). Ball heads shade like spheres via a per-vertex view bulge
-      (`flowerBallBulge` 0.8).
-    - **Limits:** ~0.25 flowers/m^2 expected (about 50k vertices in view); worst case 0.72/m^2 x 131 = under 15 % of the grass's vertices. Shadows add the same again: with `shadowFullStrip` every flower within 20 m casts a 131-vertex strip per shadow cascade.
+      (`flowerBallBulge` 0.8). Meadow pass Task 3 (`FlowerHead` 4-7, own branches of `GrassFlowerHeadPt`; the old four unchanged):
+      dandelion (0.18; 8 + 3 blunt strap florets in two rings over a domed disc; 25 % seed clocks = a white ball of six crossed radial discs
+      with five filaments poking out, `flowerAccentChance` = clock chance, accent colour = the clock), poppy (0.15; four broad blunt petals
+      as a cup, an outer and a higher inner pair, dark basal blotches and stamens, a green capsule; 30 % nodding buds = a two-pedicel hook
+      and a hanging green ovoid, `flowerAccentChance` = bud chance), cornflower (0.14; nine funnel florets with a lopsided tooth, random
+      length/flare, dark purple centre, green involucre below), yarrow (0.13; flat umbel of nine domed floret-cluster discs, white to cream
+      per cluster, three rays below; `flowerPetalWidth` = a cluster's radius). Profiles: `kGrassStrapR/W`, `kGrassPoppyR/W`,
+      `kGrassFunnelR/W` (zero width at both ends, so the lobe joins stay zero-area), drawn by `GrassFlowerPetalT`.
+    - **Limits:** ~0.37 flowers/m^2 expected (meadow pass Task 3; was 0.25); worst case 1.08/m^2 x 131 = under 20 % of the grass's vertices (was 15 %). Shadows add the same again: with `shadowFullStrip` every flower within 20 m casts a 131-vertex strip per shadow cascade.
       The patch keep test reads coverage at the centre only. `GrassPatchKept` assumes world-Y up (derive up from the patch centre before TerrainGrass
       draws flowers on a curved world). Ownership is in the grid plane, so overhanging ground can own a root twice. ShadowCaster does not apply the far
       camera turn. Pool 48 x 1024 x 32 B = 1.5 MB.
+
+11. **Tall-grass stands** (`GrassSettings.standLayer` -> `Config/GrassStandSettings.asset` and `standAwnLayer` ->
+    `Config/GrassStandAwnSettings.asset`, `Materials/GrassStraw.mat`, meadow pass Task 2): dense patches of wheat-like stems that cover
+    areas like a small wild cereal field. Lab only (**I** toggles both).
+    - Patch mode: cell 11 m, radius 1.5-2.5 m, `clusterStemsPerM2` (the stem count follows the disc's area, x 0.85-1.15, clamped to
+      `clusterStems`; cap `GrassSettings.MaxClusterStems` 1000), `clusterEdgeHeight` 0.55 (full height to 55 % of the radius, then a
+      smooth fall), bald boost 0.5 x a coverage preference around 0.35 (width 0.35: bald to medium cover), tilt 0.03-0.1.
+    - Wheat stands: wheat (0.7, nodding ear) and rye (0.3, slender ear, taller), 35 stems/m^2, chance 0.6, the plain 12-segment strip
+      (25 vertices), `layerSeed` 5, slot 8192. Awned stands: barley (0.55, heavy nod, 5 long awns), bearded wheat (0.3, 5 short awns),
+      wild oat (0.15, 5 spikelets), 30 stems/m^2, chance 0.2, 37 segments (75 vertices), `layerSeed` 7, slot 6400. Per patch ripeness:
+      head colour toward `flowerPetalColor2`. 12 % of stems re-picked to another kind of the layer.
+    - Sway together: `strawSwayCoherence` 0.75: every stem shares one bob and one flutter frequency (no drift) and a phase that
+      drifts over the ground (`strawSwayWave` 0.06 cycles/m) + 25 % per-stem; the WindField gusts move them as one. Straws: 0.
+    - Bladeheight 0.95 m x kind, thin 26, end 36, shadows (full strip) within 20 m.
+    - Loose patches (meadow pass Task 3, the user: "the clusters a little less clusters"; `_GrassCluster6`, `GrassPatchLooseR`): ragged
+      outline `clusterRagged` 0.35 (radius x 1 +- 0.35 by a 2- and 3-lobed angular wave per patch), `clusterFalloff` 0.6 (the radial
+      spread blended toward the (1 - r^2) areal profile: density fades to the rim, same stem count), `clusterStrayFraction` 0.2 of the
+      stems scattered evenly per area out to `clusterStrayReach` 2 x the radius (they take the rim height). Ownership stays per stem: the
+      cell reach and the disc-vs-triangle test widen by `GrassSystem.PatchExtent` (2 here, 1 for every hard-disc layer). Slots 10496 /
+      8960 (a 16 m tile at the stands' density bound). All 0 = the hard disc (flowers, every other layer: output-identical).
+    - Limits: GRASS_CLUSTER_MAX_CELLS 8 is far away (2 cells per triangle with the 2x reach); per-triangle patch loop up to ~4 patches x 800 stems
+      x 2 passes (once per tile scatter). Ownership as the flowers (grid plane, world-Y up).
 
 ## Where the knobs live
 | What | Where |
@@ -153,6 +197,102 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 | near ground under the grass | `GrassLabGround.mat`: layer textures + tile sizes (`_SoilTile` 2, `_MudTile` 3, `_DryTile` 1.5, `_MossTile` 2 m), tints, `_MudAmount` 0.45, `_MudScale` 5, `_DryGrassMix` 0.7, `_MossAmount` 0 (opt-in), `_HeightBlend` 0.7, `_UnderDarken` 0.6, `_NormalStrength` 1, `_RoughnessMul` 1.1, `_AntiTile` on, `_TintVariation` 0.12, `_BiomeTint` 0.15, `_DepthNormalsTextured` off, `_CoverageRange` (0.45, 0.9); coverage texel `GrassLab.coverageTexel` 0.1 m |
 | thatch layer | `Config/GrassThatchSettings.asset` (height, density, `layerTint`, `layerOliveVariation`, `layerDryFraction`/`layerDryColor`, `layerTwinHeightVariation`, `highLodDistance` 14, `layerWindScale`, `layerSpecScale`, `baldDensityBoost`, `thinStart`/`fadeEnd`); `GrassLab.thatchTileMargin`; T toggles |
 | straw layer | `Config/GrassStrawSettings.asset` (cluster cell/chance/radius/stems/tilt/colours, `types` kinds, `strawRoundness`, `strawWindMid`, `strawShadowMinWidth`); `Materials/GrassStraw.mat`; Y toggles |
+| tall-grass stands | `Config/GrassStandSettings.asset` + `GrassStandAwnSettings.asset` (patch cell/chance/radius, `clusterStemsPerM2`, `clusterEdgeHeight`, `clusterCoveragePreferred`, `strawSwayCoherence`/`strawSwayWave`, `types` kinds incl. pendants); I toggles |
+| straw pendants | per kind `pendantCount`/`Start`/`SplayDeg`/`Droop`/`Pedicel`/`Length`/`Width`/`Spread`/`Swing`/`Flutter`/`Curve`; per layer `pendantFlutterHz` and `highLodSegments` = 12 + 5 x the most pieces (`Config/GrassStrawHeadSettings.asset`); `clusterLegacyKinds` when appending kinds |
+| flower layer | `Config/GrassFlowerSettings.asset` (patch cell/chance/radius/count, `clusterCoveragePreferred`, `clusterKindMix`, flower look header, `types` kinds); `Materials/GrassFlower.mat`; U toggles |
+| wind | `Config/WindSettings.asset` (WIND.md) |
+| textures | `Tools~/GrassTextures/gen_grass_textures.py` (`python -I`, deterministic) |
+
+## Rules
+- Blade positions are world-keyed and `precise`; Forward, DepthOnly and DepthNormals must stay position-identical:
+  run `python Tools~/ShaderParity/shader_parity.py Grass` after shader edits.
+- Keep the C# mirrors (`GrassBladeCpu`, `GrassClumpCpu`, `GrassTypeCpu`, `GrassHiZCpu`) in sync with the HLSL.
+- D3D11: an indirect-args buffer has no raw/structured view (counters are mirrored in a structured buffer and CopyBuffer'd).
+- Look checklist and the UNRUN Editor tests: docs/grass-research/2026-12-21-LOOK-CHECKLIST.md (parent repo).     broken straw (0.15, folds ~105 deg at a node, fans wide), timothy (0.2, meadow pass Task 2: 1.3x tall, long upright cylinder).
+     Colours are baked into the record (base = stem, tip = head). `clusterLegacyKinds` 4: a tuft keeps its old kind (same hash) with
+     probability 1.0 / 1.2 and otherwise becomes timothy (`GrassPickClusterKind`); chance 0.5 -> 0.56 only adds cells.
+   - **Straw heads layer** (`GrassSettings.strawHeadLayer` -> `Config/GrassStrawHeadSettings.asset`, same material, drawn and toggled
+     with the straws): the kinds with hanging pieces, so only they pay the long strip (62 segments, 125 vertices): nodding oat (8
+     spikelets on pedicels from the top 30 %), reed plume (1.55x tall, 10 narrow feathery branches hanging to one side over the nod),
+     foxtail barley (a short ear with 8 long silky awns). Cell 4.5 m, chance 0.4, 6-16 stems, `layerSeed` 6, full-strip shadows
+     within 15 m.
+   - **Pendant pieces** (meadow pass Task 2, `GrassType.pendant*`, `_GrassKindPendant*`): a strip of 12 + 5n segments
+     (`GrassSystem.StrawPendantSegments`; straws 52 = 8 pieces) draws the stem on its first 12 segments (the old 12-segment rows; row 12
+     zero-width) and then n pieces of 5 rows, each starting and ending in a zero-width row (zero-area joins, as the flower lobes). A piece:
+     attachment on the stem's own centre line at its t (same sway, control points, nodes), a pedicel at the splay angle that loses its
+     rise and sags by the droop, a body (spikelet / plume branch / awn) hanging toward lerp(splay, down, droop), curved, swung by the
+     stem's wind push + sway x `pendantSwing` and fluttering across (`pendantFlutterHz`, amplitude 30 % calm + wind + gust); gravity is
+     world (planet) up. Lengths shrink with the stem's fade, widths widen with it; bodies are never under 0.35 px. Rows of kinds without
+     pieces (and unused pieces) go to the root in `BuildBladeAt` (zero area, no work). The 3-segment shadow strip is all stem, so the
+     straw layer's pieces cast nothing (its old kinds' casters are unchanged); the stands use `shadowFullStrip`.
+     CPU mirror: `GrassBladeCpu.StrawPiecePoint`.
+   - **Limits:** `GRASS_CLUSTER_MAX_CELLS` 8: a triangle wider than 8 cells (28 m) silently drops clusters; ownership assumes shared-edge
+     vertices are bitwise identical (true for lab tiles; chunks with inexact origins or planet frames can double or drop a tuft ~1e-6
+     per cluster). Stems sit on the owning triangle's plane (1 cm sunk), so on strongly curved ground outer roots can float or sink a few cm.
+   - Pool 48 x 4096 x 32 B = 6 MB. Stats line in the F1 HUD.
+
+10. **Flower layer** (`GrassSettings.flowerLayer` -> `Config/GrassFlowerSettings.asset`, material `Materials/GrassFlower.mat`, keyword
+    `_GRASS_FLOWER`): simple procedural flowers in patches. Lab only (**U** toggles).
+    - **Patch scatter** (`clusterCellSize` 5, `clusterOwnEachStem` on, `_GrassCluster4.x`): like clusters, but every triangle whose bounds
+      reach the patch disc tests each stem's own root and emits those inside it, so roots lie on the real ground (no float on hills).
+      Chance 0.9 (meadow pass Task 3, was 0.6: the keep test is monotone, so every old patch stays), radius 0.5-1.5 m, 5-30 flowers,
+      `clusterKindMix` 0.1 (10 % re-picked to another kind), `clusterMixedPatchChance` 0.2 (a fifth of the patches re-pick half their
+      stems: mixed patches), `clusterLegacyKinds` 4 (the four new kinds are appended; an old patch keeps its exact kind with p = 1.0 / 1.6,
+      else takes a new one), coverage preference: a Gaussian
+      around main coverage `clusterCoveragePreferred` 0.55, width 0.3, floor 15 % of chance. `layerSeed` 3, no bald boost.
+    - **Head:** the strip is the stem (5 segments) plus 12 lobes of 5 rows (petal, disc, pedicel, leaf; unused lobes collapse to zero area):
+      65 segments, 131 vertices (`highLodSegments` cap 65). `shadowFullStrip` makes the shadow bin use the full strip. Heads face up, turn
+      35 % toward the sun, nod with the stem tip, bob (0.04 rad calm + 0.16 at full wind, 1.3 Hz); from 4 m they turn up to 40 % toward the
+      camera (fully by 16 m) so far heads read as dots. Flat parts are two-sided (normal mirrored per pixel).
+    - **Stems:** 0.52 m, 3.5 mm, stiff (`layerWindScale` 0.75, sway 15 % slower), `minBladePixels` 0, thin 24, end 32 (one LOD), shadows within 20 m.
+    - **Kinds:** daisy (0.35; 11 strap petals, yellow disc, 20 % pink tips), buttercup (0.30; 5 petal glossy cup), violet cluster (0.20; three
+      small crossed-disc balls), clover (0.15; ball of 6 crossed discs over 3 leaflets). Ball heads shade like spheres via a per-vertex view bulge
+      (`flowerBallBulge` 0.8). Meadow pass Task 3 (`FlowerHead` 4-7, own branches of `GrassFlowerHeadPt`; the old four unchanged):
+      dandelion (0.18; 8 + 3 blunt strap florets in two rings over a domed disc; 25 % seed clocks = a white ball of six crossed radial discs
+      with five filaments poking out, `flowerAccentChance` = clock chance, accent colour = the clock), poppy (0.15; four broad blunt petals
+      as a cup, an outer and a higher inner pair, dark basal blotches and stamens, a green capsule; 30 % nodding buds = a two-pedicel hook
+      and a hanging green ovoid, `flowerAccentChance` = bud chance), cornflower (0.14; nine funnel florets with a lopsided tooth, random
+      length/flare, dark purple centre, green involucre below), yarrow (0.13; flat umbel of nine domed floret-cluster discs, white to cream
+      per cluster, three rays below; `flowerPetalWidth` = a cluster's radius). Profiles: `kGrassStrapR/W`, `kGrassPoppyR/W`,
+      `kGrassFunnelR/W` (zero width at both ends, so the lobe joins stay zero-area), drawn by `GrassFlowerPetalT`.
+    - **Limits:** ~0.37 flowers/m^2 expected (meadow pass Task 3; was 0.25); worst case 1.08/m^2 x 131 = under 20 % of the grass's vertices (was 15 %). Shadows add the same again: with `shadowFullStrip` every flower within 20 m casts a 131-vertex strip per shadow cascade.
+      The patch keep test reads coverage at the centre only. `GrassPatchKept` assumes world-Y up (derive up from the patch centre before TerrainGrass
+      draws flowers on a curved world). Ownership is in the grid plane, so overhanging ground can own a root twice. ShadowCaster does not apply the far
+      camera turn. Pool 48 x 1024 x 32 B = 1.5 MB.
+
+11. **Tall-grass stands** (`GrassSettings.standLayer` -> `Config/GrassStandSettings.asset`, `Materials/GrassStraw.mat`, meadow pass
+    Task 2): large dense patches of wheat-like stems that cover areas like a small wild cereal field. Lab only (**I** toggles).
+    - Patch mode: cell 11 m, chance 0.6 x bald boost 0.5 x a coverage preference around 0.35 (width 0.35: bald to medium cover), radius
+      1.5-3.2 m, `clusterStemsPerM2` 12 (the stem count follows the disc's area, clamped 40-360), `clusterEdgeHeight` 0.55 (full height
+      to 55 % of the radius, then a smooth fall), 12 % of stems re-picked to another kind, tilt 0.03-0.1, `layerSeed` 5.
+    - Kinds: wheat (0.55, nodding ear), bearded wheat (0.2, 5 short awns), barley (0.13, heavy nod, 5 long awns), wild oat (0.12,
+      5 spikelets). Stems 0.95 m x kind (0.84-1.03 m), 4.5 mm; per patch ripeness: head colour toward `flowerPetalColor2`.
+    - Sway together: `strawSwayCoherence` 0.75 pulls every stem's bob/flutter toward one frequency and a phase that drifts over the
+      ground (`strawSwayWave` 0.06 cycles/m); the WindField gusts move them as one. Straw layer: 0 (unchanged).
+    - 37 segments (75 vertices), thin 26, end 36, shadows (full strip) within 20 m, pool 48 x 4096 x 32 B = 6 MB.
+    - Limits: GRASS_CLUSTER_MAX_CELLS 8 is far away (a 1 m triangle + 6.4 m reach over 11 m cells is 1-2 cells); per-triangle scatter cost
+      is up to ~4 patches x 360 stems x 2 passes of hashes (once per tile). Ownership as the flowers (grid plane, world-Y up).
+
+## Where the knobs live
+| What | Where |
+|---|---|
+| blade size, lean, up blend, slope bend | `GrassSettings` Blade shape (lean and slope bend are baked at scatter) |
+| clump size, warp, facing, pull, height, outskirts height, away tilt | `GrassSettings` Clumps |
+| grass map, tile | `GrassSettings.grassMap`, `grassMapTile` |
+| grass types, type map | `GrassSettings.types` (height/width/tilt/bend/tipYellow/clumpCellScale/density), `typeMap`, `typeMapTile` 64 |
+| vertex rows | `vertexTipBias` 1.6 (1 = even rows) |
+| LOD / thinning / fade | `highLodDistance` 14, `morphRange` 4, `shortBladeHeight` 0.3, `thinStart` 24, `fadeEnd` 70 |
+| pixel floor | `minBladePixels`, `maxPixelWiden` |
+| occlusion | `occlusionCulling`, `occlusionDepthMargin` (1 m); `flipY` on GrassHiZFeature |
+| trample | `trampleRadius` (the viewer's GrassBender radius); every character with a `GrassBender` tramples (WIND.md); push and spring in WindSettings. GrassLab: B toggles 3 rolling test benders |
+| shadows | `castShadows` (on), `shadowDistance` 25, `shadowFadeBand` 3, `shadowDepthOffset` 0.03, `shadowFakeStrength` 0.3; `receiveShadows` |
+| specular, translucency, tip yellow, colour map | `Materials/Grass.mat`: `_Specular` 1.3, `_SpecNormalUp` 0.45, `_Translucency`, `_RootDarken`, `_TipYellow` 0.35, `_ColorTile` 25 |
+| far ground colour | `Materials/GrassLabGround.mat`; `_FarMul` 0.85 on the ground material |
+| near ground under the grass | `GrassLabGround.mat`: layer textures + tile sizes (`_SoilTile` 2, `_MudTile` 3, `_DryTile` 1.5, `_MossTile` 2 m), tints, `_MudAmount` 0.45, `_MudScale` 5, `_DryGrassMix` 0.7, `_MossAmount` 0 (opt-in), `_HeightBlend` 0.7, `_UnderDarken` 0.6, `_NormalStrength` 1, `_RoughnessMul` 1.1, `_AntiTile` on, `_TintVariation` 0.12, `_BiomeTint` 0.15, `_DepthNormalsTextured` off, `_CoverageRange` (0.45, 0.9); coverage texel `GrassLab.coverageTexel` 0.1 m |
+| thatch layer | `Config/GrassThatchSettings.asset` (height, density, `layerTint`, `layerOliveVariation`, `layerDryFraction`/`layerDryColor`, `layerTwinHeightVariation`, `highLodDistance` 14, `layerWindScale`, `layerSpecScale`, `baldDensityBoost`, `thinStart`/`fadeEnd`); `GrassLab.thatchTileMargin`; T toggles |
+| straw layer | `Config/GrassStrawSettings.asset` (cluster cell/chance/radius/stems/tilt/colours, `types` kinds, `strawRoundness`, `strawWindMid`, `strawShadowMinWidth`); `Materials/GrassStraw.mat`; Y toggles |
+| tall-grass stands | `Config/GrassStandSettings.asset` (patch cell/chance/radius, `clusterStemsPerM2`, `clusterEdgeHeight`, `clusterCoveragePreferred`, `strawSwayCoherence`/`strawSwayWave`, `types` kinds incl. pendants); I toggles |
+| straw pendants | per kind `pendantCount`/`Start`/`SplayDeg`/`Droop`/`Pedicel`/`Length`/`Width`/`Spread`/`Swing`/`Flutter`/`Curve`; per layer `pendantFlutterHz` and `highLodSegments` = 12 + 5 x the most pieces |
 | flower layer | `Config/GrassFlowerSettings.asset` (patch cell/chance/radius/count, `clusterCoveragePreferred`, `clusterKindMix`, flower look header, `types` kinds); `Materials/GrassFlower.mat`; U toggles |
 | wind | `Config/WindSettings.asset` (WIND.md) |
 | textures | `Tools~/GrassTextures/gen_grass_textures.py` (`python -I`, deterministic) |

@@ -4,7 +4,7 @@ using UnityEngine;
 // (GrassSettings.typeMap) and stores its index in the record's type byte. Everything scales the shared settings.
 // Straws (Task 4) and flowers (Task 6) reuse the type id as their kind. TODO(flora): pampas.
 // The head a flower kind draws (Grass.shader _GRASS_FLOWER, GrassFlowerHeadPt; = _GrassFlowerKind.x).
-public enum FlowerHead { Daisy = 0, Cup = 1, Clustered = 2, Ball = 3 }
+public enum FlowerHead { Daisy = 0, Cup = 1, Clustered = 2, Ball = 3, Dandelion = 4, Poppy = 5, Cornflower = 6, Yarrow = 7 }
 
 [System.Serializable]
 public class GrassType
@@ -54,17 +54,44 @@ public class GrassType
     [Tooltip("Degrees a broken stem folds at its node (+-15 % by hash).")]
     [Range(0f, 150f)] public float brokenFoldDeg = 95f;
 
+    // Meadow pass Task 2: pendant pieces hanging from a straw's top (an oat's spikelets on pedicels, a reed's plume
+    // branches, barley's awns). Drawn only by a straw layer whose strip has room for them (highLodSegments = 12 + 5 x
+    // pieces, GrassSystem.StrawPendantSegments); every kind of that layer pays the longer strip (unused rows collapse).
+    [Header("Straw pendants (pieces hanging from the top; 0 = none)")]
+    [Tooltip("Pieces per stem (spikelets, plume branches, awns), at most 10 and at most what the layer's strip holds.")]
+    [Range(0, 10)] public int pendantCount = 0;
+    [Tooltip("Fraction of the stem (t) where the attachments start; they spread from here to the top (0.7 = the top 30 %). Over an ear: its start (1 - headLength).")]
+    [Range(0.5f, 1f)] public float pendantStart = 0.72f;
+    [Tooltip("Degrees between the stem and a piece where it leaves it (+-20 % per piece). Oat pedicels ~55, plume branches ~35, awns ~15.")]
+    [Range(0f, 90f)] public float pendantSplayDeg = 50f;
+    [Tooltip("How far a piece's body hangs from its splay direction toward straight down under its weight (0 = sticks out, 1 = hangs plumb). The pedicel loses this much of its rise and sags by 60 % of it.")]
+    [Range(0f, 1f)] public float pendantDroop = 0.8f;
+    [Tooltip("Metres: the pedicel (thin stalk from the stem to the body), +-15 % per piece; 0 = the body starts on the stem (awns).")]
+    [Range(0f, 0.15f)] public float pendantPedicel = 0.03f;
+    [Tooltip("Metres: the body's length (spikelet, plume branch, awn), +-15 % per piece.")]
+    [Range(0.005f, 0.3f)] public float pendantLength = 0.022f;
+    [Tooltip("Metres: the body's widest width (never drawn narrower than ~1/3 pixel).")]
+    [Range(0.0005f, 0.03f)] public float pendantWidth = 0.005f;
+    [Tooltip("1 = pieces all around the stem; toward 0 they gather on one side, over the stem's nod (a reed's one-sided plume).")]
+    [Range(0f, 1f)] public float pendantSpread = 1f;
+    [Tooltip("How much a piece swings with the wind, x the stem's own push (above 1: the heads swing more than the stem).")]
+    [Range(0f, 4f)] public float pendantSwing = 1.5f;
+    [Tooltip("Flutter of a piece across its hanging direction (unit-vector amplitude, ~radians): calm 30 %, more with wind and gusts.")]
+    [Range(0f, 0.6f)] public float pendantFlutter = 0.15f;
+    [Tooltip("How much the body arcs from the pedicel's direction into its hanging direction (0 = straight).")]
+    [Range(0f, 1f)] public float pendantCurve = 0.5f;
+
     // Straws/thatch/ground pass Task 6: a patch layer (clusterOwnEachStem) drawn with a _GRASS_FLOWER material treats each
     // type as a flower kind: strawColor is the stem's colour, headColor the petals', headSmoothness / headTranslucency the
     // petals' look. Grass and straw layers ignore these.
     [Header("Flower kind (patch layers drawn with a _GRASS_FLOWER material; grass and straws ignore these)")]
-    [Tooltip("Daisy: a raised yellow disc and flat petals. Cup: broad petals rising around a small centre (buttercup). Clustered: 1-3 small ball heads, the side ones on pedicels. Ball: a round head of crossed discs over three leaflets (clover).")]
+    [Tooltip("Daisy: a raised yellow disc and flat petals. Cup: broad petals rising around a small centre (buttercup). Clustered: 1-3 small ball heads, the side ones on pedicels. Ball: a round head of crossed discs over three leaflets (clover). Dandelion: a full flat head of strap florets in two rings (flowerAccentChance of them a white seed clock). Poppy: four broad petals in a cup, dark blotches and stamens, a green capsule (flowerAccentChance of them a nodding bud). Cornflower: a ring of ragged funnel florets over a green involucre. Yarrow: a flat umbel of nine small white floret clusters (flowerPetalWidth = a cluster's radius).")]
     public FlowerHead flowerHead = FlowerHead.Daisy;
     [Tooltip("Metres: the head's radius (petal tip / ball radius; clustered: each small head's), +-15 % per flower.")]
     [Range(0.002f, 0.06f)] public float flowerHeadRadius = 0.02f;
-    [Tooltip("Daisy / cup: petals (3..11). Clustered: small heads per stem (1..3). Ball: unused.")]
+    [Tooltip("Daisy / cup: petals (3..11). Clustered: small heads per stem (1..3). Cornflower: florets (5..9). Ball, dandelion, poppy, yarrow: unused (fixed).")]
     [Range(1, 11)] public int flowerPetals = 9;
-    [Tooltip("Degrees. Cup: how far the petals rise (a buttercup ~50). Daisy: their slight rise (+- a per-petal jitter).")]
+    [Tooltip("Degrees. Cup, poppy: how far the petals rise (a buttercup ~50, a poppy ~40). Daisy, dandelion: their slight rise (+- a per-petal jitter). Cornflower: the florets' flare (x 0.7..1.3 each).")]
     [Range(-30f, 80f)] public float flowerCupDeg = 6f;
     [Tooltip("A petal's half width x the head radius (daisy strap ~0.14, buttercup ~0.5).")]
     [Range(0.03f, 0.8f)] public float flowerPetalWidth = 0.14f;
@@ -76,7 +103,7 @@ public class GrassType
     public Color flowerPetalColor2 = new Color(0.98f, 0.96f, 0.88f, 1f);
     [Tooltip("sRGB accent on the petal tips of some flowers (flowerAccentChance): the pink-tipped daisy.")]
     public Color flowerAccentColor = new Color(0.86f, 0.45f, 0.55f, 1f);
-    [Tooltip("Chance a flower has accent-tipped petals (daisy only).")]
+    [Tooltip("Daisy: chance a flower has accent-tipped petals. Dandelion: chance it is a seed clock (in the accent colour). Poppy: chance it is a nodding bud. Other heads: unused.")]
     [Range(0f, 1f)] public float flowerAccentChance = 0f;
     [Tooltip("Degrees: the most a head tilts away from up at random (per flower, by hash; on top of the sun turn and the stem's nod).")]
     [Range(0f, 60f)] public float flowerHeadTiltDeg = 18f;
@@ -242,8 +269,14 @@ public class GrassSettings : ScriptableObject
 
     [Tooltip("The straw layer (straws/thatch/ground pass Task 4, Config/GrassStrawSettings.asset): sparse tufts of dry stems in several kinds. GrassLab draws it (Y toggles). Only read on the main layer.")]
     public GrassSettings strawLayer;
-    [Tooltip("The flower layer (straws/thatch/ground pass Task 6, Config/GrassFlowerSettings.asset): sparse patches of simple flowers (daisy, buttercup, clustered violet heads, clover). GrassLab draws it (U toggles). Only read on the main layer.")]
+    [Tooltip("The flower layer (straws/thatch/ground pass Task 6, Config/GrassFlowerSettings.asset): sparse patches of simple flowers (daisy, buttercup, clustered violet heads, clover; meadow pass Task 3: dandelion, poppy, cornflower, yarrow). GrassLab draws it (U toggles). Only read on the main layer.")]
     public GrassSettings flowerLayer;
+    [Tooltip("The tall-grass stands (meadow pass Task 2, Config/GrassStandSettings.asset): large patches of wheat/rye/barley-like stems, a few wild oats, that cover areas like a small wild cereal field. Straw material, patch mode. GrassLab draws it (I toggles). Only read on the main layer.")]
+    public GrassSettings standLayer;
+    [Tooltip("The straws with hanging heads (meadow pass Task 2 fix round 1, Config/GrassStrawHeadSettings.asset): nodding oats, reed plumes, foxtail barley tufts. Their own layer so only they pay the long pendant strip. GrassLab draws it with the straws (Y). Only read on the main layer.")]
+    public GrassSettings strawHeadLayer;
+    [Tooltip("The awned stands (meadow pass Task 2 fix round 1, Config/GrassStandAwnSettings.asset): fewer patches of barley, bearded wheat and wild oats among the wheat stands. Their own layer so the wheat keeps the short strip. GrassLab draws it with the stands (I). Only read on the main layer.")]
+    public GrassSettings standAwnLayer;
 
     [Header("Cluster scatter (straws, Task 4; flowers reuse it)")]
     [Tooltip("Metres. Above 0 this layer scatters tufts instead of a lawn: cluster centres on a jittered world grid of this cell size (one per cell at most), each with a stem count, radius, kind, height and dryness of its own. 0 = off (every grass layer).")]
@@ -274,6 +307,24 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 1f)] public float clusterCoverageWidth = 0f;
     [Tooltip("Patch layers: the fraction of stems (by hash) of another kind than their patch's (patches are mostly one kind). 0 = every patch is one kind.")]
     [Range(0f, 0.5f)] public float clusterKindMix = 0f;
+    [Tooltip("Patch layers (stands, meadow pass Task 2): stems per m^2 of patch disc, so a patch is as dense whatever its radius (x 0.85..1.15 per patch, clamped to clusterStems). 0 = the stem count is picked from clusterStems (flowers).")]
+    [Range(0f, 40f)] public float clusterStemsPerM2 = 0f;
+    [Tooltip("Patch layers (stands): the stems' height at the patch rim; full height out to 55 % of the radius, then a smooth fall to this. 0 = the flowers' linear 1 .. 0.85 over the radius.")]
+    [Range(0f, 1f)] public float clusterEdgeHeight = 0f;
+    [Tooltip("Cluster / patch layers whose kinds were appended to: the number of kinds the layer had before. A cluster keeps its old kind with probability oldWeights / allWeights (the same kind it had, from the same hash) and otherwise takes one of the appended kinds, so adding kinds never reshuffles the old ones. 0 = off (every kind picked by one weighted hash).")]
+    [Range(0, 8)] public int clusterLegacyKinds = 0;
+    [Tooltip("Patch layers (meadow pass Task 3): chance a patch is a mixed one, half its stems re-picked to any kind (the rest re-pick clusterKindMix). 0 = off.")]
+    [Range(0f, 1f)] public float clusterMixedPatchChance = 0f;
+
+    [Header("Loose patches (meadow pass Task 3; patch layers only, all 0 = the hard disc)")]
+    [Tooltip("Ragged outline: each patch's radius varies by +- this around it (a 2- and 3-lobed wave, phases per patch), so patches are irregular blobs, not discs.")]
+    [Range(0f, 0.6f)] public float clusterRagged = 0f;
+    [Tooltip("Radial falloff: 0 = stems spread over the disc (a little denser toward the centre) to a hard edge; 1 = their density falls smoothly to zero at the rim. The stem count stays the same (the centre gets denser).")]
+    [Range(0f, 1f)] public float clusterFalloff = 0f;
+    [Tooltip("Fraction of a patch's stems that are strays, scattered sparsely (even per area) between the radius and clusterStrayReach x the radius. They take the rim height. Taken from the patch's stems (the count stays the same).")]
+    [Range(0f, 0.5f)] public float clusterStrayFraction = 0f;
+    [Tooltip("The strays' outer radius x the patch radius (clusterStrayFraction > 0). Widens how far each triangle looks for patches.")]
+    [Range(1f, 3f)] public float clusterStrayReach = 2f;
 
     [Header("Flower look (drawn with a _GRASS_FLOWER material: Materials/GrassFlower.mat)")]
     [Tooltip("How far heads turn toward the sun (the main light) from up, by its horizontal part (a low sun turns them most).")]
@@ -310,12 +361,19 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 0.8f)] public float strawRootDarken = 0.3f;
     [Tooltip("Metres: the ShadowCaster draws a stem at least this wide (about one shadow texel at the shadow distance), so thin stems still cast at 25 m instead of dropping out between texels.")]
     [Range(0f, 0.05f)] public float strawShadowMinWidth = 0.015f;
+    [Tooltip("0 = every stem bobs and flutters at its own phase and frequency (tufts). Toward 1 the stems share one frequency and a phase that drifts slowly over the ground (strawSwayWave), so a stand sways together with a small per-stem phase.")]
+    [Range(0f, 1f)] public float strawSwayCoherence = 0f;
+    [Tooltip("Cycles per metre of the shared sway's phase wave over the ground (strawSwayCoherence above 0): 0.06 = one wave every ~17 m.")]
+    [Range(0f, 0.5f)] public float strawSwayWave = 0.06f;
+    [Tooltip("Hz of the pendant pieces' flutter (+-25 % per piece; snapped to the sway clock).")]
+    [Range(0.2f, 8f)] public float pendantFlutterHz = 2.6f;
 
     // Bumped by every inspector edit (OnValidate). Height, width, facing and tilt are baked into the blades when they
     // are scattered, so owners that keep blades (GrassLab) rescatter when this changes. Not saved.
     [System.NonSerialized] public int version;
 
     public const int MaxTypes = 8;   // = GRASS_MAX_TYPES
+    public const int MaxClusterStems = 1000;   // stems per cluster / patch (a stand's 2.5 m patches at 35/m^2 reach ~800)
     public const int MapTypes = 4;   // = GRASS_MAP_TYPES (RGBA)
 
     static readonly GrassType s_defaultType = new GrassType();
@@ -388,7 +446,7 @@ public class GrassSettings : ScriptableObject
         if (levelDensity == null || levelDensity.Length == 0) levelDensity = new[] { 1f };
         clusterCellSize = Mathf.Max(0f, clusterCellSize);
         clusterRadius = new Vector2(Mathf.Max(0f, clusterRadius.x), Mathf.Max(clusterRadius.x, clusterRadius.y));
-        clusterStems = new Vector2Int(Mathf.Clamp(clusterStems.x, 1, 64), Mathf.Clamp(clusterStems.y, Mathf.Clamp(clusterStems.x, 1, 64), 64));
+        clusterStems = new Vector2Int(Mathf.Clamp(clusterStems.x, 1, MaxClusterStems), Mathf.Clamp(clusterStems.y, Mathf.Clamp(clusterStems.x, 1, MaxClusterStems), MaxClusterStems));
         highLodSegments = Mathf.Clamp(highLodSegments, 3, GrassSystem.MaxHighSegments);
         version++;
     }

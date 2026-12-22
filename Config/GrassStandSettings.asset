@@ -1,0 +1,178 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 1bb92a7eff5745ee87f0ed25def62c3f, type: 3}
+  m_Name: GrassStandSettings
+  m_EditorClassIdentifier: 
+  bladeHeight: 0.95
+  bladeWidth: 0.0045
+  heightVariation: 0.08
+  widthVariation: 0.15
+  lean: 0
+  upBlend: 0.9
+  slopeBend: 0.3
+  clumpCellSize: 1.8
+  clumpWarp: 0.35
+  clumpFacingStrength: 0
+  clumpPull: 0
+  clumpHeightVariation: 0.1
+  clumpEdgeHeight: 1
+  clumpEdgeBand: 0.5
+  clumpAwayStrength: 0
+  grassMap: {fileID: 0}
+  grassMapTile: 40
+  types:
+  - name: wheat
+    heightScale: 1
+    widthScale: 1.15
+    tiltScale: 0.8
+    bendScale: 0.6
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.7
+    strawColor: {r: 0.84, g: 0.72, b: 0.42, a: 1}
+    headColor: {r: 0.8, g: 0.63, b: 0.3, a: 1}
+    headLength: 0.1
+    headWidth: 2.7
+    headShape: 0.12
+    headSmoothness: 0.5
+    headTranslucency: 0.8
+    tipTaper: 0.25
+    nodeKinkDeg: 3
+    secondNodeChance: 0.4
+    brokenChance: 0.02
+    brokenFoldDeg: 100
+    pendantCount: 0
+    pendantStart: 0.72
+    pendantSplayDeg: 50
+    pendantDroop: 0.8
+    pendantPedicel: 0.03
+    pendantLength: 0.022
+    pendantWidth: 0.005
+    pendantSpread: 1
+    pendantSwing: 1.5
+    pendantFlutter: 0.15
+    pendantCurve: 0.5
+    flowerPetalColor2: {r: 0.72, g: 0.68, b: 0.36, a: 1}
+  - name: rye
+    heightScale: 1.12
+    widthScale: 0.95
+    tiltScale: 0.8
+    bendScale: 0.85
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.3
+    strawColor: {r: 0.84, g: 0.72, b: 0.42, a: 1}
+    headColor: {r: 0.74, g: 0.64, b: 0.4, a: 1}
+    headLength: 0.12
+    headWidth: 2
+    headShape: 0.05
+    headSmoothness: 0.5
+    headTranslucency: 0.8
+    tipTaper: 0.25
+    nodeKinkDeg: 3
+    secondNodeChance: 0.4
+    brokenChance: 0.02
+    brokenFoldDeg: 100
+    pendantCount: 0
+    pendantStart: 0.72
+    pendantSplayDeg: 50
+    pendantDroop: 0.8
+    pendantPedicel: 0.03
+    pendantLength: 0.022
+    pendantWidth: 0.005
+    pendantSpread: 1
+    pendantSwing: 1.5
+    pendantFlutter: 0.15
+    pendantCurve: 0.5
+    flowerPetalColor2: {r: 0.66, g: 0.66, b: 0.42, a: 1}
+  typeMap: {fileID: 0}
+  typeMapTile: 64
+  wind: {fileID: 11400000, guid: 9196c0ebefee95e95701e3f21c1497bd, type: 2}
+  slopeStartDeg: 22
+  slopeEndDeg: 45
+  densityScale: 1
+  levelDensity:
+  - 1
+  - 0.3
+  maxLevel: 0
+  thinStart: 26
+  fadeEnd: 36
+  highLodDistance: 37
+  morphRange: 0.5
+  vertexTipBias: 1.6
+  highLodSegments: 12
+  shortBladeHeight: 0
+  minBladePixels: 0.5
+  maxPixelWiden: 3
+  occlusionCulling: 1
+  occlusionDepthMargin: 1
+  trampleRadius: 1.1
+  slotCapacity: 10496
+  maxSlots: 48
+  maxVisiblePerLod: 65536
+  scattersPerFrame: 8
+  material: {fileID: 2100000, guid: 1ec5f73d8092f8dc6694508e8e706efb, type: 2}
+  compute: {fileID: 7200000, guid: e0f06f91da464ac1afc861d2b94e8337, type: 3}
+  castShadows: 1
+  receiveShadows: 1
+  shadowDistance: 20
+  shadowFadeBand: 3
+  shadowDepthOffset: 0.03
+  shadowFakeStrength: 0
+  shadowFullStrip: 1
+  groundMaterial: {fileID: 0}
+  groundCoverageBake: {fileID: 0}
+  underLayer: {fileID: 0}
+  layerTint: {r: 1, g: 1, b: 1, a: 1}
+  layerWindScale: 0.7
+  layerSpecScale: 1
+  layerOliveVariation: 0
+  layerDryFraction: 0
+  layerDryColor: {r: 0.82, g: 0.72, b: 0.44, a: 1}
+  layerTwinHeightVariation: 0
+  layerSeed: 5
+  baldDensityBoost: 0.5
+  strawLayer: {fileID: 0}
+  flowerLayer: {fileID: 0}
+  standLayer: {fileID: 0}
+  clusterCellSize: 11
+  clusterChance: 0.6
+  clusterRadius: {x: 1.5, y: 2.5}
+  clusterStems: {x: 40, y: 800}
+  clusterTilt: {x: 0.03, y: 0.1}
+  clusterColorVariation: 0.45
+  clusterGreenColor: {r: 0.62, g: 0.64, b: 0.36, a: 1}
+  clusterBleachColor: {r: 0.92, g: 0.86, b: 0.66, a: 1}
+  clusterBiomeTint: 0.15
+  clusterOwnEachStem: 1
+  clusterCoveragePreferred: 0.35
+  clusterCoverageWidth: 0.35
+  clusterKindMix: 0.12
+  clusterStemsPerM2: 35
+  clusterEdgeHeight: 0.55
+  clusterLegacyKinds: 0
+  clusterMixedPatchChance: 0
+  clusterRagged: 0.35
+  clusterFalloff: 0.6
+  clusterStrayFraction: 0.2
+  clusterStrayReach: 2
+  strawRoundness: 1.4
+  strawSwaySlowdown: 0.3
+  strawWindMid: 0.25
+  strawSmoothness: 0.72
+  strawNodeWiden: 0.25
+  strawNodeDarken: 0.1
+  strawRootDarken: 0.3
+  strawShadowMinWidth: 0.012
+  strawSwayCoherence: 0.75
+  strawSwayWave: 0.06
+  pendantFlutterHz: 2.6
