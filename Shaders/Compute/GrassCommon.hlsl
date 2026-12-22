@@ -236,12 +236,12 @@ Blade GrassSecondBlade(Blade b)
 #define GRASS_CLUMP_WARP_PERIOD 1.5   // cells per warp-noise lattice step
 #define GRASS_CLUMP_PULL_BAND 0.35    // x cell: the pull fades in over gap 0 .. this
 #define GRASS_CLUMP_FEATHER 0.35      // x cell: clump height blends to the border mean over gap 0 .. this
-#define GRASS_CLUMP_EDGE_BAND 0.5     // x cell: blades shorten toward clumpEdgeHeight over gap this .. 0
 struct GrassClump
 {
     float2 centre;      // clump point in warped grid-plane metres
     float2 offset;      // the blade's warped grid-plane position minus centre (m): "away from the centre"
     float gap;          // F2 - F1 (m): 0 on a Voronoi border
+    float2 second;      // second-nearest clump point in warped grid-plane metres (GrassGroundCoverage: the gap gradient)
     uint id;            // hash of the winning cell
     float heightScale;  // unit 0..1; the scatter maps it to 1 +- clumpHeightVariation
     float heightFeathered; // unit 0..1: heightScale blended over every 3x3 neighbour near the border (GrassClumpHeightUnit)
@@ -299,7 +299,7 @@ GrassClump GrassClumpAt(float3 worldPos, float3 up, float cellSize, float warp)
     int2 c = (int2)floor(q);
     float best = 1e30, second = 1e30;
     uint bestH = 0u;
-    float2 bestP = 0.0;
+    float2 bestP = 0.0, secondP = 0.0;
     float dd[9];
     uint hh[9];
     [unroll] for (int j = -1; j <= 1; j++)
@@ -312,8 +312,8 @@ GrassClump GrassClumpAt(float3 worldPos, float3 up, float cellSize, float warp)
         float d2 = dot(d, d);
         dd[(j + 1) * 3 + (i + 1)] = d2;
         hh[(j + 1) * 3 + (i + 1)] = h;
-        if (d2 < best) { second = best; best = d2; bestH = h; bestP = pt; }
-        else if (d2 < second) { second = d2; }
+        if (d2 < best) { second = best; secondP = bestP; best = d2; bestH = h; bestP = pt; }
+        else if (d2 < second) { second = d2; secondP = pt; }
     }
     // Height feather (look pass 1 Task 2 review fix): a gap-weighted mean over ALL 3x3 neighbours, neighbour k weighted
     // 1 - smoothstep(0, feather, d_k - F1) (the nearest has weight 1). Only the nearest counts once every other point is
@@ -331,6 +331,7 @@ GrassClump GrassClumpAt(float3 worldPos, float3 up, float cellSize, float warp)
     o.centre = bestP * cs;
     o.offset = (q - bestP) * cs;
     o.gap = (sqrt(second) - sqrt(best)) * cs;
+    o.second = secondP * cs;
     o.id = bestH;
     o.heightScale = GrassHash01(bestH ^ 0xA511E9B3u);
     o.heightFeathered = hSum / wSum;
@@ -357,10 +358,10 @@ float GrassClumpHeightUnit(GrassClump cl)
     return cl.heightFeathered;
 }
 
-// Short outskirts: x edgeHeight on the border .. 1 from half a cell of gap inward.
-float GrassClumpEdgeScale(GrassClump cl, float cellSize, float edgeHeight)
+// Short outskirts: x edgeHeight on the border .. 1 from edgeBand cells of gap (F2-F1) inward.
+float GrassClumpEdgeScale(GrassClump cl, float cellSize, float edgeHeight, float edgeBand)
 {
-    return lerp(edgeHeight, 1.0, smoothstep(0.0, GRASS_CLUMP_EDGE_BAND * cellSize, cl.gap));
+    return lerp(edgeHeight, 1.0, smoothstep(0.0, edgeBand * cellSize, cl.gap));
 }
 
 // ------------------------------------------------------------- grass types
@@ -411,6 +412,71 @@ float GrassTypeDensityMul(float4 w, float4 density, uint count)
     w = max(w, 0.0) * m;
     float total = w.x + w.y + w.z + w.w;
     return total > 0.0 ? dot(w, density) / total : density.x;
+}
+
+// The type-map weights at a grid-plane point (metres): the 4 texels around it (Load, wrap repeat done here), blended
+// with the bilinear weights. mapParams = _GrassTypeMapParams (x 1 / metres per repeat, yz size in texels). CSScatter's
+// GrassTypeWeights and the lab ground both call this. Mirrored in GrassTypeCpu.Weights.
+float4 GrassTypeWeightsLoad(Texture2D<float4> map, float4 mapParams, float2 q)
+{
+    float2 size = max(mapParams.yz, 1.0);
+    float2 t = q * mapParams.x * size - 0.5;
+    float2 fl = floor(t);
+    float2 f = t - fl;
+    // Wrap repeat in float (whole numbers, exact): a = fl mod size in 0..size-1, b the next texel.
+    float2 a = fl - size * floor(fl / size);
+    float2 b = a + 1.0;
+    b = b >= size ? 0.0 : b;
+    uint2 ia = (uint2)a, ib = (uint2)b;
+    return GrassTypeBilinear(map.Load(int3(ia.x, ia.y, 0)), map.Load(int3(ib.x, ia.y, 0)),
+                             map.Load(int3(ia.x, ib.y, 0)), map.Load(int3(ib.x, ib.y, 0)), f);
+}
+
+// ------------------------------------------------------------ ground coverage
+// Grass ground pass Task 1: the expected local blade cover at a ground point, 0..1, for the lab ground (and the thatch
+// layer's scatter, Task 2). The same clump field CSScatter uses, as an expectation instead of blades, so it is smooth:
+//   coverage = saturate(pull density x type density x outskirts height scale)
+// - pull density: CSScatter moves each root y = x - offset x pull(x) toward its clump centre. The blade density after
+//   that is 1 / det(J), J = (1 - p) I - offset (grad p)^T, so det = (1 - p)(1 - p - offset . grad p), with
+//   grad p = clumpPull x pullVar x smoothstep'(gap) x grad(F2 - F1) and grad(F2 - F1) = u2 - u1 (unit vectors from the
+//   second-nearest and the nearest point). Inside the band (p rising from 0 on the border) det > 1: the soft bald ring;
+//   in the clump core det = (1 - p)^2 < 1: denser. Evaluated at the ground point itself (the root before the pull is
+//   at most clumpPull of the offset away) and with the warp's Jacobian taken as identity (its gradient stays < 1).
+// - type density: GrassTypeDensityMul, the same map-weighted mean the triangle count uses (1 = meadow).
+// - outskirts: GrassClumpEdgeScale (shorter blades on the border cover less).
+// One 3x3 clump lookup, at the clump cell of the locally dominant type (largest weight x density): a per-type lookup
+// would cost one 3x3 evaluation per type. 1 = the undisturbed field; the core saturates at 1.
+// clumpParams / clumpParams2 = _GrassClumpParams / _GrassClumpParams2 (cell size, -, pull, - / warp, edge height, -,
+// edge band); typeCellScale / typeDensity = _GrassTypeParams2[0..3].y / .z. Mirrored in GrassClumpCpu.GroundCoverage.
+float GrassGroundCoverage(float3 worldPos, float3 up, float4 clumpParams, float4 clumpParams2,
+                          float4 typeW, float4 typeDensity, float4 typeCellScale, uint typeCount)
+{
+    float4 m = float4(typeCount > 0u ? 1.0 : 0.0, typeCount > 1u ? 1.0 : 0.0, typeCount > 2u ? 1.0 : 0.0, typeCount > 3u ? 1.0 : 0.0);
+    float4 wd = max(typeW, 0.0) * m * typeDensity;
+    float cellScale = typeCellScale.x;
+    float bestW = wd.x;
+    [unroll] for (uint i = 1u; i < 4u; i++)
+    {
+        if (wd[i] > bestW) { bestW = wd[i]; cellScale = typeCellScale[i]; }
+    }
+    float cs = clumpParams.x * cellScale;
+    GrassClump cl = GrassClumpAt(worldPos, up, cs, clumpParams2.x);
+
+    float pull = GrassClumpPull(cl, clumpParams.z, cs);
+    float band = GRASS_CLUMP_PULL_BAND * cs;
+    float t = saturate(cl.gap / band);
+    float dPull = clumpParams.z * cl.pullVar * 6.0 * t * (1.0 - t) / band;   // d pull / d gap
+    float r = length(cl.offset);
+    float2 toPoint2 = cl.centre + cl.offset - cl.second;
+    float l2 = length(toPoint2);
+    float oDotGradGap = (l2 > 1e-5 ? dot(cl.offset, toPoint2) / l2 : 0.0) - r;   // offset . (u2 - u1)
+    float a = 1.0 - pull;
+    float det = a * (a - dPull * oDotGradGap);
+    float pullDensity = 1.0 / max(det, 0.05);
+
+    float typeMul = GrassTypeDensityMul(typeW, typeDensity, typeCount);
+    float edge = GrassClumpEdgeScale(cl, cs, clumpParams2.y, clumpParams2.w);
+    return saturate(pullDensity * typeMul * edge);
 }
 
 // ------------------------------------------------------------------ Bezier

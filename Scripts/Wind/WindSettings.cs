@@ -96,7 +96,7 @@ public class WindSettings : ScriptableObject
     public float fineNoiseScale = 1.5f;
     [Tooltip("The fine noise scrolls at this x the global wind velocity.")]
     public float fineNoiseSpeed = 3f;
-    [Tooltip("Blade heights of extra push along the local wind at noise +-1, x saturate(U / leanU0) (none in calm air).")]
+    [Tooltip("Blade heights of extra push along the local wind at noise +-1, x the lean fraction 1 - exp(-U^2 / leanU0^2) (almost none in calm air).")]
     public float fineNoiseAmp = 0.15f;
 
     [Header("Interaction (trample, impulses; the same spring)")]

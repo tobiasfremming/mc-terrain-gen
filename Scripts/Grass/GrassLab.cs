@@ -11,7 +11,8 @@ using UnityEngine.Rendering;
 //   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look
 //   (click to lock the cursor, Esc frees it), G gust particles, R re-scatter, F1 stats,
 //   O occluder wall (placed in front of the camera), H Hi-Z occlusion culling on/off (for measuring it),
-//   B three wandering test benders (rolling spheres that trample the grass like characters; B again clears them)
+//   B three wandering test benders (rolling spheres that trample the grass like characters; B again clears them),
+//   T the thatch layer (short, dense under-grass near the camera; grass ground pass Task 2) on/off
 public class GrassLab : MonoBehaviour
 {
     public GrassSettings settings;
@@ -35,6 +36,14 @@ public class GrassLab : MonoBehaviour
     [Header("Wind")]
     [Tooltip("Leaves, grass bits and streaks the gusts carry (G toggles). Empty: added on Start.")]
     public WindGustParticles gustParticles;
+
+    [Header("Thatch layer (T)")]
+    [Tooltip("The short, dense, brownish under-grass near the camera (GoT layers short grass under tall): a second GrassSystem. Empty: settings.underLayer (Config/GrassThatchSettings.asset).")]
+    public GrassSettings thatchSettings;
+    [Tooltip("Draw the thatch layer (T toggles).")]
+    public bool thatchEnabled = true;
+    [Tooltip("Metres. A tile gets its thatch scattered once it is within the thatch's fadeEnd + this of the eye, and gives its slot back past fadeEnd + 2 x this (so only the tiles around the camera hold thatch blades).")]
+    public float thatchTileMargin = 6f;
 
     [Header("Camera")]
     public bool showStats = true;
@@ -72,6 +81,13 @@ public class GrassLab : MonoBehaviour
     readonly List<Transform> _tiles = new();
     readonly List<GrassSystem.Slot> _slots = new();
     GrassSystem _sys;
+    // The thatch layer: its own system (own pool, args, property blocks) over the tiles near the eye.
+    GrassSystem _thatch;
+    GrassSettings _thatchFor;                    // the asset _thatch was built from
+    GrassSystem.Slot[] _thatchSlotOf;            // per tile, null = no thatch there yet
+    readonly List<GrassSystem.Slot> _thatchSlots = new();
+    int _thatchVersion = int.MinValue, _thatchMainVersion = int.MinValue;   // versions the thatch was scattered with
+    bool _rescatterThatch;
     Material _runtimeGround;
     Camera _cam;
     GrassLabController _ctl;
@@ -126,6 +142,7 @@ public class GrassLab : MonoBehaviour
     void OnDisable()
     {
         _sys?.Dispose(); _sys = null;
+        DisposeThatch();
         _slots.Clear();
         foreach (var m in _meshes) if (m != null) Destroy(m);
         _meshes.Clear();
@@ -348,12 +365,14 @@ public class GrassLab : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.O)) ToggleOccluder();
         if (Input.GetKeyDown(KeyCode.H)) _sys.occlusionEnabled = !_sys.occlusionEnabled;
         if (Input.GetKeyDown(KeyCode.B)) ToggleTestBenders();
+        if (Input.GetKeyDown(KeyCode.T)) thatchEnabled = !thatchEnabled;
         MoveTestBenders(Time.deltaTime);
 
         var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
         if (_needScatter)
         {
             _needScatter = false;
+            _rescatterThatch = true;
             while (_slots.Count < _meshes.Count)
             {
                 var s = _sys.Acquire();
@@ -371,14 +390,85 @@ public class GrassLab : MonoBehaviour
                 _sys.Scatter(slot, _meshes[i], t.localToWorldMatrix, 0, biome, Vector4.zero);
                 slot.version = 1;
             }
+            // The ground (GrassLabGround.shader) follows the clump field and type map this scatter used.
+            _sys.PublishGroundGlobals();
         }
 
         EnsureWind();
         PublishFarColor();
         Vector3 eye = _cam.transform.position;
         _sys.Render(_cam, eye, Vector4.zero, biome, _slots);
+        UpdateThatch(biome, eye);
 
         _frameMs[_frameCursor++ % _frameMs.Length] = Time.unscaledDeltaTime * 1000f;
+    }
+
+    GrassSettings Thatch => thatchSettings != null ? thatchSettings : settings != null ? settings.underLayer : null;
+
+    void DisposeThatch()
+    {
+        _thatch?.Dispose(); _thatch = null;
+        _thatchFor = null;
+        _thatchSlotOf = null;
+        _thatchSlots.Clear();
+    }
+
+    // The thatch layer (grass ground pass Task 2): a second GrassSystem with its own settings, scattered only on the
+    // tiles near the eye (it fades out by its fadeEnd, ~18 m) and drawn after the main grass. Its scatter fills the main
+    // layer's bald spots (coverageSource = the main settings), so it rescatters when either asset changes.
+    void UpdateThatch(in GrassSystem.BiomeParams biome, Vector3 eye)
+    {
+        var ts = Thatch;
+        bool usable = thatchEnabled && ts != null && ts != settings && ts.compute != null && ts.material != null;
+        if (_thatch != null && (ts != _thatchFor || !_thatch.MatchesBudget(ts))) DisposeThatch();
+        if (!usable) return;
+        if (_thatch == null)
+        {
+            _thatch = new GrassSystem(ts);
+            _thatchFor = ts;
+            _thatchSlotOf = new GrassSystem.Slot[_meshes.Count];
+            _rescatterThatch = true;
+        }
+        _thatch.coverageSource = settings;
+        _thatch.occlusionEnabled = _sys.occlusionEnabled;
+
+        bool dirty = false;
+        if (_rescatterThatch || ts.version != _thatchVersion || settings.version != _thatchMainVersion)
+        {
+            _rescatterThatch = false;
+            _thatchVersion = ts.version;
+            _thatchMainVersion = settings.version;
+            for (int i = 0; i < _thatchSlotOf.Length; i++)
+                if (_thatchSlotOf[i] != null) { _thatch.Release(_thatchSlotOf[i]); _thatchSlotOf[i] = null; }
+            dirty = true;
+        }
+
+        float keep = ts.fadeEnd + Mathf.Max(0f, thatchTileMargin), drop = ts.fadeEnd + 2f * Mathf.Max(0f, thatchTileMargin);
+        int budget = Mathf.Max(1, ts.scattersPerFrame);
+        for (int i = 0; i < _thatchSlotOf.Length && i < _tiles.Count; i++)
+        {
+            var b = _meshes[i].bounds;
+            b.center += _tiles[i].position;
+            float d = Mathf.Sqrt(b.SqrDistance(eye));
+            var s = _thatchSlotOf[i];
+            if (s != null && d > drop) { _thatch.Release(s); _thatchSlotOf[i] = null; dirty = true; continue; }
+            if (s != null || d > keep || budget <= 0) continue;
+            s = _thatch.Acquire();
+            if (s == null) continue;   // pool full (maxSlots): this tile waits until one is released
+            s.bounds = b;
+            s.visible = true;
+            _thatch.Scatter(s, _meshes[i], _tiles[i].localToWorldMatrix, 0, biome, Vector4.zero);
+            s.version = 1;
+            _thatchSlotOf[i] = s;
+            budget--;
+            dirty = true;
+        }
+        if (dirty)
+        {
+            _thatchSlots.Clear();
+            foreach (var s in _thatchSlotOf) if (s != null) _thatchSlots.Add(s);
+        }
+        if (_thatchSlots.Count > 0) _thatch.Render(_cam, eye, Vector4.zero, biome, _thatchSlots);
     }
 
     // What GrassLabGround.shader paints into the far ground: the biome's sRGB base/tip (the same ones the blades carry),
@@ -431,8 +521,19 @@ public class GrassLab : MonoBehaviour
             $"benders {(WindField.Instance != null ? WindField.Instance.BenderCount : 0)} uploaded, {_testBenders.Count} test (B)\n" +
             $"occlusion {(!settings.occlusionCulling ? "off (settings)" : !_sys.occlusionEnabled ? "off (H)" : _sys.HiZActive ? "on" : "on, no Hi-Z yet (GrassHiZFeature on the renderer?)")}" +
             $"   culled by occlusion {_sys.OccludedCount:N0}   occluder wall {(_occluder != null ? "up" : "none")} (O)\n" +
-            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, R rescatter, F1 stats";
-        GUI.Box(new Rect(8, 8, 900, 146), "");
-        GUI.Label(new Rect(16, 12, 890, 140), s);
+            ThatchStats() + "\n" +
+            "WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look, Esc free cursor, G gust particles, O occluder, H occlusion, B test benders, T thatch, R rescatter, F1 stats";
+        GUI.Box(new Rect(8, 8, 900, 164), "");
+        GUI.Label(new Rect(16, 12, 890, 158), s);
+    }
+
+    string ThatchStats()
+    {
+        if (!thatchEnabled) return "thatch off (T)";
+        if (Thatch == null) return "thatch: no settings (GrassLab.thatchSettings or GrassSettings.underLayer)";
+        if (_thatch == null) return "thatch: not built";
+        int v = 0;
+        for (int l = 0; l < GrassSystem.LodCount; l++) v += _thatch.VisibleCounts[l];
+        return $"thatch on (T): visible {v:N0}   tiles {_thatchSlots.Count}   pool {_thatch.PoolBytes / (1024 * 1024)} MB, {Thatch.slotCapacity:N0} blades/slot, x{Thatch.densityScale} density";
     }
 }

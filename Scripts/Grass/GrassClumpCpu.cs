@@ -11,6 +11,7 @@ public static class GrassClumpCpu
         public Vector2 centre;     // warped grid-plane metres
         public Vector2 offset;     // the point's warped grid-plane position minus centre (m)
         public float gap;          // F2 - F1 (m): distance to the second-nearest point minus the nearest; 0 on a border
+        public Vector2 second;     // second-nearest clump point, warped grid-plane metres (= GrassClump.second)
         public uint id;
         public uint secondId;      // CPU only: the second-nearest cell's hash (which border a point is near)
         public float heightScale;  // unit 0..1 (the scatter maps it to 1 +- clumpHeightVariation)
@@ -21,7 +22,7 @@ public static class GrassClumpCpu
         public float pullVar;      // hash cubed
     }
 
-    public const float WarpPeriod = 1.5f, PullBand = 0.35f, Feather = 0.35f, EdgeBand = 0.5f;   // = GRASS_CLUMP_*
+    public const float WarpPeriod = 1.5f, PullBand = 0.35f, Feather = 0.35f;   // = GRASS_CLUMP_*
 
     const float TwoPi = 6.2831853f;
 
@@ -79,7 +80,7 @@ public static class GrassClumpCpu
         int cx = Mathf.FloorToInt(q.x), cy = Mathf.FloorToInt(q.y);
         float best = 1e30f, second = 1e30f;
         uint bestH = 0, secondH = 0;
-        Vector2 bestP = Vector2.zero;
+        Vector2 bestP = Vector2.zero, secondP = Vector2.zero;
         var dd = new float[9];
         var hh = new uint[9];
         for (int j = -1; j <= 1; j++)
@@ -91,8 +92,8 @@ public static class GrassClumpCpu
             float d2 = (pt - q).sqrMagnitude;
             dd[(j + 1) * 3 + (i + 1)] = d2;
             hh[(j + 1) * 3 + (i + 1)] = h;
-            if (d2 < best) { second = best; secondH = bestH; best = d2; bestH = h; bestP = pt; }
-            else if (d2 < second) { second = d2; secondH = h; }
+            if (d2 < best) { second = best; secondH = bestH; secondP = bestP; best = d2; bestH = h; bestP = pt; }
+            else if (d2 < second) { second = d2; secondH = h; secondP = pt; }
         }
         // = GrassClumpAt's height feather: neighbour k weighted 1 - smoothstep(0, Feather, d_k - F1) (cell units).
         float f1 = Mathf.Sqrt(best);
@@ -109,6 +110,7 @@ public static class GrassClumpCpu
             centre = bestP * cs,
             offset = (q - bestP) * cs,
             gap = (Mathf.Sqrt(second) - Mathf.Sqrt(best)) * cs,
+            second = secondP * cs,
             id = bestH,
             secondId = secondH,
             heightScale = Hash01(bestH ^ 0xA511E9B3u),
@@ -135,8 +137,41 @@ public static class GrassClumpCpu
     public static float HeightUnit(in Clump c) => c.heightFeathered;
 
     // = GrassClumpEdgeScale
-    public static float EdgeScale(in Clump c, float cell, float edgeHeight) =>
-        edgeHeight + (1f - edgeHeight) * SmoothStep(0f, EdgeBand * cell, c.gap);
+    public static float EdgeScale(in Clump c, float cell, float edgeHeight, float edgeBand) =>
+        edgeHeight + (1f - edgeHeight) * SmoothStep(0f, edgeBand * cell, c.gap);
+
+    // = GrassGroundCoverage (grass ground pass Task 1): the expected blade cover 0..1 at a ground point, from the pull
+    // density 1 / det(J) of CSScatter's root pull, the type density and the outskirts height scale, at the clump cell of
+    // the dominant type. clumpParams / clumpParams2 = _GrassClumpParams / _GrassClumpParams2; typeCellScale / typeDensity
+    // = _GrassTypeParams2[0..3].y / .z (GrassSettings.FillTypeParams).
+    public static float GroundCoverage(Vector3 p, Vector3 up, Vector4 clumpParams, Vector4 clumpParams2,
+                                       Vector4 typeW, Vector4 typeDensity, Vector4 typeCellScale, int typeCount)
+    {
+        var wd = new Vector4(
+            typeCount > 0 ? Mathf.Max(typeW.x, 0f) * typeDensity.x : 0f, typeCount > 1 ? Mathf.Max(typeW.y, 0f) * typeDensity.y : 0f,
+            typeCount > 2 ? Mathf.Max(typeW.z, 0f) * typeDensity.z : 0f, typeCount > 3 ? Mathf.Max(typeW.w, 0f) * typeDensity.w : 0f);
+        float cellScale = typeCellScale.x, bestW = wd.x;
+        for (int i = 1; i < 4; i++)
+            if (wd[i] > bestW) { bestW = wd[i]; cellScale = typeCellScale[i]; }
+        float cs = clumpParams.x * cellScale;
+        var cl = At(p, up, cs, clumpParams2.x);
+
+        float pull = Pull(cl, clumpParams.z, cs);
+        float band = PullBand * cs;
+        float t = Mathf.Clamp01(cl.gap / band);
+        float dPull = clumpParams.z * cl.pullVar * 6f * t * (1f - t) / band;
+        float r = cl.offset.magnitude;
+        Vector2 toPoint2 = cl.centre + cl.offset - cl.second;
+        float l2 = toPoint2.magnitude;
+        float oDotGradGap = (l2 > 1e-5f ? Vector2.Dot(cl.offset, toPoint2) / l2 : 0f) - r;
+        float a = 1f - pull;
+        float det = a * (a - dPull * oDotGradGap);
+        float pullDensity = 1f / Mathf.Max(det, 0.05f);
+
+        float typeMul = GrassTypeCpu.DensityMul(typeW, typeDensity, typeCount);
+        float edge = EdgeScale(cl, cs, clumpParams2.y, clumpParams2.w);
+        return Mathf.Clamp01(pullDensity * typeMul * edge);
+    }
 
     // CSScatter's root pull on a flat (axis-1) world: the pulled grid-plane position.
     public static Vector2 PulledPlane(Vector3 p, Vector3 up, float cell, float warp, float clumpPull)

@@ -25,6 +25,7 @@ MonoBehaviour:
   clumpPull: 0.3
   clumpHeightVariation: 0.25
   clumpEdgeHeight: 0.55
+  clumpEdgeBand: 0.5
   clumpAwayStrength: 0.5
   grassMap: {fileID: 2800000, guid: 4c74e030bf18af08ef6dabf58ce2b9c1, type: 3}
   grassMapTile: 40
@@ -75,3 +76,4 @@ MonoBehaviour:
   shadowDepthOffset: 0.03
   shadowFakeStrength: 0.3
   groundMaterial: {fileID: 2100000, guid: 3e9a5c71d0b84a2f9c6d18e7b4a05f32, type: 2}
+  underLayer: {fileID: 11400000, guid: 191f14cd46bd7fb87758f2e6c9b3cf9f, type: 2}

@@ -140,6 +140,9 @@ public sealed class GrassSystem : System.IDisposable
     public bool HiZActive { get; private set; }
     // Per-instance switch on top of GrassSettings.occlusionCulling (GrassLab's H key; never writes the asset).
     public bool occlusionEnabled = true;
+    // Grass ground pass Task 2 (the thatch layer): the layer whose bald spots this one fills (GrassSettings.baldDensityBoost
+    // > 0). Its clump field and type map go to this system's scatter as _GrassMain*. Null, or boost 0: no bald boost.
+    public GrassSettings coverageSource;
     int _readbackCooldown;
 
     static readonly int
@@ -172,11 +175,18 @@ public sealed class GrassSystem : System.IDisposable
         kGrassHiZSize = Shader.PropertyToID("_GrassHiZSize"), kGrassHiZMips = Shader.PropertyToID("_GrassHiZMips"),
         kGrassHiZParams = Shader.PropertyToID("_GrassHiZParams"), kGrassHiZCamFwd = Shader.PropertyToID("_GrassHiZCamFwd"),
         kShadowParams = Shader.PropertyToID("_ShadowParams"), kShadowSweep = Shader.PropertyToID("_ShadowSweep"),
-        kGrassShadow = Shader.PropertyToID("_GrassShadow");
+        kGrassShadow = Shader.PropertyToID("_GrassShadow"),
+        kGrassLayer = Shader.PropertyToID("_GrassLayer"), kGrassLayerTint = Shader.PropertyToID("_GrassLayerTint"),
+        kGrassLayerParams = Shader.PropertyToID("_GrassLayerParams"), kMaxPerTri = Shader.PropertyToID("_MaxPerTri"),
+        kMainClumpParams = Shader.PropertyToID("_GrassMainClumpParams"), kMainClumpParams2 = Shader.PropertyToID("_GrassMainClumpParams2"),
+        kMainTypeMapParams = Shader.PropertyToID("_GrassMainTypeMapParams"), kMainTypeCell = Shader.PropertyToID("_GrassMainTypeCell"),
+        kMainTypeDensity = Shader.PropertyToID("_GrassMainTypeDensity"), kMainOffset = Shader.PropertyToID("_GrassMainOffset"),
+        kMainTypeMap = Shader.PropertyToID("_GrassMainTypeMap");
 
     // 1x1 linear fallback (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5).
     static Texture2D s_neutralGrassMap, s_neutralTypeMap;
     readonly Vector4[] _typeParams = new Vector4[GrassSettings.MaxTypes], _typeParams2 = new Vector4[GrassSettings.MaxTypes];
+    readonly Vector4[] _mainTypeParams = new Vector4[GrassSettings.MaxTypes], _mainTypeParams2 = new Vector4[GrassSettings.MaxTypes];   // coverageSource's
 
     static Texture2D Solid1x1(string name, Color c)
     {
@@ -385,10 +395,10 @@ public sealed class GrassSystem : System.IDisposable
         _cs.SetFloat(kSlopeCosEnd, Mathf.Cos(_settings.slopeEndDeg * Mathf.Deg2Rad));
         _cs.SetFloat(kDensityScale, _settings.densityScale * levelScale);
         _cs.SetFloat(kUpBlend, _settings.upBlend);
-        _cs.SetFloat(kSeedSalt, 0.37f);
+        _cs.SetFloat(kSeedSalt, SeedSalt(_settings));
         _cs.SetVector(kGrassBladeParams, new Vector4(_settings.bladeHeight, _settings.bladeWidth, _settings.heightVariation, _settings.widthVariation));
-        _cs.SetVector(kGrassClumpParams, new Vector4(Mathf.Max(0.05f, _settings.clumpCellSize), _settings.clumpFacingStrength, _settings.clumpPull, _settings.clumpHeightVariation));
-        _cs.SetVector(kGrassClumpParams2, new Vector4(_settings.clumpWarp, _settings.clumpEdgeHeight, _settings.clumpAwayStrength, 0f));
+        _cs.SetVector(kGrassClumpParams, ClumpParams(_settings));
+        _cs.SetVector(kGrassClumpParams2, ClumpParams2(_settings));
         _cs.SetVector(kGrassTiltParams, new Vector4(_settings.lean, _settings.slopeBend, 0f, 0f));
         _cs.SetVector(kGrassMapParams, new Vector4(1f / Mathf.Max(0.01f, _settings.grassMapTile), 0f, 0f, 0f));
         // No map: linear (0.5, 0.5) = height scale 1.0, dryness 0.5.
@@ -398,13 +408,85 @@ public sealed class GrassSystem : System.IDisposable
         int mapTypes = _settings.FillTypeParams(_typeParams, _typeParams2);
         _cs.SetVectorArray(kGrassTypeParams, _typeParams);
         _cs.SetVectorArray(kGrassTypeParams2, _typeParams2);
-        Texture2D typeMap = _settings.typeMap != null ? _settings.typeMap : NeutralTypeMap;
-        _cs.SetVector(kGrassTypeMapParams, new Vector4(1f / Mathf.Max(0.01f, _settings.typeMapTile), typeMap.width, typeMap.height, mapTypes));
+        Texture2D typeMap = TypeMapOrNeutral(_settings);
+        _cs.SetVector(kGrassTypeMapParams, TypeMapParams(_settings, typeMap, mapTypes));
         _cs.SetTexture(_kMeasure, kGrassTypeMap, typeMap);
         _cs.SetTexture(_kScatter, kGrassTypeMap, typeMap);
+        BindLayer();
         int groups = (triCount + 63) / 64;
         _cs.Dispatch(_kMeasure, groups, 1, 1);   // pass 1: total demand
         _cs.Dispatch(_kScatter, groups, 1, 1);   // pass 2: place, thinned to fit the slot
+    }
+
+    // Layers (Task 2): the per-triangle seed salt and the clump lookup shift of GrassSettings.layerSeed (0: the main
+    // layer's exact old values, 0.37 and no shift).
+    public static float SeedSalt(GrassSettings s) => 0.37f + 1.618034f * Mathf.Max(0, s.layerSeed);
+    public static Vector3 ClumpOffset(GrassSettings s) => s.layerSeed <= 0 ? Vector3.zero : new Vector3(131.7f, 97.3f, 71.9f) * s.layerSeed;
+
+    // The per-triangle blade cap (_MaxPerTri): 96 for a main layer (layerSeed 0, no bald boost: its old fixed cap, so it
+    // scatters bit for bit as before), 192 for an under-layer (the thatch reaches ~120 on 0.5 m^2 triangles in bald spots).
+    public const float MainMaxPerTriangle = 96f, LayerMaxPerTriangle = 192f;
+    public static float MaxPerTriangle(GrassSettings s, float boost) =>
+        s.layerSeed > 0 || boost > 0f ? LayerMaxPerTriangle : MainMaxPerTriangle;
+
+    // The layer uniforms CSMeasure / CSScatter read. Set on every scatter by every system: the compute shader asset is
+    // shared, so a value one system leaves behind must never reach the other's dispatch.
+    void BindLayer()
+    {
+        var src = coverageSource;
+        float boost = src != null && src != _settings ? Mathf.Max(0f, _settings.baldDensityBoost) : 0f;
+        Vector3 off = ClumpOffset(_settings);
+        _cs.SetVector(kGrassLayerParams, new Vector4(off.x, off.y, off.z, boost));
+        _cs.SetFloat(kMaxPerTri, MaxPerTriangle(_settings, boost));
+        Texture2D mainMap = NeutralTypeMap;
+        if (boost > 0f)
+        {
+            var b = _mainTypeParams2;
+            int mapTypes = src.FillTypeParams(_mainTypeParams, b);
+            mainMap = TypeMapOrNeutral(src);
+            Vector3 mo = ClumpOffset(src);
+            _cs.SetVector(kMainClumpParams, ClumpParams(src));
+            _cs.SetVector(kMainClumpParams2, ClumpParams2(src));
+            _cs.SetVector(kMainTypeMapParams, TypeMapParams(src, mainMap, mapTypes));
+            _cs.SetVector(kMainTypeCell, new Vector4(b[0].y, b[1].y, b[2].y, b[3].y));
+            _cs.SetVector(kMainTypeDensity, new Vector4(b[0].z, b[1].z, b[2].z, b[3].z));
+            _cs.SetVector(kMainOffset, new Vector4(mo.x, mo.y, mo.z, 0f));
+        }
+        // The kernels always need a texture bound, boost or not.
+        _cs.SetTexture(_kMeasure, kMainTypeMap, mainMap);
+        _cs.SetTexture(_kScatter, kMainTypeMap, mainMap);
+    }
+
+    // The scatter's clump / type-map uniforms (_GrassClumpParams, _GrassClumpParams2, _GrassTypeMapParams), one source for
+    // CSScatter and the ground globals below.
+    public static Vector4 ClumpParams(GrassSettings s) =>
+        new Vector4(Mathf.Max(0.05f, s.clumpCellSize), s.clumpFacingStrength, s.clumpPull, s.clumpHeightVariation);
+    public static Vector4 ClumpParams2(GrassSettings s) =>
+        new Vector4(s.clumpWarp, s.clumpEdgeHeight, s.clumpAwayStrength, s.clumpEdgeBand);
+    public static Texture2D TypeMapOrNeutral(GrassSettings s) => s.typeMap != null ? s.typeMap : NeutralTypeMap;
+    public static Vector4 TypeMapParams(GrassSettings s, Texture2D typeMap, int mapTypes) =>
+        new Vector4(1f / Mathf.Max(0.01f, s.typeMapTile), typeMap.width, typeMap.height, mapTypes);
+
+    static readonly int
+        kGroundClumpParams = Shader.PropertyToID("_GrassGroundClumpParams"),
+        kGroundClumpParams2 = Shader.PropertyToID("_GrassGroundClumpParams2"),
+        kGroundTypeParams2 = Shader.PropertyToID("_GrassGroundTypeParams2"),
+        kGroundTypeMapParams = Shader.PropertyToID("_GrassGroundTypeMapParams"),
+        kGroundTypeMap = Shader.PropertyToID("_GrassGroundTypeMap");
+
+    // Grass ground pass Task 1: publish this system's clump field and type map as globals for a ground shader that
+    // follows the grass (GrassLabGround.shader's GrassGroundCoverage): the same vectors CSScatter gets, under
+    // _GrassGround* names so a second system (the thatch layer) never overwrites them by scattering. Call it for the
+    // one system the ground should follow, whenever its settings change (GrassLab: with every scatter).
+    public void PublishGroundGlobals()
+    {
+        int mapTypes = _settings.FillTypeParams(_typeParams, _typeParams2);
+        Texture2D typeMap = TypeMapOrNeutral(_settings);
+        Shader.SetGlobalVector(kGroundClumpParams, ClumpParams(_settings));
+        Shader.SetGlobalVector(kGroundClumpParams2, ClumpParams2(_settings));
+        Shader.SetGlobalVectorArray(kGroundTypeParams2, _typeParams2);
+        Shader.SetGlobalVector(kGroundTypeMapParams, TypeMapParams(_settings, typeMap, mapTypes));
+        Shader.SetGlobalTexture(kGroundTypeMap, typeMap);
     }
 
     // Cull and draw every slot in `slots` that is visible and inside the
@@ -515,6 +597,12 @@ public sealed class GrassSystem : System.IDisposable
         var grassShadow = new Vector4(_settings.shadowDistance, Mathf.Max(1e-3f, _settings.shadowFadeBand),
             shadows ? _settings.shadowFakeStrength : 0f, _settings.shadowDepthOffset);
 
+        // Layers (Task 2), per draw so two systems sharing Grass.mat never see each other's: _GrassLayer x wind scale (bob,
+        // flutter, push), y spec scale; _GrassLayerTint linear rgb x the blade colours (= the sRGB colour x the sRGB tint).
+        var layer4 = new Vector4(Mathf.Max(0f, _settings.layerWindScale), Mathf.Max(0f, _settings.layerSpecScale), 0f, 0f);
+        Color lt = _settings.layerTint.linear;
+        var layerTint = new Vector4(lt.r, lt.g, lt.b, 1f);
+
         // Shadow casters: the low LOD's strip, never morphing (_GrassLod.z 0), ShadowsOnly, bounded by the cast reach
         // so cascades that cannot hold a caster skip it.
         var srp = new RenderParams(_material)
@@ -541,6 +629,8 @@ public sealed class GrassSystem : System.IDisposable
             m.SetVector(kPixelFloor, pixelFloor);
             m.SetVector(kPlanetCenter, planetCenter);
             m.SetVector(kGrassShadow, grassShadow);
+            m.SetVector(kGrassLayer, layer4);
+            m.SetVector(kGrassLayerTint, layerTint);
             if (shadowBin) { srp.matProps = m; Graphics.RenderPrimitivesIndexedIndirect(srp, MeshTopology.Triangles, _indices, _args, 1, l); }
             else { rp.matProps = m; Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _indices, _args, 1, l); }
         }
@@ -638,6 +728,11 @@ public sealed class GrassSystem : System.IDisposable
         if (n > 0) _blades.GetData(bladeWords, 0, slot.bladeBase * (BladeStride / 4), bladeWords.Length);
         return n;
     }
+
+    // Test hooks (GrassLayerTests): this instance's own GPU buffers.
+    public GraphicsBuffer BladesForTest => _blades;
+    public GraphicsBuffer ArgsForTest => _args;
+    public GraphicsBuffer VisibleBladesForTest => _visibleBlades;
 
     public void Dispose()
     {

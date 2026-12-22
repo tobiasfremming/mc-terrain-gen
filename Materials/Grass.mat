@@ -40,8 +40,8 @@ Material:
     - _Wrap: 0.45
     - _AmbientFloor: 0.12
     - _Translucency: 0.6
-    - _Specular: 1
-    - _SpecNormalUp: 0.4
+    - _Specular: 1.3
+    - _SpecNormalUp: 0.45
     - _RootDarken: 0.55
     - _FarFlatten: 0.8
     - _TipYellow: 0.35

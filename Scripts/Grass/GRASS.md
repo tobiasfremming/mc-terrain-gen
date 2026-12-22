@@ -37,8 +37,9 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
    throw their shadows into view. The CPU slot test does the same with a swept AABB (`ShadowSlotVisible`); slots carry
    main/shadow flags in `_VisibleSlots.z`. That bin is one extra `ShadowsOnly` draw (3 segments, no morph, short blades as
    twins like bin 1); the two LOD draws cast nothing.
-5. **Vertex shader** (`Grass.shader`, `GrassBlade.hlsl`): cubic Bezier from the record (lean, bend arch, side curve), tip pushed
-   by the WindField's grass spring (absolute-speed lean + trample, `WindGrassPush`) + fine noise, plus a 2.2 Hz whip bob and a 4.5 Hz flutter (WIND.md); rounded normal, glancing-angle
+5. **Vertex shader** (`Grass.shader`, `GrassBlade.hlsl`): rows are biased toward the tip (`t = 1 - (1 - row/segs)^vertexTipBias`, 1.6;
+   both LODs, so the 7 -> 3 morph targets the low blade's edges at the same mapping; vertex counts unchanged). Cubic Bezier from the record (lean, bend arch, side curve), tip pushed
+   by the WindField's grass spring (absolute-speed lean + trample, `WindGrassPush`) + fine noise, plus a 2.2 Hz whip bob and a 4.5 Hz flutter (WIND.md; clock `_WindSwayTime`, wrapped at 256 s with frequencies snapped to 1/256 Hz); rounded normal, glancing-angle
    widen, pixel floor, the 7 -> 3 segment morph over `morphRange` and the fade-out height shrink before `fadeEnd`.
 6. **Shading** (Forward pass): base -> tip colour (yellowing, `_TipYellow`), world colour map (`GrassColor.png`, `_ColorTile`),
    vein and gloss strips across the width, translucency, root AO, far flatten to the mean colour. Specular (GoT "very
@@ -51,6 +52,13 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
    away from it) + `shadowDepthOffset` along the light.
 7. **Far ground**: `GrassFarColor.hlsl` is shared by the blades' far flatten and the ground (`GrassLabGround.shader`), so
    the blades dissolve into the painted ground. TODO(sandterrain): call it from SandTerrain.shader later (7 min compile).
+   **Near ground follows the grass** (grass ground pass Task 1): `GrassGroundCoverage` (`GrassCommon.hlsl`, mirror
+   `GrassClumpCpu.GroundCoverage`) is the expected blade cover from the same clump field: the root pull's density
+   1 / det(J) (soft bald rings inside the pull band, denser cores), x the type density, x the outskirts height scale; one
+   3x3 clump lookup at the dominant type's cell. `GrassSystem.PublishGroundGlobals` publishes the scatter's vectors and type
+   map as `_GrassGround*` globals (GrassLab: with every scatter). The ground mixes dense (dark green-brown x
+   `_UnderDarken`) and bald (damp soil + litter streaks + 2-4 cm pebbles + moss) by it, all procedural on `_SoilColor`, with
+   a finite-difference micro-normal; the detail fades to plain soil by `_DetailFade`, so the far look is unchanged.
 
 ## Where the knobs live
 | What | Where |
@@ -59,13 +67,15 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 | clump size, warp, facing, pull, height, outskirts height, away tilt | `GrassSettings` Clumps |
 | grass map, tile | `GrassSettings.grassMap`, `grassMapTile` |
 | grass types, type map | `GrassSettings.types` (height/width/tilt/bend/tipYellow/clumpCellScale/density), `typeMap`, `typeMapTile` 64 |
+| vertex rows | `vertexTipBias` 1.6 (1 = even rows) |
 | LOD / thinning / fade | `highLodDistance` 14, `morphRange` 4, `shortBladeHeight` 0.3, `thinStart` 24, `fadeEnd` 70 |
 | pixel floor | `minBladePixels`, `maxPixelWiden` |
 | occlusion | `occlusionCulling`, `occlusionDepthMargin` (1 m); `flipY` on GrassHiZFeature |
-| trample | `trampleRadius` (the viewer's GrassBender radius); every character with a `GrassBender` tramples (WIND.md); push and spring in WindSettings |
+| trample | `trampleRadius` (the viewer's GrassBender radius); every character with a `GrassBender` tramples (WIND.md); push and spring in WindSettings. GrassLab: B toggles 3 rolling test benders |
 | shadows | `castShadows` (on), `shadowDistance` 25, `shadowFadeBand` 3, `shadowDepthOffset` 0.03, `shadowFakeStrength` 0.3; `receiveShadows` |
 | specular, translucency, tip yellow, colour map | `Materials/Grass.mat`: `_Specular` 1, `_SpecNormalUp` 0.4, `_Translucency`, `_RootDarken`, `_TipYellow` 0.35, `_ColorTile` 25 |
 | far ground colour | `Materials/GrassLabGround.mat`; `_FarMul` 0.85 on the ground material |
+| near ground under the grass | `GrassLabGround.mat`: `_LitterAmount` 0.6, `_PebbleDensity` 0.12, `_MossAmount` 0.35, `_UnderDarken` 0.6, `_DetailFade` 22, `_CoverageRange` (0.45, 0.9), `_DetailNormal` 1 |
 | wind | `Config/WindSettings.asset` (WIND.md) |
 | textures | `Tools~/GrassTextures/gen_grass_textures.py` (`python -I`, deterministic) |
 

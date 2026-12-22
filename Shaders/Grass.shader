@@ -45,8 +45,8 @@ Shader "MarchingCubes/Grass"
         _Wrap ("Wrap lighting", Range(0, 1)) = 0.45
         _AmbientFloor ("Ambient floor", Range(0, 1)) = 0.12
         _Translucency ("Translucency (back-lit)", Range(0, 2)) = 0.6
-        _Specular ("Specular", Range(0, 1)) = 1
-        _SpecNormalUp ("Spec normal toward the clump/terrain normal", Range(0, 1)) = 0.4
+        _Specular ("Specular (above 1 = stylised extra shine)", Range(0, 3)) = 1.3
+        _SpecNormalUp ("Spec normal toward the clump/terrain normal", Range(0, 1)) = 0.45
         _RootDarken ("Root darkening", Range(0, 1)) = 0.55
         _FarFlatten ("Flatten colour and shine with the distance fade", Range(0, 1)) = 0.8
         _TipYellow ("Tip yellow", Range(0, 1)) = 0.35
@@ -101,6 +101,11 @@ Shader "MarchingCubes/Grass"
         float4 _PlanetCenter; // w = 1 on a globe
         float4 _PixelFloor;   // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
         float4 _GrassShadow;  // x shadowDistance, y its fade band, z far fake strength (0 = no casters), w shadow-pass depth offset (m)
+        // Layers (grass ground pass Task 2, the thatch; GrassSettings.layer*), per draw so two GrassSystems sharing this
+        // material never see each other's: x wind scale (push, bob, flutter; every pass, it moves the position), y spec
+        // scale. _GrassLayerTint: linear rgb x the blade colours. The main layer sends (1, 1) and white.
+        float4 _GrassLayer;
+        float4 _GrassLayerTint;
 
         struct BladeVertex
         {
@@ -144,8 +149,8 @@ Shader "MarchingCubes/Grass"
         void GrassBladePoint(GrassBladeParams bp, float3 wind, GrassSway sw, float halfWidth,
                              float t, float side, out float3 outPos, out float3 outFaceN, out float3 outAcrossN)
         {
-            precise float bob = GrassBob(sw.time, sw.hashBob, t, sw.wind01, _WindGrassBob);
-            precise float flutter = GrassFlutter(sw.time, sw.hashFlut, sw.gust, _WindGrassBob.w, _WindGrassFlutter.x, _WindGrassFlutter.y);
+            precise float bob = GrassBob(sw.time, sw.hashBob, t, sw.wind01, _WindGrassBob) * _GrassLayer.x;
+            precise float flutter = GrassFlutter(sw.time, sw.hashFlut, sw.gust, _WindGrassBob.w, _WindGrassFlutter.x, _WindGrassFlutter.y) * _GrassLayer.x;
             precise float3 sway = bp.facingDir * bob + bp.sideDir * flutter;
 
             // precise on the values the position reads as well as posWS: some (B, faceN) also feed the normal, which
@@ -242,7 +247,9 @@ Shader "MarchingCubes/Grass"
             // and last frame's fine-noise scroll. GrassControlPoints puts the push on p3 fully and p2 half.
             precise float4 ws = prevWind ? WindSamplePrev(b.pos) : WindSample(b.pos);
             precise float windU = length(ws.xz);
-            precise float3 wind = WindGrassPush(b.pos, up, ws, prevWind);
+            // Layers (Task 2 fix round 1): _GrassLayer.x scales only the steady wind lean; the spring's deviation from it
+            // (trample, gust overshoot) stays at full strength, so every character flattens the thatch as fully as the grass.
+            precise float3 wind = WindGrassPush(b.pos, up, ws, prevWind) - (1.0 - _GrassLayer.x) * WindGrassLean(ws.xyz, up);
             float wind01 = saturate(windU * _WindGrass.z);
 
             // --- fine per-blade noise (no texture): ~1.5 m value noise scrolling at 3x the global wind, along the local
@@ -252,7 +259,7 @@ Shader "MarchingCubes/Grass"
             precise float3 windDir = windU > 1e-4 ? ws.xyz / windU : float3(0.0, 0.0, 0.0);
             precise float leanFrac = 1.0 - exp(-(windU * windU) * _WindGrass.y);
             precise float3 fine = (windDir - up * dot(windDir, up)) * (fineN * _WindFine.y * leanFrac);
-            wind += fine;
+            wind += fine * _GrassLayer.x;   // the layer's wind scale (the thatch sways less under the same WindField)
 
             float hash01 = GrassHash01(GrassBladeHash(b) ^ 0x2C1B3C6Du);
             GrassSway sw;
@@ -307,10 +314,11 @@ Shader "MarchingCubes/Grass"
             o.up = up;
             o.restFacing = facingDir;
             o.side = (half)side;
-            o.albedo = GrassBladeAlbedo(base, tipC, (half)t) * tint;
+            half3 layerTint = (half3)_GrassLayerTint.rgb;
+            o.albedo = GrassBladeAlbedo(base, tipC, (half)t) * tint * layerTint;
             o.t = (half)t;
             o.ao = (half)ao;
-            o.meanAlbedo = GrassFarMeanAlbedo(base, tipC);
+            o.meanAlbedo = GrassFarMeanAlbedo(base, tipC) * layerTint;
             o.far = (half)smoothstep(_FadeParams.x, _FadeParams.y, eyeDist);
             return o;
         }
@@ -449,7 +457,7 @@ Shader "MarchingCubes/Grass"
                 float specFar = 1.0 - GRASS_SPEC_FAR_DROP * farS;
                 // float until capped: the raw peak overflows half
                 float spec = min(ggx * fresnel * saturate(dot(nSpec, (float3)Ld)) * specFar, GRASS_SPEC_CAP)
-                           * (float)_Specular * (float)L.shadowAttenuation;
+                           * (float)_Specular * _GrassLayer.y * (float)L.shadowAttenuation;
                 half3 specRGB = (half3)((float3)L.color * spec);
 
                 half3 ambient = SampleSH(n) * occ;

@@ -276,6 +276,11 @@ void CSInteract(uint3 id : SV_DispatchThreadID)
         d += vel * h;
     }
     float dl = length(d);
-    if (dl > _Spring.z) d *= _Spring.z / dl;
+    if (dl > _Spring.z)
+    {
+        float2 dn = d / dl;
+        d = dn * _Spring.z;
+        vel -= dn * max(dot(vel, dn), 0.0);   // at the cap: drop the outward velocity, keep the tangential
+    }
     _InteractOut[id.xy] = float4(d, vel);
 }

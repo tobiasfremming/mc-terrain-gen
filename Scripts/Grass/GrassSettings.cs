@@ -55,6 +55,8 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 0.9f)] public float clumpHeightVariation = 0.25f;
     [Tooltip("Height scale of blades on the clump border (outskirts): blades shorten from 1 (half a cell of F2-F1 inside) to this on the border.")]
     [Range(0.2f, 1f)] public float clumpEdgeHeight = 0.55f;
+    [Tooltip("Width of the short outskirts rim, in F2-F1 units (the clump lookup's distance difference, about 2x the true distance to the border, so 0.5 is a rim only ~0.25 cell wide). Raise toward 1.0 for a wider short rim.")]
+    [Range(0.2f, 1.5f)] public float clumpEdgeBand = 0.5f;
     [Tooltip("How far each blade's static tilt turns from a random direction toward 'away from the clump centre' (GoT clumps splay outward). 0 = random lean directions.")]
     [Range(0f, 1f)] public float clumpAwayStrength = 0.5f;
 
@@ -145,8 +147,23 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 0.2f)] public float shadowDepthOffset = 0.03f;
     [Tooltip("Beyond shadowDistance blades cast nothing, so they would look brighter than the self-shadowed near field. This darkens their sun light toward the root, x (1 - t), by up to this much, faded in over the same band. 0 = off.")]
     [Range(0f, 1f)] public float shadowFakeStrength = 0.3f;
+
     [Tooltip("GrassLab's ground when its own groundMaterial is empty: soil near, the grass colour painted in far away (GrassLabGround.shader). TODO(sandterrain): the real terrain shader gets GrassFarColor later.")]
     public Material groundMaterial;
+
+    [Header("Layer (grass ground pass Task 2: the thatch)")]
+    [Tooltip("A second, short layer drawn under this one (GoT layers short grass under tall), from its own settings asset (Config/GrassThatchSettings.asset). GrassLab draws it (T toggles). Only read on the main layer: a layer's own underLayer is ignored.")]
+    public GrassSettings underLayer;
+    [Tooltip("Multiplied on the biome's blade colours (sRGB, as the colours are authored). White = the biome colours. The thatch: darker, drier, browner.")]
+    public Color layerTint = Color.white;
+    [Tooltip("The wind's effect on this layer's blades (lean push and trample, bob, flutter) x this. The WindField is shared, so both layers sway with the same wind; short thatch sways less.")]
+    [Range(0f, 2f)] public float layerWindScale = 1f;
+    [Tooltip("This layer's specular x this (on top of the Grass material's _Specular, which both layers share).")]
+    [Range(0f, 2f)] public float layerSpecScale = 1f;
+    [Tooltip("0 for the main layer (keep it 0: the lab ground follows the main layer's unshifted clumps). Another layer uses its own number, so its blades and clumps do not mirror the main ones: the per-triangle seed salt changes and the clump lookup shifts by this x (131.7, 97.3, 71.9) m.")]
+    [Range(0, 16)] public int layerSeed = 0;
+    [Tooltip("More of this layer where the layer it sits under is bald: density x lerp(1, 1 + this, 1 - that layer's GrassGroundCoverage) (GrassSystem.coverageSource). 0 = off; the main layer leaves it 0.")]
+    [Range(0f, 2f)] public float baldDensityBoost = 0f;
 
     // Bumped by every inspector edit (OnValidate). Height, width, facing and tilt are baked into the blades when they
     // are scattered, so owners that keep blades (GrassLab) rescatter when this changes. Not saved.

@@ -79,9 +79,10 @@ float _SlopeCosEnd;    // cos of the angle where grass is gone
 float _DensityScale;   // per-LOD-level multiplier x global scale
 float _UpBlend;        // 0 = blades follow the terrain normal, 1 = gravity up
 float _SeedSalt;
+float _MaxPerTri;      // blades one triangle may get: 96 for a main layer (as before), 192 for a bald-boosted layer (thatch, Task 2)
 float4 _GrassBladeParams;  // x blade height (m), y mean width (m), z height variation, w width variation
 float4 _GrassClumpParams;  // x cell size (m), y facing strength, z root pull, w clump height variation
-float4 _GrassClumpParams2; // x clump warp (cells), y outskirts height scale, z away-from-centre tilt strength
+float4 _GrassClumpParams2; // x clump warp (cells), y outskirts height scale, z away-from-centre tilt strength, w outskirts band (cells of F2-F1)
 float4 _GrassTiltParams;   // x lean (sin of the static tilt at tilt01 = 1), y slope bend (x sin(slope), downhill)
 float4 _GrassMapParams;    // x 1 / metres per map repeat
 Texture2D<float4> _GrassMap;   // linear, wrap repeat: R height scale, G dryness, B reserved type mask
@@ -95,17 +96,31 @@ Texture2D<float4> _GrassTypeMap;   // linear, RGBA = type 0..3 weights, read wit
 // Type weights at a grid-plane point (metres): the 4 texels around it, blended bilinearly (= GrassTypeCpu.Weights).
 float4 GrassTypeWeights(float2 q)
 {
-    float2 size = max(_GrassTypeMapParams.yz, 1.0);
-    float2 t = q * _GrassTypeMapParams.x * size - 0.5;
-    float2 fl = floor(t);
-    float2 f = t - fl;
-    // Wrap repeat in float (whole numbers, exact): a = fl mod size in 0..size-1, b the next texel.
-    float2 a = fl - size * floor(fl / size);
-    float2 b = a + 1.0;
-    b = b >= size ? 0.0 : b;
-    uint2 ia = (uint2)a, ib = (uint2)b;
-    return GrassTypeBilinear(_GrassTypeMap.Load(int3(ia.x, ia.y, 0)), _GrassTypeMap.Load(int3(ib.x, ia.y, 0)),
-                             _GrassTypeMap.Load(int3(ia.x, ib.y, 0)), _GrassTypeMap.Load(int3(ib.x, ib.y, 0)), f);
+    return GrassTypeWeightsLoad(_GrassTypeMap, _GrassTypeMapParams, q);   // GrassCommon.hlsl (shared with the lab ground)
+}
+
+// Layers (grass ground pass Task 2, the thatch): a second GrassSystem with its own settings scatters a short layer
+// under the main grass. _GrassLayerParams.xyz shifts its clump lookup (GrassSettings.layerSeed) so its clumps do not
+// mirror the main ones; w = baldDensityBoost: density x lerp(1, 1 + w, 1 - the MAIN layer's GrassGroundCoverage), so
+// the thatch thickens where the tall grass is bald. The main layer's clump field and type map come in as _GrassMain*
+// (GrassSystem.coverageSource, the same vectors its own CSScatter gets). w = 0 (every main layer): none of it runs.
+float4 _GrassLayerParams;          // xyz clump lookup offset (world m), w bald boost (0 = off)
+float4 _GrassMainClumpParams;      // the main layer's _GrassClumpParams
+float4 _GrassMainClumpParams2;     // the main layer's _GrassClumpParams2
+float4 _GrassMainTypeMapParams;    // the main layer's _GrassTypeMapParams
+float4 _GrassMainTypeCell;         // the main layer's _GrassTypeParams2[0..3].y (clump cell scale)
+float4 _GrassMainTypeDensity;      // the main layer's _GrassTypeParams2[0..3].z (density)
+float4 _GrassMainOffset;           // xyz the main layer's own clump lookup offset
+Texture2D<float4> _GrassMainTypeMap;
+#define GRASS_BALD_TRIES 4u        // CSScatter: candidate roots per blade for the bald-spot redistribution
+
+// The bald-spot density factor at p: 1 under the main grass's full cover .. 1 + boost where it is bald.
+float GrassBaldBoost(float3 p, float3 up)
+{
+    float4 w = GrassTypeWeightsLoad(_GrassMainTypeMap, _GrassMainTypeMapParams, GrassClumpPlane(p, GrassClumpAxis(up)));
+    float cov = GrassGroundCoverage(p + _GrassMainOffset.xyz, up, _GrassMainClumpParams, _GrassMainClumpParams2,
+                                    w, _GrassMainTypeDensity, _GrassMainTypeCell, (uint)_GrassMainTypeMapParams.w);
+    return 1.0 + _GrassLayerParams.w * (1.0 - cov);
 }
 
 float4 GrassTypeDensities()
@@ -115,7 +130,6 @@ float4 GrassTypeDensities()
 
 
 #define VERT_STRIDE 40u
-#define MAX_PER_TRI 96u
 #define EXPECTED_FIXED 64.0
 
 void LoadVertex(uint i, out float3 p, out float3 n, out float4 c)
@@ -204,6 +218,10 @@ bool EvaluateTriangle(uint t, out float3 p0, out float3 p1, out float3 p2,
     float typeDensity = GrassTypeDensityMul(GrassTypeWeights(GrassClumpPlane(centroidW, GrassClumpAxis(up))),
                                             GrassTypeDensities(), (uint)_GrassTypeMapParams.w);
     expected = area * density * slopeMask * _DensityScale * typeDensity;
+    // Thatch (Task 2): the triangle's count follows the mean bald boost over its corners and centroid; CSScatter then
+    // moves the blades inside the triangle toward its bald parts (GRASS_BALD_TRIES).
+    [branch] if (_GrassLayerParams.w > 0.0)
+        expected *= 0.25 * (GrassBaldBoost(centroidW, up) + GrassBaldBoost(p0, up) + GrassBaldBoost(p1, up) + GrassBaldBoost(p2, up));
 
     // Seed from the quantised world centroid, not the triangle index: a chunk
     // rebuilt for an edit elsewhere keeps the exact same blades on the
@@ -226,7 +244,7 @@ void CSMeasure(uint3 id : SV_DispatchThreadID)
     if (t >= _TriCount) return;
     float3 p0, p1, p2, n0, n1, n2, up; float4 c0, c1, c2; float expected; uint packedW, seed;
     if (!EvaluateTriangle(t, p0, p1, p2, n0, n1, n2, c0, c1, c2, up, expected, packedW, seed)) return;
-    InterlockedAdd(_SlotExpected[_SlotIndex], (uint)(min(expected, (float)MAX_PER_TRI) * EXPECTED_FIXED + 0.5));
+    InterlockedAdd(_SlotExpected[_SlotIndex], (uint)(min(expected, (float)_MaxPerTri) * EXPECTED_FIXED + 0.5));
 }
 
 [numthreads(64, 1, 1)]
@@ -239,7 +257,7 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
 
     float total = (float)_SlotExpected[_SlotIndex] / EXPECTED_FIXED;
     float scale = total > (float)_SlotCapacity ? (float)_SlotCapacity / total : 1.0;
-    expected = min(expected, (float)MAX_PER_TRI) * scale;
+    expected = min(expected, (float)_MaxPerTri) * scale;
 
     uint count = (uint)floor(expected);
     if (GrassHash01(seed) < frac(expected)) count++;
@@ -264,6 +282,22 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
         float b0 = 1.0 - su0;
         float b1 = GrassHash01(s ^ 0x68BC21EBu) * su0;
         float b2 = 1.0 - b0 - b1;
+        // Thatch (Task 2): rejection-sample the root toward the main grass's bald spots: candidate c is kept with
+        // probability boost(c) / (1 + boost max); after GRASS_BALD_TRIES the last candidate stays. The first candidate
+        // is the plain one above, so a main layer (w = 0) places exactly as before.
+        [branch] if (_GrassLayerParams.w > 0.0)
+        {
+            float boostMax = 1.0 + _GrassLayerParams.w;
+            [loop] for (uint tr = 0u; tr < GRASS_BALD_TRIES; tr++)
+            {
+                uint cs0 = tr == 0u ? s : GrassHash(s ^ (tr * 0x85EBCA6Bu));
+                float cu = sqrt(GrassHash01(cs0));
+                b0 = 1.0 - cu;
+                b1 = GrassHash01(cs0 ^ 0x68BC21EBu) * cu;
+                b2 = 1.0 - b0 - b1;
+                if (GrassHash01(cs0 ^ 0x27D4EB2Fu) * boostMax < GrassBaldBoost(b0 * p0 + b1 * p1 + b2 * p2, up)) break;
+            }
+        }
 
         float3 pos = b0 * p0 + b1 * p1 + b2 * p2;
         float3 n = normalize(b0 * n0 + b1 * n1 + b2 * n2);
@@ -277,7 +311,9 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
         float4 tp2 = _GrassTypeParams2[type];  // tip yellow, clump cell scale, density
 
         float cs = _GrassClumpParams.x * tp2.y;
-        GrassClump cl = GrassClumpAt(pos, up, cs, _GrassClumpParams2.x);
+        // The layer's own clumps: its lookup shifted by _GrassLayerParams.xyz (0 for the main layer; offset vectors and
+        // gaps do not change under a shift, so the pull and the away tilt below stay correct).
+        GrassClump cl = GrassClumpAt(pos + _GrassLayerParams.xyz, up, cs, _GrassClumpParams2.x);
 
         // Root pull toward the clump centre (border-aware, per clump: GrassClumpPull), in the grid plane, lifted back
         // onto the triangle's plane so the root stays on the ground.
@@ -297,7 +333,7 @@ void CSScatter(uint3 id : SV_DispatchThreadID)
 
         // Clump height feathered across the border band, and short outskirts (smaller blades toward the clump edge).
         float clumpH = 1.0 + _GrassClumpParams.w * (2.0 * GrassClumpHeightUnit(cl) - 1.0);
-        clumpH *= GrassClumpEdgeScale(cl, cs, _GrassClumpParams2.y);
+        clumpH *= GrassClumpEdgeScale(cl, cs, _GrassClumpParams2.y, _GrassClumpParams2.w);
         float jitterH = lerp(1.0 - _GrassBladeParams.z, 1.0 + _GrassBladeParams.z, GrassHash01(s ^ 0x3C6EF372u));
         float height = _GrassBladeParams.x * clumpH * lerp(0.6, 1.4, saturate(map.r)) * jitterH * tp.x;
         float width = _GrassBladeParams.y * tp.y * lerp(1.0 - _GrassBladeParams.w, 1.0 + _GrassBladeParams.w, GrassHash01(s ^ 0xA54FF53Au));

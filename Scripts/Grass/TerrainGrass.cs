@@ -219,6 +219,7 @@ public class TerrainGrass : MonoBehaviour
         for (int i = 0; i < settings.levelDensity.Length; i++) hash = HashCode.Combine(hash, settings.levelDensity[i]);
         // Baked into the blades at scatter time (look pass 1 Task 1): an edit rescatters.
         hash = HashCode.Combine(hash, settings.lean, settings.slopeBend, settings.clumpWarp, settings.clumpPull, settings.clumpEdgeHeight, settings.clumpAwayStrength, settings.clumpFacingStrength);
+        hash = HashCode.Combine(hash, settings.clumpEdgeBand);
         hash = HashCode.Combine(hash, settings.clumpHeightVariation, settings.clumpCellSize);
         hash = HashCode.Combine(hash, settings.TypesHash());   // grass types + type map (look pass 1 Task 2)
         if (hash != _biomeHash)

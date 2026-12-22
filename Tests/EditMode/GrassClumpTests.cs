@@ -128,6 +128,58 @@ namespace TerrainGen.Tests
             Debug.Log($"[GrassClumpTests] worst feather change over 1 mm: {worst:F4}");
         }
 
+        // Grass ground pass Task 1 (Review Focus 1): the ground's coverage (GrassGroundCoverage, mirror
+        // GrassClumpCpu.GroundCoverage) is low where CSScatter's pulled roots are actually missing. 40k uniform roots over
+        // 6 x 6 cells, pulled like CSScatter (the asset's clump settings, meadow only), binned into 10 cm cells over the
+        // inner 4 x 4 clump cells: the mean coverage of the cells with no root must be below the mean of the dense cells
+        // (count above the 75th percentile). Offline JS mirror (other RNG): ~225 empty cells at 0.66 vs ~800 dense at 0.83.
+        [Test]
+        public void Ground_CoverageMatchesScatter()
+        {
+            const float warp = 0.35f, pull = 0.3f, bin = 0.1f;
+            var clumpParams = new Vector4(kCell, 0.25f, pull, 0.25f);
+            var clumpParams2 = new Vector4(warp, 0.55f, 0.5f, 0.5f);
+            var typeW = new Vector4(1f, 0f, 0f, 0f);
+            var typeDensity = new Vector4(1f, 1.2f, 1f, 1f);
+            var typeCell = Vector4.one;
+            var up = Vector3.up;
+            var origin = new Vector2(37.3f, -12.1f);
+            float size = 6f * kCell, lo = kCell, hi = 5f * kCell;
+            int nb = Mathf.RoundToInt((hi - lo) / bin);
+            var counts = new int[nb * nb];
+            var rng = new System.Random(20261222);
+            for (int i = 0; i < 40000; i++)
+            {
+                var p = new Vector3(origin.x + (float)rng.NextDouble() * size, 0f, origin.y + (float)rng.NextDouble() * size);
+                Vector2 q = GrassClumpCpu.PulledPlane(p, up, kCell, warp, pull);
+                int bx = Mathf.FloorToInt((q.x - origin.x - lo) / bin), bz = Mathf.FloorToInt((q.y - origin.y - lo) / bin);
+                if (bx < 0 || bz < 0 || bx >= nb || bz >= nb) continue;
+                counts[bz * nb + bx]++;
+            }
+            var sorted = (int[])counts.Clone();
+            System.Array.Sort(sorted);
+            int q75 = sorted[sorted.Length * 3 / 4];
+
+            double zeroSum = 0.0, denseSum = 0.0;
+            int zeroN = 0, denseN = 0;
+            for (int bz = 0; bz < nb; bz++)
+            for (int bx = 0; bx < nb; bx++)
+            {
+                int n = counts[bz * nb + bx];
+                if (n != 0 && n <= q75) continue;
+                var c = new Vector3(origin.x + lo + (bx + 0.5f) * bin, 0f, origin.y + lo + (bz + 0.5f) * bin);
+                float cov = GrassClumpCpu.GroundCoverage(c, up, clumpParams, clumpParams2, typeW, typeDensity, typeCell, 1);
+                Assert.That(cov, Is.InRange(0f, 1f), "coverage is 0..1");
+                if (n == 0) { zeroSum += cov; zeroN++; } else { denseSum += cov; denseN++; }
+            }
+            Assert.Greater(zeroN, 20, "enough empty cells");
+            Assert.Greater(denseN, 100, "enough dense cells");
+            double zeroMean = zeroSum / zeroN, denseMean = denseSum / denseN;
+            Debug.Log($"[GrassClumpTests] ground coverage: {zeroN} empty cells mean {zeroMean:F3}, {denseN} dense cells mean {denseMean:F3}");
+            Assert.Less(zeroMean, denseMean, "empty cells read as less covered than dense ones");
+            Assert.Greater(denseMean - zeroMean, 0.1, "by a clear margin (JS mirror: 0.83 - 0.66)");
+        }
+
         static ulong Key(uint a, uint b) => a < b ? ((ulong)a << 32) | b : ((ulong)b << 32) | a;
 
         // Look pass 1 Task 1: the facing / tilt-azimuth / tilt / bend word packs and reads back (9 + 7 + 8 + 8 bits).

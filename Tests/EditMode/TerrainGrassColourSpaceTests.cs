@@ -136,6 +136,9 @@ namespace TerrainGen.Tests
                 mpb.SetVector("_WindInteractOrigin", Vector4.zero);
                 mpb.SetVector("_FadeParams", new Vector4(1e6f, 2e6f, 0f, 0f));
                 mpb.SetVector("_PlanetCenter", Vector4.zero);
+                // the main layer's per-draw layer values (GrassSystem.Render): wind x 1, spec x 1, white tint
+                mpb.SetVector("_GrassLayer", new Vector4(1f, 1f, 0f, 0f));
+                mpb.SetVector("_GrassLayerTint", Vector4.one);
 
                 var cmd = new CommandBuffer { name = "GrassColourSpaceTest" };
                 cmd.SetRenderTarget(rt);
