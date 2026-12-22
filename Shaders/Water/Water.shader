@@ -276,6 +276,7 @@ Shader "MarchingCubes/Water"
                 // same function, scatter colour and SH as WaterUnderwater.shader): the underside then blends
                 // seamlessly into the distant water. Near the critical angle (cos 0.661 = 48.6 deg) the
                 // reflection brightens a little, as real TIR does at the window's edge.
+                WaterSun(_WorldSpaceCameraPos);
                 float3 inWater = WaterInscatterColor(_ScatterColor.rgb, _Absorption.rgb, _Turbidity, nUp);
                 float edge = saturate(1.0 - abs(cosI - 0.6614) / 0.12);
                 float3 tir = inWater * (1.0 + _TirEdgeGlow * edge * edge);
@@ -352,7 +353,7 @@ Shader "MarchingCubes/Water"
                 // surface's eye depth), so clear water stays clear at the shore; no other opacity term. The
                 // scatter light is not scaled down: with the clearer presets (1 - T) is small in the shallows,
                 // so the noon sun does not wash the bed out.
-                Light sun = GetMainLight();
+                Light sun = WaterSun(i.positionWS);
                 float3 T = WaterTransmittance(WaterExtinction(_Absorption.rgb, _Turbidity), path);
                 float3 water = refracted * T + WaterInscatterColor(_ScatterColor.rgb, _Absorption.rgb, _Turbidity, nGeo) * (1.0 - T);
                 // the shallow edge reads from a distance: a tint that fades out by 1.2 m of depth

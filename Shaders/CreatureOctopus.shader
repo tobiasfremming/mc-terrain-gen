@@ -315,6 +315,7 @@ Shader "MarchingCubes/CreatureOctopus"
                 float4 shadowCoord = TransformWorldToShadowCoord(posWS);
             #endif
                 Light light = GetMainLight(shadowCoord, posWS, half4(1.0h, 1.0h, 1.0h, 1.0h));
+                light.color *= g_CreatureClouds;
                 float3 V = normalize(GetWorldSpaceViewDir(posWS));
                 float thin = web ? 1.0 : saturate(1.0 - radius / _ThinRadius);
                 if (!eye && thin > 0.0)

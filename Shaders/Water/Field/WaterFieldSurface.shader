@@ -1,5 +1,5 @@
 // The water field's surface (WaterFieldSurfaceRenderer): one quad per cell-layer of the drawn square, drawn
-// procedurally (Graphics.RenderPrimitives, no mesh, no readback). Its corners come from the corner pass
+// procedurally (Graphics.RenderPrimitivesIndirect over the listed cell-layers, _DrawCells: no mesh, no readback). Its corners come from the corner pass
 // (WaterFieldCorners.compute: mean surface of the linked wet cells around each grid vertex; dry corners sink under the
 // floor), so neighbouring quads share their corners: a smooth, continuous sheet, not tiles.
 //   shore     a dry corner sinks just under the terrain and the terrain cuts the water at the contact line; inside a
@@ -71,6 +71,7 @@ Shader "MarchingCubes/Water/FieldSurface"
 
         StructuredBuffer<uint> _Flags;          // 1 valid, 2 drain, 4 open sky
         StructuredBuffer<WFCorner> _Corners;    // WaterFieldCorners: 4 per local cell-layer
+        StructuredBuffer<uint> _DrawCells;      // WaterFieldCorners' draw list: the local cell-layers with a corner over WF_DEPTH_FOOT, ascending
         uint _N, _L, _I0, _J0, _W;
         float _Cell, _WetDepth;
         float3 _Origin;
@@ -102,13 +103,13 @@ Shader "MarchingCubes/Water/FieldSurface"
             float2 uv;     // this vertex's corner in the quad (0 / 1 per axis): the bilinear weights
         };
 
-        // Vertex vid of the procedural grid: quad q = vid / 6 (local cell-layer). The quad's diagonal is chosen per quad:
+        // Vertex vid of the procedural grid: the vid / 6-th listed quad q (local cell-layer). The quad's diagonal is chosen per quad:
         // corners (0,1,2) (2,1,3), or (0,1,3) (0,3,2) when the wet corners lie on the 0-3 diagonal, so a stream running
         // along x = z keeps a continuous edge instead of cutting off two corner triangles (same winding both ways).
         WFVertex WFBuild(uint vid)
         {
             WFVertex o = (WFVertex)0;
-            uint q = vid / 6;
+            uint q = _DrawCells[vid / 6];
             static const uint CORNER_A[6] = { 0, 1, 2, 2, 1, 3 };
             static const uint CORNER_B[6] = { 0, 1, 3, 0, 3, 2 };
             uint c = q / _L, l = q % _L;
@@ -121,7 +122,7 @@ Shader "MarchingCubes/Water/FieldSurface"
             WFCorner cs[4] = { _Corners[q * 4], _Corners[q * 4 + 1], _Corners[q * 4 + 2], _Corners[q * 4 + 3] };
             float dMax = -1e30;
             [unroll] for (int m = 0; m < 4; m++) dMax = max(dMax, cs[m].depth);
-            // a dry quad (no corner over the depth foot) is culled: WFDepthAlpha is 0 on all of it
+            // a dry quad (no corner over the depth foot) is culled: WFDepthAlpha is 0 on all of it (CSShareDry lists by the same rule)
             if ((flags & 1u) == 0 || dMax <= WF_DEPTH_FOOT) return o;
             float w03 = (cs[0].depth > 0.0 ? 1.0 : 0.0) + (cs[3].depth > 0.0 ? 1.0 : 0.0);
             float w12 = (cs[1].depth > 0.0 ? 1.0 : 0.0) + (cs[2].depth > 0.0 ? 1.0 : 0.0);
@@ -279,6 +280,7 @@ Shader "MarchingCubes/Water/FieldSurface"
                 // the underwater fog converges to), a little brighter near the critical angle (cos 0.661 = 48.6 deg)
                 float3 share = _Turbidity.w / max(_Absorption.rgb + _Turbidity.w, 1e-4);
                 float3 scatterCol = lerp(_ScatterColor.rgb, _Turbidity.rgb, share);
+                WaterSun(_WorldSpaceCameraPos);
                 float3 inWater = scatterCol * (sky > 0.5 ? WaterInscatterLight(nUp) : _CaveAmbient.xxx);
                 float edge = saturate(1.0 - abs(cosI - 0.6614) / 0.12);
                 float3 tir = inWater * (1.0 + _TirEdgeGlow * edge * edge);
@@ -361,7 +363,7 @@ Shader "MarchingCubes/Water/FieldSurface"
                 float3 refracted = SampleSceneColor(ruv) * lerp(1.0, _ThinBed, thinA);   // thin water darkens its bed like a lake
 
                 // absorption + scatter (open sky: sun + ambient; a cave: the dim ambient only, plus the lantern below)
-                Light sun = GetMainLight();
+                Light sun = WaterSun(i.positionWS);
                 float3 ext = WaterExtinction(_Absorption.rgb, _Turbidity);
                 float3 T = WaterTransmittance(ext, path);
                 float3 share = _Turbidity.w / max(_Absorption.rgb + _Turbidity.w, 1e-4);

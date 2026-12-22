@@ -193,6 +193,7 @@ Shader "MarchingCubes/Sand Terrain"
             #include "Biomes/TerrainClimate.hlsl"
             #include "Biomes/TerrainLighting.hlsl"
             #include "Water/WaterCaustics.hlsl"
+            #include "Sky/SkyShadow.hlsl"
 
             // Per-pixel biome weights (1) or per-vertex weights interpolated
             // across the triangle (0). Per-pixel gives exact boundaries on every
@@ -437,6 +438,7 @@ Shader "MarchingCubes/Sand Terrain"
                     mainLight.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
             #endif
                 mainLight.color *= MC_CaveSun(MC_CaveSkyV(i.vcol.g));   // caves: dark underground (CaveLight.hlsl)
+                mainLight.color *= SkySunShadow(i.positionWS);
                 // diffuse by surface (material stack Task 7): the sand wrap that
                 // softens the terminator, a wider wrap for snow and ice with a blue
                 // shadow-side scatter (both zero-cost identities on pure desert)

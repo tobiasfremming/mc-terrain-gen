@@ -236,6 +236,7 @@ Shader "MarchingCubes/Rock"
             #define MC_BIOME_EVALUATE_FUNCTIONS 1
             #include "../Biomes/BiomeEvaluate.hlsl"
             #include "../Water/WaterCaustics.hlsl"   // underwater caustics (water Task 12d); no-op without water
+            #include "../Sky/SkyShadow.hlsl"
             #include "../AntiAliasing.hlsl"
             #include "../CaveRockTexture.hlsl"
 
@@ -518,6 +519,7 @@ Shader "MarchingCubes/Rock"
                     mainLight.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
             #endif
                 mainLight.color *= MC_CaveSun(_CaveV);   // caves: dark underground (CaveLight.hlsl)
+                mainLight.color *= SkySunShadow(i.positionWS);
                 half ndotl = saturate(dot(n, mainLight.direction));
                 ndotl = ndotl * 0.85h + 0.15h * sqrt(ndotl);
                 half3 lighting = mainLight.color * (mainLight.shadowAttenuation * ndotl);

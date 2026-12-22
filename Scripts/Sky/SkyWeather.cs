@@ -262,8 +262,10 @@ public struct SkyDeck
 
 // The weather of the sky: what clouds stand where and how they drift (for SkyClouds), rain and snow (SkyPrecip), lightning (SkyLightning). All of it follows from
 // WindSystem's world, so the weather the wind maps show is the weather you see.
+[UnityEngine.Scripting.Preserve]     // SkySystem finds it by name
 public sealed class SkyWeather : ISkyModule
 {
+    [UnityEngine.Scripting.Preserve]
     public static ISkyModule Create(SkySettings settings)
     {
         ComputeShader compute = null; Shader drops = null;
@@ -286,7 +288,7 @@ public sealed class SkyWeather : ISkyModule
     // How wet the ground round the camera is, 0..1: about a minute to get wet, five to dry. In shaders: _SkyRain.z.
     public static float Wetness { get; private set; }
     // Air temperature, deg C.
-    public static float TemperatureAt(Vector3 world) => s_active != null ? s_active._grid.At(new Vector2(world.x, world.z) * 0.001f).temperature - 0.0065f * (world.y - s_active._seaLevel) : 15f;
+    public static float TemperatureAt(Vector3 world) => s_active != null && s_active._grid.Version > 0 ? s_active._grid.At(new Vector2(world.x, world.z) * 0.001f).temperature - 0.0065f * (world.y - s_active._seaLevel) : 15f;
     // A strike: where (world, m: the foot of the bolt, or the light in the cloud) and how strong 0..1, in the frame its light comes. Sound is 1 s later per 340 m.
     public static event Action<Vector3, float> Struck;
     // Height of the ground (m) at world x, z where there are no colliders; NaN: not known.
@@ -304,6 +306,13 @@ public sealed class SkyWeather : ISkyModule
     public Texture2D CloudMap => _cloudMaps[_shown];     // r coverage x, g density x, b storm, a top x
     public Texture2D RainMap { get; private set; }
     public SkyWeatherGrid.Point Here { get; private set; }
+    // The way to the nearest storm tower, km east and north.
+    public bool NearestStorm(out Vector2 way)
+    {
+        way = Vector2.zero; float best = float.MaxValue;
+        for (int i = 0; i < _towerCount; i++) { Vector2 v = _towers[i].at - new Vector2(_camera.x, _camera.z) * 0.001f; if (v.magnitude < best) { best = v.magnitude; way = v; } }
+        return _towerCount > 0;
+    }
     public float CpuMs { get; private set; }             // this module's Tick, averaged
 
     static readonly int kRain = Shader.PropertyToID("_SkyRain");
@@ -319,11 +328,12 @@ public sealed class SkyWeather : ISkyModule
     readonly Vector2[] _windWanted = new Vector2[3];
     readonly SkyLightning.Tower[] _towers = new SkyLightning.Tower[9];
     readonly System.Diagnostics.Stopwatch _watch = new System.Diagnostics.Stopwatch();
-    bool _first = true, _on;
+    bool _first = true, _on, _hadModel;
+    int _towerCount;
     readonly Texture2D[] _cloudMaps = new Texture2D[2];
     int _shown;
     Vector3 _camera;
-    float _windIn, _speed, _seaLevel, _stormNear;
+    float _windIn, _speed, _seaLevel, _stormNear, _dim;
 
     public SkyWeather(ComputeShader compute, Shader drops)
     {
@@ -349,8 +359,10 @@ public sealed class SkyWeather : ISkyModule
         Clouds.Release();
         Shader.SetGlobalVector(kRain, Vector4.zero);
         _precip.Off();
-        _flash = Vector3.zero;
-        _on = false; _first = true;
+        _flash = Vector3.zero; _dim = 0f;
+        if (SkySystem.Active != null) SkySystem.Active.Overcast = 0f;
+        _on = false; _first = true; _hadModel = false; _towerCount = 0;
+        if (s_active == this) Wetness = 0f;
     }
 
     // ---- frame --------------------------------------------------------------------------------------------------------
@@ -364,11 +376,13 @@ public sealed class SkyWeather : ISkyModule
         _on = true;
         _seaLevel = f.seaLevel;
         // only the world's own clock and long ways count: a lab that turns the sun fast must not start the weather afresh in every frame
-        bool now = f.jumped = _first || Mathf.Abs(f.worldDt) > kClockJump || (f.camera - _camera).sqrMagnitude > kCameraJump * kCameraJump;
+        var input = Read(f);
+        bool found = input.model != null && !_hadModel;     // the wind's first answer comes some frames after the start: its weather at once, not eased in
+        _hadModel = input.model != null;
+        bool now = f.jumped = _first || found || Mathf.Abs(f.worldDt) > kClockJump || (f.camera - _camera).sqrMagnitude > kCameraJump * kCameraJump;
         _camera = f.camera;
         var here = new Vector2(f.camera.x, f.camera.z) * 0.001f;
         Clouds.Find();
-        var input = Read(f);
         // without a wind and without a word in the settings the clouds' own layers stay
         bool drive = input.model != null || s.cloudiness >= 0f || s.storminess > 0f || Mathf.Max(Mathf.Max(s.overrideCoverage, s.overrideStorm), Mathf.Max(s.overrideRain, s.overrideSnow)) >= 0f;
 
@@ -385,8 +399,11 @@ public sealed class SkyWeather : ISkyModule
             _decks[k].Follow(SkyDeck.Choose(k, Here, _stormNear, _speed), f.dt, s.changeSeconds, now);
         }
         Clouds.Send(this, drive, f.latitude);
+        float cover = drive && Clouds.On ? s.overcastDims * SkyCelestial.Smooth(0.60f, 0.95f, Here.saturation) : 0f;
+        _dim = now ? cover : Mathf.Lerp(_dim, cover, 1f - Mathf.Exp(-f.dt / 4f));
+        if (SkySystem.Active != null) SkySystem.Active.Overcast = _dim;
 
-        int towers = FindTowers(f, here);
+        int towers = _towerCount = FindTowers(f, here);
         var cam = Camera.main;
         float pixel = cam != null ? 1.04f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight) : 0.0006f;
         if (_lightning.Tick(f, s, _towers, towers, pixel))
@@ -445,7 +462,7 @@ public sealed class SkyWeather : ISkyModule
             if (_decks[k].kind > 0) { Vector2 h = SkyClouds.DefaultHeights(_decks[k].kind, f.latitude); km = h.x + 0.4f * Mathf.Min(h.y, 4f); }
             if (w != null && w.Sample(f.camera, km * 1000f, out WindSample a)) v = new Vector2(a.velocity.x, a.velocity.z);
             if (k == 0) _speed = v.magnitude;
-            _windWanted[k] = Aloft(v, km, f.latitude, s) * 0.001f;
+            _windWanted[k] = Aloft(v, km, f.latitude, s) * (0.001f * s.driftGain);
         }
     }
     // The wind system's own top is about 1 km up; above that the wind grows and turns.

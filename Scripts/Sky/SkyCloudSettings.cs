@@ -48,8 +48,8 @@ public class SkyCloudSettings
 
     [Header("Clouds come and go")]
     [Range(0f, 1f)] public float lifeAmount = 0.42f;
-    [Tooltip("Seconds of the world's clock from one cloud to the next.")]
-    [Min(3f)] public float lifePeriod = 48f;
+    [Tooltip("Seconds of the world's clock in which a cloud grows, dissolves and comes again. The original's time-lapse used 48: there a lone cloud blinks.")]
+    [Min(3f)] public float lifePeriod = 360f;
     [Min(8f)] public float lifeScaleKm = 48f;
     [Range(0f, 1f)] public float lifeGrowth = 0.72f;
     [Range(0f, 1f)] public float lifeErosion = 0.7f;

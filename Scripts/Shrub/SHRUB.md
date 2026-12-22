@@ -40,22 +40,37 @@ seeds):
   the ground found by a lookup + tipClearance (`ShrubBuild.Build(species, seed, groundAt)`, groundAt = the ground in the
   variant's OBJECT space, `ShrubGround.ObjectGround(worldHeight, pos, rot, scale)`; null = flat y = 0; bisection on the
   true ground along the segment). With tipClearance 0 the old buried cut (`tipBuryDepth`) applies. Wind: after each
-  segment's compose, CSStep turns it up about its moved pivot (vertical plane, smallest angle, bisection + secant:
-  continuous) if its end would be under the floor = ground + `0.5 x tipClearance`; segments whose REST end is under the
-  floor are left alone; kinematic only (springs untouched); children compose on the lifted frame and Prev is the lifted
-  one (motion vectors). The ground there is a per-instance **4 x 4 cubic (Lagrange) grid** over the variant's footprint
-  + 0.5 m (`ShrubGround.Grid`, 5 float4: rect + 4 rows, object space). Both computes: `ShrubWind.compute` (uniforms
-  `_ShrubGround[5]`, `_ShrubGroundLift`; ruling exception to the frozen baseline) and `ShrubSystem.compute`
-  (`_InstanceGround`, 5 float4 per instance, a 5-entry stub when off; `_ShrubGroundLift`); every renderer / system sets
-  the lift every step (0 = skipped: the hazel, motion identical). CPU mirror `ShrubWindModel.GroundLift` + `Step(...,
-  ground, groundLift)`. Because the build depends on the ground, a variant is right only on the ground it was built
-  for: GrassLab builds one bramble variant per spot (ShrubSystem `AddVariant(seed, groundObj)`, `AddInstance(..., worldGround)`;
-  ShrubRenderer `groundHeight`, read once at Build with its transform).
-  Harness (seed 5; `TIPREST`, `TIPGROUND`, `TIPPOP`, `LABGROUND`): curved test ground (slope 0.18 + 10 cm bumps) rest tip
-  gaps 3.01-3.11 cm, grid error 0.86 cm; clamped lowest segment end above the true ground 1.48 / 1.34 / 1.34 cm at 9 / 20 / 30
-  m/s (without the clamp -4.8 / -14.9 / -15.1 cm); largest tip move per step shrinks x3.0-3.2 per 4x finer step (no pops).
-  Lab ground (managed Perlin stand-in for GroundHeight, 300 spots): plane-fit error 3.45 cm, 4 x 4 cubic grid 0.10 cm;
-  least planar spot rest gap 3.00-3.01 cm, clamped lowest end 1.49 cm at 20 / 30 m/s.
+  segment's compose, CSStep turns it up about its moved pivot (vertical plane through its moved end, smallest angle,
+  bisection + secant: continuous) if its drawn centreline would dip under its floor. Samples: the arc's middle
+  (nlerp(q0, q1, 0.5): the arc sags ~L x angle / 4 below its chord), the end, and a look-ahead L / 2 past the end along
+  the end frame (the heading the next segment starts in; without it a parent ends on the floor heading into it and its
+  child can only clear it by hooking straight up). Floor per sample = ground + `0.5 x tipClearance`, or the sample's
+  REST height above the ground - 2 mm where lower (degrades smoothly, the rest pose never clamps; the three lifts are
+  computed once per reset per segment and kept in the spring state's spare rot.w / vel.w / extra.z, extra.w = 1);
+  kinematic only (springs untouched); children compose on the lifted frame and Prev is the lifted one (motion vectors).
+  The turn is capped at 1 rad (`SHRUB_GROUND_MAX_TURN`): a segment that cannot clear its floor within it takes the
+  capped turn, so the pose saturates continuously instead of snapping back. A cut that would leave a tip stub under
+  3 cm stretches the previous segment to the cut point instead (a short segment's clamp turn per height change ~ 1 /
+  length: a 5 mm stub turned 0.5 rad per frame). The ground there is a per-instance **4 x 4 cubic (Lagrange) grid** over the variant's
+  footprint + 0.5 m (`ShrubGround.Grid`, 5 float4: rect + 4 rows, object space). Both computes: `ShrubWind.compute`
+  (uniforms `_ShrubGround[5]`, `_ShrubGroundLift`; ruling exception to the frozen baseline) and `ShrubSystem.compute`
+  (`_InstanceGround`, 5 float4 per instance, a 5-entry stub when off, loaded once per group; `_ShrubGroundLift`); every
+  renderer / system sets the lift every step (0 = skipped: the hazel, motion identical). CPU mirror
+  `ShrubWindModel.GroundLift` + `Step(..., ground, groundLift)`. A clearance species' tube reach uses 0.45 x len for the arc
+  (~1.8 rad: the 1 rad cap on top of the spring; hazel 0.2 ~ 0.75 rad); measured bends <= 0.83 rad. Because the build depends on
+  the ground, a variant is right only on the ground it was built for: GrassLab builds one bramble variant per spot
+  (ShrubSystem `AddVariant(seed, groundObj)`, `AddInstance(..., worldGround)`; ShrubRenderer `groundHeight`, read once at
+  Build with its transform).
+  Limits: the grid is 4 x 4 over ~3.5 m, so ground bumps narrower than ~1.3 m are smoothed away and a cubic can
+  overshoot at ledges / steps (real terrain: check, or go to a finer grid); tipClearance, the lift and the grid are in
+  the variant's OBJECT units, so an instance scale != 1 scales the clearance with it.
+  Harness (seed 5; `TIPREST`, `TIPGROUND`, `SEGPOP`, `TIPPOP`, `LABGROUND`, `LABPOP`, TUBEBOX): curved test ground
+  (slope 0.18 + 10 cm bumps) rest tip gaps 3.01-3.11 cm, grid error 0.86 cm; clamped, the lowest drawn-centreline point
+  (t .25/.5/.75/1) stays 0.34 cm above the true ground at 9 / 20 / 30 m/s, the bark surface 0.39 cm, tips >= 1.59 cm
+  (without the clamp -4.8 / -14.9 / -15.1 cm). Pops (every segment): largest per-step frame turn 0.109 rad at 60 Hz =
+  the unclamped value, shrinking x3.7-3.9 per 4x finer step. Lab ground (managed Perlin stand-in, 300 spots): plane-fit
+  error 3.45 cm, 4 x 4 cubic grid 0.10 cm; least planar spot rest gap 3.00-3.01 cm, clamped lowest 1.50 cm (surface
+  1.00 cm), per-step turn 0.12-0.14 rad (unclamped 0.11).
 - **Prickles** (`thornsPerMetre` 40, `thornLength`, `thornBaseRadius`, `thornMinAxisRadius`, `thornMaxLevel` 1): 3-sided
   cones baked into the LOD0 bark after each axis (`EmitThorns`, RNG keyed by plant seed + segment), UV1 = (segment, t, level; tip vertex level 3 = the young
   tint), UV0.z = 0 (non-ring, like the tip cap). Not in LOD1/2, not in the tube bark (`_SHRUB_TUBE` has no prickles).
@@ -68,6 +83,44 @@ seeds):
   (ground-aware tips above), so the plane's residual (up to ~3.5 cm on the lab's hills at 1.5 m) no longer reaches the tips.
 - Budget (harness, 11 seeds): bark LOD0 4.8k-9.2k vertices (460-830 prickles = 1.8k-3.3k of them), leaves 250-570
   (67-154 compound leaves); the hazel is 10k-24k bark vertices and ~1340 leaves.
+- **Berries and flowers** (bramble plan 2026-12-22 Task 3; the user: "give them a nice texture and normal map and such so
+  that it looks like the actual berries"). Build (`ShrubBuild.PlaceParts`, after the tubes; all knobs off by default:
+  `berryClusterChance` 0): a cluster at a side-shoot end (level 1 axis tip) with `berryClusterChance` 0.9 (the shoot's
+  own RNG), `berriesPerCluster` (4, 9): a terminal item on the tip, the rest on stalks (`berryStalkLength` 8-20 mm) along
+  the last `clusterLength` 0.1 m, golden-angle around the shoot, 35-65 deg off it; berries hang lower the riper they are.
+  Ripeness per berry from a hash (`ripenessMix` green / red / black 0.2 / 0.35 / 0.45); `flowerClusterChance` 0.25 of the
+  clusters flower (`flowerShare` 0.65 open flowers, the rest small green berries); `berryRadius` 5.5-8 mm across (a berry
+  is 1.2 x longer along its stalk axis), `flowerRadius` 11-15 mm; caps `maxBerries` 240 / `maxFlowers` 40; nothing within
+  `partGroundClearance` 4 cm of the (looked-up) ground. Record `ShrubPart` 32 B (ShrubData.cs = ShrubCommon.hlsl): the
+  ShrubLeaf words the cull reads (volume + rank, segment + t, f16 reach | f16 stalk length) + the stalk base's rest offset
+  from the segment line onto the shoot's BARK centreline (f16 x3; ShrubTubeCpu.RingAt at build), the stalk direction
+  (oct), kind / ripeness / radius, roll / hash. The base moves by the segment's frame at t like the bark ring there, so it
+  stays inside the drawn shoot (PARTTEST seed 5, 30 m/s gusts: >= 1.37 mm inside the bark); the body rides the stalk.
+  CPU mirror `ShrubWindModel.PartBase / PartCalyx / BerryCentre`. Harness 11 seeds: 15-76 berries + 0-22 flowers on 3-14
+  shoots per bramble.
+  Drawing (`Shrub.shader` keyword `_SHRUB_PART`, see its header): berry = a card through its centre turned to the eye,
+  ray-cast per pixel against the ellipsoid, own SV_Depth in all four camera passes, outline cut in over the drupelet seams
+  (mask B), normal from the object-space map (`normalize(tex * 2 - 1)` in the berry frame, never UnpackNormal),
+  `albedo = lerp(alb x ripeTint / 0.70, sepal, mask.a)`, smoothness = mask R x the ripeness gloss (0.45 / 0.75 / 1.0),
+  AO mask G, a little light through unripe drupelets; MotionVectors move a pixel with its berry's centre. Shadow: the
+  card turns to the light and casts the ellipsoid's outline (no depth). Flower = an octagon cup facing along its stalk,
+  five obovate petals cut per pixel, faint veins, a green centre with a ring of anthers, translucent, white to faint pink
+  (`petalBlush` on ~35 %). Stalks = ribbons turned to the view. Colours on `ShrubSpecies` (berryGreen / Red / Black,
+  sepalGreen, berryGloss, petalColour / Blush, flowerCentre, stalkColour) via `ShrubLook.SetParts`.
+  Culling: no compute edit. ShrubRenderer runs CSLeafClear + CSLeafCull a second time on the part buffer (own 17 counter
+  words + same-size args, own lists); ShrubSystem runs CSShrubClear (scratch dispatch buffer, `_MeshWords` 0) + CSLeafCull
+  (DispatchIndirect, the same listed instances; the leaf dispatch x covers max(leaves, parts)) + CSFinalize with the
+  **part variant table** (`ShrubSystemCpu.Pack`: `partVariants` = the variants with firstLeaf / leafCount = the parts')
+  after everything else. So parts are thinned by their nearest volume's keep fraction (a kept part grows by sqrt of the
+  leaves' grow), frustum / Hi-Z tested per camera, shadow lists swept along the sun without Hi-Z, F2 freeze respected,
+  and they follow keys 2 / 3. Materials `ShrubPart.mat` / `ShrubPartInstanced.mat` (GrassLab `shrubPartMaterial`,
+  `shrubPartInstancedMaterial`, filled in the Editor; `ShrubRenderer.partMaterial`, `ShrubSystem.partMaterial`); none set
+  or no parts (the hazel): no buffers, no dispatch, no draw. Stats: `ShrubRenderer.ReadPartCounts`,
+  `ShrubSystemStats.parts*`, HUD lines. Cost model: 13 vertices a card, berries + flowers 0.04-0.13 x the near leaves'
+  vertices (seed 5: 975 vs 9,648); the berry pixel shader writes depth (no early Z on those pixels).
+- **Bramble bark set**: `ShrubSpecies.barkAlbedo / barkNormal / barkMask` (Textures/Shrub/Bark_Bramble_*) and
+  `barkDesaturate` 0 go on both paths' property blocks over the bark material's (`ShrubLook.SetBark`; mesh bark and
+  tubes); bramble `barkTileMetres` 0.10, `barkTint` white, `youngBarkTint` (0.85, 1, 0.75). The hazel sets none of them.
 - GrassLab: `brambleSpecies`, `brambleSpots` (3), `brambleGroundRadius`; ShrubRenderers (in the shared list, so J K 1-6 H
   apply) and a second ShrubSystem (`_brambleSystem`, F3 / H / K / ticks via `ForSystems`).
 - Harness: `python run_shrub.py --species ../../../Config/Shrub/BrambleShrub.asset --dump --plot-seeds 1,2,3,4,5,6,7,8`

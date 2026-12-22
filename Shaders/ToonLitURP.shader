@@ -26,6 +26,7 @@ Shader "Custom/ToonLitURP"
         HLSLINCLUDE
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+        #include "Sky/SkyShadow.hlsl"
 
         // Per-material data (SRP Batcher friendly)
         CBUFFER_START(UnityPerMaterial)
@@ -131,6 +132,8 @@ Shader "Custom/ToonLitURP"
                 // Main light (directional)
                 float4 shadowCoord = TransformWorldToShadowCoord(i.posWS);
                 Light mainLight = GetMainLight(shadowCoord);
+                float clouds = SkySunShadow(i.posWS);
+                mainLight.shadowAttenuation *= clouds;   // and not the colour: this look has no ambient, its shade is _ShadowDarkening
 
                 float3 L = normalize(mainLight.direction);
                 float nDotL = saturate(dot(N, L));
@@ -161,7 +164,7 @@ Shader "Custom/ToonLitURP"
                 // Toon specular from main light
                 float spec = ToonSpecular(N, L, V, _SpecSize, _SpecIntensity);
 
-                float3 color = albedo * lit + spec * mainLight.color.rgb;
+                float3 color = albedo * lit + spec * clouds * mainLight.color.rgb;
                 return float4(color, 1.0);
             }
             ENDHLSL

@@ -193,6 +193,7 @@ Shader "MarchingCubes/WaterStream"
                 if (LinearEyeDepth(SampleSceneDepth(ruv), _ZBufferParams) < i.eyeDepth) ruv = suv;
                 float3 refracted = SampleSceneColor(ruv);
                 float3 T = WaterTransmittance(WaterExtinction(_Absorption.rgb, _Turbidity), thick);
+                WaterSun(i.positionWS);
                 float3 water = refracted * T + WaterInscatterColor(_ScatterColor.rgb, _Absorption.rgb, _Turbidity, nGeo) * (1.0 - T) * (1.0 - _CaveDark);
                 float3 plSpec = 0.0, plIn = 0.0;
                 WaterPointLights(i.positionWS, N, nGeo, V, suv, max(_Roughness, 0.05), plSpec, plIn);

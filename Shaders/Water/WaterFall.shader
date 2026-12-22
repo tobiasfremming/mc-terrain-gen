@@ -131,7 +131,7 @@ Shader "MarchingCubes/WaterFall"
                 float3 V = normalize(_WorldSpaceCameraPos - i.positionWS);
                 if (dot(n, V) < 0.0) n = -n;
                 float2 suv = GetNormalizedScreenSpaceUV(i.positionCS);
-                Light ml = GetMainLight();
+                Light ml = WaterSun(i.positionWS);
                 float3 sky = (1.0 - _CaveDark);
                 float3 diffuse = ml.color * (0.35 + 0.65 * saturate(dot(n, ml.direction))) * sky;
                 float3 ambient = SampleSH(n) * sky;

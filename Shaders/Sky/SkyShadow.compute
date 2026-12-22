@@ -1,0 +1,45 @@
+// The clouds' shadow map (Scripts/Sky/SkyShadow.cs; read through SkyShadow.hlsl): the light that comes through the clouds to a level plane at the
+// camera's height. Level and not across the light: the volume behind it is as fine along the light's way over the ground as beside it, at any sun.
+#pragma kernel CSMean
+#pragma kernel CSMap
+
+#include "SkyCloudDensity.hlsl"
+
+float4 _SsCentre;           // xz middle of the map, km from the camera; y altitude of the plane, km; w strength of the shadow
+float4 _SsSize;             // x texel, y half the map's width, km
+RWTexture2D<unorm float> _SsMapOut;
+RWTexture2D<float> _SsMeanOut;
+Texture2D<float> _SsMean;
+
+float SsLight(float3 rel) { return lerp(1.0, SkyCloudSunT(rel + float3(_SkyWorld.x, 0.0, _SkyWorld.y)), _SsCentre.w); }
+
+// Mean over the ground the map covers.
+groupshared float g_light[64];
+[numthreads(8, 8, 1)]
+void CSMean(uint3 id : SV_GroupThreadID, uint i : SV_GroupIndex)
+{
+    float2 at = (id.xy + 0.5) / 4.0 - 1.0;
+    g_light[i] = SsLight(float3(at.x * _SsSize.y, _SsCentre.y, at.y * _SsSize.y));
+    GroupMemoryBarrierWithGroupSync();
+    if (i == 0)
+    {
+        float sum = 0.0;
+        [loop] for (int k = 0; k < 64; k++) sum += g_light[k];
+        _SsMeanOut[uint2(0, 0)] = sum / 64.0;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void CSMap(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    _SsMapOut.GetDimensions(w, h);
+    float2 q = (id.xy + 0.5) / float2(w, h) * 2.0 - 1.0;
+    float edge = smoothstep(0.80, 0.98, length(q)), light = _SsMean[uint2(0, 0)];
+    [branch] if (edge < 1.0)
+    {
+        float2 at = _SsCentre.xz + (id.xy + 0.5 - 0.5 * float2(w, h)) * _SsSize.x;
+        light = lerp(SsLight(float3(at.x, _SsCentre.y, at.y)), light, edge);
+    }
+    _SsMapOut[id.xy] = light;
+}

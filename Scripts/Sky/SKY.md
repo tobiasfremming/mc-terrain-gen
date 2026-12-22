@@ -13,7 +13,7 @@ The V10 sky: the user's Shadertoy sky (`docs/SkyWeather/Reference/ShadertoyV9_9`
 - **A new part needs no edit in SkySystem.** A class with one of the names above that implements `ISkyModule` is found by name and made: by its
   `public static ISkyModule Create(SkySettings)`, else by its constructor. Constructor arguments can be `SkySettings`, `SkySystem`, an earlier part, and
   shaders, chosen from `SkySettings.shaders` by the parameter's name (`SkyClouds(ComputeShader map)` gets `SkyCloudMap.compute`). A part that cannot be
-  made gives one warning and the sky goes on. In a build with code stripping, such a class needs `[Preserve]` or a `link.xml`.
+  made gives one warning and the sky goes on. Such a class and its constructor (or `Create`) need `[Preserve]`, or a build strips them.
 
 ## Clear sky
 - `SkyAtmosphere`: transmittance and multiple scattering (made when the air changes), sky view (when the sun or the altitude has moved).
@@ -23,12 +23,40 @@ The V10 sky: the user's Shadertoy sky (`docs/SkyWeather/Reference/ShadertoyV9_9`
   it runs.
 - `SkyAurora`: a texture per camera. `SkyAir` puts it on the sky; without a `SkyAir`, `SkyFeature` does (`SkyAuroraAdd.shader`).
 
+## Clouds
+`SkyClouds`: three layers, marched at half size, a quarter of the pixels a frame, the rest from the frames before (after a cut a plain mean, so it settles
+in under a second). What the march reads is made ahead and refreshed in small pieces: a map per layer and a volume of the light's depth (about 50 MB).
+- `lifeAmount`, `lifePeriod`: clouds grow and dissolve. 360 s; the original's time-lapse had 48, where a lone cloud blinks. It is the world's clock: WindLab
+  runs that at 8, SkyLab at 1.
+- `reference` is the original's full march, for comparing single small pictures. At full size it can hit the GPU's time limit.
+- A jump of the hour or of 20 km makes everything new in one frame (about 13 ms GPU). A clock that leaps in every frame does not: it is spread.
+
+## Weather
+`SkyWeather` reads the wind's world (`SkyWeatherGrid`: moisture, pressure, storms, mountains) and says which clouds stand where, how they drift, where it rains.
+Overrides in `Sky.asset` or the lab's panel: cover, storm, rain, snow; -1 = the wind decides.
+- For the game: `SkyWeather.RainAt / SnowAt / TemperatureAt(world)`, `Wetness`, `Struck` (lightning), `TriggerLightning()`, `GroundHeight` (where there are no
+  colliders). No clouds, no rain.
+- Drops and flakes round the camera follow `_WindTex`; colliders keep them off (`shelter`). Curtains far away are marched at a quarter of the size.
+- A strike lights the scene through the ambient probe for its frames; drops add it themselves. `reducedFlashes`: a slow glow, no flash on the land.
+- Under a closed cover the eye opens (`SkySystem.OvercastOpens`) and the sky's light on the land turns grey and weaker (`overcastDims`).
+
+## The clouds' shadow
+`SkyShadow`, ticked by `SkyAir`, makes a 512 x 512 map a frame of the light the clouds let through (32 km across, fixed to the world). Every lit shader reads it itself:
+`#include "Assets/TerrainGen/Shaders/Sky/SkyShadow.hlsl"`, then `light.color *= SkySunShadow(positionWS);`. No keyword and no variants, so it is the same in a
+build, and 1 where no sky runs. Unity's own shadows stay as they are. A new lit shader needs this line, else it stays sunlit under clouds.
+
+## Known limits
+- Unity's own shaders (URP/Lit, such as SkyLab's stones) do not read the clouds' shadow: under a closed cover they stay sunlit and look white.
+- MSAA above 1 is not supported: the composite's picture has one sample, the depth would have more.
+- Trees do not keep rain off unless they have colliders.
+
 ## Air
 `SkyAir` draws one full-screen pass (`SkyComposite.shader`): haze over the land, clouds, god rays, optics, aurora. Unity's fog is off while it runs.
 - `hazeDistanceScale` makes metres count for more, because the game's views are a few km. SkyLab has 10; 1 is physical and hardly shows at 2 km.
 - `worldEnd` (m): the land fades into the sky before it. SkyLab has 2200, where WindLab's hills end; 0 takes the chunks' own reach.
 - By day the faded land goes to the air's own colour below the horizon; at night to the sky just above it, else a black band stands there.
 - Transparent things (water) get no haze themselves.
+- Halo, sun dogs and corona are added in the cloud march (`SKY_OPTICS_IN_CLOUDS`), the rainbow in the composite.
 
 ## Brightness: one exposure, one tone curve
 - `exposure = eye x noon scale`. The eye is the prototype's `meter()`; the noon scale makes the sun `noonSun` (1.4) at a clear noon.
@@ -43,7 +71,15 @@ WindLab's land, grass, trees, creatures and wind (the WindLab and GrassLab compo
 Tab panel, C next preset, X clock runs / stands, `,` `.` back / forward in time. All other keys are WindLab's and GrassLab's.
 The presets have the days and hours of the prototype's own pictures. Haze writes to `Sky.asset`, like its inspector.
 `Config/Sky/SkyLabWind.asset` is WindLab's wind at another place: a low plain with an open horizon.
-Clouds and weather are switched off in `Config/Sky/Sky.asset` until they have been looked at in the lab.
+A preset sets the weather's overrides for this Play only; the other sliders write to `Sky.asset`.
 
-## Cost (RTX 3050 Laptop, 1920x1080, Editor, other programs on the GPU)
-Air pass 0.13 ms over an empty sky, 0.26 to 0.52 ms with the lab's land; aurora 0.35 ms, only while it shows. CPU: `LateUpdate` 0.02 ms, no garbage.
+## Cost (RTX 3050 Laptop on mains power, 1920x1080, Editor, GPU ms; the clouds' shadow still made the old way)
+| | clouds | curtains | god rays | air | aurora | all of the sky |
+|---|---|---|---|---|---|---|
+| clear noon | 0.5 | 0 | 0.2 | 0.35 | 0 | 1.3 |
+| scattered clouds, day / golden hour | 1.5 / 2.1 | 0 | 0.24 | 0.45 | 0 | 2.6 / 3.3 |
+| overcast rain | 0.6 | 0.35 | 0.24 | 0.75 | 0 | 2.6 |
+| storm at night | 1.1 | 0.3 | 0 | 0.5 | 0.1 | 2.1 |
+| aurora between clouds | 2.1 | 0 | 0.3 | 0.5 | 0.3 | 3.5 |
+
+Hot, or on battery, this laptop's GPU runs at a fraction of its speed and everything costs 2 to 8 times more: look at `nvidia-smi` before believing a number.

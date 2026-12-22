@@ -68,6 +68,9 @@ public static class ShrubBuild
         return d;
     }
 
+    // Ground-aware tips: the shortest cut tip segment (metres); a shorter stub is dropped and the cane ends a node earlier.
+    const float TipMinSegment = 0.03f;
+
     // Ground-aware tips: how far p is above the tip floor (the ground under it + clearance), object space.
     static float AboveTipFloor(Vector3 p, Func<float, float, float> groundAt, float clearance) =>
         p.y - ((groundAt != null ? groundAt(p.x, p.z) : 0f) + clearance);
@@ -201,6 +204,17 @@ public static class ShrubBuild
                     if (w.level == 0 && top - groundY0 >= s.tipMinRise && fa > 0f && fb <= 0f)
                     {
                         float tc = TipFloorCrossing(P[g.From], P[g.To], fa, fb, groundAt, clearY);
+                        if (w.cont && tc * (P[g.To] - P[g.From]).magnitude < TipMinSegment)
+                        {
+                            // the cut would leave a stub: the wind's ground clamp turns a short tip segment fast (its turn
+                            // per height change ~ 1 / length), so the previous segment is stretched to the cut point
+                            // instead (its node moves < TipMinSegment; what sprouts there moves with it) and ends the cane
+                            P[g.From] = Vector3.LerpUnclamped(P[g.From], P[g.To], tc);
+                            deadNode[g.To] = true;
+                            contChild[w.parent] = -1;   // set above: the parent is the axis end again
+                            if (!grounded.Contains(w.parent)) grounded.Add(w.parent);
+                            continue;
+                        }
                         P[g.To] = Vector3.LerpUnclamped(P[g.From], P[g.To], tc);
                         w.r1 = Mathf.Lerp(w.r0, w.r1, tc);
                         deadNode[g.To] = true;
@@ -397,6 +411,14 @@ public static class ShrubBuild
             GrammarSegmentCount = grammarSegs,
             Seed = seed,
         };
+        // berries and flowers at the side-shoot ends (bramble plan 2026-12-22 Task 3; off for the hazel), after the tubes:
+        // each stalk base is put on the bark centreline (ShrubTubeCpu.RingAt = the bark sweep's rings)
+        if (s.berryClusterChance > 0f && vols.Length > 0)
+        {
+            data.Parts = PlaceParts(data, S, cont, s, seed, groundAt, out int berries, out int flowers);
+            data.BerryCount = berries;
+            data.FlowerCount = flowers;
+        }
         if (grounded.Count > 0)
         {
             var gt = new int[grounded.Count];
@@ -412,6 +434,109 @@ public static class ShrubBuild
             for (int l = 0; l < barkLods.Length; l++) data.BarkLods[l] = CreateBarkMesh(barkLods[l]);
         }
         return data;
+    }
+
+    // ---- berries and flowers (bramble plan 2026-12-22 Task 3) ----------------------------------------------------
+    // A cluster per side-shoot end (a level 1 axis tip that is not a volume twig) with probability berryClusterChance
+    // (the shoot's own RNG, keyed by seed + its sorted segment index, so nothing else's random stream moves): one
+    // terminal item on the tip, the rest on their stalks along the last clusterLength of the shoot, alternating round
+    // it by the golden angle, 35..65 degrees off the shoot. A fruiting cluster's berries take their ripeness from a
+    // per-berry hash (ripenessMix: green / red / black) and hang lower the riper (heavier) they are; a flowering cluster
+    // (flowerClusterChance) holds open flowers (flowerShare, facing out and up) and small green berries. Every stalk base
+    // sits on its shoot's bark centreline at its (segment, t) (the segment line point + a stored offset; the shader moves
+    // it by that segment's frame at t, as it moves the bark ring there, so it cannot come off); nothing of an item comes
+    // within partGroundClearance of the ground (groundAt; flat y = 0 without it).
+    static ShrubPart[] PlaceParts(ShrubData data, WSeg[] S, int[] cont, ShrubBuildSettings s, uint seed,
+                                  Func<float, float, float> groundAt, out int berries, out int flowers)
+    {
+        ShrubSegment[] segs = data.Segments;
+        ShrubLeafVolume[] vols = data.Volumes;
+        berries = flowers = 0;
+        var list = new List<ShrubPart>();
+        int kMin = Mathf.Max(1, Mathf.Min(s.berriesPerCluster.x, s.berriesPerCluster.y)), kMax = Mathf.Max(kMin, Mathf.Max(s.berriesPerCluster.x, s.berriesPerCluster.y));
+        float mixG = Mathf.Max(0f, s.ripenessMix.x), mixR = Mathf.Max(0f, s.ripenessMix.y), mixB = Mathf.Max(0f, s.ripenessMix.z);
+        float mixSum = Mathf.Max(1e-6f, mixG + mixR + mixB);
+        float Ground(Vector3 p) => groundAt != null ? groundAt(p.x, p.z) : 0f;
+        var chain = new List<int>();
+        for (int i = 0; i < S.Length; i++)
+        {
+            if (S[i].level != 1 || S[i].volumeTwig || cont[i] >= 0) continue;   // a side-shoot tip
+            var rng = new LRandom(Hash(seed, 0xBE77u + (uint)i), 0xBE77u + (uint)i);
+            if (rng.NextFloat() >= s.berryClusterChance) continue;
+            Vector3 tip = segs[i].End;
+            if (tip.y - Ground(tip) < s.partGroundClearance + 0.03f) continue;
+            // the shoot behind the tip, tip first
+            chain.Clear();
+            for (int j = i; j >= 0; j = S[j].cont ? S[j].parent : -1) chain.Add(j);
+            bool flowering = rng.NextFloat() < s.flowerClusterChance;
+            int k = Mathf.Clamp(Mathf.FloorToInt(rng.Range(kMin, kMax + 0.999f)), kMin, kMax);
+            float az0 = rng.Range(0f, 360f);
+            for (int q = 0; q < k; q++)
+            {
+                // where on the shoot: the terminal at the tip, the others back along it
+                float back = q == 0 ? 0f : s.clusterLength * Mathf.Pow(q / (float)Mathf.Max(1, k - 1), 0.85f) * rng.Range(0.85f, 1.1f);
+                int seg = chain[0];
+                float t = 1f;
+                for (int c = 0; c < chain.Count; c++)
+                {
+                    seg = chain[c];
+                    float len = segs[seg].pivotLength.w;
+                    if (back <= len || c == chain.Count - 1) { t = Mathf.Clamp(len > 1e-6f ? 1f - back / len : 1f, 0.05f, 1f); break; }
+                    back -= len;
+                }
+                t = ShrubPack.Unorm(t, 12) / 4095f;   // the record's t (unorm12): the line point and the bark offset are taken there
+                Vector3 ax = segs[seg].Axis;
+                Vector3 u = Vector3.ProjectOnPlane(Mathf.Abs(ax.y) < 0.9f ? Vector3.up : Vector3.right, ax).normalized;
+                Vector3 v = Vector3.Cross(ax, u);
+                float a = (q == 0 ? rng.Range(5f, 20f) : rng.Range(35f, 65f)) * Mathf.Deg2Rad;
+                float az = (az0 + q * 137.5f + rng.Range(-20f, 20f)) * Mathf.Deg2Rad;
+                Vector3 dir0 = ax * Mathf.Cos(a) + (u * Mathf.Cos(az) + v * Mathf.Sin(az)) * Mathf.Sin(a);
+                bool flower = flowering && rng.NextFloat() < s.flowerShare;
+                float hk = Hash01(Hash(seed ^ 0xB3E2A11Du, (uint)(i * 64 + q)));
+                float ripe;
+                if (flower || flowering) ripe = rng.Range(0f, 0.12f);
+                else if (hk * mixSum < mixG) ripe = rng.Range(0f, 0.15f);
+                else if (hk * mixSum < mixG + mixR) ripe = rng.Range(0.42f, 0.62f);
+                else ripe = rng.Range(0.86f, 1f);
+                Vector3 dir = flower ? (dir0 + Vector3.up * 0.5f).normalized : (dir0 + Vector3.down * (0.35f + 0.9f * ripe)).normalized;
+                float stalkLen = rng.Range(Mathf.Min(s.berryStalkLength.x, s.berryStalkLength.y), Mathf.Max(s.berryStalkLength.x, s.berryStalkLength.y)) * (q == 0 ? 0.7f : 1f);
+                float r = flower ? rng.Range(Mathf.Min(s.flowerRadius.x, s.flowerRadius.y), Mathf.Max(s.flowerRadius.x, s.flowerRadius.y))
+                                 : rng.Range(Mathf.Min(s.berryRadius.x, s.berryRadius.y), Mathf.Max(s.berryRadius.x, s.berryRadius.y)) * Mathf.Lerp(0.75f, 1f, Mathf.Clamp01(ripe * 2f));
+                float reach = flower ? 1.15f * r : 2.6f * r;
+                float roll = rng.NextFloat();
+                float rank = rng.NextFloat();
+                if (flower ? flowers >= s.maxFlowers : berries >= s.maxBerries) continue;
+                // the base on the shoot's bark centreline at t (its offset from the segment line is stored)
+                Vector3 lp = segs[seg].PointAt(t);
+                ShrubTubeCpu.RingAt(data, s, seg, t, null, out Vector3 b, out _, out _);
+                Vector3 off = b - lp;
+                reach += off.magnitude;
+                // nothing of it near the ground: the lowest point of the body (the berry's far end / the flower's rim)
+                Vector3 end = b + dir * (stalkLen + (flower ? 0f : 1.2f * r));
+                float bodyLow = end.y - (flower ? r : 1.2f * r);
+                if (Mathf.Min(b.y, bodyLow) - Mathf.Max(Ground(b), Ground(end)) < s.partGroundClearance) continue;
+                int vol = 0;
+                float best = float.MaxValue;
+                for (int w = 0; w < vols.Length; w++)
+                {
+                    float d2 = (vols[w].Centre - b).sqrMagnitude;
+                    if (d2 < best) { best = d2; vol = w; }
+                }
+                list.Add(new ShrubPart
+                {
+                    volumeRank = (uint)vol | (ShrubPack.Unorm(rank, 16) << 16),
+                    segmentT = (uint)seg | (ShrubPack.Unorm(t, 12) << 20),
+                    baseXY = ShrubPack.FloatToHalf(off.x) | ((uint)ShrubPack.FloatToHalf(off.y) << 16),
+                    baseZ = ShrubPack.FloatToHalf(off.z),
+                    stalkOct = ShrubPack.OctEncode(dir),
+                    reachStalk = ShrubPack.FloatToHalf(reach) | ((uint)ShrubPack.FloatToHalf(stalkLen) << 16),
+                    kindRipeSize = (uint)(flower ? ShrubPart.KindFlower : ShrubPart.KindBerry) | (ShrubPack.Unorm(ripe, 8) << 8) | ((uint)ShrubPack.FloatToHalf(r) << 16),
+                    rollHash = ShrubPack.Unorm(roll, 16) | (Hash(seed, 0xBE11u + (uint)(i * 64 + q)) & 0xFFFF0000u),
+                });
+                if (flower) flowers++; else berries++;
+            }
+        }
+        return list.ToArray();
     }
 
     // Uniform scale that lands the shrub's height (bark nodes and an estimate
@@ -957,7 +1082,11 @@ public static class ShrubBuild
                 }
                 float dStart = Mathf.Max(0f, along[chain[k0]] - along[s0]);
                 float f = 1f + flare * Mathf.Exp(-dStart / Mathf.Max(1e-4f, s.collarLength * ownR));
-                float reach = Mathf.Max(s.minRadius, rMax * f) * (1f + s.lumpAmplitude) * (1f + s.ovality) + bulge + 0.2f * lenMax;
+                // ground-aware tips (tipClearance > 0): the wind's ground clamp turns a segment further than its spring (its
+                // turn is capped at 1 rad on top of the spring's <= 0.45 + volume deformation; harness max bend, TUBEBOX
+                // clamped poses), so the arc term covers ~1.8 rad (0.45 len); the hazel keeps 0.2 len (~0.75 rad)
+                float arc = s.rootCaneTips && s.tipClearance > 0f ? 0.45f : 0.2f;
+                float reach = Mathf.Max(s.minRadius, rMax * f) * (1f + s.lumpAmplitude) * (1f + s.ovality) + bulge + arc * lenMax;
                 if (firstOfAxis) reach += sink;
                 if (ends) reach += 1.3f * Mathf.Max(s.minRadius, segs[chain[nc - 1]].sideRadius1.w);
 

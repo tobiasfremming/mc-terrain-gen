@@ -25,6 +25,29 @@ public class ShrubSpecies : ScriptableObject
     public Color barkTint = new Color(0.78f, 0.70f, 0.62f, 1f);
     [Tooltip("Twigs (level 2 and up) shade toward this: young hazel shoots are olive-brown and slightly hairy.")]
     public Color youngBarkTint = new Color(0.55f, 0.48f, 0.30f, 1f);
+    [Tooltip("The species' own bark set (bramble: Textures/Shrub/Bark_Bramble_*), set per renderer / system by property block over the bark material's (both shrub paths, mesh bark and tubes). Empty: the material's (the hazel).")]
+    public Texture2D barkAlbedo;
+    public Texture2D barkNormal;
+    [Tooltip("R roughness, G AO, B height (linear), as the hazel set.")]
+    public Texture2D barkMask;
+    [Tooltip("Scan desaturation before the tint (the hazel material's 0.55 greys a coloured set out: 0 for the bramble's). < 0: the material's.")]
+    public float barkDesaturate = -1f;
+
+    [Header("Berry and flower look (renderer; bramble plan 2026-12-22 Task 3)")]
+    [Tooltip("Ripeness tints over the neutral drupelet albedo (Textures/Shrub/Berry_Drupelet_*): green (unripe), red (half ripe), black (ripe); the shader blends them by each berry's ripeness.")]
+    public Color berryGreen = new Color(0.62f, 0.72f, 0.30f, 1f);
+    public Color berryRed = new Color(0.72f, 0.09f, 0.12f, 1f);
+    public Color berryBlack = new Color(0.10f, 0.06f, 0.12f, 1f);
+    [Tooltip("The calyx (sepals under the berry, mask A).")]
+    public Color sepalGreen = new Color(0.30f, 0.42f, 0.16f, 1f);
+    [Tooltip("Smoothness scale of the drupelet gloss (mask R) for green, red and black berries: ripe blackberries shine.")]
+    public Vector3 berryGloss = new Vector3(0.45f, 0.75f, 1f);
+    [Tooltip("Petals (white to faint pink per flower) and the flower's centre (green receptacle, yellow anthers).")]
+    public Color petalColour = new Color(0.95f, 0.94f, 0.91f, 1f);
+    public Color petalBlush = new Color(0.97f, 0.82f, 0.88f, 1f);
+    public Color flowerCentre = new Color(0.62f, 0.66f, 0.30f, 1f);
+    [Tooltip("Berry and flower stalks (pedicels).")]
+    public Color stalkColour = new Color(0.30f, 0.36f, 0.14f, 1f);
 
     [Header("Leaf look (renderer)")]
     [Tooltip("Upper side of a healthy leaf (linear-ish sRGB; the shader decides).")]
@@ -151,4 +174,67 @@ public class ShrubBuildSettings
     public float volumeMinHeight = 0f;
     [Tooltip("> 0: a rooting cane ends this high above the ground (metres, its centreline; bramble plan 2026-12-22 Task 2) instead of tipBuryDepth below it. The build cuts the cane where its own path meets the ground (the build's ground lookup, ShrubBuild.Build's groundAt; flat y = 0 without one) + tipClearance, so the arch is shortened, never kinked; the wind step then keeps every segment end at least half of it above the instance's ground grid (ShrubGround.Grid). 0 = off (buried tips, no wind clamp: the hazel).")]
     public float tipClearance = 0f;
+
+    [Header("Berries and flowers (off: berryClusterChance 0; bramble plan 2026-12-22 Task 3)")]
+    [Tooltip("Share of side-shoot ends (level 1 axis tips) that carry a cluster of berries or flowers (by the shoot's hash). 0 = none: no part records, nothing drawn (the hazel).")]
+    [Range(0f, 1f)] public float berryClusterChance = 0f;
+    [Tooltip("Berries / flowers per cluster: one terminal at the shoot tip, the rest on their stalks along the last clusterLength of the shoot.")]
+    public Vector2Int berriesPerCluster = new Vector2Int(3, 8);
+    [Tooltip("Metres of shoot behind the tip the cluster spreads over (after the height fit).")]
+    public float clusterLength = 0.09f;
+    [Tooltip("Berry radius across, metres (a berry is 1.2 x longer along its stalk axis); green berries are up to 25 % smaller.")]
+    public Vector2 berryRadius = new Vector2(0.0055f, 0.008f);
+    [Tooltip("Stalk (pedicel) length, metres; the terminal one is shorter.")]
+    public Vector2 berryStalkLength = new Vector2(0.008f, 0.02f);
+    [Tooltip("Ripeness mix of the berries of a fruiting cluster, relative weights green / red / black (per-berry hash).")]
+    public Vector3 ripenessMix = new Vector3(0.2f, 0.35f, 0.45f);
+    [Tooltip("Share of clusters that are flowering (their items flowers, or small green berries just set).")]
+    [Range(0f, 1f)] public float flowerClusterChance = 0f;
+    [Tooltip("In a flowering cluster: share of items that are open flowers (the rest are green berries).")]
+    [Range(0f, 1f)] public float flowerShare = 0.6f;
+    [Tooltip("Flower radius (petal tips), metres.")]
+    public Vector2 flowerRadius = new Vector2(0.011f, 0.015f);
+    [Tooltip("Caps per shrub (the budget: each is one 13-vertex card).")]
+    public int maxBerries = 240;
+    public int maxFlowers = 40;
+    [Tooltip("Nothing of a berry or flower comes closer to the ground than this, metres (the build's ground lookup; flat y = 0 without one): a cluster or item that would is dropped.")]
+    public float partGroundClearance = 0.04f;
+}
+
+// The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the
+// common ones: the species' own bark set (none: the bark material's, the hazel) and the berry / flower colours of
+// Shrub.shader _SHRUB_PART (bramble plan 2026-12-22 Task 3).
+public static class ShrubLook
+{
+    static readonly int kBarkAlbedo = Shader.PropertyToID("_BarkAlbedo"), kBarkNormal = Shader.PropertyToID("_BarkNormal"),
+        kBarkMask = Shader.PropertyToID("_BarkMask"), kBarkDesaturate = Shader.PropertyToID("_BarkDesaturate"),
+        kBerryGreen = Shader.PropertyToID("_BerryGreen"), kBerryRed = Shader.PropertyToID("_BerryRed"),
+        kBerryBlack = Shader.PropertyToID("_BerryBlack"), kBerrySepal = Shader.PropertyToID("_BerrySepal"),
+        kBerryGloss = Shader.PropertyToID("_BerryGloss"), kPetal = Shader.PropertyToID("_PetalColour"),
+        kPetalBlush = Shader.PropertyToID("_PetalBlush"), kFlowerCentre = Shader.PropertyToID("_FlowerCentre"),
+        kStalk = Shader.PropertyToID("_StalkColour");
+
+    // Only what the species sets: the hazel (no textures, barkDesaturate < 0) leaves the block as it was.
+    public static void SetBark(MaterialPropertyBlock m, ShrubSpecies sp)
+    {
+        if (sp == null) return;
+        if (sp.barkAlbedo != null) m.SetTexture(kBarkAlbedo, sp.barkAlbedo);
+        if (sp.barkNormal != null) m.SetTexture(kBarkNormal, sp.barkNormal);
+        if (sp.barkMask != null) m.SetTexture(kBarkMask, sp.barkMask);
+        if (sp.barkDesaturate >= 0f) m.SetFloat(kBarkDesaturate, Mathf.Clamp01(sp.barkDesaturate));
+    }
+
+    public static void SetParts(MaterialPropertyBlock m, ShrubSpecies sp)
+    {
+        if (sp == null) return;
+        m.SetColor(kBerryGreen, sp.berryGreen);
+        m.SetColor(kBerryRed, sp.berryRed);
+        m.SetColor(kBerryBlack, sp.berryBlack);
+        m.SetColor(kBerrySepal, sp.sepalGreen);
+        m.SetVector(kBerryGloss, sp.berryGloss);
+        m.SetColor(kPetal, sp.petalColour);
+        m.SetColor(kPetalBlush, sp.petalBlush);
+        m.SetColor(kFlowerCentre, sp.flowerCentre);
+        m.SetColor(kStalk, sp.stalkColour);
+    }
 }

@@ -95,7 +95,7 @@ Shader "MarchingCubes/WaterFallStrands"
 
                 float3 V = normalize(_WorldSpaceCameraPos - i.positionWS);
                 float2 suv = GetNormalizedScreenSpaceUV(i.positionCS);
-                Light ml = GetMainLight();
+                Light ml = WaterSun(i.positionWS);
                 float sky = 1.0 - _CaveDark;
                 float3 lit = (ml.color * 0.6 + SampleSH(float3(0, 1, 0))) * sky;
                 float3 plSpec = 0.0, plIn = 0.0;

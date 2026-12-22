@@ -481,6 +481,7 @@ Shader "MarchingCubes/GrassLabGround"
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "Sky/SkyShadow.hlsl"
 
             struct Varyings
             {
@@ -520,6 +521,7 @@ Shader "MarchingCubes/GrassLabGround"
                 [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
                     L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);
             #endif
+                L.color *= SkySunShadow(i.posWS);
                 BRDFData brdf;
                 half alpha = 1.0h;
                 InitializeBRDFData(albedo, 0.0h, half3(0.0h, 0.0h, 0.0h), 1.0h - s.roughness, alpha, brdf);

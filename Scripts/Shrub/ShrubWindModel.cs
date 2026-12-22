@@ -47,6 +47,7 @@ public static class ShrubWindModel
         public Vector3[] volRot, volVel, volAttach, volAttachVel;
         public bool[] volInit;
         public Frame[] frames;
+        public Vector3[] groundLifts;   // the clamp's floor lifts per segment (spare state slots on the GPU), set at a reset
     }
 
     // ---- quaternions --------------------------------------------------------------------------------------------
@@ -175,41 +176,57 @@ public static class ShrubWindModel
     public static Vector3 MovePointPrev(in Frame f, in ShrubSegment s, float t, Vector3 x) =>
         f.pivotPrev + QRotate(QNlerp(f.q0Prev, f.q1Prev, t), x - s.Pivot);
 
-    // = ShrubGroundLiftQ1 (ShrubCommon.hlsl): a segment whose moved end would be below ground + lift is turned up about
-    // its moved pivot in the vertical plane through it, by the smallest angle that puts the end on that floor; segments
-    // whose rest end is below the floor are left alone. Ground-aware tips (tipClearance > 0); never called for the hazel.
-    public static Vector4 GroundLift(Vector4 q1, Vector3 pivot, in ShrubSegment s, ShrubGround.Grid g, float lift)
+    // = ShrubGroundLiftQ1 (ShrubCommon.hlsl): a segment whose drawn centreline would dip below its floor is turned up
+    // about its moved pivot in the vertical plane through its moved end, by the smallest angle that clears it. Samples:
+    // the arc's middle (nlerp(q0, q1, 0.5)), the end, and the end continued L / 2 along the end frame (the heading the next
+    // segment starts in). Floor per sample = ground + lift, or its rest gap - 2 mm where lower (smooth; the rest pose
+    // never clamps; RestLifts, once per reset). The turn is capped at GroundMaxTurn: not clear within it = the capped turn
+    // (saturates continuously). Ground-aware tips (tipClearance > 0); never for the hazel.
+    public const float GroundRestMargin = 0.002f, GroundMaxTurn = 1.0f;
+
+    // = ShrubGroundRestLifts: the floors' lifts of the mid / end / look-ahead samples.
+    public static Vector3 RestLifts(in ShrubSegment s, ShrubGround.Grid g, float lift)
     {
         Vector3 rel = s.Axis * s.Length;
-        Vector3 restEnd = s.Pivot + rel;
-        if (restEnd.y < g.At(restEnd.x, restEnd.z) + lift) return q1;
+        Vector3 rm = s.Pivot + 0.5f * rel, re = s.Pivot + rel, rl = re + 0.5f * rel;
+        return new Vector3(Math.Min(lift, rm.y - g.At(rm.x, rm.z) - GroundRestMargin),
+                           Math.Min(lift, re.y - g.At(re.x, re.z) - GroundRestMargin),
+                           Math.Min(lift, rl.y - g.At(rl.x, rl.z) - GroundRestMargin));
+    }
+
+    static float GroundGap(Vector4 q0, Vector4 q1, Vector3 pivot, in ShrubSegment s, ShrubGround.Grid g, Vector3 lifts)
+    {
+        Vector3 rel = s.Axis * s.Length;
+        Vector3 pm = pivot + QRotate(QNlerp(q0, q1, 0.5f), 0.5f * rel);
+        Vector3 dir = QRotate(q1, rel);
+        Vector3 pe = pivot + dir, pl = pe + 0.5f * dir;
+        return Math.Min(Math.Min(pm.y - (g.At(pm.x, pm.z) + lifts.x), pe.y - (g.At(pe.x, pe.z) + lifts.y)), pl.y - (g.At(pl.x, pl.z) + lifts.z));
+    }
+
+    public static Vector4 GroundLift(Vector4 q0, Vector4 q1, Vector3 pivot, in ShrubSegment s, ShrubGround.Grid g, Vector3 lifts)
+    {
+        Vector3 rel = s.Axis * s.Length;
+        float fa = GroundGap(q0, q1, pivot, s, g, lifts);
+        if (fa >= 0f) return q1;
         Vector3 d = QRotate(q1, rel);
-        Vector3 e = pivot + d;
-        float f1 = e.y - (g.At(e.x, e.z) + lift);
-        if (f1 >= 0f) return q1;
         float L = d.magnitude;
         if (L < 1e-6f) return q1;
         Vector3 dn = d / L;
-        Vector3 k = Vector3.Cross(dn, Vector3.up);
-        float kl = k.magnitude;
-        k = kl > 1e-4f ? k / kl : Vector3.Cross(dn, Vector3.right).normalized;
-        float F(float th, out Vector4 q)
-        {
-            q = QFromRotVec(k * th);
-            Vector3 p = pivot + QRotate(q, QRotate(q1, rel));
-            return p.y - (g.At(p.x, p.z) + lift);
-        }
-        float a = 0f, b = (float)Math.Acos(Mathf.Clamp(dn.y, -1f, 1f)), fa = f1;
-        float fb = F(b, out Vector4 qb);
-        if (fb <= 0f) return QMul(qb, q1);
+        Vector3 k3 = Vector3.Cross(dn, Vector3.up);
+        float kl = k3.magnitude;
+        k3 = kl > 1e-4f ? k3 / kl : Vector3.Cross(dn, Vector3.right).normalized;
+        float a = 0f, b = Math.Min((float)Math.Acos(Mathf.Clamp(dn.y, -1f, 1f)), GroundMaxTurn);
+        Vector4 qb = QMul(QFromRotVec(k3 * b), q1);
+        float fb = GroundGap(q0, qb, pivot, s, g, lifts);
+        if (fb <= 0f) return qb;
         for (int it = 0; it < 10; it++)
         {
             float m = 0.5f * (a + b);
-            float fm = F(m, out _);
+            float fm = GroundGap(q0, QMul(QFromRotVec(k3 * m), q1), pivot, s, g, lifts);
             if (fm >= 0f) { b = m; fb = fm; } else { a = m; fa = fm; }
         }
-        float thv = a + (b - a) * (-fa / Math.Max(fb - fa, 1e-12f));
-        return QMul(QFromRotVec(k * thv), q1);
+        float th = a + (b - a) * (-fa / Math.Max(fb - fa, 1e-12f));
+        return QMul(QFromRotVec(k3 * th), q1);
     }
 
     // The moved point at t on segment i's line (the twig a leaf sits on).
@@ -218,6 +235,31 @@ public static class ShrubWindModel
 
     // A leaf's moved petiole base: its twig's line at its t (what Shrub.shader does).
     public static Vector3 LeafBase(ShrubData d, State st, in ShrubLeaf l) => LinePoint(d, st, l.Segment, l.T);
+
+    // ---- berries and flowers (bramble plan 2026-12-22 Task 3; = Shrub.shader _SHRUB_PART) ---------------------------
+    // A part's moved stalk base: its rest point (the segment line at t + the base offset onto the bark centreline) moved
+    // by the segment's frame at t, exactly as a bark vertex with that (segment, t) moves. st null: the rest pose.
+    public static Vector3 PartBase(ShrubData d, State st, in ShrubPart p)
+    {
+        Vector3 rest = d.Segments[p.Segment].PointAt(p.T) + p.BaseOffset;
+        return st != null ? MovePoint(st.frames[p.Segment], d.Segments[p.Segment], p.T, rest) : rest;
+    }
+
+    // Its moved calyx (berry) / centre (flower): the base + the rest stalk turned by the segment's frame at t.
+    public static Vector3 PartCalyx(ShrubData d, State st, in ShrubPart p)
+    {
+        Vector3 b = PartBase(d, st, p);
+        Vector4 q = st != null ? QNlerp(st.frames[p.Segment].q0, st.frames[p.Segment].q1, p.T) : QIdentity;
+        return b + QRotate(q, p.Stalk);
+    }
+
+    // A berry's moved centre: the calyx + 1.2 r along the moved stalk direction (grow = the distance-thinning size factor, 1 near).
+    public static Vector3 BerryCentre(ShrubData d, State st, in ShrubPart p, float grow = 1f)
+    {
+        Vector3 b = PartBase(d, st, p), c = PartCalyx(d, st, p);
+        Vector3 dir = (c - b).normalized;
+        return c + dir * (ShrubPart.BerryElongation * p.Radius * grow);
+    }
 
     // ---- per-segment volume ownership (the renderer uploads the same) ----------------------------------------------
     // Every volume twig (level >= 3) belongs to the volume whose leaves sit on it or on a twig off it; distFactor =
@@ -274,6 +316,11 @@ public static class ShrubWindModel
                             Func<int, Vector3> trampleAt = null, ShrubGround.Grid ground = null, float groundLift = 0f)
     {
         bool clamp = ground != null && groundLift > 0f;
+        if (clamp && (reset || st.groundLifts == null || st.groundLifts.Length != d.Segments.Length))
+        {
+            st.groundLifts = new Vector3[d.Segments.Length];
+            for (int i = 0; i < d.Segments.Length; i++) st.groundLifts[i] = RestLifts(d.Segments[i], ground, groundLift);
+        }
         var segs = d.Segments;
         int n = segs.Length;
         // 1: springs
@@ -330,7 +377,7 @@ public static class ShrubWindModel
             }
             Vector3 volRot = st.segVolume[j] >= 0 ? st.volRot[st.segVolume[j]] : Vector3.zero;
             Vector4 q1 = QMul(q0, QFromRotVec(LocalRotation(st.rot[j], volRot, st.segDist[j])));
-            if (clamp) q1 = GroundLift(q1, pivot, s, ground, groundLift);
+            if (clamp) q1 = GroundLift(q0, q1, pivot, s, ground, st.groundLifts[j]);
             st.frames[j] = new Frame
             {
                 q0 = q0, q1 = q1, pivot = pivot,

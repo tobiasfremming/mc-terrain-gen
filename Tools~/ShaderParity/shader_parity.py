@@ -52,8 +52,13 @@ SHADERS = [
          variants=[['INSTANCING_ON'], ['PROCEDURAL_INSTANCING_ON']]),
     dict(name='Rock', path=TG + 'Shaders/Rocks/Rock.shader', variants=[['INSTANCING_ON'], ['PROCEDURAL_INSTANCING_ON']]),
     dict(name='Grass', path=TG + 'Shaders/Grass.shader', variants=[[], ['_GRASS_STRAW'], ['_GRASS_FLOWER']]),
+    # _SHRUB_PART (berries and flowers, bramble plan 2026-12-22 Task 3): a berry is a card ray-cast per pixel with its own
+    # SV_Depth (compared Forward vs the prepass and MotionVectors, like the position; allowed only in the depth_variants),
+    # its shadow card turns to the light: own clip ('own').
     dict(name='Shrub', path=TG + 'Shaders/Shrub.shader',
-         variants=[[], ['_SHRUB_LEAF'], ['_SHRUB_INSTANCED'], ['_SHRUB_LEAF', '_SHRUB_INSTANCED'], ['_SHRUB_TUBE']]),
+         variants=[[], ['_SHRUB_LEAF'], ['_SHRUB_INSTANCED'], ['_SHRUB_LEAF', '_SHRUB_INSTANCED'], ['_SHRUB_TUBE'],
+                   ['_SHRUB_PART'], ['_SHRUB_PART', '_SHRUB_INSTANCED']],
+         sc_variants={'_SHRUB_PART': 'own'}, depth_variants={'_SHRUB_PART'}),
     dict(name='WindParticle', path=TG + 'Shaders/WindParticle.shader', variants=[[]]),
     dict(name='Creature', path=TG + 'Shaders/Creature.shader', variants=[[], ['_CREATURE_FOUR_BONES']], sc='none'),
     dict(name='CreatureOctopus', path=TG + 'Shaders/CreatureOctopus.shader', variants=[[]], sc='none'),
@@ -65,6 +70,10 @@ SHADERS = [
          variants=[[], ['_CREATURE_FOUR_BONES']]),
     dict(name='VideoLizardToonLegs', path='Assets/VideoLizard/Shaders/VideoLizardToonLegs.shader', variants=[[]]),
 ]
+# SV_Depth written by a pass: only in a spec's depth_variants (a keyword list; e.g. Shrub's ray-cast berries), and then
+# the same expression in Forward, the prepass (DepthNormals, DepthOnly) and MotionVectors (which depth-tests against
+# the primed depth), with at least this share of the depth DAG's instructions [precise] (VS and PS together).
+DEPTH_PRECISE_MIN = 0.9
 # LightModes the opaque DrawObjectsPass draws (and so primes to ZTest Equal)
 OPAQUE_MODES = ('UniversalForward', 'UniversalForwardOnly', 'SRPDefaultUnlit')
 
@@ -581,6 +590,18 @@ class Machine:
             final = {k: (v if r[k] == v else N('phi', path, r[k], v)) for k, v in final.items()}
         return final
 
+    def depth_output(self):
+        """The SV_Depth (oDepth) expression with the rets merged in, as outputs() merges the signature outputs."""
+        key = ('oDepth', 'x')
+        final = self.regs.get(key, N('unwritten', 'oDepth')) if not self.rets or self.rets[-1][0] != N('path', ()) else None
+        rets = list(self.rets)
+        if final is None:
+            final = rets.pop()[1].get(key, N('unwritten', 'oDepth'))
+        for path, regs in reversed(rets):
+            r = regs.get(key, N('unwritten', 'oDepth'))
+            final = final if r == final else N('phi', path, r, final)
+        return final
+
     def dag_stats(self, n):
         seen, prec, total, stack = set(), 0, 0, [n]
         while stack:
@@ -643,6 +664,30 @@ def firstdiff(a, b):
 
 # ------------------------------------------------------------------------------------------------------- the checks
 
+def depth_precise(n, mv, mp):
+    """(precise, total) instructions of an SV_Depth DAG, walking through the interpolants into the vertex shader's
+    expressions: an instruction counts as precise when FXC marked it so in the VS or the PS."""
+    # Counted: DXBC instructions only. Source modifiers (neg, abs) and the per-component products this tool builds inside
+    # a dp node are not instructions of their own (they carry no [precise] mark); they are walked through, not counted.
+    seen, synth, prec, total, stack = set(), set(), 0, 0, [n]
+    while stack:
+        x = stack.pop()
+        if x in seen: continue
+        seen.add(x)
+        t = rev(x)
+        if t[0] in ('const', 'cb', 'in', 'res', 'undef', 'lit', 'svpos', 'sys', 'ld'): continue
+        if t[0] not in ('interp', 'phi', 'path', 'kill', 'neg', 'abs') and x not in synth:
+            total += 1
+            if x in mv.precise or x in mp.precise: prec += 1
+        for y in t[1:]:
+            if isinstance(y, int) and y in REV:
+                if t[0] == 'dp': synth.add(y)
+                stack.append(y)
+            elif isinstance(y, tuple):
+                stack += [z for z in _flat(y) if isinstance(z, int) and z in REV]
+    return prec, total
+
+
 def analyse(jobs_out, spec, variant, parsed):
     """jobs_out: {(pass, stage): compile result}. Returns rows for the table."""
     rows, issues = [], []
@@ -657,9 +702,10 @@ def analyse(jobs_out, spec, variant, parsed):
             issues.append('pass "%s" is SRPDefaultUnlit: primed to ZTest Equal' % p['name'])
     if 'DepthNormals' not in by_mode:
         issues.append('no DepthNormals pass: missing from the prepass, vanishes under priming')
+    depth_allowed = any(kw in variant for kw in spec.get('depth_variants', ()))
     res = {}
     for p in parsed['passes']:
-        if p['lightmode'] not in ('UniversalForward', 'UniversalForwardOnly', 'DepthOnly', 'DepthNormals', 'ShadowCaster'):
+        if p['lightmode'] not in ('UniversalForward', 'UniversalForwardOnly', 'DepthOnly', 'DepthNormals', 'ShadowCaster', 'MotionVectors'):
             continue
         vs, ps = jobs_out.get((p['name'], 'vs')), jobs_out.get((p['name'], 'ps'))
         if not vs or not vs['ok'] or not ps or not ps['ok']:
@@ -677,12 +723,17 @@ def analyse(jobs_out, spec, variant, parsed):
         pr, tot = 0, 0
         for c in pos:
             a, b = mv.dag_stats(c); pr += a; tot += b
-        res[p['lightmode']] = dict(p=p, pos=pos, kills=tuple(mp.kills), depth=mp.depth_out, prec=(pr, tot),
-                                   vslots=vs['slots'], pslots=ps['slots'], mv=mv)
-        if mp.depth_out:
-            issues.append('%s writes SV_Depth' % p['name'])
+        dexpr = mp.depth_output() if mp.depth_out else None
+        dprec = depth_precise(dexpr, mv, mp) if dexpr is not None else (0, 0)
+        res[p['lightmode']] = dict(p=p, pos=pos, kills=tuple(mp.kills), depth=mp.depth_out, dexpr=dexpr, prec=(pr, tot),
+                                   dprec=dprec, vslots=vs['slots'], pslots=ps['slots'], mv=mv)
+        # SV_Depth: only in an allowlisted variant (and then compared per row below), never in the ShadowCaster
+        if mp.depth_out and (p['lightmode'] == 'ShadowCaster' or not depth_allowed):
+            issues.append('%s writes SV_Depth%s' % (p['name'], '' if p['lightmode'] == 'ShadowCaster' else ' (not in depth_variants)'))
+        if mp.depth_out and depth_allowed and p['lightmode'] != 'ShadowCaster' and dprec[0] < DEPTH_PRECISE_MIN * dprec[1]:
+            issues.append('%s %s: SV_Depth only %d/%d precise (< %.0f%%)' % (' '.join(variant) or '-', p['name'], dprec[0], dprec[1], 100 * DEPTH_PRECISE_MIN))
     for p in parsed['passes']:
-        if p['lightmode'] in ('UniversalForward', 'UniversalForwardOnly', 'DepthOnly', 'DepthNormals', 'ShadowCaster'):
+        if p['lightmode'] in ('UniversalForward', 'UniversalForwardOnly', 'DepthOnly', 'DepthNormals', 'ShadowCaster', 'MotionVectors'):
             continue
         for st in ('vs', 'ps'):
             r = jobs_out.get((p['name'], st))
@@ -691,6 +742,17 @@ def analyse(jobs_out, spec, variant, parsed):
     F = res.get('UniversalForward') or res.get('UniversalForwardOnly')
     if F is None:
         return rows, issues + ['no Forward result']
+    # MotionVectors: only its SV_Depth is compared (when it writes one); its position is built twice by design
+    MVR = res.get('MotionVectors')
+    if MVR is not None and (MVR['depth'] or F['depth']) and depth_allowed:
+        row = dict(shader=spec['name'], variant=' '.join(variant) or '-', passes='%s vs %s' % (F['p']['name'], MVR['p']['name']),
+                   position='n/a (cur + prev)', clip='n/a', cull='-', vs='-', ps='-')
+        dsame = F['depth'] and MVR['depth'] and F['dexpr'] == MVR['dexpr']
+        row['depth'] = 'IDENTICAL' if dsame else 'DIFFERENT'
+        row['precise'] = 'depth %d/%d ; %d/%d' % (F['dprec'] + MVR['dprec'])
+        if not dsame:
+            issues.append('%s %s: SV_Depth %s' % (row['variant'], row['passes'], 'DIFFERENT' if F['depth'] and MVR['depth'] else 'written by one pass only'))
+        rows.append(row)
     for mode in ('DepthNormals', 'DepthOnly', 'ShadowCaster'):
         R = res.get(mode)
         if R is None: continue
@@ -705,9 +767,21 @@ def analyse(jobs_out, spec, variant, parsed):
                 fd = firstdiff(F['pos'][c], R['pos'][c])
                 row['detail'] = 'comp %s at %s: F=%s | %s=%s' % ('xyzw'[c], fd[0] or '/', fd[1][:160], mode, fd[2][:160])
                 issues.append('%s %s: position DIFFERENT (%s)' % (row['variant'], row['passes'], row['detail']))
+        if mode != 'ShadowCaster' and (F['depth'] or R['depth']):
+            dsame = F['depth'] and R['depth'] and F['dexpr'] == R['dexpr']
+            row['depth'] = 'IDENTICAL' if dsame else 'DIFFERENT'
+            if not dsame:
+                issues.append('%s %s: SV_Depth %s' % (row['variant'], row['passes'], 'DIFFERENT' if F['depth'] and R['depth'] else 'written by one pass only'))
+        else:
+            row['depth'] = '-'
         expect = spec.get('sc', 'same') if mode == 'ShadowCaster' else 'same'
+        if mode == 'ShadowCaster':
+            for kw, rel in spec.get('sc_variants', {}).items():
+                if kw in variant: expect = rel
         fk, rk = F['kills'], R['kills']
-        if expect == 'none':
+        if expect == 'own':
+            ok, row['clip'] = True, 'own (light-facing impostor, by design)'
+        elif expect == 'none':
             ok = len(rk) == 0
             row['clip'] = ('none (by design)' if ok else 'HAS CLIP (expected none)') + (', Forward has %d' % len(fk) if fk else '')
         elif not fk and not rk:
@@ -728,6 +802,8 @@ def analyse(jobs_out, spec, variant, parsed):
         if mode != 'ShadowCaster' and cull_f.lower() != cull_r.lower():
             issues.append('%s %s: cull %s vs %s' % (row['variant'], row['passes'], cull_f, cull_r))
         row['precise'] = '%d/%d ; %d/%d' % (F['prec'] + R['prec']) if mode != 'ShadowCaster' else '-'
+        if mode != 'ShadowCaster' and F['depth'] and R['depth']:
+            row['precise'] += ' | depth %d/%d ; %d/%d' % (F['dprec'] + R['dprec'])
         row['vs'] = '%d / %d' % (F['vslots'], R['vslots'])
         row['ps'] = '%d / %d' % (F['pslots'], R['pslots'])
         rows.append(row)
@@ -785,7 +861,7 @@ def main():
             rows, issues = analyse(jo, s, var, parsed[s['name']])
             allrows += rows
             allissues += ['%s: %s' % (s['name'], i) for i in issues]
-    cols = ['shader', 'variant', 'passes', 'position', 'clip', 'cull', 'precise', 'vs', 'ps']
+    cols = ['shader', 'variant', 'passes', 'position', 'depth', 'clip', 'cull', 'precise', 'vs', 'ps']
     w = {c: max(len(c), *(len(str(r.get(c, ''))) for r in allrows)) if allrows else len(c) for c in cols}
     print(' | '.join(c.ljust(w[c]) for c in cols))
     print('-+-'.join('-' * w[c] for c in cols))

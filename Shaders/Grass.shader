@@ -1976,6 +1976,7 @@ Shader "MarchingCubes/Grass"
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "Sky/SkyShadow.hlsl"
 
             TEXTURE2D(_GrassVeinTex);  SAMPLER(sampler_GrassVeinTex);
             TEXTURE2D(_GrassGlossTex); SAMPLER(sampler_GrassGlossTex);
@@ -2101,6 +2102,7 @@ Shader "MarchingCubes/Grass"
                 [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
                     L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
             #endif
+                L.color *= SkySunShadow(posWS);
                 // Beyond shadowDistance no blade casts (Task 7), so the far field would read brighter than the near one,
                 // which the blades shadow themselves: a cheap fake, the sun dimmed toward the root by up to
                 // _GrassShadow.z x (1 - t), faded in over the casters' own cutoff band. Multiplies the terrain's real

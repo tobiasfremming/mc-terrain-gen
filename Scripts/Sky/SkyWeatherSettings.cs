@@ -19,6 +19,10 @@ public class SkyWeatherSettings
     public Vector2 cloudGain = Vector2.one;
     [Tooltip("Seconds a cloud layer takes to fade out before another kind takes its place, and to fade in again.")]
     [Range(1f, 60f)] public float changeSeconds = 12f;
+    [Tooltip("The clouds drift this much faster than the wind blows.")]
+    [Range(0f, 20f)] public float driftGain = 1f;
+    [Tooltip("How much a full cover of cloud dims and greys the light the sky gives the land.")]
+    [Range(0f, 1f)] public float overcastDims = 0.75f;
     [Tooltip("Seconds a layer's drift takes to follow the wind.")]
     [Range(0.5f, 60f)] public float windEase = 8f;
     [Tooltip("The wind above the mountains grows by this share per km, and turns by veer degrees per km (right in the north): layers slide over each other.")]

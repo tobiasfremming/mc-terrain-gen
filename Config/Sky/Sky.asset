@@ -44,7 +44,7 @@ MonoBehaviour:
     longitude: 0
     utcOffset: 0
   clouds:
-    enabled: 0
+    enabled: 1
     low:
       kind: 0
       coverage: 0.25
@@ -85,7 +85,7 @@ MonoBehaviour:
     glow: 0.72
     skyLight: 0.85
     lifeAmount: 0.42
-    lifePeriod: 48
+    lifePeriod: 360
     lifeScaleKm: 48
     lifeGrowth: 0.72
     lifeErosion: 0.7
@@ -100,7 +100,7 @@ MonoBehaviour:
     frontDistance: 12
     frontWidth: 24
     frontStrength: 0.85
-    steps: 56
+    steps: 48
     shadowFrames: 96
     reference: 0
   aurora:
@@ -126,12 +126,14 @@ MonoBehaviour:
     steps: 28
     threshold: 0.01
   weather:
-    enabled: 0
+    enabled: 1
     areaKm: 200
     moistureBias: 0
     mountainEffect: 1
     cloudGain: {x: 1, y: 1}
     changeSeconds: 12
+    driftGain: 1
+    overcastDims: 0.75
     windEase: 8
     shearPerKm: 0.09
     veerPerKm: 3
@@ -200,7 +202,7 @@ MonoBehaviour:
   - {fileID: 7200000, guid: 762f988208c13f24b889083cb7b31a33, type: 3}
   - {fileID: 7200000, guid: 50d4d5d238bffa741a5c9eea49e073d5, type: 3}
   - {fileID: 7200000, guid: 91a07d80b770fcd4fb7faaa2e4c4be3b, type: 3}
-  - {fileID: 4800000, guid: 5c4192f5569bf204e851cb4d6416124e, type: 3}
   - {fileID: 4800000, guid: af69b4faa191c89499131c4dfc525c43, type: 3}
   - {fileID: 7200000, guid: 81883237f1a941c7954f16d7247e42f5, type: 3}
   - {fileID: 4800000, guid: 876f1d6004a04cc3b4aff7b5ce384093, type: 3}
+  - {fileID: 7200000, guid: 2f85d6ce4e014f3083a625a116531c3b, type: 3}

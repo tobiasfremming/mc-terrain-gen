@@ -117,6 +117,7 @@ public partial class PlantScatter
     MaterialPropertyBlock[] _gpuReflProps = new MaterialPropertyBlock[0];
     bool[] _gpuSpecies = new bool[0];                     // per table species: its materials have the procedural path
     byte[] _gpuLodMask = new byte[0];                     // per table species: LOD slots a resident plot can fill this frame
+    bool[] _gpuLodDone = new bool[0];                     // per table species: the mask holds every slot SelectLod knows for it, no plot can add one
     MaterialPropertyBlock[] _gpuProps = new MaterialPropertyBlock[0];   // per bucket
     int _gpuDrawCalls;
 
@@ -159,7 +160,7 @@ public partial class PlantScatter
         if (cam == null) return;
 
         int n = _table.Length;
-        if (_gpuSpecies.Length != n) { _gpuSpecies = new bool[n]; _gpuLodMask = new byte[n]; }
+        if (_gpuSpecies.Length != n) { _gpuSpecies = new bool[n]; _gpuLodMask = new byte[n]; _gpuLodDone = new bool[n]; }
         bool any = false;
         for (int i = 0; i < n; i++)
         {
@@ -170,6 +171,7 @@ public partial class PlantScatter
                     && (!set.HasImpostor || SupportsGpuDraw(set.impostorMaterial)));
             _gpuSpecies[i] = ok;
             _gpuLodMask[i] = 0;
+            _gpuLodDone[i] = false;
             any |= ok;
         }
         if (!ReferenceEquals(_noMarkerLoggedTable, _table)) { _noMarkerLoggedTable = _table; LogNoMarkerSpecies(); }
@@ -197,6 +199,7 @@ public partial class PlantScatter
     {
         if (!residentPlot || !_gpuSpecies[si]) return false;
         _gpuLodMask[si] |= (byte)LodSlotsInRange(nearDist, farDist, _cull2[si], _imp2[si], _lod1sq[si], _lod2sq[si], _useLod[si], _hasImpostor[si]);
+        _gpuLodDone[si] = _gpuLodMask[si] == ((_useLod[si] ? 7 : 1) | (_hasImpostor[si] ? 1 << kImpostorLod : 0));
         return true;
     }
 
@@ -222,7 +225,8 @@ public partial class PlantScatter
         return mask;
     }
 
-    bool GpuResidentPlot(long key) => _gpuDrawActive && _gpuPool.IsResident(key);
+    // _gpuPool.IsResident(its key), without the lookup.
+    bool GpuResidentPlot(Plot plot) => _gpuDrawActive && plot.gpuEpoch == _gpuPool.Epoch;
 
     Light _fallbackSun;
     bool _fallbackSunLogged;

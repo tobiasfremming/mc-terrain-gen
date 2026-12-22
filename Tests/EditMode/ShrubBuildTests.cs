@@ -302,9 +302,9 @@ namespace TerrainGen.Tests
             finally { Release(d); }
         }
 
-                // Only the canes go into the soil: side shoots, petiole twigs, leaves and volumes stay above it.
+        // Only the canes come down to the ground: side shoots, petiole twigs, leaves and volumes stay well above it.
         [Test]
-        public void Bramble_OnlyCanesEnterTheGround()
+        public void Bramble_OnlyCanesComeDownToTheGround()
         {
             ShrubData d = BuildBramble(17u);
             try
@@ -390,10 +390,11 @@ namespace TerrainGen.Tests
         }
 
         // Wind on the curved ground at 9 / 20 / 30 m/s (gusting, with a downdraft): with the clamp (lift 0.5 x
-        // tipClearance over the instance's 4 x 4 ground grid) no clampable segment end goes below the TRUE ground; the
-        // same run without it does (so the test can fail). Harness TIPGROUND seed 5: lowest end 1.34 cm, without -15 cm.
+        // tipClearance over the instance's 4 x 4 ground grid) no point of the drawn centreline (t = 0.25, 0.5, 0.75, 1 of
+        // every segment, nlerp(q0, q1, t)) whose rest position is above the TRUE ground goes below it; the same run without
+        // the clamp does (so the test can fail). Harness TIPGROUND seed 5: lowest 0.34 cm, without -15 cm.
         [Test]
-        public void Bramble_GroundClampKeepsEndsAboveGround()
+        public void Bramble_GroundClampKeepsCanesAboveGround()
         {
             ShrubSpecies sp = Bramble();
             SeatOnCurvedGround(out Vector3 pos, out Quaternion rot);
@@ -403,8 +404,14 @@ namespace TerrainGen.Tests
                 float lift = 0.5f * sp.build.tipClearance;
                 ShrubGround.Grid g = ShrubGround.InstanceGrid(d, CurvedGround, pos, rot, 1f);
                 var inv = new Quaternion(-rot.x, -rot.y, -rot.z, rot.w);
-                var clampable = new bool[d.Segments.Length];
-                for (int i = 0; i < d.Segments.Length; i++) { Vector3 e = d.Segments[i].End; clampable[i] = e.y >= g.At(e.x, e.z) + lift; }
+                float[] ts = { 0.25f, 0.5f, 0.75f, 1f };
+                var above = new bool[d.Segments.Length * 4];
+                for (int i = 0; i < d.Segments.Length; i++)
+                    for (int q = 0; q < 4; q++)
+                    {
+                        Vector3 r = pos + ShrubGround.Rotate(rot, d.Segments[i].PointAt(ts[q]));
+                        above[4 * i + q] = r.y >= CurvedGround(r.x, r.z);
+                    }
                 foreach (float U in new[] { 9f, 20f, 30f })
                     foreach (bool on in new[] { true, false })
                     {
@@ -422,13 +429,14 @@ namespace TerrainGen.Tests
                                 return new Vector4(o.x, o.y, o.z, U < 10f ? 0.3f : 1f);
                             }, dt, t, false, null, on ? g : null, on ? lift : 0f);
                             for (int i = 0; i < d.Segments.Length; i++)
-                            {
-                                if (!clampable[i]) continue;
-                                Vector3 e = pos + ShrubGround.Rotate(rot, ShrubWindModel.MovePoint(st.frames[i], d.Segments[i], 1f, d.Segments[i].End));
-                                float gap = e.y - CurvedGround(e.x, e.z);
-                                lowest = Mathf.Min(lowest, gap);
-                                if (on) Assert.That(gap, Is.GreaterThanOrEqualTo(0f), $"segment {i} end below the ground at {U} m/s, {t:F2} s");
-                            }
+                                for (int q = 0; q < 4; q++)
+                                {
+                                    if (!above[4 * i + q]) continue;
+                                    Vector3 e = pos + ShrubGround.Rotate(rot, ShrubWindModel.LinePoint(d, st, i, ts[q]));
+                                    float gap = e.y - CurvedGround(e.x, e.z);
+                                    lowest = Mathf.Min(lowest, gap);
+                                    if (on) Assert.That(gap, Is.GreaterThanOrEqualTo(0f), $"segment {i} t {ts[q]} below the ground at {U} m/s, {t:F2} s");
+                                }
                         }
                         if (!on && U >= 20f) Assert.That(lowest, Is.LessThan(0f), $"without the clamp the canes should dip at {U} m/s (else this test proves nothing)");
                     }
@@ -436,8 +444,9 @@ namespace TerrainGen.Tests
             finally { Release(d); }
         }
 
-                // The ShrubSystem instance box holds a seated (tilted) bramble in a 30 m/s pose (rule: every bound holds every
-        // wind pose); the lab tilts brambles onto the ground plane.
+        // The ShrubSystem instance box holds a seated (tilted) bramble in a 30 m/s pose, with and without the ground clamp
+        // (rule: every bound holds every wind pose; the clamp turns segments further than the springs); the lab tilts
+        // brambles onto the ground plane.
         [Test]
         public void Bramble_InstanceBoundsHoldWindPose()
         {
@@ -448,16 +457,23 @@ namespace TerrainGen.Tests
                 var pos = new Vector3(2f, 0.5f, 1f);
                 Quaternion rot = ShrubGround.TiltTo(new Vector3(-0.2f, 1f, 0.1f).normalized);
                 Bounds b = ShrubSystemCpu.InstanceBounds(p.variants[0], pos, rot, 1f);
-                var st = ShrubWindModel.CreateState(d);
-                const float dt = 1f / 60f;
-                ShrubWindModel.Step(d, st, x => Vector4.zero, dt, 0f, true);
-                for (int k = 0; k < 180; k++) ShrubWindModel.Step(d, st, x => new Vector4(30f, 0f, 0f, 1f), dt, k * dt, false);
-                for (int i = 0; i < d.Segments.Length; i++)
-                    foreach (float t in new[] { 0f, 1f })
-                    {
-                        Vector3 w = pos + ShrubGround.Rotate(rot, ShrubWindModel.LinePoint(d, st, i, t));
-                        Assert.That(b.Contains(w) || (b.ClosestPoint(w) - w).magnitude < 1e-4f, "segment " + i + " t " + t + " at " + w + " outside " + b);
-                    }
+                ShrubGround.Footprint(d, 0.5f, out Vector2 fmin, out Vector2 fmax);
+                ShrubGround.Grid flat = ShrubGround.Grid.Build(null, fmin, fmax);
+                float lift = 0.5f * Bramble().build.tipClearance;
+                foreach (bool clamp in new[] { false, true })
+                {
+                    var st = ShrubWindModel.CreateState(d);
+                    const float dt = 1f / 60f;
+                    ShrubWindModel.Step(d, st, x => Vector4.zero, dt, 0f, true);
+                    for (int k = 0; k < 180; k++)
+                        ShrubWindModel.Step(d, st, x => new Vector4(30f, clamp ? -4.5f : 0f, 0f, 1f), dt, k * dt, false, null, clamp ? flat : null, clamp ? lift : 0f);
+                    for (int i = 0; i < d.Segments.Length; i++)
+                        foreach (float t in new[] { 0f, 0.5f, 1f })
+                        {
+                            Vector3 w = pos + ShrubGround.Rotate(rot, ShrubWindModel.LinePoint(d, st, i, t));
+                            Assert.That(b.Contains(w) || (b.ClosestPoint(w) - w).magnitude < 1e-4f, (clamp ? "clamped " : "") + "segment " + i + " t " + t + " at " + w + " outside " + b);
+                        }
+                }
             }
             finally { Release(d); }
         }
@@ -501,6 +517,100 @@ namespace TerrainGen.Tests
                     Assert.That(g.At(x, z), Is.EqualTo(f(x, z)).Within(1e-4f), $"grid at {x}, {z}");
                 }
             Assert.That(g.At(5f, 0.3f), Is.EqualTo(g.At(1.8f, 0.3f)).Within(1e-6f), "clamped to the edge outside");
+        }
+
+        // ---- berries and flowers (bramble plan 2026-12-22 Task 3); one seed per test ---------------------------------
+        // In 30 m/s gusts every berry / flower stays on its stalk and its stalk on its shoot: the moved stalk base inside
+        // the shoot's drawn bark (the tube ring at its t), the calyx a stalk length away, a berry's centre 1.2 r beyond.
+        [Test]
+        public void Bramble_BerriesStayOnTheirStalksIn30msGusts()
+        {
+            ShrubSpecies sp = Bramble();
+            ShrubData d = BuildBramble(5u);
+            try
+            {
+                Assert.That(d.Parts.Length, Is.GreaterThan(0), "the bramble has berries / flowers");
+                var st = ShrubWindModel.CreateState(d);
+                const float dt = 1f / 60f;
+                ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true);
+                for (int k = 0; k < 180; k++)
+                {
+                    float t = k * dt;
+                    ShrubWindModel.Step(d, st, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(3f * t + p.x)), 0f, 9f * Mathf.Cos(2.3f * t), 1f), dt, t, false);
+                    if (k % 30 != 29) continue;
+                    for (int i = 0; i < d.Parts.Length; i++)
+                    {
+                        ShrubPart pt = d.Parts[i];
+                        Vector3 b = ShrubWindModel.PartBase(d, st, pt), c = ShrubWindModel.PartCalyx(d, st, pt);
+                        ShrubTubeCpu.RingAt(d, sp.build, pt.Segment, pt.T, st, out Vector3 rc, out _, out float rr);
+                        Assert.That((b - rc).magnitude, Is.LessThanOrEqualTo(rr + 1e-5f), $"part {i}: stalk base outside its shoot's bark at {t:F2} s");
+                        Assert.That((c - b).magnitude, Is.EqualTo(pt.StalkLength).Within(1e-5f), $"part {i}: stalk length");
+                        if (pt.Kind == ShrubPart.KindBerry)
+                            Assert.That((ShrubWindModel.BerryCentre(d, st, pt) - c).magnitude, Is.EqualTo(ShrubPart.BerryElongation * pt.Radius).Within(1e-5f), $"berry {i} centre");
+                    }
+                }
+            }
+            finally { Release(d); }
+        }
+
+        // Ripeness comes from a per-berry hash: two builds agree record for record; a fruiting bramble is mostly red and
+        // black; every part sits on a side shoot (level 1).
+        [Test]
+        public void Bramble_RipenessMixIsDeterministic()
+        {
+            ShrubData a = BuildBramble(17u), b = BuildBramble(17u);
+            try
+            {
+                Assert.That(a.Parts.Length, Is.EqualTo(b.Parts.Length));
+                for (int i = 0; i < a.Parts.Length; i++) Assert.That(a.Parts[i], Is.EqualTo(b.Parts[i]), $"part {i}");
+                int green = 0, ripeish = 0;
+                foreach (var p in a.Parts)
+                {
+                    Assert.That(a.Segments[p.Segment].level, Is.EqualTo(1), "parts sit on side shoots");
+                    if (p.Kind != ShrubPart.KindBerry) continue;
+                    if (p.Ripeness < 0.3f) green++; else ripeish++;
+                }
+                Assert.That(ripeish, Is.GreaterThan(green), "mostly red and black berries");
+            }
+            finally { Release(a); Release(b); }
+        }
+
+        // The hazel has none: no records, nothing drawn, no buffers.
+        [Test]
+        public void Hazel_HasNoBerriesOrFlowers()
+        {
+            ShrubData d = BuildOnce(11u);
+            try
+            {
+                Assert.That(d.Parts.Length, Is.EqualTo(0));
+                Assert.That(d.BerryCount + d.FlowerCount, Is.EqualTo(0));
+            }
+            finally { Release(d); }
+        }
+
+        // Budgets and the record: counts within the species caps, the 32-byte stride, nothing near the ground, and the
+        // cull sphere (stalk + reach around the segment line point) holds the drawn body.
+        [Test]
+        public void Bramble_BerryAndFlowerBudgets()
+        {
+            ShrubSpecies sp = Bramble();
+            ShrubData d = BuildBramble(44u);
+            try
+            {
+                Assert.That(System.Runtime.InteropServices.Marshal.SizeOf<ShrubPart>(), Is.EqualTo(ShrubPart.Stride).And.EqualTo(32));
+                Assert.That(d.BerryCount, Is.GreaterThan(0).And.LessThanOrEqualTo(sp.build.maxBerries));
+                Assert.That(d.FlowerCount, Is.LessThanOrEqualTo(sp.build.maxFlowers));
+                Assert.That(d.Parts.Length, Is.EqualTo(d.BerryCount + d.FlowerCount));
+                foreach (var p in d.Parts)
+                {
+                    Vector3 line = d.Segments[p.Segment].PointAt(p.T);
+                    Vector3 c = p.Kind == ShrubPart.KindBerry ? ShrubWindModel.BerryCentre(d, null, p) : ShrubWindModel.PartCalyx(d, null, p);
+                    float body = (p.Kind == ShrubPart.KindBerry ? 1.34f : 1.09f) * p.Radius;
+                    Assert.That((c - line).magnitude + body, Is.LessThanOrEqualTo(p.StalkLength + p.Reach + 1e-4f), "cull sphere holds the part");
+                    Assert.That(c.y - (p.Kind == ShrubPart.KindBerry ? 1.2f : 1f) * p.Radius, Is.GreaterThan(sp.build.partGroundClearance - 1e-3f), "clear of the ground");
+                }
+            }
+            finally { Release(d); }
         }
     }
 }

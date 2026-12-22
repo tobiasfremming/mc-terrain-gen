@@ -72,6 +72,7 @@ Shader "MarchingCubes/Plant"
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "PlantColor.hlsl"
             #include "AntiAliasing.hlsl"
+            #include "Sky/SkyShadow.hlsl"
 
             struct Attributes
             {
@@ -127,7 +128,7 @@ Shader "MarchingCubes/Plant"
                 diffuse = max(diffuse, _Ambient);
                 half4 n4 = half4(n, 1.0h);
                 half3 sh = max(half3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4)), 0.0h);
-                half3 lit = albedo * (_MainLightColor.rgb * diffuse + sh);
+                half3 lit = albedo * (_MainLightColor.rgb * (diffuse * (half)SkySunShadow(i.positionWS)) + sh);
 
                 half emissive = 1.0h - i.color.a;
                 // emissive parts show their albedo unlit and brightened, but

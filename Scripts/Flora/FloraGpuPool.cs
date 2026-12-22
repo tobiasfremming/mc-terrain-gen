@@ -112,6 +112,10 @@ public sealed class FloraGpuPool : System.IDisposable
     // Flushes pending count writes first, so whoever binds it sees this frame's plots.
     public GraphicsBuffer SlotCounts { get { Commit(); return _slotCounts; } }
     public int Generation => _generation;
+    // Changes, to a value no pool has had, whenever every plot is dropped at once. Between two changes a plot stays
+    // resident from its Upload to its Free. Never 0.
+    public int Epoch { get; private set; } = ++s_epoch;
+    static int s_epoch;
     public int SlotCapacity => _slotCapacity;
     public int MaxSlots => _maxSlots;
     public int LiveSlots => _slotCapacity - _free.Count;
@@ -230,6 +234,7 @@ public sealed class FloraGpuPool : System.IDisposable
     public void Reset(int generation)
     {
         _generation = generation;
+        Epoch = ++s_epoch;
         _plots.Clear();
         System.Array.Clear(_count, 0, _count.Length);
         if (_slotCounts != null) _slotCounts.SetData(_count);
@@ -291,6 +296,7 @@ public sealed class FloraGpuPool : System.IDisposable
             // No copy shader: the new buffer holds nothing, so nothing is resident.
             if (!_copyWarned) Debug.LogWarning($"[FloraGpuPool] Resources/{CopyShaderResource}.compute missing: the pool grew by dropping every plot; they are re-uploaded.");
             _copyWarned = true;
+            Epoch = ++s_epoch;
             _plots.Clear();
             System.Array.Clear(_count, 0, _count.Length);
             _slotCounts.SetData(_count);

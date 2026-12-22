@@ -12,6 +12,7 @@
 #define CREATURE_FUR_LIGHTING_INCLUDED
 
 #include "../../Shaders/AntiAliasing.hlsl"
+#include "../../Shaders/Sky/SkyShadow.hlsl"
 
 half3 FurShade(float3 posWS, float3 T, float3 N, half3 albedo, half t, float2 screenUV, float specVar)
 {
@@ -21,6 +22,7 @@ half3 FurShade(float3 posWS, float3 T, float3 N, half3 albedo, half t, float2 sc
     float4 shadowCoord = TransformWorldToShadowCoord(posWS);
 #endif
     Light light = GetMainLight(shadowCoord, posWS, half4(1.0h, 1.0h, 1.0h, 1.0h));
+    light.color *= (half)SkySunShadow(posWS);
     AmbientOcclusionFactor ao = GetScreenSpaceAmbientOcclusion(screenUV);
     half shadow = light.shadowAttenuation * light.distanceAttenuation * ao.directAmbientOcclusion;
 

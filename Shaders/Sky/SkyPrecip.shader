@@ -20,6 +20,7 @@ Shader "MarchingCubes/SkyPrecip"
             #pragma fragment Frag
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "SkyShadow.hlsl"
 
             struct SkyDrop { float3 pos; float age; float3 vel; uint seed; };
             StructuredBuffer<SkyDrop> _PrDrops;
@@ -27,6 +28,8 @@ Shader "MarchingCubes/SkyPrecip"
             float4 _PrDraw;     // x particles that count (the last ones fade in), y share of snow, z shutter (s), w time (s)
             float4 _PrCamera;   // xyz velocity of the camera (m/s), w opacity
             float4 _PrBox;      // xyz middle of the box, w half its width (m)
+            float4 _PrUpLight, _PrSideLight;     // the ambient light from above and from the sides, without a strike's flash
+            float _PrLight;     // from the light the scene's materials get to that of the sky behind the drops
 
             struct Varyings
             {
@@ -53,27 +56,28 @@ Shader "MarchingCubes/SkyPrecip"
                 float dist = max(length(toCam), 1e-3), pixel = 2.0 * dist / (abs(UNITY_MATRIX_P._m11) * _ScreenParams.y);
                 float3 V = toCam / dist, v = p.vel - _PrCamera.xyz;
                 float r = Rand(p.seed, 8), turn = _PrDraw.w * lerp(1.5, 5.0, Rand(p.seed, 9)) + 6.2831853 * Rand(p.seed, 10);
-                float size = snow ? lerp(0.0038, 0.0110, r) : lerp(0.0007, 0.0014, r);      // half width, m
+                float size = snow ? lerp(0.0038, 0.0110, r) : lerp(0.0012, 0.0024, r);      // half width, m; rain wider than it is, or it is not seen
                 float flat = snow ? lerp(0.45, 1.0, abs(cos(turn))) : 1.0;                  // a flake turns its edge toward us and back
                 float wide = max(size * flat, 0.7 * pixel);
                 float3 across = v - V * dot(v, V);
                 float speed = length(across);
                 float3 A = speed > 0.05 ? across / speed : normalize(UNITY_MATRIX_V[1].xyz), S = normalize(cross(A, V));
-                float along = 0.5 * speed * _PrDraw.z + max(size, 0.7 * pixel);
+                float along = 0.5 * speed * (snow ? 0.3 : 1.0) * _PrDraw.z + max(size, 0.7 * pixel);
                 float3 at = p.pos + S * (corner.x * wide) + A * (corner.y * along);
 
-                float alpha = snow ? 0.75 : 0.42;
+                float alpha = snow ? 0.90 : 0.60;
                 alpha *= min(1.0, size * flat / wide) * min(1.0, 3.0 * max(size, 0.7 * pixel) / along + (snow ? 0.0 : 0.55));   // light spread along the streak
                 float2 off = abs(p.pos.xz - _PrBox.xz) / _PrBox.w;
-                alpha *= (1.0 - smoothstep(0.70, 1.0, max(off.x, off.y))) * smoothstep(0.25, 0.9, dist) * saturate(p.age * 8.0);
+                alpha *= (1.0 - smoothstep(0.70, 1.0, max(off.x, off.y))) * smoothstep(0.5, 1.6, dist) * saturate(p.age * 8.0);
                 alpha *= saturate((_PrDraw.x - iid) / max(1.0, 0.06 * _PrDraw.x)) * _PrCamera.w;
 
                 Light sun = GetMainLight();
+                sun.color *= SkySunShadow(p.pos);
                 float mu = dot(-V, sun.direction);
-                half3 sky = SampleSH(half3(0.0h, 1.0h, 0.0h)), side = SampleSH((half3)-V);
+                half3 sky = (half3)_PrUpLight.rgb, side = (half3)_PrSideLight.rgb;
                 half3 light = snow ? 0.75h * sky + 0.25h * side + sun.color * (half)(0.12 + 1.2 * HG(mu, 0.30))
                                    : 0.45h * sky + 0.35h * side + sun.color * (half)(1.6 * (0.76 * HG(mu, 0.63) + 0.24 / (4.0 * PI)));
-                light += (half3)(_SkyFlash.rgb * _SkyExposure.x * (snow ? 0.55 : 1.0));
+                light = light * (half)_PrLight + (half3)(_SkyFlash.rgb * _SkyExposure.x * (snow ? 0.55 : 1.0));
 
                 Varyings o;
                 o.positionCS = alpha > 0.002 && p.age >= 0.0 ? TransformWorldToHClip(at) : float4(2.0, 2.0, 2.0, 1.0);

@@ -52,6 +52,13 @@ public sealed class ShrubData
     // below the ground is listed too). Empty for species without rooting canes. CPU only (tests, harness), not uploaded.
     public int[] GroundedTips = System.Array.Empty<int>();
     public int CaneCount;           // level 0 axes (stems / canes)
+
+    // Berries and flowers (bramble plan 2026-12-22 Task 3; ShrubBuildSettings.berryClusterChance > 0): clusters at the
+    // side-shoot ends, one 32-byte record per berry or flower, pinned to its shoot like a leaf (stalk base on the
+    // segment line at t). Drawn by Shrub.shader _SHRUB_PART, culled by the leaf cull kernels (the record shares the
+    // ShrubLeaf words the cull reads). Empty for species without them (the hazel).
+    public ShrubPart[] Parts = System.Array.Empty<ShrubPart>();
+    public int BerryCount, FlowerCount;
 }
 
 public sealed class ShrubBarkGeometry
@@ -197,6 +204,70 @@ public struct ShrubLeaf
     public float Roll => (rollHash & 0xFFFFu) / 65535f * (2f * Mathf.PI);
     public uint Hash16 => rollHash >> 16;
     public Vector3 Normal => ShrubPack.DecodeNormal(Tip, Roll);
+}
+
+// One berry or flower (bramble plan 2026-12-22 Task 3). 32 bytes, the ShrubLeaf layout where the leaf cull reads it
+// (words 0, 1 and 5: volume + thinning rank, segment + t, f16 reach | f16 stalk), so ShrubWind.compute's and
+// ShrubSystem.compute's CSLeafCull cull a part buffer bound as their _Leaves unchanged: the cull sphere is the moved
+// segment line point at t with radius (stalk + reach) x grow + 0.02 m (reach includes the base offset).
+//
+//   HLSL mirror (ShrubCommon.hlsl):
+//   struct ShrubPart {
+//       uint volumeRank;    // bits 0..15 the nearest leaf volume (distance thinning), 16..31 thinning rank (unorm16)
+//       uint segmentT;      // bits 0..19 the shoot segment the stalk sits on, 20..31 t along it (unorm12)
+//       uint baseXY;        // f16 x | f16 y << 16 of the stalk base's rest offset from the segment line point at t: the
+//       uint baseZ;         // f16 z (| 16 spare bits, 0): the base sits on the shoot's BARK centreline (a shoot thicker
+//                           // than straightBelowRadius is a Hermite curve, up to ~5 mm off its segment line), and like
+//                           // every bark vertex it moves by the segment's frame at t, so it stays inside the drawn shoot
+//       uint stalkOct;      // rest stalk direction, octahedral snorm16 x | y << 16 (object space)
+//       uint reachStalk;    // f16 reach beyond the stalk end, from the line point (body + base offset) | f16 stalk length << 16
+//       uint kindRipeSize;  // bits 0..1 kind (0 berry, 1 flower), 8..15 ripeness unorm8 (berry: 0 green, 0.5 red,
+//                           // 1 black), 16..31 f16 body radius (berry: across; it is 1.2 x longer along its axis)
+//       uint rollHash;      // bits 0..15 spin about the stalk axis (unorm16 of 2 pi), 16..31 hash
+//   };
+//
+// Moved: base = pivot + nlerp(q0, q1, t) (linePoint + offset - pivot); calyx = base + nlerp(q0, q1, t) (stalkDir x stalk
+// length). A berry's centre is calyx + 1.2 r along the stalk direction; its frame (the drupelet texture's,
+// Textures/Shrub/SOURCES.md) has +Z from the centre back to the calyx and X / Y spun by the roll. A flower faces along
+// the stalk.
+[Serializable, StructLayout(LayoutKind.Sequential)]
+public struct ShrubPart
+{
+    public uint volumeRank;
+    public uint segmentT;
+    public uint baseXY;
+    public uint baseZ;
+    public uint stalkOct;
+    public uint reachStalk;
+    public uint kindRipeSize;
+    public uint rollHash;
+
+    public const int Stride = 32;
+    public const int KindBerry = 0, KindFlower = 1;
+    public const float BerryElongation = 1.2f;   // a berry is this much longer along its axis than across
+
+    public int Volume => (int)(volumeRank & 0xFFFFu);
+    public float Rank => (volumeRank >> 16) / 65535f;
+    public int Segment => (int)(segmentT & 0xFFFFFu);
+    public float T => (segmentT >> 20) / 4095f;
+    public Vector3 BaseOffset => new Vector3(ShrubPack.HalfToFloat((ushort)(baseXY & 0xFFFFu)), ShrubPack.HalfToFloat((ushort)(baseXY >> 16)),
+                                             ShrubPack.HalfToFloat((ushort)(baseZ & 0xFFFFu)));
+    public Vector3 StalkDir => ShrubPack.OctDecode(stalkOct);
+    public float Reach => ShrubPack.HalfToFloat((ushort)(reachStalk & 0xFFFFu));
+    public float StalkLength => ShrubPack.HalfToFloat((ushort)(reachStalk >> 16));
+    public Vector3 Stalk => StalkDir * StalkLength;
+    public int Kind => (int)(kindRipeSize & 3u);
+    public float Ripeness => ((kindRipeSize >> 8) & 0xFFu) / 255f;
+    public float Radius => ShrubPack.HalfToFloat((ushort)(kindRipeSize >> 16));
+    public float Roll => (rollHash & 0xFFFFu) / 65535f * (2f * Mathf.PI);
+    public uint Hash16 => rollHash >> 16;
+    // The leaf record the cull kernels read (same 32 bytes; only words 0, 1, 5 mean the same).
+    public ShrubLeaf AsLeaf() => new ShrubLeaf
+    {
+        volumeRank = volumeRank, segmentT = segmentT,
+        localPos = new Vector3(BitConverter.Int32BitsToSingle((int)baseXY), BitConverter.Int32BitsToSingle((int)baseZ), BitConverter.Int32BitsToSingle((int)stalkOct)),
+        sizePetiole = reachStalk, tipOct = kindRipeSize, rollHash = rollHash,
+    };
 }
 
 // ---- ShrubSystem records (shrub GPU system plan, Task 5; HLSL mirrors in Shaders/Compute/ShrubCommon.hlsl) ----------

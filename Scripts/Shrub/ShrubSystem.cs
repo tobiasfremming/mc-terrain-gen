@@ -49,6 +49,8 @@ public class ShrubSystemSettings
     public int barkListCapacity = 256;
     [Tooltip("Entries per tube list (bins 0-2 and the shadow list; 0 = no tube lists, barkMode Tubes then draws the mesh bark).")]
     public int tubeListCapacity = 16384;
+    [Tooltip("Entries per berry / flower list (near, far, shadow; bramble plan 2026-12-22 Task 3). Allocated only for a species with parts.")]
+    public int partListCapacity = 4096;
 
     [Header("Bark tubes (barkMode Tubes)")]
     [Tooltip("The ring template the tube shadow list is drawn with: 1 (5 sides, 2 rings a segment) or 2 (3 sides, 1 ring; cheaper, coarser shadow).")]
@@ -68,8 +70,10 @@ public struct ShrubSystemStats
     public int leavesNear, leavesFar, leavesShadow, leavesFrustum, leavesOccluded;
     public int tubesBin0, tubesBin1, tubesBin2, tubesShadow, tubesFrustum, tubesOccluded;
     public int barkVertsSubmitted, barkInstancesDrawn, barkShadowOnlyDrawn;
+    // berries + flowers (bramble plan 2026-12-22 Task 3; 0 without parts)
+    public int partsNear, partsFar, partsShadow, partsFrustum, partsOccluded;
     // 0..1: the fullest list of each kind (1 = at capacity, entries may be dropped)
-    public float leafListFull, barkListFull, tubeListFull;
+    public float leafListFull, barkListFull, tubeListFull, partListFull;
 }
 
 // Every shrub of one species through one instanced system (shrub GPU system plan, Task 5), like a GrassSystem layer:
@@ -114,6 +118,13 @@ public sealed class ShrubSystem : IDisposable
     public Camera statsCamera;
     [Tooltip("Copy and read back the stats (two small CopyBuffers per frame + a readback twice a second). Off: no stats cost; Stats keeps its last value. GrassLab turns it on while the F1 HUD shows.")]
     public bool collectStats = true;
+    // Berries and flowers (bramble plan 2026-12-22 Task 3): Materials/ShrubPartInstanced.mat (_SHRUB_PART + _SHRUB_INSTANCED).
+    // Set before the first Tick. Null, or no variant with parts (the hazel): no part buffers, dispatches or draws. Drawn
+    // and cast with the leaves (drawLeaves, leafShadows): CSLeafCull runs a second time on the part records (read as
+    // leaves) with the part variant table, its own counters and lists.
+    public Material partMaterial;
+    public int BerryCount { get { int n = 0; foreach (var d in _variants) n += d.BerryCount; return n; } }
+    public int FlowerCount { get { int n = 0; foreach (var d in _variants) n += d.FlowerCount; return n; } }
 
     public ShrubSystemSettings Settings => _settings;
     public ShrubSystemStats Stats => _stats;
@@ -167,6 +178,14 @@ public sealed class ShrubSystem : IDisposable
     readonly GraphicsBuffer[] _tubeIdx = new GraphicsBuffer[ShrubTubeCpu.Bins];   // template index buffer per bin
     GraphicsBuffer _counters, _args, _dispatch, _dispatchArgs, _meshCounters, _meshArgs, _meshInit;
     GraphicsBuffer _statsCounters, _statsMesh;
+    // berries and flowers: packed records, the part variant table, lists (near | far | shadow), 43 counter words + the
+    // same-size args, a scratch dispatch buffer (CSShrubClear writes one; the real one keeps the listed instances), the card
+    // indices, the stats copy
+    GraphicsBuffer _parts, _partVariantBuf, _berryList, _partCounters, _partArgs, _partDispatch, _partIndices, _statsPartCounters;
+    MaterialPropertyBlock _mpbPartNear, _mpbPartFar, _mpbPartShadow;
+    readonly int[] _i4PartIdx = new int[4], _i4PartOff = new int[4], _i4PartCaps = new int[4];
+    uint[] _statsP;
+    bool _partsCulled, _statsHadParts;   // this camera's cull ran the parts; the stats camera's last one did
     CommandBuffer _windCmd, _cullCmd;
     int _offNear, _offFar, _offShadow, _offTube, _offBark;
     MaterialPropertyBlock _mpbNear, _mpbFar, _mpbShadow;
@@ -231,7 +250,8 @@ public sealed class ShrubSystem : IDisposable
         // tubes (Task 6)
         kTubes = Shader.PropertyToID("_Tubes"), kTubeLod = Shader.PropertyToID("_ShrubTubeLod"),
         kShTubes = Shader.PropertyToID("_ShrubTubes"), kShTubeBin = Shader.PropertyToID("_ShrubTubeBin"),
-        kShTubeBark0 = Shader.PropertyToID("_ShrubTubeBark0"), kShTubeBark1 = Shader.PropertyToID("_ShrubTubeBark1");
+        kShTubeBark0 = Shader.PropertyToID("_ShrubTubeBark0"), kShTubeBark1 = Shader.PropertyToID("_ShrubTubeBark1"),
+        kShParts = Shader.PropertyToID("_ShrubParts");
 
     // tube: Materials/ShrubTube.mat (_SHRUB_TUBE); may be null (barkMode Tubes then draws the mesh bark).
     public ShrubSystem(ShrubSpecies species, ComputeShader compute, Material barkInstanced, Material leafInstanced, Material tube,
@@ -421,6 +441,8 @@ public sealed class ShrubSystem : IDisposable
         R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves);
         R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _partList); R(ref _tubes);
         R(ref _meshCounters); R(ref _meshArgs); R(ref _meshInit); R(ref _statsMesh);
+        R(ref _parts); R(ref _partVariantBuf); R(ref _berryList); R(ref _partCounters); R(ref _partArgs); R(ref _partDispatch);
+        R(ref _partIndices); R(ref _statsPartCounters);
         _statsGen++; _statsPending = false;
 
         _packed = ShrubSystemCpu.Pack(_variants);
@@ -449,6 +471,24 @@ public sealed class ShrubSystem : IDisposable
         if (p.leaves.Length > 0) _leaves.SetData(p.leaves);
         _tubes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.tubes.Length), ShrubTube.Stride);
         if (p.tubes.Length > 0) _tubes.SetData(p.tubes);
+        // berries and flowers (only a species with them and a part material, set before the first Tick: nothing for the hazel)
+        if (p.maxParts > 0 && _settings.partListCapacity > 0 && partMaterial != null)
+        {
+            _parts = new GraphicsBuffer(GraphicsBuffer.Target.Structured, p.parts.Length, ShrubPart.Stride);
+            _parts.SetData(p.parts);
+            _partVariantBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, p.partVariants.Length, ShrubVariant.Stride);
+            _partVariantBuf.SetData(p.partVariants);
+            _berryList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3 * _settings.partListCapacity, 8);
+            _partCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, CounterWords, 4);
+            _partArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
+            _partArgs.SetData(new uint[CounterWords]);
+            _partDispatch = new GraphicsBuffer(GraphicsBuffer.Target.Structured, DispatchWords, 4);
+            _statsPartCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
+            _statsPartCounters.SetData(new uint[CounterWords]);
+            _partIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, ShrubRenderer.PartIndexCount, 2);
+            _partIndices.SetData(ShrubRenderer.PartIndices());
+            _mpbPartNear ??= new MaterialPropertyBlock(); _mpbPartFar ??= new MaterialPropertyBlock(); _mpbPartShadow ??= new MaterialPropertyBlock();
+        }
         // wind pools (zeroed: CSStep resets a slot when it is assigned; the compose's fresh test handles zero frames)
         _segState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool * p.segStride, SegStateStride);
         _segState.SetData(new Vector4[pool * p.segStride * 3]);
@@ -712,6 +752,12 @@ public sealed class ShrubSystem : IDisposable
         Cull(cmd, cam, eye, !scene);
         cmd.EndSample(CullSampler);
         if (stats) { cmd.CopyBuffer(_counters, _statsCounters); cmd.CopyBuffer(_meshCounters, _statsMesh); }
+        if (stats)
+        {
+            // the stats readback includes the parts only when this cull ran them (key 2 off: no part stats, not stale ones)
+            _statsHadParts = _partsCulled;
+            if (_partsCulled) cmd.CopyBuffer(_partCounters, _statsPartCounters);
+        }
         ctx.ExecuteCommandBuffer(cmd);   // in this camera's submit, before its passes draw
         cmd.Clear();
         Draw(cam, eye);
@@ -747,6 +793,8 @@ public sealed class ShrubSystem : IDisposable
         bool leafCast = casts && leafShadows && drawLeaves;
         bool barkCast = casts && barkShadows && drawBark;
         bool leaves = drawLeaves && p.maxLeaves > 0;
+        bool parts = leaves && PartsActive;   // berries and flowers go with the leaves (key 2)
+        _partsCulled = parts;
         bool tubes = drawBark && TubesActive;
         bool tubeCast = tubes && barkCast;
         int shadowBin = Mathf.Clamp(_settings.tubeShadowBin, 1, 2);
@@ -764,7 +812,9 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeIntParams(cs, kListOffsets, Set4(_i4Offsets, _offNear, _offFar, _offShadow, _offBark));
         cmd.SetComputeIntParams(cs, kTubeOffsets, Set4(_i4TubeOff, _offTube, _offTube + tubeCap, _offTube + 2 * tubeCap, _offTube + 3 * tubeCap));
         cmd.SetComputeIntParams(cs, kCaps, Set4(_i4Caps, leafCap, tubeCap, barkCap, _slotOf.Length));
-        cmd.SetComputeIntParams(cs, kDispatchInit, Set4(_i4Dispatch, leaves ? (p.maxLeaves + 63) / 64 : 0, tubes ? (p.maxTubes + 63) / 64 : 0, 0, 0));
+        // the leaf dispatch's x also covers the parts' second CSLeafCull (threads past a variant's count exit)
+        int leafGroups = leaves ? (Mathf.Max(p.maxLeaves, parts ? p.maxParts : 0) + 63) / 64 : 0;
+        cmd.SetComputeIntParams(cs, kDispatchInit, Set4(_i4Dispatch, leafGroups, tubes ? (p.maxTubes + 63) / 64 : 0, 0, 0));
         cmd.SetComputeVectorParam(cs, kBarkLod, BarkLodParams());
         cmd.SetComputeVectorParam(cs, kEye, eye);
         cmd.SetComputeVectorParam(cs, kThin, ThinParams());
@@ -833,7 +883,50 @@ public sealed class ShrubSystem : IDisposable
         cmd.DispatchCompute(cs, _kFinalize, (Mathf.Max(Draws, _meshLists) + 63) / 64, 1, 1);
         cmd.CopyBuffer(_counters, _args);
         cmd.CopyBuffer(_meshCounters, _meshArgs);
+
+        if (parts) CullParts(cmd, cam, hiZ, tubeCap, barkCap);
     }
+
+    // Berries and flowers of the listed instances, after everything else (bramble plan 2026-12-22 Task 3): the leaf
+    // kernels again, unchanged, on the part records (a ShrubPart is read as a leaf: moved stalk base, stalk + reach,
+    // its volume's thinning, frustum, Hi-Z box, the sun-swept shadow test without Hi-Z) with the part variant table
+    // (firstLeaf / leafCount = the parts'), into their own counters (draws 4-6 = near / far / shadow) and lists.
+    // _MeshWords 0 keeps CSShrubClear / CSFinalize off the mesh-bark counters; the clear writes a scratch dispatch
+    // buffer, so the real one keeps this frame's listed instances (the part cull's y).
+    void CullParts(CommandBuffer cmd, Camera cam, bool hiZ, int tubeCap, int barkCap)
+    {
+        var cs = _cs;
+        int partCap = Mathf.Max(1, _settings.partListCapacity);
+        cmd.SetComputeIntParam(cs, kMeshWords, 0);
+        cmd.SetComputeIntParams(cs, kLeafIndexCounts, Set4(_i4PartIdx, ShrubRenderer.PartIndexCount, ShrubRenderer.PartIndexCount, 0, 0));
+        cmd.SetComputeIntParams(cs, kListOffsets, Set4(_i4PartOff, 0, partCap, 2 * partCap, 0));
+        cmd.SetComputeIntParams(cs, kCaps, Set4(_i4PartCaps, partCap, tubeCap, barkCap, _slotOf.Length));
+        cmd.SetComputeBufferParam(cs, _kClear, kCounters, _partCounters);
+        cmd.SetComputeBufferParam(cs, _kClear, kDispatch, _partDispatch);
+        cmd.SetComputeBufferParam(cs, _kClear, kMeshCounters, _meshCounters);
+        cmd.SetComputeBufferParam(cs, _kClear, kMeshInit, _meshInit);
+        cmd.DispatchCompute(cs, _kClear, 1, 1, 1);
+
+        BindHiZ(cmd, cam, _kLeafCull, hiZ);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kVariants, _partVariantBuf);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kInstances, _instanceBuf);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kSegments, _segments);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kVolumes, _volumes);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kLeaves, _parts);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kSegFramesRO, _segFrames);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kCounters, _partCounters);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kPartList, _berryList);
+        cmd.SetComputeBufferParam(cs, _kLeafCull, kListed, _listed);
+        cmd.DispatchCompute(cs, _kLeafCull, _dispatchArgs, 0);
+
+        cmd.SetComputeBufferParam(cs, _kFinalize, kCounters, _partCounters);
+        cmd.SetComputeBufferParam(cs, _kFinalize, kMeshCounters, _meshCounters);
+        cmd.DispatchCompute(cs, _kFinalize, 1, 1, 1);
+        cmd.CopyBuffer(_partCounters, _partArgs);   // D3D11: no structured view on the args
+    }
+
+    // Parts are culled and drawn: a material, part records and lists.
+    bool PartsActive => partMaterial != null && _parts != null && _packed.maxParts > 0;
 
     // The grass's Hi-Z pyramid for this camera (last frame's depth), bound to this kernel, or none (_ShrubHiZSize.x = 0).
     void BindHiZ(CommandBuffer cmd, Camera cam, int kernel, bool allowed)
@@ -921,6 +1014,7 @@ public sealed class ShrubSystem : IDisposable
         m.SetFloat(kTeeth, _species.teethPerSide);
         m.SetInteger(kLeafRegion, 0);
         m.SetVector(kLodFade, Vector4.zero);
+        ShrubLook.SetBark(m, _species);   // the species' own bark set, if it has one (nothing for the hazel)
     }
 
     void Draw(Camera cam, Vector3 eye)
@@ -956,6 +1050,38 @@ public sealed class ShrubSystem : IDisposable
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbShadow;
             Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafShadow);
+        }
+        if (PartsActive) DrawParts(rp, eye, casts && leafShadows);
+    }
+
+    // Berries and flowers: near / far camera lists (no shadows) + the casters, one indirect draw each over every instance.
+    void DrawParts(RenderParams rp, Vector3 eye, bool cast)
+    {
+        int partCap = Mathf.Max(1, _settings.partListCapacity);
+        void Bind(MaterialPropertyBlock m, int offset)
+        {
+            SetCommon(m, eye);
+            m.SetBuffer(kShParts, _parts);
+            m.SetBuffer(kShVariants, _partVariantBuf);
+            m.SetBuffer(kPartList, _berryList);
+            m.SetInteger(kShListOffset, offset);
+            ShrubLook.SetParts(m, _species);
+        }
+        var pp = rp;
+        pp.material = partMaterial;
+        pp.shadowCastingMode = ShadowCastingMode.Off;
+        Bind(_mpbPartNear, 0);
+        pp.matProps = _mpbPartNear;
+        Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafNear);
+        Bind(_mpbPartFar, partCap);
+        pp.matProps = _mpbPartFar;
+        Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafFar);
+        if (cast)
+        {
+            Bind(_mpbPartShadow, 2 * partCap);
+            pp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+            pp.matProps = _mpbPartShadow;
+            Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafShadow);
         }
     }
 
@@ -1046,13 +1172,22 @@ public sealed class ShrubSystem : IDisposable
         _nextStats = Time.unscaledTime + 0.5f;
         _statsPending = true;
         int gen = _statsGen;
-        int pending = 2;
+        bool withParts = _statsPartCounters != null && PartsActive && _statsHadParts;
+        int pending = withParts ? 3 : 2;
+        if (!withParts) _statsP = null;
         void Done()
         {
             if (--pending > 0 || gen != _statsGen) return;
             _statsPending = false;
             if (_statsC != null && _statsM != null) FillStats(_statsC, _statsM);
         }
+        if (withParts)
+            AsyncGPUReadback.Request(_statsPartCounters, req =>
+            {
+                if (gen != _statsGen) return;
+                _statsP = !req.hasError ? req.GetData<uint>().ToArray() : null;
+                Done();
+            });
         AsyncGPUReadback.Request(_statsCounters, req =>
         {
             if (gen != _statsGen) return;
@@ -1085,6 +1220,14 @@ public sealed class ShrubSystem : IDisposable
             tubesFrustum = (int)c[CTubeFrustum], tubesOccluded = (int)c[CTubeOccluded],
         };
         s.leafListFull = Mathf.Max(s.leavesNear, Mathf.Max(s.leavesFar, s.leavesShadow)) / (float)leafCap;
+        if (_statsP != null && _statsP.Length >= CounterWords)
+        {
+            uint[] q = _statsP;
+            s.partsNear = (int)q[DrawLeafNear * DrawWords + 1]; s.partsFar = (int)q[DrawLeafFar * DrawWords + 1];
+            s.partsShadow = (int)q[DrawLeafShadow * DrawWords + 1];
+            s.partsFrustum = (int)q[CLeafFrustum]; s.partsOccluded = (int)q[CLeafOccluded];
+            s.partListFull = Mathf.Max(s.partsNear, Mathf.Max(s.partsFar, s.partsShadow)) / (float)Mathf.Max(1, _settings.partListCapacity);
+        }
         s.tubeListFull = tubeCap > 0 ? Mathf.Max(Mathf.Max(s.tubesBin0, s.tubesBin1), Mathf.Max(s.tubesBin2, s.tubesShadow)) / (float)tubeCap : 0f;
         int maxList = 0;
         if (_meshVerts != null)
@@ -1124,6 +1267,8 @@ public sealed class ShrubSystem : IDisposable
         for (int b = 0; b < _tubeIdx.Length; b++) R(ref _tubeIdx[b]);
         R(ref _args); R(ref _dispatch); R(ref _dispatchArgs);
         R(ref _meshCounters); R(ref _meshArgs); R(ref _meshInit); R(ref _statsCounters); R(ref _statsMesh);
+        R(ref _parts); R(ref _partVariantBuf); R(ref _berryList); R(ref _partCounters); R(ref _partArgs); R(ref _partDispatch);
+        R(ref _partIndices); R(ref _statsPartCounters);
         _windCmd?.Release(); _windCmd = null;
         _cullCmd?.Release(); _cullCmd = null;
         foreach (var d in _variants)

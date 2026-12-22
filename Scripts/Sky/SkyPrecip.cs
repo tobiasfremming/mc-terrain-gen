@@ -22,7 +22,7 @@ public sealed class SkyPrecip
         kRight = Id("_PrRight"), kUp = Id("_PrUp"), kForward = Id("_PrForward"), kSize = Id("_PrSize"), kEye = Id("_PrEye"), kDepthParams = Id("_PrDepthParams"), kDepth = Id("_PrDepth"),
         kColorIn = Id("_PrColorIn"), kSunIn = Id("_PrSunIn"), kColorOut = Id("_PrColorOut"), kSunOut = Id("_PrSunOut"), kCloudData = Id("_SkyCloudData"),
         kDrops = Id("_PrDrops"), kCover = Id("_PrCover"), kBoxMin = Id("_PrBoxMin"), kBoxSize = Id("_PrBoxSize"), kMove = Id("_PrMove"), kWind = Id("_PrWind"), kWindTex = Id("_WindTex"),
-        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"),
+        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"), kLightGain = Id("_PrLight"), kUpLight = Id("_PrUpLight"), kSideLight = Id("_PrSideLight"),
         kL = Id("_SkyRainL"), kD = Id("_SkyRainD"), kN = Id("_SkyRainN"), kFall = Id("_SkyRainFall"), kLook = Id("_SkyRainLook"), kArea = Id("_SkyRainArea"), kMap = Id("_SkyRainMap"),
         kOutTex = Id("_SkyPrecipTex"), kOutSun = Id("_SkyPrecipSun"), kOutSize = Id("_SkyPrecipSize");
     static int Id(string s) => Shader.PropertyToID(s);
@@ -72,18 +72,18 @@ public sealed class SkyPrecip
     // ---- frame --------------------------------------------------------------------------------------------------------
 
     double _seconds;
-    float _idle;
+    float _idle, _seaLevel;
 
     internal void Tick(in SkyFrame f, SkyWeatherSettings s, SkyWeather w, CommandBuffer cmd, bool now)
     {
-        _seconds += f.dt;
+        _seconds += f.dt; _seaLevel = f.seaLevel;
         bool can = s.precipitation && s.strength > 0f && w.Grid.Wettest > 0.02f;
         if (can && _cs != null && SkyWeather.Clouds.On) { Constants(f, s, w); Sweep(f, w, cmd, now); }
         else if (_maps[0] != null) FreeMaps();
         if (!Curtains) Shader.SetGlobalVector(kOutSize, Vector4.zero);
 
         Vector2 want = s.precipitation ? At(f.camera, w.Grid) : Vector2.zero;
-        if (s.precipitation && Mathf.Max(s.overrideRain, s.overrideSnow) >= 0f) want = new Vector2(Mathf.Max(0f, s.overrideRain), Mathf.Max(0f, s.overrideSnow));
+        if (s.precipitation && SkyWeather.Clouds.On && Mathf.Max(s.overrideRain, s.overrideSnow) >= 0f) want = new Vector2(Mathf.Max(0f, s.overrideRain), Mathf.Max(0f, s.overrideSnow));
         float ease = now ? 1f : 1f - Mathf.Exp(-f.dt / 1.5f);
         Rain = Settle(Rain, want.x, ease); Snow = Settle(Snow, want.y, ease);
         Drops(f, s, w, cmd, now);
@@ -200,6 +200,7 @@ public sealed class SkyPrecip
     // x rain, y snow, 0..1
     internal Vector2 At(Vector3 world, SkyWeatherGrid grid)
     {
+        if (!SkyWeather.Clouds.On || _cs == null) return Vector2.zero;     // no rain out of a clear sky
         var km = new Vector2(world.x, world.z) * 0.001f;
         if (_answered)
         {
@@ -213,10 +214,10 @@ public sealed class SkyPrecip
                 return new Vector2(Mathf.Clamp01(v.x / kFull), Mathf.Clamp01(v.y / (0.5f * kFull)));
             }
         }
-        // without an answer, or far away: a guess from the weather. Dry when there are no clouds for it to fall from.
-        if (!_answered && SkyWeather.Clouds.On && _cs != null) return Vector2.zero;
+        // far away: a guess from the weather
+        if (!_answered) return Vector2.zero;
         var p = grid.At(km);
-        float much = Mathf.Clamp01((p.rain - 0.3f) / 0.7f) * 0.7f, snow = SkyWeatherGrid.SnowShare(p.temperature, Mathf.Max(0f, world.y * 0.001f));
+        float much = Mathf.Clamp01((p.rain - 0.3f) / 0.7f) * 0.7f, snow = SkyWeatherGrid.SnowShare(p.temperature, Mathf.Max(0f, (world.y - _seaLevel) * 0.001f));
         return new Vector2(much * (1f - snow), much * snow);
     }
     Vector2 Cell(int c) => new Vector2(_groundData[c], _groundData[c + 1]);
@@ -291,6 +292,8 @@ public sealed class SkyPrecip
     bool _fresh;
     float _share;
     Vector3 _lastCamera, _velocity;
+    static readonly Vector3[] s_dirs = { Vector3.up, Vector3.right, Vector3.left, Vector3.forward, Vector3.back };
+    readonly Color[] _around = new Color[5];
 
     void FreeDrops()
     {
@@ -354,8 +357,13 @@ public sealed class SkyPrecip
         cmd.DispatchCompute(_cs, _particles, (pool + 63) / 64, 1, 1);
 
         _material.SetBuffer(kDrops, _drops);
-        _material.SetVector(kDraw, new Vector4(count, _share, 1f / 50f, (float)(_seconds % 600.0)));
+        _material.SetVector(kDraw, new Vector4(count, _share, 1f / 32f, (float)(_seconds % 600.0)));
         _material.SetVector(kCamera, new Vector4(_velocity.x, _velocity.y, _velocity.z, s.dropOpacity));
+        var a = f.settings.atmosphere;
+        _material.SetFloat(kLightGain, 1f / Mathf.Max(0.05f, Mathf.Lerp(a.nightOnScene, a.dayOnScene, SkyCelestial.Smooth(-0.06f, 0.05f, f.toSun.y))));     // SkySystem.LightScene
+        // the ambient light as colours: a strike's flash is in the probe while the cameras draw, and the shader adds it itself
+        RenderSettings.ambientProbe.Evaluate(s_dirs, _around);
+        _material.SetVector(kUpLight, _around[0]); _material.SetVector(kSideLight, 0.25f * (_around[1] + _around[2] + _around[3] + _around[4]));
         _material.SetVector(kBox, new Vector4(mid.x, f.camera.y, mid.z, s.reach));
         var rp = new RenderParams(_material) { worldBounds = new Bounds(mid, new Vector3(2f * s.reach + 4f, 2f * kHigh, 2f * s.reach + 4f)), shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false };
         Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 6, count);

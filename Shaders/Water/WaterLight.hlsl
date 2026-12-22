@@ -9,11 +9,24 @@
 #ifndef MC_WATER_LIGHT_INCLUDED
 #define MC_WATER_LIGHT_INCLUDED
 
+#include "../Sky/SkyShadow.hlsl"
+
+// The sun with the clouds' shadow at positionWS. Call it once, before any light below: WaterInscatterLight takes the same shadow. The fog and the
+// surface seen from below pass the camera's position, so that they stay one colour.
+static float g_WaterClouds = 1.0;
+Light WaterSun(float3 positionWS)
+{
+    g_WaterClouds = SkySunShadow(positionWS);
+    Light sun = GetMainLight();
+    sun.color *= g_WaterClouds;
+    return sun;
+}
+
 // Ambient (SH along up) plus the sun on a plane facing up: the light reaching the water's scatterers.
 float3 WaterInscatterLight(float3 up)
 {
     Light sun = GetMainLight();
-    return SampleSH(up) + sun.color * saturate(dot(up, sun.direction));
+    return SampleSH(up) + sun.color * (g_WaterClouds * saturate(dot(up, sun.direction)));
 }
 
 // The colour of infinitely deep water: what the fog tends to and what TIR shows from below.

@@ -97,6 +97,23 @@ struct ShrubInstance
     uint flags;          // bit 0 alive
 };
 
+// One berry or flower (bramble plan 2026-12-22 Task 3; mirror ShrubData.cs ShrubPart, CPU mirror ShrubWindModel.PartBase /
+// PartCalyx / BerryCentre). The ShrubLeaf layout where the leaf cull reads it (volumeRank, segmentT, reachStalk =
+// sizePetiole), so CSLeafCull culls a part buffer bound as _Leaves unchanged; drawn by Shrub.shader _SHRUB_PART.
+struct ShrubPart
+{
+    uint volumeRank;     // 0..15 nearest volume (thinning), 16..31 thinning rank
+    uint segmentT;       // 0..19 shoot segment, 20..31 t (unorm12)
+    uint baseXY;         // f16 x | f16 y << 16: the stalk base's rest offset from the segment line point at t (on the
+    uint baseZ;          // f16 z: shoot's bark centreline; moved by the segment's frame at t, like the bark)
+    uint stalkOct;       // rest stalk direction, octahedral snorm16 x2 (object space)
+    uint reachStalk;     // f16 reach beyond the stalk end (body + base offset) | f16 stalk length << 16
+    uint kindRipeSize;   // 0..1 kind (0 berry, 1 flower), 8..15 ripeness unorm8, 16..31 f16 body radius
+    uint rollHash;       // 0..15 spin about the stalk (unorm16 of 2 pi), 16..31 hash
+};
+#define SHRUB_PART_FLOWER 1u
+#define SHRUB_BERRY_ELONGATION 1.2   // = ShrubPart.BerryElongation
+
 // One bark strand (Task 6; mirror ShrubData.cs ShrubTube, CPU mirror ShrubTubeCpu.cs): <= 4 consecutive segments of an axis.
 struct ShrubTube
 {
@@ -305,39 +322,62 @@ float ShrubGroundAt(ShrubGroundGrid g, float2 xz)
     return wv.x * dot(g.r0, wu) + wv.y * dot(g.r1, wu) + wv.z * dot(g.r2, wu) + wv.w * dot(g.r3, wu);
 }
 
-// After the compose: a segment whose moved end would be below the floor (ground + lift) is turned up about its moved
-// pivot, in the vertical plane through it (axis cross(dir, up)), by the smallest angle that puts the end back on the
-// floor (bisection, then the secant in the last bracket: continuous in the pose, no pops). Children compose on the
-// lifted frame (parents first), and the frame's Prev is the lifted one of last step (motion vectors). A segment whose
-// REST end is already below the floor is left alone (clamping it would freeze it). Kinematic only: the spring state is
-// not touched, so it cannot ring. lift <= 0: q1 unchanged (callers skip the call; the hazel).
-float3 ShrubGroundLiftEnd(float4 qLift, float4 q1, float3 pivot, float3 rel) { return pivot + ShrubQRotate(qLift, ShrubQRotate(q1, rel)); }
-
-float4 ShrubGroundLiftQ1(float4 q1, float3 pivot, ShrubSegment s, ShrubGroundGrid g, float lift)
+// After the compose: a segment whose drawn centreline would dip below its floor is turned up about its moved pivot, in
+// the vertical plane through its moved end (axis cross(dir, up)), by the smallest angle that puts it back on the floor
+// (bisection, then the secant in the last bracket: continuous in the pose). Three samples:
+//   mid  t = 0.5 of the drawn arc nlerp(q0, q1, t) (it sags ~L x angle / 4 below the pivot -> end chord),
+//   end  t = 1,
+//   look the end continued half a length along the end frame (end + q1 axis L / 2): the direction the NEXT segment
+//        starts in. Without it a parent could end on the floor heading into it, and its child (whose arc leaves its pivot
+//        along that direction) could only clear the floor by hooking straight up.
+// Each sample's floor = ground + lift, or its REST height above the ground - 2 mm where that is lower (smooth; the rest
+// pose never clamps; a tip heading into the ground at rest keeps that heading). Children compose on the lifted frame
+// (parents first); the frame's Prev is the lifted one of last step (motion vectors). Kinematic only: the springs are not
+// touched, so it cannot ring. The turn is capped at SHRUB_GROUND_MAX_TURN: a segment that cannot clear its floor within
+// it takes the capped turn (saturates continuously; never snaps back to unclamped). The three floors' lifts are fixed per
+// segment and instance (ShrubGroundRestLifts, computed once at a reset and kept in the spring state's spare w / z
+// slots). Callers skip the call when lift <= 0 (the hazel).
+#define SHRUB_GROUND_MAX_TURN 1.0   // rad
+#define SHRUB_GROUND_REST_MARGIN 0.002
+float ShrubGroundGap(float4 q0, float4 q1, float3 pivot, ShrubSegment s, ShrubGroundGrid g, float3 lifts)
 {
     float3 rel = s.axisRadius0.xyz * s.pivotLength.w;
-    float3 restEnd = s.pivotLength.xyz + rel;
-    if (restEnd.y < ShrubGroundAt(g, restEnd.xz) + lift) return q1;
+    float3 pm = ShrubMovePoint(q0, q1, pivot, s, 0.5, s.pivotLength.xyz + 0.5 * rel);
+    float3 dir = ShrubQRotate(q1, rel);
+    float3 pe = pivot + dir;
+    float3 pl = pe + 0.5 * dir;
+    return min(min(pm.y - (ShrubGroundAt(g, pm.xz) + lifts.x), pe.y - (ShrubGroundAt(g, pe.xz) + lifts.y)),
+               pl.y - (ShrubGroundAt(g, pl.xz) + lifts.z));
+}
+
+// The floors' lifts of the three samples (mid, end, look-ahead): lift, or the sample's rest gap - margin where lower.
+float3 ShrubGroundRestLifts(ShrubSegment s, ShrubGroundGrid g, float lift)
+{
+    float3 rel = s.axisRadius0.xyz * s.pivotLength.w;
+    float3 rm = s.pivotLength.xyz + 0.5 * rel, re = s.pivotLength.xyz + rel, rl = re + 0.5 * rel;
+    return min(lift, float3(rm.y - ShrubGroundAt(g, rm.xz), re.y - ShrubGroundAt(g, re.xz), rl.y - ShrubGroundAt(g, rl.xz)) - SHRUB_GROUND_REST_MARGIN);
+}
+
+float4 ShrubGroundLiftQ1(float4 q0, float4 q1, float3 pivot, ShrubSegment s, ShrubGroundGrid g, float3 lifts)
+{
+    float3 rel = s.axisRadius0.xyz * s.pivotLength.w;
+    float fa = ShrubGroundGap(q0, q1, pivot, s, g, lifts);
+    if (fa >= 0.0) return q1;
     float3 d = ShrubQRotate(q1, rel);
-    float3 e = pivot + d;
-    float f1 = e.y - (ShrubGroundAt(g, e.xz) + lift);
-    if (f1 >= 0.0) return q1;
     float L = length(d);
     if (L < 1e-6) return q1;
     float3 dn = d / L;
     float3 k = cross(dn, float3(0.0, 1.0, 0.0));
     float kl = length(k);
     k = kl > 1e-4 ? k / kl : normalize(cross(dn, float3(1.0, 0.0, 0.0)));
-    float a = 0.0, b = acos(clamp(dn.y, -1.0, 1.0)), fa = f1;
-    float4 qb = ShrubQFromRotVec(k * b);
-    float3 eb = ShrubGroundLiftEnd(qb, q1, pivot, rel);
-    float fb = eb.y - (ShrubGroundAt(g, eb.xz) + lift);
-    if (fb <= 0.0) return ShrubQMul(qb, q1);   // even straight up it is not above the floor: the most it can do
+    float a = 0.0, b = min(acos(clamp(dn.y, -1.0, 1.0)), SHRUB_GROUND_MAX_TURN);
+    float4 qb = ShrubQMul(ShrubQFromRotVec(k * b), q1);
+    float fb = ShrubGroundGap(q0, qb, pivot, s, g, lifts);
+    if (fb <= 0.0) return qb;   // not clear within the cap: the capped turn (continuous with the solved one)
     for (int it = 0; it < 10; it++)
     {
         float m = 0.5 * (a + b);
-        float3 em = ShrubGroundLiftEnd(ShrubQFromRotVec(k * m), q1, pivot, rel);
-        float fm = em.y - (ShrubGroundAt(g, em.xz) + lift);
+        float fm = ShrubGroundGap(q0, ShrubQMul(ShrubQFromRotVec(k * m), q1), pivot, s, g, lifts);
         if (fm >= 0.0) { b = m; fb = fm; } else { a = m; fa = fm; }
     }
     float th = a + (b - a) * (-fa / max(fb - fa, 1e-12));

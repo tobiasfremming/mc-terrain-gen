@@ -19,6 +19,7 @@ public struct SkyCloudLayer
 // quarter of the pixels is marched each frame, the rest carried over with the clouds' own movement.
 // Out: _SkyCloudColor (radiance before exposure, the air in front included), _SkyCloudData (transmittance, mean distance km, km the ray could go, 1),
 // and all of SkyCloudDensity.hlsl with SkyCloudSunT. Off, or without a layer: no dispatches, no memory, _SkyCloudLight.w = 0 and neutral textures.
+[UnityEngine.Scripting.Preserve]     // SkySystem finds it by name
 public sealed class SkyClouds : ISkyModule
 {
     public const int LayerCount = 3, Slices = 16;
@@ -159,6 +160,7 @@ public sealed class SkyClouds : ISkyModule
         public readonly Double2[] moved = new Double2[LayerCount];
         public int w, h, frame, lastFrame;
         public bool valid;
+        public float rounds;            // of rays since the last cut
         public Matrix4x4 viewProj;      // of directions, km
         public Vector3 at;              // m
         public void Release()
@@ -191,7 +193,9 @@ public sealed class SkyClouds : ISkyModule
     Vector3 _light, _camera;
     float _owed;
     int _frame, _turn, _volumeLayer;
+    readonly int[] _corner = new int[4];
 
+    [UnityEngine.Scripting.Preserve]
     public SkyClouds(ComputeShader noise, ComputeShader map, ComputeShader march)
     {
         MakeNeutral();
@@ -211,7 +215,7 @@ public sealed class SkyClouds : ISkyModule
     public void Tick(in SkyFrame f, CommandBuffer cmd)
     {
         var s = f.settings != null ? f.settings.clouds : null;
-        if (!_ok || s == null || !s.enabled) { Off(cmd); return; }
+        if (!_ok || s == null || !s.enabled || !f.settings.air.enabled) { Off(cmd); return; }
         if (!LayersDriven) FromSettings(s, f.latitude);
 
         bool any = false;
@@ -349,7 +353,8 @@ public sealed class SkyClouds : ISkyModule
         int part = job / (Slices / SliceStep);
         cmd.SetComputeIntParam(_mapCs, kLayerId, k);
         cmd.SetComputeIntParam(_mapCs, kSlice, job % (Slices / SliceStep) * SliceStep);
-        cmd.SetComputeIntParams(_mapCs, kCorner, part % across * Block, part / across * Block, 0, 0);
+        _corner[0] = part % across * Block; _corner[1] = part / across * Block;
+        cmd.SetComputeIntParams(_mapCs, kCorner, _corner);
         cmd.SetComputeTextureParam(_mapCs, _kSunDepth, kSunDepthOut, _sunDepth);
         cmd.DispatchCompute(_mapCs, _kSunDepth, Block / 8, Block / 8, 1);
     }
@@ -457,7 +462,7 @@ public sealed class SkyClouds : ISkyModule
 
     // Order of the four pixels of a 2 x 2 block, and the jitter of the samples that changes after each round.
     static readonly int[] s_x = { 0, 1, 1, 0 }, s_y = { 0, 1, 0, 1 };
-    const float Golden = 0.61803399f, NewShare = 0.15f, Loose = 1.25f, CutMetres = 200f;
+    const float Golden = 0.61803399f, NewShare = 0.10f, Loose = 1.25f, CutMetres = 200f;
 
     public void Record(RenderGraph graph, ContextContainer frameData, in SkyFrame f)
     {
@@ -495,7 +500,9 @@ public sealed class SkyClouds : ISkyModule
         // a place relative to this camera now -> last frame's picture
         Vector3 step = (at - v.at) * 0.001f;
         d.prev = v.viewProj * Matrix4x4.Translate(step);
-        d.blend = new Vector4(NewShare, Loose, v.valid ? 1f : 0f, 0f);
+        // after a cut the plain mean of what there is so far, until that is as slow
+        v.rounds = v.valid ? v.rounds + 0.25f : 0f;
+        d.blend = new Vector4(Mathf.Max(NewShare, 1f / (1f + Mathf.Ceil(v.rounds))), Loose, v.valid ? 1f : 0f, 0f);
         for (int k = 0; k < LayerCount; k++)
         {
             d.move[k] = new Vector4((float)(_moved[k].x - v.moved[k].x), (float)(_moved[k].y - v.moved[k].y), 0f, 0f);

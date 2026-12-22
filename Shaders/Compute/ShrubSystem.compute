@@ -11,7 +11,7 @@
 //                 segment (springs, frames) and slot x _VolStride + local volume; the wind is x ramp (a new slot starts
 //                 from rest and fades the wind in over 1 s). Instances without a slot draw the rest pose (no state).
 //                 _ShrubGroundLift > 0 (ground-aware tips, tipClearance > 0; bramble plan 2026-12-22 Task 2): each composed
-//                 segment is turned up so its end stays on or above the instance's ground grid (_InstanceGround, 5
+//                 segment is turned up so its drawn centreline stays on or above the instance's ground grid (_InstanceGround, 5
 //                 float4 per instance, object space) + lift (ShrubGroundLiftQ1); 0 for the hazel's system.
 // CSShrubClear    the counters: 7 draws x 5 args words + 8 stats words, the 6 dispatch words, the mesh-bark args.
 // CSInstanceCull  one thread per instance: its box (ShrubSystemCpu.InstanceBounds: rest AABB x transform + the wind
@@ -305,6 +305,13 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             st.rot.xyz = rot;
             st.vel.xyz = vel;
         }
+        // ground-aware tips: the clamp's three floor lifts, once per (re)start, in the state's spare slots (rot.w, vel.w,
+        // extra.z; extra.w = 1 once set). Only with the clamp on: the hazel's state is untouched.
+        if (_ShrubGroundLift > 0.0 && (reset || st.extra.w < 0.5))
+        {
+            float3 gl = ShrubGroundRestLifts(s, ShrubInstanceGround(ws.x), _ShrubGroundLift);
+            st.rot.w = gl.x; st.vel.w = gl.y; st.extra.z = gl.z; st.extra.w = 1.0;
+        }
         _SegState[sb + i] = st;
     }
 
@@ -353,6 +360,8 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // --- 3: compose, parents first, one chain depth at a time (a uniform loop over the largest variant's depths, so the
     // barrier stays in uniform flow; a variant with fewer depths idles)
     uint depthEntries = live ? (uint)v.depthCount : 0u;
+    // the instance's ground grid, once per group (read only with the clamp on; the stub buffer holds one grid)
+    ShrubGroundGrid ground = ShrubInstanceGround(_ShrubGroundLift > 0.0 ? ws.x : 0u);
     for (uint d = 0; d + 1u < _MaxDepthEntries; d++)
     {
         if (d + 1u < depthEntries)
@@ -382,7 +391,7 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 int vol = (int)sv.x;
                 if (vol >= 0) volRot = _VolState[vb + (uint)vol].rot.xyz;
                 float4 q1 = ShrubQMul(q0, ShrubQFromRotVec(ShrubLocalRotation(st.rot.xyz, volRot, sv.y)));
-                if (_ShrubGroundLift > 0.0) q1 = ShrubGroundLiftQ1(q1, pivot, s, ShrubInstanceGround(ws.x), _ShrubGroundLift);
+                if (_ShrubGroundLift > 0.0) q1 = ShrubGroundLiftQ1(q0, q1, pivot, s, ground, float3(st.rot.w, st.vel.w, st.extra.z));
                 ShrubSegFrame f;
                 f.q0 = q0; f.q1 = q1; f.pivot = float4(pivot, 0.0);
                 bool fresh = reset || old.q1.w == 0.0 && dot(old.q1.xyz, old.q1.xyz) == 0.0;

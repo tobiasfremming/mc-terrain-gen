@@ -92,6 +92,7 @@ Shader "MarchingCubes/WaterUnderwater"
                 float3 T = exp(-WaterExtinction(_UnderwaterAbsorption.rgb, _UnderwaterTurbidity) * path);
                 if (_UnderwaterPass < 0.5) return half4(T, 1.0);
 
+                WaterSun(_WorldSpaceCameraPos);
                 // tends to WaterDeepColor at infinity: the same colour the surface shows from below beyond the
                 // Snell window (Water.shader FragBelow)
                 return half4(WaterInscatterColor(_UnderwaterScatter.rgb, _UnderwaterAbsorption.rgb, _UnderwaterTurbidity, up) * (1.0 - T), 0.0);

@@ -16,6 +16,8 @@ using UnityEngine;
 // Wet corners of flowing thin water carry the thin lift (ThinLift etc. below, set by WaterFieldSurfaceRenderer; mirror
 // WaterFieldSurfaceRenderer.ThinLift), added before the dry clamp. A second pass (CSShareDry) gives every dry grid vertex
 // one height across the drawn quads that share it - the minimum of their clamped heights - so the shore has no steps.
+// ListCells then lists the cell-layers whose quad is drawn (a corner over DepthFoot: the shader's own cull), in ascending
+// order, for the indirect draw: DrawCells and DrawArgs.
 public sealed class WaterFieldCorners : IDisposable
 {
     public const float WetDepth = 0.01f, Sink = 0.05f;
@@ -42,18 +44,27 @@ public sealed class WaterFieldCorners : IDisposable
     public float ThinSlopeLo = WaterFieldSurfaceRenderer.ThinSlopeLo, ThinSlopeHi = WaterFieldSurfaceRenderer.ThinSlopeHi;
 
     readonly ComputeShader _cs;
-    readonly int _k, _kShare;
+    readonly int _k, _kShare, _kSum, _kTotal, _kWrite;
     ComputeBuffer _buf, _raw;
+    ComputeBuffer _mask;                      // 64 bits per 64 cell-layers: whose quad is drawn (CSShareDry)
+    ComputeBuffer _first, _sums, _sumFirst;   // the list's counts: per 64 cell-layers, and per 64 of those
+    GraphicsBuffer _cells, _counts, _args;
     int _side;
 
     public ComputeBuffer Buffer => _buf;
     public int Side => _side;
+    // The draw list (local cell-layers) and its IndirectDrawArgs, as of the last ListCells.
+    public GraphicsBuffer DrawCells => _cells;
+    public GraphicsBuffer DrawArgs => _args;
 
     public WaterFieldCorners(ComputeShader cs)
     {
         _cs = cs;
         _k = cs.FindKernel("CSCorners");
         _kShare = cs.FindKernel("CSShareDry");
+        _kSum = cs.FindKernel("CSCellSum");
+        _kTotal = cs.FindKernel("CSCellTotal");
+        _kWrite = cs.FindKernel("CSCellWrite");
     }
 
     // Writes the corners of the square (immediate dispatch, before this frame's draws).
@@ -63,9 +74,10 @@ public sealed class WaterFieldCorners : IDisposable
         int count = side * side * L * 4;
         if (_buf == null || _buf.count != count)
         {
-            _buf?.Release(); _raw?.Release();
+            _buf?.Release(); _raw?.Release(); _mask?.Release();
             _buf = new ComputeBuffer(count, Marshal.SizeOf<Corner>());
             _raw = new ComputeBuffer(count, Marshal.SizeOf<Corner>());
+            _mask = new ComputeBuffer((count / 4 + 63) / 64, 8);
         }
         _side = side;
         _cs.SetBuffer(_k, "_Floor", sim.FloorBuffer);
@@ -78,6 +90,7 @@ public sealed class WaterFieldCorners : IDisposable
         _cs.SetBuffer(_kShare, "_Links", sim.LinksBuffer);
         _cs.SetBuffer(_kShare, "_CornersRaw", _raw);
         _cs.SetBuffer(_kShare, "_Corners", _buf);
+        _cs.SetBuffer(_kShare, "_CellMask", _mask);
         _cs.SetInt("_N", g.N); _cs.SetInt("_L", L);
         _cs.SetInt("_I0", i0); _cs.SetInt("_J0", j0); _cs.SetInt("_W", side);
         _cs.SetFloat("_Cell", g.Cell);
@@ -90,6 +103,60 @@ public sealed class WaterFieldCorners : IDisposable
         _cs.Dispatch(_kShare, (cells + 63) / 64, 1, 1);
     }
 
+    // Lists the cell-layers of the last Run whose quad is drawn, and writes the draw's args (immediate dispatches).
+    public void ListCells()
+    {
+        int cells = _side * _side * WaterColumns.Layers;
+        int blocks = (cells + 63) / 64, sums = (blocks + 63) / 64;
+        if (_cells == null || _cells.count != cells)
+        {
+            ReleaseList();
+            _first = new ComputeBuffer(blocks, 4);
+            _sums = new ComputeBuffer(sums, 4);
+            _sumFirst = new ComputeBuffer(sums, 4);
+            _cells = new GraphicsBuffer(GraphicsBuffer.Target.Structured, cells, 4);
+            // D3D11: an indirect-args buffer has no structured view, so the kernel writes a plain mirror that is copied over
+            // (as GrassSystem's _counters / _args).
+            _counts = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, 4, 4);
+            _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, 4, 4);
+            _args.SetData(new uint[] { 0, 1, 0, 0 });
+        }
+        _cs.SetInt("_W", _side); _cs.SetInt("_L", WaterColumns.Layers);
+        _cs.SetInt("_Blocks", blocks); _cs.SetInt("_Sums", sums);
+        _cs.SetBuffer(_kSum, "_CellMask", _mask);
+        _cs.SetBuffer(_kSum, "_CellFirst", _first);
+        _cs.SetBuffer(_kSum, "_CellSums", _sums);
+        _cs.SetBuffer(_kTotal, "_CellSums", _sums);
+        _cs.SetBuffer(_kTotal, "_CellSumFirst", _sumFirst);
+        _cs.SetBuffer(_kTotal, "_DrawArgs", _counts);
+        _cs.SetBuffer(_kWrite, "_CellMask", _mask);
+        _cs.SetBuffer(_kWrite, "_CellFirst", _first);
+        _cs.SetBuffer(_kWrite, "_CellSumFirst", _sumFirst);
+        _cs.SetBuffer(_kWrite, "_DrawCells", _cells);
+        _cs.Dispatch(_kSum, sums, 1, 1);
+        _cs.Dispatch(_kTotal, (sums + 63) / 64, 1, 1);
+        _cs.Dispatch(_kWrite, blocks, 1, 1);
+        Graphics.CopyBuffer(_counts, _args);
+    }
+
+    void ReleaseList()
+    {
+        _first?.Release(); _sums?.Release(); _sumFirst?.Release();
+        _cells?.Release(); _counts?.Release(); _args?.Release();
+        _first = _sums = _sumFirst = null;
+        _cells = _counts = _args = null;
+    }
+
+    // Tests: the drawn cell-layers, in list order.
+    public uint[] ReadCellsNow()
+    {
+        var a = new uint[4];
+        _counts.GetData(a);
+        var list = new uint[a[0] / 6];
+        if (list.Length > 0) _cells.GetData(list, 0, 0, list.Length);
+        return list;
+    }
+
     // Tests: the whole corner buffer.
     public Corner[] ReadNow()
     {
@@ -100,7 +167,8 @@ public sealed class WaterFieldCorners : IDisposable
 
     public void Dispose()
     {
-        _buf?.Release(); _raw?.Release();
-        _buf = _raw = null;
+        _buf?.Release(); _raw?.Release(); _mask?.Release();
+        _buf = _raw = _mask = null;
+        ReleaseList();
     }
 }

@@ -1763,6 +1763,25 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0, bad);
         }
 
+        // The surface's draw list: exactly the quads with a corner over the depth foot, ascending (the quads blend in order).
+        [Test, Category("GPU")]
+        public void Corners_DrawListHoldsEveryDrawnQuadInOrder()
+        {
+            var f = Field<RimmedPoolField>();
+            var w = Host(f, 64f, new Vector3(32f, 0f, 32f), 6f);
+            Assert.Greater(w.FillBasin(new Vector3(25f, 0.2f, 25f), 1f), 50.0);
+            using var corners = new WaterFieldCorners(AssetDatabase.LoadAssetAtPath<ComputeShader>(kCornersPath));
+            corners.Run(w.Sim, w.Grid, 3, 5, 50);
+            corners.ListCells();
+            var c = corners.ReadNow();
+            var want = new List<uint>();
+            for (int q = 0; q < c.Length / 4; q++)
+                for (int k = 0; k < 4; k++)
+                    if (c[q * 4 + k].depth > WaterFieldCorners.DepthFoot) { want.Add((uint)q); break; }
+            Assert.Greater(want.Count, 100);
+            CollectionAssert.AreEqual(want, corners.ReadCellsNow());
+        }
+
         // The alpha factors: the depth alpha on the quad's bilinear depth (0 at the 1 mm foot, 1 from 6 mm: a carved stream's
         // 8 - 12 cm is fully drawn) and the draw-square edge. (The wet/dry coverage fade is gone: 2026-12-19 grid fix.)
         [Test]

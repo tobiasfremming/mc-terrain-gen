@@ -22,6 +22,10 @@ float4 _SkyFlashC;              // xy buried source (world km), zw the upper one
 float4 _SkyFlashD;              // x how far the bolt has come 0..1, y its power, z altitude of the upper source, w pixel of the main camera (rad)
 float4 _SkyFlashE;              // gains: cloud glow, air glow, whole sky, bolt
 float4 _SkyBolt[SKY_BOLT_POINTS];   // xyz km from the point at sea level under the camera, w how far along the strike
+// The camera that looks: world x, z and altitude, km. _SkyWorld is the main one, to which the bolt's points belong.
+#ifndef SKY_FLASH_EYE
+#define SKY_FLASH_EYE _SkyWorld.xyz
+#endif
 
 float SkyFlashKernel(float3 p, float3 source, float radius)
 {
@@ -86,20 +90,20 @@ float SkyBoltVisibility(float3 d, float depth)
     [loop] for (int k = 0; k < CL_LAYERS; k++)
     {
         ClLayer l = ClGet(k);
-        float2 ab = ClActive(l) && _SkyCloudLight.w > 0.5 ? ClInterval(_SkyWorld.z, d.y, l.base, l.base + l.thick, min(depth, l.range)) : 0.0;
+        float2 ab = ClActive(l) && _SkyCloudLight.w > 0.5 ? ClInterval(SKY_FLASH_EYE.z, d.y, l.base, l.base + l.thick, min(depth, l.range)) : 0.0;
         float ds = (ab.y - ab.x) / 16.0;
         [loop] for (int j = 0; j < 16 && ds > 0.0 && tau < 14.0; j++)
         {
             float t = ab.x + (j + 0.5) * ds;
-            float3 p = float3(0.0, _SkyWorld.z, 0.0) + d * t;
-            tau += ClField(p.xz, SkyAltitude(p), 0.60, l).x * ds * ClFade(l, t);
+            float3 p = float3(0.0, SKY_FLASH_EYE.z, 0.0) + d * t;
+            tau += ClField(p.xz + SKY_FLASH_EYE.xy - _SkyWorld.xy, SkyAltitude(p), 0.60, l).x * ds * ClFade(l, t);
         }
     }
     return tau >= 14.0 ? 0.0 : exp(-tau);
 }
 float3 SkyBolt(float3 d, float pixel, float limit)
 {
-    float3 c = 0.0, ro = float3(0.0, _SkyWorld.z, 0.0);
+    float3 c = 0.0, ro = float3(SKY_FLASH_EYE.x - _SkyWorld.x, SKY_FLASH_EYE.z, SKY_FLASH_EYE.y - _SkyWorld.y);
     float2 at = _SkyFlashA.xy - _SkyWorld.xy;
     float base = _SkyFlashA.z;
     float3 center = float3(at.x, base * 0.5 - dot(at, at) / (2.0 * SKY_R), at.y) - ro;
@@ -134,9 +138,9 @@ float3 SkyBolt(float3 d, float pixel, float limit)
 // ---- the air ----
 float3 SkyFlashAir(float3 d, float limit, float cloudKm, float cloudT)
 {
-    float3 light = 0.0, T = 1.0, ro = float3(0.0, _SkyWorld.z, 0.0);
+    float3 light = 0.0, T = 1.0, ro = float3(0.0, SKY_FLASH_EYE.z, 0.0);
     float end = min(limit, 72.0);
-    float3 source = float3(_SkyFlashC.x - _SkyWorld.x, _SkyFlashA.w, _SkyFlashC.y - _SkyWorld.y);
+    float3 source = float3(_SkyFlashC.x - SKY_FLASH_EYE.x, _SkyFlashA.w, _SkyFlashC.y - SKY_FLASH_EYE.y);
     source.y -= dot(source.xz, source.xz) / (2.0 * SKY_R);
     [loop] for (int i = 0; i < 12 && end > 0.01; i++)
     {
@@ -155,7 +159,7 @@ float3 SkyFlashAir(float3 d, float limit, float cloudKm, float cloudT)
 // The faint light of the whole hemisphere, also when the storm is behind the camera.
 float3 SkyFlashWide(float3 d, float limit)
 {
-    float3 to = normalize(float3(_SkyFlashC.x - _SkyWorld.x, _SkyFlashA.w - _SkyWorld.z, _SkyFlashC.y - _SkyWorld.y));
+    float3 to = normalize(float3(_SkyFlashC.x - SKY_FLASH_EYE.x, _SkyFlashA.w - SKY_FLASH_EYE.z, _SkyFlashC.y - SKY_FLASH_EYE.y));
     float facing = 0.5 + 0.5 * dot(d, to), skyFactor = 0.70 + 0.22 * (1.0 - max(0.0, d.y)), airPath = 1.0 - exp(-max(0.0, limit) / 7.0);
     return _SkyFlashB.y * _SkyFlashE.z * float3(0.65, 0.79, 1.0) * (0.0032 + 0.0025 * facing * facing) * skyFactor * airPath;
 }
@@ -170,12 +174,12 @@ float3 SkyLightningAll(float3 d, float maxKm, float cloudT, float cloudKm, float
         [branch] if (cloudT < 0.999)
         {
             // the cloud's own light, at the depth it is seen
-            float3 p = float3(0.0, _SkyWorld.z, 0.0) + d * cloudKm;
+            float3 p = float3(0.0, SKY_FLASH_EYE.z, 0.0) + d * cloudKm;
             float h = SkyAltitude(p);
-            bool down = d.y < SkyHorizon(_SkyWorld.z);
-            float mu = ((SKY_R + _SkyWorld.z) * d.y + cloudKm) / (SKY_R + h);
-            float3 a = SkyLightT(_SkyWorld.z, down ? -d.y : d.y), b = SkyLightT(h, down ? -mu : mu);
-            c += (1.0 - cloudT) * SkyLightningGlow(float3(p.x + _SkyWorld.x, h, p.z + _SkyWorld.y)) * (down ? saturate(b / max(1e-7, a)) : saturate(a / max(1e-7, b)));
+            bool down = d.y < SkyHorizon(SKY_FLASH_EYE.z);
+            float mu = ((SKY_R + SKY_FLASH_EYE.z) * d.y + cloudKm) / (SKY_R + h);
+            float3 a = SkyLightT(SKY_FLASH_EYE.z, down ? -d.y : d.y), b = SkyLightT(h, down ? -mu : mu);
+            c += (1.0 - cloudT) * SkyLightningGlow(float3(p.x + SKY_FLASH_EYE.x, h, p.z + SKY_FLASH_EYE.y)) * (down ? saturate(b / max(1e-7, a)) : saturate(a / max(1e-7, b)));
         }
     }
     return c;
@@ -185,7 +189,7 @@ float3 SkyLightningSky(float3 d, float maxKm, float cloudT)
     float3 c = 0.0;
     [branch] if (max(_SkyFlashB.x, _SkyFlashD.y) > 0.001)
     {
-        float cloudKm = max(0.0, ClRoots(_SkyWorld.z, d.y, _SkyFlashA.z).y);
+        float cloudKm = max(0.0, ClRoots(SKY_FLASH_EYE.z, d.y, _SkyFlashA.z).y);
         c = SkyBolt(d, _SkyFlashD.w, maxKm) + SkyFlashAir(d, maxKm, cloudKm, cloudT) + SkyFlashWide(d, maxKm);
     }
     return c;

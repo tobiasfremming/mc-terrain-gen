@@ -30,9 +30,20 @@
 // below the water", 2026-12-19). Nor is a neighbour whose ceiling is more than _RoofTol under the reference surface
 // (its water lies under rock that our surface passes over), nor one whose surface is more than _RoofTol over this
 // cell-layer's own ceiling (a pocket under a ledge does not climb to the lake beside it): they are separate sheets.
+// Then the draw list (WaterFieldCorners.ListCells): the cell-layers whose quad the surface shader draws (its own rule: a
+// corner over WF_DEPTH_FOOT), so the indirect draw runs no vertex for the dry ones. Always in ascending cell order: the
+// quads blend, and an append buffer would reorder overlapping ones (a lake over a cave's water) from frame to frame.
+//   CSShareDry   also writes, per block of 64 cell-layers, 64 bits: which are drawn (it has just read their corners)
+//   CSCellSum    per 64 blocks: each block's first entry within them, and their total
+//   CSCellTotal  the running total over those, and the draw's IndirectDrawArgs (in a plain structured buffer, copied to the
+//                args buffer by the C# side: D3D11 has no structured view of an indirect-args buffer)
+//   CSCellWrite  the list
 // Index: corner k (k = sx + 2 sz, 1 = the +x / +z side) of local cell-layer q is q * 4 + k.
 #pragma kernel CSCorners
 #pragma kernel CSShareDry
+#pragma kernel CSCellSum
+#pragma kernel CSCellTotal
+#pragma kernel CSCellWrite
 
 #include "WaterFieldDraw.hlsl"   // WF_DEPTH_FOOT: the shader's drawn-quad rule, shared
 // A corner's depth fades in with its cells' summed weight n over 0 .. WC_N_FADE (round 1): with n > 0 alone, four cells
@@ -58,6 +69,7 @@ StructuredBuffer<float> _Depth;
 StructuredBuffer<float2> _Vel;
 RWStructuredBuffer<Corner> _CornersRaw;   // CSCorners' output: each quad clamped on its own
 RWStructuredBuffer<Corner> _Corners;      // CSShareDry's output: dry vertices shared
+RWStructuredBuffer<uint2> _CellMask;      // CSShareDry: per block of 64 cell-layers, the drawn ones (the draw list, below)
 uint _N, _L, _I0, _J0, _W;
 float _Cell, _WetDepth, _Sink, _FallDrop, _FullTol, _RoofTol;
 float _ThinLift, _ThinSpeedFull, _ThinSlopeLo, _ThinSlopeHi;   // the surface renderer's thin-water lift (its tunables)
@@ -225,15 +237,17 @@ bool WCDrawn(uint lq)
     return m > WF_DEPTH_FOOT;
 }
 
-[numthreads(64, 1, 1)]
-void CSShareDry(uint3 tid : SV_DispatchThreadID)
+groupshared uint gCell[64];
+
+// One cell-layer's corners, dry ones shared; whether its quad is drawn (the depths are final in _CornersRaw already).
+bool WCShareDry(uint q)
 {
-    uint q = tid.x;
-    if (q >= _W * _W * _L) return;
+    if (q >= _W * _W * _L) return false;
+    bool drawn = WCDrawn(q);
     Corner co[4] = { _CornersRaw[q * 4], _CornersRaw[q * 4 + 1], _CornersRaw[q * 4 + 2], _CornersRaw[q * 4 + 3] };
     uint c = q / _L, l = q % _L;
     uint i = _I0 + c % _W, j = _J0 + c / _W;
-    if (i < _N && j < _N && WCDrawn(q))
+    if (i < _N && j < _N && drawn)
     {
         uint a = (j * _N + i) * _L + l;
         [unroll] for (uint k = 0; k < 4; k++)
@@ -258,4 +272,66 @@ void CSShareDry(uint3 tid : SV_DispatchThreadID)
         }
     }
     [unroll] for (uint w = 0; w < 4; w++) _Corners[q * 4 + w] = co[w];
+    return drawn;
+}
+
+[numthreads(64, 1, 1)]
+void CSShareDry(uint3 gid : SV_GroupID, uint t : SV_GroupIndex)
+{
+    gCell[t] = WCShareDry(gid.x * 64u + t) ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0u)
+    {
+        uint2 m = 0u;
+        [unroll] for (uint b = 0; b < 32; b++) m |= uint2(gCell[b] << b, gCell[b + 32] << b);
+        _CellMask[gid.x] = m;
+    }
+}
+
+// ---- the draw list ----
+RWStructuredBuffer<uint> _CellFirst;      // per block: entries before it within its 64 blocks
+RWStructuredBuffer<uint> _CellSums;       // per 64 blocks: entries in them
+RWStructuredBuffer<uint> _CellSumFirst;   // per 64 blocks: entries before them
+RWStructuredBuffer<uint> _DrawCells;      // the list: local cell-layers, ascending
+RWStructuredBuffer<uint> _DrawArgs;       // vertices, instances, first vertex, first instance
+uint _Blocks, _Sums;                      // blocks of 64 cell-layers, and of 64 blocks
+
+[numthreads(64, 1, 1)]
+void CSCellSum(uint3 gid : SV_GroupID, uint t : SV_GroupIndex)
+{
+    uint block = gid.x * 64u + t, n = 0u;
+    if (block < _Blocks) { uint2 m = _CellMask[block]; n = countbits(m.x) + countbits(m.y); }
+    gCell[t] = n;
+    GroupMemoryBarrierWithGroupSync();
+    uint before = 0u;
+    for (uint b = 0; b < t; b++) before += gCell[b];
+    if (block < _Blocks) _CellFirst[block] = before;
+    if (t == 63u) _CellSums[gid.x] = before + n;
+}
+
+[numthreads(64, 1, 1)]
+void CSCellTotal(uint3 tid : SV_DispatchThreadID)
+{
+    uint s = tid.x;
+    if (s >= _Sums) return;
+    uint before = 0u;
+    for (uint b = 0; b < s; b++) before += _CellSums[b];
+    _CellSumFirst[s] = before;
+    if (s == _Sums - 1u)
+    {
+        _DrawArgs[0] = (before + _CellSums[s]) * 6u;
+        _DrawArgs[1] = 1u;
+        _DrawArgs[2] = 0u;
+        _DrawArgs[3] = 0u;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void CSCellWrite(uint3 gid : SV_GroupID, uint t : SV_GroupIndex)
+{
+    uint2 m = _CellMask[gid.x];
+    uint bit = 1u << (t & 31u);
+    if (((t < 32u ? m.x : m.y) & bit) == 0u) return;
+    uint before = t < 32u ? countbits(m.x & (bit - 1u)) : countbits(m.x) + countbits(m.y & (bit - 1u));
+    _DrawCells[_CellSumFirst[gid.x / 64u] + _CellFirst[gid.x] + before] = gid.x * 64u + t;
 }

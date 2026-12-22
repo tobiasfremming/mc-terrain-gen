@@ -29,9 +29,15 @@ public static class ShrubSystemCpu
         public ShrubLeafVolume[] volumes;
         public ShrubLeaf[] leaves;
         public ShrubTube[] tubes;
+        // Berries and flowers (bramble plan 2026-12-22 Task 3): the parts concatenated per variant, and a copy of the
+        // variant table whose firstLeaf / leafCount are each variant's firstPart / partCount (everything else equal), so
+        // ShrubSystem.compute's CSLeafCull culls parts unchanged with these bound as its _Variants / _Leaves (and the
+        // part shader reads the same). Empty / unused when no variant has parts (the hazel).
+        public ShrubPart[] parts;
+        public ShrubVariant[] partVariants;
         // per wind slot: segment / volume state entries (>= every variant's count, multiples of 64)
         public int segStride, volStride;
-        public int maxLeaves, maxTubes;
+        public int maxLeaves, maxTubes, maxParts;
     }
 
     static int Len<T>(T[] a) => a != null ? a.Length : 0;
@@ -40,7 +46,7 @@ public static class ShrubSystemCpu
     public static Packed Pack(IReadOnlyList<ShrubData> variants)
     {
         if (variants == null) throw new ArgumentNullException(nameof(variants));
-        int ns = 0, nd = 0, nv = 0, nl = 0, nt = 0, maxSeg = 0, maxVol = 0, maxLeaf = 0, maxTube = 0;
+        int ns = 0, nd = 0, nv = 0, nl = 0, nt = 0, np = 0, maxSeg = 0, maxVol = 0, maxLeaf = 0, maxTube = 0, maxPart = 0;
         for (int k = 0; k < variants.Count; k++)
         {
             var d = variants[k] ?? throw new ArgumentException("variant " + k + " is null");
@@ -50,6 +56,7 @@ public static class ShrubSystemCpu
             ns += s; nd += d.DepthStart != null ? d.DepthStart.Length : 2; nv += v; nl += Len(d.Leaves); nt += Len(d.Tubes);
             maxSeg = Math.Max(maxSeg, s); maxVol = Math.Max(maxVol, v); maxLeaf = Math.Max(maxLeaf, Len(d.Leaves));
             maxTube = Math.Max(maxTube, Len(d.Tubes));
+            np += Len(d.Parts); maxPart = Math.Max(maxPart, Len(d.Parts));
         }
         var p = new Packed
         {
@@ -63,8 +70,11 @@ public static class ShrubSystemCpu
             volStride = AlignUp(maxVol, StrideAlign),
             maxLeaves = maxLeaf,
             maxTubes = maxTube,
+            parts = new ShrubPart[np],
+            partVariants = new ShrubVariant[variants.Count],
+            maxParts = maxPart,
         };
-        int os = 0, od = 0, ov = 0, ol = 0, ot = 0;
+        int os = 0, od = 0, ov = 0, ol = 0, ot = 0, op = 0;
         for (int k = 0; k < variants.Count; k++)
         {
             var d = variants[k];
@@ -75,6 +85,8 @@ public static class ShrubSystemCpu
             if (v > 0) Array.Copy(d.Volumes, 0, p.volumes, ov, v);
             if (l > 0) Array.Copy(d.Leaves, 0, p.leaves, ol, l);
             if (t > 0) Array.Copy(d.Tubes, 0, p.tubes, ot, t);   // segment ids stay variant-local
+            int pc = Len(d.Parts);
+            if (pc > 0) Array.Copy(d.Parts, 0, p.parts, op, pc);
             RestBounds(d, out Vector3 c, out Vector3 e);
             p.variants[k] = new ShrubVariant
             {
@@ -85,13 +97,17 @@ public static class ShrubSystemCpu
                 firstTube = ot, tubeCount = t,
                 restCentre = c, restExtents = e,
             };
-            os += s; od += ds.Length; ov += v; ol += l; ot += t;
+            var pv = p.variants[k];
+            pv.firstLeaf = op; pv.leafCount = pc;
+            p.partVariants[k] = pv;
+            os += s; od += ds.Length; ov += v; ol += l; ot += t; op += pc;
         }
         return p;
     }
 
     // The rest AABB of everything a variant draws (object space): ShrubData.Bounds (bark + volumes), every segment's line
-    // with its radius, every leaf's sphere (petiole + blade) x the far-leaf grow + pad around its petiole base.
+    // with its radius, every leaf's sphere (petiole + blade) x the far-leaf grow + pad around its petiole base, every
+    // berry / flower's (stalk + reach) likewise around its stalk base.
     public static void RestBounds(ShrubData d, out Vector3 centre, out Vector3 extents)
     {
         bool any = false;
@@ -119,6 +135,14 @@ public static class ShrubSystemCpu
                 int si = l.Segment;
                 if (si < 0 || si >= d.Segments.Length) continue;
                 Add(d.Segments[si].PointAt(l.T), (l.PetioleLength + l.BladeLength) * LeafGrowMax + LeafPad);
+            }
+        // berries and flowers: the same sphere as the leaves' (CSLeafCull reads a part as a leaf: stalk + reach)
+        if (d.Parts != null && d.Segments != null)
+            foreach (var pt in d.Parts)
+            {
+                int si = pt.Segment;
+                if (si < 0 || si >= d.Segments.Length) continue;
+                Add(d.Segments[si].PointAt(pt.T), (pt.StalkLength + pt.Reach) * LeafGrowMax + LeafPad);
             }
         centre = 0.5f * (mn + mx);
         extents = 0.5f * (mx - mn);

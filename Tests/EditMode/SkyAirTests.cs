@@ -19,16 +19,6 @@ public class SkyAirTests
     }
 
     [Test]
-    public void ShadowFadeEndsAtTheShadowDistance()
-    {
-        Vector2 f = SkyAir.ShadowFade(50f, 0.2f);
-        Assert.AreEqual(0f, 40f * 40f * f.x + f.y, 1e-3f);
-        Assert.AreEqual(1f, 50f * 50f * f.x + f.y, 1e-3f);
-        f = SkyAir.ShadowFade(50f, 0f);
-        Assert.Less(49.9f * 49.9f * f.x + f.y, 0f); Assert.Greater(50.1f * 50.1f * f.x + f.y, 1f);
-    }
-
-    [Test]
     public void WorldEndIsInsideTheRings()
     {
         Assert.AreEqual(1280f, SkyAir.WorldEnd(16f, 6, 6), 0.01f);

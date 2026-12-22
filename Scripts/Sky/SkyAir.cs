@@ -1,4 +1,3 @@
-using System.Reflection;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -8,35 +7,34 @@ using UnityEngine.Rendering.Universal;
 using UnityEngine.SceneManagement;
 
 // The last part of the sky: puts the air, the clouds, the aurora, god rays, optics, lightning and rain over the opaque picture in one pass (SkyComposite.shader,
-// maths in SkyAir.hlsl), and the clouds' shadow into URP's screen-space shadow texture, which every shader with _MAIN_LIGHT_SHADOWS_SCREEN reads.
+// maths in SkyAir.hlsl), and has the clouds' shadow made that every lit shader reads (SkyShadow.cs).
 // Unity's fog is off while this runs. Made by SkySystem.
+[UnityEngine.Scripting.Preserve]     // SkySystem finds it by name
 public sealed class SkyAir : ISkyModule
 {
-    static readonly int HazeId = Shader.PropertyToID("_SkyHaze"), ShadowingId = Shader.PropertyToID("_SkyShadowing"), GainId = Shader.PropertyToID("_SkyOpticsGain"), DropId = Shader.PropertyToID("_SkyOpticsDrop"),
+    static readonly int HazeId = Shader.PropertyToID("_SkyHaze"), GainId = Shader.PropertyToID("_SkyOpticsGain"), DropId = Shader.PropertyToID("_SkyOpticsDrop"),
         CloudLightId = Shader.PropertyToID("_SkyCloudLight"), RightId = Shader.PropertyToID("_AirRight"), UpId = Shader.PropertyToID("_AirUp"), ForwardId = Shader.PropertyToID("_AirForward"),
         SizeId = Shader.PropertyToID("_AirSize"), DepthParamsId = Shader.PropertyToID("_AirDepthParams"), EyeId = Shader.PropertyToID("_AirEye"), RaysId = Shader.PropertyToID("_AirRays"), RaysBId = Shader.PropertyToID("_AirRaysB"),
-        PartsId = Shader.PropertyToID("_AirParts"), LightId = Shader.PropertyToID("_AirLight"), DepthId = Shader.PropertyToID("_AirDepth"), SceneId = Shader.PropertyToID("_AirScene"),
-        RaysTexId = Shader.PropertyToID("_AirRaysTex"), MoonTexId = Shader.PropertyToID("_AirMoonTex"), RaysOutId = Shader.PropertyToID("_AirRaysOut"), MoonOutId = Shader.PropertyToID("_AirMoonOut"),
-        ShadowMapId = Shader.PropertyToID("_ScreenSpaceShadowmapTexture"), ShadowParamsId = Shader.PropertyToID("_MainLightShadowParams");
-    static readonly GlobalKeyword s_shadows = GlobalKeyword.Create("_MAIN_LIGHT_SHADOWS"), s_cascades = GlobalKeyword.Create("_MAIN_LIGHT_SHADOWS_CASCADE"), s_screen = GlobalKeyword.Create("_MAIN_LIGHT_SHADOWS_SCREEN");
+        PartsId = Shader.PropertyToID("_AirParts"), DepthId = Shader.PropertyToID("_AirDepth"), SceneId = Shader.PropertyToID("_AirScene"),
+        RaysTexId = Shader.PropertyToID("_AirRaysTex"), MoonTexId = Shader.PropertyToID("_AirMoonTex"), RaysOutId = Shader.PropertyToID("_AirRaysOut"), MoonOutId = Shader.PropertyToID("_AirMoonOut");
     static readonly MaterialPropertyBlock s_block = new MaterialPropertyBlock();
 
     readonly ComputeShader _air;
-    readonly Material _composite, _shadow;
+    readonly Material _composite;
+    readonly SkyShadow _shadow;
     readonly int _kRays, _kFilter;
-    readonly ShadowPass _pass; readonly ShadowEndPass _endPass;
     MCChunkManager _chunks; float _nextLook;
     bool _on, _clouds, _aurora, _hooked, _tookFog;
+    bool _drawn; int _recorded = -1000;
     Scene _fogScene;
     Vector4 _haze, _rays, _raysB;
-    bool _shadowed;         // the opaque things of this camera are drawn with our shadow texture
 
-    public SkyAir(ComputeShader air, Shader composite, Shader cloudShadow)
+    [UnityEngine.Scripting.Preserve]
+    public SkyAir(ComputeShader air, Shader composite, ComputeShader shadow)
     {
         _air = air;
         _kRays = air.FindKernel("CSRays"); _kFilter = air.FindKernel("CSFilter");
-        _composite = CoreUtils.CreateEngineMaterial(composite); _shadow = CoreUtils.CreateEngineMaterial(cloudShadow);
-        _pass = new ShadowPass { owner = this }; _endPass = new ShadowEndPass { owner = this };
+        _composite = CoreUtils.CreateEngineMaterial(composite); _shadow = new SkyShadow(shadow);
     }
 
     // ---- once a frame -------------------------------------------------------------------------------------------------
@@ -49,10 +47,11 @@ public sealed class SkyAir : ISkyModule
         if (!_hooked)
         {
             RenderPipelineManager.beginContextRendering += Watch;
-            RenderPipelineManager.beginCameraRendering += AddShadowPass;
             _hooked = true;
         }
-        TakeFog();
+        // without the renderer feature nothing puts the haze on: then the fog stays
+        _drawn = Time.frameCount - _recorded < 10;
+        if (_drawn) TakeFog(); else GiveFogBack();
 
         // the clouds tick before this and set the light their shadow volume was made for
         var sky = SkySystem.Active;
@@ -68,7 +67,9 @@ public sealed class SkyAir : ISkyModule
         _raysB = new Vector4(s.rayDistanceKm, lunar, s.raySteps, 0f);
 
         Shader.SetGlobalVector(HazeId, _haze);
-        Shader.SetGlobalVector(ShadowingId, new Vector4(_clouds ? s.cloudShadows : 0f, 0f, 0f, 0f));
+        Light light = sky == null ? null : sky.sunLight != null ? sky.sunLight : RenderSettings.sun;
+        Vector3 cloudLight = Shader.GetGlobalVector(CloudLightId);
+        _shadow.Tick(f, cmd, _clouds ? sky.Get<SkyClouds>() : null, cloudLight, light != null ? -light.transform.forward : cloudLight, s.cloudShadows);
         Shader.SetGlobalVector(GainId, s.optics ? new Vector4(s.halo, s.sunDogs, s.corona, s.rainbow) : Vector4.zero);
         Shader.SetGlobalVector(DropId, new Vector4(s.dropRadius, s.dropSpread, s.alexanderBand, s.moon));
     }
@@ -110,7 +111,7 @@ public sealed class SkyAir : ISkyModule
         _tookFog = true;
         RenderSettings.fog = false;
     }
-    void GiveFogBack()
+    internal void GiveFogBack()
     {
         if (_tookFog && SceneManager.GetActiveScene() == _fogScene) RenderSettings.fog = true;
         _tookFog = false;
@@ -125,19 +126,19 @@ public sealed class SkyAir : ISkyModule
     void Off()
     {
         _on = _clouds = false;
+        _shadow.Off();
         GiveFogBack();
         foreach (int id in s_globals) Shader.SetGlobalVector(id, Vector4.zero);
         if (!_hooked) return;
         RenderPipelineManager.beginContextRendering -= Watch;
-        RenderPipelineManager.beginCameraRendering -= AddShadowPass;
         _hooked = false;
     }
-    static readonly int[] s_globals = { HazeId, ShadowingId, GainId, DropId };
+    static readonly int[] s_globals = { HazeId, GainId, DropId };
 
     public void Dispose()
     {
         Off();
-        CoreUtils.Destroy(_composite); CoreUtils.Destroy(_shadow);
+        CoreUtils.Destroy(_composite); _shadow.Dispose();
     }
 
     // ---- a camera -----------------------------------------------------------------------------------------------------
@@ -185,6 +186,7 @@ public sealed class SkyAir : ISkyModule
         var cd = frameData.Get<UniversalCameraData>();
         var res = frameData.Get<UniversalResourceData>();
         if (!_on || cd.camera.orthographic || res.isActiveTargetBackBuffer || !res.cameraDepthTexture.IsValid()) return;
+        _recorded = Time.frameCount;
 
         var s = f.settings.air;
         View view = ViewOf(cd, f.seaLevel, s.fadeWorldEdge);
@@ -245,121 +247,5 @@ public sealed class SkyAir : ISkyModule
         // The last camera of a stack may go on in the new picture; the others hand theirs to the next one.
         if (cd.resolveFinalTarget) res.cameraColor = to;
         else graph.AddCopyPass(to, from, "Sky composite, back");
-    }
-
-    // ---- the clouds' shadow -------------------------------------------------------------------------------------------
-
-    sealed class ShadowPass : ScriptableRenderPass
-    {
-        public SkyAir owner;
-        // where URP's own ScreenSpaceShadows has it: the depth of the opaque things is there, they are not drawn yet
-        public ShadowPass() { renderPassEvent = RenderPassEvent.AfterRenderingPrePasses + 1; }
-        public override void RecordRenderGraph(RenderGraph graph, ContextContainer frameData) => owner.RecordShadows(graph, frameData);
-    }
-
-    sealed class ShadowEndPass : ScriptableRenderPass
-    {
-        public SkyAir owner;
-        public ShadowEndPass() { renderPassEvent = RenderPassEvent.BeforeRenderingTransparents; }
-        public override void RecordRenderGraph(RenderGraph graph, ContextContainer frameData) { if (owner._shadowed) owner.RestoreShadows(graph, frameData); owner._shadowed = false; }
-    }
-
-    // Its own two passes, not Record(): that comes after the opaque things.
-    void AddShadowPass(ScriptableRenderContext context, Camera cam)
-    {
-        _shadowed = false;
-        if (!_on || !_clouds || Shader.GetGlobalVector(ShadowingId).x <= 0f || cam.orthographic || cam.cameraType != CameraType.Game && cam.cameraType != CameraType.SceneView) return;
-        ScriptableRenderer renderer;
-        if (cam.TryGetComponent(out UniversalAdditionalCameraData data))
-        {
-            if (data.renderType != CameraRenderType.Base) return;
-            renderer = data.scriptableRenderer;
-        }
-        else renderer = UniversalRenderPipeline.asset != null ? UniversalRenderPipeline.asset.scriptableRenderer : null;
-        if (renderer == null) return;
-        _pass.ConfigureInput(ScriptableRenderPassInput.Depth);
-        renderer.EnqueuePass(_pass); renderer.EnqueuePass(_endPass);
-    }
-
-    sealed class ShadowData { public Material mat; public View view; public Vector4 light, haze; public TextureHandle target, depth; public Vector4 shadowParams; public bool shadows, cascades; }
-
-    void RecordShadows(RenderGraph graph, ContextContainer frameData)
-    {
-        var cd = frameData.Get<UniversalCameraData>();
-        var res = frameData.Get<UniversalResourceData>();
-        var lights = frameData.Get<UniversalLightData>();
-        var sky = SkySystem.Active;
-        if (sky == null || lights.mainLightIndex < 0 || !res.cameraDepthTexture.IsValid()) return;
-        VisibleLight main = lights.visibleLights[lights.mainLightIndex];
-        var desc = cd.cameraTargetDescriptor;
-        desc.depthStencilFormat = GraphicsFormat.None; desc.msaaSamples = 1; desc.graphicsFormat = GraphicsFormat.R8_UNorm;
-        TextureHandle target = UniversalRenderer.CreateRenderGraphTexture(graph, desc, "_ScreenSpaceShadowmapTexture", true);
-        using var b = graph.AddUnsafePass<ShadowData>("Sky cloud shadow", out var d);
-        d.mat = _shadow; d.view = ViewOf(cd, sky.Frame.seaLevel, false); d.light = -main.localToWorldMatrix.GetColumn(2); d.target = target; d.depth = res.cameraDepthTexture;
-        d.shadowParams = ShadowParams(main.light, cd, frameData.Get<UniversalShadowData>());
-        b.UseTexture(target, AccessFlags.WriteAll); b.UseTexture(d.depth);
-        b.UseAllGlobalTextures(true);     // the shadow map of the cascades
-        b.AllowGlobalStateModification(true);
-        b.SetGlobalTextureAfterPass(target, ShadowMapId);
-        b.SetRenderFunc(static (ShadowData s, UnsafeGraphContext ctx) =>
-        {
-            var cmd = ctx.cmd; var m = s_block;
-            m.Clear();
-            s.view.Set(m);
-            m.SetVector(LightId, s.light); m.SetTexture(DepthId, (RTHandle)s.depth);
-            cmd.SetRenderTarget(s.target, RenderBufferLoadAction.DontCare, RenderBufferStoreAction.Store);
-            cmd.DrawProcedural(Matrix4x4.identity, s.mat, 0, MeshTopology.Triangles, 3, 1, m);
-            cmd.SetKeyword(s_shadows, false); cmd.SetKeyword(s_cascades, false); cmd.SetKeyword(s_screen, true);
-            // the picture has the fade at the shadow distance in it: no second one, or the clouds' shadow would end there
-            var p = s.shadowParams; p.z = p.w = 0f;
-            cmd.SetGlobalVector(ShadowParamsId, p);
-        });
-        _shadowed = true;
-    }
-
-    // Before the transparent things, which are not in the depth texture: URP's own shadows again.
-    void RestoreShadows(RenderGraph graph, ContextContainer frameData)
-    {
-        var lights = frameData.Get<UniversalLightData>(); var shadows = frameData.Get<UniversalShadowData>();
-        using var b = graph.AddUnsafePass<ShadowData>("Sky cloud shadow, end", out var d);
-        d.shadows = shadows.supportsMainLightShadows && shadows.mainLightShadowCascadesCount == 1; d.cascades = shadows.supportsMainLightShadows && shadows.mainLightShadowCascadesCount > 1;
-        d.shadowParams = ShadowParams(lights.visibleLights[lights.mainLightIndex].light, frameData.Get<UniversalCameraData>(), shadows);
-        b.AllowPassCulling(false); b.AllowGlobalStateModification(true);
-        b.SetRenderFunc(static (ShadowData s, UnsafeGraphContext ctx) =>
-        {
-            ctx.cmd.SetKeyword(s_screen, false); ctx.cmd.SetKeyword(s_shadows, s.shadows); ctx.cmd.SetKeyword(s_cascades, s.cascades);
-            ctx.cmd.SetGlobalVector(ShadowParamsId, s.shadowParams);
-        });
-    }
-
-    // _MainLightShadowParams as MainLightShadowCasterPass sets it: strength, soft shadow quality, scale and bias of the fade.
-    static Vector4 ShadowParams(Light light, UniversalCameraData cd, UniversalShadowData shadows)
-    {
-        float soft = 0f;
-        if (light.shadows == LightShadows.Soft && shadows.supportsSoftShadows)
-        {
-            var quality = light.TryGetComponent(out UniversalAdditionalLightData extra) ? extra.softShadowQuality : SoftShadowQuality.Low;
-            soft = Mathf.Max(1, (int)(quality == SoftShadowQuality.UsePipelineSettings ? PipelineQuality() : quality));
-        }
-        Vector2 fade = ShadowFade(cd.maxShadowDistance, shadows.mainLightShadowCascadeBorder);
-        return new Vector4(light.shadowStrength, soft, fade.x, fade.y);
-    }
-    // ShadowUtils.GetScaleAndBiasForLinearDistanceFade (internal), of the squared distance.
-    public static Vector2 ShadowFade(float distance, float border)
-    {
-        float far = distance * distance;
-        if (border < 0.0001f) return new Vector2(1000f, -far * 1000f);
-        float near = (1f - border) * (1f - border) * far;
-        return new Vector2(1f / (far - near), -near / (far - near));
-    }
-
-    static UniversalRenderPipelineAsset s_asset; static SoftShadowQuality s_quality;
-    static SoftShadowQuality PipelineQuality()
-    {
-        var asset = UniversalRenderPipeline.asset;
-        if (asset == s_asset) return s_quality;
-        var p = typeof(UniversalRenderPipelineAsset).GetProperty("softShadowQuality", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);   // internal
-        s_asset = asset; s_quality = p != null && asset != null ? (SoftShadowQuality)p.GetValue(asset) : SoftShadowQuality.Medium;
-        return s_quality;
     }
 }

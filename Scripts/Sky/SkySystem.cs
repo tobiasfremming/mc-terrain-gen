@@ -53,6 +53,8 @@ public class SkySystem : MonoBehaviour
     SkyFrame _frame;
     CommandBuffer _cmd;
     bool _first = true;
+    int _sinceLeap = 1000;
+    const float OvercastOpens = 1.6f;   // the eye opens under a thick cover: x 1 + this
     float _eye, _lastExposure;
     double _seconds;
     SkyAirTable _air, _nextAir;
@@ -143,6 +145,11 @@ public class SkySystem : MonoBehaviour
     }
     static string FileName(string s) => s.Substring(s.LastIndexOf('/') + 1).Replace(" ", "");   // a Shader's name is its path in the menu
 
+    // 0..1, from the weather: thick cloud over the camera dims and greys the light of the sky on the land.
+    public float Overcast { get; set; }
+
+    static readonly UnityEngine.Profiling.CustomSampler s_tick = UnityEngine.Profiling.CustomSampler.Create("Sky maps and volumes", true);
+
     // For the one renderer feature, per camera.
     public void RecordAll(RenderGraph graph, ContextContainer frameData)
     {
@@ -163,10 +170,9 @@ public class SkySystem : MonoBehaviour
     void OnDisable()
     {
         if (Active != this) return;
-        Active = null;
         Stop();
-        for (int i = _modules.Count - 1; i >= 0; i--) _modules[i].Dispose();
-        _modules.Clear(); _ranks.Clear(); _names.Clear();
+        DropParts();
+        Active = null;
         _cmd?.Release(); _cmd = null;
         CoreUtils.Destroy(_skybox); _skybox = null;
         _air = _nextAir = null; _shValid = false;
@@ -178,22 +184,33 @@ public class SkySystem : MonoBehaviour
         if (Get<SkyAtmosphere>() == null) BuildModules();
         if (Get<SkyAtmosphere>() == null) { Stop(); return; }   // no compute shader
         if (!Running) { Running = true; _first = true; Save(); }
+        else FollowScene();
 
         PrepareAir();
         BuildFrame();
         SetGlobals();
         _cmd.Clear();
+        _cmd.BeginSample(s_tick);
         foreach (var m in _modules) m.Tick(_frame, _cmd);
+        _cmd.EndSample(s_tick);
         Graphics.ExecuteCommandBuffer(_cmd);
         LightScene();
         _first = false;
+    }
+
+    void DropParts()
+    {
+        for (int i = _modules.Count - 1; i >= 0; i--) _modules[i].Dispose();
+        _modules.Clear(); _ranks.Clear(); _names.Clear();
     }
 
     void Stop()
     {
         if (!Running) return;
         Running = false;
+        DropParts();
         Restore();
+        Overcast = 0f;
         // shaders see a table size of 0: there is no sky
         foreach (int id in new[] { kSun, kMoon, kWorld, kExposure, kTime, kPlace, kAirA, kAirB, kLut, kView, kStars }) Shader.SetGlobalVector(id, Vector4.zero);
     }
@@ -241,10 +258,10 @@ public class SkySystem : MonoBehaviour
         f.dayOfYear = (float)SkyCelestial.DayOfYear(m);
         f.toSun = SkyCelestial.ToSun(m); f.toMoon = SkyCelestial.ToMoon(m);
         f.moonLit = SkyCelestial.MoonLit(f.toSun, f.toMoon);
-        f.jumped = _first || SkyCelestial.ClockJumped(f.worldDt, daySeconds) || (f.camera - last.camera).sqrMagnitude > kCameraJump * kCameraJump
-            || Vector3.Dot(f.toSun, last.toSun) < 0.998f;   // 3.6 degrees
+        bool leap = !_first && (SkyCelestial.ClockJumped(f.worldDt, daySeconds) || Vector3.Dot(f.toSun, last.toSun) < 0.998f);   // 3.6 degrees
+        f.jumped = SkyCelestial.Leap(leap, ref _sinceLeap) || _first || (f.camera - last.camera).sqrMagnitude > kCameraJump * kCameraJump;
 
-        float meter = SkyCelestial.Meter(f.toSun.y, a.gain);
+        float meter = SkyCelestial.Meter(f.toSun.y, a.gain) * (1f + OvercastOpens * Overcast);
         _eye = f.jumped ? meter : Mathf.Clamp(SkyCelestial.Adapt(_eye, meter, f.dt, a.adaptSpeed), 0.7f * meter, 1.4f * meter);   // a very fast clock does not leave it behind
         f.exposure = _eye * SkyAirTable.NoonScale(a);
         _lastExposure = f.jumped ? f.exposure : last.exposure;
@@ -312,6 +329,8 @@ public class SkySystem : MonoBehaviour
             foreach (var ring in _rings) for (int i = 0; i < 9; i++) _sh[i] += ring[i];
             var probe = new SphericalHarmonicsL2();
             float share = Mathf.Lerp(a.nightOnScene, a.dayOnScene, SkyCelestial.Smooth(-0.06f, 0.05f, f.toSun.y));
+            if (Overcast > 0f)
+                for (int i = 0; i < 9; i++) { Vector3 c = _sh[i]; float grey = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; _sh[i] = Vector3.Lerp(c, new Vector3(grey, grey, grey), 0.7f * Overcast) * (1f - 0.75f * Overcast); }
             SkyAirTable.Write(_sh, f.exposure * a.ambientStrength * share, ref probe);
             RenderSettings.ambientMode = AmbientMode.Custom;
             RenderSettings.ambientProbe = probe;
@@ -364,6 +383,22 @@ public class SkySystem : MonoBehaviour
     Material _hadSkybox; AmbientMode _hadAmbient; SphericalHarmonicsL2 _hadProbe; Color _hadFog; DefaultReflectionMode _hadReflection; Texture _hadCube;
     bool _probesOn;   // switched on by us
 
+    // RenderSettings belong to the active scene. Another one took over: give the old one its own back if it is still there, remember what the new one had.
+    void FollowScene()
+    {
+        var now = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+        if (now == _scene) return;
+        if (_scene.IsValid() && _scene.isLoaded && UnityEngine.SceneManagement.SceneManager.SetActiveScene(_scene))
+        {
+            Get<SkyAir>()?.GiveFogBack();
+            RestoreScene();
+            UnityEngine.SceneManagement.SceneManager.SetActiveScene(now);
+        }
+        RestoreLight();
+        Save();
+        _probeOf.x = float.NaN;   // the new scene gets the reflection too
+    }
+
     void Save()
     {
         _scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
@@ -377,19 +412,23 @@ public class SkySystem : MonoBehaviour
         _lightColor = _light.color; _lightIntensity = _light.intensity; _lightKelvin = _light.useColorTemperature; _lightAt = _light.transform.rotation;
     }
 
-    void Restore()
+    void RestoreLight()
     {
         if (_light != null)
         {
             _light.color = _lightColor; _light.intensity = _lightIntensity; _light.useColorTemperature = _lightKelvin; _light.transform.rotation = _lightAt;
         }
         _light = null;
-        // RenderSettings are the active scene's: another scene keeps its own
-        if (_scene == UnityEngine.SceneManagement.SceneManager.GetActiveScene())
-        {
-            RenderSettings.skybox = _hadSkybox; RenderSettings.ambientMode = _hadAmbient; RenderSettings.ambientProbe = _hadProbe; RenderSettings.fogColor = _hadFog;
-            RenderSettings.defaultReflectionMode = _hadReflection; RenderSettings.customReflectionTexture = _hadCube;
-        }
+    }
+    void RestoreScene()
+    {
+        RenderSettings.skybox = _hadSkybox; RenderSettings.ambientMode = _hadAmbient; RenderSettings.ambientProbe = _hadProbe; RenderSettings.fogColor = _hadFog;
+        RenderSettings.defaultReflectionMode = _hadReflection; RenderSettings.customReflectionTexture = _hadCube;
+    }
+    void Restore()
+    {
+        RestoreLight();
+        if (_scene == UnityEngine.SceneManagement.SceneManager.GetActiveScene()) RestoreScene();
         if (_probesOn) { QualitySettings.realtimeReflectionProbes = false; _probesOn = false; }
         if (_probe != null) CoreUtils.Destroy(_probe.gameObject);
         _probe = null; _probeJob = -1;

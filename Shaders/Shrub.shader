@@ -36,6 +36,14 @@
 // table as SweepAxis builds it (Hermite centre, recorded seam side, RingRadius with the same lumps), every ring vertex moved
 // by its own segment's frame at its t, the joint ring from the segment that ends there (bit-equal across strands). CPU
 // mirror ShrubTubeCpu. The bark fragment shading is the mesh bark's (the same !_SHRUB_LEAF code).
+//
+// _SHRUB_PART (bramble plan 2026-12-22 Task 3; Materials/ShrubPart.mat, ShrubPartInstanced.mat with _SHRUB_INSTANCED):
+// berries and flowers, one ShrubPart record per instance, 13 vertices (body octagon + stalk ribbon), listed by the leaf
+// cull kernels run on the part records. A berry is a card ray-cast per pixel against a 1.2 x ellipsoid with its own
+// SV_Depth (the same expression in Forward, DepthOnly, DepthNormals and MotionVectors: shader_parity compares it), lit
+// with the drupelet set (Textures/Shrub/Berry_Drupelet_*: oct map, object-space normal, gloss / AO / height / sepal
+// mask); a flower is a five-petal cup cut per pixel. All of it sits inside #if defined(_SHRUB_PART): the other
+// variants compile to the same DXBC as before.
 Shader "MarchingCubes/Shrub"
 {
     Properties
@@ -66,6 +74,10 @@ Shader "MarchingCubes/Shrub"
         _VolumeNormalFar ("Volume normal blend far", Range(0, 1)) = 0.8
         _BillboardMax ("Billboard blend far", Range(0, 1)) = 0.75
         _InnerShade ("Inner leaf darkening", Range(0, 1)) = 0.5
+        // _SHRUB_PART (berries and flowers; outside UnityPerMaterial, so the other variants' constant buffers are unchanged)
+        _BerryAlbedo ("Berry albedo (oct map, sRGB, clamp)", 2D) = "grey" {}
+        _BerryNormal ("Berry normal (OBJECT space in the berry frame, linear, Default type)", 2D) = "grey" {}
+        _BerryMask ("Berry mask (R gloss, G AO, B height, A sepal; linear)", 2D) = "white" {}
     }
 
     SubShader
@@ -177,7 +189,7 @@ Shader "MarchingCubes/Shrub"
 
         struct ShrubVIn
         {
-        #if defined(_SHRUB_LEAF)
+        #if defined(_SHRUB_LEAF) || defined(_SHRUB_PART)
             uint vid : SV_VertexID;
             uint iid : SV_InstanceID;
         #elif defined(_SHRUB_TUBE)
@@ -371,6 +383,8 @@ Shader "MarchingCubes/Shrub"
             }
             return o;
         }
+    #elif defined(_SHRUB_PART)
+        // (berries and flowers: ShrubPartVertex below)
     #elif !defined(_SHRUB_LEAF)
         ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
         {
@@ -571,6 +585,338 @@ Shader "MarchingCubes/Shrub"
         }
     #endif
 
+    #if defined(_SHRUB_PART)
+        // ---- berries and flowers (bramble plan 2026-12-22 Task 3; Materials/ShrubPart.mat, ShrubPartInstanced.mat) ----
+        // One ShrubPart record per instance, 13 vertices: 0 the body centre, 1-8 an octagon around it (berry: a card
+        // through the berry's centre turned to the eye / the light, the ellipsoid ray-cast per pixel with its own depth;
+        // flower: a shallow cup facing along the stalk, five petals cut per pixel), 9-12 the stalk as a ribbon turned to
+        // the view. The stalk base sits on the shoot segment's line at t, moved by that segment's frames (the leaf rule),
+        // so a part cannot come off its shoot in any wind or at any LOD; the body rides the stalk rigidly. The base's
+        // rest point is offset from that line onto the shoot's bark centreline (a thick shoot is a Hermite curve), and
+        // moves by the same frame at t as the bark ring there: it stays inside the drawn shoot.
+        // Berry texture set (Textures/Shrub/Berry_Drupelet_*, SOURCES.md): one whole berry as a full-sphere octahedral map
+        // in the berry frame (+Z centre -> calyx), clamp; the normal is OBJECT-space in that frame, linear (decoded by
+        // hand, never UnpackNormal); mask R gloss, G AO, B height, A sepal.
+        StructuredBuffer<ShrubPart> _ShrubParts;   // ShrubData.Parts (ShrubSystem: packed, + the part variant's firstLeaf)
+        TEXTURE2D(_BerryAlbedo); SAMPLER(sampler_BerryAlbedo);
+        TEXTURE2D(_BerryNormal);
+        TEXTURE2D(_BerryMask);
+        half4 _BerryGreen, _BerryRed, _BerryBlack, _BerrySepal;   // ShrubSpecies (property block), linear
+        float4 _BerryGloss;                                        // smoothness scale green, red, black
+        half4 _PetalColour, _PetalBlush, _FlowerCentre, _StalkColour;
+
+        #define SHRUB_STALK_RADIUS 0.0009     // m (x the instance scale)
+        #define SHRUB_FLOWER_CUP 0.22         // rim rise of the flower cup, in flower radii
+        #define SHRUB_CARD_RING 1.0823922     // 1 / cos(22.5 deg): the octagon holds the unit circle
+        #define SHRUB_BERRY_TEXELS 362.0      // texels across a hemisphere of the 512 oct map (mip pick)
+        #define SHRUB_BERRY_BUMPS 0.07        // the outline is cut in by up to this x radius over the seams (mask B)
+
+        struct ShrubPartV
+        {
+            float3 posWS;
+            float3 prevWS;   // this vertex last frame (MotionVectors; flower and stalk)
+            float2 uv;       // body: card / petal-plane coordinates in body radii; stalk: (across -1..1, along 0..1)
+            float3 centre;   // berry / flower centre (world)
+            float radius;    // body radius across (world)
+            float3 axisX;    // body frame X (world)
+            float3 axisZ;    // berry: centre -> calyx; flower: its facing (out along the stalk); stalk: base -> calyx
+            float stalk;     // 1 on the stalk ribbon
+            float lod;       // berry texture mip
+            uint info;       // kind (bits 0-1) | ripeness unorm8 << 8 | hash << 16
+            float3 delta;    // the centre last frame - now (berry MotionVectors)
+        };
+
+        float3 ShrubPartPerp(float3 n)
+        {
+            float3 r = abs(n.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+            return normalize(cross(r, n));
+        }
+
+        float ShrubPartScale()
+        {
+        #if defined(_SHRUB_INSTANCED)
+            return s_ShrubInst.posScale.w;
+        #else
+            return length(mul((float3x3)_ShrubO2W, float3(1.0, 0.0, 0.0)));
+        #endif
+        }
+
+        // The vertex vid of a part (view: the eye, or with viewIsDir the direction toward the light). Every camera pass
+        // calls it with the same view (_WorldSpaceCameraPos), so their positions agree bit for bit (precise chain).
+        ShrubPartV ShrubPartVertex(ShrubVIn v, bool prev, float3 view, bool viewIsDir)
+        {
+        #if defined(_SHRUB_INSTANCED)
+            uint2 entry = _ShrubPartList[_ShrubListOffset + v.iid];
+            ShrubBindInstance(entry.x);
+            ShrubPart pr = _ShrubParts[(uint)s_ShrubVar.firstLeaf + entry.y];
+            uint seg = pr.segmentT & 0xFFFFFu;
+            ShrubSegment s = _Segments[(uint)s_ShrubVar.firstSegment + seg];
+            ShrubLeafVolume vol = _Volumes[(uint)s_ShrubVar.firstVolume + (pr.volumeRank & 0xFFFFu)];
+        #else
+            ShrubPart pr = _ShrubParts[_VisibleLeaves[_ShrubLeafRegion + v.iid]];
+            uint seg = pr.segmentT & 0xFFFFFu;
+            ShrubSegment s = _Segments[seg];
+            ShrubLeafVolume vol = _Volumes[pr.volumeRank & 0xFFFFu];
+        #endif
+            float t = (pr.segmentT >> 20) * (1.0 / 4095.0);
+            float4 q0, q1; float3 pivot;
+            ShrubFrame(seg, prev, q0, q1, pivot);
+            // the stalk base on the shoot's line at t, moved with the shoot (never off it); the stalk turns with its frame
+            // (its rest point is the line point + the offset onto the bark centreline: it moves exactly as the bark ring)
+            float3 offset = float3(f16tof32(pr.baseXY & 0xFFFFu), f16tof32(pr.baseXY >> 16), f16tof32(pr.baseZ & 0xFFFFu));
+            precise float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t) + offset;
+            precise float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
+            precise float4 qt = ShrubFrameAt(q0, q1, t);
+            precise float3 stalkO = ShrubQRotate(qt, ShrubOctDecode(pr.stalkOct) * f16tof32(pr.reachStalk >> 16));
+            precise float3 calO = base + stalkO;
+            precise float3 baseW = ShrubToWorld(base, prev);
+            precise float3 calW = ShrubToWorld(calO, prev);
+            float3 dW = ShrubToWorldDir(stalkO);
+            float sc = ShrubPartScale();
+            // distance thinning (the leaves' keep fraction of its volume): a kept part grows by the square root of the
+            // leaves' growth (the cull's sphere grows by the full amount)
+            float dist = distance(ShrubToWorld(vol.centreRadius.xyz, false), _ShrubEye.xyz);
+            float grow = min(rsqrt(max(ShrubKeepFraction(dist, _ShrubThin), 0.05)), 1.7);
+            precise float rW = f16tof32(pr.kindRipeSize >> 16) * sqrt(grow) * sc;
+            bool flower = (pr.kindRipeSize & 3u) == SHRUB_PART_FLOWER;
+
+            // the body frame: Z (berry: centre -> calyx; flower: out along the stalk), X / Y spun about it by the roll
+            precise float3 Z = flower ? dW : -dW;
+            float3 X0 = ShrubPartPerp(Z), Y0 = cross(Z, X0);
+            float sr, cr;
+            sincos((pr.rollHash & 0xFFFFu) * (6.2831853 / 65535.0), sr, cr);
+            precise float3 X = X0 * cr + Y0 * sr;
+            precise float3 Y = cross(Z, X);
+            precise float3 c = flower ? calW : calW + dW * (SHRUB_BERRY_ELONGATION * rW);
+
+            ShrubPartV o;
+            o.centre = c;
+            o.radius = rW;
+            o.axisX = X;
+            o.axisZ = Z;
+            o.info = (pr.kindRipeSize & 0xFF03u) | (pr.rollHash & 0xFFFF0000u);
+            o.stalk = 0.0;
+            o.delta = 0.0;
+            precise float3 p;
+            if (v.vid >= 9u)
+            {
+                // the stalk: base -> calyx (a little into the berry), a ribbon turned to the view
+                uint k = v.vid - 9u;
+                float along = k >= 2u ? 1.0 : 0.0;
+                float across = (k & 1u) != 0u ? 1.0 : -1.0;
+                precise float3 e = flower ? calW : calW + dW * (0.3 * rW);
+                float3 sv = viewIsDir ? view : normalize(view - 0.5 * (baseW + e));
+                float3 w = cross(dW, sv);
+                w = dot(w, w) > 1e-10 ? normalize(w) : ShrubPartPerp(dW);
+                p = lerp(baseW, e, along) + w * (across * SHRUB_STALK_RADIUS * sc);
+                o.uv = float2(across, along);
+                o.stalk = 1.0;
+                o.axisZ = dW;
+            }
+            else
+            {
+                float ang = (float)(v.vid - 1u) * 0.78539816;
+                float2 cs = v.vid == 0u ? float2(0.0, 0.0) : float2(cos(ang), sin(ang)) * SHRUB_CARD_RING;
+                if (flower)
+                {
+                    p = c + (X * cs.x + Y * cs.y) * rW + Z * (v.vid == 0u ? 0.0 : SHRUB_FLOWER_CUP * rW);
+                    o.uv = cs;
+                }
+                else
+                {
+                    // the berry card: through its centre, facing the view, wide enough for the ellipsoid's outline
+                    // (its long axis 1.2 r, + 4 %; a near eye sees past the centre plane's circle: x D / sqrt(D^2 - R^2))
+                    float3 V = viewIsDir ? view : normalize(view - c);
+                    float3 A = cross(V, Z);
+                    A = dot(A, A) > 1e-8 ? normalize(A) : ShrubPartPerp(V);
+                    float3 B = cross(V, A);
+                    float R = SHRUB_BERRY_ELONGATION * rW * 1.04;
+                    float D = viewIsDir ? 1e4 : distance(view, c);
+                    R *= min(D * rsqrt(max(D * D - R * R, 1e-8)), 2.0);
+                    p = c + (A * cs.x + B * cs.y) * R;
+                    o.uv = cs * (R / max(rW, 1e-6));
+                }
+            }
+            o.posWS = p;
+            o.prevWS = p;
+            // the berry mip: texels of a hemisphere over the pixels across the berry
+            float pxPerM = _ScreenParams.y * 0.5 * UNITY_MATRIX_P[1][1] / (unity_OrthoParams.w > 0.5 ? 1.0 : max(distance(_WorldSpaceCameraPos, c), 1e-3));
+            o.lod = log2(max(SHRUB_BERRY_TEXELS / max(2.0 * rW * pxPerM, 1e-4), 1.0));
+            return o;
+        }
+
+        // Task 1's convention: uv = OctEncode(d), d the unit direction in the berry frame
+        float2 ShrubOctEncodeUv(float3 d)
+        {
+            d /= abs(d.x) + abs(d.y) + abs(d.z);
+            float2 sg = float2(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0);
+            float2 xy = d.z >= 0.0 ? d.xy : (1.0 - abs(d.yx)) * sg;
+            return xy * 0.5 + 0.5;
+        }
+
+        // The ray (origin, dir) against the berry ellipsoid (centre c, radius r across, 1.2 r along Z): pu = the hit on
+        // the unit sphere of the berry frame (scaled), rim = the ray's closest approach in that sphere (> 1: a miss).
+        void ShrubBerryRay(float3 origin, float3 dir, float3 c, float r, float3 X, float3 Z, out float3 pu, out float rim)
+        {
+            // precise: the hit feeds SV_Depth, which every camera pass must rebuild bit for bit
+            precise float3 Y = cross(Z, X);
+            precise float3 s3 = float3(r, r, SHRUB_BERRY_ELONGATION * r);
+            precise float3 ro = origin - c;
+            precise float3 o = float3(dot(ro, X), dot(ro, Y), dot(ro, Z)) / s3;
+            precise float3 d = float3(dot(dir, X), dot(dir, Y), dot(dir, Z)) / s3;
+            precise float a = max(dot(d, d), 1e-12), b = dot(o, d), cc = dot(o, o) - 1.0;
+            precise float rm = sqrt(max(cc + 1.0 - b * b / a, 0.0));
+            precise float disc = max(b * b - a * cc, 0.0);
+            precise float3 h = o + d * ((-b - sqrt(disc)) / a);
+            rim = rm;
+            pu = h;
+        }
+
+        // The camera ray through a pixel's world position (perspective: from the eye; orthographic: along the view).
+        float3 ShrubPartRay(float3 posWS, out float3 origin)
+        {
+            if (unity_OrthoParams.w > 0.5)
+            {
+                float3 f = -UNITY_MATRIX_V[2].xyz;
+                precise float3 oo = posWS - f;
+                origin = oo;
+                return f;
+            }
+            origin = _WorldSpaceCameraPos;
+            precise float3 dd = normalize(posWS - origin);
+            return dd;
+        }
+
+        // Five petals (obovate, a little separated) around a small centre, in petal-plane coordinates of flower radii.
+        float ShrubPetalCoverage(float2 p, uint hash, out float phi, out float rho)
+        {
+            rho = length(p);
+            float th = atan2(p.y, p.x);
+            const float sector = 6.2831853 / 5.0;
+            float k = round(th / sector);
+            phi = th - k * sector;
+            float hp = ShrubHash01(hash * 0x9E37u + (uint)(k + 7.0) * 0x2C1Bu);
+            float len = lerp(0.86, 1.0, hp);
+            float along = rho * cos(phi), across = rho * sin(phi);
+            float y = along / len;
+            float halfW = 0.36 * (0.62 + 0.45 * saturate(y)) * sqrt(saturate(y * (1.0 - y) * 4.0 + 0.04));
+            float petal = min(halfW - abs(across), (1.0 - y) * 0.5);
+            return max(petal, 0.26 - rho);
+        }
+
+        struct ShrubPartSurf
+        {
+            float3 posWS;   // the shaded point (berry: on the ellipsoid)
+            float3 n;       // shading normal (world, facing the viewer)
+            float2 oct;     // berry texture uv
+            float rho;      // flower: radius in flower radii
+            float phi;      // flower: angle off the petal's midline
+            float depth;    // SV_Depth (berry: the ellipsoid's; else the rasterised one)
+        };
+
+        // Every camera pass (Forward, DepthOnly, DepthNormals, MotionVectors) runs this, so the clips and the depth agree.
+        ShrubPartSurf ShrubPartSurface(float4 positionCS, float3 posWS, float2 uv, float4 centreR, float4 axisX, float4 axisZ, uint info, bool wantNormal)
+        {
+            ShrubPartSurf o;
+            o.posWS = posWS;
+            o.oct = 0.0;
+            o.rho = 0.0;
+            o.phi = 0.0;
+            o.depth = positionCS.z;
+            float3 origin;
+            float3 dir = ShrubPartRay(posWS, origin);
+            float3 V = -dir;
+            o.n = V;
+            if (axisZ.w > 0.5)
+            {
+                // stalk: a round stem across the ribbon
+                float3 w = cross(axisZ.xyz, V);
+                w = dot(w, w) > 1e-10 ? normalize(w) : ShrubPartPerp(axisZ.xyz);
+                float3 e = cross(w, axisZ.xyz);
+                e = dot(e, V) < 0.0 ? -e : e;
+                float x = clamp(uv.x, -1.0, 1.0);
+                o.n = normalize(w * x + e * sqrt(saturate(1.0 - x * x)));
+            }
+            else if ((info & 3u) == SHRUB_PART_FLOWER)
+            {
+                float cov = ShrubPetalCoverage(uv, info >> 16, o.phi, o.rho);
+                clip(cov);
+                float3 Z = axisZ.xyz, X = axisX.xyz, Y = cross(Z, X);
+                float2 rd = uv / max(o.rho, 1e-4);
+                float3 radial = X * rd.x + Y * rd.y;
+                // the cup's slope, and a soft crumple along each petal
+                float crumple = 0.12 * sin(o.rho * 17.0 + (float)(info >> 16) * 0.37) * sin(o.phi * 9.0);
+                float3 nf = normalize(Z - radial * (SHRUB_FLOWER_CUP / SHRUB_CARD_RING + crumple));
+                o.n = dot(nf, V) < 0.0 ? -nf : nf;
+            }
+            else
+            {
+                float3 pu; float rim;
+                ShrubBerryRay(origin, dir, centreR.xyz, centreR.w, axisX.xyz, axisZ.xyz, pu, rim);
+                float3 du = normalize(pu);
+                o.oct = ShrubOctEncodeUv(du);
+                // the outline cut in over the seams between drupelets (mask B height: 0 seam, 1 drupelet top)
+                float h = SAMPLE_TEXTURE2D_LOD(_BerryMask, sampler_BerryAlbedo, o.oct, axisX.w).b;
+                clip(1.0 - SHRUB_BERRY_BUMPS * (1.0 - h) - rim);
+                precise float3 X = axisX.xyz, Z = axisZ.xyz, Y = cross(Z, X);
+                float r = centreR.w;
+                precise float3 hit = centreR.xyz + X * (pu.x * r) + Y * (pu.y * r) + Z * (pu.z * (SHRUB_BERRY_ELONGATION * r));
+                o.posWS = hit;
+                precise float4 hcs = TransformWorldToHClip(hit);
+                precise float dz = hcs.z / hcs.w;
+                o.depth = dz;
+                float3 nb = du;
+                if (wantNormal)
+                {
+                    float3 tn = SAMPLE_TEXTURE2D_LOD(_BerryNormal, sampler_BerryAlbedo, o.oct, axisX.w).rgb * 2.0 - 1.0;
+                    nb = dot(tn, tn) > 1e-4 ? normalize(tn) : du;   // object space in the berry frame
+                }
+                nb = float3(nb.x, nb.y, nb.z * (1.0 / SHRUB_BERRY_ELONGATION));   // the sphere's normal on the 1.2 x ellipsoid
+                o.n = normalize(X * nb.x + Y * nb.y + Z * nb.z);
+            }
+            return o;
+        }
+
+        // The varyings every camera pass shares (one layout: the same interpolation in each, so clips and depth agree).
+        struct ShrubPartVaryings
+        {
+            float4 positionCS : SV_POSITION;
+            float3 posWS : TEXCOORD0;
+            float4 uvFog : TEXCOORD1;                    // xy uv, z fog
+            nointerpolation float4 centreR : TEXCOORD2;  // centre, radius
+            nointerpolation float4 axisX : TEXCOORD3;    // X, w berry mip
+            nointerpolation float4 axisZ : TEXCOORD4;    // Z, w 1 = stalk
+            nointerpolation uint info : TEXCOORD5;
+            float3 prevWS : TEXCOORD6;                   // MotionVectors
+            nointerpolation float3 delta : TEXCOORD7;    // MotionVectors (berry)
+        };
+
+        ShrubPartVaryings ShrubPartOut(ShrubPartV b)
+        {
+            ShrubPartVaryings o;
+            precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
+            o.posWS = b.posWS;
+            o.uvFog = float4(b.uv, ComputeFogFactor(pcs.z), 0.0);
+            o.centreR = float4(b.centre, b.radius);
+            o.axisX = float4(b.axisX, b.lod);
+            o.axisZ = float4(b.axisZ, b.stalk);
+            o.info = b.info;
+            o.prevWS = b.prevWS;
+            o.delta = b.delta;
+            return o;
+        }
+
+        ShrubPartVaryings ShrubPartVert(ShrubVIn v)
+        {
+            return ShrubPartOut(ShrubPartVertex(v, false, _WorldSpaceCameraPos, false));
+        }
+
+        ShrubPartSurf ShrubPartPixel(ShrubPartVaryings i, bool wantNormal)
+        {
+            return ShrubPartSurface(i.positionCS, i.posWS, i.uvFog.xy, i.centreR, i.axisX, i.axisZ, i.info, wantNormal);
+        }
+    #endif
+
         // Bark LOD cross-fade (ShrubRenderer draws two bark LODs over a short distance band, complementary dithers, so
         // nothing pops; every pass applies it, the ShadowCaster too: both LODs cast, together one full shadow).
         void ShrubLodClip(float4 positionCS)
@@ -653,7 +999,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex Vert
             #pragma fragment Frag
@@ -661,6 +1007,7 @@ Shader "MarchingCubes/Shrub"
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "Sky/SkyShadow.hlsl"
 
             TEXTURE2D(_BarkAlbedo); SAMPLER(sampler_BarkAlbedo);
             TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
@@ -668,6 +1015,9 @@ Shader "MarchingCubes/Shrub"
 
             #define SHRUB_SPEC_CAP 8.0
 
+        #if defined(_SHRUB_PART)
+            ShrubPartVaryings Vert(ShrubVIn v) { return ShrubPartVert(v); }
+        #else
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
@@ -700,6 +1050,7 @@ Shader "MarchingCubes/Shrub"
             #endif
                 return o;
             }
+        #endif
 
             // GGX x Schlick (as Grass.shader), capped in float.
             float ShrubSpec(float3 n, float3 L, float3 V, float rough, float f0, float variance)
@@ -725,9 +1076,74 @@ Shader "MarchingCubes/Shrub"
                 [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
                     L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);
             #endif
+                L.color *= SkySunShadow(posWS);
                 return L;
             }
 
+        #if defined(_SHRUB_PART)
+            // Berries (the drupelet set: ripeness tint, gloss scaled by ripeness, AO, the calyx; a little light through
+            // unripe drupelets), flowers (white petals, faint veins, a green centre with a ring of anthers, translucent)
+            // and stalks. The berry depth is its own (SV_Depth, the same in every camera pass).
+            half4 Frag(ShrubPartVaryings i, out float depthOut : SV_Depth) : SV_Target
+            {
+                ShrubPartSurf sf = ShrubPartPixel(i, true);
+                depthOut = sf.depth;
+                float3 rayOrigin;
+                float3 V = -ShrubPartRay(sf.posWS, rayOrigin);
+                Light L = ShrubMainLight(sf.posWS);
+                float3 Ld = L.direction;
+                float3 n = sf.n;
+                float specVar = MC_NormalVariance(n);
+                half ndl = (half)dot(n, Ld);
+                uint info = i.info;
+                half3 rgb;
+                if (i.axisZ.w > 0.5)
+                {
+                    half diffuse = max(saturate((ndl + _Wrap * 0.5h) / (1.0h + _Wrap * 0.5h)), _AmbientFloor);
+                    rgb = _StalkColour.rgb * (L.color * (L.shadowAttenuation * diffuse) + SampleSH((half3)n));
+                }
+                else if ((info & 3u) == SHRUB_PART_FLOWER)
+                {
+                    float h1 = ShrubHash01((info >> 16) * 31u + 5u);
+                    half3 petal = lerp(_PetalColour.rgb, _PetalBlush.rgb, (half)(h1 < 0.35 ? smoothstep(0.35, 1.0, sf.rho) * (0.4 + h1) : 0.0));
+                    petal *= (half)(1.0 - 0.07 * pow(abs(sin(sf.phi * 16.0)), 6.0) * smoothstep(0.3, 0.6, sf.rho));   // faint veins
+                    float ring = smoothstep(0.09, 0.14, sf.rho) * (1.0 - smoothstep(0.30, 0.36, sf.rho));
+                    float anther = ring * saturate((cos(sf.phi * 25.0) * cos((sf.rho - 0.23) * 60.0) - 0.25) * 2.0);
+                    half3 alb = lerp(petal, _FlowerCentre.rgb, (half)(1.0 - smoothstep(0.20, 0.30, sf.rho)));
+                    alb = lerp(alb, SRGBToLinear(half3(0.92, 0.82, 0.42)), (half)anther);   // anthers, authored sRGB
+                    half occ = (half)lerp(0.65, 1.0, smoothstep(0.05, 0.5, sf.rho));
+                    half diffuse = max(saturate((ndl + _Wrap) / (1.0h + _Wrap)), _AmbientFloor);
+                    half3 sun = L.color * (L.shadowAttenuation * diffuse);
+                    half backlit = (half)saturate(-dot(n, Ld));
+                    half3 trans = alb * (0.55h * backlit) * L.shadowAttenuation * (half)smoothstep(0.3, 0.6, sf.rho);
+                    float spec = ShrubSpec(n, Ld, V, 0.55, 0.04, specVar) * 0.3 * L.shadowAttenuation;
+                    rgb = alb * (sun * lerp(0.7h, 1.0h, occ) + SampleSH((half3)n) * occ) + L.color * trans + (half3)(L.color * spec);
+                }
+                else
+                {
+                    half4 alb = SAMPLE_TEXTURE2D_LOD(_BerryAlbedo, sampler_BerryAlbedo, sf.oct, i.axisX.w);
+                    half4 mk = SAMPLE_TEXTURE2D_LOD(_BerryMask, sampler_BerryAlbedo, sf.oct, i.axisX.w);
+                    float ripe = ((info >> 8) & 0xFFu) * (1.0 / 255.0);
+                    float r2 = saturate(ripe * 2.0), b2 = saturate(ripe * 2.0 - 1.0);
+                    half3 tint = lerp(lerp(_BerryGreen.rgb, _BerryRed.rgb, (half)r2), _BerryBlack.rgb, (half)b2);
+                    float gloss = lerp(lerp(_BerryGloss.x, _BerryGloss.y, r2), _BerryGloss.z, b2);
+                    // drupelet tops are ~0.85 sRGB (0.70 linear) in the neutral albedo: / 0.70 brings them to the tint
+                    half3 albedo = lerp(alb.rgb * tint * (1.0h / 0.70h), _BerrySepal.rgb, mk.a);
+                    float smooth = saturate((float)mk.r * gloss) * (1.0 - (float)mk.a);
+                    float rough = max(1.0 - smooth, 0.12);
+                    half occ = mk.g;
+                    half diffuse = max(saturate((ndl + 0.15h) / 1.15h), _AmbientFloor);
+                    half3 sun = L.color * (L.shadowAttenuation * diffuse);
+                    float spec = ShrubSpec(n, Ld, V, rough, 0.05, specVar) * 1.5 * L.shadowAttenuation * occ;
+                    // unripe drupelets let a little light through (seen against the sun)
+                    half3 trans = albedo * (half)((1.0 - 0.85 * b2) * 0.45 * pow(saturate(dot(V, -Ld)), 3.0)) * L.shadowAttenuation;
+                    rgb = albedo * (sun * lerp(0.7h, 1.0h, occ) + SampleSH((half3)n) * occ) + L.color * trans + (half3)(L.color * spec);
+                }
+                if (_ShrubDebug > 0.5) rgb = ShrubDebugColour(5.0, 0.0) * (0.35h + 0.65h * (half)saturate(dot(n, Ld) * 0.5 + 0.5));
+                rgb = MixFog(rgb, i.uvFog.z);
+                return half4(rgb, 1.0h);
+            }
+        #else
             half4 Frag(Varyings i) : SV_Target
             {
                 ShrubLodClip(i.positionCS);
@@ -823,6 +1239,7 @@ Shader "MarchingCubes/Shrub"
                 rgb = MixFog(rgb, i.posFog.w);
                 return half4(rgb, 1.0h);
             }
+        #endif
             ENDHLSL
         }
 
@@ -836,7 +1253,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
@@ -846,6 +1263,70 @@ Shader "MarchingCubes/Shrub"
             float3 _LightDirection;
             float3 _LightPosition;
 
+        #if defined(_SHRUB_PART)
+            // Berry cards turn to the light (the ellipsoid cast along the light's rays, no depth of its own: a card through
+            // the centre lights the near half and shadows the far half, as N.L does); flowers cast their petals.
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 posWS : TEXCOORD0;
+                float2 uv : TEXCOORD1;
+                nointerpolation float4 centreR : TEXCOORD2;
+                nointerpolation float4 axisX : TEXCOORD3;
+                nointerpolation float4 axisZ : TEXCOORD4;
+                nointerpolation uint info : TEXCOORD5;
+                nointerpolation float4 light : TEXCOORD6;   // xyz the light's position (w 1) or the direction toward it (w 0)
+            };
+
+            Varyings ShadowVert(ShrubVIn v)
+            {
+            #if _CASTING_PUNCTUAL_LIGHT_SHADOW
+                ShrubPartV b = ShrubPartVertex(v, false, _LightPosition, false);
+                float3 lightDir = normalize(_LightPosition - b.posWS);
+                float4 light = float4(_LightPosition, 1.0);
+            #else
+                ShrubPartV b = ShrubPartVertex(v, false, _LightDirection, true);
+                float3 lightDir = _LightDirection;
+                float4 light = float4(_LightDirection, 0.0);
+            #endif
+                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(b.posWS, lightDir, lightDir));
+            #if UNITY_REVERSED_Z
+                positionCS.z = min(positionCS.z, UNITY_NEAR_CLIP_VALUE);
+            #else
+                positionCS.z = max(positionCS.z, UNITY_NEAR_CLIP_VALUE);
+            #endif
+                Varyings o;
+                o.positionCS = positionCS;
+                o.posWS = b.posWS;
+                o.uv = b.uv;
+                o.centreR = float4(b.centre, b.radius);
+                o.axisX = float4(b.axisX, b.lod);
+                o.axisZ = float4(b.axisZ, b.stalk);
+                o.info = b.info;
+                o.light = light;
+                return o;
+            }
+
+            half4 ShadowFrag(Varyings i) : SV_Target
+            {
+                if (i.axisZ.w < 0.5)
+                {
+                    if ((i.info & 3u) == SHRUB_PART_FLOWER)
+                    {
+                        float phi, rho;
+                        clip(ShrubPetalCoverage(i.uv, i.info >> 16, phi, rho));
+                    }
+                    else
+                    {
+                        float3 dir = i.light.w > 0.5 ? normalize(i.posWS - i.light.xyz) : -i.light.xyz;
+                        float3 pu; float rim;
+                        ShrubBerryRay(i.posWS - dir, dir, i.centreR.xyz, i.centreR.w, i.axisX.xyz, i.axisZ.xyz, pu, rim);
+                        clip(1.0 - rim);
+                    }
+                }
+                return 0;
+            }
+        #else
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
@@ -897,6 +1378,7 @@ Shader "MarchingCubes/Shrub"
             #endif
                 return 0;
             }
+        #endif
             ENDHLSL
         }
 
@@ -909,11 +1391,20 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
 
+        #if defined(_SHRUB_PART)
+            ShrubPartVaryings DepthVert(ShrubVIn v) { return ShrubPartVert(v); }
+
+            half DepthFrag(ShrubPartVaryings i, out float depthOut : SV_Depth) : SV_Target
+            {
+                depthOut = ShrubPartPixel(i, false).depth;
+                return 0;
+            }
+        #else
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
@@ -948,6 +1439,7 @@ Shader "MarchingCubes/Shrub"
             #endif
                 return 0;
             }
+        #endif
             ENDHLSL
         }
 
@@ -960,7 +1452,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
@@ -969,6 +1461,16 @@ Shader "MarchingCubes/Shrub"
 
             TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
 
+        #if defined(_SHRUB_PART)
+            ShrubPartVaryings DepthNormalsVert(ShrubVIn v) { return ShrubPartVert(v); }
+
+            half4 DepthNormalsFrag(ShrubPartVaryings i, out float depthOut : SV_Depth) : SV_Target
+            {
+                ShrubPartSurf sf = ShrubPartPixel(i, true);
+                depthOut = sf.depth;
+                return MC_DepthNormalsOut(sf.n);
+            }
+        #else
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
@@ -1025,6 +1527,7 @@ Shader "MarchingCubes/Shrub"
                 return MC_DepthNormalsOut(normalize(lerp(top ? nTop : -nTop, normalize(i.volN), vb)));
             #endif
             }
+        #endif
             ENDHLSL
         }
 
@@ -1039,11 +1542,33 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex MotionVert
             #pragma fragment MotionFrag
 
+        #if defined(_SHRUB_PART)
+            // last frame's frames for every vertex; a berry pixel moves with its centre (its ellipsoid hit + the centre's motion)
+            ShrubPartVaryings MotionVert(ShrubVIn v)
+            {
+                ShrubPartV b = ShrubPartVertex(v, false, _WorldSpaceCameraPos, false);
+                ShrubPartV p = ShrubPartVertex(v, true, _WorldSpaceCameraPos, false);
+                b.prevWS = p.posWS;
+                b.delta = p.centre - b.centre;
+                return ShrubPartOut(b);
+            }
+
+            float4 MotionFrag(ShrubPartVaryings i, out float depthOut : SV_Depth) : SV_Target
+            {
+                ShrubPartSurf sf = ShrubPartPixel(i, false);
+                depthOut = sf.depth;
+                bool berry = i.axisZ.w < 0.5 && (i.info & 3u) != SHRUB_PART_FLOWER;
+                float3 prevP = berry ? sf.posWS + i.delta : i.prevWS;
+                float4 curCS = mul(_NonJitteredViewProjMatrix, float4(sf.posWS, 1.0));
+                float4 prevCS = mul(_PrevViewProjMatrix, float4(prevP, 1.0));
+                return float4(MC_MotionVector(curCS, prevCS), 0.0, 0.0);
+            }
+        #else
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
@@ -1083,6 +1608,7 @@ Shader "MarchingCubes/Shrub"
             #endif
                 return float4(MC_MotionVector(i.curCS, i.prevCS), 0.0, 0.0);
             }
+        #endif
             ENDHLSL
         }
     }

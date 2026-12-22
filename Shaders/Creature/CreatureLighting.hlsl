@@ -13,8 +13,10 @@
 #define CREATURE_LIGHTING_INCLUDED
 
 #include "../AntiAliasing.hlsl"
+#include "../Sky/SkyShadow.hlsl"
 
 static float g_CreatureSpecVariance = 0.0;
+static half g_CreatureClouds = 1.0h;   // what the clouds let through of the sun here; set by CreatureShade
 
 struct CreatureSurface
 {
@@ -96,6 +98,8 @@ half3 CreatureShade(CreatureSurface s, CreatureLightParams p, float3 positionWS,
     float4 shadowCoord = TransformWorldToShadowCoord(positionWS);
 #endif
     Light light = CreatureMainLight(shadowCoord, positionWS);
+    g_CreatureClouds = (half)SkySunShadow(positionWS);
+    light.color *= g_CreatureClouds;
     AmbientOcclusionFactor ao = GetScreenSpaceAmbientOcclusion(screenUV);
 
     float3 N = s.normalWS;

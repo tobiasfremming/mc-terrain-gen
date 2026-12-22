@@ -8,6 +8,19 @@ namespace TerrainGen.Tests
     // Tools~/SkyHarness.
     public class SkyAtmosphereTests
     {
+        [Test]
+        public void AFastClock_JumpsOnce()
+        {
+            int before = 1000;
+            Assert.IsFalse(SkyCelestial.Leap(false, ref before));
+            Assert.IsTrue(SkyCelestial.Leap(true, ref before), "a jump");
+            for (int i = 0; i < 5; i++) Assert.IsFalse(SkyCelestial.Leap(true, ref before), "a clock that runs so fast in every frame");
+            Assert.IsFalse(SkyCelestial.Leap(false, ref before));
+            Assert.IsFalse(SkyCelestial.Leap(true, ref before), "one slower frame between");
+            for (int i = 0; i < 40; i++) Assert.IsFalse(SkyCelestial.Leap(false, ref before));
+            Assert.IsTrue(SkyCelestial.Leap(true, ref before));
+        }
+
         static float Height(double day, double hour, double lat) => Mathf.Asin(SkyCelestial.ToSun(SkyCelestial.At(day, hour, lat)).y) * Mathf.Rad2Deg;
 
         // Noon height = 90 - |latitude - declination|, midnight height = |latitude + declination| - 90; day 172 is midsummer (23.44), 355 midwinter.

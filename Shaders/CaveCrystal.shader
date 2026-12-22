@@ -73,6 +73,7 @@ Shader "MarchingCubes/Cave Crystal"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "CaveLight.hlsl"
             #include "CaveCrystalLight.hlsl"
+            #include "Sky/SkyShadow.hlsl"
 
             struct Attributes
             {
@@ -125,7 +126,7 @@ Shader "MarchingCubes/Cave Crystal"
                     mainLight.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
             #endif
                 half3 sun = mainLight.color * (mainLight.shadowAttenuation * saturate((dot(N, mainLight.direction) + _Wrap) / (1.0h + _Wrap)))
-                          * MC_CaveSun(_CaveV);
+                          * (MC_CaveSun(_CaveV) * (half)SkySunShadow(i.positionWS));
 
                 half3 diffuse, trans, scatter;
                 MC_CrystalLamps(i.positionWS, N, V, thick, i.positionCS, diffuse, trans, scatter);

@@ -3,8 +3,9 @@ using UnityEngine.Rendering;
 
 // The water field's real look (Shaders/Water/Field/WaterFieldSurface.shader): every frame the corner pass
 // (WaterFieldCorners, Shaders/Water/Field/WaterFieldCorners.compute) turns the sim's buffers into smooth quad corners
-// over a square of columns within drawRadius of the camera, then one procedural draw (Graphics.RenderPrimitives, no
-// mesh, no readback) puts a quad on each cell-layer that has water. Smooth shores (dry corners sink under the terrain),
+// over a square of columns within drawRadius of the camera and lists the cell-layers that have water (or are the rim of
+// it), then one procedural draw (Graphics.RenderPrimitivesIndirect, no mesh, no readback) puts a quad on each of those.
+// Smooth shores (dry corners sink under the terrain),
 // Water.shader's absorption / refraction / Fresnel / glint, flow-map normals and whitewater from the field velocity,
 // cave layers lit only by point lights. Rebinds by itself when the WaterField starts a new window (a new sim).
 // The debug tiles (WaterFieldDebugRenderer.drawTiles) are the alternative view; the labs turn this one on.
@@ -62,6 +63,7 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
     Texture2D _ownNormal;
     WaterFieldSim _bound;
     ComputeBuffer _boundCorners;
+    GraphicsBuffer _boundCells;
     bool _warned;
 
     public WaterField Field => _field != null ? _field : (_field = GetComponent<WaterField>());
@@ -78,7 +80,7 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
     {
         _corners?.Dispose();
         _corners = null;
-        _bound = null; _boundCorners = null;
+        _bound = null; _boundCorners = null; _boundCells = null;
     }
 
     void OnDestroy()
@@ -120,7 +122,7 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
             _mat.SetTexture("_WaterDetailNormal", n);
         }
         _corners ??= new WaterFieldCorners(cornersShader);
-        _bound = null; _boundCorners = null;
+        _bound = null; _boundCorners = null; _boundCells = null;
         return true;
     }
 
@@ -143,9 +145,11 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
         _corners.ThinLift = thinLift; _corners.ThinSpeedFull = thinSpeedFull;
         _corners.ThinSlopeLo = thinSlopeLow; _corners.ThinSlopeHi = thinSlopeHigh;
         _corners.Run(sim, g, i0, j0, side);
+        _corners.ListCells();
 
         if (sim != _bound) { _mat.SetBuffer("_Flags", sim.FlagsBuffer); _bound = sim; }
         if (_corners.Buffer != _boundCorners) { _mat.SetBuffer("_Corners", _corners.Buffer); _boundCorners = _corners.Buffer; }
+        if (_corners.DrawCells != _boundCells) { _mat.SetBuffer("_DrawCells", _corners.DrawCells); _boundCells = _corners.DrawCells; }
         _mat.SetInt("_N", g.N); _mat.SetInt("_L", L);
         _mat.SetInt("_I0", i0); _mat.SetInt("_J0", j0); _mat.SetInt("_W", side);
         _mat.SetFloat("_Cell", c); _mat.SetFloat("_WetDepth", WaterFieldCorners.WetDepth);
@@ -157,7 +161,7 @@ public sealed class WaterFieldSurfaceRenderer : MonoBehaviour
         var bounds = new Bounds(new Vector3(g.Origin.x + (i0 + 0.5f * side) * c, 0.5f * (y0 + y1), g.Origin.z + (j0 + 0.5f * side) * c),
                                 new Vector3(side * c, y1 - y0 + 10f, side * c));
         var rp = new RenderParams(_mat) { worldBounds = bounds, shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false };
-        Graphics.RenderPrimitives(rp, MeshTopology.Triangles, side * side * L * 6, 1);
+        Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, _corners.DrawArgs, 1, 0);
     }
 
     public const float EdgeFadeWidth = 16f;

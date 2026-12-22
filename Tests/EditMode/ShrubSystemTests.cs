@@ -31,6 +31,34 @@ namespace TerrainGen.Tests
             Assert.That(Marshal.SizeOf<ShrubVariant>(), Is.EqualTo(ShrubVariant.Stride).And.EqualTo(64));
             Assert.That(Marshal.SizeOf<ShrubInstance>(), Is.EqualTo(ShrubInstance.Stride).And.EqualTo(48));
             Assert.That(Marshal.SizeOf<ShrubTube>(), Is.EqualTo(ShrubTube.Stride).And.EqualTo(32));
+            Assert.That(Marshal.SizeOf<ShrubPart>(), Is.EqualTo(ShrubPart.Stride).And.EqualTo(32));
+            Assert.That(Marshal.SizeOf<ShrubPart>(), Is.EqualTo(Marshal.SizeOf<ShrubLeaf>()), "the leaf cull reads a part as a leaf");
+        }
+
+        // Berries and flowers (bramble plan 2026-12-22 Task 3): Pack concatenates the parts and gives each variant a part
+        // range (the part variant table: firstLeaf / leafCount = the parts', everything else the variant's); the hazel has none.
+        [Test]
+        public void Pack_PartsAndPartVariants()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>("Assets/TerrainGen/Config/Shrub/BrambleShrub.asset");
+            Assert.That(sp, Is.Not.Null);
+            ShrubData a = ShrubBuild.Build(sp, 5u), b = ShrubBuild.Build(sp, 17u), h = Build(11u);
+            try
+            {
+                var p = ShrubSystemCpu.Pack(new[] { a, h, b });
+                Assert.That(p.parts.Length, Is.EqualTo(a.Parts.Length + b.Parts.Length));
+                Assert.That(p.maxParts, Is.EqualTo(Mathf.Max(a.Parts.Length, b.Parts.Length)));
+                Assert.That(p.partVariants[0].firstLeaf, Is.EqualTo(0));
+                Assert.That(p.partVariants[0].leafCount, Is.EqualTo(a.Parts.Length));
+                Assert.That(p.partVariants[1].leafCount, Is.EqualTo(0), "hazel: no parts");
+                Assert.That(p.partVariants[2].firstLeaf, Is.EqualTo(a.Parts.Length));
+                Assert.That(p.partVariants[2].firstSegment, Is.EqualTo(p.variants[2].firstSegment));
+                Assert.That(p.partVariants[2].restExtents, Is.EqualTo(p.variants[2].restExtents));
+                Assert.That(p.parts[a.Parts.Length], Is.EqualTo(b.Parts[0]));
+                var hp = ShrubSystemCpu.Pack(new[] { h });
+                Assert.That(hp.maxParts, Is.EqualTo(0));
+            }
+            finally { Release(a); Release(b); Release(h); }
         }
 
         [Test]

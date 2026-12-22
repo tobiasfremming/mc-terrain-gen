@@ -129,6 +129,7 @@ Shader "MarchingCubes/Plant Impostor"
             // the FOG_EXP2 INSTANCING_ON fragment variant, and a card wants
             // none of it: the sun's direction and colour and the ambient SH
             // coefficients are already in Core.hlsl's UnityInput.
+            #include "Sky/SkyShadow.hlsl"
 
             struct Varyings
             {
@@ -161,7 +162,7 @@ Shader "MarchingCubes/Plant Impostor"
                 half ndl = saturate(dot((half3)upWS, sunDir));
                 half4 n4 = half4((half3)upWS, 1.0);
                 half3 sh = half3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4));
-                o.light = _MainLightColor.rgb * lerp(ndl, (half)1.0, (half)_Ambient) + max(sh, (half3)0.0);
+                o.light = _MainLightColor.rgb * (lerp(ndl, (half)1.0, (half)_Ambient) * (half)SkySunShadow(posWS)) + max(sh, (half3)0.0);
                 o.fog = ComputeFogFactor(o.positionCS.z);
                 return o;
             }

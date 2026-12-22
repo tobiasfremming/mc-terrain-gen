@@ -43,6 +43,8 @@ public class ShrubRenderer : MonoBehaviour
     public Material barkMaterial;
     [Tooltip("Shrub.shader with _SHRUB_LEAF (Materials/ShrubLeaf.mat).")]
     public Material leafMaterial;
+    [Tooltip("Shrub.shader with _SHRUB_PART (Materials/ShrubPart.mat): the species' berries and flowers (bramble plan 2026-12-22 Task 3), culled, thinned and shadowed with the leaves. Empty, or a species without parts (the hazel): none drawn, no part buffers, no extra dispatch.")]
+    public Material partMaterial;
     public ShadowCastingMode shadows = ShadowCastingMode.On;
     [Tooltip("Empty: every Game camera draws the shrub (each culls, thins and LODs for its own eye). Set: only this Game camera (the Scene view always draws).")]
     public Camera targetCamera;
@@ -135,11 +137,16 @@ public class ShrubRenderer : MonoBehaviour
 
     const int SegStateStride = 48, SegFrameStride = 96, VolStateStride = 96;
     const int NearIndexCount = 63, FarIndexCount = 30;
+    public const int PartIndexCount = 30;   // a berry / flower card: 8 body triangles (vertices 0-8) + 2 stalk (9-12)
     const int MaxBenders = 8, CounterWords = 17;   // 15 args words (3 x 5) + 2 stats; _args is the same size (CopyBuffer)
 
     ShrubData _data;
     GraphicsBuffer _segments, _depthStart, _segState, _segFrames, _volumes, _volState, _leaves, _visible, _counters, _args, _leafIndices;
     GraphicsBuffer _statsCounters;   // the stats camera's copy of _counters (same size), read by ReadCounts
+    // berries and flowers (partMaterial + ShrubData.Parts): their records, visible lists (near | far | shadow, as the
+    // leaves'), 17 counter words + the same-size args (CopyBuffer), the card index buffer, the stats copy
+    GraphicsBuffer _parts, _partVisible, _partCounters, _partArgs, _partIndices, _statsPartCounters;
+    MaterialPropertyBlock _mpbPartNear, _mpbPartFar, _mpbPartShadow;
     bool _windFrozen;                // windStep is off and the frozen (dt = 0) step has run
     CommandBuffer _windCmd, _cullCmd;   // reused every frame (Step, Cull)
     MaterialPropertyBlock _mpbNear, _mpbFar, _mpbShadow, _mpbBarkA, _mpbBarkB;
@@ -191,7 +198,8 @@ public class ShrubRenderer : MonoBehaviour
         kTranslucency = Shader.PropertyToID("_Translucency"), kYellow = Shader.PropertyToID("_YellowFrac"),
         kDamage = Shader.PropertyToID("_DamageFrac"), kWidth = Shader.PropertyToID("_WidthRatio"),
         kTeeth = Shader.PropertyToID("_Teeth"),
-        kGround = Shader.PropertyToID("_ShrubGround"), kGroundLift = Shader.PropertyToID("_ShrubGroundLift");
+        kGround = Shader.PropertyToID("_ShrubGround"), kGroundLift = Shader.PropertyToID("_ShrubGroundLift"),
+        kShParts = Shader.PropertyToID("_ShrubParts");
 
     // Rebuilds with another species / seed (Task 4's lab calls this, or set the fields before enabling).
     public void Rebuild(ShrubSpecies sp, uint s)
@@ -287,6 +295,24 @@ public class ShrubRenderer : MonoBehaviour
         _leafIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, NearIndexCount + FarIndexCount, 2);
         _leafIndices.SetData(LeafIndices());
 
+        if (_data.Parts.Length > 0 && partMaterial != null)
+        {
+            if (!partMaterial.IsKeywordEnabled("_SHRUB_PART"))
+                Debug.LogWarning($"ShrubRenderer {name}: partMaterial has no _SHRUB_PART keyword (Materials/ShrubPart.mat)", this);
+            int np = _data.Parts.Length;
+            _parts = new GraphicsBuffer(GraphicsBuffer.Target.Structured, np, ShrubPart.Stride);
+            _parts.SetData(_data.Parts);
+            _partVisible = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3 * np, 4);
+            _partCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, CounterWords, 4);
+            _partArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
+            _partArgs.SetData(new uint[CounterWords]);
+            _statsPartCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
+            _statsPartCounters.SetData(new uint[CounterWords]);
+            _partIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, PartIndexCount, 2);
+            _partIndices.SetData(PartIndices());
+            _mpbPartNear = new MaterialPropertyBlock(); _mpbPartFar = new MaterialPropertyBlock(); _mpbPartShadow = new MaterialPropertyBlock();
+        }
+
         _kStep = windCompute.FindKernel("CSStep");
         _kClear = windCompute.FindKernel("CSLeafClear");
         _kCull = windCompute.FindKernel("CSLeafCull");
@@ -304,6 +330,8 @@ public class ShrubRenderer : MonoBehaviour
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
         R(ref _segments); R(ref _depthStart); R(ref _segState); R(ref _segFrames); R(ref _volumes); R(ref _volState);
         R(ref _leaves); R(ref _visible); R(ref _counters); R(ref _args); R(ref _leafIndices); R(ref _statsCounters);
+        R(ref _parts); R(ref _partVisible); R(ref _partCounters); R(ref _partArgs); R(ref _partIndices); R(ref _statsPartCounters);
+        _partCountsCache = null; _partCountsPending = false;
         BarkVertsSubmitted = 0; BarkShadowCasters = 0; SegmentsStepped = 0;
         _windCmd?.Release(); _windCmd = null;
         _cullCmd?.Release(); _cullCmd = null;
@@ -342,6 +370,18 @@ public class ShrubRenderer : MonoBehaviour
         T(38, 39, 41); T(39, 40, 41);
         return idx.ToArray();
     }
+
+    // The berry / flower card (Shrub.shader _SHRUB_PART): an octagon fan around vertex 0 (1-8), the stalk ribbon 9-12.
+    public static ushort[] PartIndices()
+    {
+        var idx = new ushort[PartIndexCount];
+        for (int k = 0; k < 8; k++) { idx[3 * k] = 0; idx[3 * k + 1] = (ushort)(1 + k); idx[3 * k + 2] = (ushort)(1 + (k + 1) % 8); }
+        idx[24] = 9; idx[25] = 10; idx[26] = 11;
+        idx[27] = 10; idx[28] = 12; idx[29] = 11;
+        return idx;
+    }
+
+    bool PartsActive => _parts != null && partMaterial != null;
 
     void LateUpdate()
     {
@@ -393,6 +433,7 @@ public class ShrubRenderer : MonoBehaviour
             Cull(cmd, cam, eye, _drawBounds, !scene);
             cmd.EndSample(CullSampler);
             if (stats) cmd.CopyBuffer(_counters, _statsCounters);   // this camera's counts for ReadCounts
+            if (stats && PartsActive) cmd.CopyBuffer(_partCounters, _statsPartCounters);
             ctx.ExecuteCommandBuffer(cmd);   // runs in this camera's submit, before its passes draw the leaves
             cmd.Clear();
         }
@@ -504,6 +545,37 @@ public class ShrubRenderer : MonoBehaviour
             cmd.DispatchCompute(cs, _kCull, (_data.Leaves.Length + 63) / 64, 1, 1);
         }
         cmd.CopyBuffer(_counters, _args);   // D3D11: the args buffer has no structured view (the first 15 words)
+
+        // berries and flowers: the same kernels on the part records (a ShrubPart is read as a leaf: the moved stalk base,
+        // stalk + reach, its volume's thinning), into their own lists and counters; the uniforms above stay bound
+        if (PartsActive)
+        {
+            int np = _data.Parts.Length;
+            cmd.SetComputeIntParam(cs, kLeafCount, np);
+            cmd.SetComputeIntParams(cs, kIndexCounts, PartIndexCount, PartIndexCount, 0, 0);
+            cmd.SetComputeBufferParam(cs, _kClear, kCounters, _partCounters);
+            cmd.DispatchCompute(cs, _kClear, 1, 1, 1);
+            if (camVisible || shadowVisible)
+            {
+                if (_data.Leaves.Length == 0)
+                {
+                    cmd.SetComputeVectorParam(cs, kEye, eye);
+                    cmd.SetComputeVectorParam(cs, kThin, ThinParams());
+                    cmd.SetComputeVectorArrayParam(cs, kFrustum, _planeVec);
+                    cmd.SetComputeVectorParam(cs, kShadowSweep, new Vector4(sunDir.x, sunDir.y, sunDir.z, shadowVisible ? sweep : 0f));
+                    cmd.SetComputeFloatParam(cs, kShadowDist, shadowDist);
+                    BindHiZ(cmd, cam, camVisible && hiZ);
+                }
+                cmd.SetComputeBufferParam(cs, _kCull, kLeaves, _parts);
+                cmd.SetComputeBufferParam(cs, _kCull, kVolumes, _volumes);
+                cmd.SetComputeBufferParam(cs, _kCull, kSegments, _segments);
+                cmd.SetComputeBufferParam(cs, _kCull, kSegFramesRO, _segFrames);
+                cmd.SetComputeBufferParam(cs, _kCull, kVisible, _partVisible);
+                cmd.SetComputeBufferParam(cs, _kCull, kCounters, _partCounters);
+                cmd.DispatchCompute(cs, _kCull, (np + 63) / 64, 1, 1);
+            }
+            cmd.CopyBuffer(_partCounters, _partArgs);
+        }
     }
 
     // The grass's Hi-Z pyramid for this camera (last frame's depth), or none: _ShrubHiZSize.x = 0 skips occlusion.
@@ -613,6 +685,7 @@ public class ShrubRenderer : MonoBehaviour
         m.SetFloat(kTeeth, species.teethPerSide);
         m.SetInteger(kLeafRegion, 0);
         m.SetVector(kLodFade, Vector4.zero);
+        ShrubLook.SetBark(m, species);   // the species' own bark set, if it has one (nothing for the hazel)
     }
 
     // Bark LOD by distance: a, b the LODs to draw (b = -1: one), f the share of a in the dither (a keeps dither < f).
@@ -682,8 +755,15 @@ public class ShrubRenderer : MonoBehaviour
         }
         if (stats) { BarkVertsSubmitted = barkVerts; BarkShadowCasters = barkCasters; }
 
-        // --- leaves: near + far camera lists without shadows, then the shadow casters
-        if (_data.Leaves.Length == 0 || !drawLeaves) return;   // key 2
+        // --- leaves: near + far camera lists without shadows, then the shadow casters; then the berries and flowers
+        // (also for a species without leaves: they follow key 2 all the same)
+        if (!drawLeaves) return;   // key 2
+        if (_data.Leaves.Length > 0) DrawLeaves(rp, eye, o2w, w2o);
+        if (PartsActive) DrawParts(rp, eye, o2w, w2o);
+    }
+
+    void DrawLeaves(RenderParams rp, Vector3 eye, Matrix4x4 o2w, Matrix4x4 w2o)
+    {
         int N = _data.Leaves.Length;
         SetCommon(_mpbNear, eye, o2w, w2o);
         SetCommon(_mpbFar, eye, o2w, w2o);
@@ -703,6 +783,61 @@ public class ShrubRenderer : MonoBehaviour
             lp.matProps = _mpbShadow;
             Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, 2);
         }
+    }
+
+    // Berries and flowers: near + far camera lists without shadows, then their casters (keys 2 and 3, as the leaves).
+    void DrawParts(RenderParams rp, Vector3 eye, Matrix4x4 o2w, Matrix4x4 w2o)
+    {
+        int np = _data.Parts.Length;
+        void Bind(MaterialPropertyBlock m, int region)
+        {
+            SetCommon(m, eye, o2w, w2o);
+            m.SetBuffer(kShParts, _parts);
+            m.SetBuffer(kVisible, _partVisible);
+            m.SetInteger(kShrubLeafCount, np);
+            m.SetInteger(kLeafRegion, region);
+            ShrubLook.SetParts(m, species);
+        }
+        var pp = rp;
+        pp.material = partMaterial;
+        pp.shadowCastingMode = ShadowCastingMode.Off;
+        Bind(_mpbPartNear, 0);
+        pp.matProps = _mpbPartNear;
+        Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, 0);
+        Bind(_mpbPartFar, np);
+        pp.matProps = _mpbPartFar;
+        Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, 1);
+        if (shadows != ShadowCastingMode.Off && leafShadows)
+        {
+            Bind(_mpbPartShadow, 2 * np);
+            pp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+            pp.matProps = _mpbPartShadow;
+            Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, 2);
+        }
+    }
+
+    // Berries + flowers of the stats camera's last cull (async readback, as ReadCounts): near, far, shadow casters,
+    // frustum culled, occluded; null until one lands or without parts.
+    int[] _partCountsCache;
+    bool _partCountsPending;
+    public int[] ReadPartCounts()
+    {
+        if (_statsPartCounters == null) return null;
+        if (!_partCountsPending)
+        {
+            _partCountsPending = true;
+            int gen = _countsGen;
+            AsyncGPUReadback.Request(_statsPartCounters, req =>
+            {
+                if (gen != _countsGen) return;
+                _partCountsPending = false;
+                if (req.hasError) return;
+                var c = req.GetData<uint>();
+                if (c.Length < CounterWords) return;
+                _partCountsCache = new[] { (int)c[1], (int)c[6], (int)c[11], (int)c[15], (int)c[16] };
+            });
+        }
+        return _partCountsCache;
     }
 
     // Counts of the last cull (a GPU readback: debug / lab stats only): near, far, shadow casters, frustum culled, occluded.

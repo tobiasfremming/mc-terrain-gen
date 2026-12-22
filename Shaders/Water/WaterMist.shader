@@ -72,7 +72,7 @@ Shader "MarchingCubes/WaterMist"
                 a *= saturate((i.eyeDepth - 1.0) / 2.5);   // none in the camera's face: fades in from 1 to 3.5 m
                 if (a <= 0.002) discard;
                 float3 V = normalize(_WorldSpaceCameraPos - i.positionWS);
-                Light ml = GetMainLight();
+                Light ml = WaterSun(i.positionWS);
                 float sky = 1.0 - _CaveDark;
                 // a cloud scatters light every way: half the sun whatever the side, the sky's ambient around
                 float3 light = (ml.color * 0.5 + SampleSH(float3(0, 1, 0))) * sky;

@@ -200,6 +200,7 @@ Shader "MarchingCubes/WindParticle"
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "Sky/SkyShadow.hlsl"
 
             struct Varyings
             {
@@ -234,6 +235,7 @@ Shader "MarchingCubes/WindParticle"
                     half along = (half)(smoothstep(-1.0, 0.5, i.uv.y) * (1.0 - smoothstep(0.88, 1.0, i.uv.y)));
                     half a = i.color.a * across * along;
                     Light Ls = GetMainLight();
+                    Ls.color *= SkySunShadow(i.positionWS);
                     half3 c = i.color.rgb * (Ls.color * 0.35h + SampleSH(half3(0.0h, 1.0h, 0.0h)));
                     return half4(c * a, a * 0.5h);   // One OneMinusSrcAlpha: half additive
                 }
@@ -248,6 +250,7 @@ Shader "MarchingCubes/WindParticle"
                 [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
                     L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);
             #endif
+                L.color *= SkySunShadow(i.positionWS);
                 half3 V = (half3)normalize(_WorldSpaceCameraPos - i.positionWS);
                 half ndl = dot(n, (half3)L.direction);
                 half diffuse = saturate((ndl + _Wrap) / (1.0h + _Wrap));

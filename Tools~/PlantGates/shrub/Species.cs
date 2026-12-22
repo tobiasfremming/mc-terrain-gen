@@ -28,6 +28,7 @@ public static class Species {
       else if (t == typeof(int)) f.SetValue(s, (int)F(1));
       else if (t == typeof(bool)) f.SetValue(s, F(1) != 0f);
       else if (t == typeof(Vector2)) f.SetValue(s, new Vector2(F(1), F(2)));
+      else if (t == typeof(Vector3)) f.SetValue(s, new Vector3(F(1), F(2), F(3)));
       else if (t == typeof(Vector2Int)) f.SetValue(s, new Vector2Int((int)F(1), (int)F(2)));
       else if (t == typeof(int[])) f.SetValue(s, p.Skip(1).Select(x => (int)float.Parse(x, CultureInfo.InvariantCulture)).ToArray());
       else { unknown.Add(p[0] + ":" + t.Name); continue; }

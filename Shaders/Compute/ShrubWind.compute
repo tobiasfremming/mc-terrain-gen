@@ -6,8 +6,8 @@
 //            3 compose parents first: one pass per chain depth (ShrubData.DepthStart ranges), each segment's frame =
 //              its parent's frame where it sprouts x its own local rotation; the frames of the last step become Prev.
 //              With _ShrubGroundLift > 0 (ground-aware tips, tipClearance > 0; bramble plan 2026-12-22 Task 2, an
-//              exception to the frozen-baseline rule by ruling) each composed segment is turned up so its end stays on or
-//              above the ShrubRenderer's ground grid + lift (ShrubGroundLiftQ1); 0 for the hazel: the branch is skipped.
+//              exception to the frozen-baseline rule by ruling) each composed segment is turned up so its drawn centreline
+//              stays on or above the ShrubRenderer's ground grid + lift (ShrubGroundLiftQ1); 0 for the hazel: the branch is skipped.
 // CSLeafClear / CSLeafCull   the leaves to draw this frame, as the grass culls its blades (GrassScatter CSCull):
 //            thinned per volume by distance (rank < keep fraction), then each leaf's sphere (its moved petiole base, the
 //            blade's reach) against the camera frustum and the grass's Hi-Z pyramid (GrassHiZFeature, last frame's
@@ -195,6 +195,13 @@ void CSStep(uint3 gtid : SV_GroupThreadID)
             st.rot.xyz = rot;
             st.vel.xyz = vel;
         }
+        // ground-aware tips: the clamp's three floor lifts, once per (re)start, in the state's spare slots (rot.w, vel.w,
+        // extra.z; extra.w = 1 once set). Only with the clamp on: the hazel's state is untouched.
+        if (_ShrubGroundLift > 0.0 && (reset || st.extra.w < 0.5))
+        {
+            float3 gl = ShrubGroundRestLifts(s, ShrubRendererGround(), _ShrubGroundLift);
+            st.rot.w = gl.x; st.vel.w = gl.y; st.extra.z = gl.z; st.extra.w = 1.0;
+        }
         _SegState[i] = st;
     }
 
@@ -264,7 +271,7 @@ void CSStep(uint3 gtid : SV_GroupThreadID)
             int vi = (int)st.extra.x;
             if (vi >= 0) volRot = _VolState[vi].rot.xyz;
             float4 q1 = ShrubQMul(q0, ShrubQFromRotVec(ShrubLocalRotation(st.rot.xyz, volRot, st.extra.y)));
-            if (_ShrubGroundLift > 0.0) q1 = ShrubGroundLiftQ1(q1, pivot, s, ShrubRendererGround(), _ShrubGroundLift);
+            if (_ShrubGroundLift > 0.0) q1 = ShrubGroundLiftQ1(q0, q1, pivot, s, ShrubRendererGround(), float3(st.rot.w, st.vel.w, st.extra.z));
             ShrubSegFrame f;
             f.q0 = q0; f.q1 = q1; f.pivot = float4(pivot, 0.0);
             bool fresh = reset || old.q1.w == 0.0 && dot(old.q1.xyz, old.q1.xyz) == 0.0;

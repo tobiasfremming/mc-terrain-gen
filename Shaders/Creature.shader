@@ -253,6 +253,7 @@ Shader "MarchingCubes/Creature"
                 {
                     float3 V = GetWorldSpaceNormalizeViewDir(posWS);
                     Light sun = GetMainLight();
+                    sun.color *= g_CreatureClouds;
                     half graze = (half)pow(1.0 - saturate(dot(nb, V)), 3.0);
                     half wrapLit = (half)saturate(dot(nb, sun.direction) * 0.5 + 0.5);
                     rgb += (half3)_SheenColor.rgb * (half)_SheenColor.a * graze * (sun.color * (0.6h * wrapLit) + SampleSH(nb) * 0.4h);
@@ -270,6 +271,7 @@ Shader "MarchingCubes/Creature"
                     half onBack = (half)smoothstep(-0.35, 0.35, uv1.y);
                     half fres = (half)pow(1.0h - ndv, 2.0h);
                     Light sunS = GetMainLight();
+                    sunS.color *= g_CreatureClouds;
                     rgb += irid * ((half)_ShimmerColor.a * onBack * (0.3h * fres + wave * (0.3h + 0.7h * fres))) * (half3)(SampleSH(nb) * 0.6 + sunS.color * 0.4)
                          + irid * ((half)_ShimmerColor2.a * onBack * wave);
                 }

@@ -48,6 +48,7 @@
 //               callers add albedo * it to the lit colour.
 #ifndef MC_WATER_CAUSTICS_INCLUDED
 #define MC_WATER_CAUSTICS_INCLUDED
+#include "../Sky/SkyShadow.hlsl"
 
 #include "WaterCommon.hlsl"
 
@@ -328,6 +329,7 @@ float3 WaterCausticTerm(float3 posWS, float3 n)
     float texel = scale / max(_WaterCausticInfo.w, 1.0);
     float lod1 = log2(max(fw / texel, 1e-4));
     if (lod1 > 7.0) return 0.0;   // a texel is far below a pixel: the mean
+    sun *= SkySunShadow(posWS);
 
     float3 pattern = WaterCausticPattern(pm, bestDepth, lod1, chroma);
     float facing = 0.5 + 0.5 * saturate(dot(n, upB));   // walls get half a floor's
@@ -458,6 +460,7 @@ half3 WaterReflectedCaustics(float3 posWS, float3 n, float4 positionCS)
         shadow = lerp(1.0, shadow, GetMainLightShadowParams().x);   // the light's shadow strength
     #endif
         Light sun = GetMainLight();
+        shadow *= SkySunShadow(waterPos);
         float3 Rs = float3(-sun.direction.x, sun.direction.y, -sun.direction.z);   // the sun's mirror ray off still water
         float receive = 0.4 + 0.6 * saturate(dot(-n, Rs));
         light = sun.color * (shadow * saturate(sun.direction.y * 2.5) * receive);

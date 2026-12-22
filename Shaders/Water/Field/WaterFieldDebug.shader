@@ -179,7 +179,7 @@ Shader "MarchingCubes/Water/FieldDebug"
                 float3 V = normalize(GetCameraPositionWS() - i.positionWS);
                 float2 suv = i.positionCS.xy / _ScaledScreenParams.xy;
                 float3 col; float alpha;
-                Light sun = GetMainLight();
+                Light sun = WaterSun(i.positionWS);
                 if (_Mode < 0.5)
                 {
                     clip(i.data.x - 0.5);

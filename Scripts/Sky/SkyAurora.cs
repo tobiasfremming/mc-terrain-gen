@@ -10,6 +10,7 @@ using UnityEngine.Rendering.Universal;
 // frame and the rest carried over and kept up to date in brightness.
 // Out: _SkyAuroraTex, _SkyAuroraGlow (read them through SkyAurora.hlsl). By day, too far from the oval, on a dead quiet night or switched
 // off nothing is dispatched, both are black and the textures are freed.
+[UnityEngine.Scripting.Preserve]     // SkySystem finds it by name
 public sealed class SkyAurora : ISkyModule
 {
     const float ClockWrap = 7200f;   // s; the shader's sines and noise lose precision beyond
@@ -79,6 +80,7 @@ public sealed class SkyAurora : ISkyModule
     float _clock, _activity, _fade = 1f;
     int _form;
 
+    [UnityEngine.Scripting.Preserve]
     public SkyAurora(ComputeShader compute)
     {
         _cs = compute;

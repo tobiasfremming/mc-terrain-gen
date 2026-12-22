@@ -173,10 +173,14 @@ public partial class PlantScatter : MonoBehaviour
         public int[] runStart;
         public Vector3 centre;   // mean instance position
         public float reach;      // farthest instance from centre
-        public static readonly Plot Empty = new Plot { items = new Instance[0], runStart = new int[0] };
+        public int[] present;    // the species with instances here, ascending
+        public int gpuEpoch;     // the pool Epoch it was uploaded in (0: not resident); GpuUpload keeps it, main thread
+        public static readonly Plot Empty = new Plot { items = new Instance[0], runStart = new int[0], present = new int[0] };
     }
 
     readonly Dictionary<long, Plot> _plots = new Dictionary<long, Plot>();
+    // The same plots by place, for the box queries. Changed wherever _plots is.
+    readonly FloraPlotGrid<Plot> _plotGrid = new FloraPlotGrid<Plot>();
 
     // ---- species table ---------------------------------------------------
     // One entry per species, merged from PlantWorld.species (biome -1) and
@@ -195,6 +199,7 @@ public partial class PlantScatter : MonoBehaviour
     const int kImpostorLod = 3;
     const int kMaxPerCall = 1023;            // Unity's per-call instancing limit
     List<Matrix4x4>[] _batches = new List<Matrix4x4>[0];
+    bool[] _batched = new bool[0];           // per species: Gather put something in its batches
 
     // Per-species numbers precomputed once per frame for the hot loop.
     float[] _cull2 = new float[0], _imp2 = new float[0], _lod1sq = new float[0], _lod2sq = new float[0], _cull = new float[0];
@@ -208,6 +213,10 @@ public partial class PlantScatter : MonoBehaviour
     readonly HashSet<long> _regionSet = new HashSet<long>();
     readonly Queue<long> _floodQueue = new Queue<long>();
     readonly List<long> _evictScratch = new List<long>();
+    // _region's plots as Gather found them (plot null: not built yet), so a built plot is looked up once per flood fill
+    // and not every frame. A plot of the region never leaves _plots while the region stands, ClearCache aside.
+    struct RegionPlot { public Plot plot; public Vector3 centre; public float reach; }
+    RegionPlot[] _regionPlots = new RegionPlot[0];
     Vector3 _regionEye;
     float _regionRadius = -1f;
     bool _regionValid;
@@ -397,6 +406,7 @@ public partial class PlantScatter : MonoBehaviour
             _cull = new float[n]; _cull2 = new float[n]; _imp2 = new float[n]; _lod1sq = new float[n]; _lod2sq = new float[n];
             _useLod = new bool[n]; _hasImpostor = new bool[n];
             _batches = new List<Matrix4x4>[n * kMaxVariants * kLodSlots];
+            _batched = new bool[n];
         }
         for (int i = 0; i < n; i++)
         {
@@ -561,6 +571,8 @@ public partial class PlantScatter : MonoBehaviour
             }
         }
 
+        if (_regionPlots.Length < _region.Count) _regionPlots = new RegionPlot[Mathf.NextPowerOfTwo(_region.Count)];
+        else System.Array.Clear(_regionPlots, 0, _regionPlots.Length);
         _regionEye = eye;
         _regionRadius = _radius;
         _regionValid = true;
@@ -574,14 +586,27 @@ public partial class PlantScatter : MonoBehaviour
         Vector3 up = _planet != null ? (eye - _planet.center).normalized : Vector3.up;
         int speciesCount = _table.Length;
 
-        for (int i = 0; i < _batches.Length; i++) _batches[i]?.Clear();
+        const int kSpeciesBatches = kMaxVariants * kLodSlots;
+        for (int si = 0; si < _batched.Length; si++)
+        {
+            if (!_batched[si]) continue;
+            _batched[si] = false;
+            for (int i = si * kSpeciesBatches; i < (si + 1) * kSpeciesBatches; i++) _batches[i]?.Clear();
+        }
         int requested = 0;
 
         for (int r = 0; r < _region.Count; r++)
         {
-            long key = _region[r];
-            if (!_plots.TryGetValue(key, out Plot plot))
+            ref RegionPlot rp = ref _regionPlots[r];
+            Plot plot = rp.plot;
+            if (plot == null)
             {
+                long key = _region[r];
+                if (_plots.TryGetValue(key, out plot)) { rp.plot = plot; rp.centre = plot.centre; rp.reach = plot.items.Length == 0 ? -1f : plot.reach; }
+            }
+            if (plot == null)
+            {
+                long key = _region[r];
                 // Not built yet: queue it (nearest first, since the region is
                 // in flood-fill order) and count it as pending this frame.
                 _plotsPending++;
@@ -594,24 +619,27 @@ public partial class PlantScatter : MonoBehaviour
                 }
                 continue;
             }
-            if (plot.items.Length == 0) continue;
+            if (rp.reach < 0f) continue;   // built, nothing grows there
             _visiblePlots++;
 
             // Whole-plot rejection: farther than a species' cull, nothing of
             // that species in it draws.
-            float plotDist = (plot.centre - eye).magnitude - plot.reach;
+            float plotDist = (rp.centre - eye).magnitude - rp.reach;
+            if (plotDist > _maxCull) continue;
             // Resident plots go to the GPU path (PlantScatter.GpuDraw) species by species.
-            bool gpuPlot = GpuResidentPlot(key);
+            bool gpuPlot = GpuResidentPlot(plot);
 
             Instance[] items = plot.items;
             int[] runs = plot.runStart;
             if (runs.Length != speciesCount + 1) continue; // built against a previous table; ClearCache is on its way
-            for (int si = 0; si < speciesCount; si++)
+            int[] present = plot.present;
+            for (int p = 0; p < present.Length; p++)
             {
-                int start = runs[si], end = runs[si + 1];
-                if (start == end) continue;
+                int si = present[p];
+                if (gpuPlot && _gpuLodDone[si]) continue;   // the GPU draws it, and its LOD slots are all marked
                 if (plotDist > _cull[si]) continue;
-                if (GpuTakesPlotSpecies(gpuPlot, si, plotDist, plotDist + 2f * plot.reach)) continue;
+                if (GpuTakesPlotSpecies(gpuPlot, si, plotDist, plotDist + 2f * rp.reach)) continue;
+                int start = runs[si], end = runs[si + 1];
                 float cull2 = _cull2[si], imp2 = _imp2[si], l1 = _lod1sq[si], l2 = _lod2sq[si];
                 bool useLod = _useLod[si], hasImpostor = _hasImpostor[si];
                 int batchBase = si * kMaxVariants * kLodSlots;
@@ -645,7 +673,7 @@ public partial class PlantScatter : MonoBehaviour
                     list.Add(inst.trs);
                     _instances++;
                 }
-                if (_instances > cpuBefore) GpuNoteCpuLeftover(key, gpuPlot, si, _instances - cpuBefore);
+                if (_instances > cpuBefore) { _batched[si] = true; GpuNoteCpuLeftover(_region[r], gpuPlot, si, _instances - cpuBefore); }
             }
         }
     }
@@ -658,7 +686,7 @@ public partial class PlantScatter : MonoBehaviour
         _evictScratch.Clear();
         foreach (var kv in _plots)
             if (!_regionSet.Contains(kv.Key)) _evictScratch.Add(kv.Key);
-        for (int i = 0; i < _evictScratch.Count; i++) { _plots.Remove(_evictScratch[i]); GpuFree(_evictScratch[i]); }
+        for (int i = 0; i < _evictScratch.Count; i++) { _plots.Remove(_evictScratch[i]); _plotGrid.Remove(_evictScratch[i]); GpuFree(_evictScratch[i]); }
     }
 
     // ---- obstacles -------------------------------------------------------------
@@ -681,8 +709,8 @@ public partial class PlantScatter : MonoBehaviour
     // plot, because it is not part of placement (not in the hash) and editing
     // it must not rebuild the forest.
     //
-    // Allocates nothing beyond growing `result`: the dictionary enumerator is
-    // a struct and everything else is locals.
+    // Allocates nothing beyond growing `result`. _plotGrid finds the plots near
+    // the box, in the order _plots enumerates them.
     public void GetObstacles(Bounds world, List<(Vector3 basePos, Vector3 up, float radius, float height)> result)
     {
         if (result == null) return;
@@ -702,16 +730,12 @@ public partial class PlantScatter : MonoBehaviour
         if (pad <= 0f) return; // no species blocks anything
 
         Vector3 lo = world.min, hi = world.max;
-        foreach (var kv in _plots)
+        List<Plot> near = _plotGrid.Query(lo, hi, pad);
+        for (int n = 0; n < near.Count; n++)
         {
-            Plot plot = kv.Value;
-            if (plot.items.Length == 0) continue;
+            Plot plot = near[n];
             int[] runs = plot.runStart;
             if (runs.Length != speciesCount + 1) continue;
-
-            float pr = plot.reach + pad;
-            Vector3 c = plot.centre;
-            if (c.x + pr < lo.x || c.x - pr > hi.x || c.y + pr < lo.y || c.y - pr > hi.y || c.z + pr < lo.z || c.z - pr > hi.z) continue;
 
             Instance[] items = plot.items;
             for (int si = 0; si < speciesCount; si++)
@@ -772,16 +796,12 @@ public partial class PlantScatter : MonoBehaviour
         if (pad <= 0f) return;
 
         Vector3 lo = world.min, hi = world.max;
-        foreach (var kv in _plots)
+        List<Plot> near = _plotGrid.Query(lo, hi, pad);
+        for (int n = 0; n < near.Count; n++)
         {
-            Plot plot = kv.Value;
-            if (plot.items.Length == 0) continue;
+            Plot plot = near[n];
             int[] runs = plot.runStart;
             if (runs.Length != speciesCount + 1) continue;
-
-            float pr = plot.reach + pad;
-            Vector3 c = plot.centre;
-            if (c.x + pr < lo.x || c.x - pr > hi.x || c.y + pr < lo.y || c.y - pr > hi.y || c.z + pr < lo.z || c.z - pr > hi.z) continue;
 
             Instance[] items = plot.items;
             for (int si = 0; si < speciesCount; si++)
@@ -849,16 +869,12 @@ public partial class PlantScatter : MonoBehaviour
         if (pad <= 0f) return;
 
         Vector3 lo = world.min, hi = world.max;
-        foreach (var kv in _plots)
+        List<Plot> near = _plotGrid.Query(lo, hi, pad);
+        for (int n = 0; n < near.Count; n++)
         {
-            Plot plot = kv.Value;
-            if (plot.items.Length == 0) continue;
+            Plot plot = near[n];
             int[] runs = plot.runStart;
             if (runs.Length != speciesCount + 1) continue;
-            float pr = plot.reach + pad;
-            Vector3 c = plot.centre;
-            if (c.x + pr < lo.x || c.x - pr > hi.x || c.y + pr < lo.y || c.y - pr > hi.y || c.z + pr < lo.z || c.z - pr > hi.z) continue;
-
             Instance[] items = plot.items;
             for (int si = 0; si < speciesCount; si++)
             {
@@ -968,6 +984,7 @@ public partial class PlantScatter : MonoBehaviour
             _inFlight.Remove(r.key);
             if (r.generation != _generation) continue; // built against settings since replaced
             _plots[r.key] = r.plot;
+            _plotGrid.Set(r.key, r.plot, r.plot.centre, r.plot.reach, r.plot.items.Length > 0);
             GpuUpload(r.key, r.generation, r.plot);
             _plotsBuiltTotal++;
         }
@@ -1462,6 +1479,10 @@ public partial class PlantScatter : MonoBehaviour
         for (int i = 0; i < plot.items.Length; i++) reach = Mathf.Max(reach, (plot.items[i].pos - c).magnitude);
         plot.centre = c;
         plot.reach = reach;
+        int kinds = 0;
+        for (int si = 0; si + 1 < plot.runStart.Length; si++) if (plot.runStart[si] != plot.runStart[si + 1]) kinds++;
+        plot.present = new int[kinds];
+        for (int si = plot.runStart.Length - 2; si >= 0; si--) if (plot.runStart[si] != plot.runStart[si + 1]) plot.present[--kinds] = si;
         return plot;
     }
 
@@ -1719,6 +1740,7 @@ public partial class PlantScatter : MonoBehaviour
     {
         for (int b = 0; b < _batches.Length; b++)
         {
+            if (b % (kLodSlots * kMaxVariants) == 0 && !_batched[b / (kLodSlots * kMaxVariants)]) { b += kLodSlots * kMaxVariants - 1; continue; }
             List<Matrix4x4> list = _batches[b];
             if (list == null || list.Count == 0) continue;
 
@@ -1795,6 +1817,8 @@ public partial class PlantScatter : MonoBehaviour
     public void ClearCache()
     {
         _plots.Clear();
+        _plotGrid.Clear();
+        System.Array.Clear(_regionPlots, 0, _regionPlots.Length);
         _regionValid = false;
         _generation++;      // results still in flight were built for the old world; DrainResults drops them
         _inFlight.Clear();  // ...and their keys must be requested again

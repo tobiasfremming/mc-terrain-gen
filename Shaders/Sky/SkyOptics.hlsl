@@ -10,7 +10,7 @@
 #include "SkyShared.hlsl"
 
 // 1 when the cloud march adds the lobes itself, sample by sample (exact). 0: the composite adds them at the clouds' mean distance.
-#define SKY_OPTICS_IN_CLOUDS 0
+#define SKY_OPTICS_IN_CLOUDS 1
 
 float4 _SkyOpticsGain;    // halo, sun dogs, corona, rainbow
 float4 _SkyOpticsDrop;    // x drop radius (micrometres), y its spread, z the dark band between the bows, w the moon's share

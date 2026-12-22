@@ -15,22 +15,35 @@ public class SkyLab : MonoBehaviour
         [Range(1f, 366f)] public float day;
         [Range(0f, 24f)] public float hour;
         [Range(-90f, 90f)] public float latitude;
-        public enum Face { Sun, Moon, North }
+        public enum Face { Sun, Moon, North, Storm }
         public Face face;
         [Tooltip("Degrees right of what it faces, and up.")]
         public float aside, up;
         [Tooltip("Goes on to the next night with curtains.")]
         public bool aurora;
+        [Tooltip("SkyWeatherSettings' overrides: -1 = the wind's own weather, 0 .. 1 by hand.")]
+        [Range(-1f, 1f)] public float cover, storm, rain, snow;
     }
+
+    static Preset P(string name, float day, float hour, float latitude, Preset.Face face, float aside, float up, float cover, float storm = 0f, float rain = -1f, float snow = -1f, bool aurora = false) =>
+        new Preset { name = name, day = day, hour = hour, latitude = latitude, face = face, aside = aside, up = up, cover = cover, storm = storm, rain = rain, snow = snow, aurora = aurora };
 
     public Preset[] presets =
     {
-        new Preset { name = "clear noon", day = 171f, hour = 11.72f, latitude = 59.91f, face = Preset.Face.Sun, aside = -83f, up = 12f },
-        new Preset { name = "golden hour", day = 263f, hour = 17.57f, latitude = 59.91f, face = Preset.Face.Sun, aside = -6f, up = 8f },
-        new Preset { name = "red twilight", day = 263f, hour = 18.2f, latitude = 59.91f, face = Preset.Face.Sun, aside = -14f, up = 10f },
-        new Preset { name = "blue hour", day = 263f, hour = 18.5f, latitude = 59.91f, face = Preset.Face.Sun, aside = -50f, up = 10f },
-        new Preset { name = "full moon", day = 269f, hour = 19.72f, latitude = 59.91f, face = Preset.Face.Moon, aside = 0f, up = 12f },
-        new Preset { name = "polar aurora", day = 355f, hour = 0.26f, latitude = 69.65f, face = Preset.Face.North, aside = 0f, up = 28f, aurora = true },
+        P("clear noon", 171f, 11.72f, 59.91f, Preset.Face.Sun, -83f, 12f, 0f),
+        P("golden hour", 263f, 17.57f, 59.91f, Preset.Face.Sun, -6f, 8f, 0f),
+        P("red twilight", 263f, 18.2f, 59.91f, Preset.Face.Sun, -14f, 10f, 0f),
+        P("blue hour", 263f, 18.5f, 59.91f, Preset.Face.Sun, -50f, 10f, 0f),
+        P("full moon", 269f, 19.72f, 59.91f, Preset.Face.Moon, 0f, 12f, 0f),
+        P("polar aurora", 355f, 0.26f, 69.65f, Preset.Face.North, 0f, 28f, 0f, aurora: true),
+        P("day clouds", 171f, 11.72f, 59.91f, Preset.Face.Sun, -83f, 14f, 0.40f),
+        P("golden clouds", 263f, 17.57f, 59.91f, Preset.Face.Sun, -6f, 12f, 0.42f),
+        P("red clouds", 263f, 18.2f, 59.91f, Preset.Face.Sun, -5f, 14f, 0.42f),
+        P("rain", 171f, 14f, 59.91f, Preset.Face.Sun, -83f, 8f, 1f, 0f, 1f),
+        P("snowfall", 20f, 11.5f, 59.91f, Preset.Face.Sun, -83f, 8f, 1f, 0f, -1f, 1f),
+        P("dusk storm", 263f, 18.1f, 59.91f, Preset.Face.Storm, 6f, 14f, 0.14f, 1f),
+        P("aurora, clouds", 355f, 0.26f, 69.65f, Preset.Face.North, 0f, 24f, 0.34f, aurora: true),
+        P("the wind's", 171f, 11.72f, 59.91f, Preset.Face.Sun, -83f, 14f, -1f, -1f),
     };
     [Tooltip("The preset at Play; -1: the values below.")]
     public int startPreset = 1;
@@ -52,16 +65,31 @@ public class SkyLab : MonoBehaviour
     int _msAt;
     readonly FrameTiming[] _timing = new FrameTiming[1];
     float _gpu, _median, _medianAt;
+    Vector4 _byHand;    // the asset's own overrides: the presets change them for this Play only
+
+    // GPU ms of the parts, by their passes' names; 0 when a part does nothing. Median-like: eased.
+    static readonly string[] kPasses = { "Sky maps and volumes", "Sky clouds", "Sky rain", "Sky god rays", "Sky composite", "Sky aurora" }, kShort = { "maps", "clouds", "curtains", "rays", "air", "aurora" };
+    readonly UnityEngine.Profiling.Recorder[] _parts = new UnityEngine.Profiling.Recorder[kPasses.Length];
+    readonly float[] _partMs = new float[kPasses.Length];
+    string _partText = "";
 
     void Awake()
     {
         _sky = GetComponent<SkySystem>();
         _wind = FindFirstObjectByType<WindLab>();
         _sky.overrideHour = _sky.overrideDay = _sky.overrideLatitude = true;
+        if (_sky.settings != null) { var w = _sky.settings.weather; _byHand = new Vector4(w.overrideCoverage, w.overrideStorm, w.overrideRain, w.overrideSnow); }
+    }
+
+    void OnDestroy()
+    {
+        if (_sky != null && _sky.settings != null) { var w = _sky.settings.weather; w.overrideCoverage = _byHand.x; w.overrideStorm = _byHand.y; w.overrideRain = _byHand.z; w.overrideSnow = _byHand.w; }
+        SkyWeather.GroundHeight = null;
     }
 
     void Start()
     {
+        if (_wind != null && _wind.grassLab != null) { var g = _wind.grassLab; SkyWeather.GroundHeight = (x, z) => g.GroundHeight(x, z); }     // drops land; the lab has no colliders
         if (startPreset >= 0) Apply(startPreset);
         Push();
     }
@@ -72,10 +100,22 @@ public class SkyLab : MonoBehaviour
         _preset = (i % presets.Length + presets.Length) % presets.Length;
         var p = presets[_preset];
         hour = p.hour; day = p.day; latitude = p.latitude;
+        var sky = _sky.settings.weather;
+        if (sky.overrideCoverage != p.cover || sky.overrideStorm != p.storm || sky.overrideRain != p.rain || sky.overrideSnow != p.snow)
+        {
+            sky.overrideCoverage = p.cover; sky.overrideStorm = p.storm; sky.overrideRain = p.rain; sky.overrideSnow = p.snow;
+            if (_sky.Running) { _sky.enabled = false; _sky.enabled = true; }     // the new weather at once
+        }
         for (int n = 0, seed = _sky.settings.aurora.seed; p.aurora && n < 60 && (SkyAurora.NightForm(day, seed) != 2 || SkyAurora.Activity(day, seed) < 0.3f); n++) day = day % 365f + 1f;
         Push();
         var m = SkyCelestial.At(day, hour, latitude, _sky.settings.atmosphere.longitude, _sky.settings.atmosphere.utcOffset);
+        _toStorm = p.face == Preset.Face.Storm;
         Vector3 to = p.face == Preset.Face.Sun ? SkyCelestial.ToSun(m) : p.face == Preset.Face.Moon ? SkyCelestial.ToMoon(m) : Vector3.forward;
+        Look(to, p);
+    }
+    bool _toStorm;      // once the weather has put its tower up
+    void Look(Vector3 to, Preset p)
+    {
         var cam = Camera.main;
         if (cam == null) return;
         cam.transform.rotation = Quaternion.Euler(-p.up, Mathf.Atan2(to.x, to.z) * Mathf.Rad2Deg + p.aside, 0f);
@@ -93,6 +133,7 @@ public class SkyLab : MonoBehaviour
         float step = (Input.GetKey(KeyCode.Period) ? 1f : 0f) - (Input.GetKey(KeyCode.Comma) ? 1f : 0f);
         Advance(step * Time.deltaTime + (running ? speed / 60f * Time.deltaTime : 0f));
         Push();
+        if (_toStorm && _sky.Get<SkyWeather>() is SkyWeather w && w.NearestStorm(out Vector2 way)) { _toStorm = false; Look(new Vector3(way.x, 0f, way.y), presets[_preset]); }
         SetSea();
         Measure();
     }
@@ -122,7 +163,16 @@ public class SkyLab : MonoBehaviour
         _ms[_msAt++ % _ms.Length] = Time.unscaledDeltaTime * 1000f;
         FrameTimingManager.CaptureFrameTimings();
         if (FrameTimingManager.GetLatestTimings(1, _timing) > 0 && _timing[0].gpuFrameTime > 0.0) _gpu = Mathf.Lerp(_gpu, (float)_timing[0].gpuFrameTime, 0.05f);
+        for (int i = 0; i < kPasses.Length; i++)
+        {
+            if (_parts[i] == null || !_parts[i].isValid) { if (Time.frameCount % 60 == i) _parts[i] = UnityEngine.Profiling.Recorder.Get(kPasses[i]); continue; }
+            if (showPanel && !_parts[i].enabled) _parts[i].enabled = true;
+            _partMs[i] = Mathf.Lerp(_partMs[i], _parts[i].gpuElapsedNanoseconds * 1e-6f, 0.05f);
+        }
         if (Time.unscaledTime < _medianAt) return;
+        float all = 0f; _partText = "";
+        for (int i = 0; i < kPasses.Length; i++) { all += _partMs[i]; if (_partMs[i] > 0.005f) _partText += $"   {kShort[i]} {_partMs[i]:F2}"; }
+        _partText = $"sky GPU {all:F2} ms{_partText}";
         _medianAt = Time.unscaledTime + 0.5f;
         System.Array.Copy(_ms, _sorted, _ms.Length); System.Array.Sort(_sorted);
         _median = _sorted[_sorted.Length / 2];
@@ -172,5 +222,37 @@ public class SkyLab : MonoBehaviour
         y += 198f;
         for (int i = 0; i < presets.Length; i++)
             if (GUI.Button(new Rect(x + i % 3 * 140f, y + i / 3 * 26f, 138f, 24f), (i == _preset ? "> " : "") + presets[i].name)) Apply(i);
+        Weather(440f, 10f, w);
+    }
+
+    static string ByHand(float v) => v < 0f ? "the wind's" : v.ToString("0.##");
+    void Weather(float x, float y, float w)
+    {
+        var s = _sky.settings.weather; var c = _sky.settings.clouds; var a = _sky.settings.air;
+        var wx = _sky.Get<SkyWeather>();
+        GUI.Box(new Rect(x, y, w, 322f), GUIContent.none);
+        GUI.Label(new Rect(x + 8f, y + 6f, w - 16f, 40f), _partText + (wx != null ? $"\nweather CPU {wx.CpuMs:F2} ms   {wx.Here.temperature:F0} deg C   rain {wx.Precipitation.Rain:F2}   snow {wx.Precipitation.Snow:F2}" : ""));
+        y += 44f;
+        Slider(x, y, "cloud cover", ref s.overrideCoverage, -1f, 1f, ByHand(s.overrideCoverage));
+        Slider(x, y + 26f, "storm", ref s.overrideStorm, -1f, 1f, ByHand(s.overrideStorm));
+        Slider(x, y + 52f, "rain", ref s.overrideRain, -1f, 1f, ByHand(s.overrideRain));
+        Slider(x, y + 78f, "snow", ref s.overrideSnow, -1f, 1f, ByHand(s.overrideSnow));
+        bool changed = Slider(x, y + 104f, "cloud size x", ref s.cloudGain.x, 0f, 2f, s.cloudGain.x.ToString("0.##"));
+        changed |= Slider(x, y + 130f, "cloud speed x", ref s.driftGain, 0f, 20f, s.driftGain.ToString("0.#"));
+        bool lives = Slider(x, y + 156f, "cloud life", ref c.lifeAmount, 0f, 1f, c.lifeAmount.ToString("0.##"));
+        float minutes = c.lifePeriod / 60f;
+        if (Slider(x, y + 182f, "life, minutes", ref minutes, 0.5f, 30f, minutes.ToString("0.#"))) { c.lifePeriod = 60f * minutes; lives = true; }
+        changed |= lives | Switch(x + 8f, y + 210f, "clouds", ref c.enabled) | Switch(x + 144f, y + 210f, "weather", ref s.enabled) | Switch(x + 280f, y + 210f, "god rays", ref a.rays)
+            | Switch(x + 8f, y + 236f, "reduced flashes", ref s.reducedFlashes);
+        if (GUI.Button(new Rect(x + 144f, y + 236f, 130f, 24f), "lightning")) SkyWeather.TriggerLightning();
+#if UNITY_EDITOR
+        if (changed) UnityEditor.EditorUtility.SetDirty(_sky.settings);
+#endif
+    }
+    static bool Switch(float x, float y, string name, ref bool on)
+    {
+        bool n = GUI.Toggle(new Rect(x, y, 130f, 24f), on, " " + name);
+        if (n == on) return false;
+        on = n; return true;
     }
 }

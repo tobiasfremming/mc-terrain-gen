@@ -101,6 +101,8 @@ public class GrassLab : MonoBehaviour
     public ComputeShader shrubCompute;
     public Material shrubBarkMaterial;
     public Material shrubLeafMaterial;
+    [Tooltip("Materials/ShrubPart.mat (_SHRUB_PART): berries and flowers of a species that has them (the brambles; bramble plan 2026-12-22 Task 3), renderers path. Empty: found in the Editor; still empty, none drawn.")]
+    public Material shrubPartMaterial;
     [Tooltip("Draw the shrubs (J toggles).")]
     public bool shrubsEnabled = true;
     [Tooltip("x = bearing in degrees from the start view's forward, y = distance in metres from the start camera (z unused). Six entries; a spot on a steep slope slides outward until it is gentle.")]
@@ -137,6 +139,8 @@ public class GrassLab : MonoBehaviour
     public Material shrubBarkInstancedMaterial;
     [Tooltip("Materials/ShrubLeafInstanced.mat (_SHRUB_LEAF + _SHRUB_INSTANCED). Empty: found in the Editor.")]
     public Material shrubLeafInstancedMaterial;
+    [Tooltip("Materials/ShrubPartInstanced.mat (_SHRUB_PART + _SHRUB_INSTANCED): berries and flowers on the system paths. Empty: found in the Editor; still empty, none drawn.")]
+    public Material shrubPartInstancedMaterial;
     [Tooltip("Materials/ShrubTube.mat (_SHRUB_TUBE). Empty: found in the Editor; still empty, SystemTubes draws the mesh bark.")]
     public Material shrubTubeMaterial;
     [Tooltip("The ShrubSystem's knobs (wind distance and pool, leaf / bark LOD, Hi-Z margin, list capacities, tube drop / bin pixels). Read when the system is built (Start, or a disable / enable).")]
@@ -266,6 +270,7 @@ public class GrassLab : MonoBehaviour
     int _shrubDebug;
     float _shrubStatsAt = -10f;
     int[] _shrubCounts = new int[5];
+    int[] _shrubPartCounts = new int[5];   // berries + flowers (renderers path): near, far, casters, frustum culled, occluded
     string _shrubLods = "";
     int _shrubBarkVerts, _shrubBarkCasters, _shrubSegsStepped, _shrubCamsCulled;
     // A/B part toggles (shrub GPU system plan, Task 2): keys 1-6, kept across a respawn; F4 sweeps them.
@@ -457,6 +462,8 @@ public class GrassLab : MonoBehaviour
         if (shrubLeafInstancedMaterial == null) shrubLeafInstancedMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubLeafInstanced.mat");
         if (shrubTubeMaterial == null) shrubTubeMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubTube.mat");
         if (brambleSpecies == null) brambleSpecies = UnityEditor.AssetDatabase.LoadAssetAtPath<ShrubSpecies>(root + "Config/Shrub/BrambleShrub.asset");
+        if (shrubPartMaterial == null) shrubPartMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubPart.mat");
+        if (shrubPartInstancedMaterial == null) shrubPartInstancedMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubPartInstanced.mat");
 #endif
     }
 
@@ -588,6 +595,7 @@ public class GrassLab : MonoBehaviour
         {
             _brambleSystem = new ShrubSystem(brambleSpecies, shrubSystemCompute, shrubBarkInstancedMaterial, shrubLeafInstancedMaterial,
                                              shrubTubeMaterial, shrubSystemSettings);
+            _brambleSystem.partMaterial = shrubPartInstancedMaterial;   // berries and flowers (bramble plan 2026-12-22 Task 3)
             variantOf = new int[n];
             if (groundTips)
                 for (int i = 0; i < n; i++)
@@ -617,6 +625,7 @@ public class GrassLab : MonoBehaviour
                 sr.windCompute = shrubCompute;
                 sr.barkMaterial = shrubBarkMaterial;
                 sr.leafMaterial = shrubLeafMaterial;
+                sr.partMaterial = shrubPartMaterial;   // berries and flowers
                 sr.drawEnabled = shrubsEnabled && !SystemPath;
                 sr.debugView = _shrubDebug;
                 if (_sys != null) sr.occlusionCulling = _sys.occlusionEnabled;
@@ -674,6 +683,7 @@ public class GrassLab : MonoBehaviour
         {
             _shrubStatsAt = Time.unscaledTime;
             System.Array.Clear(_shrubCounts, 0, _shrubCounts.Length);
+            System.Array.Clear(_shrubPartCounts, 0, _shrubPartCounts.Length);
             _shrubBarkVerts = _shrubBarkCasters = _shrubSegsStepped = 0;
             var lods = new System.Text.StringBuilder();
             foreach (var s in _shrubs)
@@ -681,6 +691,8 @@ public class GrassLab : MonoBehaviour
                 if (s == null) continue;
                 var c = s.ReadCounts();
                 if (c != null) for (int i = 0; i < c.Length; i++) _shrubCounts[i] += c[i];
+                var pc = s.ReadPartCounts();
+                if (pc != null) for (int i = 0; i < pc.Length; i++) _shrubPartCounts[i] += pc[i];
                 lods.Append(lods.Length > 0 ? "," : "").Append(s.BarkLod0);
                 _shrubBarkVerts += s.BarkVertsSubmitted;
                 _shrubBarkCasters += s.BarkShadowCasters;
@@ -729,7 +741,12 @@ public class GrassLab : MonoBehaviour
             : $"leaves built {built:N0}, not culled or drawn (2)";
         string leafCasters = !_tLeaves ? "0 (leaves off)" : !_tLeafShadows ? "0 (3 off)" : _shrubCounts[2].ToString("N0");
         string bark = _tBark ? $"bark verts submitted {_shrubBarkVerts:N0}" : "bark off (1)";
-        return $"shrubs on (J), path renderers (F3): {_shrubs.Count}, {leaves}   {bark}, LOD per shrub [{_shrubLods}] (LOD0 {tris:N0} tris total)\n" +
+        int berries = 0, flowers = 0;
+        foreach (var s in _shrubs) if (s != null && s.Data != null && s.partMaterial != null) { berries += s.Data.BerryCount; flowers += s.Data.FlowerCount; }
+        string parts = berries + flowers == 0 ? "" : _tLeaves
+            ? $"   berries {berries} + flowers {flowers} -> drawn near {_shrubPartCounts[0]:N0} / far {_shrubPartCounts[1]:N0}, casters {_shrubPartCounts[2]:N0}, frustum culled {_shrubPartCounts[3]:N0}, occluded {_shrubPartCounts[4]:N0}\n"
+            : $"   berries {berries} + flowers {flowers}, not drawn (2)\n";
+        return $"shrubs on (J), path renderers (F3): {_shrubs.Count}, {leaves}   {bark}, LOD per shrub [{_shrubLods}] (LOD0 {tris:N0} tris total)\n" + parts +
                $"   shadow casters: leaves {leafCasters}, bark meshes {_shrubBarkCasters}   wind {OnOff(_tWind)}, {_shrubSegsStepped:N0} segments stepped   cameras culled {_shrubCamsCulled}   occlusion {(_shrubs[0] != null && _shrubs[0].occlusionCulling ? "on" : "off")} (H)   debug (K): {dbg[_shrubDebug]}";
     }
 
@@ -755,7 +772,7 @@ public class GrassLab : MonoBehaviour
         string barkCasters = tubes && tubeNote.Length == 0 ? $"tube strands {st.tubesShadow:N0}" : $"shadow-only bark instances {st.barkShadowOnlyDrawn}";
         // the brambles' own system, one line under the header (bramble plan 2026-12-22)
         string brambles = _brambleSystem == null ? "" : _brambleSystem.Stats.valid
-            ? $"   brambles (own system): instances {_brambleSystem.Stats.instances}, visible {_brambleSystem.Stats.instancesVisible}, leaves near/far {_brambleSystem.Stats.leavesNear:N0}/{_brambleSystem.Stats.leavesFar:N0}, slots {_brambleSystem.WindSlotsActive}\n"
+            ? $"   brambles (own system): instances {_brambleSystem.Stats.instances}, visible {_brambleSystem.Stats.instancesVisible}, leaves near/far {_brambleSystem.Stats.leavesNear:N0}/{_brambleSystem.Stats.leavesFar:N0}, berries {_brambleSystem.BerryCount} + flowers {_brambleSystem.FlowerCount} drawn near/far {_brambleSystem.Stats.partsNear:N0}/{_brambleSystem.Stats.partsFar:N0} (casters {_brambleSystem.Stats.partsShadow:N0}, list {_brambleSystem.Stats.partListFull * 100f:F0}%), slots {_brambleSystem.WindSlotsActive}\n"
             : $"   brambles (own system): {_brambleSystem.InstanceCount} instances, waiting for stats\n";
         return $"shrubs on (J), path {path} (F3){tubeNote}: instances {st.instances}, visible {st.instancesVisible}, frustum culled {st.instancesFrustum}, occluded {st.instancesOccluded}, shadow only {st.instancesShadowOnly}\n" + brambles +
                $"   parts: {leaves}   {bark}   bark verts submitted {st.barkVertsSubmitted:N0}\n" +

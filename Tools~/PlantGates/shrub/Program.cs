@@ -23,11 +23,12 @@ public static class Program {
       Check(d, s, skel, seed);
       { var rw2 = new LSystemRewriter(); var sk2 = TurtleInterpreter.Build(rw2.Rewrite(g, Species.Iterations(g), seed, 0u), ShrubBuild.Turtle);
         var d2 = ShrubBuild.BuildFromSkeleton(sk2, s, seed, false);
-        bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
+        bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Parts.SequenceEqual(d2.Parts) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
         Console.WriteLine("     deterministic " + same + "  bytes seg " + d.Segments.Length*80 + " leaves " + d.Leaves.Length*32 + " vols " + d.Volumes.Length*80 + " leafSize " + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeaf>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegment>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeafVolume>()); }
       Console.WriteLine("     digest " + Digest(d).ToString("X16"));
       TubeVerts(d);
       Habit(d);
+      if (d.Parts.Length > 0) Parts(d, s);
       if (seed == vseeds[0]) TubeChecks(d, s);
       if (args.Length > 1) Dump(d, args[1] + "/dump_" + seed + ".txt");
     }
@@ -89,7 +90,17 @@ public static class Program {
     var st2 = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, st2, p => Vector4.zero, dt, 0f, true);
     for (int k = 0; k < 180; k++) { float tt = k * dt; ShrubWindModel.Step(d, st2, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(tt * 3f + p.x)), 0, 9f * Mathf.Cos(tt * 2.3f), 1f), dt, tt, false); }
     int outBox = 0; float worstOut = 0f, minSlack = 1e9f;
-    foreach (var state in new[] { null, st, st2 })
+    // ground-aware tips: also 6 poses of a gusting 30 m/s with a downdraft under the ground clamp (flat ground grid, lift
+    // 0.5 x tipClearance), 0.5 .. 3 s, since the clamp turns segments further than the springs do
+    var states = new List<ShrubWindModel.State> { null, st, st2 };
+    float clampBend = 0f;
+    if (Species.TipClearance > 0f) {
+      ShrubGround.Footprint(d, 0.5f, out Vector2 fmin, out Vector2 fmax); var gflat = ShrubGround.Grid.Build(null, fmin, fmax); float lift = 0.5f * Species.TipClearance;
+      for (int nst = 30; nst <= 180; nst += 30) { var sc = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, sc, p => Vector4.zero, dt, 0f, true, null, gflat, lift);
+        for (int k = 0; k < nst; k++) { float tt = k * dt; ShrubWindModel.Step(d, sc, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(tt * 3f + p.x)), -4.5f, 9f * Mathf.Cos(tt * 2.3f), 1f), dt, tt, false, null, gflat, lift);
+          foreach (var f in sc.frames) clampBend = Math.Max(clampBend, ShrubWindModel.QAngle(ShrubWindModel.QMul(new Vector4(-f.q0.x, -f.q0.y, -f.q0.z, f.q0.w), f.q1))); }
+        states.Add(sc); } }
+    foreach (var state in states)
       for (int ti = 0; ti < d.Tubes.Length; ti++) { var tb = d.Tubes[ti];
         Vector3 lo = new Vector3(1e9f, 1e9f, 1e9f), hi = -lo;
         for (int k = 0; k < tb.Count; k++) { int sg = tb.Segment(k); var seg = d.Segments[sg];
@@ -101,7 +112,7 @@ public static class Program {
             var p = ShrubTubeCpu.RingPoint(d, s, ti, ring, side, bin, state);
             float o = Math.Max(Math.Max(Math.Max(lo.x - p.x, p.x - hi.x), Math.Max(lo.y - p.y, p.y - hi.y)), Math.Max(lo.z - p.z, p.z - hi.z));
             if (o > 0f) { outBox++; worstOut = Math.Max(worstOut, o); } else minSlack = Math.Min(minSlack, -o); } } }
-    Console.WriteLine($"     TUBEBOX outside {outBox} worst {worstOut * 1000f:F3} mm (rest, 20 m/s, 30 m/s gusts; bins 0-1)");
+    Console.WriteLine($"     TUBEBOX outside {outBox} worst {worstOut * 1000f:F3} mm (rest, 20 m/s, 30 m/s gusts{(Species.TipClearance > 0f ? $", 6 ground-clamped 30 m/s poses, max bend {clampBend:F2} rad" : "")}; bins 0-1)");
     Console.WriteLine($"     TUBETEST rings {rings} (sunk {sunk}) worst centre {wc * 1000f:F4} mm radius {wr * 1000f:F4} mm at {at} | joints {joints} bad {bad} order {order} (wind moved them up to {moved * 100f:F1} cm) | leaf base {wl * 1000f:F3} mm | NaN {nanT}");
   }
 
@@ -127,8 +138,34 @@ public static class Program {
       var hd = System.Runtime.InteropServices.GCHandle.Alloc(a, System.Runtime.InteropServices.GCHandleType.Pinned);
       try { System.Runtime.InteropServices.Marshal.Copy(hd.AddrOfPinnedObject(), buf, 0, buf.Length); } finally { hd.Free(); } B(buf); }
     void G(ShrubBarkGeometry g) { Arr(g.Positions); Arr(g.Normals); Arr(g.Tangents); Arr(g.Uv0); Arr(g.Uv1); Arr(g.Indices); }
-    Arr(d.Segments); Arr(d.DepthStart); Arr(d.Volumes); Arr(d.Leaves); Arr(d.Tubes); G(d.BarkGeometry); foreach (var g in d.BarkLodGeometry) G(g);
+    Arr(d.Segments); Arr(d.DepthStart); Arr(d.Volumes); Arr(d.Leaves); Arr(d.Tubes); Arr(d.Parts); G(d.BarkGeometry); foreach (var g in d.BarkLodGeometry) G(g);
     return h;
+  }
+
+  // Berries and flowers (bramble plan 2026-12-22 Task 3): counts, ripeness mix, clusters, structural checks (stalk base
+  // on its segment line, on a side shoot, nothing near the flat ground, budgets) and the modelled vertex cost against the
+  // leaves (a part card = 13 vertices: 9 body + 4 stalk; a near leaf 18).
+  static void Parts(ShrubData d, ShrubBuildSettings s) {
+    int g = 0, r = 0, b = 0, fl = 0, bad = 0, low = 0, nan = 0; var clusters = new HashSet<int>(); float lowY = 1e9f; string first = "";
+    foreach (var p in d.Parts) {
+      var sg = d.Segments[p.Segment];
+      if (p.Kind == ShrubPart.KindFlower) fl++; else if (p.Ripeness < 0.3f) g++; else if (p.Ripeness < 0.75f) r++; else b++;
+      clusters.Add(sg.axisStart);
+      if (sg.level != 1) { bad++; if (first == "") first = "not on a side shoot: seg " + p.Segment + " level " + sg.level; }
+      if (p.Segment < 0 || p.Segment >= d.Segments.Length || p.Volume >= d.Volumes.Length) { bad++; if (first == "") first = "id out of range"; }
+      if (Math.Abs(p.Stalk.magnitude - p.StalkLength) > 1e-4f) { bad++; if (first == "") first = "stalk length " + p.Stalk.magnitude + " vs " + p.StalkLength; }
+      Vector3 c = p.Kind == ShrubPart.KindBerry ? ShrubWindModel.BerryCentre(d, null, p) : ShrubWindModel.PartCalyx(d, null, p);
+      if (float.IsNaN(c.x + c.y + c.z)) nan++;
+      float bodyLow = c.y - (p.Kind == ShrubPart.KindBerry ? 1.2f : 1f) * p.Radius;
+      lowY = Math.Min(lowY, Math.Min(bodyLow, ShrubWindModel.PartBase(d, null, p).y));
+      if (bodyLow < s.partGroundClearance - 1e-3f) low++;
+      // the cull sphere (stalk + reach around the base) holds the drawn body (CSLeafCull's r at grow 1)
+      float need = (c - ShrubWindModel.PartBase(d, null, p)).magnitude + (p.Kind == ShrubPart.KindBerry ? 1.34f : 1.09f) * p.Radius;
+      if (need > p.StalkLength + p.Reach + 1e-4f) { bad++; if (first == "") first = "reach " + need + " > " + (p.StalkLength + p.Reach); }
+    }
+    int over = (d.BerryCount > s.maxBerries ? 1 : 0) + (d.FlowerCount > s.maxFlowers ? 1 : 0);
+    int nb = g + r + b; int leafVerts = d.Leaves.Length * 18, partVerts = d.Parts.Length * 13;
+    Console.WriteLine($"     parts: berries {d.BerryCount} (green {g} red {r} black {b}) flowers {d.FlowerCount} on {clusters.Count} shoots | bad {bad} {first} | near-ground {low} lowest {lowY:F3} | NaN {nan} | overBudget {over} | cost {partVerts} verts (13 a card) vs leaves {leafVerts} (18 near) = x{partVerts / (float)Math.Max(1, leafVerts):F2}");
   }
 
   static void Dump(ShrubData d, string path) {
@@ -138,6 +175,8 @@ public static class Program {
       sb.AppendLine($"V {c.x} {c.y} {c.z} {r.x} {r.y} {r.z} {fx.x} {fx.y} {fx.z} {fy.x} {fy.y} {fy.z} {fz.x} {fz.y} {fz.z}"); }
     foreach (var L in d.Leaves) { var v = d.Volumes[L.Volume]; var p = v.AttachPoint + L.localPos; var t = L.Tip; var n = L.Normal;
       sb.AppendLine($"L {p.x} {p.y} {p.z} {t.x} {t.y} {t.z} {n.x} {n.y} {n.z} {L.BladeLength} {L.PetioleLength}"); }
+    foreach (var p in d.Parts) { var b0 = ShrubWindModel.PartBase(d, null, p); var c = p.Kind == ShrubPart.KindBerry ? ShrubWindModel.BerryCentre(d, null, p) : ShrubWindModel.PartCalyx(d, null, p);
+      sb.AppendLine($"P {b0.x} {b0.y} {b0.z} {c.x} {c.y} {c.z} {p.Radius} {p.Kind} {p.Ripeness}"); }
     System.IO.File.WriteAllText(path, sb.ToString());
   }
   static void Check(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {

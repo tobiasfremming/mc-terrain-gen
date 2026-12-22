@@ -148,6 +148,17 @@ public class SkyWeatherTests
     }
 
     [Test]
+    public void WithoutCloudsOrAMap_ItIsDryAndMild()
+    {
+        var p = new SkyPrecip(null, null);
+        Assert.AreEqual(Vector2.zero, p.At(Vector3.zero, Grid(new SkyWeatherSettings { overrideRain = 1f }, Place(60f, 172f))), "no rain out of a clear sky");
+        p.Dispose();
+        var w = new SkyWeather(null, null);
+        try { Assert.AreEqual(15f, SkyWeather.TemperatureAt(Vector3.zero)); Assert.AreEqual(0f, SkyWeather.RainAt(Vector3.zero)); }
+        finally { w.Dispose(); }
+    }
+
+    [Test]
     public void WindAloft_GrowsAndTurnsRightInTheNorth()
     {
         var s = new SkyWeatherSettings(); var v = new Vector2(0f, 10f);

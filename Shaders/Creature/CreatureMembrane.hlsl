@@ -33,6 +33,7 @@ half3 CreatureMembraneShade(CreatureSurface s, CreatureLightParams p, float3 pos
     float4 shadowCoord = TransformWorldToShadowCoord(positionWS);
 #endif
     Light light = GetMainLight(shadowCoord, positionWS, half4(1.0h, 1.0h, 1.0h, 1.0h));
+    light.color *= g_CreatureClouds;
     float3 V = normalize(GetWorldSpaceViewDir(positionWS));
     half back = (half)saturate(dot(-s.normalWS, light.direction));            // lit from the far side
     half forward = (half)pow(saturate(dot(V, -light.direction)), 4.0);        // looking into the light

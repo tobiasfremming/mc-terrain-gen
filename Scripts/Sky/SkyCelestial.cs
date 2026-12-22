@@ -91,6 +91,9 @@ public static class SkyCelestial
     }
 
     // The clock was set rather than ran: backward, or more than 1 % of a day (3.6 degrees of sun) in one frame.
+    // Only the first of many leaps in a row is a jump: a clock that leaps in every frame is a fast clock, and starting everything afresh each time would slow it for good.
+    // since: frames since the last leap.
+    public static bool Leap(bool leap, ref int since) { bool first = leap && since > 30; since = leap ? 0 : Math.Min(since + 1, 1000); return first; }
     public static bool ClockJumped(double step, double daySeconds) => step < 0.0 || step > 0.01 * daySeconds;
 
     // Which body the one directional light is. The sun until its disc is gone (its light is 0 by then), later the moon, growing from 0.

@@ -135,6 +135,7 @@ public partial class PlantScatter
         int n = plot.items.Length;
         int[] runs = plot.runStart;
         int speciesCount = _table.Length;
+        plot.gpuEpoch = 0;
         if (n == 0) { _gpuPool.Upload(key, generation, _gpuScratch, 0); return; }
         if (runs.Length != speciesCount + 1)
         {
@@ -169,7 +170,7 @@ public partial class PlantScatter
             }
         }
         int overflows = _gpuPool.Overflows;
-        if (_gpuPool.Upload(key, generation, _gpuScratch, n)) GpuMarkUploaded(plot);
+        if (_gpuPool.Upload(key, generation, _gpuScratch, n)) { plot.gpuEpoch = _gpuPool.Epoch; GpuMarkUploaded(plot); }
         else if (_gpuPool.Overflows > overflows)
             _gpuRefused.Add(key);   // full: retried after an eviction frees slots
     }
