@@ -48,7 +48,8 @@ public sealed class ShrubData
     public bool Truncated;          // the rewriter hit MaxModules (should never be true)
     public uint Seed;
     // ShrubBuildSettings.rootCaneTips: the segments (sorted indices) whose end is a cane tip cut tipBuryDepth below the
-    // ground. Empty for species without rooting canes. CPU only (tests, harness), not uploaded.
+    // ground, or with tipClearance > 0 cut tipClearance above the looked-up ground (a cane that ran out of segments
+    // below the ground is listed too). Empty for species without rooting canes. CPU only (tests, harness), not uploaded.
     public int[] GroundedTips = System.Array.Empty<int>();
     public int CaneCount;           // level 0 axes (stems / canes)
 }

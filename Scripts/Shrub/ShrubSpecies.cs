@@ -149,4 +149,6 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float caneStiffness = 0f;
     [Tooltip("Leaf volumes whose attach point is lower than this (metres, after the fit) are dropped, so foliage near a descending cane tip does not sit in the ground. 0 = off (the on-condition is > 0, so a missing field can never turn it on).")]
     public float volumeMinHeight = 0f;
+    [Tooltip("> 0: a rooting cane ends this high above the ground (metres, its centreline; bramble plan 2026-12-22 Task 2) instead of tipBuryDepth below it. The build cuts the cane where its own path meets the ground (the build's ground lookup, ShrubBuild.Build's groundAt; flat y = 0 without one) + tipClearance, so the arch is shortened, never kinked; the wind step then keeps every segment end at least half of it above the instance's ground grid (ShrubGround.Grid). 0 = off (buried tips, no wind clamp: the hazel).")]
+    public float tipClearance = 0f;
 }

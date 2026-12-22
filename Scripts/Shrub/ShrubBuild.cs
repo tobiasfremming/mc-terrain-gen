@@ -48,7 +48,9 @@ public static class ShrubBuild
         }
     }
 
-    public static ShrubData Build(ShrubSpecies species, uint seed)
+    // groundAt: the ground under this variant in its OBJECT space (height at object x, z; ShrubGround.ObjectGround makes
+    // one from a world height function and the instance's transform); null = flat y = 0. Only tipClearance uses it.
+    public static ShrubData Build(ShrubSpecies species, uint seed, Func<float, float, float> groundAt = null)
     {
         if (species == null) throw new ArgumentNullException(nameof(species));
         if (species.grammar == null) throw new ArgumentException("ShrubSpecies '" + species.name + "' has no grammar", nameof(species));
@@ -60,10 +62,28 @@ public static class ShrubBuild
         var rw = new LSystemRewriter();
         LModuleString word = rw.Rewrite(g, n, seed, 0u);
         LSkeleton skel = TurtleInterpreter.Build(word, Turtle);
-        ShrubData d = BuildFromSkeleton(skel, species.build ?? new ShrubBuildSettings(), seed, true);
+        ShrubData d = BuildFromSkeleton(skel, species.build ?? new ShrubBuildSettings(), seed, true, groundAt);
         d.Truncated = rw.Truncated;
         if (d.Bark != null) d.Bark.name = "ShrubBark " + species.name + " #" + seed;
         return d;
+    }
+
+    // Ground-aware tips: how far p is above the tip floor (the ground under it + clearance), object space.
+    static float AboveTipFloor(Vector3 p, Func<float, float, float> groundAt, float clearance) =>
+        p.y - ((groundAt != null ? groundAt(p.x, p.z) : 0f) + clearance);
+
+    // Where the line a -> b (fa > 0 >= fb above the floor) meets the floor: bisection on the true ground (it is not
+    // linear along the line), then the secant inside the last bracket. Deterministic (fixed iteration count).
+    static float TipFloorCrossing(Vector3 a, Vector3 b, float fa, float fb, Func<float, float, float> groundAt, float clearance)
+    {
+        float lo = 0f, hi = 1f;
+        for (int k = 0; k < 24; k++)
+        {
+            float m = 0.5f * (lo + hi);
+            float fm = AboveTipFloor(Vector3.LerpUnclamped(a, b, m), groundAt, clearance);
+            if (fm > 0f) { lo = m; fa = fm; } else { hi = m; fb = fm; }
+        }
+        return lo + (hi - lo) * (fa / Mathf.Max(1e-12f, fa - fb));
     }
 
     public static Mesh CreateBarkMesh(ShrubBarkGeometry g)
@@ -112,7 +132,8 @@ public static class ShrubBuild
         public float length;
     }
 
-    public static ShrubData BuildFromSkeleton(LSkeleton skel, ShrubBuildSettings s, uint seed, bool createMesh)
+    public static ShrubData BuildFromSkeleton(LSkeleton skel, ShrubBuildSettings s, uint seed, bool createMesh,
+                                              Func<float, float, float> groundAt = null)
     {
         if (skel == null) throw new ArgumentNullException(nameof(skel));
         if (s == null) s = new ShrubBuildSettings();
@@ -135,6 +156,11 @@ public static class ShrubBuild
         // end node is dead, so its continuation, laterals and markers there and beyond are dropped.
         bool rootTips = s.rootCaneTips;
         float buryY = -Mathf.Max(0f, s.tipBuryDepth);
+        // tipClearance > 0 (ground-aware tips, bramble plan 2026-12-22 Task 2): the cut is where the cane's own path first
+        // comes down to the looked-up ground + tipClearance instead (the segment is shortened along its line: no kink).
+        bool clearTips = rootTips && s.tipClearance > 0f;
+        float clearY = clearTips ? s.tipClearance : 0f;
+        float groundY0 = clearTips && groundAt != null ? groundAt(0f, 0f) : 0f;   // the rise is measured from the crown's ground
         bool[] deadNode = rootTips ? new bool[skel.Nodes.Count] : null;
         var gDepth = new List<int>(skel.Segments.Count);       // the skeleton Depth of each working segment
         var axisTop = rootTips ? new List<float>(skel.Segments.Count) : null;
@@ -169,7 +195,19 @@ public static class ShrubBuild
             {
                 float top = Mathf.Max(w.cont ? axisTop[w.parent] : P[g.From].y, P[g.To].y);
                 float ya = P[g.From].y, yb = P[g.To].y;
-                if (w.level == 0 && top >= s.tipMinRise && ya > buryY && yb <= buryY)
+                if (clearTips)
+                {
+                    float fa = AboveTipFloor(P[g.From], groundAt, clearY), fb = AboveTipFloor(P[g.To], groundAt, clearY);
+                    if (w.level == 0 && top - groundY0 >= s.tipMinRise && fa > 0f && fb <= 0f)
+                    {
+                        float tc = TipFloorCrossing(P[g.From], P[g.To], fa, fb, groundAt, clearY);
+                        P[g.To] = Vector3.LerpUnclamped(P[g.From], P[g.To], tc);
+                        w.r1 = Mathf.Lerp(w.r0, w.r1, tc);
+                        deadNode[g.To] = true;
+                        grounded.Add(wi);
+                    }
+                }
+                else if (w.level == 0 && top >= s.tipMinRise && ya > buryY && yb <= buryY)
                 {
                     float tc = (ya - buryY) / Mathf.Max(1e-6f, ya - yb);
                     P[g.To] = Vector3.LerpUnclamped(P[g.From], P[g.To], tc);
@@ -188,7 +226,8 @@ public static class ShrubBuild
         {
             // a cane that ran out of segments after it had already passed below the ground counts as rooted too
             for (int wi = 0; wi < W.Count; wi++)
-                if (W[wi].level == 0 && contChild[wi] < 0 && axisTop[wi] >= s.tipMinRise && P[W[wi].to].y < 0f && !grounded.Contains(wi))
+                if (W[wi].level == 0 && contChild[wi] < 0 && axisTop[wi] >= s.tipMinRise + groundY0 && !grounded.Contains(wi)
+                    && (clearTips ? AboveTipFloor(P[W[wi].to], groundAt, 0f) < 0f : P[W[wi].to].y < 0f))
                     grounded.Add(wi);
         }
         int grammarSegs = W.Count;

@@ -35,7 +35,7 @@ public class SkyAtmosphereSettings
     [Range(0f, 4f)] public float meteorRate = 1f;
 
     [Header("Exposure (the eye)")]
-    [Tooltip("Brightness of the sunlight at a clear noon; everything else follows. 1.4 as in WindLab.")]
+    [Tooltip("Brightness of the sunlight at a clear noon, before dayOnScene; everything else follows. 1.4 as in WindLab.")]
     [Min(0f)] public float noonSun = 1.4f;
     [Tooltip("The eye's gain by day, added at dusk, added at night (meter()).")]
     public Vector3 gain = new Vector3(0.84f, 1.6f, 32f);
@@ -43,12 +43,17 @@ public class SkyAtmosphereSettings
     [Range(0.05f, 20f)] public float adaptSpeed = 3f;
 
     [Header("Light on the scene")]
+    [Tooltip("Share of the sun and sky light the scene's materials get by day. Their colours are lighter than real grass and rock, and the sky has the exposure: at 1 the grass burns out under the right sky. The prototype gives its own mountains 0.32 (TERRAIN_ROCK_GAIN).")]
+    [Range(0f, 4f)] public float dayOnScene = 0.45f;
+    [Tooltip("The same for the moon and the sky from sunset on: more than 1 keeps the ground readable.")]
+    [Range(0f, 8f)] public float nightOnScene = 4f;
     [Tooltip("The directional light follows the sun, at night the moon.")]
     public bool driveLight = true;
     [Tooltip("Light of a full moon overhead, linear, before exposure (the prototype's terrain).")]
     public Vector3 moonlight = new Vector3(0.00065f, 0.00094f, 0.00145f);
     public bool driveAmbient = true;
-    [Range(0f, 3f)] public float ambientStrength = 1f;
+    [Tooltip("The scene has no bounced light of its own: a little over 1 stands in for it.")]
+    [Range(0f, 3f)] public float ambientStrength = 1.6f;
     [Tooltip("While Unity's fog is on, it takes the colour of the sky at the horizon.")]
     public bool driveFogColor = true;
     [Tooltip("The sky in reflections: a small cubemap, one face a frame, only when the light has changed.")]

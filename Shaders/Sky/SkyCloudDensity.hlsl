@@ -7,7 +7,9 @@
 #include "SkyShared.hlsl"
 
 #define CL_LAYERS 3
-#define CL_VOL_D 32.0        // slices of one layer in _SkyCloudSunDepth
+#define CL_VOL_D 16.0        // slices of one layer in _SkyCloudSunDepth
+#define CL_LOBE 0.84         // the noise's own extremes: no lobe is higher, no fine read above 0.88 (measured on the volume, with room)
+#define CL_FINE 0.88
 float4 _SkyCloudL[12];       // per layer 4: (base, thickness, coverage, density) (scale, feature size, ice, range) (axis xy, seed y, kind) (storm offset xy, erosion, weather class)
 float4 _SkyCloudN[18];       // per layer 6: scale xy and phase xy of a noise read: 0 region, 1..4 the kind's own, 5 life
 float4 _SkyCloudMapUV[3];    // per layer: 1 / extent, phase xy, 1 when the map may be read
@@ -24,8 +26,8 @@ float4 _SkyCloudOrigin;      // xy: this camera minus the main camera, km (march
 Texture3D<float4> _SkyCloudNoise;          // Buffer D: r shape, g erosion, b weather; texel i holds the value at i / 64
 Texture2D<float4> _SkyCloudWeatherTex;     // the four periodic weather fields
 Texture2D<float4> _SkyCloudInput;          // r coverage x, g density x, b storm 0..1, a top x
-Texture2DArray<float4> _SkyCloudMap;       // per layer 2 slices: (cover, region r, region g, density) (top factor, erosion, most the shape can reach, unused)
-Texture3D<float2> _SkyCloudSunDepth;       // the layers stacked in z: optical depth to the light, r own layer, g the others
+Texture2DArray<float4> _SkyCloudMap;       // per layer 2 slices: (cover, region r, region g, density / 3 of the layer's) (top factor, erosion / 2, 1 where the shape can reach, unused)
+Texture3D<float3> _SkyCloudSunDepth;       // the layers stacked in z: optical depth to the light, r own layer beyond the two near samples, g other layers, b own layer whole
 SamplerState sky_linear_repeat_sampler;
 
 struct ClLayer { int id, kind; float base, thick, coverage, density, scale, feature, ice, range, seedY, erosion; float2 axis; };
@@ -139,7 +141,7 @@ ClColumn ClColumnMap(float2 rel, int k)
     float4 a = _SkyCloudMap.SampleLevel(sky_linear_repeat_sampler, float3(uv, k * 2), 0.0);
     float4 b = _SkyCloudMap.SampleLevel(sky_linear_repeat_sampler, float3(uv, k * 2 + 1), 0.0);
     ClColumn c;
-    c.cover = a.x; c.region = a.yz; c.density = a.w; c.top = b.x; c.erosion = b.y; c.reach = b.z;
+    c.cover = a.x; c.region = a.yz; c.density = a.w * 3.0 * _SkyCloudL[k * 4].w; c.top = b.x; c.erosion = b.y * 2.0; c.reach = b.z;
     return c;
 }
 
@@ -155,8 +157,8 @@ float2 ClCustom(float2 rel, float h, float f, float detail, ClLayer l, ClColumn 
         rel += _SkyCloudShape.z * l.scale * (c.region - 0.5) * 3.4 * f;
         float y = (h + l.seedY) * 1.18;
         float d = ClRead(l.id, 1, rel, y * _SkyCloudN[l.id * 6 + 1].x).r - lerp(0.72, 0.26, c.cover) - 0.39 * (1.0 - profile);
-        float amount = 0.32 * _SkyCloudShape.x * detail, fineBound = 0.075 * _SkyCloudShape.y * detail;
-        [branch] if (d + amount + fineBound > 0.0)
+        float amount = 0.32 * _SkyCloudShape.x * detail, fineBound = 0.15 * (CL_FINE - 0.5) * _SkyCloudShape.y * detail;
+        [branch] if (d + amount * (2.0 * CL_LOBE - 1.0) + fineBound > 0.0)
         {
             [branch] if (amount > 0.001)
             {
@@ -190,7 +192,7 @@ float2 ClPuffy(float2 rel, float f, float detail, ClLayer l, ClColumn c)
     float top = lerp(0.94, topBase, _SkyCloudShape.w);
     float profile = smoothstep(0.0, cu ? 0.095 : 0.17, f) * (1.0 - smoothstep(top * (cu ? 0.65 : 0.78), top, f));
     float field = lerp(n.r, n.g, cu ? 0.22 : sc ? 0.36 : 0.52) - lerp(0.74, 0.25, c.cover) - 0.32 * (1.0 - profile);
-    float maxLobe = 0.22 * _SkyCloudShape.x * detail + 0.075 * _SkyCloudShape.y * detail;
+    float maxLobe = (0.38 * (CL_LOBE - 0.5) * _SkyCloudShape.x + 0.15 * (CL_FINE - 0.5) * _SkyCloudShape.y) * detail;
     [branch] if (profile >= 0.001 && field + maxLobe > 0.0)
     {
         [branch] if (detail > 0.001)
@@ -344,21 +346,8 @@ float2 ClInterval(float h, float mu, float base, float top, float cap)
     return b > a ? float2(a, b) : 0.0;
 }
 
-// ---- the clear sky behind and in front of the clouds: Image.glsl sky() without the sun's disc ----
-float3 ClSky(float3 d, float3 s)
-{
-    float e0 = asin(SkyHorizon(_SkyWorld.z));
-    float u = acos(clamp(dot(SkyHorizontal(d), SkyHorizontal(s)), -1.0, 1.0)) / SKY_PI;
-    float v = sqrt(max(0.0, (asin(clamp(d.y, -1.0, 1.0)) - e0) / (0.5 * SKY_PI - e0)));
-    float2 p = SkyCenters(float2(u, v), _SkyViewSize.xy), n = _SkyViewSize.xy * float2(2.0, 1.0);
-    float3 r = _SkyView.SampleLevel(sky_linear_clamp_sampler, p / n, 0.0).rgb;
-    float3 m = _SkyView.SampleLevel(sky_linear_clamp_sampler, (p + float2(_SkyViewSize.x, 0.0)) / n, 0.0).rgb;
-    float g = _SkyAirA.z, q = (1.0 - g) * (1.0 - g) + g * dot(d - s, d - s), variance = 0.5 * SKY_SUN_RADIUS * SKY_SUN_RADIUS;
-    return SKY_SUN_POWER * (r + m * SkyPhaseM(d, s) * sqrt(1.0 + g * variance / ((1.0 - g) * (1.0 - g))) * pow(saturate(q / (q + g * variance)), 1.5));
-}
-
 // ---- light through the clouds, for everyone else ----
-float2 ClSunDepth(float2 rel, float h, int k)
+float3 ClSunDepth(float2 rel, float h, int k)
 {
     float f = saturate((h - _SkyCloudL[k * 4].x) / _SkyCloudL[k * 4].y);
     float2 uv = rel * _SkyCloudMapUV[k].x + _SkyCloudMapUV[k].yz;
@@ -379,7 +368,7 @@ float SkyCloudSunT(float3 pWorldKm)
             float t = h >= a.x ? 0.0 : ClRoots(h, mu, a.x).y;
             float2 q = rel + _SkyCloudLight.xz * t;
             [branch] if (a.z * a.w > 0.0 && h < a.x + a.y && t >= 0.0 && t < 160.0)
-                tau += ClSunDepth(q, max(h, a.x), k).x * (1.0 - smoothstep(110.0, 160.0, t));
+                tau += ClSunDepth(q, max(h, a.x), k).z * (1.0 - smoothstep(110.0, 160.0, t));
         }
     }
     return exp(-tau);

@@ -230,40 +230,79 @@ namespace TerrainGen.Tests
             Assert.That(s.grammar, Is.Not.Null, "bramble grammar");
             Assert.That(s.grammar.IsValid, Is.True, "bramble grammar parses");
             Assert.That(s.build.rootCaneTips, Is.True, "bramble roots its cane tips");
+            Assert.That(s.build.tipClearance, Is.GreaterThan(0f), "bramble tips are ground-aware (end above the ground)");
             return s;
         }
 
-        static ShrubData BuildBramble(uint seed)
+        static ShrubData BuildBramble(uint seed, System.Func<float, float, float> groundObj = null)
         {
-            ShrubData d = ShrubBuild.Build(Bramble(), seed);
+            ShrubData d = ShrubBuild.Build(Bramble(), seed, groundObj);
             Assert.That(d.Truncated, Is.False, "rewriter truncated");
             Assert.That(d.CaneCount, Is.GreaterThanOrEqualTo(4), "canes");
             return d;
         }
 
-        // Every cane comes back down and ends tipBuryDepth under the ground (offline harness: 64 / 64 canes over 11 seeds).
+        // Every cane comes back down and ends tipClearance above the (flat, no lookup) ground, cut on its own path: the
+        // tip segment still descends, nothing grows on past it (ground-aware tips, bramble plan 2026-12-22 Task 2).
         [Test]
-        public void Bramble_EveryCaneRootsBelowGround()
+        public void Bramble_EveryCaneEndsJustAboveTheGround()
         {
             ShrubSpecies sp = Bramble();
             ShrubData d = BuildBramble(5u);
             try
             {
-                Assert.That(d.GroundedTips.Length, Is.EqualTo(d.CaneCount), "rooted tips / canes");
+                Assert.That(d.GroundedTips.Length, Is.EqualTo(d.CaneCount), "tips at the ground / canes");
                 foreach (int gi in d.GroundedTips)
                 {
                     ShrubSegment sg = d.Segments[gi];
-                    Assert.That(sg.level, Is.EqualTo(0), "a rooted tip is on a cane");
-                    Assert.That(sg.End.y, Is.EqualTo(-sp.build.tipBuryDepth).Within(1e-3f), "tip depth, segment " + gi);
-                    Assert.That(sg.Pivot.y, Is.GreaterThan(sg.End.y), "the tip goes down into the ground");
+                    Assert.That(sg.level, Is.EqualTo(0), "a ground tip is on a cane");
+                    Assert.That(sg.End.y, Is.EqualTo(sp.build.tipClearance).Within(1e-4f), "tip height, segment " + gi);
+                    Assert.That(sg.Pivot.y, Is.GreaterThan(sg.End.y), "the tip comes down to the ground");
                     for (int c = 0; c < d.Segments.Length; c++)
-                        Assert.That(d.Segments[c].parent, Is.Not.EqualTo(gi), "nothing grows on past a buried tip");
+                        Assert.That(d.Segments[c].parent, Is.Not.EqualTo(gi), "nothing grows on past a tip");
                 }
             }
             finally { Release(d); }
         }
 
-        // Only the canes go into the soil: side shoots, petiole twigs, leaves and volumes stay above it.
+        // A curved, sloping test ground (slope 0.18, 10 cm bumps: ~3x the lab's curvature), the bramble seated as GrassLab
+        // seats it and built for that ground (ShrubGround.ObjectGround): every tip ends within [0, 2 tipClearance] above
+        // the TRUE ground (harness TIPREST seed 5: 3.01..3.11 cm), and its rest pose sets off no clamp.
+        static float CurvedGround(float x, float z) => 0.35f + 0.18f * x - 0.07f * z + 0.10f * Mathf.Sin(1.1f * x + 0.3f) * Mathf.Cos(0.8f * z - 0.5f);
+
+        static void SeatOnCurvedGround(out Vector3 pos, out Quaternion rot)
+        {
+            ShrubGround.FitPlane(CurvedGround, 0.4f, -0.3f, 1.3f, 8, out float y0, out Vector3 n);
+            pos = new Vector3(0.4f, y0, -0.3f);
+            rot = ShrubGround.TiltTo(n);
+        }
+
+        [Test]
+        public void Bramble_TipsEndAboveCurvedGroundAtRest()
+        {
+            ShrubSpecies sp = Bramble();
+            SeatOnCurvedGround(out Vector3 pos, out Quaternion rot);
+            ShrubData d = BuildBramble(5u, ShrubGround.ObjectGround(CurvedGround, pos, rot, 1f));
+            try
+            {
+                Assert.That(d.GroundedTips.Length, Is.EqualTo(d.CaneCount), "every cane reaches the ground");
+                float c = sp.build.tipClearance;
+                foreach (int gi in d.GroundedTips)
+                {
+                    Vector3 w = pos + ShrubGround.Rotate(rot, d.Segments[gi].End);
+                    Assert.That(w.y - CurvedGround(w.x, w.z), Is.InRange(0f, 2f * c), "tip gap, segment " + gi);
+                }
+                ShrubGround.Grid g = ShrubGround.InstanceGrid(d, CurvedGround, pos, rot, 1f);
+                var st = ShrubWindModel.CreateState(d);
+                ShrubWindModel.Step(d, st, p => Vector4.zero, 1f / 60f, 0f, true, null, g, 0.5f * c);
+                ShrubWindModel.Step(d, st, p => Vector4.zero, 1f / 60f, 0f, false, null, g, 0.5f * c);
+                for (int i = 0; i < d.Segments.Length; i++)
+                    Assert.That(ShrubWindModel.QAngle(st.frames[i].q1), Is.LessThan(1e-5f), "rest pose clamped segment " + i);
+            }
+            finally { Release(d); }
+        }
+
+                // Only the canes go into the soil: side shoots, petiole twigs, leaves and volumes stay above it.
         [Test]
         public void Bramble_OnlyCanesEnterTheGround()
         {
@@ -350,32 +389,54 @@ namespace TerrainGen.Tests
             finally { Release(d); }
         }
 
-        // Wind: the canes may sway but a rooted tip never comes out of the soil (30 m/s gusting, 3 s; harness TIPLIFT:
-        // the tip end rises at most ~16 cm of its 22 cm).
+        // Wind on the curved ground at 9 / 20 / 30 m/s (gusting, with a downdraft): with the clamp (lift 0.5 x
+        // tipClearance over the instance's 4 x 4 ground grid) no clampable segment end goes below the TRUE ground; the
+        // same run without it does (so the test can fail). Harness TIPGROUND seed 5: lowest end 1.34 cm, without -15 cm.
         [Test]
-        public void Bramble_TipsStayBuriedIn30msGusts()
+        public void Bramble_GroundClampKeepsEndsAboveGround()
         {
-            ShrubData d = BuildBramble(5u);
+            ShrubSpecies sp = Bramble();
+            SeatOnCurvedGround(out Vector3 pos, out Quaternion rot);
+            ShrubData d = BuildBramble(5u, ShrubGround.ObjectGround(CurvedGround, pos, rot, 1f));
             try
             {
-                var st = ShrubWindModel.CreateState(d);
-                const float dt = 1f / 60f;
-                ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true);
-                for (int k = 0; k < 180; k++)
-                {
-                    float t = k * dt;
-                    ShrubWindModel.Step(d, st, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(t * 3f + p.x)), 0f, 9f * Mathf.Cos(t * 2.3f), 1f), dt, t, false);
-                    foreach (int gi in d.GroundedTips)
+                float lift = 0.5f * sp.build.tipClearance;
+                ShrubGround.Grid g = ShrubGround.InstanceGrid(d, CurvedGround, pos, rot, 1f);
+                var inv = new Quaternion(-rot.x, -rot.y, -rot.z, rot.w);
+                var clampable = new bool[d.Segments.Length];
+                for (int i = 0; i < d.Segments.Length; i++) { Vector3 e = d.Segments[i].End; clampable[i] = e.y >= g.At(e.x, e.z) + lift; }
+                foreach (float U in new[] { 9f, 20f, 30f })
+                    foreach (bool on in new[] { true, false })
                     {
-                        Vector3 end = ShrubWindModel.MovePoint(st.frames[gi], d.Segments[gi], 1f, d.Segments[gi].End);
-                        Assert.That(end.y, Is.LessThan(0f), "tip of segment " + gi + " out of the soil at " + t + " s");
+                        var st = ShrubWindModel.CreateState(d);
+                        const float dt = 1f / 60f;
+                        ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true);
+                        float lowest = float.MaxValue;
+                        for (int k = 0; k < 240; k++)
+                        {
+                            float t = k * dt;
+                            ShrubWindModel.Step(d, st, p =>
+                            {
+                                Vector3 w = U < 10f ? new Vector3(U, 0f, 0f) : new Vector3(U * (0.7f + 0.3f * Mathf.Sin(3f * t + p.x)), -0.15f * U, 0.3f * U * Mathf.Cos(2.3f * t));
+                                Vector3 o = ShrubGround.Rotate(inv, w);
+                                return new Vector4(o.x, o.y, o.z, U < 10f ? 0.3f : 1f);
+                            }, dt, t, false, null, on ? g : null, on ? lift : 0f);
+                            for (int i = 0; i < d.Segments.Length; i++)
+                            {
+                                if (!clampable[i]) continue;
+                                Vector3 e = pos + ShrubGround.Rotate(rot, ShrubWindModel.MovePoint(st.frames[i], d.Segments[i], 1f, d.Segments[i].End));
+                                float gap = e.y - CurvedGround(e.x, e.z);
+                                lowest = Mathf.Min(lowest, gap);
+                                if (on) Assert.That(gap, Is.GreaterThanOrEqualTo(0f), $"segment {i} end below the ground at {U} m/s, {t:F2} s");
+                            }
+                        }
+                        if (!on && U >= 20f) Assert.That(lowest, Is.LessThan(0f), $"without the clamp the canes should dip at {U} m/s (else this test proves nothing)");
                     }
-                }
             }
             finally { Release(d); }
         }
 
-        // The ShrubSystem instance box holds a seated (tilted) bramble in a 30 m/s pose (rule: every bound holds every
+                // The ShrubSystem instance box holds a seated (tilted) bramble in a 30 m/s pose (rule: every bound holds every
         // wind pose); the lab tilts brambles onto the ground plane.
         [Test]
         public void Bramble_InstanceBoundsHoldWindPose()
@@ -401,7 +462,8 @@ namespace TerrainGen.Tests
             finally { Release(d); }
         }
 
-        // ShrubGround: on a planar slope the fit is the plane, and a seated bramble's cane entries meet the ground.
+        // ShrubGround: on a planar slope the fit is the plane; a seated bramble built for that ground ends its tips
+        // tipClearance above it (world vertical: c / cos(tilt) for a tip cut along the object's up, within a millimetre).
         [Test]
         public void ShrubGround_SeatsBrambleOnASlope()
         {
@@ -412,13 +474,33 @@ namespace TerrainGen.Tests
             Assert.That(Vector3.Angle(n, want), Is.LessThan(0.05f), "plane normal");
             Quaternion q = ShrubGround.TiltTo(n);
             Assert.That(Vector3.Angle(ShrubGround.Rotate(q, Vector3.up), n), Is.LessThan(0.05f), "tilt takes up to the normal");
-            ShrubData d = BuildBramble(29u);
+            var pos = new Vector3(4f, y0, -2f);
+            var gObj = ShrubGround.ObjectGround(ground, pos, q, 1f);
+            Assert.That(gObj(0.7f, -0.4f), Is.EqualTo(0f).Within(1e-4f), "a seated plane is the object's y = 0");
+            float c = Bramble().build.tipClearance;
+            ShrubData d = BuildBramble(29u, gObj);
             try
             {
-                float err = ShrubGround.WorstEntryError(d, ground, new Vector3(4f, y0, -2f), q, 1f);
-                Assert.That(Mathf.Abs(err), Is.LessThan(0.005f), "cane entry off the sloping ground");
+                ShrubGround.TipGaps(d, ground, pos, q, 1f, out float lo, out float hi);
+                Assert.That(lo, Is.GreaterThan(c - 1e-3f), "lowest tip gap");
+                Assert.That(hi, Is.LessThan(c / n.y + 1e-3f), "highest tip gap");
             }
             finally { Release(d); }
+        }
+
+        // The wind clamp's ground: the 4 x 4 cubic grid reproduces any cubic ground exactly, and its edge holds outside.
+        [Test]
+        public void ShrubGround_GridIsExactForCubics()
+        {
+            System.Func<float, float, float> f = (x, z) => 0.3f + 0.2f * x - 0.05f * z + 0.04f * x * x * z - 0.01f * z * z * z;
+            ShrubGround.Grid g = ShrubGround.Grid.Build(f, new Vector2(-1.5f, -1.2f), new Vector2(1.8f, 1.4f));
+            for (int j = 0; j <= 10; j++)
+                for (int i = 0; i <= 10; i++)
+                {
+                    float x = Mathf.Lerp(-1.5f, 1.8f, i / 10f), z = Mathf.Lerp(-1.2f, 1.4f, j / 10f);
+                    Assert.That(g.At(x, z), Is.EqualTo(f(x, z)).Within(1e-4f), $"grid at {x}, {z}");
+                }
+            Assert.That(g.At(5f, 0.3f), Is.EqualTo(g.At(1.8f, 0.3f)).Within(1e-6f), "clamped to the edge outside");
         }
     }
 }

@@ -175,6 +175,43 @@ public static class ShrubWindModel
     public static Vector3 MovePointPrev(in Frame f, in ShrubSegment s, float t, Vector3 x) =>
         f.pivotPrev + QRotate(QNlerp(f.q0Prev, f.q1Prev, t), x - s.Pivot);
 
+    // = ShrubGroundLiftQ1 (ShrubCommon.hlsl): a segment whose moved end would be below ground + lift is turned up about
+    // its moved pivot in the vertical plane through it, by the smallest angle that puts the end on that floor; segments
+    // whose rest end is below the floor are left alone. Ground-aware tips (tipClearance > 0); never called for the hazel.
+    public static Vector4 GroundLift(Vector4 q1, Vector3 pivot, in ShrubSegment s, ShrubGround.Grid g, float lift)
+    {
+        Vector3 rel = s.Axis * s.Length;
+        Vector3 restEnd = s.Pivot + rel;
+        if (restEnd.y < g.At(restEnd.x, restEnd.z) + lift) return q1;
+        Vector3 d = QRotate(q1, rel);
+        Vector3 e = pivot + d;
+        float f1 = e.y - (g.At(e.x, e.z) + lift);
+        if (f1 >= 0f) return q1;
+        float L = d.magnitude;
+        if (L < 1e-6f) return q1;
+        Vector3 dn = d / L;
+        Vector3 k = Vector3.Cross(dn, Vector3.up);
+        float kl = k.magnitude;
+        k = kl > 1e-4f ? k / kl : Vector3.Cross(dn, Vector3.right).normalized;
+        float F(float th, out Vector4 q)
+        {
+            q = QFromRotVec(k * th);
+            Vector3 p = pivot + QRotate(q, QRotate(q1, rel));
+            return p.y - (g.At(p.x, p.z) + lift);
+        }
+        float a = 0f, b = (float)Math.Acos(Mathf.Clamp(dn.y, -1f, 1f)), fa = f1;
+        float fb = F(b, out Vector4 qb);
+        if (fb <= 0f) return QMul(qb, q1);
+        for (int it = 0; it < 10; it++)
+        {
+            float m = 0.5f * (a + b);
+            float fm = F(m, out _);
+            if (fm >= 0f) { b = m; fb = fm; } else { a = m; fa = fm; }
+        }
+        float thv = a + (b - a) * (-fa / Math.Max(fb - fa, 1e-12f));
+        return QMul(QFromRotVec(k * thv), q1);
+    }
+
     // The moved point at t on segment i's line (the twig a leaf sits on).
     public static Vector3 LinePoint(ShrubData d, State st, int i, float t) =>
         MovePoint(st.frames[i], d.Segments[i], t, d.Segments[i].PointAt(t));
@@ -231,10 +268,12 @@ public static class ShrubWindModel
     }
 
     // One CSStep. windAt(object-space point) = (object-space wind xyz m/s, gust w). trampleAt(segment index) = its trample
-    // rotation vector (null: none).
+    // rotation vector (null: none). ground + groundLift > 0: the ground-aware tip clamp (GroundLift after each compose;
+    // = the _ShrubGroundLift uniform of both computes, 0.5 x tipClearance; off for the hazel).
     public static void Step(ShrubData d, State st, Func<Vector3, Vector4> windAt, float dt, float time, bool reset,
-                            Func<int, Vector3> trampleAt = null)
+                            Func<int, Vector3> trampleAt = null, ShrubGround.Grid ground = null, float groundLift = 0f)
     {
+        bool clamp = ground != null && groundLift > 0f;
         var segs = d.Segments;
         int n = segs.Length;
         // 1: springs
@@ -291,6 +330,7 @@ public static class ShrubWindModel
             }
             Vector3 volRot = st.segVolume[j] >= 0 ? st.volRot[st.segVolume[j]] : Vector3.zero;
             Vector4 q1 = QMul(q0, QFromRotVec(LocalRotation(st.rot[j], volRot, st.segDist[j])));
+            if (clamp) q1 = GroundLift(q1, pivot, s, ground, groundLift);
             st.frames[j] = new Frame
             {
                 q0 = q0, q1 = q1, pivot = pivot,

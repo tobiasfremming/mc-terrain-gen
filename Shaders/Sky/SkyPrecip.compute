@@ -97,9 +97,9 @@ void CSBlur(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= (uint2)_PrSize.xy)) return;
     float km = _PrSunIn[id.xy].a, z = log2(clamp(km, 0.001, SKY_RAIN_KM)), sum = 0.0;
     float4 c = 0.0; float3 s = 0.0;
-    [loop] for (int i = 0; i < 25; i++)
+    [loop] for (uint i = 0; i < 25; i++)
     {
-        int2 o = int2(i % 5, i / 5) - 2, q = clamp((int2)id.xy + o, 0, (int2)_PrSize.xy - 1);
+        int2 o = (int2)uint2(i % 5u, i / 5u) - 2, q = clamp((int2)id.xy + o, 0, (int2)_PrSize.xy - 1);
         float4 b = _PrSunIn[q];
         float w = (abs(o.x) == 2 ? 0.5 : 1.0) * (abs(o.y) == 2 ? 0.5 : 1.0) / (0.05 + abs(z - log2(clamp(b.a, 0.001, SKY_RAIN_KM))));
         c += w * _PrColorIn[q]; s += w * b.rgb; sum += w;

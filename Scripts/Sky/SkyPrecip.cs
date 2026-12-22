@@ -100,7 +100,7 @@ public sealed class SkyPrecip
     readonly Action<AsyncGPUReadbackRequest> _onRead;
     int _strip, _back, _generation;
     bool _mapReady, _reading, _answered;
-    float _lowest;
+    float _lowest = 100f;      // km, the lowest cloud that is not ice
     readonly float[] _groundData = new float[2 * Ground * Ground + 1];
     int _askedOf;
     Vector4 _askedAt, _groundPlace;      // xy first cell (world km), z cell, w altitude
@@ -116,18 +116,18 @@ public sealed class SkyPrecip
         _lowest = 100f;
         for (int k = 0; k < 3; k++)
         {
-            SkyDeck d = w.Deck(k);
-            bool ice = Ice(d.kind);
-            _l[k] = new Vector4(d.kind == 0 ? 0f : Eligible(d.kind), ice ? s.virgaKm : 0f, ice ? 0.35f : 1f, ice ? 0.28f : 0.25f);
+            SkyCloudLayer d = SkyWeather.Clouds.Layer(k);
+            bool on = d.coverage > 0f && d.density > 0f, ice = Ice(d.kind);
+            _l[k] = new Vector4(on ? Eligible(d.kind) : 0f, ice ? s.virgaKm : 0f, ice ? 0.35f : 1f, ice ? 0.28f : 0.25f);
             // it falls behind the cloud: the prototype's 0.34 km a km, for a wind of 12 m/s
-            float speed = d.wind.magnitude;
-            Vector2 lean = speed > 1e-6f ? d.wind / speed * (0.34f * Mathf.Clamp(speed / 0.012f, 0f, 2f)) : Vector2.zero;
+            float speed = d.windKmPerS.magnitude;
+            Vector2 lean = speed > 1e-6f ? d.windKmPerS / speed * (0.34f * Mathf.Clamp(speed / 0.012f, 0f, 2f)) : Vector2.zero;
             _d[k] = new Vector4(lean.x, lean.y, 1f, 0f);
             Vector2 moved = SkyWeather.Clouds.Displacement(k);
             double a = x - moved.x, b = y - moved.y;
             _n[2 * k] = new Vector4(Frac(a / 4.8), Frac(b / 4.8), Frac(a * inv / 14.0), Frac(b * inv / 14.0));
             _n[2 * k + 1] = new Vector4(Frac(a * inv / 6.8), Frac(b * inv / 6.8), Frac(a * inv / 2.2), Frac(b * inv / 2.2));
-            if (d.kind > 0) { d.Heights(f.latitude, out float low, out _); if (!ice) _lowest = Mathf.Min(_lowest, low); }
+            if (on && !ice) _lowest = Mathf.Min(_lowest, d.baseKm);
         }
         double fall = _seconds * s.fallSpeed;
         Shader.SetGlobalVectorArray(kL, _l); Shader.SetGlobalVectorArray(kD, _d); Shader.SetGlobalVectorArray(kN, _n);

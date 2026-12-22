@@ -5,7 +5,13 @@ using System; using System.Collections.Generic; using System.Globalization; usin
 // the hazel's seeds.
 public static class Species {
   public static int IterationsOverride = -1;
+  public static float TipClearance;   // the build's rootCaneTips && tipClearance (0 = buried tips / none)
   public static ShrubBuildSettings Build() {
+    var s = Read();
+    TipClearance = s.rootCaneTips ? s.tipClearance : 0f;
+    return s;
+  }
+  static ShrubBuildSettings Read() {
     var s = new ShrubBuildSettings();
     string path = Environment.GetEnvironmentVariable("SHRUB_BUILD");
     if (string.IsNullOrEmpty(path)) { Console.WriteLine("species: none (ShrubBuildSettings defaults)"); return s; }

@@ -166,5 +166,35 @@ namespace TerrainGen.Tests
             }
             finally { Release(d); }
         }
+
+        // Ground-aware tips are off for the hazel (tipClearance 0): a step given a ground grid with lift 0 is the plain
+        // step bit for bit (the computes skip the clamp on _ShrubGroundLift = 0 the same way). Harness WINDEQ.
+        [Test]
+        public void Wind_GroundLiftOffIsTheHazelUnchanged()
+        {
+            ShrubData d = Build(23u);
+            try
+            {
+                var a = ShrubWindModel.CreateState(d);
+                var b = ShrubWindModel.CreateState(d);
+                ShrubGround.Grid g = ShrubGround.Grid.Build((x, z) => 0.3f * x + 5f, new Vector2(-2f, -2f), new Vector2(2f, 2f));
+                const float dt = 1f / 60f;
+                ShrubWindModel.Step(d, a, p => Vector4.zero, dt, 0f, true);
+                ShrubWindModel.Step(d, b, p => Vector4.zero, dt, 0f, true, null, g, 0f);
+                for (int k = 0; k < 120; k++)
+                {
+                    float t = k * dt;
+                    System.Func<Vector3, Vector4> w = p => new Vector4(20f * (0.7f + 0.3f * Mathf.Sin(3f * t + p.x)), 0f, 6f * Mathf.Cos(2.3f * t), 1f);
+                    ShrubWindModel.Step(d, a, w, dt, t, false);
+                    ShrubWindModel.Step(d, b, w, dt, t, false, null, g, 0f);
+                }
+                for (int i = 0; i < d.Segments.Length; i++)
+                {
+                    Assert.That(a.frames[i].q1.Equals(b.frames[i].q1) && a.frames[i].pivot.Equals(b.frames[i].pivot), "segment " + i + " frame");
+                    Assert.That(a.rot[i].Equals(b.rot[i]), "segment " + i + " spring");
+                }
+            }
+            finally { Release(d); }
+        }
     }
 }

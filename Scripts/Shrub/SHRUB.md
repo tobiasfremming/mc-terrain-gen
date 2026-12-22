@@ -28,19 +28,34 @@ the instanced mesh bark or procedural tube bark. The ShrubRenderer stays the def
 `Config/Shrub/BrambleShrub.asset` + `BrambleShrubGrammar.asset`: 4-7 arching canes from a crown (launch 5-35 deg; an
 asymmetric bell of arch bias over the segment index - steep 2-3 segment rise to the peak, 4-7 segment descent - with an
 uneven share per segment x rand(0.4, 1.6), 3 deg/segment droop after the peak, sideways kinks +-14 and a pitch kink up to
-9 deg in a random plane), side shoots climbing off the arch, compound-leaf clusters on short stalks. Seeds 5, 17, 29, 44. Same leaf shader, wind and both draw paths as the hazel; no shader / compute change.
+9 deg in a random plane), side shoots climbing off the arch, compound-leaf clusters on short stalks. Seeds 5, 17, 29, 44. Same leaf shader, wind and both draw paths as the hazel; the only compute change is the ground-aware tip clamp (below), off for the hazel.
 Build knobs it turns on (all default OFF in `ShrubBuildSettings`, so the hazel builds bit-identical: harness digests over 14
 seeds):
-- **Rooting canes** (`rootCaneTips`, `tipBuryDepth` 0.22, `tipMinRise` 0.3): a level 0 axis that has risen and comes back
-  down is cut where it passes tipBuryDepth below y = 0; its end node is dead (continuation, laterals, markers dropped). A
-  cane that runs out of segments below y = 0 counts as rooted too. `ShrubData.GroundedTips` / `CaneCount` (CPU only).
-  `caneStiffness` (1) floors every stem segment's stiffness; `volumeMinHeight` (0.15 m; 0 = off, on when > 0) drops clusters near the ground.
-- **Wind on a rooted tip**: the springs cannot pin a point (every ancestor's rotation moves the tip; stiffness only scales
-  the bend to 0.45). So the tip is buried deep enough that the wind never pulls it out: harness TIPLIFT on seed 5, tip end
-  highest -18.2 / -11.8 / -11.0 cm at 9 / 20 / 30 m/s; the ground entry moves 6 / 14 / 14 cm (up to 10 cm up: the cane
-  slides in and out of the soil). Open for the user's look pass. A real pin needs a constraint in CSStep: in
-  `ShrubSystem.compute` + `ShrubWindModel` it would pin the system paths only; the F3 renderer path (`ShrubWind.compute`,
-  frozen as the baseline) would still not pin.
+- **Rooting canes** (`rootCaneTips`, `tipMinRise` 0.3): a level 0 axis that has risen and comes back down is cut on its
+  own path (no kink, only shorter); its end node is dead (continuation, laterals, markers dropped). `ShrubData.GroundedTips`
+  / `CaneCount` (CPU only). `caneStiffness` (1) floors every stem segment's stiffness; `volumeMinHeight` (0.15 m; 0 = off,
+  on when > 0) drops clusters near the ground.
+- **Ground-aware tips** (`tipClearance` 0.03; bramble plan 2026-12-22 Task 2; the user: "make sure they dont touch the
+  ground"; ruling: end just above the ground, not pinned). Build: the cut is where the cane's path first comes down to
+  the ground found by a lookup + tipClearance (`ShrubBuild.Build(species, seed, groundAt)`, groundAt = the ground in the
+  variant's OBJECT space, `ShrubGround.ObjectGround(worldHeight, pos, rot, scale)`; null = flat y = 0; bisection on the
+  true ground along the segment). With tipClearance 0 the old buried cut (`tipBuryDepth`) applies. Wind: after each
+  segment's compose, CSStep turns it up about its moved pivot (vertical plane, smallest angle, bisection + secant:
+  continuous) if its end would be under the floor = ground + `0.5 x tipClearance`; segments whose REST end is under the
+  floor are left alone; kinematic only (springs untouched); children compose on the lifted frame and Prev is the lifted
+  one (motion vectors). The ground there is a per-instance **4 x 4 cubic (Lagrange) grid** over the variant's footprint
+  + 0.5 m (`ShrubGround.Grid`, 5 float4: rect + 4 rows, object space). Both computes: `ShrubWind.compute` (uniforms
+  `_ShrubGround[5]`, `_ShrubGroundLift`; ruling exception to the frozen baseline) and `ShrubSystem.compute`
+  (`_InstanceGround`, 5 float4 per instance, a 5-entry stub when off; `_ShrubGroundLift`); every renderer / system sets
+  the lift every step (0 = skipped: the hazel, motion identical). CPU mirror `ShrubWindModel.GroundLift` + `Step(...,
+  ground, groundLift)`. Because the build depends on the ground, a variant is right only on the ground it was built
+  for: GrassLab builds one bramble variant per spot (ShrubSystem `AddVariant(seed, groundObj)`, `AddInstance(..., worldGround)`;
+  ShrubRenderer `groundHeight`, read once at Build with its transform).
+  Harness (seed 5; `TIPREST`, `TIPGROUND`, `TIPPOP`, `LABGROUND`): curved test ground (slope 0.18 + 10 cm bumps) rest tip
+  gaps 3.01-3.11 cm, grid error 0.86 cm; clamped lowest segment end above the true ground 1.48 / 1.34 / 1.34 cm at 9 / 20 / 30
+  m/s (without the clamp -4.8 / -14.9 / -15.1 cm); largest tip move per step shrinks x3.0-3.2 per 4x finer step (no pops).
+  Lab ground (managed Perlin stand-in for GroundHeight, 300 spots): plane-fit error 3.45 cm, 4 x 4 cubic grid 0.10 cm;
+  least planar spot rest gap 3.00-3.01 cm, clamped lowest end 1.49 cm at 20 / 30 m/s.
 - **Prickles** (`thornsPerMetre` 40, `thornLength`, `thornBaseRadius`, `thornMinAxisRadius`, `thornMaxLevel` 1): 3-sided
   cones baked into the LOD0 bark after each axis (`EmitThorns`, RNG keyed by plant seed + segment), UV1 = (segment, t, level; tip vertex level 3 = the young
   tint), UV0.z = 0 (non-ring, like the tip cap). Not in LOD1/2, not in the tube bark (`_SHRUB_TUBE` has no prickles).
@@ -49,14 +64,14 @@ seeds):
   thinning rank, fanned around the leaf's face (terminal on a longer stalk, outer ones smaller, drooping). Each volume's
   count is trimmed down to a sum of the odd sizes (`TrimToWholeLeaves`: 4 -> 3, 7 -> 6), so every leaf has 3 or 5 leaflets.
 - **Seating** (`ShrubGround`): GrassLab puts a bramble on the least-squares plane of the ground within
-  `brambleGroundRadius` (1.3 m): origin on the plane, up = its normal. Exact on a planar slope; on curved ground the entry
-  error is the ground's departure from the plane (offline: <= 0.8 cm on test bumps), well inside the 22 cm bury.
+  `brambleGroundRadius` (1.3 m): origin on the plane, up = its normal; the build then looks up the real ground under it
+  (ground-aware tips above), so the plane's residual (up to ~3.5 cm on the lab's hills at 1.5 m) no longer reaches the tips.
 - Budget (harness, 11 seeds): bark LOD0 4.8k-9.2k vertices (460-830 prickles = 1.8k-3.3k of them), leaves 250-570
   (67-154 compound leaves); the hazel is 10k-24k bark vertices and ~1340 leaves.
 - GrassLab: `brambleSpecies`, `brambleSpots` (3), `brambleGroundRadius`; ShrubRenderers (in the shared list, so J K 1-6 H
   apply) and a second ShrubSystem (`_brambleSystem`, F3 / H / K / ticks via `ForSystems`).
 - Harness: `python run_shrub.py --species ../../../Config/Shrub/BrambleShrub.asset --dump --plot-seeds 1,2,3,4,5,6,7,8`
-  (reads the species' build settings and seeds; `habit:` and `TIPLIFT` lines).
+  (reads the species' build settings and seeds; `habit:`, and with tipClearance `TIPREST` / `TIPGROUND` / `TIPPOP` / `LABGROUND`, else `TIPLIFT`).
 
 ## Data layouts (std430; mirrors in `ShrubData.cs` and `Shaders/Compute/ShrubCommon.hlsl`)
 

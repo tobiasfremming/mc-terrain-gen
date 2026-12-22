@@ -7,6 +7,7 @@ public struct SkyFrame
 {
     public SkySettings settings;
     public double clock;            // world seconds (WindSystem.Clock when there is one)
+    public double days;             // days of the world, whole at local midnight; never leaps as dayOfYear does. A day or an hour set by hand is in it
     public float dt, worldDt;       // s since the last frame: real, and on the world clock
     public float hour, dayOfYear, latitude;   // latitude in degrees, + north
     public Vector3 toSun, toMoon;

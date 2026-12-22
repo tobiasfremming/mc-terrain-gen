@@ -159,6 +159,11 @@ public sealed class ShrubSystem : IDisposable
     // GPU
     GraphicsBuffer _variantBuf, _segments, _depthStart, _segVolume, _volumes, _leaves, _segState, _segFrames, _volState;
     GraphicsBuffer _instanceBuf, _windSlots, _listed, _partList, _leafIndices, _tubes;
+    // ground-aware tips (tipClearance > 0): ShrubGround.Grid per instance, 5 float4 each (5 in all when off)
+    GraphicsBuffer _groundBuf;
+    Vector4[] _groundData;
+    readonly Vector4[] _groundOne = new Vector4[ShrubGround.Grid.Float4s];
+    float _groundLift;   // 0.5 x tipClearance; 0 = no clamp (the hazel)
     readonly GraphicsBuffer[] _tubeIdx = new GraphicsBuffer[ShrubTubeCpu.Bins];   // template index buffer per bin
     GraphicsBuffer _counters, _args, _dispatch, _dispatchArgs, _meshCounters, _meshArgs, _meshInit;
     GraphicsBuffer _statsCounters, _statsMesh;
@@ -205,6 +210,7 @@ public sealed class ShrubSystem : IDisposable
         kFrustum = Shader.PropertyToID("_ShrubFrustum"), kSun = Shader.PropertyToID("_ShrubSun"),
         kShadow = Shader.PropertyToID("_ShrubShadow"), kReach0 = Shader.PropertyToID("_ShrubWindReach0"),
         kReachK = Shader.PropertyToID("_ShrubWindReachK"),
+        kInstanceGround = Shader.PropertyToID("_InstanceGround"), kGroundLift = Shader.PropertyToID("_ShrubGroundLift"),
         kHiZ = Shader.PropertyToID("_ShrubHiZ"), kHiZViewProj = Shader.PropertyToID("_ShrubHiZViewProj"),
         kHiZSize = Shader.PropertyToID("_ShrubHiZSize"), kHiZMips = Shader.PropertyToID("_ShrubHiZMips"),
         kHiZParams = Shader.PropertyToID("_ShrubHiZParams"), kHiZCamFwd = Shader.PropertyToID("_ShrubHiZCamFwd"),
@@ -237,6 +243,8 @@ public sealed class ShrubSystem : IDisposable
         _leafMat = leafInstanced;
         _tubeMat = tube;
         _settings = settings ?? new ShrubSystemSettings();
+        _groundLift = species != null && species.build != null && species.build.rootCaneTips && species.build.tipClearance > 0f
+            ? 0.5f * species.build.tipClearance : 0f;
         if (_species == null || _species.grammar == null) Debug.LogWarning("ShrubSystem: no species / grammar");
         if (_cs == null || _barkMat == null || _leafMat == null) Debug.LogWarning("ShrubSystem: assign the compute and both instanced materials");
         if (_barkMat != null && !_barkMat.IsKeywordEnabled("_SHRUB_INSTANCED"))
@@ -273,12 +281,15 @@ public sealed class ShrubSystem : IDisposable
     // Builds one variant of the species (once; instances share it). -1 when the build fails.
     // Add every variant before the instances: a variant added later repacks the shared buffers on the next Tick, and
     // every wind slot restarts from rest (one visible settle of every moving shrub).
-    public int AddVariant(uint seed)
+    // groundObj (tipClearance > 0 only; ShrubGround.ObjectGround of the instance it is built for): the ground in the
+    // variant's object space, so the cane tips end tipClearance above it. A variant built for one ground is right only
+    // for instances standing on that ground (the lab builds one per bramble); null = flat y = 0.
+    public int AddVariant(uint seed, Func<float, float, float> groundObj = null)
     {
         if (_disposed || _species == null || _species.grammar == null) return -1;
         if (_aliveCount > 0 && _segments != null)
             Debug.LogWarning("ShrubSystem: AddVariant after instances were drawn repacks the variants and resets every wind slot to rest; add variants first");
-        ShrubData d = ShrubBuild.Build(_species, seed);
+        ShrubData d = ShrubBuild.Build(_species, seed, groundObj);
         if (d == null || d.Segments == null || d.Segments.Length == 0) { Debug.LogWarning("ShrubSystem: variant " + seed + " built nothing"); return -1; }
         ShrubSystemCpu.RestBounds(d, out Vector3 c, out Vector3 e);
         _variants.Add(d);
@@ -288,7 +299,9 @@ public sealed class ShrubSystem : IDisposable
     }
 
     // A placed shrub (instances do not move). -1 when the variant is unknown or the capacity is full.
-    public int AddInstance(int variant, Vector3 pos, Quaternion rot, float scale)
+    // worldGround (tipClearance > 0 only): the world ground (height at x, z) the wind clamps the segment ends against,
+    // gridded once here (ShrubGround.InstanceGrid); null = the instance's own y = 0 plane.
+    public int AddInstance(int variant, Vector3 pos, Quaternion rot, float scale, Func<float, float, float> worldGround = null)
     {
         if (_disposed || variant < 0 || variant >= _variants.Count) return -1;
         int id;
@@ -314,6 +327,11 @@ public sealed class ShrubSystem : IDisposable
         _positions[id] = pos;
         _alive[id] = true;
         _boxCentre[id] = ShrubSystemCpu.InstanceBounds(_variantRest[variant], pos, rot, scale).center;
+        if (_groundLift > 0f)
+        {
+            _groundData ??= new Vector4[_slotOf.Length * ShrubGround.Grid.Float4s];
+            ShrubGround.InstanceGrid(_variants[variant], worldGround, pos, rot, scale).CopyTo(_groundData, id * ShrubGround.Grid.Float4s);
+        }
         _slotOf[id] = -1;
         _aliveCount++;
         _dirty.Add(id);
@@ -367,6 +385,11 @@ public sealed class ShrubSystem : IDisposable
             _instanceBuf.SetData(new ShrubInstance[cap]);
             _listed = new GraphicsBuffer(GraphicsBuffer.Target.Structured, cap, 8);
             _windSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _instanceOfSlot.Length, 16);
+            // the tip clamp's ground grids (a 5-float4 stub when the species has none: bound, never read)
+            int groundN = _groundLift > 0f ? cap * ShrubGround.Grid.Float4s : ShrubGround.Grid.Float4s;
+            _groundBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, groundN, 16);
+            if (_groundLift > 0f) _groundBuf.SetData(_groundData ??= new Vector4[groundN]);
+            else _groundBuf.SetData(new Vector4[groundN]);
             _counters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, CounterWords, 4);
             // CopyBuffer needs equal sizes: the args mirror all 43 words (the last 8 are never read as args)
             _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
@@ -514,6 +537,11 @@ public sealed class ShrubSystem : IDisposable
             if (id < 0 || id >= _instances.Count) continue;
             _one[0] = _instances[id];
             _instanceBuf.SetData(_one, 0, id, 1);
+            if (_groundLift > 0f && _groundData != null)
+            {
+                Array.Copy(_groundData, id * ShrubGround.Grid.Float4s, _groundOne, 0, ShrubGround.Grid.Float4s);
+                _groundBuf.SetData(_groundOne, 0, id * ShrubGround.Grid.Float4s, ShrubGround.Grid.Float4s);
+            }
         }
         _dirty.Clear();
     }
@@ -607,6 +635,9 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeVectorArrayParam(cs, kBenders, _benders);
         cmd.SetComputeVectorArrayParam(cs, kBenderY, _benderY);
         cmd.SetComputeIntParam(cs, kBenderCount, nb);
+        // every system sets it (the compute asset is shared by the hazel and bramble systems): 0 = no tip clamp
+        cmd.SetComputeFloatParam(cs, kGroundLift, _groundLift);
+        cmd.SetComputeBufferParam(cs, _kStep, kInstanceGround, _groundBuf);
         cmd.SetComputeTextureParam(cs, _kStep, kWindTex, windTex);
         cmd.SetComputeBufferParam(cs, _kStep, kWindSlots, _windSlots);
         cmd.SetComputeBufferParam(cs, _kStep, kInstances, _instanceBuf);
@@ -1088,7 +1119,7 @@ public sealed class ShrubSystem : IDisposable
         _statsGen++;
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
         R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves);
-        R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _instanceBuf); R(ref _windSlots); R(ref _listed);
+        R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _instanceBuf); R(ref _windSlots); R(ref _listed); R(ref _groundBuf);
         R(ref _partList); R(ref _leafIndices); R(ref _tubes); R(ref _counters);
         for (int b = 0; b < _tubeIdx.Length; b++) R(ref _tubeIdx[b]);
         R(ref _args); R(ref _dispatch); R(ref _dispatchArgs);

@@ -34,6 +34,13 @@ public static class SkyCelestial
 
     public static double HourOf(double clock, double daySeconds) { double d = clock / Math.Max(1.0, daySeconds); return (d - Math.Floor(d)) * 24.0; }
 
+    // Days of the world, whole at local midnight. byHand: hour is not the clock's own.
+    public static double WorldDays(double clock, double daySeconds, double hour, bool byHand)
+    {
+        double d = clock / Math.Max(1.0, daySeconds);
+        return byHand ? Math.Floor(d) + hour / 24.0 : d;
+    }
+
     // 1 .. 366.24
     public static double DayOfYear(in Moment m) => 1.0 + Mod(m.days - 9496.5, SolarYear);
 

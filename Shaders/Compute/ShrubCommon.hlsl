@@ -280,6 +280,70 @@ float3 ShrubMovePoint(float4 q0, float4 q1, float3 pivot, ShrubSegment s, float 
 
 float4 ShrubFrameAt(float4 q0, float4 q1, float t) { return ShrubQNlerp(q0, q1, saturate(t)); }
 
+// ---- ground-aware tips (bramble plan 2026-12-22 Task 2; mirror ShrubGround.Grid + ShrubWindModel.GroundLift) ----------
+// The instance's ground in OBJECT space: 4 x 4 heights over the variant's footprint, the tensor-product cubic through
+// the 16 nodes (Lagrange weights; u, v clamped to the rect). rect = (x0, z0, 1 / dx, 1 / dz), r0..r3 the rows (z).
+// Compute-only (CSStep of ShrubWind.compute and ShrubSystem.compute); Shrub.shader never calls it.
+struct ShrubGroundGrid
+{
+    float4 rect;
+    float4 r0, r1, r2, r3;
+};
+
+// Lagrange basis of the nodes 0..3 at u (exact for cubics)
+float4 ShrubGroundWeights(float u)
+{
+    float a = u, b = u - 1.0, c = u - 2.0, d = u - 3.0;
+    return float4(-b * c * d / 6.0, a * c * d * 0.5, -a * b * d * 0.5, a * b * c / 6.0);
+}
+
+float ShrubGroundAt(ShrubGroundGrid g, float2 xz)
+{
+    float u = clamp((xz.x - g.rect.x) * g.rect.z, 0.0, 3.0), v = clamp((xz.y - g.rect.y) * g.rect.w, 0.0, 3.0);
+    float4 wu = ShrubGroundWeights(u);
+    float4 wv = ShrubGroundWeights(v);
+    return wv.x * dot(g.r0, wu) + wv.y * dot(g.r1, wu) + wv.z * dot(g.r2, wu) + wv.w * dot(g.r3, wu);
+}
+
+// After the compose: a segment whose moved end would be below the floor (ground + lift) is turned up about its moved
+// pivot, in the vertical plane through it (axis cross(dir, up)), by the smallest angle that puts the end back on the
+// floor (bisection, then the secant in the last bracket: continuous in the pose, no pops). Children compose on the
+// lifted frame (parents first), and the frame's Prev is the lifted one of last step (motion vectors). A segment whose
+// REST end is already below the floor is left alone (clamping it would freeze it). Kinematic only: the spring state is
+// not touched, so it cannot ring. lift <= 0: q1 unchanged (callers skip the call; the hazel).
+float3 ShrubGroundLiftEnd(float4 qLift, float4 q1, float3 pivot, float3 rel) { return pivot + ShrubQRotate(qLift, ShrubQRotate(q1, rel)); }
+
+float4 ShrubGroundLiftQ1(float4 q1, float3 pivot, ShrubSegment s, ShrubGroundGrid g, float lift)
+{
+    float3 rel = s.axisRadius0.xyz * s.pivotLength.w;
+    float3 restEnd = s.pivotLength.xyz + rel;
+    if (restEnd.y < ShrubGroundAt(g, restEnd.xz) + lift) return q1;
+    float3 d = ShrubQRotate(q1, rel);
+    float3 e = pivot + d;
+    float f1 = e.y - (ShrubGroundAt(g, e.xz) + lift);
+    if (f1 >= 0.0) return q1;
+    float L = length(d);
+    if (L < 1e-6) return q1;
+    float3 dn = d / L;
+    float3 k = cross(dn, float3(0.0, 1.0, 0.0));
+    float kl = length(k);
+    k = kl > 1e-4 ? k / kl : normalize(cross(dn, float3(1.0, 0.0, 0.0)));
+    float a = 0.0, b = acos(clamp(dn.y, -1.0, 1.0)), fa = f1;
+    float4 qb = ShrubQFromRotVec(k * b);
+    float3 eb = ShrubGroundLiftEnd(qb, q1, pivot, rel);
+    float fb = eb.y - (ShrubGroundAt(g, eb.xz) + lift);
+    if (fb <= 0.0) return ShrubQMul(qb, q1);   // even straight up it is not above the floor: the most it can do
+    for (int it = 0; it < 10; it++)
+    {
+        float m = 0.5 * (a + b);
+        float3 em = ShrubGroundLiftEnd(ShrubQFromRotVec(k * m), q1, pivot, rel);
+        float fm = em.y - (ShrubGroundAt(g, em.xz) + lift);
+        if (fm >= 0.0) { b = m; fb = fm; } else { a = m; fa = fm; }
+    }
+    float th = a + (b - a) * (-fa / max(fb - fa, 1e-12));
+    return ShrubQMul(ShrubQFromRotVec(k * th), q1);
+}
+
 // ShrubSystem instances: object -> world = position + rotation x (scale x p) (instances never move: prev = now).
 float3 ShrubInstancePoint(ShrubInstance inst, float3 p)
 {

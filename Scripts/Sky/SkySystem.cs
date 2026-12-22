@@ -49,6 +49,7 @@ public class SkySystem : MonoBehaviour
 
     readonly List<ISkyModule> _modules = new List<ISkyModule>();
     readonly List<int> _ranks = new List<int>();
+    readonly List<string> _names = new List<string>();   // Type.Name makes a new string at every call
     SkyFrame _frame;
     CommandBuffer _cmd;
     bool _first = true;
@@ -67,10 +68,11 @@ public class SkySystem : MonoBehaviour
     public void Register(ISkyModule m)
     {
         if (m == null || _modules.Contains(m)) return;
-        int rank = Array.IndexOf(kOrder, m.GetType().Name), i = _modules.Count;
+        string name = m.GetType().Name;
+        int rank = Array.IndexOf(kOrder, name), i = _modules.Count;
         if (rank < 0) rank = kOrder.Length;
         while (i > 0 && _ranks[i - 1] > rank) i--;
-        _modules.Insert(i, m); _ranks.Insert(i, rank);
+        _modules.Insert(i, m); _ranks.Insert(i, rank); _names.Insert(i, name);
     }
 
     public T Get<T>() where T : class, ISkyModule
@@ -79,12 +81,67 @@ public class SkySystem : MonoBehaviour
         return null;
     }
 
-    // The parts written in parallel are added here at integration.
+    public bool Has(string part)
+    {
+        foreach (string n in _names) if (n == part) return true;
+        return false;
+    }
+
+    // Every part of kOrder whose class exists, found by its name: a part can be added or taken out without a change here.
     void BuildModules()
     {
         var a = settings.atmosphere;
-        if (a.compute != null && SystemInfo.supportsComputeShaders) Register(new SkyAtmosphere(a.compute));
+        if (a.compute == null || !SystemInfo.supportsComputeShaders) return;
+        Register(new SkyAtmosphere(a.compute));
+        foreach (string name in kOrder)
+        {
+            if (name == "SkyWeather" && !Has("SkyClouds")) continue;   // no rain out of a clear sky
+            Type t = name == "SkyAtmosphere" ? null : typeof(SkySystem).Assembly.GetType(name);
+            if (t == null || !typeof(ISkyModule).IsAssignableFrom(t)) continue;
+            try { Register(Make(t)); }
+            catch (Exception e) { Debug.LogException(e.InnerException ?? e, this); }   // the sky goes on without it
+        }
     }
+
+    // By its `public static ISkyModule Create(SkySettings)` when it has one, else by its longest constructor that can be filled: settings, this system, the parts
+    // before it, and shaders from SkySettings.shaders. A shader is chosen by the parameter's name: SkyClouds(ComputeShader map) gets SkyCloudMap or SkyCloudsMap;
+    // the only shader of its kind that is called as the class is, is taken whatever the parameter's name.
+    ISkyModule Make(Type t)
+    {
+        var create = t.GetMethod("Create", new[] { typeof(SkySettings) });
+        if (create != null && create.IsStatic) return (ISkyModule)create.Invoke(null, new object[] { settings });
+        var all = t.GetConstructors();
+        Array.Sort(all, (x, y) => y.GetParameters().Length - x.GetParameters().Length);
+        string missing = "it has no public constructor";
+        foreach (var c in all)
+        {
+            var ps = c.GetParameters(); var args = new object[ps.Length]; int i = 0;
+            for (; i < ps.Length; i++)
+            {
+                if ((args[i] = Find(ps[i].ParameterType, ps[i].Name, t.Name)) != null) continue;
+                if (!ps[i].HasDefaultValue) break;
+                args[i] = ps[i].DefaultValue;
+            }
+            if (i == ps.Length) return (ISkyModule)c.Invoke(args);
+            missing = $"nothing found for '{ps[i].ParameterType.Name} {ps[i].Name}'";
+        }
+        Debug.LogWarning($"The sky runs without {t.Name}: {missing}.", this);
+        return null;
+    }
+
+    object Find(Type type, string name, string part)
+    {
+        if (type == typeof(SkySettings)) return settings;
+        if (type == typeof(SkySystem)) return this;
+        if (typeof(ISkyModule).IsAssignableFrom(type)) { foreach (var m in _modules) if (type.IsInstanceOfType(m)) return m; return null; }
+        if (type != typeof(ComputeShader) && type != typeof(Shader) || settings.shaders == null) return null;
+        string one = part.EndsWith("s") ? part.Substring(0, part.Length - 1) : part;   // SkyClouds: SkyCloudMap
+        foreach (string want in new[] { part + name, one + name, "Sky" + name, part })
+            foreach (var o in settings.shaders)
+                if (o != null && o.GetType() == type && string.Equals(FileName(o.name), want, StringComparison.OrdinalIgnoreCase)) return o;
+        return null;
+    }
+    static string FileName(string s) => s.Substring(s.LastIndexOf('/') + 1).Replace(" ", "");   // a Shader's name is its path in the menu
 
     // For the one renderer feature, per camera.
     public void RecordAll(RenderGraph graph, ContextContainer frameData)
@@ -109,7 +166,7 @@ public class SkySystem : MonoBehaviour
         Active = null;
         Stop();
         for (int i = _modules.Count - 1; i >= 0; i--) _modules[i].Dispose();
-        _modules.Clear(); _ranks.Clear();
+        _modules.Clear(); _ranks.Clear(); _names.Clear();
         _cmd?.Release(); _cmd = null;
         CoreUtils.Destroy(_skybox); _skybox = null;
         _air = _nextAir = null; _shValid = false;
@@ -180,6 +237,7 @@ public class SkySystem : MonoBehaviour
         if (overrideDay) m = SkyCelestial.At(day, local, f.latitude, a.longitude, a.utcOffset);
         else m.utcHour = local - a.utcOffset;
         f.hour = (float)local;
+        f.days = overrideDay ? Math.Floor(day) + local / 24.0 : SkyCelestial.WorldDays(f.clock, daySeconds, local, overrideHour);
         f.dayOfYear = (float)SkyCelestial.DayOfYear(m);
         f.toSun = SkyCelestial.ToSun(m); f.toMoon = SkyCelestial.ToMoon(m);
         f.moonLit = SkyCelestial.MoonLit(f.toSun, f.toMoon);
@@ -187,7 +245,7 @@ public class SkySystem : MonoBehaviour
             || Vector3.Dot(f.toSun, last.toSun) < 0.998f;   // 3.6 degrees
 
         float meter = SkyCelestial.Meter(f.toSun.y, a.gain);
-        _eye = f.jumped ? meter : SkyCelestial.Adapt(_eye, meter, f.dt, a.adaptSpeed);
+        _eye = f.jumped ? meter : Mathf.Clamp(SkyCelestial.Adapt(_eye, meter, f.dt, a.adaptSpeed), 0.7f * meter, 1.4f * meter);   // a very fast clock does not leave it behind
         f.exposure = _eye * SkyAirTable.NoonScale(a);
         _lastExposure = f.jumped ? f.exposure : last.exposure;
         _frame = f;
@@ -235,7 +293,7 @@ public class SkySystem : MonoBehaviour
         if (a.driveLight && _light != null)
         {
             bool sun = SkyCelestial.PickLight(SunIrradiance, MoonIrradiance, f.toSun.y - dip, out Vector3 l);
-            l *= f.exposure;
+            l *= f.exposure * (sun ? a.dayOnScene : a.nightOnScene);
             float peak = Mathf.Max(l.x, Mathf.Max(l.y, l.z));
             _light.useColorTemperature = false;
             _light.color = peak > 0f ? new Color(l.x / peak, l.y / peak, l.z / peak).gamma : Color.black;
@@ -253,7 +311,8 @@ public class SkySystem : MonoBehaviour
             Array.Clear(_sh, 0, 9);
             foreach (var ring in _rings) for (int i = 0; i < 9; i++) _sh[i] += ring[i];
             var probe = new SphericalHarmonicsL2();
-            SkyAirTable.Write(_sh, f.exposure * a.ambientStrength, ref probe);
+            float share = Mathf.Lerp(a.nightOnScene, a.dayOnScene, SkyCelestial.Smooth(-0.06f, 0.05f, f.toSun.y));
+            SkyAirTable.Write(_sh, f.exposure * a.ambientStrength * share, ref probe);
             RenderSettings.ambientMode = AmbientMode.Custom;
             RenderSettings.ambientProbe = probe;
         }
@@ -292,6 +351,7 @@ public class SkySystem : MonoBehaviour
         var now = new Vector3(_frame.toSun.y, _frame.toMoon.y, Mathf.Log(Mathf.Max(1e-6f, _frame.exposure)));
         if (Mathf.Abs(now.x - _probeOf.x) < 0.01f && Mathf.Abs(now.y - _probeOf.y) < 0.05f && Mathf.Abs(now.z - _probeOf.z) < 0.08f) return;
         _probe.transform.position = _frame.camera;
+        if (!QualitySettings.realtimeReflectionProbes) { QualitySettings.realtimeReflectionProbes = true; _probesOn = true; }   // off in the project: a probe would never finish
         _probeJob = _probe.RenderProbe();
         _probeOf = now;
     }
@@ -302,6 +362,7 @@ public class SkySystem : MonoBehaviour
     Color _lightColor; float _lightIntensity; bool _lightKelvin; Quaternion _lightAt;
     UnityEngine.SceneManagement.Scene _scene;
     Material _hadSkybox; AmbientMode _hadAmbient; SphericalHarmonicsL2 _hadProbe; Color _hadFog; DefaultReflectionMode _hadReflection; Texture _hadCube;
+    bool _probesOn;   // switched on by us
 
     void Save()
     {
@@ -329,6 +390,7 @@ public class SkySystem : MonoBehaviour
             RenderSettings.skybox = _hadSkybox; RenderSettings.ambientMode = _hadAmbient; RenderSettings.ambientProbe = _hadProbe; RenderSettings.fogColor = _hadFog;
             RenderSettings.defaultReflectionMode = _hadReflection; RenderSettings.customReflectionTexture = _hadCube;
         }
+        if (_probesOn) { QualitySettings.realtimeReflectionProbes = false; _probesOn = false; }
         if (_probe != null) CoreUtils.Destroy(_probe.gameObject);
         _probe = null; _probeJob = -1;
     }
@@ -337,8 +399,10 @@ public class SkySystem : MonoBehaviour
     // A new sky asset finds its shaders by itself.
     void OnValidate()
     {
-        if (settings == null || settings.atmosphere.compute != null && settings.atmosphere.background != null) return;
-        var a = settings.atmosphere; const string dir = "Assets/TerrainGen/Shaders/Sky/";
+        if (settings == null) return;
+        settings.FindShaders();
+        var a = settings.atmosphere;
+        if (a.compute != null && a.background != null) return; const string dir = SkySettings.ShaderFolder;
         if (a.compute == null) a.compute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(dir + "SkyAtmosphere.compute");
         if (a.background == null) a.background = UnityEditor.AssetDatabase.LoadAssetAtPath<Shader>(dir + "SkyBackground.shader");
         UnityEditor.EditorUtility.SetDirty(settings);

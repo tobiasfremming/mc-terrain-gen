@@ -18,7 +18,7 @@ using UnityEngine.Rendering;
 //   I the tall-grass stands (large patches of wheat/rye/barley-like stems and a few wild oats; meadow pass Task 2) on/off,
 //   P the meadow weeds (plantain and dandelion leaf rosettes, small ferns, sorrel; meadow pass Task 4) on/off,
 //   J the six procedural hazel shrubs (procedural shrub plan Task 4; fixed seeds, in the meadow near the start view) and
-//   the three brambles (bramble plan 2026-12-22: arching canes rooted at their tips, seated on the ground's plane) on/off,
+//   the three brambles (bramble plan 2026-12-22: arching canes whose tips end just above the ground, seated on its plane) on/off,
 //   K the shrub debug view: off -> colour by branch level (leaves green) -> wind response as heat -> off,
 //   1-6 A/B part toggles (shrub GPU system plan, Task 2): 1 bark, 2 leaves, 3 leaf shadows, 4 bark shadows, 5 wind step,
 //   6 extra cameras (off: shrubs and grass draw for the Game camera only, no Scene view / reflection),
@@ -120,7 +120,7 @@ public class GrassLab : MonoBehaviour
     {
         new Vector3(-12f, 11f, 0f), new Vector3(38f, 15f, 0f), new Vector3(-34f, 19f, 0f),
     };
-    [Tooltip("A bramble is seated on the least-squares plane of the ground within this radius (its canes root up to ~1.5 m out): origin on the plane, up = the plane normal, so the buried cane tips meet a sloping ground as they meet flat ground.")]
+    [Tooltip("A bramble is seated on the least-squares plane of the ground within this radius (its canes root up to ~1.5 m out): origin on the plane, up = the plane normal. With tipClearance the bramble is then built for the real ground under it (cane tips end tipClearance above GroundHeight) and the wind keeps its segment ends above a grid of it.")]
     public float brambleGroundRadius = 1.3f;
 
     // Shrub GPU system plan, Task 7: the same six shrubs drawn three ways, all built at Start so F3 switches without a
@@ -563,37 +563,57 @@ public class GrassLab : MonoBehaviour
 
     // The brambles (bramble plan 2026-12-22): the same two paths as the hazels, a ShrubRenderer per spot (in _shrubs, so
     // every key reaches them) and a second ShrubSystem. Each is seated on the ground plane under its footprint
-    // (ShrubGround), so the cane tips, built to end tipBuryDepth below the object's y = 0, stay in the soil on a slope.
+    // (ShrubGround). Ground-aware tips (tipClearance > 0, Task 2): every bramble is built for the lab ground under it
+    // (ShrubGround.ObjectGround: its cane tips end tipClearance above GroundHeight), so the system gets one variant per
+    // spot (seeds still variantSeeds[i % n]) and each instance its own ground grid for the wind's tip clamp; the
+    // renderers look the ground up themselves (ShrubRenderer.groundHeight). Without tipClearance: buried tips, shared
+    // variants per seed (the earlier behaviour).
     void SpawnBrambles(bool renderers, bool system, Vector3 o, Vector3 fwd)
     {
         if (brambleSpecies == null || brambleSpots == null || brambleSpots.Length == 0) return;
         var seeds = brambleSpecies.variantSeeds != null && brambleSpecies.variantSeeds.Length > 0 ? brambleSpecies.variantSeeds : new[] { 5u };
-        int[] variantOfSeed = null;
+        bool groundTips = brambleSpecies.build != null && brambleSpecies.build.rootCaneTips && brambleSpecies.build.tipClearance > 0f;
+        int n = brambleSpots.Length;
+        var pos = new Vector3[n];
+        var tilt = new Quaternion[n];
+        for (int i = 0; i < n; i++)
+        {
+            ShrubSpot(brambleSpots, i, o, fwd, out Vector3 spot);
+            ShrubGround.FitPlane(GroundHeight, spot.x, spot.z, brambleGroundRadius, 8, out float y0, out Vector3 nrm);
+            pos[i] = new Vector3(spot.x, y0, spot.z);
+            tilt[i] = ShrubGround.TiltTo(nrm);
+        }
+        int[] variantOf = null;
         if (system)
         {
             _brambleSystem = new ShrubSystem(brambleSpecies, shrubSystemCompute, shrubBarkInstancedMaterial, shrubLeafInstancedMaterial,
                                              shrubTubeMaterial, shrubSystemSettings);
-            variantOfSeed = new int[seeds.Length];
-            for (int k = 0; k < seeds.Length; k++) variantOfSeed[k] = _brambleSystem.AddVariant(seeds[k]);
+            variantOf = new int[n];
+            if (groundTips)
+                for (int i = 0; i < n; i++)
+                    variantOf[i] = _brambleSystem.AddVariant(seeds[i % seeds.Length], ShrubGround.ObjectGround(GroundHeight, pos[i], tilt[i], 1f));
+            else
+            {
+                var variantOfSeed = new int[seeds.Length];
+                for (int k = 0; k < seeds.Length; k++) variantOfSeed[k] = _brambleSystem.AddVariant(seeds[k]);
+                for (int i = 0; i < n; i++) variantOf[i] = variantOfSeed[i % seeds.Length];
+            }
             _brambleSystem.statsCamera = _cam;
             _brambleSystem.debugView = _shrubDebug;
             if (_sys != null) _brambleSystem.occlusionCulling = _sys.occlusionEnabled;
         }
-        for (int i = 0; i < brambleSpots.Length; i++)
+        for (int i = 0; i < n; i++)
         {
-            ShrubSpot(brambleSpots, i, o, fwd, out Vector3 spot);
-            ShrubGround.FitPlane(GroundHeight, spot.x, spot.z, brambleGroundRadius, 8, out float y0, out Vector3 nrm);
-            var pos = new Vector3(spot.x, y0, spot.z);
-            Quaternion tilt = ShrubGround.TiltTo(nrm);
             if (renderers)
             {
                 var go = new GameObject("Bramble" + i);
                 go.transform.SetParent(_shrubRoot.transform, false);
-                go.transform.SetPositionAndRotation(pos, tilt);
+                go.transform.SetPositionAndRotation(pos[i], tilt[i]);
                 go.SetActive(false);   // so the fields are set before OnEnable builds
                 var sr = go.AddComponent<ShrubRenderer>();
                 sr.species = brambleSpecies;
                 sr.seed = seeds[i % seeds.Length];
+                sr.groundHeight = GroundHeight;
                 sr.windCompute = shrubCompute;
                 sr.barkMaterial = shrubBarkMaterial;
                 sr.leafMaterial = shrubLeafMaterial;
@@ -607,8 +627,8 @@ public class GrassLab : MonoBehaviour
             }
             if (system)
             {
-                int v = variantOfSeed[i % seeds.Length];
-                if (v >= 0) _brambleSystem.AddInstance(v, pos, tilt, 1f);
+                int v = variantOf[i];
+                if (v >= 0) _brambleSystem.AddInstance(v, pos[i], tilt[i], 1f, GroundHeight);
             }
         }
     }

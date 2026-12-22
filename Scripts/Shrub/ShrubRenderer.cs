@@ -31,6 +31,11 @@ public class ShrubRenderer : MonoBehaviour
     public ShrubSpecies species;
     [Tooltip("Seed of this variant (species.variantSeeds holds the lab's six).")]
     public uint seed = 23u;
+    // The world ground (height at world x, z) for a species with tipClearance > 0 (ground-aware tips, bramble plan
+    // 2026-12-22 Task 2): read once at Build with this transform, so set it (and the transform) before enabling. The
+    // cane tips are built to end tipClearance above it and the wind clamps segment ends to 0.5 x tipClearance above a
+    // 4 x 4 grid of it. Null: the object's y = 0 plane. Ignored by species without tipClearance (the hazel).
+    [System.NonSerialized] public System.Func<float, float, float> groundHeight;
 
     [Header("Rendering")]
     public ComputeShader windCompute;
@@ -153,6 +158,8 @@ public class ShrubRenderer : MonoBehaviour
     readonly Vector4[] _noMips = new Vector4[GrassHiZCpu.MaxMips];
     ShrubSpecies _builtSpecies;
     uint _builtSeed;
+    Vector4[] _ground;     // ShrubGround.Grid (object space) for the tip clamp
+    float _groundLift;     // 0.5 x tipClearance; 0 = no clamp (the hazel)
 
     static readonly int
         kSegments = Shader.PropertyToID("_Segments"), kDepthStart = Shader.PropertyToID("_DepthStart"),
@@ -183,7 +190,8 @@ public class ShrubRenderer : MonoBehaviour
         kLeafUnder = Shader.PropertyToID("_LeafUnder"), kLeafAutumn = Shader.PropertyToID("_LeafAutumn"),
         kTranslucency = Shader.PropertyToID("_Translucency"), kYellow = Shader.PropertyToID("_YellowFrac"),
         kDamage = Shader.PropertyToID("_DamageFrac"), kWidth = Shader.PropertyToID("_WidthRatio"),
-        kTeeth = Shader.PropertyToID("_Teeth");
+        kTeeth = Shader.PropertyToID("_Teeth"),
+        kGround = Shader.PropertyToID("_ShrubGround"), kGroundLift = Shader.PropertyToID("_ShrubGroundLift");
 
     // Rebuilds with another species / seed (Task 4's lab calls this, or set the fields before enabling).
     public void Rebuild(ShrubSpecies sp, uint s)
@@ -223,7 +231,18 @@ public class ShrubRenderer : MonoBehaviour
         }
         if (!leafMaterial.IsKeywordEnabled("_SHRUB_LEAF"))
             Debug.LogWarning($"ShrubRenderer {name}: leafMaterial has no _SHRUB_LEAF keyword (its leaves draw as bark)", this);
-        _data = ShrubBuild.Build(species, seed);
+        float clearance = species.build != null && species.build.rootCaneTips ? species.build.tipClearance : 0f;
+        System.Func<float, float, float> groundObj = null;
+        if (clearance > 0f)
+            groundObj = ShrubGround.ObjectGround(groundHeight, transform.position, transform.rotation, transform.lossyScale.x);
+        _data = ShrubBuild.Build(species, seed, groundObj);
+        _groundLift = clearance > 0f ? 0.5f * clearance : 0f;
+        _ground ??= new Vector4[ShrubGround.Grid.Float4s];
+        if (_groundLift > 0f && _data != null && _data.Segments != null)
+        {
+            ShrubGround.Footprint(_data, 0.5f, out Vector2 fmin, out Vector2 fmax);
+            ShrubGround.Grid.Build(groundObj, fmin, fmax).CopyTo(_ground, 0);
+        }
         _builtSpecies = species;
         _builtSeed = seed;
         if (_data == null || _data.Segments == null || _data.Segments.Length == 0) { _data = null; return; }
@@ -416,6 +435,9 @@ public class ShrubRenderer : MonoBehaviour
         cmd.SetComputeVectorArrayParam(cs, kBenders, _benders);
         cmd.SetComputeVectorArrayParam(cs, kBenderY, _benderY);
         cmd.SetComputeIntParam(cs, kBenderCount, nb);
+        // every renderer sets both (the compute asset is shared by the hazels and the brambles): 0 = no tip clamp
+        cmd.SetComputeFloatParam(cs, kGroundLift, _groundLift);
+        if (_groundLift > 0f) cmd.SetComputeVectorArrayParam(cs, kGround, _ground);
 
         cmd.SetComputeTextureParam(cs, _kStep, kWindTex, windTex);
         cmd.SetComputeBufferParam(cs, _kStep, kSegments, _segments);

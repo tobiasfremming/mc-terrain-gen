@@ -62,7 +62,8 @@ public class SkyWeatherSettings
     public bool lightScene = true;
 
     [Header("Without a WindSystem")]
-    [Range(0f, 1f)] public float cloudiness = 0.45f;
+    [Tooltip("-1: the layers of the cloud settings, as they are there. 0 clear .. 1 overcast.")]
+    [Range(-1f, 1f)] public float cloudiness = -1f;
     [Range(0f, 1f)] public float storminess;
     [Tooltip("m/s, east and north.")]
     public Vector2 wind = new Vector2(8f, 3f);

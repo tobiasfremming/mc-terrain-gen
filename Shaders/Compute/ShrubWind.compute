@@ -5,6 +5,9 @@
 //            2 every leaf volume's deformation spring (wind bend + the attach point's inertia);
 //            3 compose parents first: one pass per chain depth (ShrubData.DepthStart ranges), each segment's frame =
 //              its parent's frame where it sprouts x its own local rotation; the frames of the last step become Prev.
+//              With _ShrubGroundLift > 0 (ground-aware tips, tipClearance > 0; bramble plan 2026-12-22 Task 2, an
+//              exception to the frozen-baseline rule by ruling) each composed segment is turned up so its end stays on or
+//              above the ShrubRenderer's ground grid + lift (ShrubGroundLiftQ1); 0 for the hazel: the branch is skipped.
 // CSLeafClear / CSLeafCull   the leaves to draw this frame, as the grass culls its blades (GrassScatter CSCull):
 //            thinned per volume by distance (rank < keep fraction), then each leaf's sphere (its moved petiole base, the
 //            blade's reach) against the camera frustum and the grass's Hi-Z pyramid (GrassHiZFeature, last frame's
@@ -51,6 +54,15 @@ uint4 _LeafIndexCounts;    // x near indices per leaf, y far, z far start index
 float4 _ShrubFrustum[6];   // world planes (xyz normal pointing in, w distance): inside when dot(n, p) + w >= -r
 float4 _ShrubShadowSweep;  // xyz the direction shadows fall (world), w how far a leaf's shadow can matter (m); 0 = no casters
 float _ShrubShadowDist;    // m: leaves farther from the eye cast nothing (the shadow distance)
+float4 _ShrubGround[5];    // ShrubGround.Grid of this shrub (object space): rect, then 4 rows
+float _ShrubGroundLift;    // m above that ground no segment end goes (0.5 x tipClearance); 0 = off (the hazel)
+
+ShrubGroundGrid ShrubRendererGround()
+{
+    ShrubGroundGrid g;
+    g.rect = _ShrubGround[0]; g.r0 = _ShrubGround[1]; g.r1 = _ShrubGround[2]; g.r2 = _ShrubGround[3]; g.r3 = _ShrubGround[4];
+    return g;
+}
 
 // Hi-Z: GrassScatter.compute's GrassHiZOccluded, line for line, on the same pyramid (GrassHiZFeature.Pyramid). Bound by
 // ShrubRenderer with this shrub's own names; _ShrubHiZSize.x == 0: no pyramid, no occlusion.
@@ -252,6 +264,7 @@ void CSStep(uint3 gtid : SV_GroupThreadID)
             int vi = (int)st.extra.x;
             if (vi >= 0) volRot = _VolState[vi].rot.xyz;
             float4 q1 = ShrubQMul(q0, ShrubQFromRotVec(ShrubLocalRotation(st.rot.xyz, volRot, st.extra.y)));
+            if (_ShrubGroundLift > 0.0) q1 = ShrubGroundLiftQ1(q1, pivot, s, ShrubRendererGround(), _ShrubGroundLift);
             ShrubSegFrame f;
             f.q0 = q0; f.q1 = q1; f.pivot = float4(pivot, 0.0);
             bool fresh = reset || old.q1.w == 0.0 && dot(old.q1.xyz, old.q1.xyz) == 0.0;

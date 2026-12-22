@@ -56,9 +56,9 @@ public class SkyAuroraTests
     [Test]
     public void NightsTurnOnTheWorldClock()
     {
-        Assert.AreEqual(3.25, SkyAurora.Days(3.25 * 1200.0, 1200.0, 6f), 1e-6);
-        Assert.AreEqual(3.75, SkyAurora.Days(3.25 * 1200.0, 1200.0, 18f), 1e-6);   // the hour set by hand
-        Assert.AreEqual(4.0, SkyAurora.Days(4.0 * 1200.0, 1200.0, 0f), 1e-6);
+        Assert.AreEqual(3.25, SkyCelestial.WorldDays(3.25 * 1200.0, 1200.0, 6.0, false), 1e-6);
+        Assert.AreEqual(3.75, SkyCelestial.WorldDays(3.25 * 1200.0, 1200.0, 18.0, true), 1e-6);   // the hour set by hand
+        Assert.AreEqual(4.0, SkyCelestial.WorldDays(4.0 * 1200.0, 1200.0, 0.0, false), 1e-6);
     }
 
     [Test]

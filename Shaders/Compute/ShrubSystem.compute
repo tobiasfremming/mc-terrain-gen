@@ -10,6 +10,9 @@
 //                 _WindSlots[g] = (instance, reset, asuint(ramp), 0); the state lives at slot x _SegStride + local
 //                 segment (springs, frames) and slot x _VolStride + local volume; the wind is x ramp (a new slot starts
 //                 from rest and fades the wind in over 1 s). Instances without a slot draw the rest pose (no state).
+//                 _ShrubGroundLift > 0 (ground-aware tips, tipClearance > 0; bramble plan 2026-12-22 Task 2): each composed
+//                 segment is turned up so its end stays on or above the instance's ground grid (_InstanceGround, 5
+//                 float4 per instance, object space) + lift (ShrubGroundLiftQ1); 0 for the hazel's system.
 // CSShrubClear    the counters: 7 draws x 5 args words + 8 stats words, the 6 dispatch words, the mesh-bark args.
 // CSInstanceCull  one thread per instance: its box (ShrubSystemCpu.InstanceBounds: rest AABB x transform + the wind
 //                 reach) against the frustum, the grass's Hi-Z pyramid (box test, margin _ShrubHiZParams.y) and the
@@ -83,6 +86,7 @@ RWStructuredBuffer<ShrubSegState> _SegState;  // wind pool: slot x _SegStride + 
 RWStructuredBuffer<ShrubSegFrame> _SegFrames;
 RWStructuredBuffer<ShrubVolState> _VolState;  // slot x _VolStride + local volume
 StructuredBuffer<ShrubSegFrame> _SegFramesRO; // the cull's read-only view of the frames
+StructuredBuffer<float4> _InstanceGround;     // per instance 5 float4 (ShrubGround.Grid: rect, 4 rows); read only when _ShrubGroundLift > 0
 
 RWStructuredBuffer<uint> _ShrubCounters;      // SHRUB_COUNTER_WORDS
 RWStructuredBuffer<uint> _ShrubDispatch;      // SHRUB_DISPATCH_WORDS
@@ -115,6 +119,16 @@ float4 _ShrubShadow;       // x shadow distance (m), y 1 = leaves cast, z 1 = ba
 float4 _ShrubTubeLod;      // x pixel angle (rad per pixel of the camera), y drop px, z bin 0 px, w bin 1 px (ShrubTubeCpu)
 float _ShrubWindReach0;    // = ShrubSystemCpu.WindReach: x height + this (0.5)
 float _ShrubWindReachK;    // 0.35
+float _ShrubGroundLift;    // m above the instance's ground no segment end goes (0.5 x tipClearance); 0 = off (the hazel)
+
+ShrubGroundGrid ShrubInstanceGround(uint instance)
+{
+    uint b = instance * 5u;
+    ShrubGroundGrid g;
+    g.rect = _InstanceGround[b]; g.r0 = _InstanceGround[b + 1u]; g.r1 = _InstanceGround[b + 2u];
+    g.r2 = _InstanceGround[b + 3u]; g.r3 = _InstanceGround[b + 4u];
+    return g;
+}
 
 // ---- Hi-Z (GrassScatter.compute's GrassHiZOccludedCore, the Task 4 box form, on the same pyramid) ---------------------
 #define SHRUB_HIZ_MAX_MIPS 16   // = GrassHiZCpu.MaxMips
@@ -368,6 +382,7 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 int vol = (int)sv.x;
                 if (vol >= 0) volRot = _VolState[vb + (uint)vol].rot.xyz;
                 float4 q1 = ShrubQMul(q0, ShrubQFromRotVec(ShrubLocalRotation(st.rot.xyz, volRot, sv.y)));
+                if (_ShrubGroundLift > 0.0) q1 = ShrubGroundLiftQ1(q1, pivot, s, ShrubInstanceGround(ws.x), _ShrubGroundLift);
                 ShrubSegFrame f;
                 f.q0 = q0; f.q1 = q1; f.pivot = float4(pivot, 0.0);
                 bool fresh = reset || old.q1.w == 0.0 && dot(old.q1.xyz, old.q1.xyz) == 0.0;

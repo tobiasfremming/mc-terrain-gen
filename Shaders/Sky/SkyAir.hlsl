@@ -148,6 +148,8 @@ float3 AirBelow(float3 sky, float3 d)
     [branch] if (_SkyHaze.x > 1.0 && d.y < SkyHorizon(_AirEye.x))
     {
         float3 extra = SkyTransmission(SkyDensity(0.5 * _AirEye.x) * (AirEnd(AIR_FAR, d) * (_SkyHaze.x - 1.0)));
+        // at night that ground is black, a dark band between the land's end and the sky: there the land ends in the sky's colour
+        extra *= 1.0 - (1.0 - smoothstep(-0.19, -0.055, _SkySun.y)) * (1.0 - smoothstep(0.05, 0.3, SkyHorizon(_AirEye.x) - d.y));
         float y = SkyHorizon(_AirEye.x) + 1e-4;
         sky = lerp(SkyRadiance(float3(SkyHorizontal(d) * sqrt(1.0 - y * y), y).xzy, _AirEye.w, false), sky, extra);
     }

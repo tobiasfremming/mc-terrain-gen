@@ -110,22 +110,7 @@ public sealed class SkyAurora : ISkyModule
         return h < 0.70f ? Mathf.Lerp(0.02f, 0.30f, v) : h < 0.917f ? Mathf.Lerp(0.30f, 0.60f, v) : Mathf.Lerp(0.75f, 1f, v);
     }
 
-    // Days of the world clock, whole at local midnight. SkyFrame.dayOfYear will not do: it turns at UTC midnight and leaps in a short year.
-    // An hour set by hand wins over the clock's.
-    public static double Days(double clock, double daySeconds, float hour)
-    {
-        double days = clock / daySeconds, n = System.Math.Floor(days);
-        return System.Math.Abs((days - n) * 24.0 - hour) < 0.01 ? days : n + hour / 24.0;
-    }
-
-    static double DaySeconds(SkySettings s)   // as SkySystem has it
-    {
-        var wind = WindSystem.Active;
-        if (wind != null && wind.settings != null) return (wind.Model != null ? wind.Model.p : wind.settings.wind).DaySeconds;
-        return System.Math.Max(0.1, s.atmosphere.dayMinutes) * 60.0;
-    }
-
-    // days: see Days. Each night has its own peak, with slow swells of a few hours in it.
+    // days: SkyFrame.days. Each night has its own peak, with slow swells of a few hours in it.
     public static float Activity(double days, int seed)
     {
         int n = (int)System.Math.Floor(days);
@@ -193,7 +178,7 @@ public sealed class SkyAurora : ISkyModule
         Visible = false;
         if (s != null && s.enabled && _cs != null)
         {
-            double days = Days(f.clock, DaySeconds(f.settings), f.hour);
+            double days = f.days;
             float activity = s.overrideActivity ? s.activity : Activity(days, s.seed);
             int form = s.form == SkyAuroraSettings.Form.PerNight ? NightForm(days, s.seed) : (int)s.form;
             bool cut = f.jumped || _jumped || _now.strength <= 0f;   // nobody is looking: no need to ease

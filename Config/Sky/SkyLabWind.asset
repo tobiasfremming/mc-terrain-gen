@@ -1,0 +1,63 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6eb32861f2c3465cb9fc545e8e138ebc, type: 3}
+  m_Name: SkyLabWind
+  m_EditorClassIdentifier: TerrainGen.Runtime::WindSystemSettings
+  worldDomain: {fileID: 11400000, guid: b89cd5cb1273b174e99aab0622b895ed, type: 2}
+  mapData: {fileID: 4900000, guid: 9d3026e2f4cb97447beb5f32633f1807, type: 3}
+  detailTerrain: {fileID: 11400000, guid: 5982c97d44ab4f178783b0dbc58985fe, type: 2}
+  detailScale: 0.1
+  grassSpeed: 4
+  grassResponse: 0.5
+  position: {x: 0.671, y: 0.6167}
+  wind:
+    mapHeightKm: 314
+    elevationMetresPerUnit: 10000
+    scaleElevationWithMap: 0
+    dayMinutes: 24
+    yearDays: 48
+    metresPerSecondPerUnit: 10
+    maxWorldWind: 30
+    pressureForce: 0.4
+    coriolisStrength: 2
+    seasonStrength: 0.1
+    seed: 1
+    stormSlots: 24
+    stormRadius: 0.11
+    stormDepth: 0.2
+    stormCrossMinutes: 20
+    stormLifeRadii: 6
+    climateStormWind: 8
+    eddySize: {x: 3000, y: 380}
+    eddyStrength: {x: 0.6, y: 0.8}
+    regionCell: 250
+    localCell: 32
+    layerDepth: {x: 3500, y: 1500, z: 400}
+    minLayer: 0.3
+    layerSpeedUp: 1.8
+    totalSpeedUp: 2.5
+    shelterStrength: 1
+    shelterFloor: 0.2
+    shelterSlope: {x: 0.08, y: 0.6}
+    valleyStrength: 0.6
+    valleyKeep: 0.6
+    coastWind: 4
+    coastRange: 12000
+    slopeWind: 3.5
+    heatFadeWind: 7
+    heatingStartHour: 8.5
+    groundWind: {x: 0.75, y: 0.55, z: 0.36}
+    influenceHeights: {x: 120, y: 300, z: 800}
+    maxUpdraft: 6
+    turbulenceStrength: 1
+    tickSeconds: 1
+    maxTiles: 64

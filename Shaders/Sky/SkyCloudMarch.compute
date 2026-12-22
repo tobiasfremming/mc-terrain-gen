@@ -6,14 +6,16 @@
 #pragma kernel CSResolve
 #pragma multi_compile_local _ SKY_CLOUD_REFERENCE
 
+#include "SkyCelestial.hlsl"
 #include "SkyCloudDensity.hlsl"
+#include "SkyOptics.hlsl"
 
 float4 _ClRight, _ClUp, _ClForward;     // the view ray of (x, y) in -1..1 is x right + y up + forward (xyz, not normalised)
 float4 _ClSize;                         // xy size of the picture the rays belong to (half resolution), zw full size
 float4 _ClTrace;                        // xy pixels per traced pixel, zw which of them this frame
 float4 _ClTile;                         // xy first group's pixel (tiled dispatches), z sample jitter of the frame, w steps
 float4 _ClDepthParams;                  // 1 / (x * depth + y) = eye depth in m, z 1 = there is a depth texture, w the depth of the sky
-float4 _ClEye;                          // x altitude of this camera (km)
+float4 _ClEye;                          // x altitude of this camera (km), y radians of one full pixel
 float4 _ClLook;                         // light gain, silver rims, glow toward the sun, light from the sky (prototype: 0.82, 0.8, 0.72, 0.85)
 
 Texture2D<float> _ClDepth;
@@ -24,9 +26,17 @@ RWTexture2D<float4> _ClColorOut, _ClDataOut;
 
 static const float CL_FAR = 2000.0;
 
-// Hooks for the weather task: light sources and phase lobes other than the prototype's plain sky.
-float3 ClGlow(float3 rel, float h) { return 0.0; }                                 // lightning inside the cloud (lightningGlow)
-float3 ClOptics(float3 d, float3 light, float ice) { return 0.0; }                 // halo, sun dogs, corona (woptPhase)
+// Halo, sun dogs and corona (woptPhase), when SkyOptics.hlsl leaves them to this march; else the composite adds them. Lightning is the composite's.
+#if SKY_OPTICS_IN_CLOUDS
+static SkyOptics s_sunLobes, s_moonLobes;
+float3 ClOptics(bool day, float ice)
+{
+    if (day) return SkyOpticsPhase(s_sunLobes, ice);
+    return SkyOpticsPhase(s_moonLobes, ice);
+}
+#else
+float3 ClOptics(bool day, float ice) { return 0.0; }
+#endif
 
 float3 ClRayDir(float2 pixel)
 {
@@ -38,12 +48,13 @@ float3 ClRayDir(float2 pixel)
 void CSLimit(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= (uint2)_ClSize.xy)) return;
+    uint per = _ClSize.z > 1.5 * _ClSize.x ? 2 : 1;     // 1: the reference has a ray for every pixel
     float eye = 0.0;
     [branch] if (_ClDepthParams.z > 0.5)
     {
         [unroll] for (uint i = 0; i < 4; i++)
         {
-            float z = _ClDepth[min(id.xy * 2 + uint2(i & 1, i >> 1), (uint2)_ClSize.zw - 1)];
+            float z = _ClDepth[min(id.xy * per + uint2(i & 1, i >> 1), (uint2)_ClSize.zw - 1)];
             eye = max(eye, z == _ClDepthParams.w ? 1e9 : 1.0 / (_ClDepthParams.x * z + _ClDepthParams.y));
         }
     }
@@ -117,9 +128,7 @@ float2 ClShadow(float3 p, float h, float3 L, float mu, int dominant)
         [branch] if (ds > 1e-5) tau.x += ClField(q.xz + _SkyCloudOrigin.xy, SkyAltitude(q), (1.0 - smoothstep(0.15, 0.9, ds / l.feature)) * 0.68, l).x * ds;
         prev = end;
     }
-    float3 q = p + L * prev;
-    float2 far = ClSunDepth(q.xz + _SkyCloudOrigin.xy, SkyAltitude(q), dominant);
-    tau += float2(width - prev > 1e-4 ? far.x : 0.0, far.y);
+    tau += ClSunDepth(rel, h, dominant).xy;
 #endif
     return tau;
 }
@@ -158,12 +167,12 @@ float3 ClLight(float3 p, float h, float3 d, float4 phase, float icePhase, float3
         float glowMask = _ClLook.z * phase.w * interior;
         float glow = 0.27 * phase.y * glowMask * (1.0 - exp(-0.76 * tau.x)) * exp(-lerp(0.32, 0.095, glowMask) * tau.x);
         float multiple = 0.85 * (m1 + m2 + glow) * lerp(1.0, lerp(0.43, 1.0, interior), 0.60);
-        light += SKY_SUN_POWER * direct * remoteT * (single + multiple + T * ClOptics(d, s, profile.z));
+        light += SKY_SUN_POWER * direct * remoteT * (single + multiple + T * ClOptics(true, profile.z));
     }
     else if (moonVisible > 0.001)
     {
         float T = exp(-tau.x), remoteT = exp(-tau.y);
-        light += moonVisible * SkyLightT(h, my) * remoteT * (float3(0.0036, 0.0042, 0.0052) * (0.10 * T + 0.06 * exp(-0.25 * tau.x)) + 0.0036 * T * ClOptics(d, moon, profile.z));
+        light += moonVisible * SkyLightT(h, my) * remoteT * (float3(0.0036, 0.0042, 0.0052) * (0.10 * T + 0.06 * exp(-0.25 * tau.x)) + 0.0036 * T * ClOptics(false, profile.z));
         light += moonVisible * float3(0.00013, 0.00020, 0.00033) * skyAccess;
     }
     return _ClLook.x * light;
@@ -223,15 +232,24 @@ ClResult ClMarch(float3 d, float jitter, float limit)
     float4 phase = float4(0.86 * lerp(SkyHG(mu, 0.68), SkyHG(mu, 0.84), 0.22 * _ClLook.y) + back, SkyHG(mu, 0.44), SkyHG(mu, 0.16), smoothstep(0.43, 0.98, mu));
     float3 skyFill = _ClFill[uint2(0, 0)].rgb, groundFill = _ClFill[uint2(1, 0)].rgb;
 
+#if SKY_OPTICS_IN_CLOUDS
+    float aa = SkyOpticsAA(degrees(_ClEye.y));
+    s_sunLobes = SkyOpticsCloud(d, s, aa); s_moonLobes = SkyOpticsMoon(d, aa);
+#endif
+
     // Air in front. Under the horizon the view table has nothing: the path is then read upward, and its glow is the horizon's.
     bool down = d.y < SkyHorizon(alt);
     float3 cameraT = SkyLightT(alt, down ? -d.y : d.y);
     float3 rim = normalize(float3(d.x, max(d.y, SkyHorizon(alt) + 1e-4), d.z));
-    float3 glow = ClSky(rim, s) / max(0.0001, 1.0 - (down ? SkyLightT(alt, rim.y) : cameraT));
+    float3 glow = SkyAir(rim) / max(0.0001, 1.0 - (down ? SkyLightT(alt, rim.y) : cameraT));
 
+    float3 light = 0.0;
+    float owed = 0.0;
+    int litLayer = -1;
     int budget = (int)_ClTile.w, used = 0;
     float distSum = 0.0, cutoff = mu > 0.9998 ? 1e-7 : 0.008;
     float share = min(1.0, max(0.0, budget - occupied * MIN_STEPS) / max(1e-5, demand - occupied * MIN_STEPS));
+    float shareOf100 = min(1.0, (100.0 - occupied * MIN_STEPS) / max(1e-5, demand - occupied * MIN_STEPS));
     [loop] for (a = 0; a < 5; a++)
     {
         [branch] if (masks[a] != 0 && c.T >= cutoff)
@@ -241,22 +259,30 @@ ClResult ClMarch(float3 d, float jitter, float limit)
             float target = MIN_STEPS + share * (requests[a] - MIN_STEPS);
             int segments = max(8, (int)floor(target + 1e-4));
             float spacing = (end - start) / max(MIN_STEPS, target), t = start;
-            ClMix previous = ClMixAt(d, t, spacing, mask);
+            // the shape's detail follows the prototype's 100 steps, whatever the number here
+            float fine = (end - start) / max(MIN_STEPS, MIN_STEPS + shareOf100 * (requests[a] - MIN_STEPS));
+            ClMix previous = ClMixAt(d, t, fine, mask);
             [loop] for (i = 0; i < segments && c.T >= cutoff; i++)
             {
-                float j = frac(jitter + used * 0.61803398875) - 0.5;
-                float next = i == segments - 1 ? end : min(end, start + spacing * (i + 1.0 + 0.86 * j));
+#ifdef SKY_CLOUD_REFERENCE
+                float j = 0.86 * (frac(jitter + used * 0.61803398875) - 0.5);
+#else        // all steps slide together: over the frames every depth is then sampled alike, and few steps leave no bands
+                float j = jitter - 0.5;
+#endif
+                float next = i == segments - 1 ? end : min(end, start + spacing * (i + 1.0 + j));
                 float ds = max(1e-6, next - t), mid = 0.5 * (t + next);
-                ClMix after = ClMixAt(d, next, spacing, mask), v = ClLerp(previous, after, 0.5);
+                ClMix after = ClMixAt(d, next, fine, mask), v = ClLerp(previous, after, 0.5);
                 float moment = (previous.rho + 2.0 * after.rho) / 6.0;
+#ifdef SKY_CLOUD_REFERENCE      // the prototype's extra probe; with jitter averaged over the frames, more steps do more for the same time
                 float refine = max(smoothstep(0.25, 0.66, ds / scales[a]), smoothstep(0.045, 0.32, abs(after.rho - previous.rho) * ds));
                 if (i == 0 || i == segments - 1) refine = max(0.55, refine);
                 [branch] if (refine > 0.01)
                 {
-                    ClMix center = ClMixAt(d, mid, spacing, mask);
+                    ClMix center = ClMixAt(d, mid, fine, mask);
                     moment = lerp(moment, (previous.rho + 6.0 * center.rho + 5.0 * after.rho) / 24.0, refine);
                     v = ClLerp(v, ClLerp(v, center, 0.5), refine);
                 }
+#endif
                 previous = after;
                 [branch] if (v.rho > 0.0001)
                 {
@@ -266,8 +292,15 @@ ClResult ClMarch(float3 d, float jitter, float limit)
                     if (v.weights.z > max(v.weights.x, v.weights.y)) dominant = 2;
                     float3 p = float3(0.0, alt, 0.0) + d * mid;
                     float h = SkyAltitude(p), tr = exp(-v.rho * ds), w = c.T * (1.0 - tr);
-                    float detail = (1.0 - smoothstep(8.0, 33.0, mid)) * (1.0 - smoothstep(0.14, 0.80, spacing / _SkyCloudL[dominant * 4 + 1].y));
-                    float3 light = ClLight(p, h, d, phase, phaseIce, profile, dominant, detail, skyFill, groundFill) + ClGlow(p, h);
+                    float detail = (1.0 - smoothstep(8.0, 33.0, mid)) * (1.0 - smoothstep(0.14, 0.80, fine / _SkyCloudL[dominant * 4 + 1].y));
+#ifndef SKY_CLOUD_REFERENCE     // a sample that hardly counts takes the light of the one before
+                    owed += w;
+                    [branch] if (dominant != litLayer || owed > 0.02)
+#endif
+                    {
+                        light = ClLight(p, h, d, phase, phaseIce, profile, dominant, detail, skyFill, groundFill);
+                        owed = 0.0; litLayer = dominant;
+                    }
                     float3 viewT = ClAirT(d, mid, h, down, cameraT);
                     c.radiance += w * (light * viewT + glow * (1.0 - viewT));
                     distSum += w * mid;
@@ -289,18 +322,92 @@ void CSMarch(uint3 id : SV_DispatchThreadID)
     if (any(pixel >= (uint2)size)) return;
     float limit = 0.0;      // the farthest thing nearby: the upsampling may then use every texel it touches
     [unroll] for (int i = 0; i < 9; i++) limit = max(limit, _ClLimit[clamp((int2)pixel + int2(i % 3, i / 3) - 1, 0, (int2)size - 1)]);
-    ClResult c = ClMarch(ClRayDir(pixel + 0.5), frac(SkyHash21(pixel + 0.5) + _ClTile.z), limit);
+#ifdef SKY_CLOUD_REFERENCE
+    float jitter = SkyHash21(pixel + 0.5);
+#else
+    float jitter = frac(52.9829189 * frac(dot(cell + 0.5, float2(0.06711056, 0.00583715))));     // any 3 x 3 rays share the range evenly
+#endif
+    ClResult c = ClMarch(ClRayDir(pixel + 0.5), frac(jitter + _ClTile.z), limit);
     _ClColorOut[cell] = float4(c.radiance, c.T);
     _ClDataOut[cell] = float4(c.T, c.dist, limit, 1.0);
 }
 
 // ---- the rest of the picture from the frames before ----
 Texture2D<float4> _ClColor, _ClData, _ClHistColor, _ClHistData;     // this frame's rays, last frame's picture
-float4x4 _ClPrevViewProj;       // of last frame, for positions relative to this frame's camera, km, y up; uv 0..1 after the divide
-float4 _ClMove[3];              // xy km each layer moved since
-float4 _ClBlend;                // x share of a new ray in a pixel that has history, y how far history may leave its neighbourhood, z 1 = there is history
+float4x4 _ClPrevViewProj;       // last frame's, for places relative to this frame's camera, km; y up
+float4 _ClMove[3];              // xy km each layer has moved since
+float4 _ClBlend;                // x share of a new ray where there is history, y how far (deviations) history may leave its neighbourhood, z 1 = there is history
+
+// Catmull-Rom in five filtered reads: the picture is read back every frame, and plain filtering would blur it away in a drifting cloud.
+float4 ClHistory(float2 uv)
+{
+    float2 size = _ClSize.xy, p = uv * size, c = floor(p - 0.5) + 0.5, f = p - c;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (1.5 * f - 2.5), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (0.5 * f - 0.5);
+    float2 w12 = w1 + w2, u0 = (c - 1.0) / size, u12 = (c + w2 / w12) / size, u3 = (c + 2.0) / size;
+    float4 k = float4(w0.x * w12.y, w3.x * w12.y, w12.x * w0.y, w12.x * w3.y);
+    float m = w12.x * w12.y;
+    float4 sum = _ClHistColor.SampleLevel(sky_linear_clamp_sampler, u12, 0.0) * m
+        + _ClHistColor.SampleLevel(sky_linear_clamp_sampler, float2(u0.x, u12.y), 0.0) * k.x + _ClHistColor.SampleLevel(sky_linear_clamp_sampler, float2(u3.x, u12.y), 0.0) * k.y
+        + _ClHistColor.SampleLevel(sky_linear_clamp_sampler, float2(u12.x, u0.y), 0.0) * k.z + _ClHistColor.SampleLevel(sky_linear_clamp_sampler, float2(u12.x, u3.y), 0.0) * k.w;
+    return max(0.0, sum / (m + dot(k, 1.0)));
+}
 
 [numthreads(8, 8, 1)]
 void CSResolve(uint3 id : SV_DispatchThreadID)
 {
+    if (any(id.xy >= (uint2)_ClSize.xy)) return;
+    int2 off = (int2)_ClTrace.zw, last = (int2)ceil((_ClSize.xy - _ClTrace.zw) * 0.5) - 1;
+    float2 at = ((int2)id.xy - off) * 0.5;
+    int2 cell = (int2)floor(at + 0.5);
+    bool traced = all(((int2)id.xy & 1) == off);
+
+    // what this frame's rays say about the surroundings
+    float4 mean = 0.0, square = 0.0, lo = 1e9, hi = 0.0, near = 0.0;
+    float nearWeight = 0.0, dist = 0.0, distWeight = 1e-5, limit = 0.0;
+    [unroll] for (int i = 0; i < 9; i++)
+    {
+        int2 q = clamp(cell + int2(i % 3, i / 3) - 1, 0, last);
+        float4 c = _ClColor[q], t = _ClData[q];
+        mean += c; square += c * c; lo = min(lo, c); hi = max(hi, c);
+        float2 a = saturate(1.0 - abs(q - at));
+        float w = a.x * a.y + 1e-4, seen = (1.0 - c.a) * (a.x * a.y + 0.05);
+        near += w * c; nearWeight += w;
+        dist += seen * t.y; distWeight += seen; limit = max(limit, w > 0.2 ? t.z : 0.0);
+    }
+    near /= nearWeight; mean /= 9.0;
+    float4 spread = sqrt(max(0.0, square / 9.0 - mean * mean)) * _ClBlend.y;
+    lo = min(lo, mean - spread); hi = max(hi, mean + spread);
+    dist = distWeight > 2e-5 ? dist / (distWeight - 1e-5) : 100.0;
+
+    float4 result = near;
+    [branch] if (_ClBlend.z > 0.5)
+    {
+        // the cloud seen here, where it was a frame ago
+        float3 p = ClRayDir(id.xy + 0.5) * dist;
+        float h = SkyAltitude(p + float3(0.0, _ClEye.x, 0.0)), best = 1e9;
+        float2 move = 0.0;
+        [unroll] for (int k = 0; k < CL_LAYERS; k++)
+        {
+            float4 l = _SkyCloudL[k * 4];
+            float away = l.z * l.w > 0.0 ? max(max(l.x - h, h - l.x - l.y), 0.0) : 1e8;
+            if (away < best) { best = away; move = _ClMove[k].xy; }
+        }
+        float4 clip = mul(_ClPrevViewProj, float4(p - float3(move.x, 0.0, move.y), 1.0));
+        float2 uv = clip.xy / max(1e-6, clip.w) * 0.5 + 0.5;
+        [branch] if (clip.w > 0.0 && all(uv == saturate(uv)))
+        {
+            // no cloud was seen where something stood in front of it
+            float before = _ClHistData[min((uint2)(uv * _ClSize.xy), (uint2)_ClSize.xy - 1)].z;
+            [branch] if (before > min(dist, 0.5 * limit))
+            {
+                float4 old = clamp(ClHistory(uv), lo, hi);
+                // while the picture moves the pattern of the samples would move with it: a little of the new surroundings smooths it out
+                float moved = saturate(2.0 * length(uv * _ClSize.xy - id.xy - 0.5));
+                result = traced ? lerp(old, _ClColor[clamp(cell, 0, last)], _ClBlend.x) : lerp(old, near, 0.07 * moved);
+            }
+        }
+    }
+    if (traced && _ClBlend.z < 0.5) result = _ClColor[clamp(cell, 0, last)];
+    _ClColorOut[id.xy] = result;
+    _ClDataOut[id.xy] = float4(result.a, dist, limit, 1.0);
 }

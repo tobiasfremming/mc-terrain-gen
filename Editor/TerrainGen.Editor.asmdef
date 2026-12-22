@@ -2,7 +2,9 @@
     "name": "TerrainGen.Editor",
     "references": [
         "TerrainGen.Runtime",
-        "TerrainGen.LSystem"
+        "TerrainGen.LSystem",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.Universal.Runtime"
     ],
     "includePlatforms": [
         "Editor"

@@ -17,7 +17,7 @@ public static class WindProg {
       bool sub = d.BarkLodGeometry.All(G => G.Uv1.All(u => ids0.Contains((int)Math.Round(u.x))));
       bool stems = d.BarkLodGeometry.All(G => { var ids = new HashSet<int>(G.Uv1.Select(u => (int)Math.Round(u.x))); return d.Segments.Select((x,i)=> (x,i)).Where(p=>p.x.level==0).All(p=>ids.Contains(p.i)); });
       Console.WriteLine($"seed {seed}: tris {t0} / {t1} ({t1*1f/t0:F2}) / {t2} ({t2*1f/t0:F2})  verts {v0}/{v1}/{v2} ids {idsOk} subset {sub} stems {stems}  segs {d.Segments.Length} leaves {d.Leaves.Length}");
-      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); TipLift(d); }
+      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); if (s.tipClearance > 0f) Console.WriteLine("   TIPLIFT: tips end tipClearance above the ground (not buried): see TIPREST / TIPGROUND"); else TipLift(d); if (s.rootCaneTips && s.tipClearance > 0f) GroundTips(skel, s, seed); WindEq(d); }
     }
     return 0;
   }
@@ -43,6 +43,109 @@ public static class WindProg {
           worstEntry = Math.Max(worstEntry, (moved - rest).magnitude); worstEntryUp = Math.Max(worstEntryUp, moved.y - rest.y); } }
       Console.WriteLine($"   TIPLIFT {U,2:F0} m/s: rooted {d.GroundedTips.Length} highest tip end y {worstTipY * 100f:F1} cm (must be < 0) | ground entry moved {worstEntry * 100f:F1} cm (up {worstEntryUp * 100f:F1} cm)");
     }
+  }
+  // Ground-aware tips (tipClearance > 0; bramble plan 2026-12-22 Task 2). One seed (the first variant seed).
+  // CURVED test ground (world): a 0.18 slope + bumps of 10 cm amplitude, curvature ~0.12 /m^2 (3-4x the lab's hills);
+  // the instance is seated as GrassLab does (FitPlane r 1.3 + TiltTo), built for that ground (ObjectGround -> groundAt)
+  // and clamped in the wind against its 4 x 4 grid at lift = 0.5 x tipClearance. Prints the rest gaps (TIPREST: each
+  // rooted tip's centreline end above the TRUE ground, world vertical, must be within [0, 2 c]), the grid's error, and per
+  // wind (TIPGROUND 9 / 20 / 30 m/s, 6 s at 60 Hz) the lowest segment end above the true ground over all steps (must be
+  // >= 0) with and without the clamp, ends below the ground, the largest per-step jump of a tip (pops) and whether the
+  // rest pose clamps anything. LABGROUND: the same plane / grid errors on a managed stand-in of GrassLab.GroundHeight
+  // (Perlin 2D at the lab's 45 m / 2.5 m; Unity's Mathf.PerlinNoise is native, so the numbers are an estimate).
+  static float TestGround(float x, float z) => 0.35f + 0.18f * x - 0.07f * z + 0.10f * Mathf.Sin(1.1f * x + 0.3f) * Mathf.Cos(0.8f * z - 0.5f);
+  static void GroundTips(LSkeleton skel, ShrubBuildSettings s, uint seed) {
+    float c = s.tipClearance, lift = 0.5f * c;
+    Func<float, float, float> world = TestGround;
+    var cx = 0.4f; var cz = -0.3f;
+    ShrubGround.FitPlane(world, cx, cz, 1.3f, 8, out float y0, out Vector3 nrm);
+    var pos = new Vector3(cx, y0, cz); Quaternion rot = ShrubGround.TiltTo(nrm);
+    var gObj = ShrubGround.ObjectGround(world, pos, rot, 1f);
+    var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, gObj);
+    ShrubGround.TipGaps(d, world, pos, rot, 1f, out float lo, out float hi);
+    var grid = ShrubGround.InstanceGrid(d, world, pos, rot, 1f);
+    ShrubGround.Footprint(d, 0.5f, out Vector2 fmin, out Vector2 fmax);
+    float gErr = 0f; for (int j = 0; j <= 30; j++) for (int i = 0; i <= 30; i++) { float x = Mathf.Lerp(fmin.x, fmax.x, i / 30f), z = Mathf.Lerp(fmin.y, fmax.y, j / 30f); gErr = Math.Max(gErr, Math.Abs(grid.At(x, z) - gObj(x, z))); }
+    Console.WriteLine($"   TIPREST seed {seed} curved ground (slope 0.18, bumps 10 cm): canes {d.CaneCount} tips {d.GroundedTips.Length} gap {lo * 100f:F2}..{hi * 100f:F2} cm (must be in [0, {2f * c * 100f:F1}]) | grid 4x4 over {fmax.x - fmin.x:F2} x {fmax.y - fmin.y:F2} m, worst error {gErr * 100f:F2} cm (lift {lift * 100f:F1} cm)");
+    // rest: the clamp must not move anything
+    { var st = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, st, p => Vector4.zero, 1f / 60f, 0f, true, null, grid, lift);
+      ShrubWindModel.Step(d, st, p => Vector4.zero, 1f / 60f, 0f, false, null, grid, lift);
+      int moved = 0; for (int i = 0; i < d.Segments.Length; i++) if (Math.Abs(ShrubWindModel.QAngle(st.frames[i].q1)) > 1e-5f) moved++;
+      Console.WriteLine($"   TIPREST rest pose with the clamp: segments turned {moved} (must be 0)"); }
+    foreach (float U in new[] { 9f, 20f, 30f }) {
+      var on = RunWind(d, world, pos, rot, grid, lift, U, 1f / 60f, 360);
+      var off = RunWind(d, world, pos, rot, null, 0f, U, 1f / 60f, 360);
+      Console.WriteLine($"   TIPGROUND {U,2:F0} m/s: clamp: lowest end {on.lowEnd * 100f:F2} cm tip {on.lowTip * 100f:F2} cm, below {on.below} ({on.clampable} segs) | no clamp: lowest end {off.lowEnd * 100f:F2} cm tip {off.lowTip * 100f:F2} cm, below {off.below}" + (U >= 30f ? " (clamp: lowest must be >= 0, below 0)" : ""));
+    }
+    // continuity: the largest per-step tip move must scale with dt (a pop would not shrink at a finer step)
+    { var a60 = RunWind(d, world, pos, rot, grid, lift, 30f, 1f / 60f, 360); var a240 = RunWind(d, world, pos, rot, grid, lift, 30f, 1f / 240f, 1440);
+      var n60 = RunWind(d, world, pos, rot, null, 0f, 30f, 1f / 60f, 360); var n240 = RunWind(d, world, pos, rot, null, 0f, 30f, 1f / 240f, 1440);
+      var a960 = RunWind(d, world, pos, rot, grid, lift, 30f, 1f / 960f, 5760);
+      Console.WriteLine($"   TIPPOP 30 m/s largest tip move per step: clamp {a60.jump * 100f:F2} cm at 60 Hz, {a240.jump * 100f:F2} cm at 240 Hz (x{a60.jump / Math.Max(1e-9f, a240.jump):F1}), {a960.jump * 100f:F3} cm at 960 Hz (x{a240.jump / Math.Max(1e-9f, a960.jump):F1}) | no clamp {n60.jump * 100f:F2} / {n240.jump * 100f:F2} cm (x{n60.jump / Math.Max(1e-9f, n240.jump):F1}); ~x4 = continuous"); }
+    // the lab: plane fit vs the 4 x 4 grid on the stand-in ground, over this bramble's footprint, at 300 spots
+    { float worstPlane = 0f, worstGrid = 0f, worstX = 0f, worstZ = 0f; var rng = new System.Random(7);
+      int spots = 0;
+      for (int k = 0; k < 2000 && spots < 300; k++) { float x = (float)(rng.NextDouble() * 160 - 80), z = (float)(rng.NextDouble() * 160 - 80);
+        float gx = LabGround(x + 1f, z) - LabGround(x - 1f, z), gz = LabGround(x, z + 1f) - LabGround(x, z - 1f);
+        if (Mathf.Sqrt(gx * gx + gz * gz) * 0.5f > 0.22f) continue; spots++;
+        ShrubGround.FitPlane(LabGround, x, z, 1.3f, 8, out float ly0, out Vector3 ln); var lp = new Vector3(x, ly0, z); var lq = ShrubGround.TiltTo(ln);
+        var lo2 = ShrubGround.ObjectGround(LabGround, lp, lq, 1f); var lg = ShrubGround.Grid.Build(lo2, fmin, fmax);
+        float spotPlane = 0f;
+        for (int j = 0; j <= 12; j++) for (int i = 0; i <= 12; i++) { float ox = Mathf.Lerp(fmin.x, fmax.x, i / 12f), oz = Mathf.Lerp(fmin.y, fmax.y, j / 12f);
+          if (ox * ox + oz * oz > 1.5f * 1.5f + 0.25f) continue;
+          float tg = lo2(ox, oz); spotPlane = Math.Max(spotPlane, Math.Abs(tg)); worstGrid = Math.Max(worstGrid, Math.Abs(lg.At(ox, oz) - tg)); }
+        if (spotPlane > worstPlane) { worstPlane = spotPlane; worstX = x; worstZ = z; } }
+      Console.WriteLine($"   LABGROUND stand-in (Perlin 45 m / 2.5 m + 0.35 x 2.7x), {spots} spots with slope <= 0.22, reach <= 1.5 m: plane-fit error {worstPlane * 100f:F2} cm, 4x4 grid error {worstGrid * 100f:F2} cm (lift {lift * 100f:F1} cm, clearance {c * 100f:F1} cm)");
+      // the bramble built and clamped on the least planar of those spots
+      ShrubGround.FitPlane(LabGround, worstX, worstZ, 1.3f, 8, out float wy0, out Vector3 wn); var wp = new Vector3(worstX, wy0, worstZ); var wq = ShrubGround.TiltTo(wn);
+      var wd = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, ShrubGround.ObjectGround(LabGround, wp, wq, 1f));
+      ShrubGround.TipGaps(wd, LabGround, wp, wq, 1f, out float wlo, out float whi); var wg = ShrubGround.InstanceGrid(wd, LabGround, wp, wq, 1f);
+      var r30 = RunWind(wd, LabGround, wp, wq, wg, lift, 30f, 1f / 60f, 360); var r20 = RunWind(wd, LabGround, wp, wq, wg, lift, 20f, 1f / 60f, 360);
+      Console.WriteLine($"   LABGROUND least planar spot ({worstX:F1}, {worstZ:F1}): rest tip gap {wlo * 100f:F2}..{whi * 100f:F2} cm | clamp lowest end 20 m/s {r20.lowEnd * 100f:F2} cm, 30 m/s {r30.lowEnd * 100f:F2} cm, below {r20.below + r30.below}"); }
+  }
+  // wind (world: U along x, gusting, with a downdraft at U >= 10) for steps x dt; with grid null = no clamp. Lowest gap of
+  // every clampable segment end (rest end on or above the floor) and of the tips above the TRUE world ground, ends below
+  // it, the largest per-step move of a tip.
+  struct WindRun { public float lowEnd, lowTip, jump; public int below, clampable; }
+  static WindRun RunWind(ShrubData d, Func<float, float, float> world, Vector3 pos, Quaternion rot, ShrubGround.Grid grid, float lift, float U, float dt, int steps) {
+    var g = grid ?? ShrubGround.InstanceGrid(d, world, pos, rot, 1f);   // for the clampable test only
+    float fl = grid != null ? lift : 0.5f * Species.TipClearance;
+    var inv = new Quaternion(-rot.x, -rot.y, -rot.z, rot.w);
+    var r = new WindRun { lowEnd = 1e9f, lowTip = 1e9f };
+    var ok = new bool[d.Segments.Length];
+    for (int i = 0; i < d.Segments.Length; i++) { var e = d.Segments[i].End; ok[i] = e.y >= g.At(e.x, e.z) + fl; if (ok[i]) r.clampable++; }
+    var st = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true, null, grid, lift);
+    var last = new Vector3[d.GroundedTips.Length];
+    for (int k = 0; k < steps; k++) { float t = k * dt;
+      ShrubWindModel.Step(d, st, p => { var w = U < 10f ? new Vector3(U, 0, 0) : new Vector3(U * (0.7f + 0.3f * Mathf.Sin(t * 3f + p.x)), -0.15f * U, 0.3f * U * Mathf.Cos(t * 2.3f));
+          var o = ShrubGround.Rotate(inv, w); return new Vector4(o.x, o.y, o.z, U < 10f ? 0.3f : 1f); }, dt, t, false, null, grid, lift);
+      for (int i = 0; i < d.Segments.Length; i++) { if (!ok[i]) continue; var sg = d.Segments[i];
+        Vector3 ew = pos + ShrubGround.Rotate(rot, ShrubWindModel.MovePoint(st.frames[i], sg, 1f, sg.End)); float gap = ew.y - world(ew.x, ew.z);
+        r.lowEnd = Math.Min(r.lowEnd, gap); if (gap < 0f) r.below++; }
+      for (int q = 0; q < d.GroundedTips.Length; q++) { int gi = d.GroundedTips[q]; var sg = d.Segments[gi];
+        Vector3 ew = pos + ShrubGround.Rotate(rot, ShrubWindModel.MovePoint(st.frames[gi], sg, 1f, sg.End)); r.lowTip = Math.Min(r.lowTip, ew.y - world(ew.x, ew.z));
+        if (k > 0) r.jump = Math.Max(r.jump, (ew - last[q]).magnitude); last[q] = ew; } }
+    return r;
+  }
+  // GrassLab.GroundHeight with a managed Perlin (improved noise, 2D) in place of Mathf.PerlinNoise.
+  static readonly int[] Perm = BuildPerm();
+  static int[] BuildPerm() { var p = new int[512]; var r = new System.Random(1); var a = Enumerable.Range(0, 256).ToArray(); for (int i = 255; i > 0; i--) { int j = r.Next(i + 1); (a[i], a[j]) = (a[j], a[i]); } for (int i = 0; i < 512; i++) p[i] = a[i & 255]; return p; }
+  static float Fade(float t) => t * t * t * (t * (t * 6 - 15) + 10);
+  static float Grad(int h, float x, float y) { switch (h & 7) { case 0: return x + y; case 1: return -x + y; case 2: return x - y; case 3: return -x - y; case 4: return x; case 5: return -x; case 6: return y; default: return -y; } }
+  static float Perlin01(float x, float y) { int xi = (int)Math.Floor(x), yi = (int)Math.Floor(y); float xf = x - xi, yf = y - yi; xi &= 255; yi &= 255;
+    float u = Fade(xf), v = Fade(yf); int aa = Perm[Perm[xi] + yi], ab = Perm[Perm[xi] + yi + 1], ba = Perm[Perm[xi + 1] + yi], bb = Perm[Perm[xi + 1] + yi + 1];
+    float n = Mathf.Lerp(Mathf.Lerp(Grad(aa, xf, yf), Grad(ba, xf - 1, yf), u), Mathf.Lerp(Grad(ab, xf, yf - 1), Grad(bb, xf - 1, yf - 1), u), v);
+    return 0.5f + 0.5f * n; }
+  static float LabGround(float x, float z) { float s = 1f / 45f; float h = Perlin01(x * s + 11.3f, z * s + 7.1f) * 2f - 1f; h += (Perlin01(x * s * 2.7f + 3.3f, z * s * 2.7f + 1.9f) * 2f - 1f) * 0.35f; return h * 2.5f; }
+  // Flag off = the wind model unchanged: a step with a ground grid but lift 0 must equal the plain step bit for bit.
+  static void WindEq(ShrubData d) {
+    var a = ShrubWindModel.CreateState(d); var b = ShrubWindModel.CreateState(d); var g = ShrubGround.Grid.Build((x, z) => 0.3f * x + 5f, new Vector2(-2, -2), new Vector2(2, 2));
+    float dt = 1f / 60f; ShrubWindModel.Step(d, a, p => Vector4.zero, dt, 0f, true); ShrubWindModel.Step(d, b, p => Vector4.zero, dt, 0f, true, null, g, 0f);
+    bool same = true;
+    for (int k = 0; k < 120; k++) { float t = k * dt; Func<Vector3, Vector4> w = p => new Vector4(20f * (0.7f + 0.3f * Mathf.Sin(t * 3f + p.x)), 0, 6f * Mathf.Cos(t * 2.3f), 1f);
+      ShrubWindModel.Step(d, a, w, dt, t, false); ShrubWindModel.Step(d, b, w, dt, t, false, null, g, 0f);
+      for (int i = 0; i < d.Segments.Length; i++) if (!a.frames[i].q1.Equals(b.frames[i].q1) || !a.frames[i].pivot.Equals(b.frames[i].pivot) || !a.frames[i].q0Prev.Equals(b.frames[i].q0Prev) || !a.rot[i].Equals(b.rot[i])) same = false; }
+    Console.WriteLine($"   WINDEQ lift 0 (flag off) == no ground: {same}");
   }
   static Vector3 Rotv(Vector4 q) { float a = ShrubWindModel.QAngle(q); return new Vector3(a,0,0); }
   static void Wind(ShrubData d) {

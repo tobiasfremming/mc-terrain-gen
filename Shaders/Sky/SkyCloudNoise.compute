@@ -33,7 +33,7 @@ float ClCells(float3 p, float period)
 {
     float3 a = floor(p), f = frac(p);
     float d = 10.0;
-    [loop] for (int i = 0; i < 27; i++)
+    [loop] for (uint i = 0; i < 27; i++)
     {
         float3 o = float3(i % 3, (i / 3) % 3, i / 9) - 1.0;
         float3 v = o + ClHash(ClMod(a + o, period)) - f;

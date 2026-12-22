@@ -105,8 +105,8 @@ public static class Program {
     Console.WriteLine($"     TUBETEST rings {rings} (sunk {sunk}) worst centre {wc * 1000f:F4} mm radius {wr * 1000f:F4} mm at {at} | joints {joints} bad {bad} order {order} (wind moved them up to {moved * 100f:F1} cm) | leaf base {wl * 1000f:F3} mm | NaN {nanT}");
   }
 
-  // Bramble (2026-12-22) habit stats, printed for every species: canes and rooted tips (tip end depth, must be the
-  // species' -tipBuryDepth), the lowest point of everything that is NOT a rooted cane (side shoots, volume twigs, leaf
+  // Bramble (2026-12-22) habit stats, printed for every species: canes and rooted tips (tip end height: the species'
+  // -tipBuryDepth, or +tipClearance with ground-aware tips, Task 2; the harness build has flat ground y = 0), the lowest point of everything that is NOT a rooted cane (side shoots, volume twigs, leaf
   // bases: should stay above ground), prickles (thorn tip vertices) and compound leaves (distinct petiole bases).
   static void Habit(ShrubData d) {
     var bg = d.BarkGeometry; var rootedAxis = new HashSet<int>(); var tipY = new List<float>();
@@ -116,7 +116,7 @@ public static class Program {
     var bases = new HashSet<(uint, Vector3)>(); float lowLeaf = 1e9f;
     foreach (var L in d.Leaves) { bases.Add((L.segmentT, L.localPos)); lowLeaf = Math.Min(lowLeaf, (d.Volumes[L.Volume].AttachPoint + L.localPos).y); }
     float lowVol = 1e9f; foreach (var v in d.Volumes) lowVol = Math.Min(lowVol, v.Centre.y - v.radii.y);
-    Console.WriteLine($"     habit: canes {d.CaneCount} rooted {d.GroundedTips.Length}" + (tipY.Count > 0 ? $" (tip y {tipY.Min():F3}..{tipY.Max():F3})" : "") + $" | lowest non-rooted axis {lowOther:F3} leaf base {lowLeaf:F3} volume bottom {lowVol:F3} | thorns {thorns} | leaves {d.Leaves.Length} on {bases.Count} petiole bases ({d.Leaves.Length / (float)Math.Max(1, bases.Count):F2} per base)");
+    Console.WriteLine($"     habit: canes {d.CaneCount} rooted {d.GroundedTips.Length}" + (tipY.Count > 0 ? $" (tip y {tipY.Min():F3}..{tipY.Max():F3}{(Species.TipClearance > 0f ? $", ends {Species.TipClearance:F3} above flat ground" : ", buried")})" : "") + $" | lowest non-rooted axis {lowOther:F3} leaf base {lowLeaf:F3} volume bottom {lowVol:F3} | thorns {thorns} | leaves {d.Leaves.Length} on {bases.Count} petiole bases ({d.Leaves.Length / (float)Math.Max(1, bases.Count):F2} per base)");
   }
 
   // FNV-1a over every record and bark stream (LOD0 + LODs + tubes): compare two builds bit for bit (identity checks).

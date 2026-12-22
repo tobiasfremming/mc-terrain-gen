@@ -9,4 +9,27 @@ public class SkySettings : ScriptableObject
     public SkyAuroraSettings aurora = new SkyAuroraSettings();
     public SkyWeatherSettings weather = new SkyWeatherSettings();
     public SkyAirSettings air = new SkyAirSettings();
+
+    [Tooltip("Every shader of Shaders/Sky, for the parts SkySystem makes by name. Filled by itself in the Editor.")]
+    public Object[] shaders;
+
+#if UNITY_EDITOR
+    public const string ShaderFolder = "Assets/TerrainGen/Shaders/Sky/";
+
+    public void FindShaders()
+    {
+        var found = new System.Collections.Generic.List<Object>();
+        foreach (string file in System.IO.Directory.GetFiles(ShaderFolder))
+        {
+            if (!file.EndsWith(".compute") && !file.EndsWith(".shader")) continue;
+            var o = UnityEditor.AssetDatabase.LoadMainAssetAtPath(file.Replace('\\', '/'));
+            if (o != null) found.Add(o);
+        }
+        bool same = shaders != null && shaders.Length == found.Count;
+        for (int i = 0; same && i < found.Count; i++) same = shaders[i] == found[i];
+        if (same) return;
+        shaders = found.ToArray();
+        UnityEditor.EditorUtility.SetDirty(this);
+    }
+#endif
 }
