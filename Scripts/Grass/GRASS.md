@@ -214,6 +214,20 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
     - **Limits:** rosettes lie on the root triangle's interpolated ground normal (a plane), so on curved ground leaf tips can lift
       or touch a little; the dandelion rosette's empty stem rows still run (12 vertices at the root). No CPU mirror of the weed geometry (as the flower heads).
 
+13. **Meadow LOD** (meadow pass Task 6, `GrassSettings.meadowLod`; every straw / stand / straw-head / flower / weed layer): three
+    levels, each its own strip, index range and indirect args (`GrassSystem.LodCount` 3; CSCull bin 2 = far, grass never fills it
+    and skips its draw; grass / thatch allocate no far region, `_ShadowRegion` 2). Full within `highLodDistance`, low to `farLodDistance`, far to `fadeEnd`; each plant's switches are
+    moved by `lodDither` x (its hash - 0.5) (`GRASS_LOD_DITHER_SALT`, the same in CSCull and Grass.shader) and over `morphRange`
+    before its own switch it morphs into the next level (dropped pieces / lobes narrow to zero width, kept ones widen, a 5-row
+    straw piece's rows 1 and 3 slide onto the 3-row kite's edges), so the switch is exact. Low / far strip = `*LodStemSegments`
+    stem segments + `*LodPieces` pieces of `*LodPieceRows` rows (3 = the full piece's rows 0, 2, 4). Straw pendants: an evenly
+    spaced subset of the full pieces, widened sqrt(full / kept). Flower / weed lobes: `GrassSystem.FlowerLodLobes` per head type
+    (centre disc + evenly spaced petals / florets widened by their share; balls keep crossed discs; seed clocks / poppy buds have
+    their own maps; weeds keep the spike / panicle and evenly spaced leaves or pinna pairs, the dandelion rosette both segments of
+    a leaf), packed into `_GrassFlowerLod(Alt)`; at most `MaxLodLobes` 4. 4-to-7-segment straw stems give the seed head 2 rows (`GrassStrawHeadSegsOf`), the middle one raised so the head keeps the 4-row profile area (`GrassStrawHeadNodeP`), morphed at the same t. Shadows: `shadowFullStrip` layers cast the low strip, the plain straws the far 4-segment stem
+    (a 2-row seed head). Strips (vertices full / low / far) and distances: straws 25/11/9 at 12.5/20 m, straw heads 125/35/21 at 12.5/21, wheat stands 25/11/9 at 12.5/21, awned stands 75/29/15 at 13/22, flowers 131/35/25 at 12.5/21, weeds 131/35/31 at 12/16.5 (centred dither 2 m, weeds 1.5; morph 1.5 m, weeds 1.25): full detail to at least 10 m for every plant. Lab view about -45..-63 % vertex invocations per layer (`Lod_StripCountsPerLayer`; report
+    `.superpowers/sdd/2026-12-22-meadow-variety-ground-blend/task-6-report.md`). Grass and thatch: unchanged (DXBC identical).
+
 ## Where the knobs live
 | What | Where |
 |---|---|

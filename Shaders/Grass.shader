@@ -157,6 +157,9 @@ Shader "MarchingCubes/Grass"
         // Half the narrowest strip the ShadowCaster draws (m; 0 elsewhere): a 5 mm stem is below a shadow texel at 25 m,
         // so its caster is widened to about one texel (GrassSettings.strawShadowMinWidth, _GrassStrawNode.w).
         static float g_GrassMinHalfWidth = 0.0;
+        // Meadow LOD (Task 6 fix round 1): the head profile (0..1, GrassStrawHeadProfile's space) this row draws, < 0 =
+        // GrassStrawWidth's own (BuildBladeCore sets it on head rows of a meadow LOD draw)
+        static float g_GrassStrawHeadP = -1.0;
 
         // The tube normal at the pixel (Forward and DepthNormals), from the strip's facing N and across direction B (both
         // unit, the same on both edges, so they interpolate cleanly) and u (0 .. 1 across the strip): a true circle
@@ -213,6 +216,18 @@ Shader "MarchingCubes/Grass"
         float4 _GrassWeedKind[GRASS_MAX_TYPES];   // meadow pass Task 4, weed heads: GrassWeedPoint
         float4 _GrassWeed;                         // weeds: x the layer's upBlend (ground normal), y rosette leaf widen cap
         static float g_GrassHeadWiden = 1.0;       // sqrt(widen) of the blade being built (BuildBladeCore; weed leaf cap)
+        // Meadow LOD (meadow pass Task 6; GrassSystem.FlowerLodUniforms): per kind x / y the low / far strip's lobe map (5
+        // bits per strip lobe: bits 0-3 the head lobe it draws, 15 none; bit 4 its flat parts widen), z / w those levels'
+        // widen; Alt: the same for the accent geometry (seed clocks, poppy buds). GrassFlowerLodLobe sets, per vertex:
+        // g_GrassLobeW the width factor of flat parts (petals, leaves, flat discs, ribbons), g_GrassLobeK that of radial
+        // discs and pedicels (1 at full detail; toward 0 for a lobe the next level drops).
+        float4 _GrassFlowerLod[GRASS_MAX_TYPES];
+        float4 _GrassFlowerLodAlt[GRASS_MAX_TYPES];
+        static float g_GrassLobeW = 1.0;
+        static float g_GrassLobeK = 1.0;
+        // a fern pinna pair's width on the rachis (row 2) x its length: 0.55 in a 5-row lobe; a collapsed 3-row lobe (rows
+        // 0, 2, 4: a kite) GRASS_LOD_PINNA_MID, so the kite keeps the pair's area (fix round 1: no slivers far off)
+        static float g_GrassPinnaMid = 0.55;
         // as the straw variant: the ShadowCaster turns the stems (and pedicels) to the light and widens them
         static float4 g_GrassFaceDir = float4(0.0, 0.0, 0.0, 0.0);
         static float g_GrassMinHalfWidth = 0.0;
@@ -304,6 +319,58 @@ Shader "MarchingCubes/Grass"
         }
 
         #if defined(_GRASS_STRAW) || defined(_GRASS_FLOWER)
+        // Meadow LOD (meadow pass Task 6, GrassSettings.meadowLod; GrassSystem.StripLodUniform*, per draw): three detail
+        // levels per straw / flower layer, each its own strip and indirect draw (CSCull bins 0 full, 1 low, 2 far).
+        //   _GrassStripLod   x stem segments, y pieces (straw pendants) / lobes (flower and weed heads), z rows per piece (5
+        //                    the full shape, 3 collapsed to the full piece's rows 0, 2, 4), w level (0 full: the strip is read
+        //                    from _Segments exactly as before; 1 low; 2 far)
+        //   _GrassStripLod2  x the full strip's pendant room (the low / far pieces map onto its pieces), y the next level's
+        //                    pieces / lobes, z its rows per piece, w its switch distance (m; 0 = no next level, no morph: the
+        //                    far draw, the shadow bin, a layer without meadowLod)
+        //   _GrassLod.w      the switch dither (m): every plant's switch distances move by w x (its own hash - 0.5)
+        //                    (GRASS_LOD_DITHER_SALT, as CSCull; centred, fix round 1), so no switch forms a ring
+        // Over the morphRange (_GrassLod.y) before its own switch a plant morphs into the next level's shape: dropped pieces /
+        // lobes narrow to zero width, kept ones widen to the next level's cover, a 5-row straw piece's rows 1 and 3 slide
+        // onto the 3-row piece's straight edges; at the switch the strip IS the next one (zero-area joins throughout).
+        //   _GrassStripLod3  x the next level's stem segments (its head rows: GrassStrawHeadSegsOf), yzw 0
+        float4 _GrassStripLod;
+        float4 _GrassStripLod2;
+        float4 _GrassStripLod3;
+
+        // 0 .. 1 toward the next level, from this plant's own (dithered) switch distance; the same distance and hash as
+        // CSCull's bin, so the morph is complete where the plant changes bins.
+        float GrassMeadowMorph(Blade b, float eyeDist)
+        {
+            if (_GrassStripLod2.w <= 0.0) return 0.0;
+            float sw = _GrassStripLod2.w - _GrassLod.w * (GrassHash01(GrassBladeHash(b) ^ GRASS_LOD_DITHER_SALT) - 0.5);   // centred (fix round 1)
+            return GrassLodMorph(eyeDist, sw, _GrassLod.y);
+        }
+
+        #if defined(_GRASS_STRAW)
+        // Meadow LOD (fix round 1): the seed head profile an H-row head draws at s (0 the head's base .. 1 its tip),
+        // piecewise linear through its rows (= the drawn strip); a 2-row head's middle row is raised so its profile area,
+        // and so the ear's coverage and gold, is the 4-row head's. = GrassBladeCpu.StrawHeadNodeP.
+        float GrassStrawHeadNodeP(float s, uint H, float shape)
+        {
+            float p0 = GrassStrawHeadProfile(0.0, shape), p1 = GrassStrawHeadProfile(1.0, shape);
+            float pq = GrassStrawHeadProfile(0.25, shape), ph = GrassStrawHeadProfile(0.5, shape), p3q = GrassStrawHeadProfile(0.75, shape);
+            if (H >= 4u)
+            {
+                float x = saturate(s) * 4.0;
+                float a = x < 1.0 ? p0 : (x < 2.0 ? pq : (x < 3.0 ? ph : p3q));
+                float c = x < 1.0 ? pq : (x < 2.0 ? ph : (x < 3.0 ? p3q : p1));
+                return lerp(a, c, x - min(floor(x), 3.0));
+            }
+            if (H == 2u)
+            {
+                float a4 = 0.25 * (0.5 * p0 + pq + ph + p3q + 0.5 * p1);
+                float mid = 2.0 * a4 - 0.5 * (p0 + p1);
+                return s < 0.5 ? lerp(p0, mid, s * 2.0) : lerp(mid, p1, s * 2.0 - 1.0);
+            }
+            return lerp(p0, p1, saturate(s));
+        }
+        #endif
+
         float3 GrassStrawFacingV(float3 posWS)
         {
             if (g_GrassFaceDir.w > 1.5) return normalize(g_GrassFaceDir.xyz - posWS);
@@ -404,7 +471,8 @@ Shader "MarchingCubes/Grass"
             precise float3 V = GrassStrawFacingV(curvePos);
             precise float3 T, B, N;
             GrassStrawFrame(tangent, V, bp.sideDir, bp.up, T, B, N);
-            precise float halfW = side * max(halfWidth * GrassStrawWidth(t, ss), g_GrassMinHalfWidth);
+            float wS = g_GrassStrawHeadP >= 0.0 ? lerp(1.0 - ss.tipTaper, ss.headWidth, g_GrassStrawHeadP) : GrassStrawWidth(t, ss);
+            precise float halfW = side * max(halfWidth * wS, g_GrassMinHalfWidth);
             precise float3 posWS = curvePos + B * halfW;
             outPos = posWS;
             outFaceN = N;
@@ -432,22 +500,55 @@ Shader "MarchingCubes/Grass"
             uint k;          // row inside the piece (0..4)
             uint stemSegs;   // the stem's segments (GrassStrawRowT): 12 on a pendant strip, else the strip's own
             uint pieces;     // pieces the strip has room for
+            uint rows;       // rows per piece in this strip (5; a meadow LOD strip's collapsed pieces: 3 = rows 0, 2, 4)
         };
 
         // A strip of fewer than 12 + 5 segments (the straw layer before Task 2, the 3-segment shadow caster) is all stem,
         // exactly as before.
+        // A meadow LOD strip (_GrassStripLod.w > 0): _GrassStripLod.x stem segments, then .y pieces of .z rows (none: a plain
+        // stem of the strip's segments); k is the full piece's row a collapsed piece's row stands for (0, 2, 4).
         GrassStrawRow GrassStrawRowOf(uint row, uint segs)
         {
             GrassStrawRow r;
-            bool full = segs >= GRASS_STRAW_STEM_SEGS + GRASS_STRAW_PIECE_SEGS;
-            r.stemSegs = full ? GRASS_STRAW_STEM_SEGS : segs;
-            r.pieces = full ? min((segs - GRASS_STRAW_STEM_SEGS) / GRASS_STRAW_PIECE_SEGS, GRASS_STRAW_PIECES_MAX) : 0u;
-            r.piece = full && row > GRASS_STRAW_STEM_SEGS;
-            r.top = full && row == GRASS_STRAW_STEM_SEGS;
-            uint q = r.piece ? row - GRASS_STRAW_STEM_SEGS - 1u : 0u;
-            r.idx = q / GRASS_STRAW_PIECE_SEGS;
-            r.k = q - r.idx * GRASS_STRAW_PIECE_SEGS;
+            [branch] if (_GrassStripLod.w > 0.5)
+            {
+                uint lp = min((uint)(_GrassStripLod.y + 0.5), GRASS_STRAW_PIECES_MAX);
+                bool hasP = lp > 0u;
+                r.stemSegs = hasP ? max((uint)(_GrassStripLod.x + 0.5), 2u) : segs;
+                r.pieces = lp;
+                r.rows = _GrassStripLod.z > 4.0 ? GRASS_STRAW_PIECE_SEGS : 3u;
+                r.piece = hasP && row > r.stemSegs;
+                r.top = hasP && row == r.stemSegs;
+                uint q = r.piece ? row - r.stemSegs - 1u : 0u;
+                r.idx = q / r.rows;
+                uint kk = q - r.idx * r.rows;
+                r.k = r.rows == GRASS_STRAW_PIECE_SEGS ? kk : 2u * kk;
+            }
+            else
+            {
+                bool full = segs >= GRASS_STRAW_STEM_SEGS + GRASS_STRAW_PIECE_SEGS;
+                r.stemSegs = full ? GRASS_STRAW_STEM_SEGS : segs;
+                r.pieces = full ? min((segs - GRASS_STRAW_STEM_SEGS) / GRASS_STRAW_PIECE_SEGS, GRASS_STRAW_PIECES_MAX) : 0u;
+                r.rows = GRASS_STRAW_PIECE_SEGS;
+                r.piece = full && row > GRASS_STRAW_STEM_SEGS;
+                r.top = full && row == GRASS_STRAW_STEM_SEGS;
+                uint q = r.piece ? row - GRASS_STRAW_STEM_SEGS - 1u : 0u;
+                r.idx = q / GRASS_STRAW_PIECE_SEGS;
+                r.k = q - r.idx * GRASS_STRAW_PIECE_SEGS;
+            }
             return r;
+        }
+
+        // Meadow LOD: the full strip's piece index that piece slot j of a strip drawing nUse of the kind's nf pieces stands
+        // for (an evenly spaced subset: 0, nf / nUse, ...; the far subset lies inside the low one when the counts divide),
+        // and whether full piece idx is among a strip's nNext.
+        uint GrassStrawLodPiece(uint j, uint nUse, uint nf) { return nUse >= nf ? j : (j * nf) / max(nUse, 1u); }
+        bool GrassStrawLodKept(uint idx, uint nNext, uint nf)
+        {
+            if (nNext >= nf) return true;
+            if (nNext == 0u) return false;
+            uint jn = (idx * nNext + nf - 1u) / nf;   // the smallest slot that can map onto idx
+            return jn < nNext && (jn * nf) / nNext == idx;
         }
 
         // An unused piece row (a kind without pieces, or past its count): every such vertex of the record sits on its
@@ -474,6 +575,7 @@ Shader "MarchingCubes/Grass"
         // ShadowCaster) like the stem; outFaceN / outAcrossN: its unit N and B (the fragment's tube normal).
         void GrassStrawPiecePoint(GrassBladeParams bp, GrassStrawShape ss, uint kind, uint h, float3 wind, GrassSway sw,
                                   float lenScale, float widthScale, float eyeDist, uint idx, uint k, uint room, float side,
+                                  float keepW, float rowMorph,
                                   out float3 outPos, out float3 outFaceN, out float3 outAcrossN, out float3 outN)
         {
             float4 kp = _GrassKindPendant[kind], kp2 = _GrassKindPendant2[kind], kp3 = _GrassKindPendant3[kind];
@@ -534,8 +636,24 @@ Shader "MarchingCubes/Grass"
             float c = kp3.z;
             precise float3 P = k == 0u ? A : E + (hdir * sk + (dP - hdir) * (sk * (1.0 - sk) * c)) * Ls;
             precise float3 dirk = k <= 1u ? dP : normalize(hdir + (dP - hdir) * ((1.0 - 2.0 * sk) * c) + G * 1e-5);
+            // meadow LOD (Task 6): keepW = this level's widen (sqrt(full / kept) pieces), blended toward the next level's (0 for
+            // a piece it drops); the pixel floor shrinks with it, so a dropped piece narrows all the way to zero area
+            float wMin = 0.5 * GRASS_STRAW_PIECE_MIN_PX * _PixelFloor.x * eyeDist;
             precise float w = kGrassStrawPieceW[k] * W;
-            w = w > 0.0 ? max(w, 0.5 * GRASS_STRAW_PIECE_MIN_PX * _PixelFloor.x * eyeDist) : 0.0;
+            w = w > 0.0 ? max(w * keepW, wMin * min(keepW, 1.0)) : 0.0;
+            // a 5-row piece morphing into a 3-row one (rows 0, 2, 4): rows 1 and 3 slide onto its straight edges, the middle
+            // of row 0 - 2 / row 2 - 4, at the width there and across row 2's direction
+            [branch] if (rowMorph > 0.0 && (k == 1u || k == 3u))
+            {
+                float s2 = kGrassStrawPieceS[2];
+                precise float3 P2 = E + (hdir * s2 + (dP - hdir) * (s2 * (1.0 - s2) * c)) * Ls;
+                precise float3 PE = k == 1u ? A : E + hdir * Ls;   // row 0 (the attachment) or row 4 (s = 1: the body tip)
+                precise float3 dir2 = normalize(hdir + (dP - hdir) * ((1.0 - 2.0 * s2) * c) + G * 1e-5);
+                float w2 = max(kGrassStrawPieceW[2] * W * keepW, wMin * min(keepW, 1.0));
+                P = lerp(P, 0.5 * (PE + P2), rowMorph);
+                dirk = normalize(lerp(dirk, dir2, rowMorph) + G * 1e-5);
+                w = lerp(w, 0.5 * w2, rowMorph);
+            }
 
             precise float3 V = GrassStrawFacingV(P);
             precise float3 acr = cross(dirk, V);
@@ -562,31 +680,37 @@ Shader "MarchingCubes/Grass"
         {
             bool head;
             bool top;    // the stem's zero-width top row
-            uint lobe;
+            uint lobe;   // the head lobe this row draws (a meadow LOD strip: its slot until GrassFlowerLodLobe maps it)
             uint k;
             float t;     // stem: 0 root .. 1 top; head rows: 1
+            uint rows;   // rows per lobe of this strip (5; a meadow LOD strip's collapsed lobes: 3 = rows 0, 2, 4)
         };
 
-        // A strip of fewer than GRASS_FLOWER_SEGS segments (a misconfigured layer) draws the stem only.
+        // A strip of fewer than GRASS_FLOWER_SEGS segments (a misconfigured layer) draws the stem only. A meadow LOD strip
+        // (_GrassStripLod.w > 0, Task 6): _GrassStripLod.x stem segments, then .y lobes of .z rows.
         GrassFlowerRow GrassFlowerRowOf(uint row, uint segs)
         {
             GrassFlowerRow r;
             r.lobe = 0u;
             r.k = 0u;
-            bool full = segs >= GRASS_FLOWER_SEGS;
-            r.head = full && row > GRASS_FLOWER_STEM_SEGS;
-            r.top = full && row == GRASS_FLOWER_STEM_SEGS;
+            bool lod = _GrassStripLod.w > 0.5;
+            uint S = lod ? max((uint)(_GrassStripLod.x + 0.5), 2u) : GRASS_FLOWER_STEM_SEGS;
+            r.rows = (!lod || _GrassStripLod.z > 4.0) ? GRASS_FLOWER_LOBE_SEGS : 3u;
+            bool full = lod ? _GrassStripLod.y > 0.5 : segs >= GRASS_FLOWER_SEGS;
+            r.head = full && row > S;
+            r.top = full && row == S;
             if (r.head)
             {
-                uint q = row - GRASS_FLOWER_STEM_SEGS - 1u;
-                r.lobe = q / GRASS_FLOWER_LOBE_SEGS;
-                r.k = q - r.lobe * GRASS_FLOWER_LOBE_SEGS;
+                uint q = row - S - 1u;
+                r.lobe = q / r.rows;
+                uint kk = q - r.lobe * r.rows;
+                r.k = r.rows == GRASS_FLOWER_LOBE_SEGS ? kk : 2u * kk;
                 r.t = 1.0;
             }
             else if (full)
             {
-                // rows 0..4 up to GRASS_FLOWER_STEM_TOP, a little denser toward the top (the bend), then the top row
-                float u = (float)row / (float)(GRASS_FLOWER_STEM_SEGS - 1u);
+                // rows 0..S-1 up to GRASS_FLOWER_STEM_TOP, a little denser toward the top (the bend), then the top row
+                float u = (float)row / (float)(S - 1u);
                 r.t = r.top ? 1.0 : GRASS_FLOWER_STEM_TOP * (1.0 - pow(saturate(1.0 - u), 1.3));
             }
             else
@@ -625,7 +749,7 @@ Shader "MarchingCubes/Grass"
             precise float r = lerp(r0, 1.0, kGrassPetalR[k]);
             precise float rad = r - 0.35 * lift * r * r;            // a rising petal keeps about its length
             precise float z = z0 + lift * r * r + droop * r;
-            p.pos = (dA * rad + float3(0.0, 0.0, z)) * rScale + dB * (kGrassPetalW[k] * pw * side * rScale);
+            p.pos = (dA * rad + float3(0.0, 0.0, z)) * rScale + dB * (kGrassPetalW[k] * (pw * g_GrassLobeW) * side * rScale);
             p.n = normalize(float3(0.0, 0.0, 1.0) * (1.0 - 0.7 * lift * r) - dA * (2.0 * lift * r + droop));
             p.across = dB;
             p.sided = 1.0;
@@ -640,7 +764,7 @@ Shader "MarchingCubes/Grass"
             // pass (ShaderParity); the ends' width is exactly zero, so the connectors stay zero-area
             precise float x = kGrassDiscX[k];
             precise float w = kGrassDiscW[k];
-            precise float3 q = (a * x + bdir * (w * side)) * rho;
+            precise float3 q = (a * x + bdir * (w * side * (radial ? g_GrassLobeK : g_GrassLobeW))) * rho;   // meadow LOD widths
             q.z *= zStretch;
             // the dome falls off over both axes (a cap, not a ridge along the axis)
             p.pos = c + q + float3(0.0, 0.0, dome * rho * saturate(1.0 - x * x - w * w));
@@ -659,7 +783,7 @@ Shader "MarchingCubes/Grass"
             precise float3 acr = cross(d, vl);
             precise float al = length(acr);
             acr = al > 1e-6 ? acr / al : float3(1.0, 0.0, 0.0);
-            precise float w = hw * kGrassPetalW[k];   // 0 at both ends (the connectors)
+            precise float w = hw * kGrassPetalW[k] * g_GrassLobeK;   // 0 at both ends (the connectors)
             p.pos = lerp(a0, a1, (float)k * 0.25) + acr * (w * side);
             float3 n = cross(acr, d);
             float nl = length(n);
@@ -692,7 +816,7 @@ Shader "MarchingCubes/Grass"
             precise float r = lerp(r0, 1.0, rk);
             precise float rad = r - 0.35 * lift * r * r;
             precise float z = z0 + lift * r * r + droop * r;
-            p.pos = (dA * rad + float3(0.0, 0.0, z)) * rScale + dB * ((wk * side + shift) * pw * rScale);
+            p.pos = (dA * rad + float3(0.0, 0.0, z)) * rScale + dB * ((wk * side + shift) * (pw * g_GrassLobeW) * rScale);
             p.n = normalize(float3(0.0, 0.0, 1.0) * max(1.0 - 0.7 * lift * r, 0.05) - dA * (2.0 * lift * r + droop));
             p.across = dB;
             p.sided = 1.0;
@@ -1021,7 +1145,7 @@ Shader "MarchingCubes/Grass"
             precise float3 dB = cross(gz, dA);
             precise float cr = cos(rise), sr = sin(rise);
             precise float z = max(len * (rk * sr - sag * rk * rk), -0.004);
-            precise float3 p = root + gz * (GRASS_WEED_LEAF_LIFT + lift + z) + dA * (len * rk * cr) + dB * (wk * side * pw * len) + windTip * (rk * rk);
+            precise float3 p = root + gz * (GRASS_WEED_LEAF_LIFT + lift + z) + dA * (len * rk * cr) + dB * (wk * side * (pw * g_GrassLobeW) * len) + windTip * (rk * rk);
             pos = p;
             n = normalize(gz * cr - dA * (sr - 2.0 * sag * rk));
             across = dB;
@@ -1035,7 +1159,7 @@ Shader "MarchingCubes/Grass"
             precise float3 V = GrassStrawFacingV(c);
             precise float3 T, B, N;
             GrassStrawFrame(tangent, V, sideDir, up, T, B, N);
-            precise float3 p = c + B * (hw * side);
+            precise float3 p = c + B * (hw * g_GrassLobeW * side);
             pos = p;
             GrassRoundedNormalParts(N, B, side, faceN, acrossN);
         }
@@ -1217,8 +1341,8 @@ Shader "MarchingCubes/Grass"
                         precise float3 dir = normalize(lat * sdir + T * 0.42 - nFr * 0.12);
                         precise float3 c = A + dir * (P * along) - nFr * (sag * P * along * along);
                         precise float3 wdir = k == 2u ? T : normalize(T - dir * dot(T, dir));
-                        float wv = k == 2u ? 0.55 : (along < 0.75 ? 1.0 : 0.0);
-                        precise float3 pp = c + wdir * (wv * pw * P * side);
+                        float wv = k == 2u ? g_GrassPinnaMid : (along < 0.75 ? 1.0 : 0.0);
+                        precise float3 pp = c + wdir * (wv * (pw * g_GrassLobeW) * P * side);
                         pos = pp;
                         nF = nFr;
                         nA = wdir * (0.15 * side);
@@ -1267,6 +1391,61 @@ Shader "MarchingCubes/Grass"
             outPos = pos;
             outFaceN = nF;   // leaves: unit; ribbons: the rounded normal's face part (as the stem rows)
             outAcrossN = nA;
+        }
+
+        // ------------------------------------------------------------------ meadow LOD (meadow pass Task 6)
+        #define GRASS_LOD_ROW_COMP 1.35   // a 3-row lobe (rows 0, 2, 4: a kite) widens this much to keep a 5-row lobe's area
+        #define GRASS_LOD_PINNA_MID 0.95  // a collapsed fern pinna pair's rachis-row width (g_GrassPinnaMid; x 1.35 = 1.28)
+        #define GRASS_LOD_ODD_ROW 0.66    // a 5-row lobe morphing into a 3-row one: rows 1 and 3 narrow to this (about half of
+                                          // row 2's width over their own: where the kite's edges pass them)
+        // Entry j of a packed lobe map (GrassSystem.PackLodMap): bits 0-3 the head lobe (15 = none), bit 4 widen.
+        uint GrassLodMapEntry(float map, uint j) { return ((uint)(map + 0.5) >> (5u * j)) & 31u; }
+
+        // A head row's lobe in a meadow LOD strip and its widths (g_GrassLobeW / K): level 0 draws every lobe as before; a low
+        // / far strip's slot j draws the lobe its map names (none: GRASS_FLOWER_LOBES, collapsed), its flat parts widened by
+        // the level's widen when flagged, a 3-row lobe by GRASS_LOD_ROW_COMP. Over the morph toward the next level a lobe
+        // that level keeps blends to its widths there, one it drops narrows to zero.
+        void GrassFlowerLodLobe(uint kind, uint h, float morph, inout GrassFlowerRow fr)
+        {
+            g_GrassLobeW = 1.0;
+            g_GrassLobeK = 1.0;
+            g_GrassPinnaMid = 0.55;
+            if (!fr.head) return;
+            float pinCur = fr.rows == GRASS_FLOWER_LOBE_SEGS ? 0.55 : GRASS_LOD_PINNA_MID;
+            g_GrassPinnaMid = pinCur;
+            bool alt = GrassHash01(h ^ 0x5A17C3E9u) < _GrassFlowerKind2[kind].w;   // = GrassFlowerHeadPt's clock / bud test
+            float4 fl = alt ? _GrassFlowerLodAlt[kind] : _GrassFlowerLod[kind];
+            uint level = (uint)(_GrassStripLod.w + 0.5);
+            float comp = fr.rows == GRASS_FLOWER_LOBE_SEGS ? 1.0 : GRASS_LOD_ROW_COMP;
+            float gW = comp, gK = comp;
+            if (level > 0u)
+            {
+                uint e = fr.lobe < 4u ? GrassLodMapEntry(level == 1u ? fl.x : fl.y, fr.lobe) : 15u;
+                fr.lobe = (e & 15u) >= 15u ? GRASS_FLOWER_LOBES : (e & 15u);
+                if ((e & 16u) != 0u) gW *= level == 1u ? fl.z : fl.w;
+            }
+            [branch] if (morph > 0.0 && fr.lobe < GRASS_FLOWER_LOBES)
+            {
+                float nextMap = level == 0u ? fl.x : fl.y;
+                uint nNext = min((uint)(_GrassStripLod2.y + 0.5), 4u);
+                uint found = 0u;
+                [unroll] for (uint j = 0u; j < 4u; j++)
+                {
+                    uint e2 = GrassLodMapEntry(nextMap, j);
+                    if (j < nNext && (e2 & 15u) == fr.lobe) found = 1u + ((e2 >> 4) & 1u);
+                }
+                bool nextCollapsed = _GrassStripLod2.z < 4.0;
+                float compN = nextCollapsed ? GRASS_LOD_ROW_COMP : 1.0;
+                float nW = found == 0u ? 0.0 : compN * (found == 2u ? (level == 0u ? fl.z : fl.w) : 1.0);
+                float nK = found == 0u ? 0.0 : compN;
+                // 5 rows -> 3: rows 1 and 3 narrow toward the kite's edges
+                float odd = (nextCollapsed && fr.rows == GRASS_FLOWER_LOBE_SEGS && (fr.k & 1u) != 0u) ? GRASS_LOD_ODD_ROW : 1.0;
+                gW = lerp(gW, nW * odd, morph);
+                g_GrassPinnaMid = lerp(pinCur, nextCollapsed ? GRASS_LOD_PINNA_MID : 0.55, morph);
+                gK = lerp(gK, nK * odd, morph);
+            }
+            g_GrassLobeW = gW;
+            g_GrassLobeK = gK;
         }
 
         // = GrassStrawPoint for a flower. Stem rows: a stiff, camera-facing strip (the straw's control points and frame,
@@ -1319,7 +1498,15 @@ Shader "MarchingCubes/Grass"
             else
             {
                 float4 fk = _GrassFlowerKind[kind], fk2 = _GrassFlowerKind2[kind], fk3 = _GrassFlowerKind3[kind];
-                [branch] if (fk.x > GRASS_WEED_FIRST)
+                [branch] if (fr.lobe >= GRASS_FLOWER_LOBES)
+                {
+                    // meadow LOD (Task 6): a slot its level's map leaves empty collapses onto the head (weeds: the root)
+                    outPos = fk.x > GRASS_WEED_FIRST ? bp.root : p3;
+                    outFaceN = bp.up;
+                    outAcrossN = (float3)0.0;
+                    outN = bp.up;
+                }
+                else [branch] if (fk.x > GRASS_WEED_FIRST)
                 {
                     // a weed (meadow pass Task 4): its lobes around the plant, in world space (GrassWeedPoint)
                     float leafL = fk.y * lerp(0.85, 1.15, GrassHash01(h ^ 0x19F3C2A7u)) * headScale;
@@ -1397,6 +1584,9 @@ Shader "MarchingCubes/Grass"
             float widen = GrassFarWiden(eyeDist, _FadeParams.x, _FadeParams.y, pixelWiden);
             float heightScale = GrassFarShrink(GrassKeepHash01(b), widen) * GrassEdgeFade(eyeDist, _FadeParams.x, _FadeParams.y);
             float morph = GrassLodMorph(eyeDist, _GrassLod.x, _GrassLod.y);
+        #if defined(_GRASS_STRAW) || defined(_GRASS_FLOWER)
+            float meadowMorph = GrassMeadowMorph(b, eyeDist);   // meadow LOD (Task 6): toward the next level
+        #endif
 
             float ao = GrassBladeAO(b);
             float3 up = GrassUnpackOct(b.upOct);
@@ -1433,6 +1623,22 @@ Shader "MarchingCubes/Grass"
             // straws: their own rows (one on each node, the head's rows over its length), from the shape of this record
             GrassStrawShape ss = GrassStrawShapeOf(b, up, tiltDir);
             t = sr.piece ? 1.0 : GrassStrawRowT(row, sr.stemSegs, ss);
+            // meadow LOD (fix round 1): a headed stem's head rows keep the 4-row head's profile area at every level and,
+            // over the morph, move onto the next strip's head profile at the same t (its 2 rows: the odd rows land on its
+            // straight edges), so the ear neither shrinks nor pops at a switch
+            g_GrassStrawHeadP = -1.0;
+            [branch] if (!sr.piece && ss.top < 1.0 && (_GrassStripLod.w > 0.5 || _GrassStripLod2.w > 0.0))
+            {
+                uint hC = GrassStrawHeadSegsOf(sr.stemSegs, ss.top);
+                uint rS = sr.stemSegs - min(hC, sr.stemSegs - 1u);
+                if (row >= rS && row <= sr.stemSegs)
+                {
+                    float sH = (float)(row - rS) / (float)max(sr.stemSegs - rS, 1u);
+                    float pC = GrassStrawHeadNodeP(sH, hC, ss.headShape);
+                    float pN = meadowMorph > 0.0 ? GrassStrawHeadNodeP(sH, GrassStrawHeadSegsOf((uint)(_GrassStripLod3.x + 0.5), ss.top), ss.headShape) : pC;
+                    g_GrassStrawHeadP = lerp(pC, pN, meadowMorph);
+                }
+            }
         #endif
         #if defined(_GRASS_FLOWER)
             // flowers: the stem's rows, then the head's lobes (GrassFlowerRowOf)
@@ -1476,14 +1682,35 @@ Shader "MarchingCubes/Grass"
         #if defined(_GRASS_STRAW)
             float3 strawN;
             [branch] if (sr.piece)
-                GrassStrawPiecePoint(bp, ss, min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u), GrassBladeHash(b), wind, sw,
-                                     heightScale, widen, eyeDist, sr.idx, sr.k, sr.pieces, side, posWS, faceN, acrossN, strawN);
+            {
+                // meadow LOD (Task 6): a low / far strip's piece slot stands for an evenly spaced full piece, widened by
+                // sqrt(full / kept); toward the next level it widens to that level's share or narrows away if dropped there
+                uint kindP = min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u);
+                uint nKind = (uint)clamp(_GrassKindPendant[kindP].x, 0.0, (float)GRASS_STRAW_PIECES_MAX);
+                uint fullRoom = _GrassStripLod.w > 0.5 ? (uint)(_GrassStripLod2.x + 0.5) : sr.pieces;
+                uint nf = max(min(nKind, fullRoom), 1u);
+                uint nUse = max(min(nf, sr.pieces), 1u);
+                uint idx = GrassStrawLodPiece(sr.idx, nUse, nf);
+                float wCur = sqrt((float)nf / (float)nUse);
+                float wNext = wCur, rowM = 0.0;
+                [branch] if (meadowMorph > 0.0)
+                {
+                    uint nNext = min(nf, (uint)(_GrassStripLod2.y + 0.5));
+                    wNext = GrassStrawLodKept(idx, nNext, nf) ? sqrt((float)nf / (float)max(nNext, 1u)) : 0.0;
+                    rowM = (sr.rows == GRASS_STRAW_PIECE_SEGS && _GrassStripLod2.z < 4.0) ? meadowMorph : 0.0;
+                }
+                GrassStrawPiecePoint(bp, ss, kindP, GrassBladeHash(b), wind, sw,
+                                     heightScale, widen, eyeDist, idx, sr.k, fullRoom, side, lerp(wCur, wNext, meadowMorph), rowM,
+                                     posWS, faceN, acrossN, strawN);
+            }
             else
                 GrassStrawPoint(bp, ss, wind, sw, halfWidth, t, side, posWS, faceN, acrossN, strawN);
         #elif defined(_GRASS_FLOWER)
             float3 flowerN;
             GrassFlowerPt fp;
             g_GrassHeadWiden = sqrt(widen);   // weed leaves cap their share of it (GrassWeedPoint)
+            // meadow LOD (Task 6): the lobe a low / far strip's row draws and its widths
+            GrassFlowerLodLobe(min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u), GrassBladeHash(b), meadowMorph, fr);
             GrassFlowerPoint(bp, min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u), GrassBladeHash(b), wind, sw, halfWidth,
                              heightScale * sqrt(widen), eyeDist, fr, side, posWS, faceN, acrossN, flowerN, fp);
         #else
@@ -1614,8 +1841,10 @@ Shader "MarchingCubes/Grass"
             uint segs = max(_Segments, 1u);
             GrassStrawRow sr = GrassStrawRowOf(vid >= segs * 2u ? segs : (vid >> 1), segs);
             uint pieces = (uint)clamp(_GrassKindPendant[min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u)].x, 0.0, (float)GRASS_STRAW_PIECES_MAX);
+            // meadow LOD (Task 6): a low / far strip draws at most the kind's pieces of the full strip's room
+            uint fullRoom = _GrassStripLod.w > 0.5 ? (uint)(_GrassStripLod2.x + 0.5) : sr.pieces;
             BladeVertex o;
-            [branch] if (sr.piece && sr.idx >= min(pieces, sr.pieces))
+            [branch] if (sr.piece && sr.idx >= min(min(pieces, fullRoom), sr.pieces))
                 o = GrassStrawUnusedVertex(b);
             else
                 o = BuildBladeCore(vid, iid, windTime, prevWind);

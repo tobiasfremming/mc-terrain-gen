@@ -6,7 +6,10 @@
 // Two LODs (grass-ghost Task 6, Ghost of Tsushima): 0 = 7 segments / 15 vertices, morphing toward the low shape over
 // the last morphRange metres; 1 = 3 segments / 7 vertices. Short blades near the camera draw twice in bin 1 (the
 // second with GRASS_SECOND_BLADE in its visible-list entry). The old 1-triangle LOD is gone.
-#define GRASS_LOD_COUNT 2u
+// Meadow pass Task 6: a third bin (2 = far), filled only by a meadowLod layer (straws, stands, flowers, weeds: full / low /
+// far strips); grass never bins into it.
+#define GRASS_LOD_COUNT 3u
+#define GRASS_LOD_DITHER_SALT 0x7A3D91C5u   // the per-blade hash that dithers a meadowLod layer's LOD switches (CSCull, Grass.shader)
 #define GRASS_HIGH_SEGMENTS 7u
 #define GRASS_LOW_SEGMENTS 3u
 #define GRASS_SECOND_BLADE 0x80000000u   // visible-list flag: draw the short blade's second blade

@@ -964,6 +964,9 @@ float4 _CamPos;
 float _ThinStart;        // far thinning starts (m)
 float _FadeEnd;          // no blades beyond (m)
 float _HighLodDist;      // bin 0 (7 segments) nearer than this, bin 1 (3 segments) beyond
+float _FarLodDist;       // meadow pass Task 6: bin 1 nearer than this, bin 2 (a meadowLod layer's far strip) beyond; grass 1e30
+float _LodDither;        // m: each blade's switch distances move by this x (its hash - 0.5) (meadowLod layers; grass 0)
+uint _ShadowRegion;   // the shadow list's region in _VisibleBlades (GrassSystem: LodCount for a meadowLod layer, else 2)
 float _ShortBladeHeight; // bin-0 blades shorter than this (m) draw as two 3-segment blades in bin 1
 float _BoundsRadius;   // blade height: sphere radius for the frustum test
 float4 _PixelFloor;     // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
@@ -1093,7 +1096,7 @@ void CSCull(uint3 id : SV_DispatchThreadID)
         {
             uint sidx;
             InterlockedAdd(_Counters[GRASS_SHADOW_BIN * 5u + 1u], twin ? 2u : 1u, sidx);
-            uint sb = GRASS_SHADOW_BIN * _LodCapacity;
+            uint sb = _ShadowRegion * _LodCapacity;   // its own region (meadow pass Task 6 fix round 1: 2 for grass, 3 meadow)
             if (sidx < _LodCapacity) _VisibleBlades[sb + sidx] = gi;
             if (twin && sidx + 1u < _LodCapacity) _VisibleBlades[sb + sidx + 1u] = gi | GRASS_SECOND_BLADE;
         }
@@ -1117,7 +1120,11 @@ void CSCull(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    uint lod = (d < _HighLodDist && !twin) ? 0u : 1u;
+    // meadow pass Task 6: three bins for a meadowLod layer, each blade's switches moved by dither x (its own hash - 0.5) (Grass.shader
+    // GrassMeadowMorph reads the same, so the morph ends exactly at the blade's switch); grass: lodJ 0, _FarLodDist 1e30,
+    // binned exactly as before
+    float lodJ = _LodDither * (GrassHash01(GrassBladeHash(b) ^ GRASS_LOD_DITHER_SALT) - 0.5);   // centred (fix round 1)
+    uint lod = (d < _HighLodDist - lodJ && !twin) ? 0u : (d < _FarLodDist - lodJ ? 1u : 2u);
     uint idx;
     InterlockedAdd(_Counters[lod * 5u + 1u], twin ? 2u : 1u, idx);
     if (idx >= _LodCapacity) return;

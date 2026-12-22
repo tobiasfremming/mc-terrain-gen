@@ -287,6 +287,7 @@ public static class GrassBladeCpu
     public const float StrawP1 = 0.3333f, StrawP2 = 0.6667f;       // = GRASS_STRAW_P1 / P2
     public const float StrawNodP2 = 0.12f, StrawNodP3 = 0.35f;     // = GRASS_STRAW_NOD_P2 / P3
     public const int StrawHeadSegs = 4;                            // = GRASS_STRAW_HEAD_SEGS
+    public const int StrawLowHeadSegs = 2;                         // = GRASS_STRAW_LOW_HEAD_SEGS (4-7 segment strips)
     public const float StrawNodeSoft = 0.01f, StrawNodeBand = 0.012f;
 
     public struct StrawShape
@@ -318,10 +319,33 @@ public static class GrassBladeCpu
         p3 = p0 + (p3 - p0) * s;
     }
 
+    // = GrassStrawHeadSegsOf
+    public static int StrawHeadSegsOf(int segs, float top) => top < 1f ? (segs >= 8 ? StrawHeadSegs : (segs >= 4 ? StrawLowHeadSegs : 1)) : 0;
+
+    // = Grass.shader GrassStrawHeadNodeP (meadow LOD, Task 6 fix round 1): the head profile an H-row head draws at s, piecewise
+    // linear through its rows; a 2-row head's middle row is raised so its profile area is the 4-row head's.
+    public static float StrawHeadNodeP(float s, int H, float shape)
+    {
+        float p0 = StrawHeadProfile(0f, shape), p1 = StrawHeadProfile(1f, shape);
+        if (H >= 4)
+        {
+            float x = Mathf.Clamp01(s) * 4f;
+            int i = Mathf.Min((int)x, 3);
+            return Mathf.Lerp(StrawHeadProfile(i * 0.25f, shape), StrawHeadProfile((i + 1) * 0.25f, shape), x - i);
+        }
+        if (H == 2)
+        {
+            float a4 = 0.25f * (0.5f * p0 + StrawHeadProfile(0.25f, shape) + StrawHeadProfile(0.5f, shape) + StrawHeadProfile(0.75f, shape) + 0.5f * p1);
+            float mid = 2f * a4 - 0.5f * (p0 + p1);
+            return s < 0.5f ? Mathf.Lerp(p0, mid, s * 2f) : Mathf.Lerp(mid, p1, s * 2f - 1f);
+        }
+        return Mathf.Lerp(p0, p1, Mathf.Clamp01(s));
+    }
+
     // = GrassStrawRowT (HLSL round = half away from zero; the arguments here are positive)
     public static float StrawRowT(int row, int segs, in StrawShape sh)
     {
-        int H = sh.top < 1f ? (segs >= 8 ? StrawHeadSegs : 1) : 0;
+        int H = StrawHeadSegsOf(segs, sh.top);
         int S = segs - Mathf.Min(H, segs - 1);
         if (row >= S) return H == 0 ? 1f : Mathf.Lerp(sh.top, 1f, (row - S) / (float)(segs - S));
         float fr = row, fs = S;

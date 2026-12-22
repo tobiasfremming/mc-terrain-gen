@@ -258,7 +258,7 @@ namespace TerrainGen.Tests
             Assert.IsTrue(fm.IsKeywordEnabled("_GRASS_FLOWER"), "drawn by the flower variant");
             Assert.IsFalse(fm.IsKeywordEnabled("_GRASS_STRAW"));
             Assert.That(fl.fadeEnd, Is.InRange(25f, 35f), "fade by about 30 m");
-            Assert.Greater(fl.highLodDistance, fl.fadeEnd, "every flower in the high bin: no morph");
+            Assert.IsTrue(fl.meadowLod, "full / low / far strips (meadow pass Task 6; Lod_StripCountsPerLayer)");
             Assert.AreEqual(GrassSystem.FlowerSegments, GrassSystem.HighSegmentsOf(fl), "stem + head lobes");
             Assert.IsTrue(fl.shadowFullStrip, "heads cast too");
             Assert.AreEqual(0f, fl.minBladePixels, "no pixel-floor thinning");
@@ -513,7 +513,7 @@ namespace TerrainGen.Tests
             Assert.IsTrue(fm.IsKeywordEnabled("_GRASS_FLOWER"));
             Assert.That(wd.fadeEnd, Is.InRange(18f, 26f), "near only");
             Assert.Less(wd.thinStart, wd.fadeEnd);
-            Assert.Greater(wd.highLodDistance, wd.fadeEnd, "one LOD to the fade (Task 6 adds the low / far strips)");
+            Assert.IsTrue(wd.meadowLod, "full / low / far strips (meadow pass Task 6; Lod_StripCountsPerLayer)");
             Assert.AreEqual(GrassSystem.FlowerSegments, GrassSystem.HighSegmentsOf(wd), "the flower strip: stem + 12 lobes");
             Assert.IsTrue(wd.shadowFullStrip, "leaves cast too");
             Assert.LessOrEqual(wd.shadowDistance, wd.fadeEnd);
@@ -657,7 +657,7 @@ namespace TerrainGen.Tests
             Assert.IsTrue(sm.IsKeywordEnabled("_GRASS_STRAW"), "drawn by the straw variant");
             Assert.That(straw.fadeEnd, Is.InRange(25f, 35f), "near only");
             Assert.That(straw.thinStart, Is.InRange(15f, straw.fadeEnd - 5f));
-            Assert.Greater(straw.highLodDistance, straw.fadeEnd, "every straw is in the high bin: no morph");
+            Assert.IsTrue(straw.meadowLod, "full / low / far strips (meadow pass Task 6; Lod_StripCountsPerLayer)");
             Assert.Greater(GrassSystem.HighSegmentsOf(straw), GrassSystem.HighSegments, "more rows for heads and nodes");
             Assert.AreEqual(0f, straw.shortBladeHeight, "no twins");
             Assert.IsTrue(straw.castShadows, "tall: casts");
@@ -689,7 +689,7 @@ namespace TerrainGen.Tests
             Assert.AreSame(heads, main.strawHeadLayer);
             Assert.AreSame(sm, heads.material);
             Assert.That(heads.fadeEnd, Is.InRange(25f, 35f), "near only");
-            Assert.Greater(heads.highLodDistance, heads.fadeEnd);
+            Assert.IsTrue(heads.meadowLod, "full / low / far strips (meadow pass Task 6)");
             Assert.IsFalse(heads.clusterOwnEachStem, "tufts");
             int maxPieces = 0;
             for (int i = 0; i < heads.TypeCount; i++)
@@ -731,7 +731,7 @@ namespace TerrainGen.Tests
                 Assert.AreSame(sm, s.material, "drawn with the straw material");
                 Assert.That(s.fadeEnd, Is.InRange(30f, 45f), "near only");
                 Assert.Less(s.thinStart, s.fadeEnd);
-                Assert.Greater(s.highLodDistance, s.fadeEnd, "every stem in the high bin: no morph");
+                Assert.IsTrue(s.meadowLod, "full / low / far strips (meadow pass Task 6)");
                 Assert.AreEqual(0f, s.shortBladeHeight, "no twins");
                 Assert.IsTrue(s.clusterOwnEachStem, "patch mode");
                 Assert.That(s.clusterCellSize, Is.InRange(10f, 14f));
@@ -858,6 +858,140 @@ namespace TerrainGen.Tests
             one.Sort(System.StringComparer.Ordinal);
             four.Sort(System.StringComparer.Ordinal);
             CollectionAssert.AreEqual(one, four, "the same stems whatever the tiling");
+        }
+
+        // Meadow pass Task 6 (asset sanity): every meadow layer GrassLab draws - straws, straw heads, wheat and awned stands,
+        // flowers, weeds - has three levels whose strips shrink (full > low > far segments), switch distances ordered below
+        // the fade end (the morph and dither bands inside them), shadows from the collapsed low strip (or the old 3-segment
+        // caster), lobe maps that name real lobes for every kind (normal and accent geometry; side heads and the fern's second
+        // frond keep what they hang from), full detail until at least 10 m for every plant (centred dither, fix round 1),
+        // seed heads that keep their area on 2 rows, and a modelled lab-view vertex cost (a quarter disc to fadeEnd, the
+        // far thinning, the dither) at least 40 % lower. Grass and thatch keep their two levels.
+        [Test]
+        public void Lod_StripCountsPerLayer()
+        {
+            var main = Load<GrassSettings>(kMain);
+            var fm = Load<Material>(kFlowerMat);
+            foreach (var g in new[] { main, Load<GrassSettings>(kThatch) })
+            {
+                Assert.IsFalse(g.meadowLod, g.name + ": the grass LOD");
+                Assert.AreEqual(GrassSystem.LowSegments, GrassSystem.LowSegmentsOf(g), g.name + ": 3-segment low strip");
+            }
+            var layers = new[] { main.strawLayer, main.strawHeadLayer, main.standLayer, main.standAwnLayer, main.flowerLayer, main.weedLayer };
+            foreach (var s in layers)
+            {
+                Assert.IsNotNull(s, "a meadow layer GrassLab draws");
+                string n = s.name;
+                Assert.IsTrue(s.meadowLod, n + ": meadow LOD on");
+                int hi = GrassSystem.HighSegmentsOf(s), lo = GrassSystem.LowSegmentsOf(s), far = GrassSystem.FarSegmentsOf(s);
+                Assert.Greater(hi, lo, n + ": full > low segments");
+                Assert.Greater(lo, far, n + ": low > far segments");
+                Assert.GreaterOrEqual(far, 2, n);
+                Assert.LessOrEqual(hi, GrassSystem.MaxHighSegments, n);
+
+                Assert.Greater(s.morphRange, 0f, n + ": a morph band");
+                float halfD = 0.5f * s.lodDither;
+                Assert.GreaterOrEqual(s.highLodDistance - halfD - s.morphRange, 10f - 1e-4f, n + ": no plant starts its full -> low morph before 10 m");
+                Assert.Less(s.highLodDistance + halfD, s.farLodDistance - halfD - s.morphRange, n + ": every plant reaches the low level before its far morph");
+                Assert.Less(s.farLodDistance + halfD, s.fadeEnd, n + ": far level before the fade end");
+                Assert.That(s.lodDither, Is.InRange(0.5f, 4f), n + ": dithered switches");
+
+                var low = GrassSystem.LowStrip(s);
+                var fr = GrassSystem.FarStrip(s);
+                Assert.LessOrEqual(fr.pieces, low.pieces, n + ": the far strip keeps no more pieces than the low one");
+                bool flower = s.material == fm;
+                if (flower)
+                {
+                    Assert.That(low.pieces, Is.InRange(1, GrassSystem.MaxLodLobes), n + ": low head lobes");
+                    Assert.That(fr.pieces, Is.InRange(1, GrassSystem.MaxLodLobes), n + ": far head lobes (a coloured head)");
+                    for (int i = 0; i < s.TypeCount; i++)
+                    {
+                        var t = s.TypeAt(i);
+                        foreach (bool alt in new[] { false, true })
+                            foreach (int room in new[] { low.pieces, fr.pieces })
+                            {
+                                var lobes = GrassSystem.FlowerLodLobes(t, room, alt, out float w);
+                                string k = $"{n} {t.name} room {room} alt {alt}";
+                                Assert.That(lobes.Count, Is.InRange(1, room), k + ": keeps lobes");
+                                Assert.That(w, Is.InRange(1f, 3.5f), k + ": widen");
+                                var seen = new HashSet<int>();
+                                foreach (var (lobe, _) in lobes)
+                                {
+                                    Assert.That(lobe, Is.InRange(0, 11), k + ": a head lobe");
+                                    Assert.IsTrue(seen.Add(lobe), k + ": each lobe once");
+                                }
+                                if (t.flowerHead == FlowerHead.DandelionRosette)
+                                    foreach (var (lobe, _) in lobes) Assert.IsTrue(seen.Contains(lobe ^ 1), k + ": a leaf keeps both segments");
+                                if (t.flowerHead == FlowerHead.Plantain) Assert.IsTrue(seen.Contains(9), k + ": the seed spike stays");
+                                if (t.flowerHead == FlowerHead.Clustered)
+                                    foreach (var (lobe, _) in lobes)
+                                        if (lobe >= 3) Assert.IsTrue(seen.Contains(lobe < 7 ? 3 : 7), k + ": a side head keeps its pedicel");
+                                if (t.flowerHead == FlowerHead.Fern)
+                                    foreach (var (lobe, _) in lobes)
+                                        if (lobe >= 7) Assert.IsTrue(seen.Contains(6), k + ": the second frond's pinnae keep its rachis");
+                            }
+                    }
+                }
+                else
+                {
+                    // headed stems: at least 2 head rows at every level (GrassStrawHeadSegsOf)
+                    Assert.GreaterOrEqual(GrassBladeCpu.StrawHeadSegsOf(low.pieces > 0 ? low.stem : lo, 0.9f), 2, n + ": low seed head rows");
+                    Assert.GreaterOrEqual(GrassBladeCpu.StrawHeadSegsOf(fr.pieces > 0 ? fr.stem : far, 0.9f), 2, n + ": far seed head rows");
+                    int room = GrassSystem.StrawPiecesOf(hi);
+                    Assert.LessOrEqual(low.pieces, room, n + ": the low strip's pieces map onto the full strip's");
+                    if (room == 0) Assert.AreEqual(0, low.pieces, n + ": plain stems carry no piece rows");
+                    else Assert.Greater(low.pieces, 0, n + ": pendants stay at the low level");
+                }
+
+                if (s.shadowFullStrip)
+                    Assert.AreEqual(1, GrassSystem.ShadowLevelOf(s), n + ": shadows from the low strip");
+                else
+                {
+                    Assert.AreEqual(GrassSystem.FarLevel, GrassSystem.ShadowLevelOf(s), n);
+                    Assert.LessOrEqual(far, GrassSystem.LowSegments + 1, n + ": about the old 3-segment caster (4: a 2-row seed head)");
+                }
+
+                float before = LabViewVertices(s, false), after = LabViewVertices(s, true);
+                TestContext.WriteLine($"{n}: {GrassSystem.LevelVertices(s, 0)}/{GrassSystem.LevelVertices(s, 1)}/{GrassSystem.LevelVertices(s, 2)} vertices, lab view -{100f * (1f - after / before):F0} %");
+                Assert.Less(after, 0.6f * before, n + ": at least 40 % fewer vertex invocations at the lab view");
+            }
+
+            // a 2-row seed head keeps the 4-row head's profile area and ends (ear and cylinder)
+            foreach (float shape in new[] { 0f, 1f })
+            {
+                float a4 = 0f, a2 = 0f;
+                for (int i = 0; i < 400; i++)
+                {
+                    float x = (i + 0.5f) / 400f;
+                    a4 += GrassBladeCpu.StrawHeadNodeP(x, 4, shape) / 400f;
+                    a2 += GrassBladeCpu.StrawHeadNodeP(x, 2, shape) / 400f;
+                }
+                Assert.AreEqual(a4, a2, 1e-3f, "head area kept, shape " + shape);
+                Assert.AreEqual(GrassBladeCpu.StrawHeadNodeP(1f, 4, shape), GrassBladeCpu.StrawHeadNodeP(1f, 2, shape), 1e-6f);
+                Assert.AreEqual(GrassBladeCpu.StrawHeadProfile(0.5f, shape), GrassBladeCpu.StrawHeadNodeP(0.5f, 4, shape), 1e-6f, "4 rows: the profile itself");
+            }
+        }
+
+        // Vertex invocations of one layer over a quarter disc out to fadeEnd (relative units: ring area x the far thinning's
+        // kept fraction x the strip's vertices; the pixel floor left out), with or without the meadow LOD levels (each
+        // plant's switch dithered uniformly over lodDither, centred on the switch distance).
+        static float LabViewVertices(GrassSettings s, bool lod)
+        {
+            float sum = 0f;
+            float dither = Mathf.Max(s.lodDither, 1e-3f);
+            for (float d = 0.05f; d < s.fadeEnd; d += 0.1f)
+            {
+                float keep = Mathf.Lerp(1f, 0.25f, Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(s.thinStart, s.fadeEnd, d)));
+                float v = GrassSystem.LevelVertices(s, 0);
+                if (lod)
+                {
+                    float full = Mathf.Clamp01((s.highLodDistance + 0.5f * dither - d) / dither);
+                    float nearFar = Mathf.Clamp01((s.farLodDistance + 0.5f * dither - d) / dither);
+                    v = full * v + (nearFar - full) * GrassSystem.LevelVertices(s, 1) + (1f - nearFar) * GrassSystem.LevelVertices(s, 2);
+                }
+                sum += d * keep * v;
+            }
+            return sum;
         }
 
         // A slot's blade records as strings of their 8 words (order kept).

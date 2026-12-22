@@ -161,6 +161,7 @@ float3 GrassGlancingDir(float3 V, float3 T, float3 B, float3 N)
 #define GRASS_STRAW_NOD_P2 0.12     // the nod (record bend): p2 / p3 move along the tilt direction by this x bend x h
 #define GRASS_STRAW_NOD_P3 0.35
 #define GRASS_STRAW_HEAD_SEGS 4u    // a headed stem's head segments (strips of 8+ segments; 1 below that)
+#define GRASS_STRAW_LOW_HEAD_SEGS 2u // ... of 4-7 segment strips (meadow pass Task 6: a meadowLod layer's low / far stem)
 #define GRASS_STRAW_NODE_SOFT 0.01  // t either side of a node over which its turn eases in
 #define GRASS_STRAW_NODE_BAND 0.012 // t half-width of a node's widen / darken bump (only the node's own row reaches 1)
 #define GRASS_STRAW_SIDE_BIAS 0.1   // the strip's across direction leans this much toward the record's sideDir (stable
@@ -208,10 +209,15 @@ void GrassStrawControlPoints(GrassBladeParams b, float3 windVec, float3 sway, fl
 
 // Row -> t on a straw: the head's GRASS_STRAW_HEAD_SEGS segments evenly over [top, 1]; the stem's rows piecewise linear
 // through 0, nodeA, nodeB, top, so a vertex row sits exactly on each node (a crisp kink). Short strips (the 3-segment
-// shadow caster) keep one row on node A.
+// shadow caster) keep one row on node A; 4-7 segment strips (meadow LOD's low / far stems) give the head 2 segments.
+uint GrassStrawHeadSegsOf(uint segs, float top)
+{
+    return top < 1.0 ? (segs >= 8u ? GRASS_STRAW_HEAD_SEGS : (segs >= 4u ? GRASS_STRAW_LOW_HEAD_SEGS : 1u)) : 0u;
+}
+
 float GrassStrawRowT(uint row, uint segs, GrassStrawShape sh)
 {
-    uint H = sh.top < 1.0 ? (segs >= 8u ? GRASS_STRAW_HEAD_SEGS : 1u) : 0u;
+    uint H = GrassStrawHeadSegsOf(segs, sh.top);
     uint S = segs - min(H, segs - 1u);
     if (row >= S) return H == 0u ? 1.0 : lerp(sh.top, 1.0, (float)(row - S) / (float)(segs - S));
     float fr = (float)row, fs = (float)S;

@@ -298,11 +298,20 @@ MonoBehaviour:
   maxLevel: 0
   thinStart: 24
   fadeEnd: 32
-  highLodDistance: 33
-  morphRange: 0.5
+  highLodDistance: 12.5
+  morphRange: 1.5
   vertexTipBias: 1.6
   highLodSegments: 65
   shortBladeHeight: 0
+  meadowLod: 1
+  farLodDistance: 21
+  lodDither: 2
+  lowLodStemSegments: 5
+  lowLodPieces: 4
+  lowLodPieceRows: 3
+  farLodStemSegments: 3
+  farLodPieces: 3
+  farLodPieceRows: 3
   minBladePixels: 0
   maxPixelWiden: 3
   occlusionCulling: 1

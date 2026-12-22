@@ -220,6 +220,24 @@ public class GrassSettings : ScriptableObject
     [Range(3, GrassSystem.MaxHighSegments)] public int highLodSegments = 7;
     [Tooltip("Metres. Within highLodDistance, blades shorter than this draw as two 3-segment blades (the second re-hashed, offset 6 cm) instead of one 7-segment blade.")]
     public float shortBladeHeight = 0.3f;
+    [Tooltip("Meadow LOD (meadow pass Task 6; straw and flower layers): three detail levels, each its own strip and indirect draw - full within highLodDistance, low to farLodDistance, far to fadeEnd. The low and far strips keep the stem with fewer rows and collapse the pendant pieces (straws) or head lobes (flowers, weeds) to a few, widened so their colour and cover stay; over morphRange before each switch a plant morphs into the next level's shape (dropped pieces narrow away, kept ones widen), and lodDither spreads each plant's switch. Shadows use the low strip (shadowFullStrip) or the far one (a 3-segment stem, as before). Off: the grass / thatch LOD (7 -> 3 segments).")]
+    public bool meadowLod = false;
+    [Tooltip("Metres (meadowLod): the low -> far switch, between highLodDistance and fadeEnd.")]
+    public float farLodDistance = 20f;
+    [Tooltip("Metres (meadowLod): each plant's switch distances are pulled in by up to this much (a per-plant hash, the same in CSCull and Grass.shader), so a switch never forms a ring.")]
+    public float lodDither = 2f;
+    [Tooltip("Stem segments of the low strip (meadowLod). Straws: 5 = rows on the root, node A, halfway up, the head's base and middle, the tip (8 and more keep the full stem's 4 head segments); flowers and weeds: 5, the full stem.")]
+    [Range(2, 12)] public int lowLodStemSegments = 5;
+    [Tooltip("Pieces the low strip keeps (meadowLod): straw pendants (an evenly spaced subset of the full strip's, widened by sqrt(full / kept)) or flower / weed head lobes (at most GrassSystem.MaxLodLobes; which ones per head type: GrassSystem.FlowerLodLobes).")]
+    [Range(0, 10)] public int lowLodPieces = 4;
+    [Tooltip("Rows per kept piece / lobe of the low strip: 5 = the full shape, 3 = collapsed to its rows 0, 2, 4 (a kite; flower and weed lobes widen 1.35x to keep their area).")]
+    [Range(3, 5)] public int lowLodPieceRows = 3;
+    [Tooltip("Stem segments of the far strip (meadowLod): 3 = root, node A, the head's base, the tip (a stem with a coloured tip; the old 3-segment shadow caster).")]
+    [Range(2, 12)] public int farLodStemSegments = 3;
+    [Tooltip("Pieces / lobes the far strip keeps (meadowLod), as lowLodPieces.")]
+    [Range(0, 10)] public int farLodPieces = 2;
+    [Tooltip("Rows per kept piece / lobe of the far strip (3 or 5), as lowLodPieceRows.")]
+    [Range(3, 5)] public int farLodPieceRows = 3;
     [Tooltip("Anti-aliasing: a blade is never drawn narrower than this many pixels. Blades farther out widen and the cull keeps the same fraction of them, so the covered ground stays the same (fewer, wider blades) instead of sub-pixel blades sparkling as the camera moves. 0 = off.")]
     [Range(0f, 3f)] public float minBladePixels = 1f;
     [Tooltip("The most a blade widens for minBladePixels (beyond that distance blades thin below it again).")]
@@ -260,7 +278,7 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 0.2f)] public float shadowDepthOffset = 0.03f;
     [Tooltip("Beyond shadowDistance blades cast nothing, so they would look brighter than the self-shadowed near field. This darkens their sun light toward the root, x (1 - t), by up to this much, faded in over the same band. 0 = off.")]
     [Range(0f, 1f)] public float shadowFakeStrength = 0.3f;
-    [Tooltip("The shadow bin draws the full high-LOD strip instead of the 3-segment one (a flower layer: its heads are rows past the stem, so a 3-segment caster would drop them). Off for grass (the main layer leaves it off).")]
+    [Tooltip("The shadow bin draws the full high-LOD strip instead of the 3-segment one (a flower layer: its heads are rows past the stem, so a 3-segment caster would drop them); with meadowLod the low strip (heads collapsed, meadow pass Task 6). Off for grass (the main layer leaves it off).")]
     public bool shadowFullStrip = false;
 
     [Tooltip("GrassLab's ground when its own groundMaterial is empty: soil near, the grass colour painted in far away (GrassLabGround.shader). TODO(sandterrain): the real terrain shader gets GrassFarColor later.")]
@@ -464,6 +482,8 @@ public class GrassSettings : ScriptableObject
         highLodDistance = Mathf.Max(0f, highLodDistance);
         morphRange = Mathf.Clamp(morphRange, 0.01f, Mathf.Max(0.01f, highLodDistance));
         shortBladeHeight = Mathf.Max(0f, shortBladeHeight);
+        farLodDistance = Mathf.Max(farLodDistance, highLodDistance);
+        lodDither = Mathf.Max(0f, lodDither);
         shadowDistance = Mathf.Max(0f, shadowDistance);
         shadowFadeBand = Mathf.Clamp(shadowFadeBand, 0f, shadowDistance);
         slotCapacity = Mathf.Clamp(slotCapacity, 64, 1 << 18);

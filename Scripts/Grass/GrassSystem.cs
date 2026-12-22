@@ -46,11 +46,46 @@ public sealed class GrassSystem : System.IDisposable
     // The old 1-triangle LOD is gone (as in GoT; a triangle cannot morph from the 3-segment blade without popping).
     // Offline estimate (Task 6 report): the far ring now dominates the vertex count, ~2x the old scheme in total; if
     // the GPU timing says so, a 1-triangle bin past ~40 m is the first thing to bring back. = GRASS_LOD_COUNT.
-    public const int LodCount = 2;
+    // Meadow pass Task 6: a third bin, 2 = far, filled only by a meadowLod layer (straws, stands, flowers, weeds: full /
+    // low / far strips, each its own index range and args); grass and thatch never bin into it and skip its draw.
+    public const int LodCount = 3, FarLevel = 2;
     public const int HighSegments = 7, LowSegments = 3;
     // Segments per LOD bin of this instance: the high strip has GrassSettings.highLodSegments (7 for grass; a straw layer
-    // more, Task 4), the low one always LowSegments.
+    // more, Task 4), the low one LowSegments (a meadowLod layer: its low strip), the far one a meadowLod layer's far strip
+    // (grass: LowSegments, never drawn).
     readonly int[] _lodSegments;
+    readonly bool _meadow;
+    readonly int _shadowLevel, _shadowRegion;
+    // FlowerLodUniforms' cache (fix round 1): computed once per settings.version, for meadowLod layers only
+    int _flLodVersion = int.MinValue;
+    // Meadow LOD (meadow pass Task 6, GrassSettings.meadowLod): a low or far strip = the stem (its own segment count) +
+    // pieces (straw pendants / flower and weed head lobes) of rows rows each (5 the full shape, 3 collapsed to the full
+    // piece's rows 0, 2, 4). = Grass.shader _GrassStripLod.
+    public struct LodStrip
+    {
+        public int stem, pieces, rows;
+        public int Segments => pieces > 0 ? stem + pieces * rows : stem;
+    }
+    // Head lobes a flower / weed low or far strip can keep (FlowerLodMap packs 4 x 5 bits into a float).
+    public const int MaxLodLobes = 4;
+    static LodStrip Strip(int stem, int pieces, int rows) => new LodStrip
+    {
+        stem = Mathf.Clamp(stem, 2, StrawStemSegments), pieces = Mathf.Clamp(pieces, 0, StrawMaxPieces), rows = rows >= 4 ? StrawPieceSegments : 3,
+    };
+    // A flower / weed layer (a _GRASS_FLOWER material) keeps at most MaxLodLobes head lobes per level (fix round 1).
+    static bool FlowerVariant(GrassSettings s) => s.material != null && s.material.IsKeywordEnabled("_GRASS_FLOWER");
+    public static LodStrip LowStrip(GrassSettings s) =>
+        Strip(s.lowLodStemSegments, FlowerVariant(s) ? Mathf.Min(s.lowLodPieces, MaxLodLobes) : s.lowLodPieces, s.lowLodPieceRows);
+    public static LodStrip FarStrip(GrassSettings s) =>
+        Strip(s.farLodStemSegments, FlowerVariant(s) ? Mathf.Min(s.farLodPieces, MaxLodLobes) : s.farLodPieces, s.farLodPieceRows);
+    public static int LowSegmentsOf(GrassSettings s) => s.meadowLod ? Mathf.Min(LowStrip(s).Segments, MaxHighSegments) : LowSegments;
+    public static int FarSegmentsOf(GrassSettings s) => s.meadowLod ? Mathf.Min(FarStrip(s).Segments, MaxHighSegments) : LowSegments;
+    // The level the shadow bin draws: grass the 3-segment low strip (shadowFullStrip: the high one); a meadowLod layer its
+    // low strip (shadowFullStrip: collapsed heads still cast) or its far one (the plain straws' 3-segment stem, as before).
+    public static int ShadowLevelOf(GrassSettings s) => s.meadowLod ? (s.shadowFullStrip ? 1 : FarLevel) : (s.shadowFullStrip ? 0 : 1);
+    // Vertices of level l's strip (2 x segments + 1).
+    public static int LevelVertices(GrassSettings s, int l) =>
+        2 * (l == 0 ? HighSegmentsOf(s) : l == 1 ? LowSegmentsOf(s) : FarSegmentsOf(s)) + 1;
     public static int HighSegmentsOf(GrassSettings s) => Mathf.Clamp(s.highLodSegments, LowSegments, MaxHighSegments);
     // The longest high strip (131 vertices) and the flower layer's (Task 6): 5 stem segments + 12 head lobes x 5
     // (= Grass.shader GRASS_FLOWER_SEGS; a shorter strip draws the stems only).
@@ -212,7 +247,11 @@ public sealed class GrassSystem : System.IDisposable
         kFlowerAccent = Shader.PropertyToID("_GrassFlowerAccent"), kWeedKind = Shader.PropertyToID("_GrassWeedKind"), kWeed = Shader.PropertyToID("_GrassWeed"),
         kCluster5 = Shader.PropertyToID("_GrassCluster5"), kCluster6 = Shader.PropertyToID("_GrassCluster6"), kGrassStraw2 = Shader.PropertyToID("_GrassStraw2"),
         kKindPendant = Shader.PropertyToID("_GrassKindPendant"), kKindPendant2 = Shader.PropertyToID("_GrassKindPendant2"),
-        kKindPendant3 = Shader.PropertyToID("_GrassKindPendant3");
+        kKindPendant3 = Shader.PropertyToID("_GrassKindPendant3"),
+        kFarLodDist = Shader.PropertyToID("_FarLodDist"), kLodDither = Shader.PropertyToID("_LodDither"),
+        kStripLod = Shader.PropertyToID("_GrassStripLod"), kStripLod2 = Shader.PropertyToID("_GrassStripLod2"),
+        kFlowerLod = Shader.PropertyToID("_GrassFlowerLod"), kFlowerLodAlt = Shader.PropertyToID("_GrassFlowerLodAlt"),
+        kStripLod3 = Shader.PropertyToID("_GrassStripLod3"), kShadowRegion = Shader.PropertyToID("_ShadowRegion");
 
     // 1x1 linear fallback (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5).
     static Texture2D s_neutralGrassMap, s_neutralTypeMap;
@@ -229,6 +268,8 @@ public sealed class GrassSystem : System.IDisposable
         _kindPendant3 = new Vector4[GrassSettings.MaxTypes];
     readonly Vector4[] _flKind = new Vector4[GrassSettings.MaxTypes], _flKind2 = new Vector4[GrassSettings.MaxTypes], _flKind3 = new Vector4[GrassSettings.MaxTypes],
         _flCentre = new Vector4[GrassSettings.MaxTypes], _flAccent = new Vector4[GrassSettings.MaxTypes], _weedKind = new Vector4[GrassSettings.MaxTypes];
+    // Meadow LOD (meadow pass Task 6): per kind the low / far lobe maps of a flower / weed layer (FlowerLodUniforms).
+    readonly Vector4[] _flLod = new Vector4[GrassSettings.MaxTypes], _flLodAlt = new Vector4[GrassSettings.MaxTypes];
 
     static Texture2D Solid1x1(string name, Color c)
     {
@@ -270,8 +311,13 @@ public sealed class GrassSystem : System.IDisposable
         _capacity = Mathf.Clamp(settings.slotCapacity, 64, 1 << 18);
         _maxSlots = Mathf.Clamp(settings.maxSlots, 1, 2048);
         _lodCapacity = Mathf.Clamp(settings.maxVisiblePerLod, 1024, 1 << 22);
-        _lodSegments = new[] { HighSegmentsOf(settings), LowSegments };
+        _lodSegments = new[] { HighSegmentsOf(settings), LowSegmentsOf(settings), FarSegmentsOf(settings) };
         _shadowFull = settings.shadowFullStrip;
+        _meadow = settings.meadowLod;
+        _shadowLevel = ShadowLevelOf(settings);
+        // meadow pass Task 6 fix round 1: the shadow list's region; grass / thatch never fill the far bin, so they get no
+        // far region (high, low, shadow)
+        _shadowRegion = _meadow ? ShadowBin : FarLevel;
 
         _kClearSlot = _cs.FindKernel("CSClearSlot");
         _kMeasure = _cs.FindKernel("CSMeasure");
@@ -286,10 +332,10 @@ public sealed class GrassSystem : System.IDisposable
         _slotExpected = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 4);
         _slotExpected.SetData(new uint[_maxSlots]);
         _visibleSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 16);
-        _visibleBlades = new GraphicsBuffer(GraphicsBuffer.Target.Structured, BinCount * _lodCapacity, 4);
+        _visibleBlades = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (_shadowRegion + 1) * _lodCapacity, 4);
         // D3D11 refuses raw/structured compute views on an indirect-args
         // buffer, so the kernels write a plain structured mirror and Render
-        // copies it across (64 bytes: 3 bins x 5 args + the occluded count) once the cull has run.
+        // copies it across (84 bytes: 4 bins x 5 args + the occluded count) once the cull has run.
         // One extra word past the draw args holds the occluded count; both buffers keep the same size for CopyBuffer.
         _counters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, kCounterWords, 4);
         _args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, kCounterWords, 4);
@@ -315,8 +361,8 @@ public sealed class GrassSystem : System.IDisposable
             args[l * 5 + 3] = 0;                          // baseVertex
             args[l * 5 + 4] = 0;                          // startInstance
         }
-        // The shadow bin draws the low LOD's strip (a shadowFullStrip layer: the high one).
-        for (int w = 0; w < 5; w++) args[ShadowBin * 5 + w] = args[(_shadowFull ? 0 : LodCount - 1) * 5 + w];
+        // The shadow bin draws the low LOD's strip (a shadowFullStrip layer: the high one; ShadowLevelOf).
+        for (int w = 0; w < 5; w++) args[ShadowBin * 5 + w] = args[_shadowLevel * 5 + w];
         _indices = new GraphicsBuffer(GraphicsBuffer.Target.Index, idx.Count, 2);
         _indices.SetData(idx.ToArray());
         _args.SetData(args);
@@ -339,7 +385,8 @@ public sealed class GrassSystem : System.IDisposable
         Mathf.Clamp(s.slotCapacity, 64, 1 << 18) == _capacity &&
         Mathf.Clamp(s.maxSlots, 1, 2048) == _maxSlots &&
         Mathf.Clamp(s.maxVisiblePerLod, 1024, 1 << 22) == _lodCapacity &&
-        HighSegmentsOf(s) == _lodSegments[0] && s.shadowFullStrip == _shadowFull;
+        HighSegmentsOf(s) == _lodSegments[0] && s.shadowFullStrip == _shadowFull &&
+        s.meadowLod == _meadow && LowSegmentsOf(s) == _lodSegments[1] && FarSegmentsOf(s) == _lodSegments[2];
 
     public Slot Acquire()
     {
@@ -619,6 +666,179 @@ public sealed class GrassSystem : System.IDisposable
         }
     }
 
+    // Meadow LOD strip uniforms (meadow pass Task 6; Grass.shader's straw / flower variants, per draw):
+    //   _GrassStripLod   x stem segments, y pieces / lobes, z rows per piece (3 or 5), w level; zero for level 0 (the full
+    //                    strip, read from _Segments exactly as before) and for every layer without meadowLod
+    //   _GrassStripLod2  x the full strip's pendant room (straws), y the next level's pieces / lobes, z its rows, w its switch
+    //                    distance (m); w 0 = no next level, no morph (the far level, the shadow bin, no meadowLod)
+    public static Vector4 StripLodUniform(GrassSettings s, int level)
+    {
+        if (!s.meadowLod || level <= 0) return Vector4.zero;
+        var st = level == 1 ? LowStrip(s) : FarStrip(s);
+        return new Vector4(st.stem, st.pieces, st.rows, level);
+    }
+
+    // _GrassStripLod3 (fix round 1): x the next level's stem segments (its seed head's rows), 0 where _GrassStripLod2.w is 0
+    public static Vector4 StripLodUniform3(GrassSettings s, int level, bool shadowBin)
+    {
+        if (!s.meadowLod || shadowBin || level >= FarLevel) return Vector4.zero;
+        return new Vector4(level == 0 ? LowStrip(s).stem : FarStrip(s).stem, 0f, 0f, 0f);
+    }
+
+    public static Vector4 StripLodUniform2(GrassSettings s, int level, bool shadowBin)
+    {
+        float room = StrawPiecesOf(HighSegmentsOf(s));
+        if (!s.meadowLod || shadowBin || level >= FarLevel) return new Vector4(room, 0f, 0f, 0f);
+        var nx = level == 0 ? LowStrip(s) : FarStrip(s);
+        float sw = level == 0 ? s.highLodDistance : Mathf.Max(s.farLodDistance, s.highLodDistance);
+        return new Vector4(room, nx.pieces, nx.rows, Mathf.Max(sw, 1e-3f));
+    }
+
+    // Meadow LOD lobe maps (meadow pass Task 6; Grass.shader GrassFlowerLodLobe), per kind: x / y the low / far strip's
+    // lobes, 5 bits each (bits 0-3 the head lobe that strip lobe draws, 15 = none; bit 4: its flat parts widen by z / w,
+    // the level's widen, to cover the dropped neighbours). _GrassFlowerLodAlt: the same for the kind's accent geometry
+    // (dandelion seed clocks, poppy buds: hash < flowerAccentChance); kinds without one repeat the normal maps.
+    public static void FlowerLodUniforms(GrassSettings s, Vector4[] lod, Vector4[] alt)
+    {
+        int lowRoom = Mathf.Min(LowStrip(s).pieces, MaxLodLobes), farRoom = Mathf.Min(FarStrip(s).pieces, MaxLodLobes);
+        for (int i = 0; i < GrassSettings.MaxTypes; i++)
+        {
+            var t = s.TypeAt(i < s.TypeCount ? i : 0);
+            for (int a = 0; a < 2; a++)
+            {
+                float lowMap = PackLodMap(FlowerLodLobes(t, lowRoom, a == 1, out float lowW));
+                float farMap = PackLodMap(FlowerLodLobes(t, farRoom, a == 1, out float farW));
+                (a == 0 ? lod : alt)[i] = new Vector4(lowMap, farMap, lowW, farW);
+            }
+        }
+    }
+
+    public static float PackLodMap(List<(int lobe, bool widen)> lobes)
+    {
+        uint m = 0u;
+        for (int j = 0; j < MaxLodLobes; j++)
+        {
+            uint e = j < lobes.Count ? (uint)(Mathf.Clamp(lobes[j].lobe, 0, 14) | (lobes[j].widen ? 16 : 0)) : 15u;
+            m |= e << (5 * j);
+        }
+        return m;   // < 2^20: exact in a float
+    }
+
+    // n of count lobes from first on, evenly spaced (first, first + count / n, ...), each once.
+    static void AddEven(List<(int, bool)> list, int first, int count, int n, bool widen)
+    {
+        for (int i = 0; i < n && count > 0; i++)
+        {
+            int l = first + Mathf.Min(Mathf.RoundToInt(i * (float)count / n), count - 1);
+            if (!list.Contains((l, widen))) list.Add((l, widen));
+        }
+    }
+
+    // The head lobes (Grass.shader GrassFlowerHeadPt / GrassWeedPoint numbering) a low / far strip with room lobes keeps,
+    // per head type, and how much their flat parts widen: the centre disc unwidened plus evenly spaced petals / florets
+    // widened by their share of the dropped ones (a little less: petals overlap); balls keep their crossed discs; weeds
+    // keep their spike / panicle and evenly spaced leaves or pinna pairs (the dandelion rosette's two segments of a leaf
+    // together). Public for the tests.
+    public static List<(int lobe, bool widen)> FlowerLodLobes(GrassType t, int room, bool alt, out float widen)
+    {
+        var list = new List<(int, bool)>();
+        widen = 1f;
+        int r = Mathf.Clamp(room, 0, MaxLodLobes);
+        if (r == 0) return list;
+        int n;
+        switch (t.flowerHead)
+        {
+            case FlowerHead.Daisy:
+            case FlowerHead.Cup:
+            case FlowerHead.Cornflower:
+            {
+                int p = t.flowerHead == FlowerHead.Cornflower ? Mathf.Clamp(t.flowerPetals, 5, 9) : Mathf.Clamp(t.flowerPetals, 3, 11);
+                float k = t.flowerHead == FlowerHead.Cup ? 0.75f : 0.62f;
+                list.Add((0, false));
+                n = Mathf.Max(r - 1, 1);
+                AddEven(list, 1, p, n, true);
+                widen = Mathf.Clamp(k * p / n, 1f, 3.5f);
+                break;
+            }
+            case FlowerHead.Clustered:
+            {
+                // the top head's discs first; a side head only with its pedicel (lobes 3 pedicel, 4..6 its discs), so
+                // nothing floats (fix round 1)
+                int heads = Mathf.Clamp(t.flowerPetals, 1, 3);
+                // far must be a subset of low (a lobe low lacks has nothing to grow from: it would pop in at the switch)
+                int[] order = heads < 2 ? new[] { 0, 1, 2 } : r >= 4 ? new[] { 0, 1, 3, 4 } : r == 3 ? new[] { 0, 3, 4 } : new[] { 0, 1 };
+                foreach (int l in order)
+                    if (list.Count < r) list.Add((l, false));
+                break;
+            }
+            case FlowerHead.Ball:
+                for (int l = 0; l < r; l++) list.Add((l, false));
+                break;
+            case FlowerHead.Dandelion:
+                if (alt) { foreach (int l in new[] { 0, 2, 4, 1 }) if (list.Count < r) list.Add((l, false)); break; }
+                list.Add((0, false));
+                n = Mathf.Max(r - 1, 1);
+                AddEven(list, 1, 8, n, true);
+                widen = Mathf.Clamp(0.6f * 8f / n, 1f, 3.5f);
+                break;
+            case FlowerHead.Poppy:
+                if (alt) { for (int l = 0; l < Mathf.Min(r, 5); l++) list.Add((l, false)); break; }
+                list.Add((1, false));
+                n = Mathf.Max(r - 1, 1);
+                AddEven(list, 2, 4, n, true);
+                widen = Mathf.Clamp(0.7f * 4f / n, 1f, 3.5f);
+                break;
+            case FlowerHead.Yarrow:
+                list.Add((0, true));
+                n = Mathf.Max(r - 1, 1);
+                AddEven(list, 1, 8, n, true);
+                widen = Mathf.Clamp(0.55f * 9f / r, 1f, 3f);
+                break;
+            case FlowerHead.Plantain:
+            {
+                int leaves = Mathf.Clamp(t.flowerPetals, 1, 9);
+                list.Add((9, false));
+                n = Mathf.Max(r - 1, 1);
+                AddEven(list, 0, leaves, n, true);
+                widen = Mathf.Clamp(0.6f * leaves / n, 1f, 2.2f);
+                break;
+            }
+            case FlowerHead.DandelionRosette:
+            {
+                int leaves = Mathf.Clamp(t.flowerPetals, 1, 6);
+                n = Mathf.Max(r / 2, 1);
+                for (int i = 0; i < n; i++)
+                {
+                    int leaf = Mathf.Min(Mathf.RoundToInt(i * (float)leaves / n), leaves - 1);
+                    if (list.Count + 2 <= r) { list.Add((2 * leaf, true)); list.Add((2 * leaf + 1, true)); }
+                }
+                widen = Mathf.Clamp(0.6f * leaves / n, 1f, 2.2f);
+                break;
+            }
+            case FlowerHead.Fern:
+            {
+                // the main frond's pinna pairs (its rachis is the stem rows); with room for 3+, the second frond's rachis
+                // (lobe 6) and its middle pinna pair, so its pinnae never float (fix round 1)
+                int n1 = r >= 3 ? r - 2 : r;
+                AddEven(list, 0, 6, n1, true);
+                if (r >= 3) { list.Add((6, false)); list.Add((9, true)); }
+                widen = Mathf.Clamp(0.6f * 6f / n1, 1f, 2.5f);
+                break;
+            }
+            case FlowerHead.Sorrel:
+            {
+                int leaves = Mathf.Clamp(t.flowerPetals, 1, 4);
+                int n1 = Mathf.Max(r / 2, 1);
+                AddEven(list, 0, leaves, n1, true);
+                AddEven(list, 4, 8, r - n1, true);   // rust seed branches up the panicle
+                widen = Mathf.Clamp(0.4f * 8f / Mathf.Max(r - n1, 1), 1f, 2.2f);
+                break;
+            }
+        }
+        if (list.Count > r) list.RemoveRange(r, list.Count - r);
+        return list;
+    }
+
     // Toward the sun for the flower heads: the main light, else a default morning sun.
     static Vector3 TowardSun()
     {
@@ -812,6 +1032,10 @@ public sealed class GrassSystem : System.IDisposable
             _cs.SetFloat(kThinStart, _settings.thinStart);
             _cs.SetFloat(kFadeEnd, fadeEnd);
             _cs.SetFloat(kHighLodDist, _settings.highLodDistance);
+            // meadow pass Task 6: grass never reaches the far bin (no dither: its binning is exactly as before)
+            _cs.SetFloat(kFarLodDist, _meadow ? Mathf.Max(_settings.farLodDistance, _settings.highLodDistance) : 1e30f);
+            _cs.SetFloat(kLodDither, _meadow ? Mathf.Max(0f, _settings.lodDither) : 0f);
+            _cs.SetInt(kShadowRegion, _shadowRegion);
             _cs.SetFloat(kShortBladeHeight, _settings.shortBladeHeight);
             _cs.SetFloat(kBoundsRadius, pad);
             _cs.SetVector(kPixelFloor, pixelFloor);
@@ -853,6 +1077,13 @@ public sealed class GrassSystem : System.IDisposable
         StrawUniforms(_settings, out var straw4, out var strawNode, out var straw2, _kindShape, _kindKink, _kindHead, _kindPendant, _kindPendant2, _kindPendant3);
         // Flowers (Task 6): read only by the _GRASS_FLOWER variant (a flower layer's material).
         FlowerUniforms(_settings, TowardSun(), out var fl1, out var fl2, out var fl3, _flKind, _flKind2, _flKind3, _flCentre, _flAccent, _weedKind);
+        // Meadow LOD (Task 6): read only by the straw / flower variants.
+        if (_meadow && _flLodVersion != _settings.version)
+        {
+            FlowerLodUniforms(_settings, _flLod, _flLodAlt);
+            _flLodVersion = _settings.version;
+        }
+        float lodDither = _meadow ? Mathf.Max(0f, _settings.lodDither) : 0f;
 
         // Shadow casters: the low LOD's strip, never morphing (_GrassLod.z 0), ShadowsOnly, bounded by the cast reach
         // so cascades that cannot hold a caster skip it.
@@ -866,15 +1097,22 @@ public sealed class GrassSystem : System.IDisposable
 
         for (int l = 0; l < (shadows ? BinCount : LodCount); l++)
         {
+            if (l == FarLevel && !_meadow) continue;   // grass / thatch: the far bin stays empty
             bool shadowBin = l == ShadowBin;
+            int level = shadowBin ? _shadowLevel : l;
             var m = _mpb[l];
             m.SetBuffer(kBlades, _blades);
             m.SetBuffer(kVisibleBlades, _visibleBlades);
-            m.SetInt(kLodOffset, l * _lodCapacity);
-            m.SetInt(kSegments, shadowBin ? (_shadowFull ? _lodSegments[0] : LowSegments) : _lodSegments[l]);
+            m.SetInt(kLodOffset, (shadowBin ? _shadowRegion : l) * _lodCapacity);
+            m.SetInt(kSegments, _lodSegments[level]);
             m.SetVector(kBladeSize, bladeSize);
             m.SetVector(kFadeParams, fade);
-            m.SetVector(kGrassLod, new Vector4(_settings.highLodDistance, _settings.morphRange, l == 0 ? 1f : 0f, 0f));
+            m.SetVector(kGrassLod, new Vector4(_settings.highLodDistance, _settings.morphRange, l == 0 ? 1f : 0f, lodDither));
+            m.SetVector(kStripLod, StripLodUniform(_settings, level));
+            m.SetVector(kStripLod2, StripLodUniform2(_settings, level, shadowBin));
+            m.SetVector(kStripLod3, StripLodUniform3(_settings, level, shadowBin));
+            m.SetVectorArray(kFlowerLod, _flLod);
+            m.SetVectorArray(kFlowerLodAlt, _flLodAlt);
             m.SetFloat(kTipBias, _settings.vertexTipBias);
             m.SetVector(kGrassEye, eyeVec);
             m.SetVector(kPixelFloor, pixelFloor);
