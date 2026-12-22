@@ -168,12 +168,24 @@ public class ShrubBuildSettings
     public float tipBuryDepth = 0.1f;
     [Tooltip("A cane must have risen this high (metres, after the fit) before a descent counts as touching down.")]
     public float tipMinRise = 0.3f;
-    [Tooltip("Stiffness floor for every stem (level 0) segment, 0..1 (0 = off): a rooted cane is held at both ends, so it bends less in the wind (target bend x (1 - 0.55 stiffness)).")]
+    [Tooltip("Stiffness floor for every stem (level 0) segment, 0..1 (0 = off): a rooted (buried-tip) cane is held at both ends, so it bends less in the wind (target bend x (1 - 0.55 stiffness)). Ground-aware tips (tipClearance > 0) end free above the ground: leave it 0.")]
     [Range(0f, 1f)] public float caneStiffness = 0f;
     [Tooltip("Leaf volumes whose attach point is lower than this (metres, after the fit) are dropped, so foliage near a descending cane tip does not sit in the ground. 0 = off (the on-condition is > 0, so a missing field can never turn it on).")]
     public float volumeMinHeight = 0f;
     [Tooltip("> 0: a rooting cane ends this high above the ground (metres, its centreline; bramble plan 2026-12-22 Task 2) instead of tipBuryDepth below it. The build cuts the cane where its own path meets the ground (the build's ground lookup, ShrubBuild.Build's groundAt; flat y = 0 without one) + tipClearance, so the arch is shortened, never kinked; the wind step then keeps every segment end at least half of it above the instance's ground grid (ShrubGround.Grid). 0 = off (buried tips, no wind clamp: the hazel).")]
     public float tipClearance = 0f;
+
+    [Header("Wind response (both wind paths; all 1 = the hazel's motion, bit for bit; bramble wind pass 2026-12-22)")]
+    [Tooltip("x the bend each segment's spring pulls toward, per branch level: x stems / canes (0), y branches / side shoots (1), z twigs (2), w volume twigs (3+, the leaf clusters' wood). 1 = the shared per-level constants (ShrubWindModel.Curv).")]
+    public Vector4 windBendByLevel = new Vector4(1f, 1f, 1f, 1f);
+    [Tooltip("x each segment spring's natural frequency and its buffeting, per branch level as windBendByLevel (lower = slower, bigger-looking sway: long whippy canes; higher = quicker, thrashing shoots and leaf twigs). 1 = ShrubWindModel.Hz.")]
+    public Vector4 windFrequencyByLevel = new Vector4(1f, 1f, 1f, 1f);
+    [Tooltip("x every segment spring's damping ratio (lower = more bounce and overshoot after a gust).")]
+    [Range(0.3f, 2f)] public float windDamping = 1f;
+    [Tooltip("x the per-segment buffeting along and across the wind (the wobble of neighbouring shoots apart from each other), per branch level as windBendByLevel. Canes that touch down: keep x near 1 (the ground clamp turns at most 1 rad per segment; a cane driven far into the ground pops).")]
+    public Vector4 windTurbulenceByLevel = new Vector4(1f, 1f, 1f, 1f);
+    [Tooltip("x the leaf volume deformation each volume twig takes on (how far the leaf clusters swing and lag).")]
+    [Range(0f, 3f)] public float windLeafGain = 1f;
 
     [Header("Berries and flowers (off: berryClusterChance 0; bramble plan 2026-12-22 Task 3)")]
     [Tooltip("Share of side-shoot ends (level 1 axis tips) that carry a cluster of berries or flowers (by the shoot's hash). 0 = none: no part records, nothing drawn (the hazel).")]
@@ -201,6 +213,42 @@ public class ShrubBuildSettings
     public int maxFlowers = 40;
     [Tooltip("Nothing of a berry or flower comes closer to the ground than this, metres (the build's ground lookup; flat y = 0 without one): a cluster or item that would is dropped.")]
     public float partGroundClearance = 0.04f;
+
+    // Shrub shell + core plan (2026-12-22). shellInner 0 = off: the leaves fill the volume and nothing below is read (the
+    // old build, bit-identical); also off while ShrubBuild.ShellCoreEnabled is false (GrassLab key 7, the A/B).
+    [Header("Leaf shell + volume core (off: shellInner 0; shrub shell-core plan 2026-12-22)")]
+    [Tooltip("> 0: in every volume with at least coreMinLeaves leaves, the leaves sit only in the outer band of the ellipsoid (blade middles at or beyond this fraction of its radius) and the inside is drawn as one dark, lumpy core (Shrub.shader _SHRUB_CORE). 0 = off.")]
+    [Range(0f, 0.95f)] public float shellInner = 0f;
+    [Tooltip("Shell volumes: the leader and side twigs run out to at least this fraction of the ellipsoid (so the leaves on their outer parts reach the shell).")]
+    [Range(0.5f, 1.1f)] public float shellTwigReach = 0.95f;
+    [Tooltip("Shell volumes: each leaf's tip turns this much toward the outward direction (0 = as the plain build, 1 = straight out).")]
+    [Range(0f, 1f)] public float shellOutward = 0.45f;
+    [Tooltip("A core volume keeps this share of its plain-build leaf allocation (at least coreShellMinLeaves): the core fills what the leaves no longer cover. maxLeaves still caps the plain allocation.")]
+    [Range(0.1f, 1f)] public float shellLeafFraction = 0.55f;
+    [Tooltip("A volume gets a core only when its plain-build leaf allocation (after the maxLeaves cap) reaches this; others keep the plain placement and count, and their leaves are exempt from the takeover and the shadow thinning.")]
+    public int coreMinLeaves = 12;
+    [Tooltip("Fewest leaves (leaflets) a core volume keeps after shellLeafFraction: enough of a shell to hide its core.")]
+    public int coreShellMinLeaves = 10;
+    [Tooltip("Core radius as a fraction of the ellipsoid's (x shellInner is the band's inside: keep it at or below it so the core never pokes through the leaves).")]
+    [Range(0.2f, 1f)] public float coreScale = 0.62f;
+    [Tooltip("Lumps: each core vertex sits up to this share closer to the centre (per-vertex hash).")]
+    [Range(0f, 0.5f)] public float coreLump = 0.22f;
+    [Tooltip("Core colour = the leaf colours x this (shadowed interior foliage); toward the takeover it brightens to the whole-volume look.")]
+    [Range(0f, 1f)] public float coreDarken = 0.42f;
+    [Tooltip("Ambient occlusion of the core: x this at its underside, rising to 1 at its top (and x the leafy breakup).")]
+    [Range(0f, 1f)] public float coreAo = 0.45f;
+    [Tooltip("Leafy edge: share of the silhouette band the leaf-noise cut eats (0 = a smooth blob outline).")]
+    [Range(0f, 1f)] public float coreEdge = 0.65f;
+    [Tooltip("Leaf-noise cells across one ellipsoid radius (breakup of colour and the edge cut).")]
+    public float coreNoiseCells = 5f;
+    [Tooltip("m from the eye: the leaves fade out between these (dropped by their thinning rank, dithered; the compute's takeover) while the core grows to coreFarScale and lightens to the whole-volume look. Past y the core alone (with its leafy edge) stands for the volume.")]
+    public Vector2 coreTakeover = new Vector2(55f, 75f);
+    [Tooltip("Core radius fraction at and past coreTakeover.y (it stands for the whole volume there).")]
+    [Range(0.2f, 1.2f)] public float coreFarScale = 0.95f;
+    [Tooltip("Leaf distance thinning while the core is on (start m, end m, keep fraction at the end): the leaves keep their LOD strips far out, the takeover then drops the rest. Replaces the renderer's / system's thinStart, thinEnd, keepFar.")]
+    public Vector3 coreThinning = new Vector3(18f, 55f, 0.55f);
+    [Tooltip("Share of the leaf shadow casters dropped (by thinning rank) while the core is on: the core casts the volume's shadow.")]
+    [Range(0f, 0.9f)] public float coreShadowThin = 0.5f;
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the
@@ -224,6 +272,17 @@ public static class ShrubLook
         if (sp.barkNormal != null) m.SetTexture(kBarkNormal, sp.barkNormal);
         if (sp.barkMask != null) m.SetTexture(kBarkMask, sp.barkMask);
         if (sp.barkDesaturate >= 0f) m.SetFloat(kBarkDesaturate, Mathf.Clamp01(sp.barkDesaturate));
+    }
+
+    static readonly int kCoreFade = Shader.PropertyToID("_ShrubCoreFade"), kCoreLook = Shader.PropertyToID("_ShrubCoreLook");
+
+    // Shrub.shader _SHRUB_CORE (shrub shell-core plan 2026-12-22): the takeover band + far radius, the interior look.
+    public static void SetCore(MaterialPropertyBlock m, ShrubSpecies sp)
+    {
+        if (sp == null || sp.build == null) return;
+        var b = sp.build;
+        m.SetVector(kCoreFade, new Vector4(b.coreTakeover.x, Mathf.Max(b.coreTakeover.y, b.coreTakeover.x + 0.01f), Mathf.Clamp(b.coreFarScale, 0.05f, 1.5f), 0f));
+        m.SetVector(kCoreLook, new Vector4(Mathf.Clamp01(b.coreDarken), Mathf.Clamp01(b.coreAo), Mathf.Clamp01(b.coreEdge), Mathf.Max(0.5f, b.coreNoiseCells)));
     }
 
     public static void SetParts(MaterialPropertyBlock m, ShrubSpecies sp)

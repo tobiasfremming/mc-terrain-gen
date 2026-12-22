@@ -52,6 +52,9 @@ public sealed class ShrubData
     // below the ground is listed too). Empty for species without rooting canes. CPU only (tests, harness), not uploaded.
     public int[] GroundedTips = System.Array.Empty<int>();
     public int CaneCount;           // level 0 axes (stems / canes)
+    // The species' wind response (ShrubBuildSettings "Wind response"; identity = the shared constants, the hazel), read by
+    // ShrubWindModel.Step; the GPU paths take the same values from the species as uniforms (ShrubWindResponse.Uniforms).
+    public ShrubWindResponse Wind = ShrubWindResponse.Identity;
 
     // Berries and flowers (bramble plan 2026-12-22 Task 3; ShrubBuildSettings.berryClusterChance > 0): clusters at the
     // side-shoot ends, one 32-byte record per berry or flower, pinned to its shoot like a leaf (stalk base on the
@@ -59,6 +62,125 @@ public sealed class ShrubData
     // ShrubLeaf words the cull reads). Empty for species without them (the hazel).
     public ShrubPart[] Parts = System.Array.Empty<ShrubPart>();
     public int BerryCount, FlowerCount;
+
+    // Leaf shell + volume core (shrub shell-core plan 2026-12-22; ShrubBuildSettings.shellInner > 0 and
+    // ShrubBuild.ShellCoreEnabled): one core record per shell volume, in the ShrubLeaf layout the leaf cull reads (see
+    // ShrubCore), and per core ShrubCore.Vertices binding words (segment | t unorm12 << 20: the pin of the volume's leaf
+    // nearest each core vertex, i.e. that leaf's segmentT; the vertex moves by that segment's frame at t, like the leaf).
+    // Core c's words are CoreBind[c x Vertices ..].
+    // Empty without a shell (the hazel / bramble with key 7 off).
+    public ShrubLeaf[] Cores = System.Array.Empty<ShrubLeaf>();
+    public uint[] CoreBind = System.Array.Empty<uint>();
+}
+
+// The volume core (shrub shell-core plan 2026-12-22; Shrub.shader _SHRUB_CORE is the GPU side, keep them in step).
+// One record per shell volume (a ShrubLeaf, so both CSLeafCull kernels cull a core buffer bound as _Leaves; the only
+// compute change of the plan, _ShrubCoreCull, is 0 for the core dispatch):
+//   volumeRank   the volume | thinning rank 0 << 16 (always kept while the keep fraction > 0)
+//   segmentT     the volume's attach segment | t (unorm12) << 20: the cull sphere's centre is the moved attach point
+//   localPos     x core radius fraction (coreScale x the shell's cover, shrunk off berries / flowers), y lump amount
+//                (coreLump), z the shell's cover factor k (information)
+//   sizePetiole  f16 reach (every core vertex at coreFarScale lies within it of the attach point along the twig chain:
+//                rotations about the chain's pivots never carry it farther) | f16 0 << 16
+//   tipOct       0;  rollHash  the volume's hash
+// The mesh: a lat-long ellipsoid from SV_VertexID. Vertex 0 the top pole (+Y of the volume frame), 1 the bottom pole,
+// 2 + 8 r + k ring r (0..4, polar angle pi (r + 1) / 6) at azimuth 2 pi k / 8. Near 80 triangles over all 42 vertices,
+// far 48 over the poles + rings 0, 2, 4 (a subset of the near vertices: the LOD switch changes only the outline).
+// Rest vertex = centre + rotation (dir x radii x scale x (1 - lump x hash01(ShrubBuildHash(volume hash, vid)))).
+public static class ShrubCore
+{
+    public const int Rings = 5, Sides = 8, Vertices = 2 + Rings * Sides;   // 42
+    public const int NearIndexCount = 240, FarIndexCount = 144;
+
+    public static Vector3 Dir(int vid)
+    {
+        if (vid <= 0) return Vector3.up;
+        if (vid == 1) return Vector3.down;
+        int r = (vid - 2) / Sides, k = (vid - 2) % Sides;
+        float th = Mathf.PI * (r + 1) / (Rings + 1), ph = 2f * Mathf.PI * k / Sides;
+        float st = (float)Math.Sin(th);
+        return new Vector3(st * (float)Math.Cos(ph), (float)Math.Cos(th), st * (float)Math.Sin(ph));
+    }
+
+    // = ShrubBuild.Hash / ShrubBuildHash
+    public static uint Hash(uint a, uint b)
+    {
+        uint h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u) * 0x85EBCA77u;
+        h ^= h >> 15; h *= 0x2C1B3C6Du;
+        h ^= h >> 12; h *= 0x297A2D39u;
+        h ^= h >> 15;
+        return h;
+    }
+
+    public static float Lump(uint volumeHash, int vid, float amount) => 1f - amount * ((Hash(volumeHash, (uint)vid) >> 8) * (1f / 16777216f));
+
+    // = ShrubCoreLump (Shrub.shader): rings 1 and 3 exist only in the near mesh; they take the mean of their far-ring
+    // neighbours' lumps (vid -+ 8), so they never sink inside the far mesh that casts the core's shadow.
+    public static float VertexLump(uint volumeHash, int vid, float amount)
+    {
+        float H(int v) => (Hash(volumeHash, (uint)v) >> 8) * (1f / 16777216f);
+        float h = H(vid);
+        if (vid >= 2 && (((vid - 2) / Sides) & 1) != 0) h = 0.5f * (H(vid - Sides) + H(vid + Sides));
+        return 1f - amount * h;
+    }
+
+    // The rest position of core vertex vid at radius fraction scale (object space).
+    public static Vector3 RestVertex(in ShrubLeafVolume vol, int vid, float scale, float lump)
+    {
+        Vector3 d = Dir(vid), r = vol.Radii;
+        Vector3 local = new Vector3(d.x * r.x, d.y * r.y, d.z * r.z) * (scale * VertexLump(vol.hash, vid, lump));
+        return vol.Centre + vol.Rotation * local;
+    }
+
+    // = CSLeafCull (both computes): the rank a leaf must stay under to be drawn at distance d (thin = _ShrubThin, cull =
+    // _ShrubCoreCull: the takeover band x, y and the shadow share z; zero = the old cull). shadow: the caster test.
+    // coreless: the leaf's volume has no core (attachPoint.w < 0): no takeover, no shadow thinning.
+    public static float LeafKeep(float d, Vector4 thin, Vector4 cull, bool shadow = false, bool coreless = false)
+    {
+        float keep = Mathf.Lerp(1f, thin.w, Smooth(thin.x, Mathf.Max(thin.y, thin.x + 1e-3f), d));
+        float k = keep;
+        if (coreless) return k;
+        if (cull.y > 0f) k = Mathf.Min(k, keep * (1f - Smooth(cull.x, cull.y, d)));
+        if (shadow && cull.z > 0f) k = Mathf.Min(k, keep * (1f - cull.z));
+        return k;
+    }
+
+    // = HLSL smoothstep
+    public static float Smooth(float a, float b, float x)
+    {
+        float t = Mathf.Clamp01((x - a) / (b - a));
+        return t * t * (3f - 2f * t);
+    }
+
+    public static float Scale(in ShrubLeaf core) => core.localPos.x;
+    public static float LumpAmount(in ShrubLeaf core) => core.localPos.y;
+    public static float Reach(in ShrubLeaf core) => core.BladeLength;
+    public static int BindSegment(uint w) => (int)(w & 0xFFFFFu);
+    public static float BindT(uint w) => (w >> 20) / 4095f;
+
+    // Near (0 .. 239): 2 caps x 8 + 4 bands x 16 triangles; far (240 ..): caps on rings 0 / 4 + bands 0-2, 2-4.
+    public static ushort[] Indices()
+    {
+        var idx = new System.Collections.Generic.List<ushort>(NearIndexCount + FarIndexCount);
+        void T(int a, int b, int c) { idx.Add((ushort)a); idx.Add((ushort)b); idx.Add((ushort)c); }
+        int V(int r, int k) => 2 + r * Sides + (k % Sides);
+        void Mesh(int[] rings)
+        {
+            for (int k = 0; k < Sides; k++) T(0, V(rings[0], k + 1), V(rings[0], k));
+            for (int j = 0; j + 1 < rings.Length; j++)
+                for (int k = 0; k < Sides; k++)
+                {
+                    int a = rings[j], b = rings[j + 1];
+                    T(V(a, k), V(a, k + 1), V(b, k));
+                    T(V(a, k + 1), V(b, k + 1), V(b, k));
+                }
+            int last = rings[rings.Length - 1];
+            for (int k = 0; k < Sides; k++) T(1, V(last, k), V(last, k + 1));
+        }
+        Mesh(new[] { 0, 1, 2, 3, 4 });
+        Mesh(new[] { 0, 2, 4 });
+        return idx.ToArray();
+    }
 }
 
 public sealed class ShrubBarkGeometry

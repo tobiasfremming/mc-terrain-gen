@@ -108,6 +108,16 @@ public class GrassLabController : MonoBehaviour
         _s = new State { pos = t.position, flying = false, grounded = false };
     }
 
+    // Puts the rig at pos looking along yaw / pitch (degrees, pitch > 0 looks down), walking or flying (GpuFloraLab's jump
+    // keys; flying keeps an overview where it is). Call after Init.
+    public void Teleport(Vector3 pos, float yaw, float pitch, bool flying)
+    {
+        _yaw = yaw;
+        _pitch = Mathf.Clamp(pitch, -89f, 89f);
+        _s = new State { pos = pos, flying = flying, grounded = false };
+        transform.SetPositionAndRotation(pos, Quaternion.Euler(_pitch, _yaw, 0f));
+    }
+
     void Update()
     {
         if (_ground == null) return;

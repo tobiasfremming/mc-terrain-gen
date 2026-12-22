@@ -29,6 +29,7 @@ public static class Species {
       else if (t == typeof(bool)) f.SetValue(s, F(1) != 0f);
       else if (t == typeof(Vector2)) f.SetValue(s, new Vector2(F(1), F(2)));
       else if (t == typeof(Vector3)) f.SetValue(s, new Vector3(F(1), F(2), F(3)));
+      else if (t == typeof(Vector4)) f.SetValue(s, new Vector4(F(1), F(2), F(3), F(4)));
       else if (t == typeof(Vector2Int)) f.SetValue(s, new Vector2Int((int)F(1), (int)F(2)));
       else if (t == typeof(int[])) f.SetValue(s, p.Skip(1).Select(x => (int)float.Parse(x, CultureInfo.InvariantCulture)).ToArray());
       else { unknown.Add(p[0] + ":" + t.Name); continue; }
@@ -37,6 +38,8 @@ public static class Species {
     Console.WriteLine($"species: {set} build fields from {System.IO.Path.GetFileName(path)}" + (unknown.Count > 0 ? " UNKNOWN " + string.Join(",", unknown) : "") + (IterationsOverride >= 0 ? " iterationsOverride " + IterationsOverride : ""));
     return s;
   }
+  // the species' leaf look the fullness model needs (run_shrub.py writes SHRUB_WIDTH from bladeWidthRatio; hazel default)
+  public static float WidthRatio => float.TryParse(Environment.GetEnvironmentVariable("SHRUB_WIDTH"), NumberStyles.Float, CultureInfo.InvariantCulture, out float w) ? w : 0.82f;
   public static uint[] VariantSeeds() {
     string v = Environment.GetEnvironmentVariable("SHRUB_SEEDS");
     if (string.IsNullOrEmpty(v)) return new uint[] { 11, 23, 37, 41, 59, 73 };

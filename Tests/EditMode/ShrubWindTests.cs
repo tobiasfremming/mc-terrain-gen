@@ -196,5 +196,43 @@ namespace TerrainGen.Tests
             }
             finally { Release(d); }
         }
+        // Per-species wind response (bramble wind pass 2026-12-22): the hazel's (no fields set) is the identity, so both
+        // computes get all-zero uniforms (= the shared constants); the bramble's whippier response stays finite and inside
+        // its clamps at 30 m/s gusting, and its tips stay above the ground under the clamp (flat ground grid).
+        [Test]
+        public void WindResponse_HazelIdentity_BrambleStable()
+        {
+            var hz = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(SpeciesPath);
+            ShrubWindResponse.From(hz.build).Uniforms(out Vector4 b, out Vector4 f, out Vector4 t, out Vector4 r);
+            Assert.That(b == Vector4.zero && f == Vector4.zero && t == Vector4.zero && r == Vector4.zero, Is.True, "hazel response = identity");
+            const string BramblePath = "Assets/TerrainGen/Config/Shrub/BrambleShrub.asset";
+            var br = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(BramblePath);
+            Assert.That(br, Is.Not.Null, BramblePath);
+            Assert.That(br.build.caneStiffness, Is.EqualTo(0f), "ground-aware canes end free: no stiffness floor");
+            ShrubData d = ShrubBuild.Build(br, br.variantSeeds[0]);
+            try
+            {
+                Assert.That(d.Wind.BendAt(1), Is.GreaterThan(1f), "the bramble's side shoots bend more than the shared constants");
+                ShrubGround.Footprint(d, 0.5f, out Vector2 lo, out Vector2 hi);
+                var g = ShrubGround.Grid.Build(null, lo, hi);
+                float lift = 0.5f * br.build.tipClearance, dt = 1f / 60f, lowest = 1e9f;
+                var st = ShrubWindModel.CreateState(d);
+                ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true, null, g, lift);
+                for (int k = 0; k < 180; k++)
+                {
+                    float tt = k * dt;
+                    ShrubWindModel.Step(d, st, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(tt * 3f + p.x)), -4.5f, 9f * Mathf.Cos(tt * 2.3f), 1f), dt, tt, false, null, g, lift);
+                }
+                for (int i = 0; i < d.Segments.Length; i++)
+                {
+                    var fr = st.frames[i];
+                    Assert.That(Finite(fr.q1) && Mathf.Abs(fr.q1.magnitude - 1f) < 1e-3f, Is.True, "segment " + i);
+                    Assert.That(st.rot[i].magnitude, Is.LessThanOrEqualTo(ShrubWindModel.MaxLocal + 1e-4f));
+                    if (d.Segments[i].End.y > 0.02f) lowest = Mathf.Min(lowest, ShrubWindModel.MovePoint(fr, d.Segments[i], 1f, d.Segments[i].End).y);
+                }
+                Assert.That(lowest, Is.GreaterThanOrEqualTo(0f), "segment ends above the flat ground under the clamp");
+            }
+            finally { Release(d); }
+        }
     }
 }

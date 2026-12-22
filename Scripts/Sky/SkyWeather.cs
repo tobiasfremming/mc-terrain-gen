@@ -287,6 +287,8 @@ public sealed class SkyWeather : ISkyModule
     public static float SnowAt(Vector3 world) => s_active != null ? s_active._precip.At(world, s_active._grid).y : 0f;
     // How wet the ground round the camera is, 0..1: half a minute of rain to get wet, four to dry. In shaders: _SkyRain.z, and Shaders/Sky/SkyWet.hlsl for the look.
     public static float Wetness { get; private set; }
+    // Soaked (1) or dry (0) at once; from there the weather goes on.
+    public static void Soak(float wet) { if (s_active != null) Wetness = Mathf.Clamp01(wet); }
     // Air temperature, deg C.
     public static float TemperatureAt(Vector3 world) => s_active != null && s_active._grid.Version > 0 ? s_active._grid.At(new Vector2(world.x, world.z) * 0.001f).temperature - 0.0065f * (world.y - s_active._seaLevel) : 15f;
     // A strike: where (world, m: the foot of the bolt, or the light in the cloud) and how strong 0..1, in the frame its light comes. Sound is 1 s later per 340 m.

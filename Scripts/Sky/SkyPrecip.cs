@@ -22,7 +22,7 @@ public sealed class SkyPrecip
         kRight = Id("_PrRight"), kUp = Id("_PrUp"), kForward = Id("_PrForward"), kSize = Id("_PrSize"), kEye = Id("_PrEye"), kDepthParams = Id("_PrDepthParams"), kDepth = Id("_PrDepth"),
         kColorIn = Id("_PrColorIn"), kSunIn = Id("_PrSunIn"), kColorOut = Id("_PrColorOut"), kSunOut = Id("_PrSunOut"), kCloudData = Id("_SkyCloudData"),
         kDrops = Id("_PrDrops"), kCover = Id("_PrCover"), kBoxMin = Id("_PrBoxMin"), kBoxSize = Id("_PrBoxSize"), kMove = Id("_PrMove"), kWind = Id("_PrWind"), kWindTex = Id("_WindTex"),
-        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"), kLightGain = Id("_PrLight"), kUpLight = Id("_PrUpLight"), kSideLight = Id("_PrSideLight"),
+        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"), kLightGain = Id("_PrLight"), kSunGain = Id("_PrSunLight"), kUpLight = Id("_PrUpLight"), kSideLight = Id("_PrSideLight"),
         kL = Id("_SkyRainL"), kD = Id("_SkyRainD"), kN = Id("_SkyRainN"), kFall = Id("_SkyRainFall"), kLook = Id("_SkyRainLook"), kArea = Id("_SkyRainArea"), kMap = Id("_SkyRainMap"),
         kOutTex = Id("_SkyPrecipTex"), kOutSun = Id("_SkyPrecipSun"), kOutSize = Id("_SkyPrecipSize");
     static int Id(string s) => Shader.PropertyToID(s);
@@ -360,7 +360,8 @@ public sealed class SkyPrecip
         _material.SetVector(kDraw, new Vector4(count, _share, 1f / 32f, (float)(_seconds % 600.0)));
         _material.SetVector(kCamera, new Vector4(_velocity.x, _velocity.y, _velocity.z, s.dropOpacity));
         var a = f.settings.atmosphere;
-        _material.SetFloat(kLightGain, 1f / Mathf.Max(0.05f, Mathf.Lerp(a.nightOnScene, a.dayOnScene, SkyCelestial.Smooth(-0.06f, 0.05f, f.toSun.y))));     // SkySystem.LightScene
+        _material.SetFloat(kLightGain, 1f / Mathf.Max(0.05f, SkySystem.SkyOnScene(a, f.toSun.y)));     // drops get the whole light: SkySystem.LightScene
+        _material.SetFloat(kSunGain, 1f / Mathf.Max(0.05f, SkySystem.Active != null ? SkySystem.Active.LightOnScene : 1f));
         // the ambient light as colours: a strike's flash is in the probe while the cameras draw, and the shader adds it itself
         RenderSettings.ambientProbe.Evaluate(s_dirs, _around);
         _material.SetVector(kUpLight, _around[0]); _material.SetVector(kSideLight, 0.25f * (_around[1] + _around[2] + _around[3] + _around[4]));

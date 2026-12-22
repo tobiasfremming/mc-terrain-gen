@@ -56,6 +56,22 @@ MonoBehaviour:
     leafSpread: {x: 50, y: 80}
     faceOutward: 0.35
     faceJitter: 22
+    shellInner: 0.7
+    shellTwigReach: 0.95
+    shellOutward: 0.45
+    shellLeafFraction: 0.55
+    coreMinLeaves: 12
+    coreShellMinLeaves: 10
+    coreScale: 0.62
+    coreLump: 0.22
+    coreDarken: 0.42
+    coreAo: 0.45
+    coreEdge: 0.65
+    coreNoiseCells: 5
+    coreTakeover: {x: 55, y: 75}
+    coreFarScale: 0.95
+    coreThinning: {x: 18, y: 55, z: 0.55}
+    coreShadowThin: 0.5
   barkTileMetres: 0.22
   barkTint: {r: 0.78, g: 0.7, b: 0.62, a: 1}
   youngBarkTint: {r: 0.55, g: 0.48, b: 0.3, a: 1}

@@ -38,6 +38,12 @@ public static class ShrubBuild
 {
     public const char VolumeSymbol = 'V';
 
+    // The leaf shell + volume core A/B (shrub shell-core plan 2026-12-22; GrassLab key 7 / the F4 row "7 shell+core on"):
+    // false builds every species as before the plan (no shell placement, no cores) whatever its shellInner. Read at build
+    // time only: a change takes a rebuild (GrassLab respawns its shrubs). Default OFF since the user's look pass
+    // (2026-12-22: the cores read as dark random clumps; their lighting pass waits on the user): true is the comparison.
+    public static bool ShellCoreEnabled = false;
+
     public static TurtleSettings Turtle
     {
         get
@@ -127,6 +133,7 @@ public static class ShrubBuild
         public int twigStart, twigCount;  // into _twigs
         public int wantLeaves;
         public float sizeT;
+        public bool core;                 // shell + core volume (ShellCore)
     }
 
     struct WTwig
@@ -147,6 +154,8 @@ public static class ShrubBuild
         var tw = new List<WTwig>();
 
         float fit = FitScale(skel, s);
+        // leaf shell + volume core (off: shellInner 0, or ShellCoreEnabled false: nothing below changes)
+        bool shell = ShellCoreEnabled && s.shellInner > 0f;
 
         // -- grammar segments: parent, continuation, level ---------------------------
         for (int i = 0; i < skel.Nodes.Count; i++) P.Add(skel.Nodes[i].Position * fit);
@@ -275,14 +284,28 @@ public static class ShrubBuild
                 sizeT = Mathf.Clamp01((r - 0.08f) / 0.18f),
             };
             vol.twigStart = tw.Count;
-            AddVolumeTwigs(ref vol, ref rng, s, P, W, contChild, tw);
-            vol.twigCount = tw.Count - vol.twigStart;
             vol.wantLeaves = Mathf.Max(s.minLeavesPerVolume, Mathf.RoundToInt(EllipsoidArea(radii) * s.leavesPerSquareMetre));
+            vol.core = shell && vol.wantLeaves >= s.coreMinLeaves;
+            AddVolumeTwigs(ref vol, ref rng, s, P, W, contChild, tw, vol.core ? s.shellTwigReach : 0f);
+            vol.twigCount = tw.Count - vol.twigStart;
             V.Add(vol);
         }
 
         // -- leaf budget ---------------------------------------------------------------------
         int[] leafCount = AllocateLeaves(V, s);
+        // shell volumes: decided on the plain allocation (fix round 1: a core needs enough leaves around it to hide it).
+        // A candidate whose plain count reaches coreMinLeaves keeps shellLeafFraction of it, never fewer than
+        // coreShellMinLeaves (nor more than the plain count); one below it is no core volume (plain placement, plain count,
+        // on its pushed-out twigs).
+        if (shell)
+            for (int v = 0; v < V.Count; v++)
+            {
+                if (!V[v].core) continue;
+                int plain = leafCount[v];
+                if (plain < s.coreMinLeaves) { var w = V[v]; w.core = false; V[v] = w; continue; }
+                int want = Mathf.RoundToInt(plain * Mathf.Clamp(s.shellLeafFraction, 0.05f, 1f));
+                leafCount[v] = Mathf.Clamp(want, Mathf.Min(plain, Mathf.Max(1, s.coreShellMinLeaves)), plain);
+            }
         if (Mathf.Max(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y) > 1) TrimToWholeLeaves(leafCount, s);
 
         // -- chain depth, sort parents first --------------------------------------------
@@ -410,6 +433,7 @@ public static class ShrubBuild
             MaxLevel = maxLevel,
             GrammarSegmentCount = grammarSegs,
             Seed = seed,
+            Wind = ShrubWindResponse.From(s),
         };
         // berries and flowers at the side-shoot ends (bramble plan 2026-12-22 Task 3; off for the hazel), after the tubes:
         // each stalk base is put on the bark centreline (ShrubTubeCpu.RingAt = the bark sweep's rings)
@@ -418,6 +442,13 @@ public static class ShrubBuild
             data.Parts = PlaceParts(data, S, cont, s, seed, groundAt, out int berries, out int flowers);
             data.BerryCount = berries;
             data.FlowerCount = flowers;
+        }
+        // volume cores, after the parts (a core shrinks away from the berries and flowers in its volume)
+        if (shell)
+        {
+            BuildCores(V, vols, leaves, segs, data.Parts, data, s, out ShrubLeaf[] cores, out uint[] coreBind);
+            data.Cores = cores;
+            data.CoreBind = coreBind;
         }
         if (grounded.Count > 0)
         {
@@ -564,8 +595,11 @@ public static class ShrubBuild
 
     // ---- volume twigs ----------------------------------------------------------------
 
+    // reach > 0 (a shell volume): the leader's and the side twigs' ends are pushed out along their direction from the
+    // centre to at least that fraction of the ellipsoid (no extra random draws), so the leaves on their outer parts reach
+    // the shell band.
     static void AddVolumeTwigs(ref WVolume vol, ref LRandom rng, ShrubBuildSettings s,
-                               List<Vector3> P, List<WSeg> W, List<int> contChild, List<WTwig> tw)
+                               List<Vector3> P, List<WSeg> W, List<int> contChild, List<WTwig> tw, float reach = 0f)
     {
         int tMin = Mathf.Max(1, Mathf.Min(s.twigsPerVolume.x, s.twigsPerVolume.y));
         int tMax = Mathf.Max(tMin, Mathf.Max(s.twigsPerVolume.x, s.twigsPerVolume.y));
@@ -578,6 +612,7 @@ public static class ShrubBuild
 
         // Leader: from the attach point to the front of the volume.
         var leaderEnd = new Vector3(rng.Range(-0.15f, 0.15f) * rad.x, rng.Range(-0.25f, 0.05f) * rad.y, 0.72f * rad.z);
+        if (reach > 0f) leaderEnd = PushOut(leaderEnd, rad, reach);
         int leaderSegs = vol.sizeT > 0.5f ? 3 : 2;
         int leaderStart = W.Count;
         // Levels: the leader is always 3 and its side twigs 4, whatever order
@@ -602,10 +637,19 @@ public static class ShrubBuild
                                     Mathf.Clamp(startLocal.z + rng.Range(0.15f, 0.55f) * rad.z, -0.5f * rad.z, 0.8f * rad.z));
             float qn = new Vector3(local.x / rad.x, local.y / rad.y, local.z / rad.z).magnitude;
             if (qn > 0.85f) local *= 0.85f / qn;
+            // shell: out to between 0.9 and 1 x reach (the plain spread 0 .. 0.85 kept as the order)
+            if (reach > 0f) local = PushOut(local, rad, reach * (0.9f + 0.1f * Mathf.Clamp01(qn / 0.85f)));
             float r0 = Mathf.Max(s.minRadius, Mathf.Min(Mathf.Lerp(ls.r0, ls.r1, t) * 0.8f, startR));
             AddTwig(vol, start, vol.centre + vol.rot * local, segIdx, t, leaderLevel + 1,
                     r0, endR, 2, ref rng, P, W, contChild, tw);
         }
+    }
+
+    // local (volume frame, from the centre) scaled along itself to ellipsoid norm >= reach
+    static Vector3 PushOut(Vector3 local, Vector3 rad, float reach)
+    {
+        float qn = new Vector3(local.x / rad.x, local.y / rad.y, local.z / rad.z).magnitude;
+        return qn > 1e-4f && qn < reach ? local * (reach / qn) : local;
     }
 
     static void AddTwig(in WVolume vol, Vector3 a, Vector3 b, int parentSeg, float attachT, int level,
@@ -708,16 +752,20 @@ public static class ShrubBuild
             PlaceCompoundLeaves(vol, volIndex, count, ref rng, s, P, W, tw, newIdx, seed, leaves, first);
             return;
         }
-        // Share the leaves among the twigs by length (largest remainder).
+        // Share the leaves among the twigs by length (largest remainder); a shell volume by the length of each twig's
+        // part in the shell band.
         int nt = vol.twigCount;
+        float[] f0 = vol.core ? ShellStarts(vol, s, P, W, tw) : null;
+        int twigStart0 = vol.twigStart;   // (a local function cannot capture the in parameter)
+        float TwigShare(int j) => Mathf.Max(1e-4f, tw[twigStart0 + j].length * (f0 != null ? 1f - f0[j] : 1f));
         var per = new int[nt];
         float totalLen = 0f;
-        for (int j = 0; j < nt; j++) totalLen += Mathf.Max(1e-4f, tw[vol.twigStart + j].length);
+        for (int j = 0; j < nt; j++) totalLen += TwigShare(j);
         int given = 0;
         var frac = new float[nt];
         for (int j = 0; j < nt; j++)
         {
-            float exact = count * Mathf.Max(1e-4f, tw[vol.twigStart + j].length) / totalLen;
+            float exact = count * TwigShare(j) / totalLen;
             per[j] = Mathf.FloorToInt(exact);
             frac[j] = exact - per[j];
             given += per[j];
@@ -743,6 +791,7 @@ public static class ShrubBuild
             {
                 bool terminal = q == m - 1;
                 float f = terminal ? 0.97f : 0.15f + 0.8f * (q + 0.5f + rng.Range(-0.25f, 0.25f)) / Mathf.Max(1, m - 1 + 0.5f);
+                if (f0 != null) f = ShellF(f, f0[j], 0.15f);
                 LocateOnTwig(twig, Mathf.Clamp01(f) * twig.length, P, W, out int seg, out float t);
                 WSeg ws = W[seg];
                 Vector3 a = P[ws.from], b = P[ws.to];
@@ -760,6 +809,7 @@ public static class ShrubBuild
                     tip = (tdir * Mathf.Cos(ang) + side * (sign * Mathf.Sin(ang)) - up * rng.Range(0f, 0.3f)).normalized;
                     sign = -sign; // alternate
                 }
+                if (vol.core) tip = ShellTip(tip, basePos, vol, s);
 
                 float pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
                 float len = Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, Mathf.Clamp01(0.35f * vol.sizeT + 0.65f * rng.NextFloat()));
@@ -832,16 +882,20 @@ public static class ShrubBuild
             left -= k;
         }
 
-        // leaves among the twigs by length (largest remainder), as the simple path shares leaves
+        // leaves among the twigs by length (largest remainder), as the simple path shares leaves (a shell volume: by
+        // the length in the shell band)
         int nt = vol.twigCount, ng = groups.Count;
+        float[] f0 = vol.core ? ShellStarts(vol, s, P, W, tw) : null;
+        int twigStart0 = vol.twigStart;   // (a local function cannot capture the in parameter)
+        float TwigShare(int j) => Mathf.Max(1e-4f, tw[twigStart0 + j].length * (f0 != null ? 1f - f0[j] : 1f));
         var per = new int[nt];
         var frac = new float[nt];
         float totalLen = 0f;
-        for (int j = 0; j < nt; j++) totalLen += Mathf.Max(1e-4f, tw[vol.twigStart + j].length);
+        for (int j = 0; j < nt; j++) totalLen += TwigShare(j);
         int given = 0;
         for (int j = 0; j < nt; j++)
         {
-            float exact = ng * Mathf.Max(1e-4f, tw[vol.twigStart + j].length) / totalLen;
+            float exact = ng * TwigShare(j) / totalLen;
             per[j] = Mathf.FloorToInt(exact);
             frac[j] = exact - per[j];
             given += per[j];
@@ -868,6 +922,7 @@ public static class ShrubBuild
             {
                 bool terminal = q == m - 1;
                 float f = terminal ? 0.97f : 0.2f + 0.75f * (q + 0.5f + rng.Range(-0.25f, 0.25f)) / Mathf.Max(1, m - 1 + 0.5f);
+                if (f0 != null) f = ShellF(f, f0[j], 0.2f);
                 LocateOnTwig(twig, Mathf.Clamp01(f) * twig.length, P, W, out int seg, out float t);
                 WSeg ws = W[seg];
                 Vector3 a = P[ws.from], b = P[ws.to];
@@ -885,6 +940,7 @@ public static class ShrubBuild
                     tip = (tdir * Mathf.Cos(ang) + side * (sign * Mathf.Sin(ang)) - up * rng.Range(0f, 0.3f)).normalized;
                     sign = -sign;
                 }
+                if (vol.core) tip = ShellTip(tip, basePos, vol, s);
                 float pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
                 float len = Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, Mathf.Clamp01(0.35f * vol.sizeT + 0.65f * rng.NextFloat()));
 
@@ -931,6 +987,122 @@ public static class ShrubBuild
                     };
                 }
             }
+        }
+    }
+
+    // ---- leaf shell + volume core (shrub shell-core plan 2026-12-22) -------------------------------------------------
+    // Per twig of a shell volume: the arc fraction where its line first reaches 0.9 x shellInner of the ellipsoid (the
+    // petiole bases sit from there out; the blades, turned outward, then lie in the band). A twig that never gets there
+    // starts its leaves at its outermost point (at most 0.85 along it).
+    static float[] ShellStarts(in WVolume vol, ShrubBuildSettings s, List<Vector3> P, List<WSeg> W, List<WTwig> tw)
+    {
+        const int Samples = 24;
+        var f0 = new float[vol.twigCount];
+        Quaternion inv = Conjugate(vol.rot);
+        float thr = 0.9f * s.shellInner;
+        for (int j = 0; j < vol.twigCount; j++)
+        {
+            WTwig twig = tw[vol.twigStart + j];
+            float best = -1f, bestU = 0f, first = -1f;
+            for (int k = 0; k <= Samples; k++)
+            {
+                float u = k / (float)Samples;
+                LocateOnTwig(twig, u * twig.length, P, W, out int seg, out float t);
+                Vector3 p = Vector3.LerpUnclamped(P[W[seg].from], P[W[seg].to], t);
+                float qn = EllipsoidNorm(p, vol.centre, inv, vol.radii);
+                if (qn > best) { best = qn; bestU = u; }
+                if (first < 0f && qn >= thr) first = u;
+            }
+            f0[j] = Mathf.Min(first >= 0f ? first : bestU, 0.85f);
+        }
+        return f0;
+    }
+
+    // A plain-build arc fraction f (from lo to 0.97) remapped into [f0, 0.98]: same order, same terminal leaf at the end.
+    static float ShellF(float f, float f0, float lo) => f0 + (0.98f - f0) * Mathf.Clamp01((f - lo) / (0.97f - lo));
+
+    // The tip turned shellOutward toward the outward direction from the volume centre (the blade lies in the band).
+    static Vector3 ShellTip(Vector3 tip, Vector3 basePos, in WVolume vol, ShrubBuildSettings s)
+    {
+        Vector3 o = basePos - vol.centre;
+        if (o.sqrMagnitude < 1e-10f) return tip;
+        Vector3 t = Vector3.Lerp(tip, o.normalized, Mathf.Clamp01(s.shellOutward));
+        return t.sqrMagnitude > 1e-10f ? t.normalized : tip;
+    }
+
+    // One core record per shell volume and its vertex binding (ShrubCore): each core vertex rides on the pin of the
+    // volume's leaf whose petiole base is nearest it (that leaf's segment and quantised t), so the wind moves it with
+    // exactly the frame that leaf's base and blade move by: relative to that leaf it only turns rigidly about the base,
+    // as the blade does, and the core can neither lag behind the shell nor push out through it. reach = the longest
+    // twig-chain arc from the attach point to a binding point + that vertex's offset from it (at the larger of coreScale /
+    // coreFarScale): the cull sphere around the moved attach point holds the core in every pose (rotations about the
+    // chain's pivots never carry a point farther than the chain's length).
+    // The core radius per volume (fix round 1): coreScale x the shell's cover k = clamp(sqrt(2 x sum of blade areas (0.5 L^2)
+    // / ellipsoid surface), 0.4, 1) (a thin shell hides a smaller core), then shrunk so every berry / flower body near it
+    // stays outside (0.9 x its ellipsoid norm minus its radius, at least 0.2). A volume of a shell build without a core
+    // gets attachPoint.w = -r: both CSLeafCulls exempt its leaves from the takeover and the shadow thinning (they never
+    // vanish; nothing stands in for them).
+    static void BuildCores(List<WVolume> V, ShrubLeafVolume[] vols, ShrubLeaf[] leaves, ShrubSegment[] segs, ShrubPart[] parts,
+                           ShrubData data, ShrubBuildSettings s, out ShrubLeaf[] cores, out uint[] bind)
+    {
+        for (int v = 0; v < V.Count; v++)
+            if (!(V[v].core && vols[v].leafCount > 0)) vols[v].attachPoint.w = -Mathf.Abs(vols[v].attachPoint.w) - 1e-6f;
+        int nc = 0;
+        for (int v = 0; v < V.Count; v++) if (V[v].core && vols[v].leafCount > 0) nc++;
+        cores = new ShrubLeaf[nc];
+        bind = new uint[nc * ShrubCore.Vertices];
+        float scale = Mathf.Clamp(s.coreScale, 0.05f, 1.5f), far = Mathf.Max(scale, Mathf.Clamp(s.coreFarScale, 0.05f, 1.5f));
+        float lump = Mathf.Clamp(s.coreLump, 0f, 0.9f);
+        int c = 0;
+        for (int v = 0; v < V.Count; v++)
+        {
+            if (!V[v].core || vols[v].leafCount <= 0) continue;
+            ShrubLeafVolume vol = vols[v];
+            int att = vol.attachSegment;
+            float reach = 0f;
+            float blade = 0f;
+            for (int li = vol.firstLeaf; li < vol.firstLeaf + vol.leafCount; li++) blade += 0.5f * leaves[li].BladeLength * leaves[li].BladeLength;
+            float k = Mathf.Clamp(Mathf.Sqrt(2f * blade / Mathf.Max(EllipsoidArea(vol.Radii), 1e-6f)), 0.4f, 1f);
+            float cs = scale * k;
+            Quaternion inv = Conjugate(vol.Rotation);
+            if (parts != null)
+                foreach (var pt in parts)
+                {
+                    Vector3 pc = pt.Kind == ShrubPart.KindBerry ? ShrubWindModel.BerryCentre(data, null, pt) : ShrubWindModel.PartCalyx(data, null, pt);
+                    float qn = EllipsoidNorm(pc, vol.Centre, inv, vol.Radii);
+                    float rr = (pt.Kind == ShrubPart.KindBerry ? ShrubPart.BerryElongation : 1f) * pt.Radius / Mathf.Min(vol.radii.x, Mathf.Min(vol.radii.y, vol.radii.z));
+                    if (qn - rr < cs / 0.9f) cs = Mathf.Max(0.2f * scale, 0.9f * (qn - rr));
+                }
+            for (int vid = 0; vid < ShrubCore.Vertices; vid++)
+            {
+                Vector3 x = ShrubCore.RestVertex(vol, vid, cs, lump);
+                int best = vol.firstLeaf; float bd = float.MaxValue;
+                for (int li = vol.firstLeaf; li < vol.firstLeaf + vol.leafCount; li++)
+                {
+                    float dd = (vol.AttachPoint + leaves[li].localPos - x).sqrMagnitude;
+                    if (dd < bd) { bd = dd; best = li; }
+                }
+                ShrubLeaf L = leaves[best];
+                bind[c * ShrubCore.Vertices + vid] = L.segmentT;
+                // the chain arc from the attach point to the pin (a leaf sits on a volume twig of this volume)
+                int sg = L.Segment;
+                float arc = segs[sg].Length * L.T;
+                for (int q = sg; segs[q].parent >= 0 && segs[q].parent != att; q = segs[q].parent)
+                    arc += segs[segs[q].parent].Length * segs[q].wind.w;
+                Vector3 pin = segs[sg].PointAt(L.T);
+                Vector3 xf = ShrubCore.RestVertex(vol, vid, far, lump);
+                reach = Mathf.Max(reach, arc + (xf - pin).magnitude);
+            }
+            cores[c] = new ShrubLeaf
+            {
+                volumeRank = (uint)v & 0xFFFFu,
+                segmentT = ((uint)att & 0xFFFFFu) | (ShrubPack.Unorm(1f, 12) << 20),
+                localPos = new Vector3(cs, lump, k),
+                sizePetiole = ShrubPack.FloatToHalf(reach * 1.02f + 0.005f),
+                tipOct = 0u,
+                rollHash = vol.hash,
+            };
+            c++;
         }
     }
 

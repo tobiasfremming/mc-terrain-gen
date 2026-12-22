@@ -4,6 +4,9 @@ public static class Program {
     string text = System.IO.File.ReadAllText(args[0]);
     if (!LSystemParser.TryParse(text, out var g, out var errs)) { foreach (var e in errs) Console.WriteLine("ERR " + e); return 1; }
     var s = Species.Build();
+    // the build harness checks the shell + core build (key 7 on, the comparison) as its main build; digest(off) = the
+    // default build (ShrubBuild.ShellCoreEnabled false since 2026-12-22). WindProg runs the default build.
+    ShrubBuild.ShellCoreEnabled = true;
     uint[] vseeds = Species.VariantSeeds();
     var seeds = new List<uint>(); for (uint i = 1; i <= 8; i++) seeds.Add(i); foreach (uint v in vseeds) if (!seeds.Contains(v)) seeds.Add(v);
     Console.WriteLine("seed  rawH  fit  H    W    stems gSeg tSeg vols leaves bVerts bTris maxLvl maxDepth stray lean minY trunc  leafVolMin/Max");
@@ -29,6 +32,7 @@ public static class Program {
       TubeVerts(d);
       Habit(d);
       if (d.Parts.Length > 0) Parts(d, s);
+      if (s.shellInner > 0f) CoreModel(d, s, skel, seed);
       if (seed == vseeds[0]) TubeChecks(d, s);
       if (args.Length > 1) Dump(d, args[1] + "/dump_" + seed + ".txt");
     }
@@ -139,6 +143,7 @@ public static class Program {
       try { System.Runtime.InteropServices.Marshal.Copy(hd.AddrOfPinnedObject(), buf, 0, buf.Length); } finally { hd.Free(); } B(buf); }
     void G(ShrubBarkGeometry g) { Arr(g.Positions); Arr(g.Normals); Arr(g.Tangents); Arr(g.Uv0); Arr(g.Uv1); Arr(g.Indices); }
     Arr(d.Segments); Arr(d.DepthStart); Arr(d.Volumes); Arr(d.Leaves); Arr(d.Tubes); Arr(d.Parts); G(d.BarkGeometry); foreach (var g in d.BarkLodGeometry) G(g);
+    if (d.Cores.Length > 0) { Arr(d.Cores); Arr(d.CoreBind); }   // shell + core (2026-12-22): only when built, so older digests stand
     return h;
   }
 
@@ -168,6 +173,146 @@ public static class Program {
     Console.WriteLine($"     parts: berries {d.BerryCount} (green {g} red {r} black {b}) flowers {d.FlowerCount} on {clusters.Count} shoots | bad {bad} {first} | near-ground {low} lowest {lowY:F3} | NaN {nan} | overBudget {over} | cost {partVerts} verts (13 a card) vs leaves {leafVerts} (18 near) = x{partVerts / (float)Math.Max(1, leafVerts):F2}");
   }
 
+
+  // ---- leaf shell + volume core (shrub shell-core plan 2026-12-22) ----------------------------------------------------
+  // The build's core checks, the toggle-off build (ShrubBuild.ShellCoreEnabled false: must equal the pre-plan digest),
+  // and the modelled cost + a rough fullness at 5 / 20 / 60 / 80 m for the plain build (the renderers' default thinning
+  // 12 / 45 m keep 0.35, LOD 14 m) against shell + core (the species' coreThinning, coreTakeover, coreShadowThin).
+  static readonly float[] ModelD = { 5f, 20f, 60f, 80f };
+  static void CoreModel(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {
+    ShrubBuild.ShellCoreEnabled = false;
+    var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false);
+    ShrubBuild.ShellCoreEnabled = true;
+    Console.WriteLine("     digest(off) " + Digest(off).ToString("X16") + $"  (key 7 off: leaves {off.Leaves.Length}, cores {off.Cores.Length})");
+    // checks: one core per shell volume, the leaves' blade middles in the band, the core inside it, the reach holds the
+    // core at its far scale, every binding on a volume twig / the attach segment of its volume
+    int bad = 0; string first = ""; float coreMax = 0f; var leafQ = new List<float>(); int inBand = 0, shellLeaves = 0;
+    var coreVol = new HashSet<int>(); foreach (var c in d.Cores) coreVol.Add(c.Volume);
+    ShrubWindModel.SegmentVolumes(d, out int[] segVol, out _);
+    for (int ci = 0; ci < d.Cores.Length; ci++) { var c = d.Cores[ci]; var v = d.Volumes[c.Volume]; Quaternion q = v.Rotation, inv = new Quaternion(-q.x, -q.y, -q.z, q.w);
+      Vector3 at = d.Segments[c.Segment].PointAt(c.T);
+      if ((at - v.AttachPoint).magnitude > 1e-3f) { bad++; if (first == "") first = "core " + ci + " not at its attach point"; }
+      for (int vid = 0; vid < ShrubCore.Vertices; vid++) {
+        Vector3 x = ShrubCore.RestVertex(v, vid, ShrubCore.Scale(c), ShrubCore.LumpAmount(c)); Vector3 l = inv * (x - v.Centre); Vector3 r = v.Radii;
+        coreMax = Math.Max(coreMax, new Vector3(l.x / r.x, l.y / r.y, l.z / r.z).magnitude);
+        Vector3 xf = ShrubCore.RestVertex(v, vid, Math.Max(ShrubCore.Scale(c), s.coreFarScale), ShrubCore.LumpAmount(c));
+        if ((xf - at).magnitude > ShrubCore.Reach(c) + 1e-4f) { bad++; if (first == "") first = $"core {ci} vertex {vid} {(xf - at).magnitude:F3} > reach {ShrubCore.Reach(c):F3}"; }
+        uint w = d.CoreBind[ci * ShrubCore.Vertices + vid]; int bs = ShrubCore.BindSegment(w);
+        if (bs < 0 || bs >= d.Segments.Length || !(bs == v.attachSegment || (d.Segments[bs].level >= 3 && segVol[bs] == c.Volume))) { bad++; if (first == "") first = $"core {ci} vertex {vid} bound to seg {bs}"; } } }
+    foreach (var L in d.Leaves) { if (!coreVol.Contains(L.Volume)) continue; shellLeaves++; var v = d.Volumes[L.Volume]; Quaternion q = v.Rotation, inv = new Quaternion(-q.x, -q.y, -q.z, q.w);
+      Vector3 m = v.AttachPoint + L.localPos + L.Tip * (L.PetioleLength + 0.5f * L.BladeLength); Vector3 l = inv * (m - v.Centre); Vector3 r = v.Radii;
+      float qn = new Vector3(l.x / r.x, l.y / r.y, l.z / r.z).magnitude; leafQ.Add(qn); if (qn >= s.shellInner) inBand++; }
+    leafQ.Sort(); float p10 = leafQ.Count > 0 ? leafQ[leafQ.Count / 10] : 0f, p50 = leafQ.Count > 0 ? leafQ[leafQ.Count / 2] : 0f;
+    var offQ = new List<float>(); foreach (var L in off.Leaves) { var v = off.Volumes[L.Volume]; if (!coreVol.Contains(L.Volume)) continue; Quaternion q = v.Rotation, inv = new Quaternion(-q.x, -q.y, -q.z, q.w);
+      Vector3 m = v.AttachPoint + L.localPos + L.Tip * (L.PetioleLength + 0.5f * L.BladeLength); Vector3 l = inv * (m - v.Centre); Vector3 r = v.Radii; offQ.Add(new Vector3(l.x / r.x, l.y / r.y, l.z / r.z).magnitude); }
+    offQ.Sort(); float o50 = offQ.Count > 0 ? offQ[offQ.Count / 2] : 0f;
+    Console.WriteLine($"     core: {d.Cores.Length} cores of {d.Volumes.Length} volumes | leaves {d.Leaves.Length} (key 7 off {off.Leaves.Length}: {100f * (d.Leaves.Length - off.Leaves.Length) / Math.Max(1, off.Leaves.Length):F0} %) | shell leaves' blade middles: {100f * inBand / Math.Max(1, shellLeaves):F0} % in the band (>= {s.shellInner:F2}), p10 {p10:F2} median {p50:F2} (off median {o50:F2}) | core max norm {coreMax:F2} (shellInner {s.shellInner:F2}) | bad {bad} {first}");
+    // monotone LOD bands: the kept share keep(D) x handover(D) never rises with distance (fine steps)
+    float last = 2f; int nonMono = 0; for (float D = 0f; D <= 120f; D += 0.25f) { float k = Keep(D, true, s); if (k > last + 1e-6f) nonMono++; last = k; }
+    // fix round 1: leaves per core volume, the share of each core's projected rest area its own leaves cover (side views,
+    // 4 mm pixels; p10 / median over cores), berry / flower centres inside a core (rest, its near scale, mean lump)
+    var perCore = new List<int>(); var shareL = new List<float>(); var shareV = new List<float>();
+    foreach (var c in d.Cores) { var v = d.Volumes[c.Volume]; perCore.Add(v.leafCount); shareL.Add(CoreCover(d, c, Species.WidthRatio)); shareV.Add(CoreCover(d, c, Species.WidthRatio, 1f)); }
+    perCore.Sort(); shareL.Sort(); shareV.Sort();
+    int partsIn = 0; foreach (var pt in d.Parts) { Vector3 pc = pt.Kind == ShrubPart.KindBerry ? ShrubWindModel.BerryCentre(d, null, pt) : ShrubWindModel.PartCalyx(d, null, pt);
+      foreach (var c in d.Cores) { var v = d.Volumes[c.Volume]; if (Norm(v, pc) < ShrubCore.Scale(c) * (1f - 0.5f * ShrubCore.LumpAmount(c))) { partsIn++; break; } } }
+    int coreless = 0; foreach (var v in d.Volumes) if (v.attachPoint.w < 0f) coreless++;
+    Console.WriteLine($"     COREFIX: cores {d.Cores.Length} (volumes without a core {coreless}, exempt from the takeover) | leaves per core volume min {(perCore.Count > 0 ? perCore[0] : 0)} median {(perCore.Count > 0 ? perCore[perCore.Count / 2] : 0)} | core area covered by its own leaves p10 {(shareL.Count > 0 ? shareL[shareL.Count / 10] : 0f):F2} median {(shareL.Count > 0 ? shareL[shareL.Count / 2] : 0f):F2} (the whole volume's silhouette: median {(shareV.Count > 0 ? shareV[shareV.Count / 2] : 0f):F2}) | berries / flowers inside a core {partsIn} of {d.Parts.Length}");
+    var sb = new System.Text.StringBuilder($"     MODEL (verts camera / shadow casters; cover = side-view cover of the volumes' silhouette, leaf-only / leaves + cores; monotone {nonMono == 0})");
+    foreach (float D in ModelD) {
+      Cost(off, D, false, s, out int vA, out int shA); Cost(d, D, true, s, out int vB, out int shB);
+      var fA = Fullness(off, D, false, s); var fB = Fullness(d, D, true, s);
+      sb.Append($" | {D,2:F0} m {vA,6}/{shA,6} -> {vB,6}/{shB,6} cover {fA.total:F2} -> leaves {fB.leaves:F2} total {fB.total:F2}"); }
+    Console.WriteLine(sb.ToString());
+  }
+
+  static float Norm(in ShrubLeafVolume v, Vector3 p) { Quaternion q = v.Rotation; Vector3 l = new Quaternion(-q.x, -q.y, -q.z, q.w) * (p - v.Centre), r = v.Radii; return new Vector3(l.x / r.x, l.y / r.y, l.z / r.z).magnitude; }
+
+  // the share of the core's projected rest silhouette (near scale, mean lump) covered by its own volume's leaves, mean of
+  // the views along z and x, 4 mm pixels
+  static float CoreCover(ShrubData d, ShrubLeaf c, float width, float scaleOverride = -1f) {
+    var v = d.Volumes[c.Volume]; float sc = scaleOverride > 0f ? scaleOverride : ShrubCore.Scale(c) * (1f - 0.5f * ShrubCore.LumpAmount(c)); const float px = 0.004f; float acc = 0f;
+    foreach (int axis in new[] { 2, 0 }) {
+      Vector3 w = axis == 2 ? Vector3.forward : Vector3.right, U = axis == 2 ? Vector3.right : Vector3.forward;
+      float R = v.centreRadius.w * 1.6f; float cu0 = Vector3.Dot(v.Centre, U) - R, cv0 = v.Centre.y - R; int N = (int)(2f * R / px) + 1;
+      var core = new bool[N * N]; var cov = new bool[N * N];
+      Vector3 rr = v.Radii * sc; Quaternion q = v.Rotation, inv = new Quaternion(-q.x, -q.y, -q.z, q.w); Vector3 wl = inv * w; Vector3 mw = new Vector3(wl.x / rr.x, wl.y / rr.y, wl.z / rr.z); float a = Vector3.Dot(mw, mw);
+      for (int j = 0; j < N; j++) for (int i = 0; i < N; i++) { Vector3 p = U * (cu0 + (i + 0.5f) * px) + Vector3.up * (cv0 + (j + 0.5f) * px) + w * Vector3.Dot(v.Centre, w);
+        Vector3 l = inv * (p - v.Centre); Vector3 ml = new Vector3(l.x / rr.x, l.y / rr.y, l.z / rr.z); float b = Vector3.Dot(mw, ml); core[j * N + i] = Vector3.Dot(ml, ml) - b * b / a <= 1f; }
+      for (int li = v.firstLeaf; li < v.firstLeaf + v.leafCount; li++) { var L = d.Leaves[li];
+        Vector3 bs = v.AttachPoint + L.localPos, T = L.Tip, X = Vector3.Cross(L.Normal, T); float len = L.BladeLength;
+        Vector3 cc = bs + T * (L.PetioleLength + 0.5f * len), A = T * (0.5f * len), B = X * (0.42f * width * len);
+        float ax = Vector3.Dot(A, U), ay = A.y, bx = Vector3.Dot(B, U), by = B.y, det = ax * by - ay * bx; if (Math.Abs(det) < 1e-10f) continue;
+        float cu = Vector3.Dot(cc, U), cvv = cc.y, RL = 0.5f * len + 0.42f * width * len;
+        int i0 = Math.Max(0, (int)((cu - RL - cu0) / px)), i1 = Math.Min(N - 1, (int)((cu + RL - cu0) / px)), j0 = Math.Max(0, (int)((cvv - RL - cv0) / px)), j1 = Math.Min(N - 1, (int)((cvv + RL - cv0) / px));
+        for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) { float qx = cu0 + (i + 0.5f) * px - cu, qy = cv0 + (j + 0.5f) * px - cvv;
+          float al = (qx * by - qy * bx) / det, be = (ax * qy - ay * qx) / det; if (al * al + be * be <= 1f) cov[j * N + i] = true; } }
+      int nc = 0, ncov = 0; for (int i = 0; i < core.Length; i++) if (core[i]) { nc++; if (cov[i]) ncov++; }
+      acc += 0.5f * ncov / Math.Max(1f, nc); }
+    return acc;
+  }
+
+  // the plain build's thinning = ShrubRenderer / ShrubSystemSettings defaults; shell: the species' coreThinning + takeover
+  static float Smooth(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / Math.Max(b - a, 1e-3f)); return t * t * (3f - 2f * t); }
+  static float KeepFrac(float D, bool shell, ShrubBuildSettings s) => shell ? Mathf.Lerp(1f, Math.Max(0.05f, s.coreThinning.z), Smooth(s.coreThinning.x, s.coreThinning.y, D)) : Mathf.Lerp(1f, 0.35f, Smooth(12f, 45f, D));
+  static float Keep(float D, bool shell, ShrubBuildSettings s) => KeepFrac(D, shell, s) * (shell ? 1f - Smooth(s.coreTakeover.x, s.coreTakeover.y, D) : 1f);
+  const float LodD = 14f;
+  // a volume without a core (attachPoint.w < 0) is exempt from the takeover and the shadow thinning (= both CSLeafCulls)
+  static bool Coreless(ShrubData d, ShrubLeaf L) => d.Volumes[L.Volume].attachPoint.w < 0f;
+  static void Cost(ShrubData d, float D, bool shell, ShrubBuildSettings s, out int verts, out int shadow) {
+    float k = Keep(D, shell, s), kf = KeepFrac(D, shell, s); int kept = 0, cast = 0;
+    foreach (var L in d.Leaves) { bool cl = !shell || Coreless(d, L); if (L.Rank >= (cl ? kf : k)) continue; kept++; if (cl || L.Rank < kf * (1f - s.coreShadowThin)) cast++; }
+    verts = kept * (D < LodD ? 18 : 10) + d.Cores.Length * (D < LodD ? ShrubCore.Vertices : 26);
+    shadow = cast * 10 + d.Cores.Length * 26; }
+
+  // Rough fullness: orthographic side views along +z and +x at the pixel size of a 1080 px, 60 deg camera at D; pixel
+  // centres inside a drawn leaf (an ellipse: L/2 along, 0.42 x width ratio x L across, distance-grown and billboarded as
+  // the shader does) or a core (its ellipsoid at the distance's scale, mean lump) count; the share of the pixels inside
+  // the union of the volume ellipsoids (the same in both builds).
+  static (float total, float leaves) Fullness(ShrubData d, float D, bool shell, ShrubBuildSettings s) {
+    float px = D * 2f * Mathf.Tan(30f * Mathf.Deg2Rad) / 1080f, k = Keep(D, shell, s), kf = KeepFrac(D, shell, s);
+    float grow = Math.Min(1f / Mathf.Sqrt(Math.Max(kf, 0.05f)), 1.7f), bb = 0.75f * Smooth(8f, 35f, D);
+    float width = Species.WidthRatio;
+    float cover = 0f, coverL = 0f;
+    foreach (int axis in new[] { 2, 0 }) {
+      Vector3 w = axis == 2 ? Vector3.forward : Vector3.right;   // view direction (from the camera into the shrub)
+      Vector3 U = axis == 2 ? Vector3.right : Vector3.forward;   // screen x
+      Vector3 Vv = Vector3.up;
+      Vector3 lo = d.Bounds.min - Vector3.one * 0.4f, hi = d.Bounds.max + Vector3.one * 0.4f;
+      float u0 = Vector3.Dot(lo, U), u1 = Vector3.Dot(hi, U), v0 = lo.y, v1 = hi.y;
+      int W = Math.Max(1, (int)((u1 - u0) / px)), H = Math.Max(1, (int)((v1 - v0) / px));
+      var sil = new bool[W * H]; var cov = new bool[W * H]; var covL = new bool[W * H];
+      void Ellipsoid(bool[] m, Vector3 c, Vector3 r, Quaternion q) {
+        Quaternion inv = new Quaternion(-q.x, -q.y, -q.z, q.w); Vector3 wl = inv * w; Vector3 mw = new Vector3(wl.x / r.x, wl.y / r.y, wl.z / r.z); float a = Vector3.Dot(mw, mw);
+        float R = Math.Max(r.x, Math.Max(r.y, r.z)); float cu = Vector3.Dot(c, U), cv = c.y;
+        int i0 = Math.Max(0, (int)((cu - R - u0) / px)), i1 = Math.Min(W - 1, (int)((cu + R - u0) / px)), j0 = Math.Max(0, (int)((cv - R - v0) / px)), j1 = Math.Min(H - 1, (int)((cv + R - v0) / px));
+        for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) {
+          Vector3 p = U * (u0 + (i + 0.5f) * px) + Vv * (v0 + (j + 0.5f) * px) + w * Vector3.Dot(c, w);
+          Vector3 l = inv * (p - c); Vector3 ml = new Vector3(l.x / r.x, l.y / r.y, l.z / r.z); float b = Vector3.Dot(mw, ml);
+          if (Vector3.Dot(ml, ml) - b * b / a <= 1f) m[j * W + i] = true; } }
+      foreach (var v in d.Volumes) Ellipsoid(sil, v.Centre, v.Radii, v.Rotation);
+      foreach (var c in d.Cores) { var v = d.Volumes[c.Volume]; float sc = Mathf.Lerp(ShrubCore.Scale(c), s.coreFarScale, Smooth(s.coreTakeover.x, s.coreTakeover.y, D)) * (1f - 0.5f * ShrubCore.LumpAmount(c));
+        Ellipsoid(cov, v.Centre, v.Radii * sc, v.Rotation); }
+      Vector3 toEye = -w;
+      foreach (var L in d.Leaves) {
+        if (L.Rank >= (!shell || Coreless(d, L) ? kf : k)) continue;
+        Vector3 b = d.Volumes[L.Volume].AttachPoint + L.localPos, T = L.Tip, N = L.Normal;
+        float nv = Vector3.Dot(N, toEye); N = (N + toEye * (2f * bb * Mathf.Clamp(nv * 4f, -1f, 1f))).normalized;
+        T = (T - N * Vector3.Dot(T, N)).normalized; Vector3 X = Vector3.Cross(N, T);
+        float len = L.BladeLength * grow, pet = L.PetioleLength * Mathf.Lerp(1f, grow, 0.5f);
+        Vector3 c = b + T * (pet + 0.5f * len), A = T * (0.5f * len), B = X * (0.42f * width * len);
+        float ax = Vector3.Dot(A, U), ay = A.y, bx = Vector3.Dot(B, U), by = B.y, det = ax * by - ay * bx;
+        if (Math.Abs(det) < 1e-9f) continue;
+        float cu = Vector3.Dot(c, U), cvv = c.y, R = 0.5f * len + 0.42f * width * len;
+        int i0 = Math.Max(0, (int)((cu - R - u0) / px)), i1 = Math.Min(W - 1, (int)((cu + R - u0) / px)), j0 = Math.Max(0, (int)((cvv - R - v0) / px)), j1 = Math.Min(H - 1, (int)((cvv + R - v0) / px));
+        for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) {
+          float qx = u0 + (i + 0.5f) * px - cu, qy = v0 + (j + 0.5f) * px - cvv;
+          float al = (qx * by - qy * bx) / det, be = (ax * qy - ay * qx) / det;
+          if (al * al + be * be <= 1f) { cov[j * W + i] = true; covL[j * W + i] = true; } } }
+      int ns = 0, nc = 0, nl = 0; for (int i = 0; i < sil.Length; i++) if (sil[i]) { ns++; if (cov[i]) nc++; if (covL[i]) nl++; }
+      cover += nc / (float)Math.Max(1, ns) * 0.5f; coverL += nl / (float)Math.Max(1, ns) * 0.5f; }
+    return (cover, coverL);
+  }
   static void Dump(ShrubData d, string path) {
     var sb = new System.Text.StringBuilder();
     foreach (var x in d.Segments) { var a = x.Pivot; var b = x.End; sb.AppendLine($"S {a.x} {a.y} {a.z} {b.x} {b.y} {b.z} {x.axisRadius0.w} {x.level}"); }
@@ -175,6 +320,9 @@ public static class Program {
       sb.AppendLine($"V {c.x} {c.y} {c.z} {r.x} {r.y} {r.z} {fx.x} {fx.y} {fx.z} {fy.x} {fy.y} {fy.z} {fz.x} {fz.y} {fz.z}"); }
     foreach (var L in d.Leaves) { var v = d.Volumes[L.Volume]; var p = v.AttachPoint + L.localPos; var t = L.Tip; var n = L.Normal;
       sb.AppendLine($"L {p.x} {p.y} {p.z} {t.x} {t.y} {t.z} {n.x} {n.y} {n.z} {L.BladeLength} {L.PetioleLength}"); }
+    foreach (var c in d.Cores) { var v = d.Volumes[c.Volume]; sb.Append("C");   // shell + core: the rest core vertices
+      for (int vid = 0; vid < ShrubCore.Vertices; vid++) { var x = ShrubCore.RestVertex(v, vid, ShrubCore.Scale(c), ShrubCore.LumpAmount(c)); sb.Append($" {x.x} {x.y} {x.z}"); }
+      sb.AppendLine(); }
     foreach (var p in d.Parts) { var b0 = ShrubWindModel.PartBase(d, null, p); var c = p.Kind == ShrubPart.KindBerry ? ShrubWindModel.BerryCentre(d, null, p) : ShrubWindModel.PartCalyx(d, null, p);
       sb.AppendLine($"P {b0.x} {b0.y} {b0.z} {c.x} {c.y} {c.z} {p.Radius} {p.Kind} {p.Ripeness}"); }
     System.IO.File.WriteAllText(path, sb.ToString());

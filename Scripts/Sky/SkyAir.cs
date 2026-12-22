@@ -17,6 +17,7 @@ public sealed class SkyAir : ISkyModule
         SizeId = Shader.PropertyToID("_AirSize"), DepthParamsId = Shader.PropertyToID("_AirDepthParams"), EyeId = Shader.PropertyToID("_AirEye"), RaysId = Shader.PropertyToID("_AirRays"), RaysBId = Shader.PropertyToID("_AirRaysB"),
         PartsId = Shader.PropertyToID("_AirParts"), DepthId = Shader.PropertyToID("_AirDepth"), SceneId = Shader.PropertyToID("_AirScene"),
         RaysTexId = Shader.PropertyToID("_AirRaysTex"), MoonTexId = Shader.PropertyToID("_AirMoonTex"), RaysOutId = Shader.PropertyToID("_AirRaysOut"), MoonOutId = Shader.PropertyToID("_AirMoonOut");
+    static readonly int NightEyeId = Shader.PropertyToID("_SkyNightEye"), CoverId = Shader.PropertyToID("_SkyCover"), CoverDriftId = Shader.PropertyToID("_SkyCoverDrift");
     static readonly MaterialPropertyBlock s_block = new MaterialPropertyBlock();
 
     readonly ComputeShader _air;
@@ -71,6 +72,7 @@ public sealed class SkyAir : ISkyModule
         Vector3 cloudLight = Shader.GetGlobalVector(CloudLightId);
         _shadow.Tick(f, cmd, _clouds ? sky.Get<SkyClouds>() : null, cloudLight, light != null ? -light.transform.forward : cloudLight, s.cloudShadows);
         Shader.SetGlobalVector(GainId, s.optics ? new Vector4(s.halo, s.sunDogs, s.corona, s.rainbow) : Vector4.zero);
+        Grade(f, s, sky);
         Shader.SetGlobalVector(DropId, new Vector4(s.dropRadius, s.dropSpread, s.alexanderBand, s.moon));
     }
 
@@ -123,6 +125,28 @@ public sealed class SkyAir : ISkyModule
         if (SkySystem.Active == null || !SkySystem.Active.Running) Off();
     }
 
+    // SkyGrade.hlsl: the land by moonlight, the base of a closed cover.
+    Vector4 _drift;
+    public static float Night(float sunY) => 1f - SkyCelestial.Smooth(-0.139f, -0.035f, sunY);      // the sun 8 and 2 degrees down
+    void Grade(in SkyFrame f, SkyAirSettings s, SkySystem sky)
+    {
+        var a = f.settings.atmosphere;
+        float night = Night(f.toSun.y);
+        Shader.SetGlobalVector(NightEyeId, new Vector4(night * a.nightColourLoss, night * a.nightLandDim, s_darkTree, a.dayShadeMuted * SkyCelestial.Smooth(0.05f, 0.35f, f.toSun.y)));
+        var clouds = sky != null ? sky.Get<SkyClouds>() : null; var weather = sky != null ? sky.Get<SkyWeather>() : null;
+        float cover = _clouds && clouds != null ? Mathf.Clamp01(sky.Overcast / 0.75f) : 0f, height = 1f;
+        if (cover > 0f && weather != null)
+        {
+            Vector3 v = weather.Wind(0);
+            _drift.x = Mathf.Repeat(_drift.x - v.x * 0.001f * f.dt, 4096f); _drift.z = Mathf.Repeat(_drift.z - v.z * 0.001f * f.dt, 4096f);
+            height = Mathf.Max(0.3f, clouds.Layers[0].baseKm - f.cameraKm);
+            cover *= SkyCelestial.Smooth(0.3f, 0.6f, clouds.Layers[0].baseKm - f.cameraKm);        // not from inside or above it
+        }
+        Shader.SetGlobalVector(CoverId, new Vector4(cover, s.coverGrey, s.coverStructure, height));
+        Shader.SetGlobalVector(CoverDriftId, new Vector4(_drift.x + f.camera.x * 0.001f, 0f, _drift.z + f.camera.z * 0.001f, 0f));
+    }
+    static readonly float s_darkTree = 0.004f;     // scene brightness of a tree's crown under a full moon
+
     void Off()
     {
         _on = _clouds = false;
@@ -133,7 +157,7 @@ public sealed class SkyAir : ISkyModule
         RenderPipelineManager.beginContextRendering -= Watch;
         _hooked = false;
     }
-    static readonly int[] s_globals = { HazeId, GainId, DropId };
+    static readonly int[] s_globals = { HazeId, GainId, DropId, NightEyeId, CoverId, CoverDriftId };
 
     public void Dispose()
     {

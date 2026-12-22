@@ -44,9 +44,19 @@ public class SkyAtmosphereSettings
 
     [Header("Light on the scene")]
     [Tooltip("Share of the sun and sky light the scene's materials get by day. Their colours are lighter than real grass and rock, and the sky has the exposure: at 1 the grass burns out under the right sky. The prototype gives its own mountains 0.32 (TERRAIN_ROCK_GAIN).")]
-    [Range(0f, 4f)] public float dayOnScene = 0.45f;
+    [Range(0f, 4f)] public float dayOnScene = 0.22f;
+    [Tooltip("The same for the light of the sky by day: what the shade gets. More of it against the sun: softer shade.")]
+    [Range(0f, 4f)] public float daySkyOnScene = 0.65f;
+    [Tooltip("How much of its blue the sky's light on the land loses by day: the shade keeps the land's own muted colours.")]
+    [Range(0f, 1f)] public float dayShadeNeutral = 0.4f;
+    [Tooltip("How much colour the land's shade loses in the finished picture by day. The film curve makes dark colours stronger than they were painted.")]
+    [Range(0f, 1f)] public float dayShadeMuted = 0.15f;
     [Tooltip("The same for the moon and the sky from sunset on: more than 1 keeps the ground readable.")]
     [Range(0f, 8f)] public float nightOnScene = 4f;
+    [Tooltip("The eye hardly sees colour by moonlight: how much the dark land loses of it when the sun is well down. Lamps, glowing plants and lightning keep theirs; the sky is not touched.")]
+    [Range(0f, 1f)] public float nightColourLoss = 0.7f;
+    [Tooltip("Dims what is brighter than a dark tree by night, grass above all; trees stay as they are.")]
+    [Range(0f, 1f)] public float nightLandDim = 0.35f;
     [Tooltip("The directional light follows the sun, at night the moon.")]
     public bool driveLight = true;
     [Tooltip("Light of a full moon overhead, linear, before exposure (the prototype's terrain).")]

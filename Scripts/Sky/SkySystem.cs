@@ -54,7 +54,7 @@ public class SkySystem : MonoBehaviour
     CommandBuffer _cmd;
     bool _first = true;
     int _sinceLeap = 1000;
-    const float OvercastOpens = 1.6f;   // the eye opens under a thick cover: x 1 + this
+    const float OvercastOpens = 0.6f;   // the eye opens under a thick cover: x 1 + this
     float _eye, _lastExposure;
     double _seconds;
     SkyAirTable _air, _nextAir;
@@ -299,6 +299,12 @@ public class SkySystem : MonoBehaviour
         if (_nextAir.Ready) { _air = _nextAir; _airA = _nextA; _airB = _nextB; _nextAir = null; _shValid = false; }
     }
 
+    // The same share for the light: the sun's or the moon's, whichever it is.
+    public float LightOnScene { get; private set; } = 1f;
+    // The share of the sky's light the scene's materials get. Even steps for the eye, and late: the land must not get brighter while the sun sets.
+    public static float SkyOnScene(SkyAtmosphereSettings a, float sunY) =>
+        Mathf.Exp(Mathf.Lerp(Mathf.Log(Mathf.Max(1e-3f, a.nightOnScene)), Mathf.Log(Mathf.Max(1e-3f, a.daySkyOnScene)), SkyCelestial.Smooth(-0.045f, 0.04f, sunY)));
+
     void LightScene()
     {
         var a = settings.atmosphere; ref SkyFrame f = ref _frame;
@@ -310,7 +316,8 @@ public class SkySystem : MonoBehaviour
         if (a.driveLight && _light != null)
         {
             bool sun = SkyCelestial.PickLight(SunIrradiance, MoonIrradiance, f.toSun.y - dip, out Vector3 l);
-            l *= f.exposure * (sun ? a.dayOnScene : a.nightOnScene);
+            LightOnScene = sun ? a.dayOnScene : a.nightOnScene;
+            l *= f.exposure * LightOnScene;
             float peak = Mathf.Max(l.x, Mathf.Max(l.y, l.z));
             _light.useColorTemperature = false;
             _light.color = peak > 0f ? new Color(l.x / peak, l.y / peak, l.z / peak).gamma : Color.black;
@@ -328,9 +335,10 @@ public class SkySystem : MonoBehaviour
             Array.Clear(_sh, 0, 9);
             foreach (var ring in _rings) for (int i = 0; i < 9; i++) _sh[i] += ring[i];
             var probe = new SphericalHarmonicsL2();
-            float share = Mathf.Lerp(a.nightOnScene, a.dayOnScene, SkyCelestial.Smooth(-0.06f, 0.05f, f.toSun.y));
-            if (Overcast > 0f)
-                for (int i = 0; i < 9; i++) { Vector3 c = _sh[i]; float grey = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; _sh[i] = Vector3.Lerp(c, new Vector3(grey, grey, grey), 0.7f * Overcast) * (1f - 0.75f * Overcast); }
+            float share = SkyOnScene(a, f.toSun.y);
+            float neutral = Mathf.Max(0.7f * Overcast, a.dayShadeNeutral * SkyCelestial.Smooth(0.05f, 0.35f, f.toSun.y));     // a low sun keeps its colours
+            if (neutral > 0f)
+                for (int i = 0; i < 9; i++) { Vector3 c = _sh[i]; float grey = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; _sh[i] = Vector3.Lerp(c, new Vector3(grey, grey, grey), neutral) * (1f - 0.75f * Overcast); }
             SkyAirTable.Write(_sh, f.exposure * a.ambientStrength * share, ref probe);
             RenderSettings.ambientMode = AmbientMode.Custom;
             RenderSettings.ambientProbe = probe;

@@ -17,7 +17,7 @@ public static class WindProg {
       bool sub = d.BarkLodGeometry.All(G => G.Uv1.All(u => ids0.Contains((int)Math.Round(u.x))));
       bool stems = d.BarkLodGeometry.All(G => { var ids = new HashSet<int>(G.Uv1.Select(u => (int)Math.Round(u.x))); return d.Segments.Select((x,i)=> (x,i)).Where(p=>p.x.level==0).All(p=>ids.Contains(p.i)); });
       Console.WriteLine($"seed {seed}: tris {t0} / {t1} ({t1*1f/t0:F2}) / {t2} ({t2*1f/t0:F2})  verts {v0}/{v1}/{v2} ids {idsOk} subset {sub} stems {stems}  segs {d.Segments.Length} leaves {d.Leaves.Length}");
-      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); if (s.tipClearance > 0f) Console.WriteLine("   TIPLIFT: tips end tipClearance above the ground (not buried): see TIPREST / TIPGROUND"); else TipLift(d); if (s.rootCaneTips && s.tipClearance > 0f) GroundTips(skel, s, seed); WindEq(d); if (d.Parts.Length > 0) PartRun(d, s); }
+      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); if (s.tipClearance > 0f) Console.WriteLine("   TIPLIFT: tips end tipClearance above the ground (not buried): see TIPREST / TIPGROUND"); else TipLift(d); if (s.rootCaneTips && s.tipClearance > 0f) GroundTips(skel, s, seed); WindEq(d); WindResp(d, s); if (d.Parts.Length > 0) PartRun(d, s); if (d.Cores.Length > 0) CoreRun(d, s); }
     }
     return 0;
   }
@@ -49,6 +49,53 @@ public static class WindProg {
         if (float.IsNaN(b.x + b.y + b.z + c.x + c.y + c.z)) nan++;
         moved = Math.Max(moved, (c - rest[i]).magnitude); } }
     Console.WriteLine($"   PARTTEST(seed {d.Seed} 30 m/s gusts, 3 s): {d.Parts.Length} parts | stalk base vs the shoot's bark: worst {worstIn * 1000f:F3} mm {(worstIn <= 1e-5f ? "inside" : "OUTSIDE")} | stalk length error {worstStalk * 1000f:F4} mm | berry centre error {worstBody * 1000f:F4} mm | wind moved them up to {moved * 100f:F1} cm | NaN {nan}");
+  }
+  // Leaf shell + volume core (shrub shell-core plan 2026-12-22) in 3 s of a gusting 30 m/s (WindProg's stress wind, the
+  // ground clamp on a flat grid with tipClearance), every step: every core vertex moved as Shrub.shader _SHRUB_CORE moves
+  // it (its bound pin's segment frames at t), every shell leaf's base and blade middle (rest tip turned by the frame at t).
+  // ride: a core vertex vs the leaf it is pinned with: (x' - b') must equal the frame at t x (x - b), i.e. it turns rigidly
+  // with that leaf (shared deformation, exact up to float). inside: a core vertex is "out" when it lies farther from the
+  // moved core's centroid than the nearest moved blade middle of its volume; the share at rest and the worst step.
+  static void CoreRun(ShrubData d, ShrubBuildSettings s) {
+    var st = ShrubWindModel.CreateState(d); float dt = 1f / 60f;
+    ShrubGround.Grid gf = null; float lift = 0f;
+    if (s.rootCaneTips && s.tipClearance > 0f) { ShrubGround.Footprint(d, 0.5f, out Vector2 a, out Vector2 b); gf = ShrubGround.Grid.Build(null, a, b); lift = 0.5f * s.tipClearance; }
+    ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true, null, gf, lift);
+    int nc = d.Cores.Length, V = ShrubCore.Vertices;
+    var rest = new Vector3[nc * V];
+    for (int c = 0; c < nc; c++) { var cr = d.Cores[c]; var vol = d.Volumes[cr.Volume];
+      for (int vid = 0; vid < V; vid++) rest[c * V + vid] = ShrubCore.RestVertex(vol, vid, ShrubCore.Scale(cr), ShrubCore.LumpAmount(cr)); }
+    float rideErr = 0f, moved = 0f, restOut = 0f, worstOut = 0f, edgeMax = 0f; int nan = 0, pairs = 0, outPairs = 0;
+    ushort[] tri = ShrubCore.Indices();
+    var x = new Vector3[V];
+    for (int k = -1; k < 180; k++) {
+      float tt = Math.Max(0, k) * dt;
+      if (k >= 0) ShrubWindModel.Step(d, st, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(tt * 3f + p.x)), 0, 9f * Mathf.Cos(tt * 2.3f), 1f), dt, tt, false, null, gf, lift);
+      int outV = 0, allV = 0;
+      for (int c = 0; c < nc; c++) { var cr = d.Cores[c]; var vol = d.Volumes[cr.Volume];
+        Vector3 cc = Vector3.zero;
+        for (int vid = 0; vid < V; vid++) { uint w = d.CoreBind[c * V + vid]; int sg = ShrubCore.BindSegment(w); float t = ShrubCore.BindT(w); var f = st.frames[sg];
+          x[vid] = ShrubWindModel.MovePoint(f, d.Segments[sg], t, rest[c * V + vid]); cc += x[vid];
+          if (float.IsNaN(x[vid].x + x[vid].y + x[vid].z)) nan++;
+          moved = Math.Max(moved, (x[vid] - rest[c * V + vid]).magnitude);
+          // the pin: the segment line point at t (what a leaf with this segmentT is moved from)
+          Vector3 b0 = d.Segments[sg].PointAt(t), b1 = ShrubWindModel.MovePoint(f, d.Segments[sg], t, b0);
+          Vector3 want = ShrubWindModel.QRotate(ShrubWindModel.QNlerp(f.q0, f.q1, t), rest[c * V + vid] - b0);
+          rideErr = Math.Max(rideErr, ((x[vid] - b1) - want).magnitude); }
+        cc /= V;
+        // the near mesh's edges: the largest stretch (moved / rest length) of any edge this step
+        for (int e = 0; e < ShrubCore.NearIndexCount; e += 3) for (int q = 0; q < 3; q++) { int ia = tri[e + q], ib = tri[e + (q + 1) % 3];
+          float r0 = (rest[c * V + ia] - rest[c * V + ib]).magnitude; if (r0 > 1e-5f) edgeMax = Math.Max(edgeMax, (x[ia] - x[ib]).magnitude / r0); }
+        var mids = new List<Vector3>();
+        for (int li = vol.firstLeaf; li < vol.firstLeaf + vol.leafCount; li++) { var L = d.Leaves[li]; var f = st.frames[L.Segment];
+          Vector3 b = ShrubWindModel.LeafBase(d, st, L); mids.Add(b + ShrubWindModel.QRotate(ShrubWindModel.QNlerp(f.q0, f.q1, L.T), L.Tip * (L.PetioleLength + 0.5f * L.BladeLength))); }
+        bool anyOut = false;
+        for (int vid = 0; vid < V; vid++) { float bd = 1e9f; Vector3 nm = mids[0]; foreach (var m in mids) { float dd = (m - x[vid]).sqrMagnitude; if (dd < bd) { bd = dd; nm = m; } }
+          allV++; if ((x[vid] - cc).magnitude > (nm - cc).magnitude) { outV++; anyOut = true; } }
+        if (k >= 0) { pairs++; if (anyOut) outPairs++; } }
+      float share = outV / (float)Math.Max(1, allV);
+      if (k < 0) restOut = share; else worstOut = Math.Max(worstOut, share); }
+    Console.WriteLine($"   CORETEST(seed {d.Seed} 30 m/s gusts, 3 s): {nc} cores | ride: core vertex vs its pinned leaf frame {rideErr * 1000f:F4} mm (shared deformation; cores moved up to {moved * 100f:F1} cm) | inside: core vertices farther out than their nearest blade middle {restOut * 100f:F1} % at rest, worst step {worstOut * 100f:F1} % ({outPairs} of {pairs} core-steps with any) | max edge stretch {edgeMax:F2} x | NaN {nan}");
   }
   // Rooted cane tips (bramble): each grounded tip ends -tipBuryDepth below the ground; the wind may move the cane but the
   // tip must stay in the soil (moved end y < 0) and the point where the cane enters the ground (rest y = 0) should move
@@ -179,6 +226,53 @@ public static class WindProg {
     float n = Mathf.Lerp(Mathf.Lerp(Grad(aa, xf, yf), Grad(ba, xf - 1, yf), u), Mathf.Lerp(Grad(ab, xf, yf - 1), Grad(bb, xf - 1, yf - 1), u), v);
     return 0.5f + 0.5f * n; }
   static float LabGround(float x, float z) { float s = 1f / 45f; float h = Perlin01(x * s + 11.3f, z * s + 7.1f) * 2f - 1f; h += (Perlin01(x * s * 2.7f + 3.3f, z * s * 2.7f + 1.9f) * 2f - 1f) * 0.35f; return h * 2.5f; }
+  // Wind response (bramble wind pass 2026-12-22): how much the axes and leaves move at 5 / 10 / 20 / 30 m/s, gusting (gust
+  // 0..1 at 0.27 Hz, the speed x 0.75..1, a cross wind 0.25 U), 8 s at 60 Hz after 2 s of settling, with the ground clamp
+  // on a flat grid when the species has tipClearance. Classes: cane = level 0 axis tips, shoot = level 1-2 axis tips,
+  // leaf = blade tips (every 4th leaf). bend = the angle between the axis's first frame (q0) and its tip frame (q1): the
+  // axis's own bend, its parents' excluded; disp = the tip's move from rest (cm, everything included); sway = the rms
+  // deviation of the tip from its own mean position (cm: the visible swing, the steady lean removed); speed = rms tip
+  // speed (cm/s). typical = rms over tips and time, max = the largest.
+  public static void WindResp(ShrubData d, ShrubBuildSettings s) {
+    int n = d.Segments.Length; var isTip = new bool[n]; for (int i = 0; i < n; i++) isTip[i] = true;
+    foreach (var x in d.Segments) if (x.parent >= 0 && x.wind.w >= 1f && d.Segments[x.parent].level == x.level) isTip[x.parent] = false;
+    var first = new int[n]; for (int i = 0; i < n; i++) { int j = i; while (d.Segments[j].parent >= 0 && d.Segments[j].wind.w >= 1f && d.Segments[d.Segments[j].parent].level == d.Segments[j].level) j = d.Segments[j].parent; first[i] = j; }
+    var canes = new List<int>(); var shoots = new List<int>();
+    for (int i = 0; i < n; i++) if (isTip[i]) { if (d.Segments[i].level == 0) canes.Add(i); else if (d.Segments[i].level <= 2) shoots.Add(i); }
+    var leaves = new List<int>(); for (int i = 0; i < d.Leaves.Length; i += 4) leaves.Add(i);
+    ShrubGround.Grid gf = null; float lift = 0f;
+    if (s.rootCaneTips && s.tipClearance > 0f) { ShrubGround.Footprint(d, 0.5f, out Vector2 a, out Vector2 b); gf = ShrubGround.Grid.Build(null, a, b); lift = 0.5f * s.tipClearance; }
+    Vector3 LeafTip(ShrubWindModel.State st, int li) { var L = d.Leaves[li]; var f = st.frames[L.Segment]; return ShrubWindModel.LeafBase(d, st, L) + ShrubWindModel.QRotate(ShrubWindModel.QNlerp(f.q0, f.q1, L.T), L.Tip * (L.PetioleLength + L.BladeLength)); }
+    var rs = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, rs, p => Vector4.zero, 1f / 60f, 0f, true, null, gf, lift);
+    var restLeaf = leaves.Select(li => LeafTip(rs, li)).ToArray();
+    var sb = new System.Text.StringBuilder($"   WINDRESP seed {d.Seed} ({canes.Count} canes, {shoots.Count} shoots, {leaves.Count} leaves) typical/max: bend rad | disp cm | sway cm | speed cm/s");
+    float worstBend = 0f; int nan = 0;
+    foreach (float U in new[] { 5f, 10f, 20f, 30f }) {
+      var st = ShrubWindModel.CreateState(d); float dt = 1f / 60f; ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true, null, gf, lift);
+      int cls = 3; var sumB = new double[cls]; var maxB = new float[cls]; var sumD = new double[cls]; var maxD = new float[cls]; var sumV = new double[cls]; var cnt = new int[cls];
+      var lists = new[] { canes, shoots, leaves }; var prev = lists.Select(l => new Vector3[l.Count]).ToArray();
+      var mean = lists.Select(l => new Vector3[l.Count]).ToArray(); var sq = lists.Select(l => new double[l.Count]).ToArray(); int samples = 0;
+      for (int k = 0; k < 600; k++) { float t = k * dt;
+        ShrubWindModel.Step(d, st, p => { float g = 0.5f + 0.5f * Mathf.Sin(1.7f * t + 0.5f * p.x); return new Vector4(U * (0.75f + 0.25f * Mathf.Sin(1.3f * t + 0.4f * p.x)), 0f, 0.25f * U * Mathf.Cos(0.9f * t + 0.3f * p.z), g); }, dt, t, false, null, gf, lift);
+        if (k < 120) { for (int c = 0; c < cls; c++) for (int q = 0; q < lists[c].Count; q++) prev[c][q] = c < 2 ? ShrubWindModel.MovePoint(st.frames[lists[c][q]], d.Segments[lists[c][q]], 1f, d.Segments[lists[c][q]].End) : LeafTip(st, lists[c][q]); continue; }
+        samples++;
+        for (int c = 0; c < cls; c++) for (int q = 0; q < lists[c].Count; q++) { int id = lists[c][q];
+          Vector3 pos, rest; float bend = 0f;
+          if (c < 2) { var sg = d.Segments[id]; var f = st.frames[id]; pos = ShrubWindModel.MovePoint(f, sg, 1f, sg.End); rest = sg.End;
+            var q0 = st.frames[first[id]].q0; bend = ShrubWindModel.QAngle(ShrubWindModel.QMul(new Vector4(-q0.x, -q0.y, -q0.z, q0.w), f.q1)); }
+          else { pos = LeafTip(st, id); rest = restLeaf[q]; }
+          if (float.IsNaN(pos.x + pos.y + pos.z + bend)) { nan++; continue; }
+          float disp = (pos - rest).magnitude, v = (pos - prev[c][q]).magnitude / dt; prev[c][q] = pos;
+          sumB[c] += bend * bend; maxB[c] = Math.Max(maxB[c], bend); sumD[c] += disp * disp; maxD[c] = Math.Max(maxD[c], disp); sumV[c] += v * v; cnt[c]++;
+          mean[c][q] += pos; sq[c][q] += pos.sqrMagnitude; worstBend = Math.Max(worstBend, bend); } }
+      sb.Append($" || {U:F0} m/s");
+      string[] names = { "cane", "shoot", "leaf" };
+      for (int c = 0; c < cls; c++) { if (cnt[c] == 0) continue; double sw = 0, swMax = 0;
+        for (int q = 0; q < lists[c].Count; q++) { Vector3 m = mean[c][q] / samples; double var = Math.Max(0, sq[c][q] / samples - m.sqrMagnitude); sw += var; swMax = Math.Max(swMax, Math.Sqrt(var)); }
+        sw = Math.Sqrt(sw / Math.Max(1, lists[c].Count));
+        sb.Append($" | {names[c]}" + (c < 2 ? $" {Math.Sqrt(sumB[c] / cnt[c]):F2}/{maxB[c]:F2}" : "") + $" {100 * Math.Sqrt(sumD[c] / cnt[c]):F1}/{100 * maxD[c]:F1} sway {100 * sw:F1}/{100 * swMax:F1} v {100 * Math.Sqrt(sumV[c] / cnt[c]):F0}"); } }
+    Console.WriteLine(sb.ToString() + $" | max axis bend {worstBend:F2} rad | NaN {nan} | response bend {d.Wind.bendByLevel} Hz {d.Wind.frequencyByLevel} damping {d.Wind.damping} buffeting {d.Wind.turbulenceByLevel} leaf {d.Wind.leafGain}");
+  }
   // Flag off = the wind model unchanged: a step with a ground grid but lift 0 must equal the plain step bit for bit.
   static void WindEq(ShrubData d) {
     var a = ShrubWindModel.CreateState(d); var b = ShrubWindModel.CreateState(d); var g = ShrubGround.Grid.Build((x, z) => 0.3f * x + 5f, new Vector2(-2, -2), new Vector2(2, 2));

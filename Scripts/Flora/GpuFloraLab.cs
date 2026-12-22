@@ -1,0 +1,1102 @@
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+// The GPU flora garden (Assets/Scenes/GpuFloraLab.unity; how to use it: Scripts/Flora/GpuFloraLab.md). Every GPU plant
+// this repo draws, one labelled bed per meadow kind, laid out like a botanical trial field (GpuFloraLayout): flowers,
+// weeds, straws, hanging-head straws and cereal stands in raised soil beds along a meandering path, a mixed-meadow plot
+// with every GrassLab layer together, and a shrub row (six hazel seeds, four bramble seeds). The ground is GrassLab's:
+// rolling tiles with the main grass (none on beds and paths) and the thatch (none on beds).
+//
+// A bed is its own GrassSystem over its own soil mesh, drawn from a runtime copy of its layer's GrassSettings
+// (ScriptableObject.Instantiate) whose types hold that one kind and whose cluster / patch knobs fill the bed (BedFill); no
+// shader or compute change. The mixed plot draws the layer assets themselves (copies with a one-slot pool, same look).
+//
+//   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look (click to lock, Esc frees),
+//   0 / Home overview, 1-7 jump to a group (Flowers, Weeds, Straws, Hanging-head straws, Cereal stands, Mixed meadow,
+//   Shrubs), Tab next group, L labels, F1 stats (GPU ms), F2 freeze cull, H Hi-Z occlusion, J shrubs, K shrub debug,
+//   F3 shrub path, T thatch, M mixed plot, G gust particles, R rebuild every bed from the current assets
+public class GpuFloraLab : MonoBehaviour
+{
+    [Tooltip("The main grass (Config/GrassSettings.asset). Its layer references (strawLayer, strawHeadLayer, standLayer, standAwnLayer, flowerLayer, weedLayer, underLayer) are the beds' sources. Empty: found in the Editor.")]
+    public GrassSettings settings;
+
+    [Header("Ground")]
+    public int tilesPerSide = 6;
+    public float tileSize = 16f;
+    [Tooltip("Grid cells per tile side (32 = 0.5 m): the main grass and thatch skip whole cells on beds and paths, so finer cells follow the bed outlines closer.")]
+    public int cellsPerTile = 32;
+    public float hillHeight = 1.2f;
+    public float hillScale = 55f;
+    public Color groundColor = new Color(0.14f, 0.19f, 0.09f);
+    public float coverageTexel = GrassCoverageBake.DefaultTexel;
+
+    [Header("Grass")]
+    public float density = 60f;
+    public Color grassBase = new Color(0.13f, 0.30f, 0.06f);
+    public Color grassTip = new Color(0.58f, 0.74f, 0.27f);
+    [Tooltip("The thatch (settings.underLayer) on the ground near the eye (T toggles). Paths keep it: they read as mown strips.")]
+    public bool thatchEnabled = true;
+    public float thatchTileMargin = 6f;
+
+    [Header("Beds")]
+    [Tooltip("Metres: a bed's copy draws out to at least this (the layer assets fade at 22-36 m, too short to see the garden from the overview). The far strip and the thinning do the rest.")]
+    public float bedFadeEnd = 70f;
+    public Color soilColor = new Color(0.22f, 0.15f, 0.10f);
+    [Tooltip("Metres: the soil's mound at a bed's centre (its rim sits at 45 % of it, then a skirt dips under the lawn).")]
+    public float bedRaise = 0.07f;
+
+    [Header("Mixed meadow plot (M)")]
+    public bool plotEnabled = true;
+
+    [Header("Shrubs (J, K, F3)")]
+    public ShrubSpecies hazelSpecies;
+    public ShrubSpecies brambleSpecies;
+    public ComputeShader shrubCompute;
+    public Material shrubBarkMaterial, shrubLeafMaterial, shrubPartMaterial, shrubCoreMaterial;
+    public ComputeShader shrubSystemCompute;
+    public Material shrubBarkInstancedMaterial, shrubLeafInstancedMaterial, shrubPartInstancedMaterial, shrubCoreInstancedMaterial, shrubTubeMaterial;
+    public bool shrubsEnabled = true;
+    public GrassLab.ShrubPath shrubPath = GrassLab.ShrubPath.Renderers;
+    public ShrubSystemSettings shrubSystemSettings = new ShrubSystemSettings();
+    public float brambleGroundRadius = 1.3f;
+
+    [Header("Labels (L) and HUD (F1)")]
+    public bool showLabels = true;
+    [Tooltip("Metres: bed labels show within this distance of the camera.")]
+    public float labelDistance = 32f;
+    [Tooltip("Metres: group labels show within this distance.")]
+    public float groupLabelDistance = 150f;
+    public bool showStats = false;
+
+    // ---- the cluster / patch knobs that fill a bed with one kind (per layer) ----
+    public struct BedFill
+    {
+        public float cell, rMin, rMax, perM2, ragged, falloff, stray, strayReach;
+        public int stemsMin, stemsMax, capacity;
+    }
+
+    // Straws and hanging heads are tufts (a triangle under the centre emits the tuft); stands, flowers and weeds are patches
+    // (each stem owned by the triangle under its own root, so the bed's outline clips them).
+    public static BedFill FillFor(GpuFloraLayout.Layer l) => l switch
+    {
+        GpuFloraLayout.Layer.Straw => new BedFill { cell = 0.7f, rMin = 0.12f, rMax = 0.28f, stemsMin = 6, stemsMax = 16, capacity = 1024 },
+        GpuFloraLayout.Layer.StrawHead => new BedFill { cell = 0.8f, rMin = 0.12f, rMax = 0.3f, stemsMin = 6, stemsMax = 14, capacity = 1024 },
+        GpuFloraLayout.Layer.Stand => new BedFill { cell = 2f, rMin = 1.2f, rMax = 1.6f, perM2 = 18f, stemsMin = 40, stemsMax = 400, ragged = 0.25f, falloff = 0.3f, stray = 0.1f, strayReach = 1.6f, capacity = 4096 },
+        GpuFloraLayout.Layer.StandAwn => new BedFill { cell = 2f, rMin = 1.2f, rMax = 1.6f, perM2 = 16f, stemsMin = 40, stemsMax = 400, ragged = 0.25f, falloff = 0.3f, stray = 0.1f, strayReach = 1.6f, capacity = 4096 },
+        GpuFloraLayout.Layer.Flower => new BedFill { cell = 1f, rMin = 0.4f, rMax = 0.65f, stemsMin = 8, stemsMax = 14, ragged = 0.2f, falloff = 0.3f, stray = 0.1f, strayReach = 1.6f, capacity = 1024 },
+        _ => new BedFill { cell = 0.9f, rMin = 0.3f, rMax = 0.55f, stemsMin = 3, stemsMax = 7, ragged = 0.4f, falloff = 0.5f, stray = 0.3f, strayReach = 2f, capacity = 512 },
+    };
+
+    // A runtime copy of `src` that draws kind `kind` only, filling its bed (no coverage source, no legacy kinds, no mixing).
+    public static GrassSettings BedCopy(GrassSettings src, int kind, BedFill f, float fadeEnd)
+    {
+        var c = Object.Instantiate(src);
+        c.hideFlags = HideFlags.HideAndDontSave;
+        c.name = src.name + " (" + src.TypeAt(kind).name + " bed)";
+        c.types = new[] { c.TypeAt(kind) };
+        c.types[0].density = 1f;
+        c.typeMap = null;
+        c.clusterCellSize = f.cell;
+        c.clusterChance = 1f;
+        c.clusterRadius = new Vector2(f.rMin, f.rMax);
+        c.clusterStems = new Vector2Int(f.stemsMin, f.stemsMax);
+        if (c.clusterOwnEachStem)
+        {
+            c.clusterStemsPerM2 = f.perM2;
+            c.clusterRagged = f.ragged;
+            c.clusterFalloff = f.falloff;
+            c.clusterStrayFraction = f.stray;
+            c.clusterStrayReach = Mathf.Max(1f, f.strayReach);
+        }
+        c.clusterCoverageWidth = 0f;
+        c.clusterKindMix = 0f;
+        c.clusterMixedPatchChance = 0f;
+        c.clusterLegacyKinds = 0;
+        c.clusterLegacyChance = 0f;
+        c.clusterLegacyMixed = false;
+        c.baldDensityBoost = 0f;
+        c.fadeEnd = Mathf.Max(c.fadeEnd, fadeEnd);
+        c.maxSlots = 1;
+        c.slotCapacity = f.capacity;
+        c.maxVisiblePerLod = Mathf.Max(1024, f.capacity);
+        return c;
+    }
+
+    // ---- ground (GrassLab's layout: MarchingChunk vertex format, Raw buffers) ----
+    [StructLayout(LayoutKind.Sequential)]
+    struct Vert { public Vector3 pos; public Vector3 normal; public Vector4 color; }
+
+    static readonly VertexAttributeDescriptor[] kLayout =
+    {
+        new(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
+        new(VertexAttribute.Normal,   VertexAttributeFormat.Float32, 3),
+        new(VertexAttribute.Color,    VertexAttributeFormat.Float32, 4),
+    };
+
+    static readonly string[] kSharedFloats = { "_TipYellow", "_ColorTile" };
+
+    GpuFloraLayout.Plan _plan;
+    readonly List<Mesh> _meshes = new();              // the ground's meshes (destroyed on disable)
+    readonly List<Mesh> _bedMeshes = new();           // the beds' and the plot's (R rebuilds them)
+    readonly List<Transform> _tiles = new();
+    readonly List<Mesh> _grassMesh = new(), _thatchMesh = new();   // per tile: the scatter-only meshes
+    readonly List<GrassSystem.Slot> _slots = new();
+    GrassSystem _sys;
+    Material _runtimeGround, _soilMat, _freezeLineMat;
+    GrassCoverageBake _coverage;
+    Camera _cam;
+    GrassLabController _ctl;
+    GrassBender _rigBender;
+    WindGustParticles _gusts;
+    GrassLabPerf _perf;
+    bool _started, _occlusion = true, _frozeCull;
+    int _view;   // 0 overview, 1..7 groups (Tab cycles)
+    readonly Vector3[] _freezeCorners = new Vector3[8];
+    readonly float[] _frameMs = new float[120];
+    int _frameCursor;
+
+    // thatch: scattered on the tiles near the eye, like GrassLab's NearLayer
+    GrassSystem _thatchSys;
+    GrassSettings _thatchFor;
+    GrassSystem.Slot[] _thatchSlotOf;
+    readonly List<GrassSystem.Slot> _thatchSlots = new();
+
+    sealed class Run
+    {
+        public string label, group;
+        public GpuFloraLayout.Layer layer;
+        public GrassSettings copy;
+        public GrassSystem sys;
+        public readonly List<GrassSystem.Slot> slots = new(1);
+        public Mesh scatter;
+        public Matrix4x4 toWorld;
+        public Bounds bounds;
+        public Vector3 labelPos;
+        public bool drawn;
+    }
+    readonly List<Run> _beds = new();
+    readonly List<Run> _plot = new();
+    Mesh _plotMesh;
+    GameObject _bedRoot;
+
+    public float FieldHalfExtent => tilesPerSide * tileSize * 0.5f;
+
+    public float GroundHeight(float x, float z)
+    {
+        float s = 1f / Mathf.Max(1f, hillScale);
+        float h = Mathf.PerlinNoise(x * s + 11.3f, z * s + 7.1f) * 2f - 1f;
+        h += (Mathf.PerlinNoise(x * s * 2.7f + 3.3f, z * s * 2.7f + 1.9f) * 2f - 1f) * 0.35f;
+        return h * hillHeight;
+    }
+
+    Vector3 GroundNormal(float x, float z)
+    {
+        const float e = 0.25f;
+        float dx = GroundHeight(x + e, z) - GroundHeight(x - e, z), dz = GroundHeight(x, z + e) - GroundHeight(x, z - e);
+        return new Vector3(-dx, 2f * e, -dz).normalized;
+    }
+
+    void FillDefaults()
+    {
+#if UNITY_EDITOR
+        const string root = "Assets/TerrainGen/";
+        T Load<T>(T cur, string path) where T : Object => cur != null ? cur : UnityEditor.AssetDatabase.LoadAssetAtPath<T>(root + path);
+        settings = Load(settings, "Config/GrassSettings.asset");
+        hazelSpecies = Load(hazelSpecies, "Config/Shrub/HazelShrub.asset");
+        brambleSpecies = Load(brambleSpecies, "Config/Shrub/BrambleShrub.asset");
+        shrubCompute = Load(shrubCompute, "Shaders/Compute/ShrubWind.compute");
+        shrubBarkMaterial = Load(shrubBarkMaterial, "Materials/ShrubBark.mat");
+        shrubLeafMaterial = Load(shrubLeafMaterial, "Materials/ShrubLeaf.mat");
+        shrubPartMaterial = Load(shrubPartMaterial, "Materials/ShrubPart.mat");
+        shrubCoreMaterial = Load(shrubCoreMaterial, "Materials/ShrubCore.mat");
+        shrubSystemCompute = Load(shrubSystemCompute, "Shaders/Compute/ShrubSystem.compute");
+        shrubBarkInstancedMaterial = Load(shrubBarkInstancedMaterial, "Materials/ShrubBarkInstanced.mat");
+        shrubLeafInstancedMaterial = Load(shrubLeafInstancedMaterial, "Materials/ShrubLeafInstanced.mat");
+        shrubPartInstancedMaterial = Load(shrubPartInstancedMaterial, "Materials/ShrubPartInstanced.mat");
+        shrubCoreInstancedMaterial = Load(shrubCoreInstancedMaterial, "Materials/ShrubCoreInstanced.mat");
+        shrubTubeMaterial = Load(shrubTubeMaterial, "Materials/ShrubTube.mat");
+#endif
+    }
+
+    void Start()
+    {
+        _started = true;
+        FillDefaults();
+        _plan = GpuFloraLayout.Build();
+        _cam = Camera.main;
+        BuildAll();
+        if (_cam != null)
+        {
+            _ctl = _cam.GetComponent<GrassLabController>();
+            if (_ctl == null) _ctl = _cam.gameObject.AddComponent<GrassLabController>();
+            _ctl.Init(GroundHeight, FieldHalfExtent);
+            _rigBender = _cam.GetComponent<GrassBender>();
+            if (_rigBender == null) _rigBender = _cam.gameObject.AddComponent<GrassBender>();
+            _rigBender.groundHeight = GroundHeight;
+            _rigBender.heightAboveGroundFade = 0.75f;
+            JumpTo(0);
+        }
+        _gusts = GetComponent<WindGustParticles>();
+        if (_gusts == null) _gusts = gameObject.AddComponent<WindGustParticles>();
+        if (settings != null) EnsureWind();
+        SpawnShrubs();
+    }
+
+    void OnEnable()
+    {
+        if (!_started) return;
+        if (_tiles.Count == 0) BuildAll();
+        if (_shrubRoot == null) SpawnShrubs();
+    }
+
+    void BuildAll()
+    {
+        BuildGround();
+        BuildBeds();
+        BuildPlot();
+    }
+
+    // ---- ground tiles: one rendered mesh each, plus two scatter-only meshes (main grass: off beds and paths; thatch: off beds) ----
+    void BuildGround()
+    {
+        Material mat = null;
+        if (settings != null && settings.groundMaterial != null)
+        {
+            _runtimeGround = new Material(settings.groundMaterial);
+            _runtimeGround.SetColor("_SoilColor", groundColor);
+            var gm = settings.material;
+            if (gm != null)
+            {
+                foreach (var f in kSharedFloats) if (gm.HasProperty(f) && _runtimeGround.HasProperty(f)) _runtimeGround.SetFloat(f, gm.GetFloat(f));
+                if (gm.HasProperty("_GrassColorTex")) _runtimeGround.SetTexture("_GrassColorTex", gm.GetTexture("_GrassColorTex"));
+            }
+            mat = _runtimeGround;
+        }
+        if (mat == null)
+        {
+            _runtimeGround = new Material(LitShader()) { color = groundColor };
+            _runtimeGround.SetFloat("_Smoothness", 0.05f);
+            mat = _runtimeGround;
+        }
+
+        int n = Mathf.Max(1, cellsPerTile);
+        float half = FieldHalfExtent;
+        var verts = new Vert[(n + 1) * (n + 1)];
+        var all = new List<uint>(n * n * 6);
+        var grass = new List<uint>(n * n * 6);
+        var thatch = new List<uint>(n * n * 6);
+        for (int tz = 0; tz < tilesPerSide; tz++)
+            for (int tx = 0; tx < tilesPerSide; tx++)
+            {
+                var origin = new Vector3(tx * tileSize - half, 0f, tz * tileSize - half);
+                float minY = float.MaxValue, maxY = float.MinValue;
+                for (int z = 0; z <= n; z++)
+                    for (int x = 0; x <= n; x++)
+                    {
+                        float lx = x * tileSize / n, lz = z * tileSize / n;
+                        float y = GroundHeight(origin.x + lx, origin.z + lz);
+                        verts[z * (n + 1) + x] = new Vert { pos = new Vector3(lx, y, lz), normal = GroundNormal(origin.x + lx, origin.z + lz), color = new Vector4(0f, 0f, 0f, 1f) };
+                        minY = Mathf.Min(minY, y); maxY = Mathf.Max(maxY, y);
+                    }
+                all.Clear(); grass.Clear(); thatch.Clear();
+                float cs = tileSize / n;
+                for (int z = 0; z < n; z++)
+                    for (int x = 0; x < n; x++)
+                    {
+                        uint a = (uint)(z * (n + 1) + x), b = a + 1, c = a + (uint)(n + 1), d = c + 1;
+                        float x0 = origin.x + x * cs, z0 = origin.z + z * cs;
+                        // triangle centroids: (a, c, b) and (b, c, d)
+                        for (int t = 0; t < 2; t++)
+                        {
+                            float cx = x0 + cs * (t == 0 ? 1f / 3f : 2f / 3f), cz = z0 + cs * (t == 0 ? 1f / 3f : 2f / 3f);
+                            uint i0 = t == 0 ? a : b, i1 = c, i2 = t == 0 ? b : d;
+                            all.Add(i0); all.Add(i1); all.Add(i2);
+                            bool bed = GpuFloraLayout.InAnyBed(_plan, cx, cz, -0.15f);
+                            if (!bed) { thatch.Add(i0); thatch.Add(i1); thatch.Add(i2); }
+                            if (!bed && !GpuFloraLayout.OnPath(cx, cz)) { grass.Add(i0); grass.Add(i1); grass.Add(i2); }
+                        }
+                    }
+                var bounds = new Bounds(new Vector3(tileSize * 0.5f, (minY + maxY) * 0.5f, tileSize * 0.5f), new Vector3(tileSize, maxY - minY + 0.01f, tileSize));
+                var render = MakeMesh($"GpuFloraTile_{tx}_{tz}", verts, all, bounds);
+                _grassMesh.Add(MakeMesh("GpuFloraTileGrass", verts, grass, bounds));
+                _thatchMesh.Add(MakeMesh("GpuFloraTileThatch", verts, thatch, bounds));
+                var go = new GameObject($"Tile_{tx}_{tz}");
+                go.transform.SetParent(transform, false);
+                go.transform.position = origin;
+                go.AddComponent<MeshFilter>().sharedMesh = render;
+                go.AddComponent<MeshRenderer>().sharedMaterial = mat;
+                _tiles.Add(go.transform);
+            }
+    }
+
+    Mesh MakeMesh(string name, Vert[] verts, List<uint> idx, Bounds bounds, List<Mesh> owner = null)
+    {
+        var mesh = new Mesh { name = name, indexFormat = IndexFormat.UInt32 };
+        mesh.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
+        mesh.indexBufferTarget |= GraphicsBuffer.Target.Raw;
+        mesh.SetVertexBufferParams(verts.Length, kLayout);
+        mesh.SetVertexBufferData(verts, 0, 0, verts.Length);
+        mesh.SetIndexBufferParams(idx.Count, IndexFormat.UInt32);
+        if (idx.Count > 0) mesh.SetIndexBufferData(idx, 0, 0, idx.Count);
+        mesh.subMeshCount = 1;
+        mesh.SetSubMesh(0, new SubMeshDescriptor(0, idx.Count) { bounds = bounds, vertexCount = verts.Length }, MeshUpdateFlags.DontRecalculateBounds);
+        mesh.bounds = bounds;
+        (owner ?? _meshes).Add(mesh);
+        return mesh;
+    }
+
+    static Shader LitShader()
+    {
+        var sh = Shader.Find("MarchingCubes/Sky Lit");
+        if (sh == null) sh = Shader.Find("Universal Render Pipeline/Lit");
+        if (sh == null) sh = Shader.Find("Standard");
+        return sh;
+    }
+
+    GrassSettings LayerAsset(GpuFloraLayout.Layer l)
+    {
+        if (settings == null) return null;
+        return l switch
+        {
+            GpuFloraLayout.Layer.Straw => settings.strawLayer,
+            GpuFloraLayout.Layer.StrawHead => settings.strawHeadLayer,
+            GpuFloraLayout.Layer.Stand => settings.standLayer,
+            GpuFloraLayout.Layer.StandAwn => settings.standAwnLayer,
+            GpuFloraLayout.Layer.Flower => settings.flowerLayer,
+            _ => settings.weedLayer,
+        };
+    }
+
+    // ---- beds: a raised soil mound per bed (rendered; also the bed's scatter mesh without its skirt) ----
+    const int kRings = 7, kSectors = 40;
+
+    void BuildBeds()
+    {
+        _bedRoot = new GameObject("GpuFloraBeds");
+        _bedRoot.transform.SetParent(transform, false);
+        if (_soilMat == null)
+        {
+            _soilMat = new Material(LitShader()) { color = soilColor, name = "GpuFloraSoil" };
+            _soilMat.SetFloat("_Smoothness", 0.04f);
+        }
+        foreach (var bed in _plan.beds)
+        {
+            var src = LayerAsset(bed.layer);
+            BuildSoil(bed, out Mesh render, out Mesh scatter, out Vector3 origin, out float top);
+            var go = new GameObject("Bed " + bed.name);
+            go.transform.SetParent(_bedRoot.transform, false);
+            go.transform.position = origin;
+            go.AddComponent<MeshFilter>().sharedMesh = render;
+            go.AddComponent<MeshRenderer>().sharedMaterial = _soilMat;
+            var run = new Run
+            {
+                label = bed.name, group = _plan.groups[bed.group].name, layer = bed.layer, scatter = scatter,
+                toWorld = Matrix4x4.Translate(origin),
+                labelPos = new Vector3(bed.centre.x, top, bed.centre.y),
+            };
+            if (src != null && src.compute != null && src.material != null && bed.kind < src.TypeCount)
+            {
+                run.copy = BedCopy(src, bed.kind, FillFor(bed.layer), bedFadeEnd);
+                string assetName = src.TypeAt(bed.kind).name;
+                if (!string.IsNullOrEmpty(assetName)) run.label = assetName;
+                run.labelPos.y += GrassSystem.MaxBladeHeight(run.copy) + 0.3f;
+            }
+            else run.labelPos.y += 1f;
+            var b = scatter.bounds;
+            b.center += origin;
+            if (run.copy != null) b.Expand(new Vector3(0f, 2f * GrassSystem.MaxBladeHeight(run.copy), 0f));
+            run.bounds = b;
+            _beds.Add(run);
+        }
+    }
+
+    // Polar mound: centre + kRings rings to the ragged edge (height bedRaise x (1 - 0.55 f^2) above the ground), then a skirt
+    // ring 0.12 m out, 3 cm under the ground. Winding clockwise seen from above (as the tiles). The scatter mesh drops the skirt.
+    void BuildSoil(in GpuFloraLayout.Bed bed, out Mesh render, out Mesh scatter, out Vector3 origin, out float top)
+    {
+        origin = new Vector3(bed.centre.x, 0f, bed.centre.y);
+        int ringVerts = kSectors;
+        var verts = new Vert[1 + (kRings + 1) * ringVerts];
+        float gc = GroundHeight(bed.centre.x, bed.centre.y);
+        top = gc + bedRaise;
+        verts[0] = new Vert { pos = new Vector3(0f, gc + bedRaise, 0f), normal = GroundNormal(bed.centre.x, bed.centre.y), color = new Vector4(0, 0, 0, 1) };
+        float minY = verts[0].pos.y, maxY = minY;
+        for (int r = 1; r <= kRings + 1; r++)
+            for (int s = 0; s < kSectors; s++)
+            {
+                float th = s * (2f * Mathf.PI / kSectors);
+                float edge = GpuFloraLayout.EdgeRadius(bed, th);
+                bool skirt = r > kRings;
+                float f = skirt ? 1f : (float)r / kRings;
+                float rad = skirt ? edge + 0.12f : edge * f;
+                Vector2 w = GpuFloraLayout.ToWorld(bed, new Vector2(rad * Mathf.Cos(th), rad * Mathf.Sin(th)));
+                float g = GroundHeight(w.x, w.y);
+                float y = skirt ? g - 0.03f : g + bedRaise * (1f - 0.55f * f * f);
+                verts[1 + (r - 1) * ringVerts + s] = new Vert { pos = new Vector3(w.x - origin.x, y, w.y - origin.z), normal = GroundNormal(w.x, w.y), color = new Vector4(0, 0, 0, 1) };
+                minY = Mathf.Min(minY, y); maxY = Mathf.Max(maxY, y);
+            }
+        var all = new List<uint>();
+        int scatterCount = 0;
+        for (int s = 0; s < kSectors; s++)
+        {
+            uint s1 = (uint)((s + 1) % kSectors);
+            all.Add(0); all.Add(1 + s1); all.Add(1 + (uint)s);   // centre fan, clockwise from above
+        }
+        for (int r = 1; r <= kRings; r++)
+        {
+            if (r == kRings) scatterCount = all.Count;   // the skirt quads come last
+            uint inner = (uint)(1 + (r - 1) * ringVerts), outer = (uint)(1 + r * ringVerts);
+            for (int s = 0; s < kSectors; s++)
+            {
+                uint s1 = (uint)((s + 1) % kSectors);
+                uint a = inner + (uint)s, b = inner + s1, c = outer + (uint)s, d = outer + s1;
+                all.Add(a); all.Add(d); all.Add(c);
+                all.Add(a); all.Add(b); all.Add(d);
+            }
+        }
+        float rb = GpuFloraLayout.BoundRadius(bed) + 0.2f;
+        var bounds = new Bounds(new Vector3(0f, (minY + maxY) * 0.5f, 0f), new Vector3(2f * rb, maxY - minY + 0.02f, 2f * rb));
+        render = MakeMesh("GpuFloraSoil", verts, all, bounds, _bedMeshes);
+        scatter = MakeMesh("GpuFloraBedScatter", verts, all.GetRange(0, scatterCount), bounds, _bedMeshes);
+    }
+
+    // ---- the mixed plot: every GrassLab meadow layer over one plot (scatter-only cells of the tile grid) ----
+    void BuildPlot()
+    {
+        var p = _plan.plot;
+        float cs = tileSize / Mathf.Max(1, cellsPerTile);
+        float rb = GpuFloraLayout.BoundRadius(p);
+        float x0 = Mathf.Floor((p.centre.x - rb) / cs) * cs, z0 = Mathf.Floor((p.centre.y - rb) / cs) * cs;
+        int nx = Mathf.CeilToInt(2f * rb / cs) + 1, nz = nx;
+        var verts = new Vert[(nx + 1) * (nz + 1)];
+        float minY = float.MaxValue, maxY = float.MinValue;
+        for (int z = 0; z <= nz; z++)
+            for (int x = 0; x <= nx; x++)
+            {
+                float wx = x0 + x * cs, wz = z0 + z * cs, y = GroundHeight(wx, wz);
+                verts[z * (nx + 1) + x] = new Vert { pos = new Vector3(x * cs, y, z * cs), normal = GroundNormal(wx, wz), color = new Vector4(0, 0, 0, 1) };
+                minY = Mathf.Min(minY, y); maxY = Mathf.Max(maxY, y);
+            }
+        var idx = new List<uint>();
+        for (int z = 0; z < nz; z++)
+            for (int x = 0; x < nx; x++)
+            {
+                uint a = (uint)(z * (nx + 1) + x), b = a + 1, c = a + (uint)(nx + 1), d = c + 1;
+                for (int t = 0; t < 2; t++)
+                {
+                    float cx = x0 + cs * (x + (t == 0 ? 1f / 3f : 2f / 3f)), cz = z0 + cs * (z + (t == 0 ? 1f / 3f : 2f / 3f));
+                    if (!GpuFloraLayout.InBed(p, cx, cz) || GpuFloraLayout.OnPath(cx, cz)) continue;
+                    if (t == 0) { idx.Add(a); idx.Add(c); idx.Add(b); } else { idx.Add(b); idx.Add(c); idx.Add(d); }
+                }
+            }
+        var bounds = new Bounds(new Vector3(nx * cs * 0.5f, (minY + maxY) * 0.5f, nz * cs * 0.5f), new Vector3(nx * cs, maxY - minY + 0.01f, nz * cs));
+        _plotMesh = MakeMesh("GpuFloraPlot", verts, idx, bounds, _bedMeshes);
+        var origin = new Vector3(x0, 0f, z0);
+        for (int l = 0; l < GpuFloraLayout.LayerCount; l++)
+        {
+            var src = LayerAsset((GpuFloraLayout.Layer)l);
+            if (src == null || src.compute == null || src.material == null) continue;
+            var c = Object.Instantiate(src);   // the layer as GrassLab draws it; only the pool shrinks to one slot
+            c.hideFlags = HideFlags.HideAndDontSave;
+            c.maxSlots = 1;
+            var b = bounds;
+            b.center += origin;
+            b.Expand(new Vector3(0f, 2f * GrassSystem.MaxBladeHeight(c), 0f));
+            _plot.Add(new Run
+            {
+                label = "mixed " + src.name, group = "Mixed meadow", layer = (GpuFloraLayout.Layer)l, copy = c, scatter = _plotMesh,
+                toWorld = Matrix4x4.Translate(origin), bounds = b,
+            });
+        }
+    }
+
+    // ---- per frame ----
+    void Update()
+    {
+        UpdateShrubKeys();
+        if (_cam == null) return;
+        UpdateViewKeys();
+        if (Input.GetKeyDown(KeyCode.L)) showLabels = !showLabels;
+        if (Input.GetKeyDown(KeyCode.F1)) showStats = !showStats;
+        if (settings == null || settings.compute == null || settings.material == null) return;
+        if (Input.GetKeyDown(KeyCode.F2)) ToggleFreezeCull();
+        if (Input.GetKeyDown(KeyCode.H)) SetOcclusion(!_occlusion);
+        if (Input.GetKeyDown(KeyCode.T)) thatchEnabled = !thatchEnabled;
+        if (Input.GetKeyDown(KeyCode.M)) plotEnabled = !plotEnabled;
+        if (Input.GetKeyDown(KeyCode.G) && _gusts != null) _gusts.enabled = !_gusts.enabled;
+        if (Input.GetKeyDown(KeyCode.R)) Rebuild();
+
+        var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
+        if (_sys == null)
+        {
+            _sys = new GrassSystem(settings);
+            _slots.Clear();
+            for (int i = 0; i < _tiles.Count; i++)
+            {
+                var s = _sys.Acquire();
+                if (s == null) break;
+                var b = _grassMesh[i].bounds;
+                b.center += _tiles[i].position;
+                s.bounds = b;
+                s.visible = true;
+                _sys.Scatter(s, _grassMesh[i], _tiles[i].localToWorldMatrix, 0, biome, Vector4.zero);
+                s.version = 1;
+                _slots.Add(s);
+            }
+            _sys.PublishGroundGlobals();
+            if (settings.groundCoverageBake != null)
+            {
+                _coverage ??= new GrassCoverageBake();
+                float half = FieldHalfExtent;
+                _coverage.Bake(_sys, settings.groundCoverageBake, new Vector2(-half, -half), new Vector2(2f * half, 2f * half), coverageTexel);
+            }
+            else GrassCoverageBake.ClearGlobals();
+        }
+        _sys.occlusionEnabled = _occlusion;
+
+        EnsureWind();
+        PublishFarColor();
+        Vector3 eye = PlantCullFreeze.CullEye(_cam, _cam.transform.position);
+        _sys.Render(_cam, eye, Vector4.zero, biome, _slots);
+        UpdateThatch(biome, eye);
+        foreach (var r in _beds) DrawRun(r, biome, eye, true);
+        foreach (var r in _plot) DrawRun(r, biome, eye, plotEnabled);
+
+        _frameMs[_frameCursor++ % _frameMs.Length] = Time.unscaledDeltaTime * 1000f;
+        if (showStats) (_perf ??= new GrassLabPerf()).Tick();
+        else if (_perf != null) { _perf.Dispose(); _perf = null; }
+    }
+
+    // A bed or plot layer: built and scattered once (on first sight), drawn while its bounds are within its fadeEnd of the eye.
+    void DrawRun(Run r, in GrassSystem.BiomeParams biome, Vector3 eye, bool enabled)
+    {
+        r.drawn = false;
+        if (!enabled || r.copy == null) return;
+        if (Mathf.Sqrt(r.bounds.SqrDistance(eye)) > r.copy.fadeEnd) return;
+        if (r.sys == null)
+        {
+            r.sys = new GrassSystem(r.copy);
+            if (r.group == "Mixed meadow") r.sys.coverageSource = settings;   // as in GrassLab (bald boost, patch preference)
+            var s = r.sys.Acquire();
+            s.bounds = r.bounds;
+            s.visible = true;
+            r.sys.Scatter(s, r.scatter, r.toWorld, 0, biome, Vector4.zero);
+            s.version = 1;
+            r.slots.Clear();
+            r.slots.Add(s);
+        }
+        r.sys.occlusionEnabled = _occlusion;
+        r.sys.Render(_cam, eye, Vector4.zero, biome, r.slots);
+        r.drawn = true;
+    }
+
+    void UpdateThatch(in GrassSystem.BiomeParams biome, Vector3 eye)
+    {
+        var ls = settings.underLayer;
+        if (!thatchEnabled || ls == null || ls.compute == null || ls.material == null) return;
+        if (_thatchSys != null && (_thatchFor != ls || !_thatchSys.MatchesBudget(ls))) DisposeThatch();
+        if (_thatchSys == null)
+        {
+            _thatchSys = new GrassSystem(ls) { coverageSource = settings };
+            _thatchFor = ls;
+            _thatchSlotOf = new GrassSystem.Slot[_tiles.Count];
+        }
+        _thatchSys.occlusionEnabled = _occlusion;
+        float margin = Mathf.Max(0f, thatchTileMargin), keep = ls.fadeEnd + margin, drop = ls.fadeEnd + 2f * margin;
+        int budget = Mathf.Max(1, ls.scattersPerFrame);
+        bool dirty = false;
+        for (int i = 0; i < _thatchSlotOf.Length; i++)
+        {
+            var b = _thatchMesh[i].bounds;
+            b.center += _tiles[i].position;
+            float d = Mathf.Sqrt(b.SqrDistance(eye));
+            var s = _thatchSlotOf[i];
+            if (s != null && d > drop) { _thatchSys.Release(s); _thatchSlotOf[i] = null; dirty = true; continue; }
+            if (s != null || d > keep || budget <= 0) continue;
+            s = _thatchSys.Acquire();
+            if (s == null) continue;
+            s.bounds = b;
+            s.visible = true;
+            _thatchSys.Scatter(s, _thatchMesh[i], _tiles[i].localToWorldMatrix, 0, biome, Vector4.zero);
+            s.version = 1;
+            _thatchSlotOf[i] = s;
+            budget--;
+            dirty = true;
+        }
+        if (dirty)
+        {
+            _thatchSlots.Clear();
+            foreach (var s in _thatchSlotOf) if (s != null) _thatchSlots.Add(s);
+        }
+        if (_thatchSlots.Count > 0) _thatchSys.Render(_cam, eye, Vector4.zero, biome, _thatchSlots);
+    }
+
+    void DisposeThatch()
+    {
+        _thatchSys?.Dispose(); _thatchSys = null;
+        _thatchFor = null;
+        _thatchSlotOf = null;
+        _thatchSlots.Clear();
+    }
+
+    void DisposeRuns(List<Run> runs)
+    {
+        foreach (var r in runs)
+        {
+            r.sys?.Dispose(); r.sys = null;
+            if (r.copy != null) Destroy(r.copy);
+            r.copy = null;
+        }
+        runs.Clear();
+    }
+
+    // R: every grass system rebuilt from the current assets (an inspector edit of a layer asset shows in its beds).
+    void Rebuild()
+    {
+        _sys?.Dispose(); _sys = null;
+        DisposeThatch();
+        DisposeRuns(_beds);
+        DisposeRuns(_plot);
+        if (_bedRoot != null) Destroy(_bedRoot);
+        _bedRoot = null;
+        foreach (var m in _bedMeshes) if (m != null) Destroy(m);
+        _bedMeshes.Clear();
+        BuildBeds();
+        BuildPlot();
+    }
+
+    void SetOcclusion(bool on)
+    {
+        _occlusion = on;
+        foreach (var s in _shrubs) if (s != null) s.occlusionCulling = on;
+        ForSystems(sys => sys.occlusionCulling = on);
+    }
+
+    // ---- views ----
+    void UpdateViewKeys()
+    {
+        int n = _plan.groups.Count;
+        if (Input.GetKeyDown(KeyCode.Alpha0) || Input.GetKeyDown(KeyCode.Keypad0) || Input.GetKeyDown(KeyCode.Home)) JumpTo(0);
+        for (int g = 0; g < n && g < 9; g++)
+            if (Input.GetKeyDown(KeyCode.Alpha1 + g) || Input.GetKeyDown(KeyCode.Keypad1 + g)) JumpTo(g + 1);
+        if (Input.GetKeyDown(KeyCode.Tab)) JumpTo((_view + 1) % (n + 1));
+    }
+
+    void JumpTo(int view)
+    {
+        if (_ctl == null || _plan == null) return;
+        _view = view;
+        Vector2 from, at;
+        float h;
+        if (view <= 0) { from = _plan.overviewFrom; at = new Vector2(0f, -6f); h = _plan.overviewHeight; }
+        else
+        {
+            var g = _plan.groups[Mathf.Min(view - 1, _plan.groups.Count - 1)];
+            from = g.viewFrom; at = g.centre; h = g.viewHeight;
+        }
+        var pos = new Vector3(from.x, GroundHeight(from.x, from.y) + h, from.y);
+        var target = new Vector3(at.x, GroundHeight(at.x, at.y) + 0.4f, at.y);
+        Vector3 dir = (target - pos).normalized;
+        float yaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg, pitch = Mathf.Asin(Mathf.Clamp(-dir.y, -1f, 1f)) * Mathf.Rad2Deg;
+        _ctl.Teleport(pos, yaw, pitch, true);
+    }
+
+    // ---- wind and far colour (as GrassLab) ----
+    void EnsureWind()
+    {
+        var wf = WindField.Ensure(settings.wind);
+        if (wf.target == null && _cam != null) wf.target = _cam.transform;
+        float eye = _ctl != null ? _ctl.settings.eyeHeight : 1.6f;
+        wf.eyeHeight = eye;
+        if (_rigBender != null)
+        {
+            _rigBender.footOffset = eye;
+            _rigBender.radius = settings.trampleRadius;
+        }
+        if (_gusts != null)
+        {
+            if (_gusts.settings == null) _gusts.settings = settings.wind;
+            if (_gusts.target == null && _cam != null) _gusts.target = _cam.transform;
+            _gusts.eyeHeight = eye;
+            _gusts.groundHeight ??= GroundHeight;
+            _gusts.grassBase = grassBase;
+            _gusts.grassTip = grassTip;
+        }
+    }
+
+    void PublishFarColor()
+    {
+        Shader.SetGlobalVector("_GrassFarBase", new Vector4(grassBase.r, grassBase.g, grassBase.b, 1f));
+        Shader.SetGlobalVector("_GrassFarTip", new Vector4(grassTip.r, grassTip.g, grassTip.b, 1f));
+        Shader.SetGlobalVector("_GrassFarRange", new Vector4(settings.thinStart, settings.fadeEnd, 0f, 0f));
+        Shader.SetGlobalTexture("_GrassFarMap", settings.grassMap != null ? settings.grassMap : GrassSystem.NeutralGrassMap);
+        Shader.SetGlobalVector("_GrassFarMapParams", new Vector4(1f / Mathf.Max(0.01f, settings.grassMapTile), 0f, 0f, 0f));
+    }
+
+    // ---- F2 freeze cull (as GrassLab) ----
+    void ToggleFreezeCull()
+    {
+        if (_frozeCull) { ReleaseFreezeCull(); return; }
+        PlantCullFreeze.Freeze(_cam);
+        _frozeCull = PlantCullFreeze.Active;
+        if (_frozeCull) RenderPipelineManager.endCameraRendering += DrawFrozenFrustum;
+    }
+
+    void ReleaseFreezeCull()
+    {
+        if (!_frozeCull) return;
+        _frozeCull = false;
+        RenderPipelineManager.endCameraRendering -= DrawFrozenFrustum;
+        if (PlantCullFreeze.Camera == _cam) PlantCullFreeze.Release();
+    }
+
+    void DrawFrozenFrustum(ScriptableRenderContext ctx, Camera cam)
+    {
+        if (!PlantCullFreeze.Active || cam == null) return;
+        if (cam.cameraType != CameraType.Game && cam.cameraType != CameraType.SceneView) return;
+        if (_freezeLineMat == null)
+        {
+            var sh = Shader.Find("Hidden/Internal-Colored");
+            if (sh == null) return;
+            _freezeLineMat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave };
+            _freezeLineMat.SetInt("_SrcBlend", (int)BlendMode.SrcAlpha);
+            _freezeLineMat.SetInt("_DstBlend", (int)BlendMode.OneMinusSrcAlpha);
+            _freezeLineMat.SetInt("_Cull", (int)CullMode.Off);
+            _freezeLineMat.SetInt("_ZWrite", 0);
+            _freezeLineMat.SetInt("_ZTest", (int)CompareFunction.Always);
+        }
+        PlantCullFreeze.FrustumCorners(_freezeCorners);
+        GL.PushMatrix();
+        GL.LoadProjectionMatrix(cam.projectionMatrix);
+        GL.modelview = cam.worldToCameraMatrix;
+        _freezeLineMat.SetPass(0);
+        GL.Begin(GL.LINES);
+        GL.Color(new Color(1f, 0.85f, 0.1f, 0.9f));
+        for (int i = 0; i < 4; i++)
+        {
+            int j = (i + 1) & 3;
+            GL.Vertex(_freezeCorners[i]); GL.Vertex(_freezeCorners[j]);
+            GL.Vertex(_freezeCorners[4 + i]); GL.Vertex(_freezeCorners[4 + j]);
+            GL.Vertex(_freezeCorners[i]); GL.Vertex(_freezeCorners[4 + i]);
+        }
+        GL.End();
+        GL.PopMatrix();
+    }
+
+    // ---- shrubs: GrassLab's two paths (six hazel seeds + four bramble seeds; renderers, or two ShrubSystems on F3) ----
+    readonly List<ShrubRenderer> _shrubs = new();
+    ShrubSystem _hazelSystem, _brambleSystem;
+    GameObject _shrubRoot;
+    int _shrubDebug;
+    float _shrubStatsAt = -10f;
+    readonly int[] _shrubCounts = new int[5];
+
+    void ForSystems(System.Action<ShrubSystem> a)
+    {
+        if (_hazelSystem != null) a(_hazelSystem);
+        if (_brambleSystem != null) a(_brambleSystem);
+    }
+
+    bool SystemPath => shrubPath != GrassLab.ShrubPath.Renderers;
+
+    void ApplyShrubPath()
+    {
+        bool renderers = shrubsEnabled && !SystemPath;
+        foreach (var s in _shrubs) if (s != null) s.drawEnabled = renderers;
+        ForSystems(sys =>
+        {
+            sys.drawEnabled = shrubsEnabled && SystemPath;
+            sys.barkMode = shrubPath == GrassLab.ShrubPath.SystemTubes ? ShrubSystem.BarkMode.Tubes : ShrubSystem.BarkMode.Mesh;
+        });
+    }
+
+    void SpawnShrubs()
+    {
+        if (_cam == null || _plan == null) return;
+        bool renderers = shrubCompute != null && shrubBarkMaterial != null && shrubLeafMaterial != null;
+        bool system = shrubSystemCompute != null && shrubBarkInstancedMaterial != null && shrubLeafInstancedMaterial != null;
+        if (!renderers && !system) { Debug.LogWarning("GpuFloraLab: shrubs need ShrubWind.compute + ShrubBark/ShrubLeaf.mat or the ShrubSystem compute + instanced materials (not found).", this); return; }
+        _shrubRoot = new GameObject("GpuFloraShrubs");
+        _shrubRoot.transform.SetParent(transform, false);
+        SpawnSpecies(hazelSpecies, false, renderers, system, ref _hazelSystem);
+        SpawnSpecies(brambleSpecies, true, renderers, system, ref _brambleSystem);
+        ApplyShrubPath();
+    }
+
+    void SpawnSpecies(ShrubSpecies species, bool bramble, bool renderers, bool system, ref ShrubSystem sys)
+    {
+        if (species == null) return;
+        var seeds = species.variantSeeds != null && species.variantSeeds.Length > 0 ? species.variantSeeds : new[] { 23u };
+        // brambles: seated on the ground plane under their footprint; with ground-aware tips each is built for its own ground
+        bool groundTips = bramble && species.build != null && species.build.rootCaneTips && species.build.tipClearance > 0f;
+        if (system)
+        {
+            sys = new ShrubSystem(species, shrubSystemCompute, shrubBarkInstancedMaterial, shrubLeafInstancedMaterial, shrubTubeMaterial, shrubSystemSettings);
+            sys.partMaterial = shrubPartInstancedMaterial;
+            sys.coreMaterial = shrubCoreInstancedMaterial;
+            sys.statsCamera = _cam;
+            sys.debugView = _shrubDebug;
+            sys.occlusionCulling = _occlusion;
+        }
+        var variantOfSeed = new Dictionary<int, int>();
+        foreach (var spot in _plan.shrubs)
+        {
+            if (spot.bramble != bramble) continue;
+            uint seed = seeds[spot.variant % seeds.Length];
+            Vector3 pos = new Vector3(spot.pos.x, GroundHeight(spot.pos.x, spot.pos.y), spot.pos.y);
+            Quaternion rot = Quaternion.identity;
+            if (bramble)
+            {
+                ShrubGround.FitPlane(GroundHeight, spot.pos.x, spot.pos.y, brambleGroundRadius, 8, out float y0, out Vector3 nrm);
+                pos.y = y0;
+                rot = ShrubGround.TiltTo(nrm);
+            }
+            if (renderers)
+            {
+                var go = new GameObject((bramble ? "Bramble " : "Hazel ") + spot.variant);
+                go.transform.SetParent(_shrubRoot.transform, false);
+                go.transform.SetPositionAndRotation(pos, rot);
+                go.SetActive(false);   // fields first, then OnEnable builds
+                var sr = go.AddComponent<ShrubRenderer>();
+                sr.species = species;
+                sr.seed = seed;
+                if (bramble) sr.groundHeight = GroundHeight;
+                sr.windCompute = shrubCompute;
+                sr.barkMaterial = shrubBarkMaterial;
+                sr.leafMaterial = shrubLeafMaterial;
+                sr.partMaterial = shrubPartMaterial;
+                sr.coreMaterial = shrubCoreMaterial;
+                sr.drawEnabled = shrubsEnabled && !SystemPath;
+                sr.debugView = _shrubDebug;
+                sr.occlusionCulling = _occlusion;
+                sr.statsCamera = _cam;
+                go.SetActive(true);
+                _shrubs.Add(sr);
+            }
+            if (sys != null)
+            {
+                int v;
+                if (groundTips) v = sys.AddVariant(seed, ShrubGround.ObjectGround(GroundHeight, pos, rot, 1f));
+                else if (!variantOfSeed.TryGetValue((int)seed, out v)) { v = sys.AddVariant(seed); variantOfSeed[(int)seed] = v; }
+                if (v >= 0)
+                {
+                    if (bramble) sys.AddInstance(v, pos, rot, 1f, GroundHeight);
+                    else sys.AddInstance(v, pos, rot, 1f);
+                }
+            }
+        }
+    }
+
+    void DestroyShrubs()
+    {
+        if (_shrubRoot != null) Destroy(_shrubRoot);
+        _shrubRoot = null;
+        _shrubs.Clear();
+        _hazelSystem?.Dispose(); _hazelSystem = null;
+        _brambleSystem?.Dispose(); _brambleSystem = null;
+    }
+
+    void LateUpdate()
+    {
+        _hazelSystem?.Tick(Time.deltaTime);
+        _brambleSystem?.Tick(Time.deltaTime);
+    }
+
+    void UpdateShrubKeys()
+    {
+        if (_shrubRoot == null) return;
+        if (Input.GetKeyDown(KeyCode.J)) { shrubsEnabled = !shrubsEnabled; ApplyShrubPath(); }
+        if (Input.GetKeyDown(KeyCode.F3)) { shrubPath = (GrassLab.ShrubPath)(((int)shrubPath + 1) % 3); ApplyShrubPath(); }
+        if (Input.GetKeyDown(KeyCode.K))
+        {
+            _shrubDebug = (_shrubDebug + 1) % 3;
+            foreach (var s in _shrubs) if (s != null) s.debugView = _shrubDebug;
+            ForSystems(sys => sys.debugView = _shrubDebug);
+        }
+        ForSystems(sys => sys.collectStats = showStats);
+        if (showStats && shrubsEnabled && !SystemPath && Time.unscaledTime - _shrubStatsAt > 0.5f)
+        {
+            _shrubStatsAt = Time.unscaledTime;
+            System.Array.Clear(_shrubCounts, 0, _shrubCounts.Length);
+            foreach (var s in _shrubs)
+            {
+                var c = s != null ? s.ReadCounts() : null;
+                if (c != null) for (int i = 0; i < c.Length && i < _shrubCounts.Length; i++) _shrubCounts[i] += c[i];
+            }
+        }
+    }
+
+    // ---- teardown ----
+    void OnDisable()
+    {
+        _perf?.Dispose(); _perf = null;
+        ReleaseFreezeCull();
+        if (_freezeLineMat != null) { Destroy(_freezeLineMat); _freezeLineMat = null; }
+        DestroyShrubs();
+        _sys?.Dispose(); _sys = null;
+        _slots.Clear();
+        DisposeThatch();
+        DisposeRuns(_beds);
+        DisposeRuns(_plot);
+        _coverage?.Dispose(); _coverage = null;
+        if (_bedRoot != null) Destroy(_bedRoot);
+        _bedRoot = null;
+        foreach (var t in _tiles) if (t != null) Destroy(t.gameObject);
+        _tiles.Clear();
+        _grassMesh.Clear();
+        _thatchMesh.Clear();
+        foreach (var m in _meshes) if (m != null) Destroy(m);
+        _meshes.Clear();
+        foreach (var m in _bedMeshes) if (m != null) Destroy(m);
+        _bedMeshes.Clear();
+        _plotMesh = null;
+        if (_runtimeGround != null) Destroy(_runtimeGround);
+        if (_soilMat != null) Destroy(_soilMat);
+        _soilMat = null;
+    }
+
+    // ---- HUD and labels ----
+    GUIStyle _labelStyle, _groupStyle, _shadowStyle, _groupShadowStyle;
+
+    void EnsureStyles()
+    {
+        if (_labelStyle != null) return;
+        _labelStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 13, fontStyle = FontStyle.Bold };
+        _labelStyle.normal.textColor = new Color(1f, 0.98f, 0.9f);
+        _shadowStyle = new GUIStyle(_labelStyle);
+        _shadowStyle.normal.textColor = new Color(0f, 0f, 0f, 0.85f);
+        _groupStyle = new GUIStyle(_labelStyle) { fontSize = 20 };
+        _groupStyle.normal.textColor = new Color(1f, 0.9f, 0.55f);
+        _groupShadowStyle = new GUIStyle(_groupStyle);
+        _groupShadowStyle.normal.textColor = new Color(0f, 0f, 0f, 0.85f);
+    }
+
+    void Label(Vector3 world, string text, float maxDist, GUIStyle style, GUIStyle shadow)
+    {
+        Vector3 sp = _cam.WorldToScreenPoint(world);
+        if (sp.z <= 0.2f || sp.z > maxDist) return;
+        var r = new Rect(sp.x - 150f, Screen.height - sp.y - 14f, 300f, 28f);
+        if (r.yMax < 0f || r.y > Screen.height || r.xMax < 0f || r.x > Screen.width) return;
+        var rs = r; rs.x += 1.5f; rs.y += 1.5f;
+        GUI.Label(rs, text, shadow);
+        GUI.Label(r, text, style);
+    }
+
+    static string Cap(string s) => string.IsNullOrEmpty(s) ? s : char.ToUpperInvariant(s[0]) + s.Substring(1);
+
+    void OnGUI()
+    {
+        if (_cam == null || _plan == null) return;
+        EnsureStyles();
+        if (showLabels)
+        {
+            foreach (var r in _beds) Label(r.labelPos, Cap(r.label), labelDistance, _labelStyle, _shadowStyle);
+            for (int g = 0; g < _plan.groups.Count; g++)
+            {
+                var gr = _plan.groups[g];
+                var p = new Vector3(gr.centre.x, GroundHeight(gr.centre.x, gr.centre.y) + (g == _plan.groups.Count - 1 ? 5f : 3.2f), gr.centre.y);
+                Label(p, $"{g + 1}  {gr.name}", groupLabelDistance, _groupStyle, _groupShadowStyle);
+            }
+            foreach (var s in _plan.shrubs)
+                Label(new Vector3(s.pos.x, GroundHeight(s.pos.x, s.pos.y) + (s.bramble ? 2.2f : 3.4f), s.pos.y), (s.bramble ? "Bramble seed " : "Hazel seed ") + SeedOf(s), labelDistance, _labelStyle, _shadowStyle);
+        }
+        string keys = "0 overview  1-7 groups  Tab next  L labels  F1 stats  F2 freeze  H occlusion  J shrubs  K shrub debug  F3 shrub path  T thatch  M mixed plot  G gusts  R rebuild  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
+        if (!showStats)
+        {
+            GUI.Label(new Rect(10, Screen.height - 26, Screen.width - 20, 22), keys, _shadowStyle);
+            GUI.Label(new Rect(9, Screen.height - 27, Screen.width - 20, 22), keys);
+            return;
+        }
+        string s2 = StatsText() + "\n" + keys;
+        float h = GUI.skin.label.CalcHeight(new GUIContent(s2), 890f);
+        GUI.Box(new Rect(8, 8, 900, h + 12f), "");
+        GUI.Label(new Rect(16, 12, 890, h), s2);
+    }
+
+    string SeedOf(GpuFloraLayout.Shrub s)
+    {
+        var sp = s.bramble ? brambleSpecies : hazelSpecies;
+        var seeds = sp != null ? sp.variantSeeds : null;
+        return seeds != null && seeds.Length > 0 ? seeds[s.variant % seeds.Length].ToString() : s.variant.ToString();
+    }
+
+    static long Vertices(GrassSystem sys, GrassSettings st, out int visible)
+    {
+        visible = 0;
+        if (sys == null || st == null) return 0;
+        long v = 0;
+        for (int l = 0; l < GrassSystem.LodCount; l++) { visible += sys.VisibleCounts[l]; v += (long)sys.VisibleCounts[l] * GrassSystem.LevelVertices(st, l); }
+        return v;
+    }
+
+    string StatsText()
+    {
+        var tmp = (float[])_frameMs.Clone();
+        System.Array.Sort(tmp);
+        float ms = tmp[tmp.Length / 2];
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"GpuFloraLab  CPU {ms:F2} ms/frame median ({1000f / Mathf.Max(0.01f, ms):F0} fps)\n");
+        if (_perf != null) sb.Append(_perf.HudLines()).Append('\n');
+        long total = 0;
+        long gv = Vertices(_sys, settings, out int gvis);
+        total += gv;
+        sb.Append($"main grass: {gvis:N0} blades ({gv / 1000}k vertices), {_slots.Count} tiles   occlusion {(_occlusion ? "on" : "off")} (H){(_sys != null && _sys.HiZActive ? "" : ", no Hi-Z yet")}\n");
+        long tv = Vertices(_thatchSys, settings.underLayer, out int tvis);
+        total += tv;
+        sb.Append($"thatch {(thatchEnabled ? "on" : "off")} (T): {tvis:N0} ({tv / 1000}k), {_thatchSlots.Count} tiles\n");
+        // beds per group
+        for (int g = 0; g < 5 && g < _plan.groups.Count; g++)
+        {
+            string gn = _plan.groups[g].name;
+            int systems = 0, drawn = 0, vis = 0;
+            long v = 0;
+            foreach (var r in _beds)
+            {
+                if (r.group != gn) continue;
+                if (r.sys != null) systems++;
+                if (!r.drawn) continue;
+                drawn++;
+                v += Vertices(r.sys, r.copy, out int n);
+                vis += n;
+            }
+            total += v;
+            sb.Append($"{g + 1} {gn}: beds drawn {drawn}, systems {systems}, plants {vis:N0} ({v / 1000}k vertices)\n");
+        }
+        {
+            int drawn = 0, vis = 0;
+            long v = 0;
+            foreach (var r in _plot) { if (!r.drawn) continue; drawn++; v += Vertices(r.sys, r.copy, out int n); vis += n; }
+            total += v;
+            sb.Append($"6 Mixed meadow {(plotEnabled ? "on" : "off")} (M): layers drawn {drawn}/{_plot.Count}, plants {vis:N0} ({v / 1000}k vertices)\n");
+        }
+        sb.Append($"grass-type total {total / 1000}k vertices\n");
+        sb.Append(ShrubLine());
+        if (PlantCullFreeze.Active) sb.Append("\ncull frozen (F2): fly out to see what was drawn; F2 releases");
+        return sb.ToString();
+    }
+
+    string ShrubLine()
+    {
+        string path = shrubPath == GrassLab.ShrubPath.Renderers ? "renderers" : shrubPath == GrassLab.ShrubPath.SystemMesh ? "system mesh bark" : "system tubes";
+        string[] dbg = { "off", "branch level", "wind response" };
+        if (!shrubsEnabled) return $"7 Shrubs off (J), path {path} (F3)";
+        if (!SystemPath)
+        {
+            int built = 0, verts = 0, berries = 0;
+            foreach (var s in _shrubs)
+            {
+                if (s == null || s.Data == null) continue;
+                built += s.Data.Leaves.Length;
+                verts += s.BarkVertsSubmitted;
+                berries += s.Data.BerryCount;
+            }
+            return $"7 Shrubs on (J), path {path} (F3): {_shrubs.Count} shrubs, leaves built {built:N0} -> drawn near {_shrubCounts[0]:N0} / far {_shrubCounts[1]:N0}, bark verts {verts:N0}, berries {berries}   debug (K) {dbg[_shrubDebug]}";
+        }
+        string Sys(string name, ShrubSystem sys) => sys == null ? $"{name}: none" : sys.Stats.valid
+            ? $"{name}: {sys.Stats.instancesVisible}/{sys.Stats.instances} visible, leaves near/far {sys.Stats.leavesNear:N0}/{sys.Stats.leavesFar:N0}, bark verts {sys.Stats.barkVertsSubmitted:N0}"
+            : $"{name}: {sys.InstanceCount} instances, waiting for stats";
+        return $"7 Shrubs on (J), path {path} (F3): {Sys("hazel", _hazelSystem)}   {Sys("bramble", _brambleSystem)}   debug (K) {dbg[_shrubDebug]}";
+    }
+}

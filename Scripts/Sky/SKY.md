@@ -54,6 +54,7 @@ mirrors the ambient probe, flat ground gets puddles. No keyword, no sampler, a f
 
 ## Known limits
 - Unity's own shaders (URP/Lit) read neither the clouds' shadow nor the rain: under a closed cover they stay sunlit and look white. Use `MarchingCubes/Sky Lit`.
+  The labs get it with `Shader.Find`, which in a player build finds only shaders that a material or scene in the build uses.
 - MSAA above 1 is not supported: the composite's picture has one sample, the depth would have more.
 - Trees do not keep rain off unless they have colliders.
 
@@ -70,8 +71,16 @@ mirrors the ambient probe, flat ground gets puddles. No keyword, no sampler, a f
 - The curve is Unity's ACES in the scene's own post volume (`Config/Sky/SkyLabPost.asset`), with **post exposure +2.45 EV**. That is the prototype's look:
   it undoes the noon scale (0.306) and the factor 0.6 between the prototype's curve and Unity's. No other tone mapping, no colour grading.
 - The camera must have Post Processing on. A scene without this volume gets a dark sky, 5.5 times under.
-- `dayOnScene`, `nightOnScene`: the share of that light the scene's materials get. Their colours were painted for a sun of 1.4 and no tone curve, so at 1
-  grass burns out under the right sky.
+- The land's share of that light: `dayOnScene` (sun, 0.22), `daySkyOnScene` (sky, 0.65), `nightOnScene` (moon and sky after sunset, 4). Its colours were painted
+  for a sun of 1.4 and no tone curve; the curve adds contrast, so a weaker sun and more sky give the soft look of GrassLab (mean ground colour within 7 of 255).
+  Between day and night the sky's share changes late and in even steps (`SkySystem.SkyOnScene`), else the land gets brighter while the sun sets.
+
+## Grading (SkyGrade.hlsl, in the composite)
+- By day `dayShadeNeutral` takes blue out of the sky's light on the land, `dayShadeMuted` a little colour out of the darkest land.
+- By night `nightColourLoss` and `nightLandDim`: dark land loses its colour, and what is brighter than a tree's crown is dimmed. From the sun 2 to 8 degrees down.
+  Anything bright (lamps, glow, lightning) keeps its colour; the sky is not touched.
+- A closed rain cover gets grey (`coverGrey`) and a base with structure (`coverStructure`); the cloud march shows it as one even light.
+- Transparent things drawn after the composite (water, drops, gust particles) get none of this.
 
 ## SkyLab
 WindLab's land, grass, trees, creatures and wind (the WindLab and GrassLab components, not copies), plus `SkyLab`.
@@ -79,6 +88,7 @@ Tab panel, C next preset, X clock runs / stands, `,` `.` back / forward in time.
 The presets have the days and hours of the prototype's own pictures. Haze writes to `Sky.asset`, like its inspector.
 `Config/Sky/SkyLabWind.asset` is WindLab's wind at another place: a low plain with an open horizon.
 A preset sets the weather's overrides for this Play only; the other sliders write to `Sky.asset`.
+"soak the land" / "dry the land" makes everything wet or dry at once; from there the weather goes on.
 
 ## Cost (RTX 3050 Laptop on mains power, 1920x1080, Editor, GPU ms; the clouds' shadow still made the old way)
 | | clouds | curtains | god rays | air | aurora | all of the sky |

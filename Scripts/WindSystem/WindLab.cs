@@ -159,7 +159,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
             _hills.transform.SetParent(transform, false);
             _hillMesh = new Mesh { name = "WindLabHills", indexFormat = IndexFormat.UInt32 };
             _hills.AddComponent<MeshFilter>().sharedMesh = _hillMesh;
-            _hillMat = new Material(Shader.Find("Universal Render Pipeline/Lit")) { color = hillColor };
+            _hillMat = new Material(Shader.Find("MarchingCubes/Sky Lit") ?? Shader.Find("Universal Render Pipeline/Lit")) { color = hillColor };
             _hillMat.SetFloat("_Smoothness", 0.05f);
             _hills.AddComponent<MeshRenderer>().sharedMaterial = _hillMat;
         }
@@ -220,7 +220,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
         _rocks.Clear();
         if (_rockMat == null)   // Config/Rocks/Rock.mat takes its look from the terrain's biomes: black here
         {
-            _rockMat = new Material(Shader.Find("Universal Render Pipeline/Lit")) { color = rockColor };
+            _rockMat = new Material(Shader.Find("MarchingCubes/Sky Lit") ?? Shader.Find("Universal Render Pipeline/Lit")) { color = rockColor };
             _rockMat.SetFloat("_Smoothness", 0.08f);
         }
         if (_rockStyle == null) _rockStyle = RockStylePresets.Create(RockStylePresets.Names[0]);

@@ -35,6 +35,14 @@ public static class ShrubSystemCpu
         // part shader reads the same). Empty / unused when no variant has parts (the hazel).
         public ShrubPart[] parts;
         public ShrubVariant[] partVariants;
+        // Volume cores (shrub shell-core plan 2026-12-22): the core records concatenated per variant, a variant table whose
+        // firstLeaf / leafCount are the cores' (bound as _Variants for the core cull and draw, as the parts'), and the
+        // binding words in the same order (core c of the packed array: coreBind[c x ShrubCore.Vertices ..]). Empty when no
+        // variant was built with a shell.
+        public ShrubLeaf[] cores;
+        public ShrubVariant[] coreVariants;
+        public uint[] coreBind;
+        public int maxCores;
         // per wind slot: segment / volume state entries (>= every variant's count, multiples of 64)
         public int segStride, volStride;
         public int maxLeaves, maxTubes, maxParts;
@@ -47,6 +55,7 @@ public static class ShrubSystemCpu
     {
         if (variants == null) throw new ArgumentNullException(nameof(variants));
         int ns = 0, nd = 0, nv = 0, nl = 0, nt = 0, np = 0, maxSeg = 0, maxVol = 0, maxLeaf = 0, maxTube = 0, maxPart = 0;
+        int nc = 0, maxCore = 0;
         for (int k = 0; k < variants.Count; k++)
         {
             var d = variants[k] ?? throw new ArgumentException("variant " + k + " is null");
@@ -57,6 +66,8 @@ public static class ShrubSystemCpu
             maxSeg = Math.Max(maxSeg, s); maxVol = Math.Max(maxVol, v); maxLeaf = Math.Max(maxLeaf, Len(d.Leaves));
             maxTube = Math.Max(maxTube, Len(d.Tubes));
             np += Len(d.Parts); maxPart = Math.Max(maxPart, Len(d.Parts));
+            nc += Len(d.Cores); maxCore = Math.Max(maxCore, Len(d.Cores));
+            if (Len(d.CoreBind) != Len(d.Cores) * ShrubCore.Vertices) throw new ArgumentException($"variant {k}: {Len(d.CoreBind)} core binding words for {Len(d.Cores)} cores");
         }
         var p = new Packed
         {
@@ -73,8 +84,12 @@ public static class ShrubSystemCpu
             parts = new ShrubPart[np],
             partVariants = new ShrubVariant[variants.Count],
             maxParts = maxPart,
+            cores = new ShrubLeaf[nc],
+            coreVariants = new ShrubVariant[variants.Count],
+            coreBind = new uint[nc * ShrubCore.Vertices],
+            maxCores = maxCore,
         };
-        int os = 0, od = 0, ov = 0, ol = 0, ot = 0, op = 0;
+        int os = 0, od = 0, ov = 0, ol = 0, ot = 0, op = 0, oc = 0;
         for (int k = 0; k < variants.Count; k++)
         {
             var d = variants[k];
@@ -100,7 +115,16 @@ public static class ShrubSystemCpu
             var pv = p.variants[k];
             pv.firstLeaf = op; pv.leafCount = pc;
             p.partVariants[k] = pv;
-            os += s; od += ds.Length; ov += v; ol += l; ot += t; op += pc;
+            int cc = Len(d.Cores);
+            if (cc > 0)
+            {
+                Array.Copy(d.Cores, 0, p.cores, oc, cc);
+                Array.Copy(d.CoreBind, 0, p.coreBind, oc * ShrubCore.Vertices, cc * ShrubCore.Vertices);   // segment ids stay variant-local
+            }
+            var cv = p.variants[k];
+            cv.firstLeaf = oc; cv.leafCount = cc;
+            p.coreVariants[k] = cv;
+            os += s; od += ds.Length; ov += v; ol += l; ot += t; op += pc; oc += cc;
         }
         return p;
     }
@@ -143,6 +167,14 @@ public static class ShrubSystemCpu
                 int si = pt.Segment;
                 if (si < 0 || si >= d.Segments.Length) continue;
                 Add(d.Segments[si].PointAt(pt.T), (pt.StalkLength + pt.Reach) * LeafGrowMax + LeafPad);
+            }
+        // volume cores: CSLeafCull's sphere around the attach point (reach, x the far-leaf grow like a leaf's)
+        if (d.Cores != null && d.Segments != null)
+            foreach (var c in d.Cores)
+            {
+                int si = c.Segment;
+                if (si < 0 || si >= d.Segments.Length) continue;
+                Add(d.Segments[si].PointAt(c.T), (c.PetioleLength + c.BladeLength) * LeafGrowMax + LeafPad);
             }
         centre = 0.5f * (mn + mx);
         extents = 0.5f * (mx - mn);

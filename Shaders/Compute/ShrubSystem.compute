@@ -120,6 +120,13 @@ float4 _ShrubTubeLod;      // x pixel angle (rad per pixel of the camera), y dro
 float _ShrubWindReach0;    // = ShrubSystemCpu.WindReach: x height + this (0.5)
 float _ShrubWindReachK;    // 0.35
 float _ShrubGroundLift;    // m above the instance's ground no segment end goes (0.5 x tipClearance); 0 = off (the hazel)
+float4 _ShrubCoreCull;     // shell + core (2026-12-22): x, y takeover band (m, y = 0 off), z share of leaf shadow casters dropped (0 off)
+// The species' wind response (bramble wind pass 2026-12-22; ShrubWindResponse.Uniforms): value - 1, so 0 = the shared
+// constants (the hazel). Every dispatcher sets all four (the asset is shared by the species).
+float4 _ShrubWindBend;     // bend x (1 + this) for levels 0, 1, 2, 3+
+float4 _ShrubWindHz;       // spring Hz and buffeting Hz x (1 + this), the same levels
+float4 _ShrubWindTurb;     // buffeting amplitude x (1 + this), the same levels
+float4 _ShrubWindResp;     // x damping, y leaf volume deformation: x (1 + this); z, w unused
 
 ShrubGroundGrid ShrubInstanceGround(uint instance)
 {
@@ -299,9 +306,10 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float4 q0inv = dot(q0, q0) > 0.5 ? float4(-q0.xyz, q0.w) : float4(0.0, 0.0, 0.0, 1.0);
             float3 windObj = ShrubQRotate(q0inv, ShrubInstanceToObjectDir(inst, w.xyz) * (_Step.z * ramp));
             float3 tr = TrampleRot(inst, midW, s.axisRadius0.xyz, s.level, q0inv) * ramp;
-            float3 target = ShrubSegmentTarget(s, windObj, w.w * ramp, time, tr);
+            float hzS = ShrubRespLevel(_ShrubWindHz, s.level);
+            float3 target = ShrubSegmentTarget(s, windObj, w.w * ramp, time, tr, ShrubRespLevel(_ShrubWindBend, s.level), hzS, ShrubRespLevel(_ShrubWindTurb, s.level));
             float3 rot = st.rot.xyz, vel = st.vel.xyz;
-            ShrubSpringStep(rot, vel, target, ShrubSegmentHz(s.level, s.wind.z), kShrubZeta[clamp(s.level, 0, 4)], dt, SHRUB_MAX_LOCAL);
+            ShrubSpringStep(rot, vel, target, ShrubSegmentHz(s.level, s.wind.z) * hzS, kShrubZeta[clamp(s.level, 0, 4)] * (1.0 + _ShrubWindResp.x), dt, SHRUB_MAX_LOCAL);
             st.rot.xyz = rot;
             st.vel.xyz = vel;
         }
@@ -389,7 +397,7 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 float3 volRot = 0.0;
                 float2 sv = _SegVolume[fs + j];
                 int vol = (int)sv.x;
-                if (vol >= 0) volRot = _VolState[vb + (uint)vol].rot.xyz;
+                if (vol >= 0) volRot = _VolState[vb + (uint)vol].rot.xyz * (1.0 + _ShrubWindResp.y);
                 float4 q1 = ShrubQMul(q0, ShrubQFromRotVec(ShrubLocalRotation(st.rot.xyz, volRot, sv.y)));
                 if (_ShrubGroundLift > 0.0) q1 = ShrubGroundLiftQ1(q0, q1, pivot, s, ground, float3(st.rot.w, st.vel.w, st.extra.z));
                 ShrubSegFrame f;
@@ -512,6 +520,10 @@ void CSLeafCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float dist = distance(ShrubInstancePoint(inst, _Volumes[(uint)v.firstVolume + vi].centreRadius.xyz), _ShrubEye.xyz);
     float keep = ShrubKeepFraction(dist, _ShrubThin);
     if (rank >= keep) return;
+    // shell + core: the leaves hand over to the core across the takeover band (dithered by rank, no pop)
+    // (a volume without a core, attachPoint.w < 0, keeps its leaves: nothing would stand in for them)
+    bool coreCull = _ShrubCoreCull.y > 0.0 && _Volumes[(uint)v.firstVolume + vi].attachPoint.w >= 0.0;
+    if (coreCull && rank >= keep * (1.0 - smoothstep(_ShrubCoreCull.x, _ShrubCoreCull.y, dist))) return;
 
     // the leaf's sphere now: its moved petiole base (as Shrub.shader) and everything the blade can reach from it
     uint seg = l.segmentT & 0xFFFFFu;
@@ -524,7 +536,8 @@ void CSLeafCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 c = ShrubInstancePoint(inst, baseObj);
 
     uint slot;
-    if ((listed.y & SHRUB_VIS_SHADOW) != 0u && _ShrubShadow.y > 0.5 && dist < _ShrubShadow.x)
+    if ((listed.y & SHRUB_VIS_SHADOW) != 0u && _ShrubShadow.y > 0.5 && dist < _ShrubShadow.x
+        && (_ShrubCoreCull.z <= 0.0 || !coreCull || rank < keep * (1.0 - _ShrubCoreCull.z)))
     {
         float hs = 0.5 * ShrubShadowSweep(inst, v);
         if (ShrubInFrustum(c + _ShrubSun.xyz * hs, r + hs))

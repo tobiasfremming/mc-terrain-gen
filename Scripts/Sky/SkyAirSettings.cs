@@ -35,6 +35,12 @@ public class SkyAirSettings
     [Tooltip("TERRAIN_CLOUD_SHADOWS: how much of the sunlight or moonlight a cloud takes from the ground; 0 = no shadows and no cost.")]
     [Range(0f, 1f)] public float cloudShadows = 0.85f;
 
+    [Header("Under a closed cover")]
+    [Tooltip("How much of its colour the sky loses under a closed cover: at 0 it is the blue of the air below the clouds.")]
+    [Range(0f, 1f)] public float coverGrey = 0.75f;
+    [Tooltip("Darker and lighter parts in the base of the cover, which is one even light without.")]
+    [Range(0f, 1f)] public float coverStructure = 0.6f;
+
     [Header("Light in ice and drops")]
     public bool optics = true;
     [Range(0f, 3f)] public float halo = 1f, sunDogs = 1f, corona = 1f, rainbow = 1f, moon = 1f;

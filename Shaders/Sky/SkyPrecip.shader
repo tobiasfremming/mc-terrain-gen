@@ -30,6 +30,7 @@ Shader "MarchingCubes/SkyPrecip"
             float4 _PrBox;      // xyz middle of the box, w half its width (m)
             float4 _PrUpLight, _PrSideLight;     // the ambient light from above and from the sides, without a strike's flash
             float _PrLight;     // from the light the scene's materials get to that of the sky behind the drops
+            float _PrSunLight;  // the same for the sun or the moon
 
             struct Varyings
             {
@@ -65,7 +66,7 @@ Shader "MarchingCubes/SkyPrecip"
                 float along = 0.5 * speed * (snow ? 0.3 : 1.0) * _PrDraw.z + max(size, 0.7 * pixel);
                 float3 at = p.pos + S * (corner.x * wide) + A * (corner.y * along);
 
-                float alpha = snow ? 0.90 : 0.60;
+                float alpha = snow ? 0.90 : 0.74;
                 alpha *= min(1.0, size * flat / wide) * min(1.0, 3.0 * max(size, 0.7 * pixel) / along + (snow ? 0.0 : 0.55));   // light spread along the streak
                 float2 off = abs(p.pos.xz - _PrBox.xz) / _PrBox.w;
                 alpha *= (1.0 - smoothstep(0.70, 1.0, max(off.x, off.y))) * smoothstep(0.5, 1.6, dist) * saturate(p.age * 8.0);
@@ -75,9 +76,10 @@ Shader "MarchingCubes/SkyPrecip"
                 sun.color *= SkySunShadow(p.pos);
                 float mu = dot(-V, sun.direction);
                 half3 sky = (half3)_PrUpLight.rgb, side = (half3)_PrSideLight.rgb;
-                half3 light = snow ? 0.75h * sky + 0.25h * side + sun.color * (half)(0.12 + 1.2 * HG(mu, 0.30))
-                                   : 0.45h * sky + 0.35h * side + sun.color * (half)(1.6 * (0.76 * HG(mu, 0.63) + 0.24 / (4.0 * PI)));
-                light = light * (half)_PrLight + (half3)(_SkyFlash.rgb * _SkyExposure.x * (snow ? 0.55 : 1.0));
+                half3 light = snow ? 0.75h * sky + 0.25h * side
+                                   : 0.45h * sky + 0.35h * side;
+                float glow = snow ? 0.12 + 1.2 * HG(mu, 0.30) : 1.6 * (0.76 * HG(mu, 0.63) + 0.24 / (4.0 * PI));
+                light = light * (half)_PrLight + sun.color * (half)(_PrSunLight * glow) + (half3)(_SkyFlash.rgb * _SkyExposure.x * (snow ? 0.55 : 1.0));
 
                 Varyings o;
                 o.positionCS = alpha > 0.002 && p.age >= 0.0 ? TransformWorldToHClip(at) : float4(2.0, 2.0, 2.0, 1.0);

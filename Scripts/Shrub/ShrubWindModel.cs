@@ -18,6 +18,45 @@ using UnityEngine;
 //   bends, lags and overshoots, outer leaves farthest. Composition: frame(child) = frame(parent at the child's t) x
 //   rotation(own spring + volume deformation); a point at t on a segment moves with nlerp(q0, q1, t) about the moved
 //   pivot, so a fork (t = 0) always sits on its parent and a leaf's petiole base, a point on its twig, always on the twig.
+// A species' wind response (ShrubBuildSettings "Wind response"; bramble wind pass 2026-12-22): scales on the shared
+// per-level constants, the same in both computes (uniforms _ShrubWindBend / Hz / Turb / Resp, as value - 1 so an unset
+// uniform is the identity) and here. Identity (all 1) = the hazel, bit for bit: every scale enters as a factor of exactly 1.
+[Serializable]
+public struct ShrubWindResponse
+{
+    public Vector4 bendByLevel;   // x level 0, y 1, z 2, w 3+ (volume twigs): x the spring's target bend
+    public Vector4 frequencyByLevel;   // the same levels: x the segment spring's Hz and its buffeting
+    public float damping;         // x every segment spring's damping ratio
+    public Vector4 turbulenceByLevel;  // the same levels: x the per-segment buffeting amplitude
+    public float leafGain;        // x the volume deformation a volume twig takes on
+
+    public static ShrubWindResponse Identity => new ShrubWindResponse
+    { bendByLevel = new Vector4(1f, 1f, 1f, 1f), frequencyByLevel = new Vector4(1f, 1f, 1f, 1f), turbulenceByLevel = new Vector4(1f, 1f, 1f, 1f), damping = 1f, leafGain = 1f };
+
+    public static ShrubWindResponse From(ShrubBuildSettings s) => s == null ? Identity : new ShrubWindResponse
+    {
+        bendByLevel = s.windBendByLevel, frequencyByLevel = Vector4.Max(s.windFrequencyByLevel, new Vector4(0.05f, 0.05f, 0.05f, 0.05f)),
+        damping = Mathf.Max(0.05f, s.windDamping),
+        turbulenceByLevel = Vector4.Max(s.windTurbulenceByLevel, Vector4.zero), leafGain = Mathf.Max(0f, s.windLeafGain),
+    };
+
+    static float AtLevel(Vector4 v, int level) => level <= 0 ? v.x : level == 1 ? v.y : level == 2 ? v.z : v.w;
+    public float BendAt(int level) => AtLevel(bendByLevel, level);
+    public float FrequencyAt(int level) => AtLevel(frequencyByLevel, level);
+    public float TurbulenceAt(int level) => AtLevel(turbulenceByLevel, level);
+
+    // The compute uniforms: _ShrubWindBend = bendByLevel - 1, _ShrubWindHz = frequencyByLevel - 1,
+    // _ShrubWindTurb = turbulenceByLevel - 1, _ShrubWindResp = (damping - 1, leafGain - 1, 0, 0).
+    public void Uniforms(out Vector4 bendMinusOne, out Vector4 hzMinusOne, out Vector4 turbMinusOne, out Vector4 respMinusOne)
+    {
+        var one = new Vector4(1f, 1f, 1f, 1f);
+        bendMinusOne = bendByLevel - one;
+        hzMinusOne = frequencyByLevel - one;
+        turbMinusOne = turbulenceByLevel - one;
+        respMinusOne = new Vector4(damping - 1f, leafGain - 1f, 0f, 0f);
+    }
+}
+
 public static class ShrubWindModel
 {
     public static readonly float[] Hz = { 0.90f, 1.55f, 2.45f, 3.40f, 4.20f };
@@ -109,21 +148,26 @@ public static class ShrubWindModel
         Math.Abs(v.x) < 1e30f && Math.Abs(v.y) < 1e30f && Math.Abs(v.z) < 1e30f;
 
     // = ShrubSegmentTarget
-    public static Vector3 SegmentTarget(in ShrubSegment s, Vector3 windObj, float gust, float time, Vector3 trample)
+    public static Vector3 SegmentTarget(in ShrubSegment s, Vector3 windObj, float gust, float time, Vector3 trample) =>
+        SegmentTarget(s, windObj, gust, time, trample, ShrubWindResponse.Identity);
+
+    // the species' response: bend x r.BendAt(level), the buffeting at the spring's scaled Hz (r.FrequencyAt) and x r.TurbulenceAt
+    public static Vector3 SegmentTarget(in ShrubSegment s, Vector3 windObj, float gust, float time, Vector3 trample, in ShrubWindResponse r)
     {
         int lv = Mathf.Clamp(s.level, 0, 4);
         float U = windObj.magnitude;
         Vector3 dir = U > 1e-4f ? windObj / U : Vector3.zero;
         Vector3 axis = s.Axis;
-        float amp = Curv[lv] * (1f - StiffBend * Mathf.Clamp01(s.wind.x)) * s.Length * Lean(U) * (1f + GustGain * Mathf.Clamp01(gust));
+        float amp = Curv[lv] * (1f - StiffBend * Mathf.Clamp01(s.wind.x)) * s.Length * Lean(U) * (1f + GustGain * Mathf.Clamp01(gust)) * r.BendAt(lv);
         Vector3 e1 = Vector3.Cross(axis, dir);
         Vector3 e2 = Vector3.Cross(axis, e1);
-        float hz = SegmentHz(lv, s.wind.z);
+        float hz = SegmentHz(lv, s.wind.z) * r.FrequencyAt(lv);
         float ph = TwoPi * s.wind.z;
         float f1 = SnapHz(0.83f * hz), f2 = SnapHz(1.27f * hz);
         float b1 = (float)Math.Sin(TwoPi * f1 * time + ph);
         float b2 = (float)Math.Sin(TwoPi * f2 * time + 2.7f * ph + 1.3f);
-        Vector3 target = e1 * (amp * (1f + Turb * b1)) + e2 * (amp * Turb * 0.8f * b2) + trample;
+        float turb = Turb * r.TurbulenceAt(lv);
+        Vector3 target = e1 * (amp * (1f + turb * b1)) + e2 * (amp * turb * 0.8f * b2) + trample;
         return ClampLen(target, MaxLocal);
     }
 
@@ -316,6 +360,7 @@ public static class ShrubWindModel
                             Func<int, Vector3> trampleAt = null, ShrubGround.Grid ground = null, float groundLift = 0f)
     {
         bool clamp = ground != null && groundLift > 0f;
+        ShrubWindResponse resp = d.Wind;   // the species' response (identity for the hazel)
         if (clamp && (reset || st.groundLifts == null || st.groundLifts.Length != d.Segments.Length))
         {
             st.groundLifts = new Vector3[d.Segments.Length];
@@ -334,8 +379,8 @@ public static class ShrubWindModel
             Vector4 q0 = st.frames[i].q0;
             Vector4 q0inv = Vector4.Dot(q0, q0) > 0.5f ? new Vector4(-q0.x, -q0.y, -q0.z, q0.w) : QIdentity;
             Vector3 tr = trampleAt != null ? QRotate(q0inv, trampleAt(i)) : Vector3.zero;
-            Vector3 target = SegmentTarget(s, QRotate(q0inv, new Vector3(w.x, w.y, w.z)), w.w, time, tr);
-            SpringStep(ref st.rot[i], ref st.vel[i], target, SegmentHz(s.level, s.wind.z), Zeta[Mathf.Clamp(s.level, 0, 4)], dt, MaxLocal);
+            Vector3 target = SegmentTarget(s, QRotate(q0inv, new Vector3(w.x, w.y, w.z)), w.w, time, tr, resp);
+            SpringStep(ref st.rot[i], ref st.vel[i], target, SegmentHz(s.level, s.wind.z) * resp.FrequencyAt(Mathf.Clamp(s.level, 0, 4)), Zeta[Mathf.Clamp(s.level, 0, 4)] * resp.damping, dt, MaxLocal);
         }
         // 2: volumes, from last step's frames
         for (int v = 0; v < d.Volumes.Length; v++)
@@ -375,7 +420,7 @@ public static class ShrubWindModel
                 q0 = QNlerp(pf.q0, pf.q1, s.wind.w);
                 pivot = MovePoint(pf, ps, s.wind.w, ps.PointAt(s.wind.w));
             }
-            Vector3 volRot = st.segVolume[j] >= 0 ? st.volRot[st.segVolume[j]] : Vector3.zero;
+            Vector3 volRot = st.segVolume[j] >= 0 ? st.volRot[st.segVolume[j]] * resp.leafGain : Vector3.zero;
             Vector4 q1 = QMul(q0, QFromRotVec(LocalRotation(st.rot[j], volRot, st.segDist[j])));
             if (clamp) q1 = GroundLift(q0, q1, pivot, s, ground, st.groundLifts[j]);
             st.frames[j] = new Frame

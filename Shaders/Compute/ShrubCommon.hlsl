@@ -216,23 +216,33 @@ float ShrubSegmentHz(int level, float hash) { return kShrubHz[clamp(level, 0, 4)
 // cross(axis, windDir), so a branch lying along the wind barely bends) by bend/m x length x lean x (1 + gust), plus a
 // buffeting wobble along and across the wind at the segment's own frequency (the wind field's noise is too coarse to
 // make neighbouring twigs move apart), plus the trample bend (already a rotation vector). windObj: object space, m/s.
-float3 ShrubSegmentTarget(ShrubSegment s, float3 windObj, float gust, float time, float3 trample)
+// The species' wind response (bramble wind pass 2026-12-22; ShrubWindResponse): bendScale x the bend (its level's
+// _ShrubWindBend), hzScale x the buffeting Hz (= the spring's), turbScale x the buffeting; all 1 = the shared constants.
+float3 ShrubSegmentTarget(ShrubSegment s, float3 windObj, float gust, float time, float3 trample, float bendScale, float hzScale, float turbScale)
 {
     int lv = clamp(s.level, 0, 4);
     float U = length(windObj);
     float3 dir = U > 1e-4 ? windObj / U : float3(0.0, 0.0, 0.0);
     float3 axis = s.axisRadius0.xyz;
     float amp = kShrubCurv[lv] * (1.0 - SHRUB_STIFF_BEND * saturate(s.wind.x)) * s.pivotLength.w
-              * ShrubLean(U) * (1.0 + SHRUB_GUST_GAIN * saturate(gust));
+              * ShrubLean(U) * (1.0 + SHRUB_GUST_GAIN * saturate(gust)) * bendScale;
     float3 e1 = cross(axis, dir);                  // |e1| = sin(axis, wind)
     float3 e2 = cross(axis, e1);                   // across: tilts the axis sideways to the wind
-    float hz = ShrubSegmentHz(lv, s.wind.z);
+    float hz = ShrubSegmentHz(lv, s.wind.z) * hzScale;
     float ph = 6.2831853 * s.wind.z;
     float f1 = ShrubSnapHz(0.83 * hz), f2 = ShrubSnapHz(1.27 * hz);
     float b1 = sin(6.2831853 * f1 * time + ph);
     float b2 = sin(6.2831853 * f2 * time + 2.7 * ph + 1.3);
-    float3 target = e1 * (amp * (1.0 + SHRUB_TURB * b1)) + e2 * (amp * SHRUB_TURB * 0.8 * b2) + trample;
+    float turb = SHRUB_TURB * turbScale;
+    float3 target = e1 * (amp * (1.0 + turb * b1)) + e2 * (amp * turb * 0.8 * b2) + trample;
     return ShrubClampLen(target, SHRUB_MAX_LOCAL);
+}
+
+// The species' per-level wind response scale from its uniform (each compute declares _ShrubWindBend / Hz / Turb; sent
+// as value - 1, so an unset uniform is the identity, the hazel): levels 0, 1, 2, 3+ in x, y, z, w.
+float ShrubRespLevel(float4 m1, int level)
+{
+    return 1.0 + (level <= 0 ? m1.x : level == 1 ? m1.y : level == 2 ? m1.z : m1.w);
 }
 
 // Damped spring toward target (semi-implicit Euler, substepped so omega h <= SHRUB_SUBSTEP_PHASE). Never NaN: a non-

@@ -136,7 +136,7 @@ public class SkyLab : MonoBehaviour
     static bool Narrow => Screen.width < 1300;
     const float kPanel = 420f, kWeatherHigh = 346f;
     Rect WeatherBox => Narrow && _wind != null && _wind.MapShown ? Rect.zero : new Rect(440f, Narrow ? 110f : 10f, kPanel, kWeatherHigh);
-    Rect LeftBox => new Rect(10f, 10f, kPanel, 270f + (presets.Length + 2) / 3 * 26f);
+    Rect LeftBox => new Rect(10f, 10f, kPanel, 322f + (presets.Length + 2) / 3 * 26f);
     bool OnPanel(Vector2 p) => showPanel && (LeftBox.Contains(p) || WeatherBox.Contains(p));
 
     void Update()
@@ -216,7 +216,7 @@ public class SkyLab : MonoBehaviour
             $"frame {_median:F1} ms ({1000f / Mathf.Max(0.01f, _median):F0} fps)" + (_gpu > 0f ? $"   GPU {_gpu:F1} ms" : "") + "\n" +
             "Tab panel  C preset  X clock  , . time  M map  Esc frees the mouse");
         y += 78f;
-        GUI.Box(new Rect(x, y, w, 192f), GUIContent.none);
+        GUI.Box(new Rect(x, y, w, 244f), GUIContent.none);
         Slider(x, y + 5f, "time of day", ref hour, 0f, 23.99f, Clock(hour));
         Slider(x, y + 31f, "day of the year", ref day, 1f, 366f, Mathf.FloorToInt(day).ToString());
         Slider(x, y + 57f, "latitude", ref latitude, -90f, 90f, latitude.ToString("0.#"));
@@ -228,13 +228,15 @@ public class SkyLab : MonoBehaviour
         if (changed) { r.overrideActivity = act > 0.01f; r.activity = act; }
         ref float far = ref _sky.settings.air.hazeDistanceScale;
         changed |= Slider(x, y + 161f, "haze over land x", ref far, 0f, 30f, far.ToString("0.#"));
+        changed |= Slider(x, y + 187f, "sun on the land", ref a.dayOnScene, 0f, 1f, a.dayOnScene.ToString("0.##"));
+        changed |= Slider(x, y + 213f, "sky on the land", ref a.daySkyOnScene, 0f, 1.5f, a.daySkyOnScene.ToString("0.##"));
         if (Slider(x, y + 109f, "haze", ref a.haze, 0f, 10f, a.haze.ToString("0.##")) | changed)
         {
 #if UNITY_EDITOR
             UnityEditor.EditorUtility.SetDirty(_sky.settings);
 #endif
         }
-        y += 198f;
+        y += 250f;
         for (int i = 0; i < presets.Length; i++)
             if (GUI.Button(new Rect(x + i % 3 * 140f, y + i / 3 * 26f, 138f, 24f), (i == _preset ? "> " : "") + presets[i].name)) Apply(i);
         if (WeatherBox.width > 0f) Weather(WeatherBox.x, WeatherBox.y, w);
@@ -268,6 +270,7 @@ public class SkyLab : MonoBehaviour
         changed |= lives | Switch(x + 8f, y + 210f, "clouds", ref c.enabled) | Switch(x + 144f, y + 210f, "weather", ref s.enabled) | Switch(x + 280f, y + 210f, "god rays", ref a.rays)
             | Switch(x + 8f, y + 236f, "reduced flashes", ref s.reducedFlashes);
         if (GUI.Button(new Rect(x + 144f, y + 236f, 130f, 24f), "lightning")) SkyWeather.TriggerLightning();
+        if (GUI.Button(new Rect(x + 280f, y + 236f, 130f, 24f), SkyWeather.Wetness < 0.5f ? "soak the land" : "dry the land")) SkyWeather.Soak(SkyWeather.Wetness < 0.5f ? 1f : 0f);
         GUI.Label(new Rect(x + 8f, y + 264f, w - 16f, 36f), "The weather changes when you let go of a slider. Speed and life show over some minutes.");
 #if UNITY_EDITOR
         if (changed) UnityEditor.EditorUtility.SetDirty(_sky.settings);

@@ -35,7 +35,7 @@ the peak, sideways kinks +-14 and a pitch kink up to 9 deg in a random plane. La
 c + v + 1, never the last two) launch 35-60 deg out and 35-60 up and climb 16-26 deg/segment toward the sky for 3-5
 crooked segments; leaf clusters on most of their segments, a fruiting spur (level 2, two short segments) on 1 in 4, a
 leaf cluster at the tip; leaf clusters on short stalks straight on the cane (more on the descent). heightRange 1.4-1.9 m
-(fit lands 1.81-1.85), width 2.4-3.4 m. Seeds 5, 17, 29, 44. Same leaf shader, wind and both draw paths as the hazel; the only compute change is the ground-aware tip clamp (below), off for the hazel.
+(fit lands 1.81-1.85), width 2.4-3.4 m. Seeds 5, 17, 29, 44. Same leaf shader, wind and both draw paths as the hazel; the only compute change is the ground-aware tip clamp (below), off for the hazel, and the per-species wind response (Wind model).
 Build knobs it turns on (all default OFF in `ShrubBuildSettings`, so the hazel builds bit-identical: harness digests over 14
 seeds):
 - **Rooting canes** (`rootCaneTips`, `tipMinRise` 0.3): a level 0 axis that has risen and comes back down is cut on its
@@ -142,6 +142,74 @@ seeds):
 - Harness: `python run_shrub.py --species ../../../Config/Shrub/BrambleShrub.asset --dump --plot-seeds 1,2,3,4,5,6,7,8`
   (reads the species' build settings and seeds; `habit:`, and with tipClearance `TIPREST` / `TIPGROUND` / `TIPPOP` / `LABGROUND`, else `TIPLIFT`).
 
+## Leaf shell + volume core (2026-12-22, both species; plan `docs/superpowers/plans/2026-12-22-shrub-shell-core.md`)
+
+The user: "having parts of the volume there and leaves only on the 'outside'" + "lod leaves ... until it's very far away".
+Offline-verified only (tests UNRUN, nothing seen in the Editor). **Default OFF since the user's look pass (2026-12-22: "the
+shrub now has some random clumps on it" = the cores, dark lumps; a core lighting pass from the foliage research spike waits
+on the user's decision).** `ShrubBuild.ShellCoreEnabled` defaults to false, GrassLab starts with **key 7** off; key 7 turns
+shell + core ON for comparison (read at build: a change respawns every shrub of both paths), the F4 row **"7 shell+core on"**
+times it against "all on" (= the pre-plan build, thinning and LOD; harness `digest(off)` = the default build, equal to the
+pre-plan digests on all 14 hazel seeds; the build harness still checks the shell build as its main build, WindProg runs the
+default).
+- **Shell (build).** `ShrubBuildSettings` "Leaf shell + volume core" (all off with `shellInner` 0). A volume that wants
+  >= `coreMinLeaves` leaves is a shell volume: its leader / side twig ends are pushed out to `shellTwigReach` (0.95) of the
+  ellipsoid (`PushOut`, no extra random draws), its leaves sit only on the twig parts beyond 0.9 x `shellInner`
+  (`ShellStarts` / `ShellF`, shared among the twigs by that length), tips turned `shellOutward` (0.45) outward
+  (`ShellTip`), and it gets `shellLeafFraction` (0.55) of the plain allocation (min `minLeavesPerVolume`, then the
+  whole-compound-leaf trim). Leaves stay pinned to their twigs (the hard rule). Harness: 97-100 % of the shell leaves'
+  blade middles in the band, median norm 0.95-1.03 (plain 0.56-0.71).
+- **Core (record + mesh).** `ShrubData.Cores` (one `ShrubLeaf`-layout record per shell volume, `ShrubCore` in ShrubData.cs:
+  volume | rank 0, attach segment at t 1, localPos = (coreScale, coreLump), f16 reach) + `CoreBind` (42 words per core).
+  Mesh from `SV_VertexID`: a lat-long ellipsoid, poles + 5 rings x 8 (42 vertices, 80 triangles); far = poles + rings
+  0/2/4 (26 vertices, 48 triangles, a subset). Index buffer `ShrubCore.Indices` (240 + 144), outward wound, material Cull
+  Back. Rest vertex = centre + rot (dir x radii x scale x lump(hash)). **Each vertex is pinned with the volume's leaf
+  whose petiole base is nearest it** (that leaf's segmentT) and moves by that segment's frames at t (`ShrubMovePoint`),
+  so relative to that leaf it only turns rigidly with it: harness CORETEST (30 m/s gusts) ride error 0.0002 mm, core
+  vertices farther out than their nearest blade middle 0.2-0.3 % at rest, <= 1 % in any step. `reach` = the twig-chain
+  arc to the pin + the far-scale offset: the cull sphere around the moved attach point holds the core in every pose.
+- **Shader** `_SHRUB_CORE` (`Materials/ShrubCore.mat`, `ShrubCoreInstanced.mat` + `_SHRUB_INSTANCED`): shadowed interior
+  foliage (leaf colours x `coreDarken`, AO toward its underside `coreAo`, two-octave leaf-noise cells `coreNoiseCells`
+  breaking colour and occlusion, wrap diffuse with the main light's shadows, SH ambient, no translucency / gloss); the
+  outline cut into leafy cells over the rim band `coreEdge` (`ShrubCoreCover`, the same clip in Forward / DepthOnly /
+  DepthNormals / MotionVectors; ShadowCaster cuts its own from the light: parity `sc_variants` 'own'). No SV_Depth.
+  Uniforms (property block, `ShrubLook.SetCore`): `_ShrubCoreFade` (takeover x, y; far scale), `_ShrubCoreLook`.
+- **LOD.** Near leaves 18 v / far strip 10 v at `lodDistance` as before; with a shell the species' `coreThinning`
+  (18 m -> 55 m, keep 0.55) replaces thinStart / thinEnd / keepFar; across `coreTakeover` (55 -> 75 m) the compute drops
+  the leaves (and berries / flowers) by rank (`_ShrubCoreCull` x, y; dithered, no pop) while the core grows from
+  coreScale to `coreFarScale` (0.95) and lightens to the whole-volume look; past 75 m the core alone (leafy edge). Core
+  near / far mesh switch at `lodDistance` (dithered per core). Leaf shadow casters: `coreShadowThin` 0.5 of them dropped
+  by rank (`_ShrubCoreCull` z); the core casts (far mesh). CPU mirror `ShrubCore.LeafKeep`.
+- **Compute** (both CSLeafCull): one uniform `_ShrubCoreCull` (0 = the old cull; every dispatcher sets it: leaves and
+  parts the species' values with a shell, cores 0). Cores ride the part path: ShrubRenderer a third CSLeafClear /
+  CSLeafCull on `_cores` (own 17 counters + args, near / far / shadow draws); ShrubSystem `CullCores` with the core
+  variant table (`ShrubSystemCpu.Pack`: cores, coreVariants, coreBind, maxCores; `coreListCapacity` 4096), the leaf
+  dispatch's x covers max(leaves, parts, cores); `RestBounds` holds the core spheres. Materials: `coreMaterial` on both
+  (GrassLab fills them); missing with a shell = leaves without cores (warning).
+- **Knobs (hazel / bramble):** shellInner 0.7 / 0.6, coreScale 0.62 / 0.55, the rest equal (see the assets).
+- **Modelled cost** (harness MODEL, camera vertices / shadow-caster vertices, plain -> shell + core; per shrub): hazel
+  5 m ~24k/13.4k -> 18-24k/6-9.5k, 20 m ~12k/12k -> 10-14k/6-9.5k, 60 m ~4.7k -> 6-9k/4.7-7.3k (leaves now persist),
+  80 m ~4.7k -> 2.6-4.9k; bramble 5 m ~61k/34k -> 40-50k/14-17k, 20 m ~31k -> 23-28k/14-17k, 60 m ~12k -> 13-16k/9-12k,
+  80 m ~12k -> 4-6k. Fullness (side-view cover of the volumes' silhouette): hazel 0.46-0.60 -> 0.70-0.78 at 5 m, 0.74-0.88
+  -> 0.81-0.92 at 60-80 m; bramble 0.23-0.32 -> 0.50-0.57 at 5 m, 0.49-0.64 -> 0.85-0.88 at 80 m. Leaves: hazel ~1340 ->
+  750-920 (-32..-44 %), bramble ~3400 -> 1880-2200 (-35..-45 %).
+- **Fix round 1 (review of d4821941):** a core is decided after the leaf allocation: only a volume whose plain
+  allocation reaches `coreMinLeaves` (hazel 12, bramble 16) gets one and keeps max(shellLeafFraction x it,
+  `coreShellMinLeaves` 10 / 12) leaves; the core radius is coreScale x k, k = clamp(sqrt(2 x sum 0.5 L^2 / ellipsoid
+  area), 0.4, 1) (in practice ~0.4: cores now 0.25-0.4 of the volume), shrunk so no berry / flower body is inside
+  (harness: 0 inside). Every other volume of a shell build is flagged `attachPoint.w < 0` and both CSLeafCulls exempt
+  its leaves from the takeover and the shadow thinning (they never vanish). The takeover / shadow thinning only run
+  while the cores draw (`CoresActive`). Near-only core vertices (rings 1, 3) take their far neighbours' mean lump
+  (`ShrubCore.VertexLump` = `ShrubCoreLump`): no self-shadow patches from the far-mesh caster. GrassLab resets
+  `ShrubBuild.ShellCoreEnabled` on disable. Finding: a volume's own leaves cover only ~0.11-0.15 of its silhouette and
+  ~0 of the core's middle (they sit in 2-5 clumps at the twig ends); the core is hidden, if at all, by other volumes.
+  Core shading is unchanged pending the foliage-shading research spike (where: `Shrub.shader` `_SHRUB_CORE` Forward
+  `Frag` computes the lighting from the interpolated ellipsoid normal; `ShrubCoreCover` is the clip shared by Forward,
+  DepthOnly, DepthNormals, MotionVectors and, with the light as view, the ShadowCaster).
+- **Limits / risks:** cores can show as dark lumps where the shell is thin (small volumes, gaps between twig ends); the
+  lat-long core is faceted inside ~2 m; past the takeover the core is a smooth leafy blob (no individual leaves); the
+  core is drawn for every volume that wants >= coreMinLeaves (almost all of the bramble's); the respawn on key 7 hitches.
+
 ## Data layouts (std430; mirrors in `ShrubData.cs` and `Shaders/Compute/ShrubCommon.hlsl`)
 
 - `ShrubSegment` 80 B: pivot+length, axis+r0, side+r1, wind (stiffness, arc length, hash, t on parent), parent, level,
@@ -173,6 +241,30 @@ point, so clusters bend and stretch. Each leaf's body also streams on the downwi
 toward the edge. A segment at parameter t moves by nlerp(q0, q1, t) about its pivot, so forks never open and leaves never detach.
 Wind is sampled from WindCommon at each segment's middle and each volume centre; no wind field: the shrub stands still.
 `ShrubWindModel.cs` is the CPU mirror (tests).
+
+**Per-species wind response** (bramble wind pass 2026-12-22; the user: "the bramble is too resilient to wind. It should blow a
+lot"). `ShrubBuildSettings` "Wind response" -> `ShrubWindResponse` (in `ShrubWindModel.cs`, copied into `ShrubData.Wind` at
+build, read by `ShrubWindModel.Step`): per level (x 0, y 1, z 2, w 3+) `windBendByLevel` (x the target bend),
+`windFrequencyByLevel` (x the spring Hz and its buffeting), `windTurbulenceByLevel` (x the buffeting amplitude); scalars
+`windDamping` (x the damping ratio) and `windLeafGain` (x the volume deformation a volume twig takes on). GPU: CSStep of
+**both** `ShrubWind.compute` and `ShrubSystem.compute` read `_ShrubWindBend`, `_ShrubWindHz`, `_ShrubWindTurb`,
+`_ShrubWindResp` (x damping, y leaf gain), each sent as **value - 1** (`ShrubWindResponse.Uniforms`) so an unset uniform is
+the identity; every dispatcher sets all four (the compute assets are shared by the species). All 1 = the hazel, bit for bit
+(CPU frame digests of hazel seeds 11 / 23 over 600 gusting steps equal HEAD's; harness wind output and WINDEQ unchanged; the
+Shrub.shader binaries unchanged against HEAD, 27 rows 0/10). The clamp limits it: the ground clamp turns a segment at most
+1 rad, so cane (level 0) bend or buffeting above ~1 drives canes into the ground hard enough to pop (TIPPOP stops scaling
+with dt: bend 1.2 or buffeting 2 on canes popped 15-52 cm per step at 30 m/s); the liveliness goes into levels 1+.
+- Bramble: `caneStiffness` 0 (was 1, left from the buried-tip design; ground-aware tips end free), bend (1, 2, 2, 1.6),
+  Hz (0.75, 1.1, 1.3, 1.4), buffeting (1, 2.2, 2.2, 2.2), damping 0.85, leaf gain 2.2. Harness `WINDRESP` (seed 5, gusting,
+  flat-ground clamp; typical = rms, cane / shoot = axis tips, bend = the axis's own, sway = rms swing about the mean):
+  20 m/s cane bend 0.26 -> 0.36 rad (max 0.88 -> 1.06), tip disp 8.2 -> 15.0 cm (max 24 -> 39), sway 4.9 -> 9.3 cm;
+  shoots 0.15 -> 0.44 rad (max 0.53 -> 1.50), disp 10.1 -> 19.8 cm (max 34 -> 62), speed 28 -> 102 cm/s; leaf tips speed
+  34 -> 128 cm/s, sway 5.4 -> 12.9 cm. Hazel for scale (20 m/s): cane sway 9.8 cm, shoot speed 54, leaf speed 87 cm/s.
+  Checks: TIPGROUND clamped lowest 0.05-0.06 cm, 0 under at 9 / 20 / 30 m/s; LABGROUND least planar spot 0.83 cm (surface
+  0.47 cm); TIPPOP 4.55 / 1.69 / 0.71 cm at 60 / 240 / 960 Hz (before 3.28 / 1.02 / 0.30; `caneStiffness` 0 alone 17.9 /
+  5.85 / 1.55); TUBEBOX 0 outside (clamped max bend 0.96 rad, inside the 0.45 len arc); PARTTEST 284 parts >= 0.80 mm
+  inside; stable at dt 1/240 .. 0.2 (composed <= 2.2 rad), NaN 0; largest move 0.91 m (a leaf tip, 30 m/s; shoot tips 0.69 m) inside the
+  ShrubSystem wind reach 0.35 H + 0.5 = 1.15 m.
 
 ## Culling and LOD
 
@@ -293,7 +385,7 @@ heat. GrassLab: **K** cycles it.
 - The water reflection camera culls and draws the shrubs too (extra cull + draw per reflection render).
 - Lab stats come from the Game camera only (`statsCamera`); with `statsCamera` empty, from whichever camera culled last.
 - Wind above about 30 m/s reads as a storm (volume twig tips reach about 100 degrees).
-- Bark up to about 37k triangles per shrub at LOD0; leaves 1400 at most. GPU cost: read it with the GrassLab HUD and F4 sweep (no numbers recorded yet).
+- Bark up to about 37k triangles per shrub at LOD0; leaves 1400 at most (with the shell ~750-920, + one 42 / 26-vertex core per volume). GPU cost: read it with the GrassLab HUD and F4 sweep (no numbers recorded yet).
 - No scatter, no impostor: this is the lab shrub, six at fixed seeds.
 - ShrubSystem: one species per system (the species' bark / leaf look constants are per system); instances do not move (add /
   remove only); the wind eye is one camera (statsCamera, else Camera.main); stats are the stats camera's; tube shadows are

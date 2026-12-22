@@ -22,6 +22,9 @@ using UnityEngine.Rendering;
 //   K the shrub debug view: off -> colour by branch level (leaves green) -> wind response as heat -> off,
 //   1-6 A/B part toggles (shrub GPU system plan, Task 2): 1 bark, 2 leaves, 3 leaf shadows, 4 bark shadows, 5 wind step,
 //   6 extra cameras (off: shrubs and grass draw for the Game camera only, no Scene view / reflection),
+//   7 leaf shell + volume core (shrub shell-core plan 2026-12-22; OFF by default since the user's look pass: the cores read
+//   as dark clumps): on rebuilds every shrub with the species' shell + core (for comparison), off as before the plan (leaves
+//   fill their volumes, no cores, the old thinning / LOD); a respawn, so a short hitch; F4 row "7 shell+core on",
 //   F4 the A/B sweep (every toggle off in turn + H, round robin x3, 1 s settle + 2 s median each; table on the HUD and
 //   in the log once; F4 again cancels; the toggles come back as they were; while it runs the load keys 1-6, H, R, O, B, T,
 //   Y, U, I, P, J, K, F2 and F3 are ignored; Task 7 adds the rows "shrub path renderers / system mesh / system tubes"),
@@ -141,6 +144,9 @@ public class GrassLab : MonoBehaviour
     public Material shrubLeafInstancedMaterial;
     [Tooltip("Materials/ShrubPartInstanced.mat (_SHRUB_PART + _SHRUB_INSTANCED): berries and flowers on the system paths. Empty: found in the Editor; still empty, none drawn.")]
     public Material shrubPartInstancedMaterial;
+    [Tooltip("Materials/ShrubCore.mat (_SHRUB_CORE) / ShrubCoreInstanced.mat (+ _SHRUB_INSTANCED): the volume cores of a species built with a leaf shell (shrub shell-core plan 2026-12-22), renderers / system paths. Empty: found in the Editor; still empty, the shell's leaves draw without their cores.")]
+    public Material shrubCoreMaterial;
+    public Material shrubCoreInstancedMaterial;
     [Tooltip("Materials/ShrubTube.mat (_SHRUB_TUBE). Empty: found in the Editor; still empty, SystemTubes draws the mesh bark.")]
     public Material shrubTubeMaterial;
     [Tooltip("The ShrubSystem's knobs (wind distance and pool, leaf / bark LOD, Hi-Z margin, list capacities, tube drop / bin pixels). Read when the system is built (Start, or a disable / enable).")]
@@ -228,12 +234,14 @@ public class GrassLab : MonoBehaviour
     {
         if (!_started) return;
         if (_tiles.Count == 0) BuildGround();
+        ShrubBuild.ShellCoreEnabled = _tShellCore;   // OnDisable put the static back
         if (_shrubRoot == null) SpawnShrubs();
     }
 
     void Start()
     {
         _started = true;
+        ShrubBuild.ShellCoreEnabled = _tShellCore;   // a static: key 7's state from the start (it survives a play session)
         _cam = Camera.main;
         BuildGround();
         if (_cam != null)
@@ -275,6 +283,20 @@ public class GrassLab : MonoBehaviour
     int _shrubBarkVerts, _shrubBarkCasters, _shrubSegsStepped, _shrubCamsCulled;
     // A/B part toggles (shrub GPU system plan, Task 2): keys 1-6, kept across a respawn; F4 sweeps them.
     bool _tBark = true, _tLeaves = true, _tLeafShadows = true, _tBarkShadows = true, _tWind = true, _tExtraCams = true;
+    // Key 7 (shrub shell-core plan 2026-12-22): leaf shell + volume core (ShrubBuild.ShellCoreEnabled, read at build);
+    // off by default (the plain build), on = the comparison.
+    bool _tShellCore = false;
+
+    // Key 7 / the F4 row: a change rebuilds every shrub (both paths) with the other build; the other toggles are kept.
+    void SetShellCore(bool on)
+    {
+        _tShellCore = on;
+        if (ShrubBuild.ShellCoreEnabled == on) return;
+        ShrubBuild.ShellCoreEnabled = on;
+        if (_shrubRoot == null) return;
+        DestroyShrubs();
+        SpawnShrubs();
+    }
 
     // Keys 1-6 -> every shrub (and 6 -> the grass systems' drawCamera, applied each frame in Update / NearLayer.Update).
     // Both shrub paths get them (the inactive one does not draw), so F3 switches with the toggles as they are; the
@@ -354,13 +376,14 @@ public class GrassLab : MonoBehaviour
     // test on / off over the slot test (Task 4: the cheaper of the two at all four views becomes bladeOcclusion's default),
     // then the three shrub paths (Task 7: a system path becomes the default only if its row is <= "shrub path renderers"
     // at all four views). The other rows run on the path selected when F4 was pressed.
-    List<GrassLabPerf.SweepConfig> BuildSweepConfigs(ShrubPath basePath)
+    List<GrassLabPerf.SweepConfig> BuildSweepConfigs(ShrubPath basePath, bool baseShellCore = false)
     {
-        var list = new List<GrassLabPerf.SweepConfig>(13);
-        void Add(string name, bool bark, bool leaves, bool leafSh, bool barkSh, bool wind, bool cams, bool occ, bool? blade = null, ShrubPath? path = null)
+        var list = new List<GrassLabPerf.SweepConfig>(14);
+        void Add(string name, bool bark, bool leaves, bool leafSh, bool barkSh, bool wind, bool cams, bool occ, bool? blade = null, ShrubPath? path = null, bool? shellCore = null)
         {
             ShrubPath p = path ?? basePath;
-            list.Add(new GrassLabPerf.SweepConfig { name = name, apply = () => { SetToggles(bark, leaves, leafSh, barkSh, wind, cams); SetOcclusion(occ); SetBladeOcclusion(blade); SetShrubPath(p); } });
+            bool sc = shellCore ?? baseShellCore;
+            list.Add(new GrassLabPerf.SweepConfig { name = name, apply = () => { SetShellCore(sc); SetToggles(bark, leaves, leafSh, barkSh, wind, cams); SetOcclusion(occ); SetBladeOcclusion(blade); SetShrubPath(p); } });
         }
         Add("all on",            true,  true,  true,  true,  true,  true,  true);
         Add("1 bark off",        false, true,  true,  true,  true,  true,  true);
@@ -375,6 +398,9 @@ public class GrassLab : MonoBehaviour
         Add("shrub path renderers",   true, true, true, true, true, true, true, null, ShrubPath.Renderers);
         Add("shrub path system mesh", true, true, true, true, true, true, true, null, ShrubPath.SystemMesh);
         Add("shrub path system tubes", true, true, true, true, true, true, true, null, ShrubPath.SystemTubes);
+        // shrub shell-core plan 2026-12-22: shell + core (the comparison) against "all on" with the plain build, the default
+        // (a rebuild: the 1 s settle absorbs the respawn hitch)
+        Add("7 shell+core on", true, true, true, true, true, true, true, null, null, true);
         return list;
     }
 
@@ -388,7 +414,8 @@ public class GrassLab : MonoBehaviour
         bool b = _tBark, l = _tLeaves, ls = _tLeafShadows, bs = _tBarkShadows, w = _tWind, c = _tExtraCams, occ = OcclusionOn;
         bool? blade = _sys != null ? _sys.bladeOcclusionOverride : null;
         ShrubPath path = shrubPath;
-        _perf.StartSweep(BuildSweepConfigs(path), () => { SetToggles(b, l, ls, bs, w, c); SetOcclusion(occ); SetBladeOcclusion(blade); SetShrubPath(path); });
+        bool shell = _tShellCore;
+        _perf.StartSweep(BuildSweepConfigs(path, shell), () => { SetShellCore(shell); SetToggles(b, l, ls, bs, w, c); SetOcclusion(occ); SetBladeOcclusion(blade); SetShrubPath(path); });
     }
 
     static string OnOff(bool v) => v ? "on" : "off";
@@ -464,6 +491,8 @@ public class GrassLab : MonoBehaviour
         if (brambleSpecies == null) brambleSpecies = UnityEditor.AssetDatabase.LoadAssetAtPath<ShrubSpecies>(root + "Config/Shrub/BrambleShrub.asset");
         if (shrubPartMaterial == null) shrubPartMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubPart.mat");
         if (shrubPartInstancedMaterial == null) shrubPartInstancedMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubPartInstanced.mat");
+        if (shrubCoreMaterial == null) shrubCoreMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubCore.mat");
+        if (shrubCoreInstancedMaterial == null) shrubCoreInstancedMaterial = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(root + "Materials/ShrubCoreInstanced.mat");
 #endif
     }
 
@@ -528,6 +557,7 @@ public class GrassLab : MonoBehaviour
         {
             _shrubSystem = new ShrubSystem(shrubSpecies, shrubSystemCompute, shrubBarkInstancedMaterial, shrubLeafInstancedMaterial,
                                            shrubTubeMaterial, shrubSystemSettings);
+            _shrubSystem.coreMaterial = shrubCoreInstancedMaterial;   // volume cores (shrub shell-core plan 2026-12-22)
             variantOfSeed = new int[seeds.Length];
             for (int k = 0; k < seeds.Length; k++) variantOfSeed[k] = _shrubSystem.AddVariant(seeds[k]);   // variants before instances
             _shrubSystem.statsCamera = _cam;                                 // stats and wind slots from the Game camera
@@ -549,6 +579,7 @@ public class GrassLab : MonoBehaviour
                 sr.windCompute = shrubCompute;
                 sr.barkMaterial = shrubBarkMaterial;
                 sr.leafMaterial = shrubLeafMaterial;
+                sr.coreMaterial = shrubCoreMaterial;                             // volume cores (shell-core plan)
                 sr.drawEnabled = shrubsEnabled && !SystemPath;
                 sr.debugView = _shrubDebug;                                      // keep K and H across a respawn
                 if (_sys != null) sr.occlusionCulling = _sys.occlusionEnabled;
@@ -596,6 +627,7 @@ public class GrassLab : MonoBehaviour
             _brambleSystem = new ShrubSystem(brambleSpecies, shrubSystemCompute, shrubBarkInstancedMaterial, shrubLeafInstancedMaterial,
                                              shrubTubeMaterial, shrubSystemSettings);
             _brambleSystem.partMaterial = shrubPartInstancedMaterial;   // berries and flowers (bramble plan 2026-12-22 Task 3)
+            _brambleSystem.coreMaterial = shrubCoreInstancedMaterial;   // volume cores (shrub shell-core plan 2026-12-22)
             variantOf = new int[n];
             if (groundTips)
                 for (int i = 0; i < n; i++)
@@ -626,6 +658,7 @@ public class GrassLab : MonoBehaviour
                 sr.barkMaterial = shrubBarkMaterial;
                 sr.leafMaterial = shrubLeafMaterial;
                 sr.partMaterial = shrubPartMaterial;   // berries and flowers
+                sr.coreMaterial = shrubCoreMaterial;   // volume cores
                 sr.drawEnabled = shrubsEnabled && !SystemPath;
                 sr.debugView = _shrubDebug;
                 if (_sys != null) sr.occlusionCulling = _sys.occlusionEnabled;
@@ -714,13 +747,14 @@ public class GrassLab : MonoBehaviour
         else if (Input.GetKeyDown(KeyCode.Alpha4)) _tBarkShadows = !_tBarkShadows;
         else if (Input.GetKeyDown(KeyCode.Alpha5)) _tWind = !_tWind;
         else if (Input.GetKeyDown(KeyCode.Alpha6)) _tExtraCams = !_tExtraCams;
+        else if (Input.GetKeyDown(KeyCode.Alpha7)) { SetShellCore(!_tShellCore); changed = false; }   // rebuilds the shrubs
         else changed = false;
         if (changed) ApplyShrubToggles();
         ShrubRenderer.ExtraCameras = _tExtraCams;   // a static: re-asserted every frame (OnDisable puts it back to true)
     }
 
     string ToggleLine() =>
-        $"toggles: 1 bark {OnOff(_tBark)}  2 leaves {OnOff(_tLeaves)}  3 leaf shadows {OnOff(_tLeafShadows)}  4 bark shadows {OnOff(_tBarkShadows)}  5 wind {OnOff(_tWind)}  6 extra cameras {OnOff(_tExtraCams)}  F4 sweep{(_perf != null && _perf.Sweeping ? " (running, F4 cancels)" : "")}";
+        $"toggles: 1 bark {OnOff(_tBark)}  2 leaves {OnOff(_tLeaves)}  3 leaf shadows {OnOff(_tLeafShadows)}  4 bark shadows {OnOff(_tBarkShadows)}  5 wind {OnOff(_tWind)}  6 extra cameras {OnOff(_tExtraCams)}  7 shell+core {OnOff(_tShellCore)}  F4 sweep{(_perf != null && _perf.Sweeping ? " (running, F4 cancels)" : "")}";
 
     string ShrubStats()
     {
@@ -786,6 +820,7 @@ public class GrassLab : MonoBehaviour
         if (_freezeLineMat != null) { Destroy(_freezeLineMat); _freezeLineMat = null; }
         ShrubRenderer.ExtraCameras = true;   // the static outlives the lab: leave other scenes' shrubs drawing everywhere
         DestroyShrubs();
+        ShrubBuild.ShellCoreEnabled = false; // key 7's static too: other scenes build their shrubs with the default (no shell)
         _sys?.Dispose(); _sys = null;
         _coverage?.Dispose(); _coverage = null;
         _thatch.Dispose();
@@ -819,7 +854,7 @@ public class GrassLab : MonoBehaviour
         Vector3 c = _cam.transform.position + fwd * 8f;
         if (_testBenderMat == null)
         {
-            var sh = Shader.Find("Universal Render Pipeline/Lit");
+            var sh = Shader.Find("MarchingCubes/Sky Lit") ?? Shader.Find("Universal Render Pipeline/Lit");
             if (sh != null) { _testBenderMat = new Material(sh) { color = new Color(0.62f, 0.22f, 0.16f) }; _testBenderMat.SetFloat("_Smoothness", 0.3f); }
         }
         float R() => (float)_testRng.NextDouble();
@@ -898,7 +933,7 @@ public class GrassLab : MonoBehaviour
         _occluder.transform.localScale = new Vector3(occluderSize.x, occluderSize.y + sink, occluderSize.z);
         if (_occluderMat == null)
         {
-            var sh = Shader.Find("Universal Render Pipeline/Lit");
+            var sh = Shader.Find("MarchingCubes/Sky Lit") ?? Shader.Find("Universal Render Pipeline/Lit");
             if (sh != null) { _occluderMat = new Material(sh) { color = new Color(0.45f, 0.43f, 0.40f) }; _occluderMat.SetFloat("_Smoothness", 0.1f); }
         }
         if (_occluderMat != null) _occluder.GetComponent<MeshRenderer>().sharedMaterial = _occluderMat;
@@ -937,7 +972,7 @@ public class GrassLab : MonoBehaviour
         }
         if (mat == null)
         {
-            var sh = Shader.Find("Universal Render Pipeline/Lit");
+            var sh = Shader.Find("MarchingCubes/Sky Lit") ?? Shader.Find("Universal Render Pipeline/Lit");
             if (sh == null) sh = Shader.Find("Standard");
             _runtimeGround = new Material(sh) { color = groundColor };
             _runtimeGround.SetFloat("_Smoothness", 0.05f);

@@ -6,12 +6,23 @@ seeds = sys.argv[2:]
 fig, axes = plt.subplots(2, len(seeds), figsize=(6*len(seeds), 11), squeeze=False)
 cols = ['#5a4030','#7a5a3a','#9a7a4a','#a08850','#b09860']
 for si, sd in enumerate(seeds):
-    S=[];V=[];L=[];P=[]
+    S=[];V=[];L=[];P=[];C=[]
     for line in open(sys.argv[1] + '/dump_' + sd + '.txt'):
         p=line.split(); k=p[0]; f=list(map(float,p[1:]))
-        (S if k=='S' else V if k=='V' else P if k=='P' else L).append(f)
+        (S if k=='S' else V if k=='V' else P if k=='P' else C if k=='C' else L).append(f)
     for row,(ia,ib,name) in enumerate([(0,1,'side x-y'),(0,2,'top x-z')]):
         ax = axes[row][si]
+        # volume cores (shell + core plan 2026-12-22): the convex hull of each core's rest vertices, dark interior green
+        for c in C:
+            q=np.array(c).reshape(-1,3)[:,[ia,ib]]
+            pts=sorted(map(tuple,q)); hull=[]
+            for seq in (pts, pts[::-1]):
+                part=[]
+                for pt in seq:
+                    while len(part)>=2 and (part[-1][0]-part[-2][0])*(pt[1]-part[-2][1])-(part[-1][1]-part[-2][1])*(pt[0]-part[-2][0])<=0: part.pop()
+                    part.append(pt)
+                hull+=part[:-1]
+            ax.add_patch(Polygon(np.array(hull), closed=True, fc='#1c2e0e', ec='none', alpha=0.9, zorder=1))
         # leaves as small ovate polygons projected
         for l in L:
             b=np.array(l[0:3]); t=np.array(l[3:6]); n=np.array(l[6:9]); ln=l[9]; pet=l[10]

@@ -71,6 +71,7 @@ def species_files(path):
     b = os.path.join(OUT, 'species_build.txt')
     open(b, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
     seeds = [str(x) for x in (sp.get('variantSeeds') or [11, 23, 37, 41, 59, 73])]
+    os.environ['SHRUB_WIDTH'] = str(sp.get('bladeWidthRatio', 0.82))   # the fullness model's leaf width (shell + core plan)
     return b, seeds, asset_by_guid(sp['grammar']['guid'])
 
 ap = argparse.ArgumentParser()
@@ -98,7 +99,7 @@ for name, rsp, dll in (('build', 'h.rsp', 'harness'), ('wind', 'w.rsp', 'wind'))
         '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"},"rollForward":"Major"}}')
     args = ['dotnet', os.path.join(OUT, dll + '.dll'), g] + ([OUT] if a.dump and name == 'build' else [])
     r = subprocess.run(args, cwd=OUT, capture_output=True, text=True)
-    print('==', name); print(r.stdout[-12000:]); print(r.stderr[-3000:])
+    print('==', name); print(r.stdout[-60000:]); print(r.stderr[-3000:])
     rc |= r.returncode
 if a.dump and not a.only == 'wind':
     seeds = a.plot_seeds.split(',') if a.plot_seeds else variant_seeds

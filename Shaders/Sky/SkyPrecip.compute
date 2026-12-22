@@ -90,22 +90,35 @@ void CSCurtain(uint3 id : SV_DispatchThreadID)
     _PrSunOut[id.xy] = float4(sun, km);
 }
 
-// Averages the 4 x 4 different jitters: 320 steps' worth of curtain, no pattern left.
+// Averages the 4 x 4 different jitters: 320 steps' worth of curtain, no pattern left. The group reads its surroundings once.
+groupshared float4 g_color[144], g_sun[144];     // 12 x 12; g_sun.a: log2 of the distance
+
 [numthreads(8, 8, 1)]
-void CSBlur(uint3 id : SV_DispatchThreadID)
+void CSBlur(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
-    if (any(id.xy >= (uint2)_PrSize.xy)) return;
-    float km = _PrSunIn[id.xy].a, z = log2(clamp(km, 0.001, SKY_RAIN_KM)), sum = 0.0;
-    float4 c = 0.0; float3 s = 0.0;
-    [loop] for (uint i = 0; i < 25; i++)
+    int2 first = (int2)group.xy * 8 - 2, size = (int2)_PrSize.xy;
+    uint i;
+    [unroll] for (i = index; i < 144; i += 64)
     {
-        int2 o = (int2)uint2(i % 5u, i / 5u) - 2, q = clamp((int2)id.xy + o, 0, (int2)_PrSize.xy - 1);
+        int2 q = clamp(first + int2(i % 12u, i / 12u), 0, size - 1);
         float4 b = _PrSunIn[q];
-        float w = (abs(o.x) == 2 ? 0.5 : 1.0) * (abs(o.y) == 2 ? 0.5 : 1.0) / (0.05 + abs(z - log2(clamp(b.a, 0.001, SKY_RAIN_KM))));
-        c += w * _PrColorIn[q]; s += w * b.rgb; sum += w;
+        g_color[i] = _PrColorIn[q]; g_sun[i] = float4(b.rgb, log2(clamp(b.a, 0.001, SKY_RAIN_KM)));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(id.xy >= (uint2)_PrSize.xy)) return;
+    uint at = (local.y + 2) * 12 + local.x + 2;
+    float z = g_sun[at].a, sum = 0.0;
+    float4 c = 0.0; float3 s = 0.0;
+    [loop] for (i = 0; i < 25; i++)
+    {
+        uint2 o = uint2(i % 5u, i / 5u);
+        uint q = at - 26 + o.y * 12 + o.x;
+        float4 b = g_sun[q];
+        float w = (o.x % 4u == 0 ? 0.5 : 1.0) * (o.y % 4u == 0 ? 0.5 : 1.0) / (0.05 + abs(z - b.a));
+        c += w * g_color[q]; s += w * b.rgb; sum += w;
     }
     _PrColorOut[id.xy] = c / sum;
-    _PrSunOut[id.xy] = float4(s / sum, km);
+    _PrSunOut[id.xy] = float4(s / sum, _PrSunIn[id.xy].a);
 }
 
 // ---- drops and flakes ----

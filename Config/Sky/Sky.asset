@@ -29,7 +29,7 @@ MonoBehaviour:
     noonSun: 1.4
     gain: {x: 0.84, y: 1.6, z: 32}
     adaptSpeed: 3
-    dayOnScene: 0.45
+    dayOnScene: 0.22
     nightOnScene: 4
     driveLight: 1
     moonlight: {x: 0.00065, y: 0.00094, z: 0.00145}
@@ -146,7 +146,7 @@ MonoBehaviour:
     snowPatchiness: 0.9
     snowFlurryScale: 1
     warmer: 0
-    drops: 14000
+    drops: 20000
     flakes: 14000
     dropOpacity: 1
     reach: 15

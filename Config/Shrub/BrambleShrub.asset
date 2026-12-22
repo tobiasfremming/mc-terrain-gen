@@ -65,9 +65,14 @@ MonoBehaviour:
     rootCaneTips: 1
     tipBuryDepth: 0.22
     tipMinRise: 0.3
-    caneStiffness: 1
+    caneStiffness: 0
     volumeMinHeight: 0.15
     tipClearance: 0.03
+    windBendByLevel: {x: 1, y: 2, z: 2, w: 1.6}
+    windFrequencyByLevel: {x: 0.75, y: 1.1, z: 1.3, w: 1.4}
+    windDamping: 0.85
+    windTurbulenceByLevel: {x: 1, y: 2.2, z: 2.2, w: 2.2}
+    windLeafGain: 2.2
     berryClusterChance: 0.6
     berryMaxLevel: 2
     berriesPerCluster: {x: 3, y: 8}
@@ -81,6 +86,22 @@ MonoBehaviour:
     maxBerries: 360
     maxFlowers: 80
     partGroundClearance: 0.04
+    shellInner: 0.6
+    shellTwigReach: 0.95
+    shellOutward: 0.45
+    shellLeafFraction: 0.55
+    coreMinLeaves: 16
+    coreShellMinLeaves: 12
+    coreScale: 0.55
+    coreLump: 0.22
+    coreDarken: 0.42
+    coreAo: 0.45
+    coreEdge: 0.65
+    coreNoiseCells: 5
+    coreTakeover: {x: 55, y: 75}
+    coreFarScale: 0.95
+    coreThinning: {x: 18, y: 55, z: 0.55}
+    coreShadowThin: 0.5
   barkTileMetres: 0.1
   barkTint: {r: 1, g: 1, b: 1, a: 1}
   youngBarkTint: {r: 0.85, g: 1, b: 0.75, a: 1}
