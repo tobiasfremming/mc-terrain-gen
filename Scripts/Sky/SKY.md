@@ -45,8 +45,15 @@ Overrides in `Sky.asset` or the lab's panel: cover, storm, rain, snow; -1 = the 
 `#include "Assets/TerrainGen/Shaders/Sky/SkyShadow.hlsl"`, then `light.color *= SkySunShadow(positionWS);`. No keyword and no variants, so it is the same in a
 build, and 1 where no sky runs. Unity's own shadows stay as they are. A new lit shader needs this line, else it stays sunlit under clouds.
 
+## Wet in the rain
+`SkyWeather.Wetness` (half a minute of rain, four minutes to dry) goes to every lit shader as `_SkyWet`; `Shaders/Sky/SkyWet.hlsl` says how to use it: pores darken, a film
+mirrors the ambient probe, flat ground gets puddles. No keyword, no sampler, a few instructions when dry. Settings: `wetness`, `wetDarkening`, `wetGloss`, `puddles`.
+- Dry: undersides, below the terrain's own roof (`CaveLight`), above the freezing height. Shaders that do not know about caves take the camera's place (five rays up).
+- Not known: the dry ground under a tree, a roof or a shallow overhang.
+- `MarchingCubes/Sky Lit` is URP/Lit with the clouds' shadow and the rain, for props. Picture without the Editor: `Tools~/SkyHarness/wet_picture.py`.
+
 ## Known limits
-- Unity's own shaders (URP/Lit, such as SkyLab's stones) do not read the clouds' shadow: under a closed cover they stay sunlit and look white.
+- Unity's own shaders (URP/Lit) read neither the clouds' shadow nor the rain: under a closed cover they stay sunlit and look white. Use `MarchingCubes/Sky Lit`.
 - MSAA above 1 is not supported: the composite's picture has one sample, the depth would have more.
 - Trees do not keep rain off unless they have colliders.
 

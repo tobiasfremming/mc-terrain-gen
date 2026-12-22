@@ -178,6 +178,8 @@ public class ShrubBuildSettings
     [Header("Berries and flowers (off: berryClusterChance 0; bramble plan 2026-12-22 Task 3)")]
     [Tooltip("Share of side-shoot ends (level 1 axis tips) that carry a cluster of berries or flowers (by the shoot's hash). 0 = none: no part records, nothing drawn (the hazel).")]
     [Range(0f, 1f)] public float berryClusterChance = 0f;
+    [Tooltip("Deepest grammar level whose axis tips may carry a cluster: 1 = side-shoot ends only (default); 2 also the short fruiting spurs a grammar grows off its side shoots (bramble: side clusters along the laterals). Volume twigs never carry one.")]
+    [Range(1, 2)] public int berryMaxLevel = 1;
     [Tooltip("Berries / flowers per cluster: one terminal at the shoot tip, the rest on their stalks along the last clusterLength of the shoot.")]
     public Vector2Int berriesPerCluster = new Vector2Int(3, 8);
     [Tooltip("Metres of shoot behind the tip the cluster spreads over (after the height fit).")]

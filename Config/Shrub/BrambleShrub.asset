@@ -21,7 +21,7 @@ MonoBehaviour:
   - 44
   build:
     radiusScale: 1
-    heightRange: {x: 0.9, y: 1.4}
+    heightRange: {x: 1.4, y: 1.9}
     ringSidesByLevel:
     - 6
     - 5
@@ -46,18 +46,18 @@ MonoBehaviour:
     volumeLift: 0.15
     twigsPerVolume: {x: 1, y: 2}
     volumeTwigRadius: {x: 0.0014, y: 0.0008}
-    maxLeaves: 900
-    leavesPerSquareMetre: 130
-    minLeavesPerVolume: 5
-    bladeLength: {x: 0.035, y: 0.065}
+    maxLeaves: 3500
+    leavesPerSquareMetre: 480
+    minLeavesPerVolume: 9
+    bladeLength: {x: 0.045, y: 0.08}
     petioleLength: {x: 0.006, y: 0.012}
     leafSpread: {x: 55, y: 85}
-    faceOutward: 0.3
+    faceOutward: 0.2
     faceJitter: 18
     leafletsPerLeaf: {x: 3, y: 5}
     leafletSpread: 52
     leafletOuterScale: 0.7
-    thornsPerMetre: 40
+    thornsPerMetre: 28
     thornLength: {x: 0.004, y: 0.008}
     thornBaseRadius: 0.0018
     thornMinAxisRadius: 0.0018
@@ -68,8 +68,9 @@ MonoBehaviour:
     caneStiffness: 1
     volumeMinHeight: 0.15
     tipClearance: 0.03
-    berryClusterChance: 0.9
-    berriesPerCluster: {x: 4, y: 9}
+    berryClusterChance: 0.6
+    berryMaxLevel: 2
+    berriesPerCluster: {x: 3, y: 8}
     clusterLength: 0.1
     berryRadius: {x: 0.0055, y: 0.008}
     berryStalkLength: {x: 0.008, y: 0.02}
@@ -77,8 +78,8 @@ MonoBehaviour:
     flowerClusterChance: 0.25
     flowerShare: 0.65
     flowerRadius: {x: 0.011, y: 0.015}
-    maxBerries: 240
-    maxFlowers: 40
+    maxBerries: 360
+    maxFlowers: 80
     partGroundClearance: 0.04
   barkTileMetres: 0.1
   barkTint: {r: 1, g: 1, b: 1, a: 1}

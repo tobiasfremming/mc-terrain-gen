@@ -73,6 +73,7 @@ Shader "MarchingCubes/Plant"
             #include "PlantColor.hlsl"
             #include "AntiAliasing.hlsl"
             #include "Sky/SkyShadow.hlsl"
+            #include "Sky/SkyWet.hlsl"
 
             struct Attributes
             {
@@ -120,6 +121,9 @@ Shader "MarchingCubes/Plant"
                 n = (half3)SafeNormalize(lerp((float3)n, normalize(i.upWS), (float)farFlat));   // never NaN (n opposite up)
 
                 half3 albedo = (half3)PlantVertexAlbedo(i.color.rgb) * _BaseColor.rgb;
+                SkyWet rain = SkyWetEven(i.positionWS, n);
+                SkyWetAlbedo(rain, 0.5 * i.color.a, albedo);     // what glows stays as it is
+                rain.film *= 1.0 - 0.6 * farFlat;
                 half3 sunDir = (half3)_MainLightPosition.xyz;
                 // wrap lighting: thin leaves let light through, so the shadow
                 // side is not black
@@ -128,7 +132,9 @@ Shader "MarchingCubes/Plant"
                 diffuse = max(diffuse, _Ambient);
                 half4 n4 = half4(n, 1.0h);
                 half3 sh = max(half3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4)), 0.0h);
-                half3 lit = albedo * (_MainLightColor.rgb * (diffuse * (half)SkySunShadow(i.positionWS)) + sh);
+                half clouds = (half)SkySunShadow(i.positionWS);
+                half3 lit = albedo * (_MainLightColor.rgb * (diffuse * clouds) + sh);
+                SkyWetFilm(rain, lit, i.positionWS, n, n, sunDir, _MainLightColor.rgb * (0.4h * clouds), 0.7, 0.05);   // no shadows here: a weak sun
 
                 half emissive = 1.0h - i.color.a;
                 // emissive parts show their albedo unlit and brightened, but

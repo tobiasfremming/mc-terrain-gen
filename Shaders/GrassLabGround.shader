@@ -482,6 +482,7 @@ Shader "MarchingCubes/GrassLabGround"
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "Sky/SkyShadow.hlsl"
+            #include "Sky/SkyWet.hlsl"
 
             struct Varyings
             {
@@ -511,6 +512,10 @@ Shader "MarchingCubes/GrassLabGround"
                 [branch] if (w > 0.0h)
                     albedo = lerp(albedo, GrassFarColor(i.posWS, _GrassFarBase.rgb, _GrassFarTip.rgb) * _FarMul, w);
                 half3 n = (half3)s.normalWS;
+                SkyWet rain = SkyWetness(i.posWS, nGeo);
+                SkyWetPuddles(rain, i.posWS, nGeo);
+                rain.puddle *= 1.0 - w;                          // far off this is the meadow's colour, wet as Grass.shader's blades
+                SkyWetAlbedo(rain, lerp(0.9, 0.3, w), albedo);
 
                 float4 shadowCoord = TransformWorldToShadowCoord(i.posWS);
             #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
@@ -531,6 +536,7 @@ Shader "MarchingCubes/GrassLabGround"
                 half3 direct = LightingPhysicallyBased(brdf, L, n, V) * lerp(1.0h, s.occlusion, 0.5h);
                 half3 ambient = SampleSH(n) * brdf.diffuse * s.occlusion;
                 half3 rgb = (direct + ambient) * vertexAO;
+                SkyWetFilm(rain, rgb, i.posWS, n, nGeo, L.direction, L.color * L.shadowAttenuation, s.occlusion * vertexAO * lerp(1.0, 0.5, w), 0.02);
                 rgb = MixFog(rgb, i.aoFog.y);
                 return half4(rgb, 1.0h);
             }

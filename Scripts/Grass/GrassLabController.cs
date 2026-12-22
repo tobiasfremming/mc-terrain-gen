@@ -90,6 +90,15 @@ public class GrassLabController : MonoBehaviour
 
     public bool Flying => _s.flying;
 
+    // The labs' panels: true for a point (GUI coordinates) that is theirs. A click there is not a wish to look around: it would take the mouse
+    // from the slider under it.
+    public static event Func<Vector2, bool> PanelAt;
+    public static bool OnPanel(Vector2 gui)
+    {
+        if (PanelAt != null) foreach (Func<Vector2, bool> f in PanelAt.GetInvocationList()) if (f(gui)) return true;
+        return false;
+    }
+
     public void Init(Func<float, float, float> ground, float halfExtent)
     {
         _ground = ground; _half = halfExtent;
@@ -103,7 +112,8 @@ public class GrassLabController : MonoBehaviour
     {
         if (_ground == null) return;
 
-        if (UnityEngine.Input.GetMouseButtonDown(0) && Cursor.lockState != CursorLockMode.Locked)
+        Vector3 mouse = UnityEngine.Input.mousePosition;
+        if (UnityEngine.Input.GetMouseButtonDown(0) && Cursor.lockState != CursorLockMode.Locked && !OnPanel(new Vector2(mouse.x, Screen.height - mouse.y)))
             Cursor.lockState = CursorLockMode.Locked;
         if (UnityEngine.Input.GetKeyDown(KeyCode.Escape)) Cursor.lockState = CursorLockMode.None;
         if (UnityEngine.Input.GetKeyDown(KeyCode.F)) { _s.flying = !_s.flying; _s.vel = Vector3.zero; }

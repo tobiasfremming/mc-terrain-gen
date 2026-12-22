@@ -13,6 +13,7 @@
 
 #include "../../Shaders/AntiAliasing.hlsl"
 #include "../../Shaders/Sky/SkyShadow.hlsl"
+#include "../../Shaders/Sky/SkyWet.hlsl"
 
 half3 FurShade(float3 posWS, float3 T, float3 N, half3 albedo, half t, float2 screenUV, float specVar)
 {
@@ -23,6 +24,8 @@ half3 FurShade(float3 posWS, float3 T, float3 N, half3 albedo, half t, float2 sc
 #endif
     Light light = GetMainLight(shadowCoord, posWS, half4(1.0h, 1.0h, 1.0h, 1.0h));
     light.color *= (half)SkySunShadow(posWS);
+    SkyWet rain = SkyWetEven(posWS, N);
+    SkyWetAlbedo(rain, 0.8, albedo);
     AmbientOcclusionFactor ao = GetScreenSpaceAmbientOcclusion(screenUV);
     half shadow = light.shadowAttenuation * light.distanceAttenuation * ao.directAmbientOcclusion;
 
@@ -45,7 +48,7 @@ half3 FurShade(float3 posWS, float3 T, float3 N, half3 albedo, half t, float2 sc
     half s1 = (half)(pow(saturate(1.0 - th1 * th1), e1) * peak1);
     half s2 = (half)(pow(saturate(1.0 - th2 * th2), e2) * peak2);
     half facing = (half)saturate(dot(N, L) * 2.0 + 0.3);
-    half hl = (half)_FurLook.z;
+    half hl = (half)(_FurLook.z * (1.0 + 0.8 * rain.film));     // wet hair is darker and shines more
     half3 spec = (s1 * 0.6h + s2 * 0.5h * albedo * 2.0h) * hl * facing * t;
 
     half trans = (half)pow(saturate(dot(-V, L)), 3.0) * (half)_FurLook.w * t * t;

@@ -285,7 +285,7 @@ public sealed class SkyWeather : ISkyModule
     // How hard it rains, snows at a place of the world (m), 0..1. Good within some km of the camera, an estimate from the weather further off.
     public static float RainAt(Vector3 world) => s_active != null ? s_active._precip.At(world, s_active._grid).x : 0f;
     public static float SnowAt(Vector3 world) => s_active != null ? s_active._precip.At(world, s_active._grid).y : 0f;
-    // How wet the ground round the camera is, 0..1: about a minute to get wet, five to dry. In shaders: _SkyRain.z.
+    // How wet the ground round the camera is, 0..1: half a minute of rain to get wet, four to dry. In shaders: _SkyRain.z, and Shaders/Sky/SkyWet.hlsl for the look.
     public static float Wetness { get; private set; }
     // Air temperature, deg C.
     public static float TemperatureAt(Vector3 world) => s_active != null && s_active._grid.Version > 0 ? s_active._grid.At(new Vector2(world.x, world.z) * 0.001f).temperature - 0.0065f * (world.y - s_active._seaLevel) : 15f;
@@ -315,7 +315,7 @@ public sealed class SkyWeather : ISkyModule
     }
     public float CpuMs { get; private set; }             // this module's Tick, averaged
 
-    static readonly int kRain = Shader.PropertyToID("_SkyRain");
+    static readonly int kRain = Shader.PropertyToID("_SkyRain"), kWet = Shader.PropertyToID("_SkyWet"), kWetAt = Shader.PropertyToID("_SkyWetAt");
     static readonly Vector2[] s_stormAt = { new(8f, 19f), new(35.3f, -17.7f), new(-45.7f, 74.3f) };     // SkyClouds.Pack: the tower's place in its 80 km tile, per layer
     const float kTile = 80f, kSeen = 110f;
     const float kClockJump = 120f, kCameraJump = 200f;     // s, m in one frame
@@ -357,7 +357,7 @@ public sealed class SkyWeather : ISkyModule
     {
         SkyLightning.Clear();
         Clouds.Release();
-        Shader.SetGlobalVector(kRain, Vector4.zero);
+        Shader.SetGlobalVector(kRain, Vector4.zero); Shader.SetGlobalVector(kWet, Vector4.zero);
         _precip.Off();
         _flash = Vector3.zero; _dim = 0f;
         if (SkySystem.Active != null) SkySystem.Active.Overcast = 0f;
@@ -414,13 +414,42 @@ public sealed class SkyWeather : ISkyModule
         _flash = s.lightScene && !s.reducedFlashes ? _lightning.Ground * f.exposure : Vector3.zero;
 
         _precip.Tick(f, s, this, cmd, now);
-        float falls = Mathf.Max(_precip.Rain, 0.35f * _precip.Snow);
-        Wetness = now ? Mathf.Clamp01(falls * 2f) : Mathf.Clamp01(Wetness + f.dt * (falls > 0.02f ? Mathf.Clamp01(falls * 2f) / 60f : -1f / 300f));
-        Shader.SetGlobalVector(kRain, new Vector4(_precip.Rain, _precip.Snow, Wetness, Here.temperature - 6.5f * f.cameraKm));
+        float degrees = Here.temperature - 6.5f * f.cameraKm, falls = Mathf.Max(_precip.Rain, 0.35f * _precip.Snow * Mathf.Clamp01(0.5f * degrees));     // snow wets where it melts
+        Wetness = now ? WetIn(falls) : Wet(Wetness, falls, f.dt, f.worldDt);
+        Shader.SetGlobalVector(kRain, new Vector4(_precip.Rain, _precip.Snow, Wetness, degrees));
+        // above the height where it freezes nothing is wet; where it rains it does not freeze
+        float freezes = f.camera.y + Mathf.Max(degrees / 0.0065f, _precip.Rain > 0.02f ? 150f : -1e5f);
+        Shader.SetGlobalVector(kWet, new Vector4(Wetness * s.wetness, s.wetDarkening, s.wetGloss, s.puddles));
+        Shader.SetGlobalVector(kWetAt, new Vector4(freezes, Wetness > 0f ? Open(f, s, now) : 1f, 0f, 0f));
 
         _first = false;
         _watch.Stop();
         CpuMs = Mathf.Lerp(CpuMs, (float)_watch.Elapsed.TotalMilliseconds, 0.02f);
+    }
+
+    // How wet rain of this strength makes things in the end, and a frame of getting there or drying. On the world's clock, but a clock that runs very fast or
+    // stands still must not flicker or stop it.
+    public static float WetIn(float falls) => falls > 0.02f ? Mathf.Clamp01(0.35f + 1.3f * falls) : 0f;
+    public static float Wet(float wet, float falls, float dt, float worldDt)
+    {
+        float t = Mathf.Clamp(worldDt, dt, 8f * dt), end = WetIn(falls);
+        return Mathf.MoveTowards(wet, end, t * (wet < end ? Mathf.Clamp01(0.4f + falls) / 30f : 1f / 240f));
+    }
+
+    // 0 where the camera has rock over it on all sides, 1 under the sky: shaders that do not know about caves (creatures, plants, props) take it from here.
+    float _open = 1f, _openWanted = 1f, _openIn;
+    static readonly Vector3[] s_up = { new(0f, 1f, 0f), new(0.7f, 0.7f, 0f), new(-0.7f, 0.7f, 0f), new(0f, 0.7f, 0.7f), new(0f, 0.7f, -0.7f) };
+    float Open(in SkyFrame f, SkyWeatherSettings s, bool now)
+    {
+        _openIn -= f.dt;
+        if (now || _openIn <= 0f)
+        {
+            _openIn = 0.5f;
+            int hits = 0;
+            foreach (var up in s_up) if (Physics.Raycast(f.camera, up, 300f, s.shelter, QueryTriggerInteraction.Ignore)) hits++;
+            _openWanted = Mathf.Clamp01((s_up.Length - hits) * 0.5f);
+        }
+        return _open = now ? _openWanted : Mathf.MoveTowards(_open, _openWanted, 0.7f * f.dt);
     }
 
     public void Record(RenderGraph graph, ContextContainer frameData, in SkyFrame f)

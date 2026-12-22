@@ -14,6 +14,7 @@
 
 #include "../AntiAliasing.hlsl"
 #include "../Sky/SkyShadow.hlsl"
+#include "../Sky/SkyWet.hlsl"
 
 static float g_CreatureSpecVariance = 0.0;
 static half g_CreatureClouds = 1.0h;   // what the clouds let through of the sun here; set by CreatureShade
@@ -100,6 +101,9 @@ half3 CreatureShade(CreatureSurface s, CreatureLightParams p, float3 positionWS,
     Light light = CreatureMainLight(shadowCoord, positionWS);
     g_CreatureClouds = (half)SkySunShadow(positionWS);
     light.color *= g_CreatureClouds;
+    SkyWet rain = SkyWetEven(positionWS, s.normalWS);     // even: patches of the world would slide over a moving body
+    SkyWetAlbedo(rain, 0.35, s.albedo);
+    rain.film *= saturate(1.2 - s.smoothness);            // skin that is glossy already shows it less
     AmbientOcclusionFactor ao = GetScreenSpaceAmbientOcclusion(screenUV);
 
     float3 N = s.normalWS;
@@ -152,6 +156,7 @@ half3 CreatureShade(CreatureSurface s, CreatureLightParams p, float3 positionWS,
     half3 rimLight = rimMask * (CreatureWarmSH(SampleSH(V), p) * 0.6h + light.color * (0.4h * saturate((half)ndl + 0.5h) * shadow));
 
     half3 color = s.albedo * (diffuse + ambient) + specular + envSpec + rimLight * lerp(s.albedo, half3(1.0h, 1.0h, 1.0h), 0.5h);
+    SkyWetFilm(rain, color, positionWS, N, N, L, light.color * shadow, skyOcc, g_CreatureSpecVariance);
     return color;
 }
 

@@ -194,6 +194,7 @@ Shader "MarchingCubes/Sand Terrain"
             #include "Biomes/TerrainLighting.hlsl"
             #include "Water/WaterCaustics.hlsl"
             #include "Sky/SkyShadow.hlsl"
+            #include "Sky/SkyWet.hlsl"
 
             // Per-pixel biome weights (1) or per-vertex weights interpolated
             // across the triangle (0). Per-pixel gives exact boundaries on every
@@ -405,6 +406,12 @@ Shader "MarchingCubes/Sand Terrain"
                 sandy = saturate(sandy);
                 float wetAll;   // WaterWetness here, once: the albedo darkening below and the wet specular use it
                 WaterApplyCausticsWet(i.positionWS, n, albedo, wetAll);   // underwater caustics; no-op without water
+                // rain (Sky/SkyWet.hlsl; none underground, little on snow and ice). Under and beside water the ground is wet already
+                SkyWet rain = SkyWetness(i.positionWS, n, saturate(4.0 * MC_CaveSkyV(i.vcol.g) - 3.0) * (1.0 - 0.8 * saturate(surf.cold)));
+                SkyWetPuddles(rain, i.positionWS, n);
+                rain.puddle *= 1.0 - wetAll;
+                rain.soak = max(rain.soak - wetAll, 0.0);
+                SkyWetAlbedo(rain, 0.9, albedo);
 
                 tnX = half3(tnX.xy + (half2)n.zy, abs(tnX.z) * (half)n.x);
                 tnY = half3(tnY.xy + (half2)n.xz, abs(tnY.z) * (half)n.y);
@@ -413,6 +420,7 @@ Shader "MarchingCubes/Sand Terrain"
                 // with the sharpened ones its modules sampled with
                 float3 wN = lerp(w, wS, 1.0 - (float)sandy);
                 float3 nDetail = normalize(tnX.zyx * wN.x + tnY.xzy * wN.y + tnZ.xyz * wN.z);
+                sandy *= (half)(1.0 - rain.soak);   // wet sand neither glitters nor sheens
 
                 // large-scale brightness variation to break texture tiling
                 float tv = VNoise(i.positionWS.xz / max(_TintScale, 0.5));
@@ -476,13 +484,14 @@ Shader "MarchingCubes/Sand Terrain"
 
                 // per-layer GGX specular (Task 7): ice, snow, wet ground; zero on
                 // sand. Wet = under or just above a water body.
-                half wet = (half)wetAll;
+                half wet = (half)max(wetAll, 0.7 * max(rain.film, rain.puddle));
             #if !defined(MC_STYLE_SULFUR)
                 // a no-op (a variance is never this large) that FXC cannot see through: without a use out here it
                 // moves nVariance's ddx/ddy into MC_TerrainSpecular's per-pixel branch. Sulfur keeps its program as is.
                 if (nVariance > 1e6) wet = 0.0h;
             #endif
                 color += MC_TerrainSpecular(nDetail, V, mainLight, surf, wet, nVariance) * lerp(1.0h, occ, 0.35h);
+                SkyWetFilm(rain, color, i.positionWS, nDetail, n, mainLight.direction, 0.0, occ, 0.0);   // the sun is in the line above
 
                 // sparse sparkle glints near the sun's mirror direction.
                 // TAA-stable (2026-12-18, T3): with TAA on the view cameras, a

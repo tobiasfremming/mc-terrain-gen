@@ -325,7 +325,9 @@ void CSMarch(uint3 id : SV_DispatchThreadID)
 #ifdef SKY_CLOUD_REFERENCE
     float jitter = SkyHash21(pixel + 0.5);
 #else
-    float jitter = frac(52.9829189 * frac(dot(cell + 0.5, float2(0.06711056, 0.00583715))));     // any 3 x 3 rays share the range evenly
+    // by the half resolution pixel, not by the ray: each 2 x 2 block shares the range evenly, and what is left is too fine for the eye.
+    // By the ray the four frames of a block were jittered alike, which showed as a weave 9 screen pixels wide
+    float jitter = frac(52.9829189 * frac(dot(pixel + 0.5, float2(0.06711056, 0.00583715))));
 #endif
     ClResult c = ClMarch(ClRayDir(pixel + 0.5), frac(jitter + _ClTile.z), limit);
     _ClColorOut[cell] = float4(c.radiance, c.T);

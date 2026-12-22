@@ -25,10 +25,17 @@ the instanced mesh bark or procedural tube bark. The ShrubRenderer stays the def
 
 ## Bramble (second species, 2026-12-22)
 
-`Config/Shrub/BrambleShrub.asset` + `BrambleShrubGrammar.asset`: 4-7 arching canes from a crown (launch 5-35 deg; an
-asymmetric bell of arch bias over the segment index - steep 2-3 segment rise to the peak, 4-7 segment descent - with an
-uneven share per segment x rand(0.4, 1.6), 3 deg/segment droop after the peak, sideways kinks +-14 and a pitch kink up to
-9 deg in a random plane), side shoots climbing off the arch, compound-leaf clusters on short stalks. Seeds 5, 17, 29, 44. Same leaf shader, wind and both draw paths as the hazel; the only compute change is the ground-aware tip clamp (below), off for the hazel.
+`Config/Shrub/BrambleShrub.asset` + `BrambleShrubGrammar.asset`: a dense mounded thicket (dense pass 2026-12-22, the user:
+"add more berry clusters ... way more leaves ... the branches are just hanging and it looks a bit depressed"). 6-9 canes
+from a crown in two kinds: primocanes (55 %, launch 8-38 deg, arch turn T 95-120 deg, 28-36 segments) arch back down to
+the ground; floricanes (45 %, stouter, launch 3-25 deg, T 45-80, 15-22 segments) stand tall and end in the air leaning out
+(seeds 1-8/17/29/44: 2-5 a bush, lowest tip 0.31 m). Both: an asymmetric bell of arch bias over the segment index (peak
+c 6-11, rise 3-5 segments, descent 4-8) with an uneven share per segment x rand(0.4, 1.6), 2 deg/segment droop after
+the peak, sideways kinks +-14 and a pitch kink up to 9 deg in a random plane. Laterals (9 in 20 segments from the 2nd to
+c + v + 1, never the last two) launch 35-60 deg out and 35-60 up and climb 16-26 deg/segment toward the sky for 3-5
+crooked segments; leaf clusters on most of their segments, a fruiting spur (level 2, two short segments) on 1 in 4, a
+leaf cluster at the tip; leaf clusters on short stalks straight on the cane (more on the descent). heightRange 1.4-1.9 m
+(fit lands 1.81-1.85), width 2.4-3.4 m. Seeds 5, 17, 29, 44. Same leaf shader, wind and both draw paths as the hazel; the only compute change is the ground-aware tip clamp (below), off for the hazel.
 Build knobs it turns on (all default OFF in `ShrubBuildSettings`, so the hazel builds bit-identical: harness digests over 14
 seeds):
 - **Rooting canes** (`rootCaneTips`, `tipMinRise` 0.3): a level 0 axis that has risen and comes back down is cut on its
@@ -81,23 +88,32 @@ seeds):
 - **Seating** (`ShrubGround`): GrassLab puts a bramble on the least-squares plane of the ground within
   `brambleGroundRadius` (1.3 m): origin on the plane, up = its normal; the build then looks up the real ground under it
   (ground-aware tips above), so the plane's residual (up to ~3.5 cm on the lab's hills at 1.5 m) no longer reaches the tips.
-- Budget (harness, 11 seeds): bark LOD0 4.8k-9.2k vertices (460-830 prickles = 1.8k-3.3k of them), leaves 250-570
-  (67-154 compound leaves); the hazel is 10k-24k bark vertices and ~1340 leaves.
+- Budget (harness, 11 seeds; dense pass 2026-12-22, before -> after): canes 4-7 -> 6-9, laterals 3-17 -> 34-59 (+ 21-46
+  fruiting spurs), leaf volumes 38-80 -> 152-239, leaflets 250-570 -> 1829-1900 (`maxLeaves` 1900 binds on 9 of 11; 478-622
+  compound leaves, 3.0-3.9 leaflets each; blades 4.5-8 cm), bark LOD0 4.4k-8.4k -> 11.2k-19.2k vertices (prickles 410-750 ->
+  670-1150 at `thornsPerMetre` 28), parts 15-90 on 3-14 clusters -> 160-380 on 30-66 clusters. The hazel is 10k-24k bark
+  vertices and ~1340 leaves: the bramble is ~1.4x its leaves, ~0.8x its bark on average (max 19.2k vs 24k), parts
+  +0.06-0.14 x the near leaf vertices. Harness after the dense pass (seed 5, ground figures above are the pre-pass habit):
+  TIPREST gap 3.04-3.12 cm, grid error 1.30 cm; TIPGROUND clamped lowest centreline 0.06 cm (surface 0.29 cm, 0 under,
+  max bend 0.93 rad), tips >= 1.37 cm; SEGPOP 0.223 rad/step at 60 Hz (x3.4, x3.7 finer); LABPOP 0.229 rad at 60 Hz
+  shrinking only x2.0 / x2.4 at 4x finer steps (was x3.2 / x3.8: a step-size-dependent clamp turn somewhere; look item);
+  TUBEBOX 0 outside (max bend 0.98); PARTTEST 284 parts >= 0.80 mm inside the bark; wind composed <= 1.10 rad, bad False.
 - **Berries and flowers** (bramble plan 2026-12-22 Task 3; the user: "give them a nice texture and normal map and such so
   that it looks like the actual berries"). Build (`ShrubBuild.PlaceParts`, after the tubes; all knobs off by default:
-  `berryClusterChance` 0): a cluster at a side-shoot end (level 1 axis tip) with `berryClusterChance` 0.9 (the shoot's
-  own RNG), `berriesPerCluster` (4, 9): a terminal item on the tip, the rest on stalks (`berryStalkLength` 8-20 mm) along
+  `berryClusterChance` 0): a cluster at a side-shoot end (level 1 axis tip; with `berryMaxLevel` 2 also a level 2 spur
+  tip: the bramble's side clusters along its laterals) with `berryClusterChance` 0.6 (the shoot's own RNG),
+  `berriesPerCluster` (3, 8): a terminal item on the tip, the rest on stalks (`berryStalkLength` 8-20 mm) along
   the last `clusterLength` 0.1 m, golden-angle around the shoot, 35-65 deg off it; berries hang lower the riper they are.
   Ripeness per berry from a hash (`ripenessMix` green / red / black 0.2 / 0.35 / 0.45); `flowerClusterChance` 0.25 of the
   clusters flower (`flowerShare` 0.65 open flowers, the rest small green berries); `berryRadius` 5.5-8 mm across (a berry
-  is 1.2 x longer along its stalk axis), `flowerRadius` 11-15 mm; caps `maxBerries` 240 / `maxFlowers` 40; nothing within
+  is 1.2 x longer along its stalk axis), `flowerRadius` 11-15 mm; caps `maxBerries` 360 / `maxFlowers` 80; nothing within
   `partGroundClearance` 4 cm of the (looked-up) ground. Record `ShrubPart` 32 B (ShrubData.cs = ShrubCommon.hlsl): the
   ShrubLeaf words the cull reads (volume + rank, segment + t, f16 reach | f16 stalk length) + the stalk base's rest offset
   from the segment line onto the shoot's BARK centreline (f16 x3; ShrubTubeCpu.RingAt at build), the stalk direction
   (oct), kind / ripeness / radius, roll / hash. The base moves by the segment's frame at t like the bark ring there, so it
   stays inside the drawn shoot (PARTTEST seed 5, 30 m/s gusts: >= 1.37 mm inside the bark); the body rides the stalk.
-  CPU mirror `ShrubWindModel.PartBase / PartCalyx / BerryCentre`. Harness 11 seeds: 15-76 berries + 0-22 flowers on 3-14
-  shoots per bramble.
+  CPU mirror `ShrubWindModel.PartBase / PartCalyx / BerryCentre`. Harness 11 seeds: 131-323 berries + 23-80 flowers on
+  30-66 shoots / spurs per bramble (before the dense pass 15-76 + 0-22 on 3-14).
   Drawing (`Shrub.shader` keyword `_SHRUB_PART`, see its header): berry = a card through its centre turned to the eye,
   ray-cast per pixel against the ellipsoid, own SV_Depth in all four camera passes, outline cut in over the drupelet seams
   (mask B), normal from the object-space map (`normalize(tex * 2 - 1)` in the berry frame, never UnpackNormal),

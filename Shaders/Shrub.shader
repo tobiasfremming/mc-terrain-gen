@@ -1008,6 +1008,7 @@ Shader "MarchingCubes/Shrub"
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "Sky/SkyShadow.hlsl"
+            #include "Sky/SkyWet.hlsl"
 
             TEXTURE2D(_BarkAlbedo); SAMPLER(sampler_BarkAlbedo);
             TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
@@ -1139,6 +1140,7 @@ Shader "MarchingCubes/Shrub"
                     half3 trans = albedo * (half)((1.0 - 0.85 * b2) * 0.45 * pow(saturate(dot(V, -Ld)), 3.0)) * L.shadowAttenuation;
                     rgb = albedo * (sun * lerp(0.7h, 1.0h, occ) + SampleSH((half3)n) * occ) + L.color * trans + (half3)(L.color * spec);
                 }
+                SkyWetFilm(SkyWetEven(sf.posWS, n), rgb, sf.posWS, n, n, Ld, L.color * L.shadowAttenuation, 0.7, specVar);
                 if (_ShrubDebug > 0.5) rgb = ShrubDebugColour(5.0, 0.0) * (0.35h + 0.65h * (half)saturate(dot(n, Ld) * 0.5 + 0.5));
                 rgb = MixFog(rgb, i.uvFog.z);
                 return half4(rgb, 1.0h);
@@ -1176,6 +1178,8 @@ Shader "MarchingCubes/Shrub"
                 half young = (half)saturate((i.uv.w - 1.0) * 0.6);
                 half3 tint = lerp(_BarkTint.rgb, _YoungBarkTint.rgb, young);
                 half3 albedo = lerp(alb, lum.xxx * 1.15h, _BarkDesaturate) * tint;
+                SkyWet rain = SkyWetness(posWS, nG);
+                SkyWetAlbedo(rain, 0.9, albedo);
                 half occ = mask.g * (half)i.volNAo.w;
                 float rough = max(0.6, (float)mask.r);
                 half ndl = (half)dot(n, Ld);
@@ -1183,6 +1187,7 @@ Shader "MarchingCubes/Shrub"
                 half3 sun = L.color * (L.shadowAttenuation * diffuse);
                 float spec = ShrubSpec(n, Ld, V, rough, 0.035, specVar) * _BarkSpecular * L.shadowAttenuation * occ;
                 rgb = albedo * (sun * lerp(0.7h, 1.0h, occ) + SampleSH((half3)n) * occ) + (half3)(L.color * spec);
+                SkyWetFilm(rain, rgb, posWS, n, nG, Ld, L.color * (L.shadowAttenuation * occ), occ, specVar);
             #else
                 // --- leaf
                 float2 p = i.uv.xy;
@@ -1219,6 +1224,9 @@ Shader "MarchingCubes/Shrub"
                 // far: the vein / tint contrast flattens to the mean
                 albedo = lerp(albedo, (top ? _LeafTop.rgb : _LeafUnder.rgb) * 1.05h, (half)(far * 0.5));
 
+                SkyWet rain = SkyWetEven(posWS, nGeoV);
+                SkyWetAlbedo(rain, 0.25, albedo);
+                rain.film *= 1.0 - 0.6 * far;
                 half occ = (half)i.volNAo.w;
                 half ndl = (half)dot(n, Ld);
                 half diffuse = max(saturate((ndl + _Wrap) / (1.0h + _Wrap)), _AmbientFloor);
@@ -1234,6 +1242,7 @@ Shader "MarchingCubes/Shrub"
                 float rough = lerp(1.0 - smooth, 0.65, far);
                 float spec = top ? ShrubSpec(n, Ld, V, rough, 0.04, specVar) * _LeafSpecular * L.shadowAttenuation * occ : 0.0;
                 rgb = albedo * (sun * lerp(0.6h, 1.0h, occ) + SampleSH((half3)n) * occ) + L.color * trans + (half3)(L.color * spec);
+                SkyWetFilm(rain, rgb, posWS, n, nGeoV, Ld, L.color * (L.shadowAttenuation * occ), 0.8 * occ, specVar);
             #endif
                 if (_ShrubDebug > 0.5) rgb = ShrubDebugColour(i.dbg.y, i.dbg.x) * (0.35h + 0.65h * (half)saturate(dot(normalize(i.normalWS), Ld) * 0.5 + 0.5));
                 rgb = MixFog(rgb, i.posFog.w);

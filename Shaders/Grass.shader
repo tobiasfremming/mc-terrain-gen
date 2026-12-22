@@ -1977,6 +1977,7 @@ Shader "MarchingCubes/Grass"
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "Sky/SkyShadow.hlsl"
+            #include "Sky/SkyWet.hlsl"
 
             TEXTURE2D(_GrassVeinTex);  SAMPLER(sampler_GrassVeinTex);
             TEXTURE2D(_GrassGlossTex); SAMPLER(sampler_GrassGlossTex);
@@ -2103,6 +2104,9 @@ Shader "MarchingCubes/Grass"
                     L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);   // = GetMainLight(shadowCoord)
             #endif
                 L.color *= SkySunShadow(posWS);
+                SkyWet rain = SkyWetEven(posWS, (float3)i.up);
+                SkyWetAlbedo(rain, 0.3, albedo);
+                rain.film *= 1.0 - 0.5 * i.faceNFar.w;
                 // Beyond shadowDistance no blade casts (Task 7), so the far field would read brighter than the near one,
                 // which the blades shadow themselves: a cheap fake, the sun dimmed toward the root by up to
                 // _GrassShadow.z x (1 - t), faded in over the casters' own cutoff band. Multiplies the terrain's real
@@ -2166,6 +2170,7 @@ Shader "MarchingCubes/Grass"
                 half3 ambient = SampleSH(n) * occ;
 
                 half3 rgb = albedo * (sun * lerp(0.75h, 1.0h, occ) + ambient) + specRGB;
+                SkyWetFilm(rain, rgb, posWS, nSpec, (float3)i.up, (float3)Ld, L.color * (0.5 * L.shadowAttenuation), 0.6 * occ, specVar);
                 rgb = MixFog(rgb, i.misc.y);
                 return half4(rgb, 1.0h);
             }

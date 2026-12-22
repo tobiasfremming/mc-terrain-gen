@@ -242,8 +242,10 @@ namespace TerrainGen.Tests
             return d;
         }
 
-        // Every cane comes back down and ends tipClearance above the (flat, no lookup) ground, cut on its own path: the
-        // tip segment still descends, nothing grows on past it (ground-aware tips, bramble plan 2026-12-22 Task 2).
+        // Every arching cane (primocane) comes back down and ends tipClearance above the (flat, no lookup) ground, cut on
+        // its own path: the tip segment still descends, nothing grows on past it (ground-aware tips, bramble plan
+        // 2026-12-22 Task 2). The upright floricanes (dense-thicket pass 2026-12-22) end in the air, well above it
+        // (harness seeds 1-8, 17, 29, 44: 2-5 a bush, lowest tip 0.31 m).
         [Test]
         public void Bramble_EveryCaneEndsJustAboveTheGround()
         {
@@ -251,7 +253,17 @@ namespace TerrainGen.Tests
             ShrubData d = BuildBramble(5u);
             try
             {
-                Assert.That(d.GroundedTips.Length, Is.EqualTo(d.CaneCount), "tips at the ground / canes");
+                Assert.That(d.GroundedTips.Length, Is.InRange(1, d.CaneCount), "tips at the ground / canes");
+                var grounded = new HashSet<int>(d.GroundedTips);
+                for (int i = 0; i < d.Segments.Length; i++)
+                {
+                    ShrubSegment x = d.Segments[i];
+                    if (x.level != 0 || grounded.Contains(i)) continue;
+                    bool tip = true;
+                    for (int c = 0; c < d.Segments.Length && tip; c++)
+                        if (d.Segments[c].parent == i && d.Segments[c].level == 0) tip = false;
+                    if (tip) Assert.That(x.End.y, Is.GreaterThan(0.25f), "a cane that does not reach the ground ends in the air, segment " + i);
+                }
                 foreach (int gi in d.GroundedTips)
                 {
                     ShrubSegment sg = d.Segments[gi];
@@ -285,7 +297,7 @@ namespace TerrainGen.Tests
             ShrubData d = BuildBramble(5u, ShrubGround.ObjectGround(CurvedGround, pos, rot, 1f));
             try
             {
-                Assert.That(d.GroundedTips.Length, Is.EqualTo(d.CaneCount), "every cane reaches the ground");
+                Assert.That(d.GroundedTips.Length, Is.GreaterThan(0), "the arching canes reach the ground");
                 float c = sp.build.tipClearance;
                 foreach (int gi in d.GroundedTips)
                 {
@@ -554,7 +566,7 @@ namespace TerrainGen.Tests
         }
 
         // Ripeness comes from a per-berry hash: two builds agree record for record; a fruiting bramble is mostly red and
-        // black; every part sits on a side shoot (level 1).
+        // black; every part sits on a side shoot (level 1) or a fruiting spur off one (level 2, berryMaxLevel 2).
         [Test]
         public void Bramble_RipenessMixIsDeterministic()
         {
@@ -566,7 +578,7 @@ namespace TerrainGen.Tests
                 int green = 0, ripeish = 0;
                 foreach (var p in a.Parts)
                 {
-                    Assert.That(a.Segments[p.Segment].level, Is.EqualTo(1), "parts sit on side shoots");
+                    Assert.That(a.Segments[p.Segment].level, Is.InRange(1, 2), "parts sit on side shoots or their spurs");
                     if (p.Kind != ShrubPart.KindBerry) continue;
                     if (p.Ripeness < 0.3f) green++; else ripeish++;
                 }

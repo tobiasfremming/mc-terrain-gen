@@ -151,7 +151,7 @@ public static class Program {
       var sg = d.Segments[p.Segment];
       if (p.Kind == ShrubPart.KindFlower) fl++; else if (p.Ripeness < 0.3f) g++; else if (p.Ripeness < 0.75f) r++; else b++;
       clusters.Add(sg.axisStart);
-      if (sg.level != 1) { bad++; if (first == "") first = "not on a side shoot: seg " + p.Segment + " level " + sg.level; }
+      if (sg.level < 1 || sg.level > Math.Max(1, Math.Min(2, s.berryMaxLevel))) { bad++; if (first == "") first = "not on a side shoot / spur: seg " + p.Segment + " level " + sg.level; }
       if (p.Segment < 0 || p.Segment >= d.Segments.Length || p.Volume >= d.Volumes.Length) { bad++; if (first == "") first = "id out of range"; }
       if (Math.Abs(p.Stalk.magnitude - p.StalkLength) > 1e-4f) { bad++; if (first == "") first = "stalk length " + p.Stalk.magnitude + " vs " + p.StalkLength; }
       Vector3 c = p.Kind == ShrubPart.KindBerry ? ShrubWindModel.BerryCentre(d, null, p) : ShrubWindModel.PartCalyx(d, null, p);

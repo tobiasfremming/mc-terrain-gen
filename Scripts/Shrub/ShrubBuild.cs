@@ -437,7 +437,8 @@ public static class ShrubBuild
     }
 
     // ---- berries and flowers (bramble plan 2026-12-22 Task 3) ----------------------------------------------------
-    // A cluster per side-shoot end (a level 1 axis tip that is not a volume twig) with probability berryClusterChance
+    // A cluster per side-shoot end (a level 1 axis tip that is not a volume twig; with berryMaxLevel 2 also level 2 spur
+    // tips) with probability berryClusterChance
     // (the shoot's own RNG, keyed by seed + its sorted segment index, so nothing else's random stream moves): one
     // terminal item on the tip, the rest on their stalks along the last clusterLength of the shoot, alternating round
     // it by the golden angle, 35..65 degrees off the shoot. A fruiting cluster's berries take their ripeness from a
@@ -460,7 +461,7 @@ public static class ShrubBuild
         var chain = new List<int>();
         for (int i = 0; i < S.Length; i++)
         {
-            if (S[i].level != 1 || S[i].volumeTwig || cont[i] >= 0) continue;   // a side-shoot tip
+            if (S[i].level < 1 || S[i].level > Mathf.Clamp(s.berryMaxLevel, 1, 2) || S[i].volumeTwig || cont[i] >= 0) continue;   // a side-shoot (or spur, berryMaxLevel 2) tip
             var rng = new LRandom(Hash(seed, 0xBE77u + (uint)i), 0xBE77u + (uint)i);
             if (rng.NextFloat() >= s.berryClusterChance) continue;
             Vector3 tip = segs[i].End;

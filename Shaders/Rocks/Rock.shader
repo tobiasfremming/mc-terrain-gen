@@ -237,6 +237,7 @@ Shader "MarchingCubes/Rock"
             #include "../Biomes/BiomeEvaluate.hlsl"
             #include "../Water/WaterCaustics.hlsl"   // underwater caustics (water Task 12d); no-op without water
             #include "../Sky/SkyShadow.hlsl"
+            #include "../Sky/SkyWet.hlsl"
             #include "../AntiAliasing.hlsl"
             #include "../CaveRockTexture.hlsl"
 
@@ -506,6 +507,9 @@ Shader "MarchingCubes/Rock"
 
                 // --- underwater caustics on the rock, as on the terrain (exactly no-op without water) ---
                 WaterApplyCaustics(i.positionWS, n, col);
+                float3 nRain = normalize(i.normalWS);
+                SkyWet rain = SkyWetness(i.positionWS, nRain, saturate(4.0 * _CaveV - 3.0) * (1.0 - _Wetness));
+                SkyWetAlbedo(rain, 0.7, col);
 
                 // --- lighting: the terrain's model (main light + shadows + SH with the warm shadow pull) ---
                 float4 shadowCoord = TransformWorldToShadowCoord(i.positionWS);
@@ -544,6 +548,7 @@ Shader "MarchingCubes/Rock"
                                + MC_CaveLampsSpec(i.positionWS, n, Vw, i.positionCS, 48.0h);
                     color += spec * (0.6h * _Wetness);
                 }
+                SkyWetFilm(rain, color, i.positionWS, n, nRain, mainLight.direction, mainLight.color * mainLight.shadowAttenuation, occ, 0.02);
                 color = MC_CaveFog(color, i.fogFactor, _CaveV);
                 return half4(color, 1);
             }

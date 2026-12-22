@@ -53,6 +53,16 @@ public class SkyWeatherSettings
     [Tooltip("What keeps the rain off: roofs, rock over a cave.")]
     public LayerMask shelter = ~0;
 
+    [Header("Wet ground and things")]
+    [Tooltip("How wet rain makes everything, 0 off.")]
+    [Range(0f, 1f)] public float wetness = 1f;
+    [Tooltip("How much darker wet soil, bark and stone get.")]
+    [Range(0f, 1.5f)] public float wetDarkening = 1f;
+    [Tooltip("How strongly the film of water mirrors the sky.")]
+    [Range(0f, 2f)] public float wetGloss = 1f;
+    [Tooltip("Shallow puddles on flat ground after a while of rain, 0 none.")]
+    [Range(0f, 1f)] public float puddles = 0.5f;
+
     [Header("Lightning")]
     public bool lightning = true;
     [Range(0f, 3f)] public float lightningIntensity = 1f;

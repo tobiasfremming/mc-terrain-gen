@@ -63,6 +63,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
     {
         _wind = GetComponent<WindSystem>();
         _wind.placer = Move;
+        GrassLabController.PanelAt += OnPanel;
         if (grassLab == null) grassLab = FindFirstObjectByType<GrassLab>();
         if (_wind.settings == null || !Settle())
         {
@@ -280,6 +281,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
     void OnDestroy()
     {
         WindShapes.Remove(this);
+        GrassLabController.PanelAt -= OnPanel;
         if (_nearMap != null) { _nearMap.Release(); Destroy(_nearMap); }
         foreach (var r in _rocks) Destroy(r.mesh);
         if (_rockStyle != null) Destroy(_rockStyle);
@@ -425,6 +427,9 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
         if (n == v) return false;
         v = n; return true;
     }
+
+    public bool MapShown { get => _showMap; set => _showMap = value; }
+    bool OnPanel(Vector2 p) => _showMap && p.x > Screen.width - 430f;     // the map and its sliders; the box above has nothing to press
 
     void OnGUI()
     {

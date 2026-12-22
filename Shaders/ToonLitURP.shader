@@ -27,6 +27,7 @@ Shader "Custom/ToonLitURP"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
         #include "Sky/SkyShadow.hlsl"
+        #include "Sky/SkyWet.hlsl"
 
         // Per-material data (SRP Batcher friendly)
         CBUFFER_START(UnityPerMaterial)
@@ -128,6 +129,8 @@ Shader "Custom/ToonLitURP"
 
                 float4 baseSample = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv) * _BaseColor;
                 float3 albedo = baseSample.rgb;
+                SkyWet rain = SkyWetness(i.posWS, N);
+                SkyWetAlbedo(rain, 0.6, albedo);
 
                 // Main light (directional)
                 float4 shadowCoord = TransformWorldToShadowCoord(i.posWS);
@@ -165,6 +168,7 @@ Shader "Custom/ToonLitURP"
                 float spec = ToonSpecular(N, L, V, _SpecSize, _SpecIntensity);
 
                 float3 color = albedo * lit + spec * clouds * mainLight.color.rgb;
+                SkyWetFilm(rain, color, i.posWS, N, N, L, 0.0, 1.0, 0.0);
                 return float4(color, 1.0);
             }
             ENDHLSL
