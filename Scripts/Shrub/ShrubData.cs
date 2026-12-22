@@ -47,6 +47,10 @@ public sealed class ShrubData
     public int GrammarSegmentCount; // segments from the L-system (the rest are volume twigs)
     public bool Truncated;          // the rewriter hit MaxModules (should never be true)
     public uint Seed;
+    // ShrubBuildSettings.rootCaneTips: the segments (sorted indices) whose end is a cane tip cut tipBuryDepth below the
+    // ground. Empty for species without rooting canes. CPU only (tests, harness), not uploaded.
+    public int[] GroundedTips = System.Array.Empty<int>();
+    public int CaneCount;           // level 0 axes (stems / canes)
 }
 
 public sealed class ShrubBarkGeometry

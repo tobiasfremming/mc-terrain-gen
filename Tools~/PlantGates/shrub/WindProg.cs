@@ -3,9 +3,11 @@ public static class WindProg {
   static int Main(string[] args) {
     string text = System.IO.File.ReadAllText(args[0]);
     if (!LSystemParser.TryParse(text, out var g, out var errs)) { foreach (var e in errs) Console.WriteLine("ERR " + e); return 1; }
-    var s = new ShrubBuildSettings();
-    foreach (uint seed in new uint[]{11,23,37,41,59,73,1,4}) {
-      var rw = new LSystemRewriter(); var word = rw.Rewrite(g, g.DefaultIterations, seed, 0u);
+    var s = Species.Build();
+    uint[] vs = Species.VariantSeeds();
+    var seeds = new List<uint>(vs); foreach (uint x in new uint[] { 1, 4 }) if (!seeds.Contains(x)) seeds.Add(x);
+    foreach (uint seed in seeds) {
+      var rw = new LSystemRewriter(); var word = rw.Rewrite(g, Species.Iterations(g), seed, 0u);
       var skel = TurtleInterpreter.Build(word, ShrubBuild.Turtle);
       var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false);
       int t0 = d.BarkGeometry.Indices.Length/3, t1 = d.BarkLodGeometry[0].Indices.Length/3, t2 = d.BarkLodGeometry[1].Indices.Length/3;
@@ -15,7 +17,7 @@ public static class WindProg {
       bool sub = d.BarkLodGeometry.All(G => G.Uv1.All(u => ids0.Contains((int)Math.Round(u.x))));
       bool stems = d.BarkLodGeometry.All(G => { var ids = new HashSet<int>(G.Uv1.Select(u => (int)Math.Round(u.x))); return d.Segments.Select((x,i)=> (x,i)).Where(p=>p.x.level==0).All(p=>ids.Contains(p.i)); });
       Console.WriteLine($"seed {seed}: tris {t0} / {t1} ({t1*1f/t0:F2}) / {t2} ({t2*1f/t0:F2})  verts {v0}/{v1}/{v2} ids {idsOk} subset {sub} stems {stems}  segs {d.Segments.Length} leaves {d.Leaves.Length}");
-      if (seed == 23 || seed == 37 || seed == 11) Wind(d); if (seed == 11) LeafRun(d);
+      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); TipLift(d); }
     }
     return 0;
   }
@@ -24,6 +26,24 @@ public static class WindProg {
     float wb=0,wc=0; foreach(var l in d.Leaves){int si=l.Segment; var sg=d.Segments[si]; var b=ShrubWindModel.LeafBase(d,st,l); var bark=ShrubWindModel.MovePoint(st.frames[si],sg,l.T,d.Volumes[l.Volume].AttachPoint+l.localPos); wb=Math.Max(wb,(b-bark).magnitude);
       float best=float.MaxValue; var prev=ShrubWindModel.LinePoint(d,st,si,0f); for(int q=1;q<=32;q++){var cur=ShrubWindModel.LinePoint(d,st,si,q/32f); var ab=cur-prev; float tt=Mathf.Clamp01(Vector3.Dot(b-prev,ab)/Math.Max(1e-12f,ab.sqrMagnitude)); best=Math.Min(best,(prev+ab*tt-b).magnitude); prev=cur;} wc=Math.Max(wc,best);}
     Console.WriteLine($"   LEAFTEST(seed11 20m/s): bark {wb*1000:F3} mm curve {wc*1000:F3} mm"); }
+  // Rooted cane tips (bramble): each grounded tip ends -tipBuryDepth below the ground; the wind may move the cane but the
+  // tip must stay in the soil (moved end y < 0) and the point where the cane enters the ground (rest y = 0) should move
+  // little. 9 m/s steady, 20 m/s gusting, 30 m/s gusting (WindProg's stress wind), 6 s each at 60 Hz; worst over time.
+  static void TipLift(ShrubData d) {
+    if (d.GroundedTips.Length == 0) { Console.WriteLine("   TIPLIFT: no rooted tips"); return; }
+    foreach (float U in new[] { 9f, 20f, 30f }) {
+      var st = ShrubWindModel.CreateState(d); float dt = 1f / 60f; ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true);
+      float worstTipY = -1e9f, worstEntry = 0f, worstEntryUp = 0f;
+      for (int k = 0; k < 360; k++) { float t = k * dt;
+        ShrubWindModel.Step(d, st, p => U < 10f ? new Vector4(U, 0, 0, 0.3f) : new Vector4(U * (0.7f + 0.3f * Mathf.Sin(t * 3f + p.x)), 0, 0.3f * U * Mathf.Cos(t * 2.3f), 1f), dt, t, false);
+        foreach (int gi in d.GroundedTips) { var sg = d.Segments[gi]; var f = st.frames[gi];
+          Vector3 end = ShrubWindModel.MovePoint(f, sg, 1f, sg.End); worstTipY = Math.Max(worstTipY, end.y);
+          ShrubGround.EntryPoint(d, gi, out int es, out float tc); var esg = d.Segments[es];
+          Vector3 rest = esg.PointAt(tc), moved = ShrubWindModel.MovePoint(st.frames[es], esg, tc, rest);
+          worstEntry = Math.Max(worstEntry, (moved - rest).magnitude); worstEntryUp = Math.Max(worstEntryUp, moved.y - rest.y); } }
+      Console.WriteLine($"   TIPLIFT {U,2:F0} m/s: rooted {d.GroundedTips.Length} highest tip end y {worstTipY * 100f:F1} cm (must be < 0) | ground entry moved {worstEntry * 100f:F1} cm (up {worstEntryUp * 100f:F1} cm)");
+    }
+  }
   static Vector3 Rotv(Vector4 q) { float a = ShrubWindModel.QAngle(q); return new Vector3(a,0,0); }
   static void Wind(ShrubData d) {
     // stability 30 m/s gust 1 at several dt, plus a synthetic tiny segment

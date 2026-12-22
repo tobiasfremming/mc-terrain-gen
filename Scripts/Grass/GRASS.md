@@ -49,17 +49,26 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
    - **F2 freeze cull** (`PlantCullFreeze`): the grass and shrub culls keep the camera's eye, planes and Hi-Z pyramid of that
      moment (yellow frustum lines); fly away to see what was culled. `GrassHiZFeature.IsFresh` accepts the frozen pyramid only
      while frozen; release restores the live view and the freshness rule.
-   **Why grass behind a hill can still draw** (user report 2026-12-22, by design, not a bug): the test is conservative.
-   (1) `occlusionDepthMargin` is 1 m: a blade must sit more than ~1 m + its box depth (~1.2 h) behind the depth the hill wrote,
-   and the GrassLab hills are gentle (+-2.5 m over 45 m) seen from eye height, so most grass "behind" a crest is only a few
-   metres behind it in depth, or pokes over it on screen. (2) A 16 m lab tile is rarely wholly hidden: one corner over the
-   crest keeps the whole slot (then the blade test, if on, works per blade). (3) Near a crest a lookup's 2x2 texels (farthest depth
-   wins) often include sky, which reads as the far plane: not occluded. (4) The Scene view builds no Hi-Z pyramid of its own: the grass is culled once a frame for the Game
-   camera and every camera draws that list, so a Scene view camera standing behind a hill sees grass the Game camera kept
-   (shrubs cull per camera and get no Hi-Z test in the Scene view at all); judge occlusion in the Game view or with F2.
-   (5) Shadow casters within 25 m are kept on purpose (they still draw in the shadow pass). To check: F1, the
-   `occlusion` line must read `on` (not `on, no Hi-Z yet`); stand behind a hill, F2, fly up and look; try
-   `occlusionDepthMargin` 0.25 with F2; the O wall is the clear case (everything behind it goes, "Hi-Z occluded" > 0).
+   **Grass behind a hill still draws** (user report 2026-12-22). Grass Hi-Z has **never been confirmed working in the
+   Editor**, so first prove it on the clear case, then read the rest. Check, in the Game view (Scene view closed):
+   1. F1: the `occlusion` line must read `on` (not `on, no Hi-Z yet (GrassHiZFeature on the renderer?)`: then nothing is culled).
+   2. **O wall first**: drop the wall (O), stand behind it, F2 (freeze), fly up (F, E) and look back. Grass behind the wall
+      must be gone, `Hi-Z occluded` (tiles line) and `culled by occlusion` > 0.
+   3. If the grass behind the wall is still there and both counters stay 0: tick **`flipY`** on GrassHiZFeature
+      (`Assets/Settings/PC_Renderer.asset`; off today, and its reasoning for D3D11 + URP Render Graph is unverified - a pyramid
+      read mirrored top-to-bottom culls almost nothing) and repeat step 2. Record which setting works.
+   Only once the O wall check passes is the rest **expected** (the test is conservative so it never culls visible grass):
+   (1) `occlusionDepthMargin` is 1 m: a blade must sit more than ~1 m + its box depth (~1.2 h) behind the depth the hill
+   wrote, and the GrassLab hills are gentle (`hillHeight` 2.5 x (perlin + 0.35 perlin) = up to about +-3.4 m over a 45 m
+   `hillScale`) seen from eye height, so most grass "behind" a crest is only a few metres behind it in depth, or pokes over it
+   on screen. (WindLab uses its own `groundOverride`, so these lab-hill numbers do not apply there.) (2) A 16 m lab tile is
+   rarely wholly hidden: one corner over the crest keeps the whole slot (then the blade test, if on, works per blade).
+   (3) Near a crest a lookup's 2x2 texels (farthest depth wins) often include sky, which reads as the far plane: not
+   occluded. (4) The Scene view builds no Hi-Z pyramid of its own: the grass is culled once a frame for the Game camera and
+   every camera draws that list, so a Scene view camera behind a hill sees what the Game camera kept (shrubs cull per camera
+   and get no Hi-Z test in the Scene view at all); judge occlusion in the Game view or with F2. (5) Shadow casters within
+   25 m are kept on purpose (they still draw in the shadow pass). Then: stand behind a hill, F2, fly up; try
+   `occlusionDepthMargin` 0.25 with F2.
    **Shadow casters** (look pass 1 Task 7) go in a third list/bin first (grass; meadow layers use bin 3 / region 3, section 13), before the camera tests: blades within
    `shadowDistance` (25 m; each blade's cutoff dithered over `shadowFadeBand`) whose bound, swept along the sun's forward
    by pad / sin(elevation), still touches the camera frustum. No camera frustum, no Hi-Z: off-screen and hidden blades still
@@ -214,7 +223,7 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 
 12. **Meadow weeds** (`GrassSettings.weedLayer` -> `Config/GrassWeedSettings.asset`, `Materials/GrassFlower.mat`, meadow pass Task 4):
     low broadleaf weeds in loose patches, likeliest where the grass is thin. Lab only (**P** toggles).
-    - **Drawn by the flower variant:** head types 8-11 (`FlowerHead.Plantain`, `DandelionRosette`, `Fern`, `Sorrel`) of the same
+    - **Drawn by the flower variant:** head types 8-12 (`FlowerHead.Plantain`, `DandelionRosette`, `Fern`, `Sorrel`, `WhiteClover`) of the same
       65-segment strip (stem rows + 12 lobes of 5 rows, zero-width ends). `GrassWeedPoint` places the lobes in world space around the
       plant instead of on a head: rosette leaves in the ground frame at the root (the ground normal recovered from the record's up and
       `_GrassWeed.x` = upBlend, `GrassWeedGroundNormal`; sideDir projected into it; `GrassWeedLeaf`: an
@@ -231,18 +240,39 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
       the join (both rows the same point with a 0.1 midrib wing, the join quad zero-area), an arrow-head end lobe; no stalk: its stem rows sit on the root), small fern (0.2; an arching 34 cm frond of 6
       pinna pairs above a bare stipe - one 5-row lobe is a whole pair across the rachis - and 85 % a second frond of 5 pairs on its own
       rachis lobe), sorrel (0.18; 3 arrow leaves rising steeply, a 52 cm stalk reddening into a panicle of 8 rust seed branches, 35 % darker
-      ripe). Colours: `strawColor` the stalk, `headColor` -> `flowerPetalColor2` the leaves (per patch), `flowerCentreColor` the spike /
+      ripe), white clover (0.25, appended by the bramble + clover plan Task 2; see below). Colours: `strawColor` the stalk, `headColor` -> `flowerPetalColor2` the leaves (per patch), `flowerCentreColor` the spike /
       seeds, `flowerAccentColor` ripe. Per kind `weedLeafLength`, `weedLeafSag`, `weedRibs` (veins drawn per pixel from u across the
       strip, so they converge at the leaf's ends; anti-aliased, gone with the far flatten), `weedSpikeRadius`, `weedSecondChance`
       (`_GrassWeedKind`); a weed's `_GrassFlowerKind.y` is its leaf length.
-    - **Patches:** cell 2.8 m, chance 0.75 x bald boost 0.8 x a coverage preference around 0.2 (width 0.3: bald to thin cover), radius
+    - **White clover** (`FlowerHead.WhiteClover` 12, bramble + clover plan Task 2; its own `GrassWeedPoint` branch, not the flower
+      layer's `Ball` clover): each plant 3 trefoils (`flowerPetals`), a leaf = 3 lobes = its three leaflets 120 deg apart on one
+      petiole (each leaflet lobe's rows 0-1 are a thin petiole wedge from the root, rows 1-4 the obovate leaflet: narrow base,
+      widest at 0.8, a blunt tip), the petiole rising at `flowerCupDeg` 38 (+-25 % per leaf) to ~3 cm, the leaflets nearly level and
+      sagging by `weedLeafSag`, `weedLeafLength` 6.5 cm = petiole + leaflet, `flowerCentreSize` 0.32 = the leaflet's share (2.1 cm),
+      `flowerPetalWidth` 0.42 its half width. Pale chevron: row 2 of each leaflet 40 % toward `flowerCentreColor` (a per-vertex band,
+      not a sharp V). `flowerAccentChance` 0.45 of the plants flower (the same hash as the alt LOD map): a round white head on the
+      record's stalk (0.128 m, a little over the leaves) - lobe 9 a disc facing the camera (the light in the ShadowCaster), 10 and 11 two
+      upright discs crossed about the stalk's top tangent, radius `weedSpikeRadius` 9.5 mm, its centre 0.75 radii past the stalk's top,
+      radial normals with `flowerBallBulge` 0.8, the lower florets of some heads toward `flowerAccentColor` (old, brown). Leaf-only
+      plants have no stalk (its rows on the root) and a fourth trefoil in lobes 9-11. Wind: the stalk as every weed; a petiole's top
+      moves by the stalk's lean x 0.5 x its length, the leaflet tips 20 % more (x r^2, as the rosettes). LOD (`FlowerLodLobes`): flowering
+      plants keep the head's camera disc + one leaflet of each trefoil (leaflet i % 3, widened 1.65), leafy ones one leaflet of each
+      of their 4 trefoils; low == far (the weed layer's rooms are equal), so far is a subset of low. In a collapsed 3-row lobe a
+      leaflet's row 0 slides from the root to the petiole's top (`g_GrassLobeKite`, morphed), so its kite is the leaflet, not a wedge
+      from the ground. Old patches unchanged: `clusterLegacyKinds` 4, `clusterLegacyChance` 0.75 (the old chance), `clusterChance`
+      raised to 0.9 (the new patches, ~1/6 of all, take the clover; their stems re-pick 25 %), and `clusterLegacyMixed` (new,
+      `_GrassCluster4.x` 2): the old patches keep their mixed-patch draw - without it a legacy chance makes every old patch unmixed,
+      which changed the weed layer's old mixed patches (`Weed_CloverKeepsOldPatches`). Limits: the petiole is a wedge (0 at the root),
+      the chevron a band; heads have no florets' detail (three cards); no stolons (each plant is a record on its own).
+    - **Patches:** cell 2.8 m, chance 0.75 (0.9 with the clover's patches; legacy 0.75) x bald boost 0.8 x a coverage preference around 0.2 (width 0.3: bald to thin cover), radius
       0.35-1 m, 3-12 plants, loose (ragged 0.4, falloff 0.5, 35 % strays out to 2.5 x the radius), 25 % re-picked kinds, 30 % mixed
       patches, `layerSeed` 8. `upBlend` 0.4 (rosettes follow the ground more than flowers).
     - **Distance / budget:** thin 14, end 22 (meadow LOD, section 13), shadows (low strip) within 12 m, pool 48 x 1024 x 32 B = 1.5 MB. Worst case (every
       cell a 12-plant patch) 1.53 plants/m^2 x 131 vertices = 22 % of the grass's vertices (`WeedAsset_LowNearOnlyAndCheap`); expected
-      ~0.3/m^2 where the grass is thin, far fewer in dense cover. The cull's per-blade Hi-Z sphere (1.25 x record height) must hold the
-      rosette's leaves: rosette kinds keep a record height above the capped leaf reach (plantain heightScale 0.9, dandelion rosette 1.05;
-      the asset test models +-15 % per plant and per leaf and the widen cap).
+      ~0.3/m^2 where the grass is thin, far fewer in dense cover. The cull's per-blade Hi-Z box (`GrassHiZCpu.BladeBox`: radius 1.12 h +
+      width + 0.06, half-height 0.56 h + width + 0.06, both + `MaxHeadReach`, which includes the weed leaves' capped reach and the
+      clover head) must hold the leaves; the asset test checks the longest leaf lying flat fits the box even without the head reach
+      at the shortest record (+-15 % per plant and per leaf, the widen cap; the clover's 0.112 m < 0.143 m is the tightest).
     - **Limits:** rosettes lie on the root triangle's interpolated ground normal (a plane), so on curved ground leaf tips can lift
       or touch a little; the dandelion rosette's empty stem rows still run (12 vertices at the root). No CPU mirror of the weed geometry (as the flower heads).
 
@@ -265,7 +295,8 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
     - **What low / far keep:** straw pendants an evenly spaced subset widened by sqrt(full / kept); 4-7-segment stems give the seed head 2
       rows (`GrassStrawHeadSegsOf`) with the middle raised to keep the 4-row profile area (`GrassStrawHeadNodeP`), morphed at the same t.
       Flower / weed lobes via `GrassSystem.FlowerLodLobes` (at most `MaxLodLobes` 4, packed in `_GrassFlowerLod(Alt)`): centre disc + evenly
-      spaced petals / florets widened (k 0.55-0.75); clustered keeps its side-head pedicels; ball its crossed discs; clock / poppy bud own
+      spaced petals / florets widened (k 0.55-0.75; a smaller room keeps an evenly spaced subset of the larger room's petals,
+      `AddEvenNested`, so far is a subset of low: bramble + clover plan Task 2 fix round 1, `Lod_FarLobesSubsetOfLow`); clustered keeps its side-head pedicels; ball its crossed discs; clock / poppy bud own
       maps; weeds the spike / panicle plus leaves or pinna pairs (rosette: both segments of a leaf); far lobes are a subset of low.
     - **Shadows:** `shadowFullStrip` layers cast the low strip; the plain straws the far 4-segment stem (2-row head, +2 vertices per caster).
     - **Budgets** (modelled, lab view vertex invocations, no pixel floor): straws -47 %, heads -60 %, wheat -52 %, awned -61 %, flowers
@@ -296,7 +327,7 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 | tall-grass stands | `Config/GrassStandSettings.asset` + `GrassStandAwnSettings.asset` (patch cell/chance/radius, `clusterStemsPerM2`, `clusterEdgeHeight`, `clusterCoveragePreferred`, loose patches `clusterRagged`/`clusterFalloff`/`clusterStrayFraction`/`clusterStrayReach`, `strawSwayCoherence`/`strawSwayWave`, `types` kinds incl. pendants); I toggles |
 | straw pendants / heads layer | per kind `pendantCount`/`Start`/`SplayDeg`/`Droop`/`Pedicel`/`Length`/`Width`/`Spread`/`Swing`/`Flutter`/`Curve`; per layer `pendantFlutterHz` and `highLodSegments` = 12 + 5 x the most pieces (`Config/GrassStrawHeadSettings.asset`); `clusterLegacyKinds` when appending kinds |
 | flower layer | `Config/GrassFlowerSettings.asset` (patch cell/chance/radius/count, `clusterCoveragePreferred`, `clusterKindMix`, `clusterMixedPatchChance`, `flowerSizeScale` 1.3, flower look header, `types` kinds); `Materials/GrassFlower.mat`; U toggles |
-| meadow weeds | `Config/GrassWeedSettings.asset` (patch cell/chance/radius/count, loose-patch knobs, `clusterCoveragePreferred` 0.2, `baldDensityBoost`, `types` kinds: `flowerHead` Plantain..Sorrel, `weedLeafLength`/`weedLeafSag`/`weedRibs`/`weedSpikeRadius`/`weedSecondChance`, `flowerPetals` = leaves, `flowerCupDeg` = leaf rise, `flowerPetalWidth`, `flowerCentreSize` = spike share / fern stipe); `Materials/GrassFlower.mat`; P toggles |
+| meadow weeds | `Config/GrassWeedSettings.asset` (patch cell/chance/radius/count, loose-patch knobs, `clusterCoveragePreferred` 0.2, `baldDensityBoost`, `types` kinds: `flowerHead` Plantain..WhiteClover, `clusterLegacyKinds` 4 / `clusterLegacyChance` 0.75 / `clusterLegacyMixed`, `weedLeafLength`/`weedLeafSag`/`weedRibs`/`weedSpikeRadius`/`weedSecondChance`, `flowerPetals` = leaves, `flowerCupDeg` = leaf rise, `flowerPetalWidth`, `flowerCentreSize` = spike share / fern stipe); `Materials/GrassFlower.mat`; P toggles |
 | wind | `Config/WindSettings.asset` (WIND.md) |
 | textures | `Tools~/GrassTextures/gen_grass_textures.py` (`python -I`, deterministic) |
 

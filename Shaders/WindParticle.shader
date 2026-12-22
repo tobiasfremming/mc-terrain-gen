@@ -1,18 +1,18 @@
-// Gust particles (grass-ghost Task 5): leaves / grass bits and faint streaks that the gusts carry, so the wind is
+// Gust particles (grass-ghost Task 5): leaves / grass bits and faint ribbons that the gusts carry, so the wind is
 // visible as it travels across the field (Ghost of Tsushima). Drawn by Scripts/Wind/WindGustParticles.cs with
 // Graphics.RenderPrimitivesIndirect from the pool Shaders/Compute/WindParticles.compute simulates; no mesh: each
-// instance is a 6-vertex quad built here.
+// leaf is a 6-vertex quad and each ribbon a strip of 23 quads built here.
 //
 //   _Kind 0  leaves (opaque cutout, AlphaTest queue): small two-sided quads, a pointed leaf or a slender grass bit,
 //            tumbling about a seeded axis (rotation from seed and time) and lying flat once they come to rest; tinted
 //            from the grass base/tip and the dry palette, lit with wrap + SH + a little translucency; cast and
 //            receive shadows; DepthOnly / DepthNormals / MotionVectors passes so SSAO and TAA see them
-//   _Kind 1  streaks (transparent queue, a runtime copy of the material): camera-facing quads stretched along the
-//            velocity (head at the particle, tail behind), alpha _StreakAlpha (0.15), premultiplied "additive-ish"
+//   _Kind 1  ribbons (transparent queue, a runtime copy of the material): camera-facing strips along the path flown
+//            (_Trail: head at the particle, tail behind), alpha _StreakAlpha, premultiplied "additive-ish"
 //            blend (One OneMinusSrcAlpha, alpha halved); URP draws no depth/motion/shadow passes for them
-// The two kinds read their own region of _Alive (leaves from the front, streaks from the back). The ShadowCaster,
+// The two kinds read their own region of _Alive (leaves from the front, ribbons from the back). The ShadowCaster,
 // DepthOnly, DepthNormals and MotionVectors passes serve the leaves only: URP runs the depth and motion prepasses for
-// opaque queues and the streak draw has shadows off, so they never see a streak (and clip exactly as Forward does).
+// opaque queues and the ribbon draw has shadows off, so they never see a ribbon (and clip exactly as Forward does).
 Shader "MarchingCubes/WindParticle"
 {
     Properties
@@ -23,9 +23,9 @@ Shader "MarchingCubes/WindParticle"
         _Brown ("Dead leaf", Color) = (0.36, 0.24, 0.12, 1)
         _Wrap ("Wrap lighting", Range(0, 1)) = 0.5
         _Translucency ("Translucency", Range(0, 2)) = 0.5
-        _StreakAlpha ("Streak alpha", Range(0, 1)) = 0.15
-        _StreakTint ("Streak tint", Color) = (0.85, 0.88, 0.80, 1)
-        [HideInInspector] _Kind ("Kind (0 leaves, 1 streaks)", Float) = 0
+        _StreakAlpha ("Ribbon alpha", Range(0, 1)) = 0.3
+        _StreakTint ("Ribbon tint", Color) = (0.85, 0.88, 0.80, 1)
+        [HideInInspector] _Kind ("Kind (0 leaves, 1 ribbons)", Float) = 0
         [HideInInspector] _SrcBlend ("", Float) = 1
         [HideInInspector] _DstBlend ("", Float) = 0
         [HideInInspector] _ZWrite ("", Float) = 1
@@ -58,15 +58,23 @@ Shader "MarchingCubes/WindParticle"
 
         StructuredBuffer<WindParticle> _Particles;
         StructuredBuffer<uint> _Alive;
+        StructuredBuffer<float4> _Trail;   // ribbons: position, speed
+        float4 _TrailNow;                  // x the ring's newest point, y how far on to the next step (0..1)
+
+        float4 TrailPoint(uint slot, int k)
+        {
+            const int n = (int)WIND_TRAIL_POINTS;
+            return _Trail[slot * WIND_TRAIL_POINTS + (uint)(((int)_TrailNow.x - clamp(k, 0, n - 1) + n) % n)];
+        }
 
         struct ParticleVertex
         {
             float3 posWS;
             float3 normalWS;
-            float2 uv;      // -1..1 across the quad; y runs base -> tip (leaves), tail -> head (streaks)
+            float2 uv;      // -1..1 across the quad; y runs base -> tip (leaves), tail -> head (ribbons)
             half3 albedo;
-            half alpha;     // streaks
-            half shape;     // 0 pointed leaf, 1 grass bit, 2 streak (no cutout)
+            half alpha;     // ribbons
+            half shape;     // 0 pointed leaf, 1 grass bit, 2 ribbon (no cutout)
         };
 
         float3 WindRotate(float3 v, float3 axis, float a)
@@ -91,7 +99,7 @@ Shader "MarchingCubes/WindParticle"
             WindParticle p = _Particles[index];
             uint seed = WindParticleSeed(p);
             uint kind = WindParticleKind(p);
-            float2 corner = ParticleCorner(vid);
+            float2 corner = ParticleCorner(vid % 6u);
             precise float3 pos = p.pos - (prev ? p.vel * (_Time.y - time) : float3(0.0, 0.0, 0.0));
             float speed = length(p.vel);
 
@@ -101,10 +109,10 @@ Shader "MarchingCubes/WindParticle"
             o.shape = 0.0h;
             if (kind == WIND_PARTICLE_LEAF)
             {
-                bool bit = WindRand01(seed, 20u) < 0.6;   // 60 % grass bits, 40 % leaves
+                bool bit = WindRand01(seed, 20u) < 0.45;   // 45 % grass bits, 55 % leaves
                 float r0 = WindRand01(seed, 21u), r1 = WindRand01(seed, 22u);
-                float len = bit ? lerp(0.06, 0.14, r0) : lerp(0.03, 0.06, r0);
-                float wid = bit ? lerp(0.006, 0.011, r1) : len * lerp(0.45, 0.6, r1);
+                float len = bit ? lerp(0.08, 0.18, r0) : lerp(0.06, 0.13, r0);
+                float wid = bit ? lerp(0.008, 0.015, r1) : len * lerp(0.45, 0.6, r1);
                 float age = WindParticleLifetime(seed, WIND_PARTICLE_LEAF) - p.life;
                 float grow = smoothstep(0.0, 0.25, age) * smoothstep(0.0, 0.6, p.life);   // no pop in or out
 
@@ -137,23 +145,27 @@ Shader "MarchingCubes/WindParticle"
             }
             else
             {
-                float3 A = speed > 1e-3 ? p.vel / speed : float3(1.0, 0.0, 0.0);
+                int k = (int)(vid / 6u) + (corner.y > 0.0 ? 0 : 1);   // point along the ribbon, 0 = the head
+                float4 at = TrailPoint(index, k);
+                pos = at.xyz;
+                float3 A = TrailPoint(index, max(k - 1, 0)).xyz - TrailPoint(index, max(k + 1, 2)).xyz;
+                float al = length(A);
                 float3 toCam = _WorldSpaceCameraPos - pos;
                 float dist = length(toCam);
                 float3 V = toCam / max(dist, 1e-3);
-                float3 S = cross(A, V);
+                float3 S = cross(al > 1e-3 ? A / al : float3(1.0, 0.0, 0.0), V);
                 float sl = length(S);
                 S = sl > 1e-3 ? S / sl : float3(0.0, 1.0, 0.0);
-                float len = clamp(speed * 0.18, 0.2, 2.2) * lerp(0.7, 1.3, WindRand01(seed, 21u));
-                float wid = lerp(0.01, 0.02, WindRand01(seed, 22u)) * (1.0 + dist * 0.01);   // a hairline stays a hairline
-                pos += A * ((corner.y - 1.0) * 0.5 * len) + S * (corner.x * wid * 0.5);
+                float back = k == 0 ? 0.0 : (k - 1 + _TrailNow.y) / (WIND_TRAIL_POINTS - 1.0);     // 0 head .. 1 tail, no jump when the ring steps
+                float wid = lerp(0.025, 0.06, WindRand01(seed, 22u)) * (1.0 + dist * 0.04) * (1.0 - 0.8 * back) * smoothstep(0.0, 0.06, al);
+                pos += S * (corner.x * wid * 0.5);
                 o.normalWS = V;
-                float total = WindParticleLifetime(seed, WIND_PARTICLE_STREAK);
-                float frac = saturate((total - p.life) / max(total, 1e-3));
-                float env = smoothstep(0.0, 0.25, frac) * smoothstep(0.0, 0.35, 1.0 - frac);
-                float fast = saturate((speed - 1.5) / 3.0);                                      // only moving air shows
-                float near = smoothstep(1.5, 4.0, dist) * (1.0 - smoothstep(30.0, 40.0, dist));
-                o.alpha = (half)(_StreakAlpha * env * fast * near);
+                float total = WindParticleLifetime(seed, WIND_PARTICLE_RIBBON);
+                float env = smoothstep(0.0, 0.4, total - p.life) * smoothstep(0.0, 0.9, p.life);
+                float fast = saturate((at.w - 1.0) / 3.0);                                       // only moving air shows
+                float near = smoothstep(1.5, 4.0, dist) * (1.0 - smoothstep(32.0, 44.0, dist));
+                o.uv.y = 1.0 - 2.0 * back;
+                o.alpha = (half)(_StreakAlpha * env * fast * near * lerp(0.5, 1.0, WindRand01(seed, 21u)));
                 o.shape = 2.0h;
                 o.albedo = _StreakTint.rgb;
             }
@@ -163,7 +175,7 @@ Shader "MarchingCubes/WindParticle"
 
         ParticleVertex BuildParticle(uint vid, uint iid) { return BuildParticleAt(vid, iid, _Time.y, false); }
 
-        // Leaf silhouettes in the quad: a leaf pointed at both ends, or a grass bit tapering to its tip; streaks
+        // Leaf silhouettes in the quad: a leaf pointed at both ends, or a grass bit tapering to its tip; ribbons
         // (shape 2) are never cut. Every pass runs this same clip.
         void ParticleClip(float2 uv, half shape)
         {
@@ -195,7 +207,7 @@ Shader "MarchingCubes/WindParticle"
                 float3 positionWS : TEXCOORD0;
                 float3 normalWS : TEXCOORD1;
                 float2 uv : TEXCOORD2;
-                half4 color : COLOR;      // rgb albedo, a streak alpha
+                half4 color : COLOR;      // rgb albedo, a ribbon alpha
                 half2 misc : TEXCOORD3;   // x shape, y fog
             };
 
@@ -217,9 +229,9 @@ Shader "MarchingCubes/WindParticle"
                 ParticleClip(i.uv, i.misc.x);
                 if (_Kind > 0.5)
                 {
-                    // streak: soft across, fading toward the tail, a soft head
+                    // ribbon: soft across, fading toward the tail, a soft head
                     half across = 1.0h - (half)(i.uv.x * i.uv.x);
-                    half along = (half)(smoothstep(-1.0, 0.3, i.uv.y) * (1.0 - smoothstep(0.75, 1.0, i.uv.y)));
+                    half along = (half)(smoothstep(-1.0, 0.5, i.uv.y) * (1.0 - smoothstep(0.88, 1.0, i.uv.y)));
                     half a = i.color.a * across * along;
                     Light Ls = GetMainLight();
                     half3 c = i.color.rgb * (Ls.color * 0.35h + SampleSH(half3(0.0h, 1.0h, 0.0h)));

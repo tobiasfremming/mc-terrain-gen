@@ -202,7 +202,11 @@ Shader "MarchingCubes/Grass"
         //   _GrassWeedKind     weeds (meadow pass Task 4, head types 8 plantain, 9 dandelion rosette, 10 fern, 11 sorrel; their
         //                      _GrassFlowerKind.y is the leaf length, .z the leaves, .w their rise, _GrassFlowerKind3.x a leaf's half
         //                      width x its length, .y the spike / panicle's share of the stalk or the fern's bare stipe): x spike
-        //                      radius / seed branch half width (m), y leaf sag, z ribs, w second stalk / frond chance
+        //                      radius / seed branch half width (m), y leaf sag, z ribs, w second stalk / frond chance.
+        //                      12 white clover (bramble + clover plan Task 2): .y the leaf length (petiole + leaflet), .z
+        //                      trefoils, .w the petioles' rise, _GrassFlowerKind3.x a leaflet's half width x its length, .y
+        //                      the leaflet's share of the leaf, .z the head's ball bulge, _GrassFlowerKind2.w the flowering
+        //                      share; _GrassWeedKind.x the head radius (m)
         // The record's base colour is the stem's, its tip colour the petals' (both chosen at scatter, GrassScatterPatches).
         #if defined(_GRASS_FLOWER)
         float4 _GrassFlower;
@@ -228,6 +232,9 @@ Shader "MarchingCubes/Grass"
         // a fern pinna pair's width on the rachis (row 2) x its length: 0.55 in a 5-row lobe; a collapsed 3-row lobe (rows
         // 0, 2, 4: a kite) GRASS_LOD_PINNA_MID, so the kite keeps the pair's area (fix round 1: no slivers far off)
         static float g_GrassPinnaMid = 0.55;
+        // bramble + clover plan Task 2: 0 in a 5-row lobe, 1 in a collapsed 3-row one (morphing between): a white clover
+        // leaflet's row 0 slides from the root (the petiole) to the petiole's top, so its kite is the leaflet alone
+        static float g_GrassLobeKite = 0.0;
         // as the straw variant: the ShadowCaster turns the stems (and pedicels) to the light and widens them
         static float4 g_GrassFaceDir = float4(0.0, 0.0, 0.0, 0.0);
         static float g_GrassMinHalfWidth = 0.0;
@@ -1120,6 +1127,14 @@ Shader "MarchingCubes/Grass"
         static const float kGrassRowS[5] = { 0.0, 0.04, 0.4, 0.78, 1.0 };
         static const float kGrassSpikeW[5] = { 0.0, 1.0, 1.0, 0.8, 0.0 };
         static const float kGrassBranchW[5] = { 0.0, 0.7, 1.0, 0.65, 0.0 };
+        // White clover (bramble + clover plan Task 2): a leaflet lobe's rows - row 0 on the root (with row 1 the thin petiole
+        // wedge), rows 1-4 the obovate leaflet from the petiole's top (narrow base, widest past the middle, a blunt tip).
+        static const float kGrassCloverR[5] = { 0.0, 0.02, 0.38, 0.8, 1.0 };
+        static const float kGrassCloverW[5] = { 0.0, 0.1, 0.8, 1.0, 0.0 };
+        #define GRASS_WEED_CLOVER_WIND 0.5       // a clover petiole's top moves by the stalk's lean (wind + sway) x this x its length
+        #define GRASS_WEED_CLOVER_RISE 0.12      // rad: a leaflet's midrib rises this much off the petiole's top before it sags
+        #define GRASS_WEED_CLOVER_CHEVRON 0.4    // the pale chevron: a leaflet's row 2 this far toward the centre colour
+        #define GRASS_WEED_CLOVER_HEAD_LIFT 0.75 // the head ball's centre sits this many radii past the stalk's top
 
         // Vein lines across a weed leaf (Forward): x 0 on the midrib .. 1 at the edge, aa its screen-space rate, n veins in
         // all (1 = the midrib alone; 3 / 5 / 7: the midrib + 1 / 2 / 3 a side, the outermost at 82 % of the half width).
@@ -1204,6 +1219,12 @@ Shader "MarchingCubes/Grass"
         //                (fk3.y); 6 a second frond's rachis and 7..11 its pinna pairs (chance wk.w)
         //   11 sorrel    lobes 0..3 arrow leaves (fk.z, at most 4) rising steeply, 4..11 rust seed branches up the stalk's
         //                top fk3.y (lowest first, longest; seeds in the centre colour)
+        //   12 white     leaf i = lobes 3i .. 3i + 2: three leaflets 120 deg apart on one petiole rising at fk.w from the
+        //   clover       root (each leaflet lobe's rows 0-1 are a thin petiole wedge), lying near the ground; fk.z trefoils
+        //                (1..3). A flowering plant (fk2.w, the alt LOD map's hash) has a round white head on the stalk's
+        //                top: lobe 9 a disc facing the camera, 10 + 11 two upright discs crossed about the stalk's tangent
+        //                (radius wk.x, radial normals with the ball bulge fk3.z); a leafy plant has no stalk and a fourth
+        //                trefoil in lobes 9..11
         void GrassWeedPoint(GrassBladeParams bp, float3 p0, float3 p1, float3 p2, float3 p3, float3 wind, float3 sway,
                             float4 fk, float4 fk2, float4 fk3, float4 wk, uint h, float L, float leafK, float headScale, float stemHW,
                             uint lobe, uint k, float side,
@@ -1351,6 +1372,84 @@ Shader "MarchingCubes/Grass"
                     }
                 }
             }
+            else if (type == 12u)
+            {
+                bool flowering = GrassHash01(h ^ 0x5A17C3E9u) < fk2.w;   // = the alt LOD map's test and the stalk's
+                uint nLeaves = min((uint)clamp(fk.z, 1.0, 3.0) + (flowering ? 0u : 1u), 4u);
+                if (flowering && lobe >= 9u)
+                {
+                    // the head: a ball of three discs over the stalk's top (the stalk's top row is zero-width inside it)
+                    precise float3 ct, tg;
+                    GrassBezier(p0, p1, p2, p3, 1.0, ct, tg);
+                    precise float3 T = normalize(tg + bp.up * 1e-6);
+                    precise float rho = wk.x * headScale;
+                    precise float3 cb = p3 + T * (GRASS_WEED_CLOVER_HEAD_LIFT * rho);
+                    precise float3 V = GrassStrawFacingV(cb);
+                    precise float3 a, bd;
+                    [branch] if (lobe == 9u)
+                    {
+                        // facing the camera (the light in the ShadowCaster), so one disc reads as the head from every side
+                        // (the one the low / far strips keep)
+                        precise float3 a0 = T - V * dot(T, V);
+                        precise float3 s0 = bp.sideDir - V * dot(bp.sideDir, V);
+                        float al = length(a0);
+                        a = al > 1e-4 ? a0 / al : normalize(s0 + 1e-6);
+                        bd = cross(V, a);
+                    }
+                    else
+                    {
+                        precise float3 x0 = bp.sideDir - T * dot(bp.sideDir, T);
+                        float xl = length(x0);
+                        precise float3 X = xl > 1e-4 ? x0 / xl : bp.facingDir;
+                        a = T;
+                        bd = lobe == 10u ? X : cross(T, X);
+                    }
+                    precise float3 q = (a * kGrassDiscX[k] + bd * (kGrassDiscW[k] * side * g_GrassLobeK)) * rho;
+                    pos = cb + q;
+                    // radial normals leaning toward the viewer (GrassFlowerDisc's ball bulge): the cards shade as a sphere
+                    nF = normalize(normalize(q + a * (1e-5 * rho + 1e-8)) + V * fk3.z + bp.up * 1e-4);
+                    nA = (float3)0.0;
+                    fp.sided = 0.0;
+                    fp.centre = 1.0;
+                    // some heads have old florets folded down around the bottom (the accent colour)
+                    fp.accent = 0.9 * GrassHash01(h ^ 0x1D8E4E27u) * saturate(-dot(q, T) / max(rho, 1e-6) - 0.1);
+                }
+                else if (lobe < 3u * nLeaves)
+                {
+                    uint i = lobe / 3u;
+                    uint j = lobe - 3u * i;
+                    uint lh2 = GrassHash(h ^ (i * 0x9E3779B9u + 0x2545F491u));   // per leaf (its three leaflets)
+                    float lj1 = GrassHash01(lh2), lj2 = GrassHash01(lh2 ^ 0x68E31DA4u), lj3 = GrassHash01(lh2 ^ 0x1B873593u);
+                    float a = (float)i / max((float)nLeaves - 1.0, 1.0);   // 0 the first (largest) .. 1 the youngest
+                    float ang = phi0 + GRASS_WEED_GOLDEN * (float)i + (lj1 - 0.5) * 0.6;
+                    precise float len = Lf * lerp(1.0, 0.8, a) * lerp(0.85, 1.15, lj2);
+                    float share = clamp(fk3.y, 0.05, 0.6);
+                    precise float lp = len * (1.0 - share);   // the petiole
+                    precise float ll = len * share;           // a leaflet
+                    float pr = clamp(rise * lerp(0.75, 1.25, lj3), 0.05, 1.45);
+                    precise float3 dP = gx * cos(ang) + gy * sin(ang);
+                    precise float3 top = bp.root + gz * (GRASS_WEED_LEAF_LIFT + GRASS_WEED_LEAF_STEP * (float)i + lp * sin(pr)) + dP * (lp * cos(pr))
+                                       + (wind + sway) * (lp * GRASS_WEED_CLOVER_WIND);
+                    // leaflet j: 120 deg apart about the petiole's top, its midrib nearly level, sagging by sag x r^2
+                    float bj = ang + 2.0943951 * (float)j + (j01 - 0.5) * 0.3;
+                    precise float3 dA = gx * cos(bj) + gy * sin(bj);
+                    precise float3 dB = cross(gz, dA);
+                    float rk = kGrassCloverR[k];
+                    precise float z = ll * (rk * sin(GRASS_WEED_CLOVER_RISE) - sag * rk * rk);
+                    precise float3 pl = top + dA * (ll * rk * cos(GRASS_WEED_CLOVER_RISE)) + gz * z
+                                      + dB * (kGrassCloverW[k] * side * (pw * lerp(0.9, 1.1, j02) * g_GrassLobeW) * ll) + windTip * (rk * rk);
+                    // row 0: the root (the petiole wedge), sliding to the petiole's top in a collapsed lobe (its kite is the
+                    // leaflet alone)
+                    precise float3 r0 = lerp(bp.root, top, g_GrassLobeKite);
+                    pos = k == 0u ? r0 : pl;
+                    nF = normalize(gz * cos(GRASS_WEED_CLOVER_RISE) - dA * (sin(GRASS_WEED_CLOVER_RISE) - 2.0 * sag * rk));
+                    nA = dB * (-0.2 * side);   // the halves fold up a little along the midrib
+                    fp.stem = k == 0u ? 1.0 : (k == 1u ? 0.5 : 0.0);
+                    fp.centre = k == 2u ? GRASS_WEED_CLOVER_CHEVRON : 0.0;   // the pale chevron band
+                    fp.ribs = wk.z;
+                    fp.shade = 0.1 * lj1;
+                }
+            }
             else
             {
                 if (lobe >= 4u)
@@ -1410,9 +1509,12 @@ Shader "MarchingCubes/Grass"
             g_GrassLobeW = 1.0;
             g_GrassLobeK = 1.0;
             g_GrassPinnaMid = 0.55;
+            g_GrassLobeKite = 0.0;
             if (!fr.head) return;
             float pinCur = fr.rows == GRASS_FLOWER_LOBE_SEGS ? 0.55 : GRASS_LOD_PINNA_MID;
             g_GrassPinnaMid = pinCur;
+            float kiteCur = fr.rows == GRASS_FLOWER_LOBE_SEGS ? 0.0 : 1.0;
+            g_GrassLobeKite = kiteCur;
             bool alt = GrassHash01(h ^ 0x5A17C3E9u) < _GrassFlowerKind2[kind].w;   // = GrassFlowerHeadPt's clock / bud test
             float4 fl = alt ? _GrassFlowerLodAlt[kind] : _GrassFlowerLod[kind];
             uint level = (uint)(_GrassStripLod.w + 0.5);
@@ -1442,6 +1544,7 @@ Shader "MarchingCubes/Grass"
                 float odd = (nextCollapsed && fr.rows == GRASS_FLOWER_LOBE_SEGS && (fr.k & 1u) != 0u) ? GRASS_LOD_ODD_ROW : 1.0;
                 gW = lerp(gW, nW * odd, morph);
                 g_GrassPinnaMid = lerp(pinCur, nextCollapsed ? GRASS_LOD_PINNA_MID : 0.55, morph);
+                g_GrassLobeKite = lerp(kiteCur, nextCollapsed ? 1.0 : 0.0, morph);
                 gK = lerp(gK, nK * odd, morph);
             }
             g_GrassLobeW = gW;
@@ -1485,7 +1588,9 @@ Shader "MarchingCubes/Grass"
                 [branch] if (fkS.x > GRASS_WEED_FIRST)
                 {
                     uint wtype = (uint)(fkS.x + 0.5);
-                    if (wtype == 9u) outPos = bp.root;
+                    // white clover (bramble + clover plan Task 2): only flowering plants (= GrassWeedPoint's test) have a stalk
+                    bool leafy = wtype == 12u && !(GrassHash01(h ^ 0x5A17C3E9u) < _GrassFlowerKind2[kind].w);
+                    if (wtype == 9u || leafy) outPos = bp.root;
                     else if (wtype == 11u)
                     {
                         float tTop = 1.0 - clamp(_GrassFlowerKind3[kind].y, 0.05, 0.6);

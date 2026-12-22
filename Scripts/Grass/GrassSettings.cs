@@ -6,10 +6,12 @@ using UnityEngine;
 // The head a flower kind draws (Grass.shader _GRASS_FLOWER, GrassFlowerHeadPt; = _GrassFlowerKind.x).
 // Meadow pass Task 4: 8..11 are low meadow weeds (Config/GrassWeedSettings.asset), drawn by the same variant from the same
 // strip, their lobes placed around the plant instead of on a head (GrassWeedPoint).
+// Bramble + clover plan Task 2: 12 is white clover, a weed too (ground-frame trefoils + a round head built inside the weed
+// path; not the flower layer's Ball clover).
 public enum FlowerHead
 {
     Daisy = 0, Cup = 1, Clustered = 2, Ball = 3, Dandelion = 4, Poppy = 5, Cornflower = 6, Yarrow = 7,
-    Plantain = 8, DandelionRosette = 9, Fern = 10, Sorrel = 11,
+    Plantain = 8, DandelionRosette = 9, Fern = 10, Sorrel = 11, WhiteClover = 12,
 }
 
 [System.Serializable]
@@ -91,29 +93,29 @@ public class GrassType
     // type as a flower kind: strawColor is the stem's colour, headColor the petals', headSmoothness / headTranslucency the
     // petals' look. Grass and straw layers ignore these.
     [Header("Flower kind (patch layers drawn with a _GRASS_FLOWER material; grass and straws ignore these)")]
-    [Tooltip("Daisy: a raised yellow disc and flat petals. Cup: broad petals rising around a small centre (buttercup). Clustered: 1-3 small ball heads, the side ones on pedicels. Ball: a round head of crossed discs over three leaflets (clover). Dandelion: a full flat head of strap florets in two rings (flowerAccentChance of them a white seed clock). Poppy: four broad petals in a cup, dark blotches and stamens, a green capsule (flowerAccentChance of them a nodding bud). Cornflower: a ring of ragged funnel florets over a green involucre. Yarrow: a flat umbel of nine small white floret clusters (flowerPetalWidth = a cluster's radius). Weeds (meadow pass Task 4, the weed layer): Plantain = a rosette of broad ribbed leaves + a thin seed spike (sometimes two); DandelionRosette = flat toothed leaves, no stalk; Fern = one or two arching fronds of pinna pairs; Sorrel = arrow leaves + a tall stalk with a rust-red seed panicle.")]
+    [Tooltip("Daisy: a raised yellow disc and flat petals. Cup: broad petals rising around a small centre (buttercup). Clustered: 1-3 small ball heads, the side ones on pedicels. Ball: a round head of crossed discs over three leaflets (clover). Dandelion: a full flat head of strap florets in two rings (flowerAccentChance of them a white seed clock). Poppy: four broad petals in a cup, dark blotches and stamens, a green capsule (flowerAccentChance of them a nodding bud). Cornflower: a ring of ragged funnel florets over a green involucre. Yarrow: a flat umbel of nine small white floret clusters (flowerPetalWidth = a cluster's radius). Weeds (meadow pass Task 4, the weed layer): Plantain = a rosette of broad ribbed leaves + a thin seed spike (sometimes two); DandelionRosette = flat toothed leaves, no stalk; Fern = one or two arching fronds of pinna pairs; Sorrel = arrow leaves + a tall stalk with a rust-red seed panicle; WhiteClover = trefoil leaves on short petioles lying near the ground (bramble + clover plan Task 2), flowerAccentChance of the plants also a round white head on a slightly taller stalk.")]
     public FlowerHead flowerHead = FlowerHead.Daisy;
     [Tooltip("Metres: the head's radius (petal tip / ball radius; clustered: each small head's), +-15 % per flower.")]
     [Range(0.002f, 0.06f)] public float flowerHeadRadius = 0.02f;
-    [Tooltip("Daisy / cup: petals (3..11). Clustered: small heads per stem (1..3). Cornflower: florets (5..9). Ball, dandelion, poppy, yarrow: unused (fixed).")]
+    [Tooltip("Daisy / cup: petals (3..11). Clustered: small heads per stem (1..3). Cornflower: florets (5..9). Ball, dandelion, poppy, yarrow: unused (fixed). Weeds: leaves (white clover: trefoils of a flowering plant, 1..3; a leafy plant has one more).")]
     [Range(1, 11)] public int flowerPetals = 9;
-    [Tooltip("Degrees. Cup, poppy: how far the petals rise (a buttercup ~50, a poppy ~40). Daisy, dandelion: their slight rise (+- a per-petal jitter). Cornflower: the florets' flare (x 0.7..1.3 each).")]
+    [Tooltip("Degrees. Cup, poppy: how far the petals rise (a buttercup ~50, a poppy ~40). Daisy, dandelion: their slight rise (+- a per-petal jitter). Cornflower: the florets' flare (x 0.7..1.3 each). Weeds: the leaves' rise (white clover: the petioles' angle above the ground).")]
     [Range(-30f, 80f)] public float flowerCupDeg = 6f;
-    [Tooltip("A petal's half width x the head radius (daisy strap ~0.14, buttercup ~0.5).")]
+    [Tooltip("A petal's half width x the head radius (daisy strap ~0.14, buttercup ~0.5). Weeds: a leaf's half width x its length (white clover: a leaflet's).")]
     [Range(0.03f, 0.8f)] public float flowerPetalWidth = 0.14f;
-    [Tooltip("The centre's radius x the head radius (daisy disc, cup centre).")]
+    [Tooltip("The centre's radius x the head radius (daisy disc, cup centre). Weeds: the spike / panicle's share of the stalk, the fern's bare stipe; white clover: a leaflet's share of the leaf length (the rest is the petiole).")]
     [Range(0.05f, 0.6f)] public float flowerCentreSize = 0.3f;
-    [Tooltip("sRGB centre colour: the daisy's disc, the cup's centre and petal bases, the clustered heads' undersides, the clover's pale floret bases.")]
+    [Tooltip("sRGB centre colour: the daisy's disc, the cup's centre and petal bases, the clustered heads' undersides, the clover's pale floret bases. White clover (weed): the head's florets and the leaflets' pale chevron.")]
     public Color flowerCentreColor = new Color(0.95f, 0.72f, 0.10f, 1f);
     [Tooltip("sRGB second petal colour: each patch's petals sit between headColor and this (mostly per patch, a little per flower).")]
     public Color flowerPetalColor2 = new Color(0.98f, 0.96f, 0.88f, 1f);
-    [Tooltip("sRGB accent on the petal tips of some flowers (flowerAccentChance): the pink-tipped daisy.")]
+    [Tooltip("sRGB accent on the petal tips of some flowers (flowerAccentChance): the pink-tipped daisy. White clover: the old, drooping florets at the bottom of some heads.")]
     public Color flowerAccentColor = new Color(0.86f, 0.45f, 0.55f, 1f);
-    [Tooltip("Daisy: chance a flower has accent-tipped petals. Dandelion: chance it is a seed clock (in the accent colour). Poppy: chance it is a nodding bud. Other heads: unused.")]
+    [Tooltip("Daisy: chance a flower has accent-tipped petals. Dandelion: chance it is a seed clock (in the accent colour). Poppy: chance it is a nodding bud. White clover: chance a plant flowers (a head on a stalk; the others are leaf-only, one trefoil more). Other heads: unused.")]
     [Range(0f, 1f)] public float flowerAccentChance = 0f;
     [Tooltip("Degrees: the most a head tilts away from up at random (per flower, by hash; on top of the sun turn and the stem's nod).")]
     [Range(0f, 60f)] public float flowerHeadTiltDeg = 18f;
-    [Tooltip("Ball heads (clustered, clover) are crossed cards whose rows all sit on the rim, so their radial normals lie in each card's plane: they lean this far toward the viewer (the light in the ShadowCaster), so the head shades like a sphere instead of flat cones. 0 = plain radial normals.")]
+    [Tooltip("Ball heads (clustered, clover, the white clover weed's head) are crossed cards whose rows all sit on the rim, so their radial normals lie in each card's plane: they lean this far toward the viewer (the light in the ShadowCaster), so the head shades like a sphere instead of flat cones. 0 = plain radial normals.")]
     [Range(0f, 1f)] public float flowerBallBulge = 0.8f;
 
     // Meadow pass Task 4: the weed heads (FlowerHead.Plantain .. Sorrel). Colours: strawColor = the stalk / rachis,
@@ -121,14 +123,17 @@ public class GrassType
     // flowerAccentColor = ripe spikes (flowerAccentChance of them). flowerPetals = leaves (plantain 3..9, dandelion rosette
     // 3..6, sorrel 1..4), flowerCupDeg = the leaves' rise, flowerPetalWidth = a leaf's (fern: a pinna's) half width x its
     // length, flowerCentreSize = the spike / panicle's share of the stalk (fern: the bare stipe's share of the frond).
-    [Header("Weed kind (FlowerHead Plantain .. Sorrel; flowers ignore these)")]
-    [Tooltip("Metres: a rosette leaf's length (fern: the longest pinna's), +-15 % per plant, x the layer's flowerSizeScale. Inner (younger) leaves are shorter.")]
+    // White clover (bramble + clover plan Task 2): weedLeafLength = a leaf's petiole + leaflet, flowerCentreSize = the
+    // leaflet's share of it, flowerCupDeg = the petioles' angle above the ground, weedSpikeRadius = the head's radius,
+    // flowerAccentChance = the flowering share, flowerCentreColor = florets + chevron, flowerAccentColor = old florets.
+    [Header("Weed kind (FlowerHead Plantain .. WhiteClover; flowers ignore these)")]
+    [Tooltip("Metres: a rosette leaf's length (fern: the longest pinna's; white clover: petiole + leaflet), +-15 % per plant, x the layer's flowerSizeScale. Inner (younger) leaves are shorter.")]
     [Range(0.02f, 0.3f)] public float weedLeafLength = 0.12f;
     [Tooltip("How far a leaf arches back down toward its tip (x r^2 of its length; about sin(flowerCupDeg) lays the tip on the ground). Fern: the pinnae's droop.")]
     [Range(0f, 1f)] public float weedLeafSag = 0.3f;
     [Tooltip("Paler veins along each leaf, converging at its ends (per pixel): 1 = a midrib, 3 / 5 / 7 = parallel veins (plantain). 0 = none.")]
     [Range(0, 7)] public int weedRibs = 1;
-    [Tooltip("Metres. Plantain: the seed spike's radius. Sorrel: a seed branch's half width (x flowerSizeScale).")]
+    [Tooltip("Metres. Plantain: the seed spike's radius. Sorrel: a seed branch's half width. White clover: the flower head's radius (x flowerSizeScale).")]
     [Range(0.001f, 0.012f)] public float weedSpikeRadius = 0.004f;
     [Tooltip("Plantain: chance of a second flower stalk with its own spike. Fern: chance of a second frond. Others: unused.")]
     [Range(0f, 1f)] public float weedSecondChance = 0.5f;
@@ -362,6 +367,8 @@ public class GrassSettings : ScriptableObject
     [Range(0f, 1f)] public float clusterLegacyChance = 0f;
     [Tooltip("Patch layers (meadow pass Task 3): chance a patch is a mixed one, half its stems re-picked to any kind (the rest re-pick clusterKindMix). 0 = off.")]
     [Range(0f, 1f)] public float clusterMixedPatchChance = 0f;
+    [Tooltip("Patch layers with clusterLegacyChance whose old patches were already mixed (clusterMixedPatchChance was on before the kinds were appended; the weed layer, bramble + clover plan Task 2): the old patches keep their mixed-patch draw too, so they stay exactly as they were. Off: old patches are never mixed (the flower layer, whose mixed patches came with its appended kinds).")]
+    public bool clusterLegacyMixed = false;
 
     [Header("Loose patches (meadow pass Task 3; patch layers only, all 0 = the hard disc)")]
     [Tooltip("Ragged outline: each patch's radius varies by +- this around it (a 2- and 3-lobed wave, phases per patch), so patches are irregular blobs, not discs.")]

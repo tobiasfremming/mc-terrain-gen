@@ -58,6 +58,13 @@ public class WindField : MonoBehaviour
     [Tooltip("The CPU gust spawner (tests turn it off).")]
     public bool spawnGusts = true;
 
+    // Set by a scene to override WindSettings.mode.
+    [System.NonSerialized] public WindMode? mode;
+    // Fluid mode's ground (world x / z -> height, m); null: the WindSystem's.
+    [System.NonSerialized] public System.Func<float, float, float> ground;
+    public WindMode Mode => settings == null || settings.windFluidCompute == null || settings.fluidCompute == null ? WindMode.Cheap : mode ?? settings.mode;
+    public WindFluid Fluid => _fluid;   // null in Cheap mode
+
     static WindField s_instance;
     public static WindField Instance => s_instance;
 
@@ -110,7 +117,9 @@ public class WindField : MonoBehaviour
     readonly RenderTexture[] _wind = new RenderTexture[2];
     readonly RenderTexture[] _interact = new RenderTexture[2];
     int _cur;
-    int _res, _ires;
+    int _res, _ires;                           // texels of the noise and gusts, of the spring
+    int _wres;                                 // texels of the published wind: _res, in Fluid mode the fluid's cells
+    WindFluid _fluid; RenderTexture _drive;    // Fluid mode; _drive: the wind before things stand in it
     GraphicsBuffer _vortBuf, _impulseBuf, _benderBuf;
     readonly Vorticle[] _vort = new Vorticle[MaxVorticles];   // as last uploaded; age tracked on the CPU too (slot reuse)
     readonly float[] _cpuAge = new float[MaxVorticles];
@@ -270,17 +279,20 @@ public class WindField : MonoBehaviour
         if (settings == null || settings.compute == null || !SystemInfo.supportsComputeShaders) return false;
         int res = Mathf.Clamp(settings.resolution, 8, 1024);
         int ires = Mathf.Clamp(settings.interactResolution, 8, 2048);
-        if (_cs != settings.compute || res != _res || ires != _ires || _wind[0] == null || !_wind[0].IsCreated())
+        int wres = Mode == WindMode.Fluid ? res * Mathf.Clamp(settings.fluid.cellsPerTexel, 1, 4) : res;
+        bool fluid = Mode == WindMode.Fluid;
+        if (_cs != settings.compute || wres != _wres || fluid != (_fluid != null) || res != _res || ires != _ires || _wind[0] == null || !_wind[0].IsCreated())
         {
             Release();
             _cs = settings.compute;
             _kAdvect = _cs.FindKernel("CSAdvectVorticles");
             _kWind = _cs.FindKernel("CSWind");
             _kInteract = _cs.FindKernel("CSInteract");
-            _res = res; _ires = ires;
+            _res = res; _ires = ires; _wres = wres;
+            if (fluid) { _drive = MakeRt("WindDrive", res); _fluid = new WindFluid(settings.windFluidCompute, settings.fluidCompute, wres, settings.extent); }
             for (int i = 0; i < 2; i++)
             {
-                _wind[i] = MakeRt("WindTex" + i, res);
+                _wind[i] = MakeRt("WindTex" + i, wres);
                 _interact[i] = MakeRt("WindInteract" + i, ires);
             }
             _vortBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxVorticles, VorticleStride);
@@ -317,12 +329,14 @@ public class WindField : MonoBehaviour
             if (_wind[i] != null) { _wind[i].Release(); DestroyImmediate(_wind[i]); _wind[i] = null; }
             if (_interact[i] != null) { _interact[i].Release(); DestroyImmediate(_interact[i]); _interact[i] = null; }
         }
+        _fluid?.Dispose(); _fluid = null;
+        if (_drive != null) { _drive.Release(); DestroyImmediate(_drive); _drive = null; }
         _vortBuf?.Dispose(); _vortBuf = null;
         _impulseBuf?.Dispose(); _impulseBuf = null;
         _benderBuf?.Dispose(); _benderBuf = null;
         _benderCount = 0;
         _cs = null;
-        _res = _ires = 0;
+        _res = _ires = _wres = 0;
         _hasPrev = false;
         // the GPU copy is gone: every vorticle is re-uploaded on the next EnsureResources
     }
@@ -387,8 +401,10 @@ public class WindField : MonoBehaviour
         Vector2Int shift = _hasPrev ? it - _interactTexel : new Vector2Int(1 << 20, 1 << 20);   // no history: read zeros
         _originPrev = _hasPrev ? _origin : Vector4.zero;
         _ioriginPrev = _hasPrev ? _iorigin : Vector4.zero;
+        Vector2Int windShift = _hasPrev ? wt - _windTexel : Vector2Int.zero;
         _windTexel = wt; _interactTexel = it;
-        _origin = new Vector4(wt.x * texel, wt.y * texel, texel, s.extent);
+        var noiseOrigin = new Vector4(wt.x * texel, wt.y * texel, texel, s.extent);
+        _origin = new Vector4(noiseOrigin.x, noiseOrigin.y, s.extent / _wres, s.extent);
         _iorigin = new Vector4(it.x * itexel, it.y * itexel, itexel, s.interactExtent);
         _cur ^= 1;
         int prev = _cur ^ 1;
@@ -411,7 +427,7 @@ public class WindField : MonoBehaviour
         // --- uniforms
         _cs.SetInt(kRes, _res);
         _cs.SetInt(kInteractRes, _ires);
-        _cs.SetVector(kOrigin, _origin);
+        _cs.SetVector(kOrigin, noiseOrigin);
         _cs.SetVector(kInteractOriginCs, _iorigin);
         _cs.SetInts(kInteractShift, shift.x, shift.y, 0, 0);
         _cs.SetVector(kGlobal, new Vector4(gvec.x, gvec.y, _noiseSpeed, strengthScale));
@@ -448,7 +464,7 @@ public class WindField : MonoBehaviour
         _cs.Dispatch(_kAdvect, (MaxVorticles + 63) / 64, 1, 1);
 
         _cs.SetBuffer(_kWind, kVorticles, _vortBuf);
-        _cs.SetTexture(_kWind, kWindOut, _wind[_cur]);
+        _cs.SetTexture(_kWind, kWindOut, _fluid != null ? _drive : _wind[_cur]);
         // always bound (black without a WindSystem): a compute kernel refuses to run with an unset texture
         Texture basePrev = layered != null ? layered.PrevTexture : Texture2D.blackTexture, baseNext = layered != null ? layered.NextTexture : Texture2D.blackTexture;
         Vector4 baseOriginPrev = layered != null ? layered.PrevOrigin : Vector4.zero, baseOriginNext = layered != null ? layered.NextOrigin : Vector4.zero;
@@ -459,6 +475,13 @@ public class WindField : MonoBehaviour
         _cs.SetVector(kBaseOriginNext, baseOriginNext);
         _cs.SetVector(kBaseParams, baseParams);
         _cs.Dispatch(_kWind, (_res + 7) / 8, (_res + 7) / 8, 1);
+
+        if (_fluid != null)
+        {
+            _fluid.ground = ground;
+            _fluid.Run(_drive, _origin, windShift * (_wres / _res), !_hasPrev, dt, s.fluid, this, _wind[_cur]);
+        }
+        _cs.SetVector(kOrigin, _origin);   // the spring reads the published wind
 
         _cs.SetBuffer(_kInteract, kImpulses, _impulseBuf);
         _cs.SetBuffer(_kInteract, kBenders, _benderBuf);

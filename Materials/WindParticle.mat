@@ -27,7 +27,7 @@ Material:
     m_Floats:
     - _Wrap: 0.5
     - _Translucency: 0.5
-    - _StreakAlpha: 0.15
+    - _StreakAlpha: 0.3
     - _Kind: 0
     - _SrcBlend: 1
     - _DstBlend: 0

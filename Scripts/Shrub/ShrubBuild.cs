@@ -130,9 +130,19 @@ public static class ShrubBuild
         for (int i = 0; i < endingAt.Length; i++) endingAt[i] = -1;
         var contChild = new List<int>(skel.Segments.Count + 1024);
         float rs = 0.5f * s.radiusScale * fit;
+        // Rooting canes (bramble; off for the hazel, where every segment is kept and W index = skeleton index): a level 0
+        // axis that has risen tipMinRise and comes back down is cut where it passes tipBuryDepth below the ground; its
+        // end node is dead, so its continuation, laterals and markers there and beyond are dropped.
+        bool rootTips = s.rootCaneTips;
+        float buryY = -Mathf.Max(0f, s.tipBuryDepth);
+        bool[] deadNode = rootTips ? new bool[skel.Nodes.Count] : null;
+        var gDepth = new List<int>(skel.Segments.Count);       // the skeleton Depth of each working segment
+        var axisTop = rootTips ? new List<float>(skel.Segments.Count) : null;
+        var grounded = new List<int>();
         for (int i = 0; i < skel.Segments.Count; i++)
         {
             LSkeletonSegment g = skel.Segments[i];
+            if (rootTips && deadNode[g.From]) { deadNode[g.To] = true; continue; }
             var w = new WSeg
             {
                 from = g.From, to = g.To,
@@ -140,11 +150,12 @@ public static class ShrubBuild
                 r1 = Mathf.Max(s.minRadius, g.WidthTo * rs),
                 parent = endingAt[g.From], attachT = 1f,
             };
-            if (w.parent >= 0 && skel.Segments[w.parent].Depth == g.Depth && contChild[w.parent] < 0)
+            int wi = W.Count;
+            if (w.parent >= 0 && gDepth[w.parent] == g.Depth && contChild[w.parent] < 0)
             {
                 w.cont = true;
                 w.level = W[w.parent].level;
-                contChild[w.parent] = i;
+                contChild[w.parent] = wi;
             }
             else
             {
@@ -154,9 +165,31 @@ public static class ShrubBuild
                 // own width; the collar does the flare.
                 w.r0 = w.r1 * 1.06f;
             }
-            endingAt[g.To] = i;
+            if (rootTips)
+            {
+                float top = Mathf.Max(w.cont ? axisTop[w.parent] : P[g.From].y, P[g.To].y);
+                float ya = P[g.From].y, yb = P[g.To].y;
+                if (w.level == 0 && top >= s.tipMinRise && ya > buryY && yb <= buryY)
+                {
+                    float tc = (ya - buryY) / Mathf.Max(1e-6f, ya - yb);
+                    P[g.To] = Vector3.LerpUnclamped(P[g.From], P[g.To], tc);
+                    w.r1 = Mathf.Lerp(w.r0, w.r1, tc);
+                    deadNode[g.To] = true;
+                    grounded.Add(wi);
+                }
+                axisTop.Add(top);
+            }
+            endingAt[g.To] = wi;
             W.Add(w);
+            gDepth.Add(g.Depth);
             contChild.Add(-1);
+        }
+        if (rootTips)
+        {
+            // a cane that ran out of segments after it had already passed below the ground counts as rooted too
+            for (int wi = 0; wi < W.Count; wi++)
+                if (W[wi].level == 0 && contChild[wi] < 0 && axisTop[wi] >= s.tipMinRise && P[W[wi].to].y < 0f && !grounded.Contains(wi))
+                    grounded.Add(wi);
         }
         int grammarSegs = W.Count;
 
@@ -167,6 +200,8 @@ public static class ShrubBuild
             if (mk.Symbol != VolumeSymbol) continue;
             int a = mk.Node >= 0 && mk.Node < endingAt.Length ? endingAt[mk.Node] : -1;
             if (a < 0) continue; // a V with no segment under it: nothing to ride on
+            if (rootTips && deadNode[mk.Node]) continue;                              // on a buried cane tip
+            if (s.volumeMinHeight >= 0f && P[W[a].to].y < s.volumeMinHeight) continue;   // too near the ground
             var rng = new LRandom(seed, 0x5A170000u + (uint)V.Count);
 
             Quaternion q = Normalized(mk.Orientation);
@@ -241,12 +276,14 @@ public static class ShrubBuild
             along[i] = p < 0 ? 0f : along[p] + segs[p].pivotLength.w * (w.cont ? 1f : w.attachT);
             axisStart[i] = w.cont && p >= 0 ? axisStart[p] : i;
             float stiff = w.r0 / maxR0;
+            float windStiff = Mathf.Max(0.0005f, stiff * stiff);
+            if (s.caneStiffness > 0f && w.level == 0) windStiff = Mathf.Max(windStiff, Mathf.Min(1f, s.caneStiffness));   // rooted canes
             segs[i] = new ShrubSegment
             {
                 pivotLength = new Vector4(a.x, a.y, a.z, len),
                 axisRadius0 = new Vector4(axis.x, axis.y, axis.z, w.r0),
                 sideRadius1 = new Vector4(0f, 0f, 0f, w.r1),
-                wind = new Vector4(Mathf.Max(0.0005f, stiff * stiff), along[i], Hash01(Hash(seed, 0xA515u + (uint)axisStart[i])), w.cont ? 1f : w.attachT),
+                wind = new Vector4(windStiff, along[i], Hash01(Hash(seed, 0xA515u + (uint)axisStart[i])), w.cont ? 1f : w.attachT),
                 parent = p,
                 level = w.level,
                 chainDepth = w.depth,
@@ -320,6 +357,14 @@ public static class ShrubBuild
             GrammarSegmentCount = grammarSegs,
             Seed = seed,
         };
+        if (grounded.Count > 0)
+        {
+            var gt = new int[grounded.Count];
+            for (int k = 0; k < gt.Length; k++) gt[k] = newIdx[grounded[k]];
+            Array.Sort(gt);
+            data.GroundedTips = gt;
+        }
+        for (int i = 0; i < n; i++) if (S[i].parent < 0) data.CaneCount++;
         if (createMesh)
         {
             data.Bark = CreateBarkMesh(bark);
@@ -492,6 +537,11 @@ public static class ShrubBuild
                             ShrubLeaf[] leaves, int first)
     {
         if (count <= 0) return;
+        if (Mathf.Max(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y) > 1)
+        {
+            PlaceCompoundLeaves(vol, volIndex, count, ref rng, s, P, W, tw, newIdx, seed, leaves, first);
+            return;
+        }
         // Share the leaves among the twigs by length (largest remainder).
         int nt = vol.twigCount;
         var per = new int[nt];
@@ -587,6 +637,131 @@ public static class ShrubBuild
         }
     }
 
+    // Compound leaves (ShrubBuildSettings.leafletsPerLeaf > 1, the bramble): the volume's leaf budget is spent as palmate
+    // leaves of k leaflets each. A leaf is placed like a hazel leaf (alternate along its twig, the last at the tip, its face
+    // toward the sky turned outward); its leaflets are ordinary leaf records that all start at that one petiole base on
+    // the twig (so every leaflet is pinned exactly like a hazel leaf) and fan out around the face normal, leafletSpread
+    // apart, the terminal one along the leaf on a longer stalk, the outer ones smaller and drooping a little. The
+    // leaflets of a leaf share one thinning rank, so distance thinning drops whole leaves, not single leaflets.
+    static void PlaceCompoundLeaves(in WVolume vol, int volIndex, int count, ref LRandom rng, ShrubBuildSettings s,
+                                    List<Vector3> P, List<WSeg> W, List<WTwig> tw, int[] newIdx, uint seed,
+                                    ShrubLeaf[] leaves, int first)
+    {
+        int kMin = Mathf.Max(1, Mathf.Min(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y));
+        int kMax = Mathf.Max(kMin, Mathf.Max(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y));
+        // leaflets per leaf: odd counts preferred (palmate 3 / 5), the last leaf takes what is left
+        var groups = new List<int>();
+        for (int left = count; left > 0;)
+        {
+            int k = kMin + Mathf.Min(kMax - kMin, (int)(rng.NextFloat() * (kMax - kMin + 1)));
+            if ((k & 1) == 0 && k + 1 <= kMax) k++;
+            k = Mathf.Min(k, left);
+            groups.Add(k);
+            left -= k;
+        }
+
+        // leaves among the twigs by length (largest remainder), as the simple path shares leaves
+        int nt = vol.twigCount, ng = groups.Count;
+        var per = new int[nt];
+        var frac = new float[nt];
+        float totalLen = 0f;
+        for (int j = 0; j < nt; j++) totalLen += Mathf.Max(1e-4f, tw[vol.twigStart + j].length);
+        int given = 0;
+        for (int j = 0; j < nt; j++)
+        {
+            float exact = ng * Mathf.Max(1e-4f, tw[vol.twigStart + j].length) / totalLen;
+            per[j] = Mathf.FloorToInt(exact);
+            frac[j] = exact - per[j];
+            given += per[j];
+        }
+        while (given < ng)
+        {
+            int best = 0;
+            for (int j = 1; j < nt; j++) if (frac[j] > frac[best]) best = j;
+            per[best]++; frac[best] = -1f; given++;
+        }
+
+        Vector3 up = vol.rot * Vector3.up;
+        Vector3 rad = vol.radii;
+        Quaternion inv = Conjugate(vol.rot);
+        float volHash01 = Hash01(vol.hash);
+        float spread = Mathf.Clamp(s.leafletSpread, 0f, 120f) * Mathf.Deg2Rad;
+        int li = first, gi = 0;
+        for (int j = 0; j < nt; j++)
+        {
+            WTwig twig = tw[vol.twigStart + j];
+            int m = per[j];
+            float sign = rng.NextFloat() < 0.5f ? -1f : 1f;
+            for (int q = 0; q < m; q++, gi++)
+            {
+                bool terminal = q == m - 1;
+                float f = terminal ? 0.97f : 0.2f + 0.75f * (q + 0.5f + rng.Range(-0.25f, 0.25f)) / Mathf.Max(1, m - 1 + 0.5f);
+                LocateOnTwig(twig, Mathf.Clamp01(f) * twig.length, P, W, out int seg, out float t);
+                WSeg ws = W[seg];
+                Vector3 a = P[ws.from], b = P[ws.to];
+                Vector3 basePos = Vector3.LerpUnclamped(a, b, t);
+                Vector3 tdir = (b - a).sqrMagnitude > 1e-12f ? (b - a).normalized : vol.rot * Vector3.forward;
+                Vector3 side = Vector3.Cross(up, tdir);
+                side = side.sqrMagnitude > 1e-8f ? side.normalized : vol.rot * Vector3.right;
+
+                Vector3 tip;
+                if (terminal)
+                    tip = (tdir - up * rng.Range(0.05f, 0.25f) + side * rng.Range(-0.15f, 0.15f)).normalized;
+                else
+                {
+                    float ang = rng.Range(s.leafSpread.x, s.leafSpread.y) * Mathf.Deg2Rad;
+                    tip = (tdir * Mathf.Cos(ang) + side * (sign * Mathf.Sin(ang)) - up * rng.Range(0f, 0.3f)).normalized;
+                    sign = -sign;
+                }
+                float pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
+                float len = Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, Mathf.Clamp01(0.35f * vol.sizeT + 0.65f * rng.NextFloat()));
+
+                // the leaf's face, as a simple leaf's
+                Vector3 outward = basePos - vol.centre;
+                outward = outward.sqrMagnitude > 1e-10f ? outward.normalized : up;
+                Vector3 n0 = Vector3.Lerp(Vector3.up, outward, s.faceOutward).normalized;
+                float jit = Mathf.Tan(Mathf.Clamp(s.faceJitter, 0f, 80f) * Mathf.Deg2Rad);
+                n0 += new Vector3(rng.Range(-1f, 1f), rng.Range(-1f, 1f), rng.Range(-1f, 1f)) * jit;
+                Vector3 face = n0 - tip * Vector3.Dot(n0, tip);
+                if (face.sqrMagnitude < 1e-8f) { ShrubPack.RollFrame(tip, out _, out face); }
+                face.Normalize();
+                Vector3 across = Vector3.Cross(face, tip);   // in the leaf plane, perpendicular to the terminal leaflet
+
+                int k = groups[gi];
+                float half = 0.5f * (k - 1);
+                float rank = (gi * 0.61803399f + volHash01) % 1f;
+                for (int e = 0; e < k; e++, li++)
+                {
+                    float o = e - half;                      // 0 = terminal; the leaflets either side alternate outward
+                    float ao = Mathf.Abs(o);
+                    float ang = o * spread + rng.Range(-0.1f, 0.1f);
+                    Vector3 lt = tip * Mathf.Cos(ang) + across * Mathf.Sin(ang) - up * (0.08f * ao);
+                    lt = lt.sqrMagnitude > 1e-10f ? lt.normalized : tip;
+                    float sc = half > 0f ? Mathf.Lerp(1f, s.leafletOuterScale, ao / half) : 1f;
+                    float lLen = len * sc * rng.Range(0.92f, 1.08f);
+                    float lPet = ao < 0.25f ? pet * 1.6f : pet * 0.45f;
+                    float qn = EllipsoidNorm(basePos + lt * (lPet + lLen * 0.5f), vol.centre, inv, rad);
+                    if (qn > 1.35f) lLen = Mathf.Max(lLen * 1.35f / qn, s.bladeLength.x * 0.4f);
+                    Vector3 nrm = face - lt * Vector3.Dot(face, lt);
+                    if (nrm.sqrMagnitude < 1e-8f) { ShrubPack.RollFrame(lt, out _, out nrm); }
+                    nrm.Normalize();
+
+                    uint h = Hash(seed, 0x1EAFu + (uint)li);
+                    float roll = ShrubPack.EncodeRoll(lt, nrm);
+                    leaves[li] = new ShrubLeaf
+                    {
+                        volumeRank = ((uint)volIndex & 0xFFFFu) | (ShrubPack.Unorm(rank, 16) << 16),
+                        segmentT = ((uint)newIdx[seg] & 0xFFFFFu) | (ShrubPack.Unorm(t, 12) << 20),
+                        localPos = basePos - vol.attach,
+                        sizePetiole = ShrubPack.FloatToHalf(lLen) | ((uint)ShrubPack.FloatToHalf(lPet) << 16),
+                        tipOct = ShrubPack.OctEncode(lt),
+                        rollHash = ShrubPack.Unorm(roll / (2f * Mathf.PI), 16) | (h & 0xFFFF0000u),
+                    };
+                }
+            }
+        }
+    }
+
     static float EllipsoidNorm(Vector3 p, Vector3 centre, Quaternion inv, Vector3 rad)
     {
         Vector3 l = inv * (p - centre);
@@ -625,8 +800,9 @@ public static class ShrubBuild
         public bool dropVolumeTwigs;    // every twig inside a leaf volume
         public float dropBelowRadius;   // side axes (level >= 1) thinner than this at their base
         public float straightBelowRadius; // swept straight when thinner (max with the settings')
+        public bool thorns;             // the settings' prickles (LOD0 only: sub-pixel past ~10 m)
 
-        public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true };
+        public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true };
         // ~1/3 of LOD0's triangles (ShrubBuildTests.Build_BarkLodsShrink: < 1/2)
         public static BarkLod Mid() => new BarkLod
         {
@@ -910,6 +1086,77 @@ public static class ShrubBuild
             for (int k = 0; k < sides; k++)
             {
                 B.idx.Add(prevRing + k); B.idx.Add(prevRing + k + 1); B.idx.Add(tv);
+            }
+        }
+
+        if (lod.thorns && s.thornsPerMetre > 0f && level <= s.thornMaxLevel)
+            EmitThorns(chain, S, segs, along, P, s, B, tang, straight, flare, ownR, parentR, isRoot, axisAlong0, axisHash, level);
+    }
+
+    // Prickles (bramble): small 3-sided cones on the bark, appended after the axis (after its tip cap, so every ring
+    // stays one contiguous run of vertices). Each carries its segment's UV1 (id, t) and so moves with the bark in the
+    // wind; the tip vertex carries level 3 in UV1.z, so the shader's young-bark tint pales the prickle toward its point.
+    // UV0.z (girth) = 0 marks them as non-ring vertices, like the tip cap. Deterministic per segment id.
+    static void EmitThorns(List<int> chain, WSeg[] S, ShrubSegment[] segs, float[] along, List<Vector3> P, ShrubBuildSettings s,
+                           BarkBuffers B, Vector3[] tang, bool straight, float flare, float ownR, float parentR, bool isRoot,
+                           float axisAlong0, float axisHash, int level)
+    {
+        for (int k = 0; k < chain.Count; k++)
+        {
+            int si = chain[k];
+            WSeg w = S[si];
+            float len = segs[si].pivotLength.w;
+            if (len < 1e-4f) continue;
+            var rng = new LRandom(Hash((uint)si, 0x7404u), 0x7404u + (uint)si);
+            int n = Mathf.FloorToInt(s.thornsPerMetre * len + rng.NextFloat());
+            Vector3 a = P[w.from], b = P[w.to], ax = segs[si].axisRadius0;
+            Vector3 ta = tang[k] * len, tb = tang[k + 1] * len;
+            for (int q = 0; q < n; q++)
+            {
+                float t = Mathf.Clamp01((q + rng.Range(0.1f, 0.9f)) / n);
+                float phi = rng.Range(0f, 2f * Mathf.PI);
+                float L = rng.Range(Mathf.Min(s.thornLength.x, s.thornLength.y), Mathf.Max(s.thornLength.x, s.thornLength.y));
+                Vector3 c, T;
+                if (straight) { c = Vector3.LerpUnclamped(a, b, t); T = ax; }
+                else
+                {
+                    Hermite(a, b, ta, tb, t, out c, out T);
+                    T = T.sqrMagnitude > 1e-10f ? T.normalized : ax;
+                }
+                float al = along[si] + t * len;
+                float r = RingRadius(Mathf.Lerp(w.r0, w.r1, t), t, al - axisAlong0, flare, ownR, parentR, isRoot, al, axisHash, s);
+                if (r < s.thornMinAxisRadius) continue;
+                Vector3 u = Vector3.ProjectOnPlane(Mathf.Abs(T.y) < 0.9f ? Vector3.up : Vector3.right, T).normalized;
+                Vector3 v = Vector3.Cross(T, u);
+                Vector3 dir = u * Mathf.Cos(phi) + v * Mathf.Sin(phi);
+                Vector3 e1 = Vector3.Cross(dir, T);                       // around the axis
+                float bR = Mathf.Min(s.thornBaseRadius, 0.8f * r);
+                Vector3 bc = c + dir * (0.8f * r);                        // the base sits a little inside the bark
+                Vector3 tipDir = (dir - T * 0.6f).normalized;             // hooked back toward the base of the axis
+                Vector3 tip = c + dir * r + tipDir * L;
+                int b0 = B.pos.Count;
+                for (int j = 0; j < 3; j++)
+                {
+                    float th = j * (2f * Mathf.PI / 3f);
+                    Vector3 rd = e1 * Mathf.Cos(th) + T * Mathf.Sin(th);
+                    B.pos.Add(bc + rd * bR);
+                    B.nrm.Add((rd + tipDir * 0.35f).normalized);
+                    B.tan.Add(new Vector4(tipDir.x, tipDir.y, tipDir.z, 1f));
+                    B.uv0.Add(new Vector4(phi * r + rd.x * bR, al, 0f, 0f));
+                    B.uv1.Add(new Vector4(si, t, w.level, 0f));
+                }
+                B.pos.Add(tip);
+                B.nrm.Add(tipDir);
+                B.tan.Add(new Vector4(e1.x, e1.y, e1.z, 1f));
+                B.uv0.Add(new Vector4(phi * r, al + L, 0f, 0f));
+                B.uv1.Add(new Vector4(si, t, 3f, 0f));
+                for (int j = 0; j < 3; j++)
+                {
+                    int i0 = b0 + j, i1 = b0 + (j + 1) % 3, i2 = b0 + 3;
+                    Vector3 gn = Vector3.Cross(B.pos[i1] - B.pos[i0], B.pos[i2] - B.pos[i0]);
+                    if (Vector3.Dot(gn, B.nrm[i0] + B.nrm[i1] + B.nrm[i2]) < 0f) { int sw = i0; i0 = i1; i1 = sw; }
+                    B.idx.Add(i0); B.idx.Add(i1); B.idx.Add(i2);
+                }
             }
         }
     }

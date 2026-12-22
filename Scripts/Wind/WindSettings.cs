@@ -125,6 +125,15 @@ public class WindSettings : ScriptableObject
 
     public ComputeShader compute;
 
+    [Header("Round things (WIND.md, Fluid mode)")]
+    [Tooltip("What a scene uses unless it says otherwise (WindField.mode).")]
+    public WindMode mode = WindMode.Cheap;
+    public WindFluidSettings fluid = new WindFluidSettings();
+    [Tooltip("Shaders/Compute/WindFluid.compute")]
+    public ComputeShader windFluidCompute;
+    [Tooltip("Shaders/Compute/Fluid2D.compute")]
+    public ComputeShader fluidCompute;
+
     [Header("Gust particles (WindGustParticles)")]
     [Tooltip("Shaders/Compute/WindParticles.compute")]
     public ComputeShader particleCompute;

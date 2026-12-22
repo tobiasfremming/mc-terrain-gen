@@ -222,6 +222,54 @@ MonoBehaviour:
     weedRibs: 1
     weedSpikeRadius: 0.0035
     weedSecondChance: 0
+  - name: white clover
+    heightScale: 0.32
+    widthScale: 0.6
+    tiltScale: 0.6
+    bendScale: 0.5
+    tipYellow: 0
+    clumpCellScale: 1
+    density: 0.25
+    strawColor: {r: 0.4, g: 0.5, b: 0.24, a: 1}
+    headColor: {r: 0.16, g: 0.36, b: 0.12, a: 1}
+    headLength: 0
+    headWidth: 1
+    headShape: 0
+    headSmoothness: 0.4
+    headTranslucency: 0.8
+    tipTaper: 0
+    nodeKinkDeg: 0
+    secondNodeChance: 0
+    brokenChance: 0
+    brokenFoldDeg: 95
+    pendantCount: 0
+    pendantStart: 0.72
+    pendantSplayDeg: 50
+    pendantDroop: 0.8
+    pendantPedicel: 0.03
+    pendantLength: 0.022
+    pendantWidth: 0.005
+    pendantSpread: 1
+    pendantSwing: 1.5
+    pendantFlutter: 0.15
+    pendantCurve: 0.5
+    flowerHead: 12
+    flowerHeadRadius: 0.02
+    flowerPetals: 3
+    flowerCupDeg: 38
+    flowerPetalWidth: 0.42
+    flowerCentreSize: 0.32
+    flowerCentreColor: {r: 0.95, g: 0.95, b: 0.9, a: 1}
+    flowerPetalColor2: {r: 0.2, g: 0.42, b: 0.14, a: 1}
+    flowerAccentColor: {r: 0.66, g: 0.52, b: 0.42, a: 1}
+    flowerAccentChance: 0.45
+    flowerHeadTiltDeg: 0
+    flowerBallBulge: 0.8
+    weedLeafLength: 0.065
+    weedLeafSag: 0.18
+    weedRibs: 1
+    weedSpikeRadius: 0.0095
+    weedSecondChance: 0
   typeMap: {fileID: 0}
   typeMapTile: 64
   wind: {fileID: 11400000, guid: 9196c0ebefee95e95701e3f21c1497bd, type: 2}
@@ -281,7 +329,7 @@ MonoBehaviour:
   strawLayer: {fileID: 0}
   flowerLayer: {fileID: 0}
   clusterCellSize: 2.8
-  clusterChance: 0.75
+  clusterChance: 0.9
   clusterRadius: {x: 0.35, y: 1}
   clusterStems: {x: 3, y: 12}
   clusterTilt: {x: 0.08, y: 0.18}
@@ -295,9 +343,10 @@ MonoBehaviour:
   clusterKindMix: 0.25
   clusterStemsPerM2: 0
   clusterEdgeHeight: 0
-  clusterLegacyKinds: 0
-  clusterLegacyChance: 0
+  clusterLegacyKinds: 4
+  clusterLegacyChance: 0.75
   clusterMixedPatchChance: 0.3
+  clusterLegacyMixed: 1
   clusterRagged: 0.4
   clusterFalloff: 0.5
   clusterStrayFraction: 0.35

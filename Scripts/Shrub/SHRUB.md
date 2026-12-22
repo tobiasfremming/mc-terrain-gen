@@ -23,6 +23,37 @@ the instanced mesh bark or procedural tube bark. The ShrubRenderer stays the def
    data path). The `''` / `_SHRUB_LEAF` variants stay byte-identical (identity base 566ccde3, PlantGates README). Passes: Forward, ShadowCaster, DepthOnly,
    DepthNormals (SSAO needs it), MotionVectors. Both read the same frames the compute wrote, so bark and leaves move as one.
 
+## Bramble (second species, 2026-12-22)
+
+`Config/Shrub/BrambleShrub.asset` + `BrambleShrubGrammar.asset`: 4-7 arching canes from a crown (bell-shaped arch bias,
+sideways kinks, small pitch kinks so the arch survives the walk), side shoots climbing off the arch, compound-leaf clusters
+on short stalks. Seeds 5, 17, 29, 44. Same leaf shader, wind and both draw paths as the hazel; no shader / compute change.
+Build knobs it turns on (all default OFF in `ShrubBuildSettings`, so the hazel builds bit-identical: harness digests over 14
+seeds):
+- **Rooting canes** (`rootCaneTips`, `tipBuryDepth` 0.22, `tipMinRise` 0.3): a level 0 axis that has risen and comes back
+  down is cut where it passes tipBuryDepth below y = 0; its end node is dead (continuation, laterals, markers dropped). A
+  cane that runs out of segments below y = 0 counts as rooted too. `ShrubData.GroundedTips` / `CaneCount` (CPU only).
+  `caneStiffness` (1) floors every stem segment's stiffness; `volumeMinHeight` (0.15 m) drops clusters near the ground.
+- **Wind on a rooted tip**: the springs cannot pin a point (every ancestor's rotation moves the tip; stiffness only scales
+  the bend to 0.45). So the tip is buried deep enough that the wind never pulls it out: harness TIPLIFT on seed 5, tip end
+  highest -15.5 / -5.6 / -5.4 cm at 9 / 20 / 30 m/s; the ground entry moves 10 / 19 / 20 cm (up to 16 cm up: the cane
+  slides in and out of the soil). A real pin needs a constraint in CSStep (both computes + `ShrubWindModel`).
+- **Prickles** (`thornsPerMetre` 40, `thornLength`, `thornBaseRadius`, `thornMinAxisRadius`, `thornMaxLevel` 1): 3-sided
+  cones baked into the LOD0 bark after each axis (`EmitThorns`), UV1 = (segment, t, level; tip vertex level 3 = the young
+  tint), UV0.z = 0 (non-ring, like the tip cap). Not in LOD1/2, not in the tube bark (`_SHRUB_TUBE` has no prickles).
+- **Compound leaves** (`leafletsPerLeaf` (3, 5), `leafletSpread` 52, `leafletOuterScale` 0.7): `PlaceCompoundLeaves` spends
+  a volume's budget as palmate leaves; the leaflets are ordinary leaf records sharing one petiole base on the twig and one
+  thinning rank, fanned around the leaf's face (terminal on a longer stalk, outer ones smaller, drooping).
+- **Seating** (`ShrubGround`): GrassLab puts a bramble on the least-squares plane of the ground within
+  `brambleGroundRadius` (1.3 m): origin on the plane, up = its normal. Exact on a planar slope; on curved ground the entry
+  error is the ground's departure from the plane (offline: <= 1.9 cm on test bumps), well inside the 22 cm bury.
+- Budget (harness, 11 seeds): bark LOD0 5.6k-9.4k vertices (530-860 prickles = 2.1k-3.5k of them), leaves 330-640
+  (100-180 compound leaves); the hazel is 10k-24k bark vertices and ~1340 leaves.
+- GrassLab: `brambleSpecies`, `brambleSpots` (3), `brambleGroundRadius`; ShrubRenderers (in the shared list, so J K 1-6 H
+  apply) and a second ShrubSystem (`_brambleSystem`, F3 / H / K / ticks via `ForSystems`).
+- Harness: `python run_shrub.py --species ../../../Config/Shrub/BrambleShrub.asset --dump --plot-seeds 1,2,3,4,5,6,7,8`
+  (reads the species' build settings and seeds; `habit:` and `TIPLIFT` lines).
+
 ## Data layouts (std430; mirrors in `ShrubData.cs` and `Shaders/Compute/ShrubCommon.hlsl`)
 
 - `ShrubSegment` 80 B: pivot+length, axis+r0, side+r1, wind (stiffness, arc length, hash, t on parent), parent, level,
@@ -75,7 +106,7 @@ Wind is sampled from WindCommon at each segment's middle and each volume centre;
 `int AddVariant(uint seed)` (ShrubBuild once; add every variant before the instances: a late one repacks and resets every
 wind slot); `int AddInstance(variant, pos, rot, scale)` (-1 when full; free list, sub-range SetData); `RemoveInstance(id)`;
 `SetWindDistance(m)`; toggles `drawEnabled, drawBark, drawLeaves, leafShadows, barkShadows, windStep, occlusionCulling,
-debugView, barkMode (Mesh | Tubes), statsCamera`; `Stats` (`ShrubSystemStats`, read back twice a second from the stats camera).
+debugView, barkMode (Mesh | Tubes), statsCamera, collectStats` (stats copies + readbacks only while on; GrassLab = F1 HUD shown); `Stats` (`ShrubSystemStats`, read back twice a second from the stats camera).
 
 **Buffers / records** (std430; C# `ShrubData.cs`, HLSL `ShrubCommon.hlsl`, CPU mirror `ShrubSystemCpu` / `ShrubTubeCpu`):
 | Buffer | Record | Lab size |

@@ -3,12 +3,12 @@ public static class Program {
   static int Main(string[] args) {
     string text = System.IO.File.ReadAllText(args[0]);
     if (!LSystemParser.TryParse(text, out var g, out var errs)) { foreach (var e in errs) Console.WriteLine("ERR " + e); return 1; }
-    var s = new ShrubBuildSettings();
-    // quick sanity of the patched turtle: F then +(90) F should go left
-    var seeds = new List<uint>(); for (uint i = 1; i <= 8; i++) seeds.Add(i); seeds.AddRange(new uint[]{11,23,37,41,59,73});
+    var s = Species.Build();
+    uint[] vseeds = Species.VariantSeeds();
+    var seeds = new List<uint>(); for (uint i = 1; i <= 8; i++) seeds.Add(i); foreach (uint v in vseeds) if (!seeds.Contains(v)) seeds.Add(v);
     Console.WriteLine("seed  rawH  fit  H    W    stems gSeg tSeg vols leaves bVerts bTris maxLvl maxDepth stray lean minY trunc  leafVolMin/Max");
     foreach (uint seed in seeds) {
-      var rw = new LSystemRewriter(); var word = rw.Rewrite(g, g.DefaultIterations, seed, 0u);
+      var rw = new LSystemRewriter(); var word = rw.Rewrite(g, Species.Iterations(g), seed, 0u);
       var skel = TurtleInterpreter.Build(word, ShrubBuild.Turtle);
       int stray = skel.Markers.Count(m => m.Symbol != 'V');
       float rawH = skel.Nodes.Max(n => n.Position.y);
@@ -21,12 +21,14 @@ public static class Program {
       int lmin = d.Volumes.Min(v => v.leafCount), lmax = d.Volumes.Max(v => v.leafCount);
       Console.WriteLine($"{seed,4} {rawH,5:F2} {d.FitScale,4:F2} {d.Height,4:F2} {d.Width,4:F2} {stems,5} {d.GrammarSegmentCount,4} {d.Segments.Length,4} {d.Volumes.Length,4} {d.Leaves.Length,6} {bg.Positions.Length,6} {bg.Indices.Length/3,5} {d.MaxLevel,6} {d.DepthStart.Length-2,8} {stray,5} {lean,4:F0}/{leanM:F2} {minY,5:F2} {rw.Truncated} {lmin}/{lmax}  iters {rw.CompletedIterations}");
       Check(d, s, skel, seed);
-      { var rw2 = new LSystemRewriter(); var sk2 = TurtleInterpreter.Build(rw2.Rewrite(g, g.DefaultIterations, seed, 0u), ShrubBuild.Turtle);
+      { var rw2 = new LSystemRewriter(); var sk2 = TurtleInterpreter.Build(rw2.Rewrite(g, Species.Iterations(g), seed, 0u), ShrubBuild.Turtle);
         var d2 = ShrubBuild.BuildFromSkeleton(sk2, s, seed, false);
         bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
         Console.WriteLine("     deterministic " + same + "  bytes seg " + d.Segments.Length*80 + " leaves " + d.Leaves.Length*32 + " vols " + d.Volumes.Length*80 + " leafSize " + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeaf>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegment>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeafVolume>()); }
+      Console.WriteLine("     digest " + Digest(d).ToString("X16"));
       TubeVerts(d);
-      if (seed == 11u) TubeChecks(d, s);
+      Habit(d);
+      if (seed == vseeds[0]) TubeChecks(d, s);
       if (args.Length > 1) Dump(d, args[1] + "/dump_" + seed + ".txt");
     }
     return 0;
@@ -101,6 +103,32 @@ public static class Program {
             if (o > 0f) { outBox++; worstOut = Math.Max(worstOut, o); } else minSlack = Math.Min(minSlack, -o); } } }
     Console.WriteLine($"     TUBEBOX outside {outBox} worst {worstOut * 1000f:F3} mm (rest, 20 m/s, 30 m/s gusts; bins 0-1)");
     Console.WriteLine($"     TUBETEST rings {rings} (sunk {sunk}) worst centre {wc * 1000f:F4} mm radius {wr * 1000f:F4} mm at {at} | joints {joints} bad {bad} order {order} (wind moved them up to {moved * 100f:F1} cm) | leaf base {wl * 1000f:F3} mm | NaN {nanT}");
+  }
+
+  // Bramble (2026-12-22) habit stats, printed for every species: canes and rooted tips (tip end depth, must be the
+  // species' -tipBuryDepth), the lowest point of everything that is NOT a rooted cane (side shoots, volume twigs, leaf
+  // bases: should stay above ground), prickles (thorn tip vertices) and compound leaves (distinct petiole bases).
+  static void Habit(ShrubData d) {
+    var bg = d.BarkGeometry; var rootedAxis = new HashSet<int>(); var tipY = new List<float>();
+    foreach (int gt in d.GroundedTips) { rootedAxis.Add(d.Segments[gt].axisStart); tipY.Add(d.Segments[gt].End.y); }
+    float lowOther = 1e9f; for (int i = 0; i < d.Segments.Length; i++) { var x = d.Segments[i]; if (x.parent < 0 || (x.level == 0 && rootedAxis.Contains(x.axisStart))) continue; lowOther = Math.Min(lowOther, Math.Min(x.Pivot.y, x.End.y) - x.axisRadius0.w); }
+    int thorns = 0; for (int i = 0; i < bg.Positions.Length; i++) if (bg.Uv0[i].z == 0f && bg.Uv1[i].z == 3f && d.Segments[(int)(bg.Uv1[i].x + 0.5f)].level <= 1) thorns++;
+    var bases = new HashSet<(uint, Vector3)>(); float lowLeaf = 1e9f;
+    foreach (var L in d.Leaves) { bases.Add((L.segmentT, L.localPos)); lowLeaf = Math.Min(lowLeaf, (d.Volumes[L.Volume].AttachPoint + L.localPos).y); }
+    float lowVol = 1e9f; foreach (var v in d.Volumes) lowVol = Math.Min(lowVol, v.Centre.y - v.radii.y);
+    Console.WriteLine($"     habit: canes {d.CaneCount} rooted {d.GroundedTips.Length}" + (tipY.Count > 0 ? $" (tip y {tipY.Min():F3}..{tipY.Max():F3})" : "") + $" | lowest non-rooted axis {lowOther:F3} leaf base {lowLeaf:F3} volume bottom {lowVol:F3} | thorns {thorns} | leaves {d.Leaves.Length} on {bases.Count} petiole bases ({d.Leaves.Length / (float)Math.Max(1, bases.Count):F2} per base)");
+  }
+
+  // FNV-1a over every record and bark stream (LOD0 + LODs + tubes): compare two builds bit for bit (identity checks).
+  static ulong Digest(ShrubData d) {
+    ulong h = 1469598103934665603UL;
+    void B(byte[] b) { foreach (byte x in b) { h ^= x; h *= 1099511628211UL; } }
+    void Arr<T>(T[] a) where T : struct { if (a == null) return; int n = System.Runtime.InteropServices.Marshal.SizeOf<T>(); var buf = new byte[n * a.Length];
+      var hd = System.Runtime.InteropServices.GCHandle.Alloc(a, System.Runtime.InteropServices.GCHandleType.Pinned);
+      try { System.Runtime.InteropServices.Marshal.Copy(hd.AddrOfPinnedObject(), buf, 0, buf.Length); } finally { hd.Free(); } B(buf); }
+    void G(ShrubBarkGeometry g) { Arr(g.Positions); Arr(g.Normals); Arr(g.Tangents); Arr(g.Uv0); Arr(g.Uv1); Arr(g.Indices); }
+    Arr(d.Segments); Arr(d.DepthStart); Arr(d.Volumes); Arr(d.Leaves); Arr(d.Tubes); G(d.BarkGeometry); foreach (var g in d.BarkLodGeometry) G(g);
+    return h;
   }
 
   static void Dump(ShrubData d, string path) {

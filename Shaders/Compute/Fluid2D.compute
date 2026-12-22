@@ -1,0 +1,315 @@
+// 2D fluid on a grid: Mark J. Harris, "Fast Fluid Dynamics Simulation on the GPU" (GPU Gems, chapter 38), after Jos Stam's Stable Fluids.
+// Scripts/Fluid/FluidSim2D.cs runs the kernels in the chapter's order; Scripts/Fluid/FLUID.md says what each does and what is added.
+//   velocity m/s at cell centres (collocated grid, as the chapter), y up; dye rgb + a = temperature above the surroundings (K)
+//   _Solid  x > 0.5 solid, yz the solid's own velocity (m/s), w drag (1/m, CSDrag: things air passes through, slowed toward yz)
+//   _Background  optional: a wind this fluid is the difference from. Both carry the fluid, and walls and drag act on their sum.
+// The chapter keeps a border of cells that hold minus their neighbour's velocity and their neighbour's pressure. Here a cell asks for a solid
+// neighbour's value and gets the same two (VelAt, PressureAt), so the box and obstacles of any shape share one rule.
+#pragma kernel CSAdvectVelocity
+#pragma kernel CSAdvectDye
+#pragma kernel CSDiffuse
+#pragma kernel CSSplatVelocity
+#pragma kernel CSSplatDye
+#pragma kernel CSDrag
+#pragma kernel CSCurl
+#pragma kernel CSForces
+#pragma kernel CSDivergence
+#pragma kernel CSPressure
+#pragma kernel CSProject
+#pragma kernel CSGhostVelocity
+#pragma kernel CSGhostDye
+#pragma kernel CSClear
+#pragma kernel CSView
+
+#define MAX_SPLATS 16
+
+Texture2D<float2> _Velocity;
+Texture2D<float2> _Before;       // the diffusion's right-hand side
+Texture2D<float4> _Dye;
+Texture2D<float> _Pressure;
+Texture2D<float> _Divergence;
+Texture2D<float> _Curl;
+Texture2D<float4> _Solid;
+Texture2D<float4> _Background;
+SamplerState sampler_linear_clamp;
+
+RWTexture2D<float2> _VelocityOut;
+RWTexture2D<float4> _DyeOut;
+RWTexture2D<float> _ScalarOut;
+RWTexture2D<float4> _ViewOut;
+
+int2 _Size;
+int _Open;           // 1: air passes the edges of the box, 0: walls
+int _HasBackground;
+int _Sharp;          // 1: velocity is carried with a sharper filter
+float2 _Inflow;      // m/s, what comes in over an open edge
+float _Dt, _Dx;
+float2 _Keep;        // share left after this step: velocity, dye
+float _Alpha, _RBeta;
+float _Vorticity;
+float4 _Buoyancy;    // x lift per K, y weight per unit of dye (m/s^2)
+int _SplatCount;
+float4 _SplatAt[MAX_SPLATS];     // xy centre (cells), z 1 / radius^2 (1 / cells^2), w spin (m/s per cell from the centre)
+float4 _SplatPush[MAX_SPLATS];   // xy m/s
+float4 _SplatDye[MAX_SPLATS];    // rgb dye, a K
+int2 _ViewSize;
+int _ViewMode;
+float _ViewScale;
+
+bool Outside(int2 p) { return any(p < 0) || any(p >= _Size); }
+bool IsSolid(int2 p) { return Outside(p) ? _Open == 0 : _Solid[p].x > 0.5; }
+
+float2 BackgroundAt(int2 p) { return _HasBackground ? _Background.SampleLevel(sampler_linear_clamp, (p + 0.5) / _Size, 0.0).xy : 0.0; }
+
+// An open edge the inflow blows in over: a wall that moves with the inflow, so it pushes the air inside even from rest.
+bool Upwind(int2 p) { return _Open && dot(_Inflow, (float2)(p - clamp(p, 0, _Size - 1))) < 0.0; }
+
+// No-slip: the wall lies halfway to a solid neighbour, so that neighbour mirrors the velocity (chapter: scale -1). Open edge: as here.
+float2 VelAt(int2 p, float2 here)
+{
+    if (Outside(p)) return Upwind(p) ? 2.0 * _Inflow - here : _Open ? here : -here;
+    float4 s = _Solid[p];
+    return s.x > 0.5 ? 2.0 * (s.yz - BackgroundAt(p)) - here : _Velocity[p];
+}
+
+// Pure Neumann: no pressure difference across a wall (chapter: scale +1). Open edge: 0.
+float PressureAt(int2 p, float here)
+{
+    if (Outside(p)) return _Open && !Upwind(p) ? 0.0 : here;
+    return _Solid[p].x > 0.5 ? here : _Pressure[p];
+}
+
+// ---- 1. advection: follow the velocity back in time and take what was there
+
+float2 BackTrace(int2 id) { return id + 0.5 - _Dt / _Dx * (_Velocity[id] + BackgroundAt(id)); }
+
+// Catmull-Rom over 4 x 4 cells, kept within the 4 nearest so it cannot overshoot: blurs small wakes far less than the bilinear read.
+float2 SharpVelocity(float2 x)
+{
+    float2 q = x - 0.5, i = floor(q), f = q - i;
+    float2 w[4] = { f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (-2.5 + 1.5 * f), f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (-0.5 + 0.5 * f) };
+    float2 sum = 0.0, lo = 1e9, hi = -1e9;
+    for (int b = 0; b < 4; b++)
+        for (int a = 0; a < 4; a++)
+        {
+            float2 v = _Velocity[clamp((int2)i + int2(a - 1, b - 1), 0, _Size - 1)];
+            sum += v * (w[a].x * w[b].y);
+            if ((a == 1 || a == 2) && (b == 1 || b == 2)) { lo = min(lo, v); hi = max(hi, v); }
+        }
+    return clamp(sum, lo, hi);
+}
+
+[numthreads(8, 8, 1)]
+void CSAdvectVelocity(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    if (IsSolid(id)) { _VelocityOut[id] = 0.0; return; }
+    float2 x = BackTrace(id), size = _Size;
+    float2 v;
+    if (_Open && (any(x < 0.0) || any(x > size))) v = _Inflow;
+    else
+    {
+        x = clamp(x, 0.0, size);
+        if (_Sharp) v = SharpVelocity(x); else v = _Velocity.SampleLevel(sampler_linear_clamp, x / size, 0.0);
+        float2 wall = min(x, size - x);
+        if (!_Open) v *= saturate(2.0 * min(wall.x, wall.y));   // the mirrored border: 0 at the wall itself
+    }
+    _VelocityOut[id] = v * _Keep.x;
+}
+
+[numthreads(8, 8, 1)]
+void CSAdvectDye(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    if (IsSolid(id)) { _DyeOut[id] = 0.0; return; }
+    float2 x = BackTrace(id), size = _Size;
+    float4 d = 0.0;
+    if (!(_Open && (any(x < 0.0) || any(x > size)))) d = _Dye.SampleLevel(sampler_linear_clamp, clamp(x, 0.0, size) / size, 0.0);
+    _DyeOut[id] = d * _Keep.y;
+}
+
+// ---- 2. viscous diffusion, one Jacobi iteration: alpha = dx^2 / (nu dt), beta = 4 + alpha
+
+[numthreads(8, 8, 1)]
+void CSDiffuse(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    if (IsSolid(id)) { _VelocityOut[id] = 0.0; return; }
+    float2 c = _Velocity[id];
+    float2 sum = VelAt(id + int2(-1, 0), c) + VelAt(id + int2(1, 0), c) + VelAt(id + int2(0, -1), c) + VelAt(id + int2(0, 1), c);
+    _VelocityOut[id] = (sum + _Alpha * _Before[id]) * _RBeta;
+}
+
+// ---- 3. forces: gaussian pushes; vorticity confinement; buoyancy
+
+[numthreads(8, 8, 1)]
+void CSSplatVelocity(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    float2 v = _Velocity[id];
+    for (int i = 0; i < _SplatCount; i++) { float2 d = id + 0.5 - _SplatAt[i].xy; v += (_SplatPush[i].xy + _SplatAt[i].w * float2(-d.y, d.x)) * exp(-dot(d, d) * _SplatAt[i].z); }
+    _VelocityOut[id] = IsSolid(id) ? 0.0 : v;
+}
+
+[numthreads(8, 8, 1)]
+void CSSplatDye(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    float4 c = _Dye[id];
+    for (int i = 0; i < _SplatCount; i++) { float2 d = id + 0.5 - _SplatAt[i].xy; c += _SplatDye[i] * exp(-dot(d, d) * _SplatAt[i].z); }
+    _DyeOut[id] = IsSolid(id) ? 0.0 : c;
+}
+
+// Things air passes through (a crown, a body smaller than a few cells): slowed toward their own velocity, drag ~ speed^2, stable at any step.
+[numthreads(8, 8, 1)]
+void CSDrag(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    if (IsSolid(id)) { _VelocityOut[id] = 0.0; return; }
+    float4 s = _Solid[id];
+    float2 v = _Velocity[id];
+    if (s.w > 0.0)
+    {
+        float2 bg = BackgroundAt(id), rel = v + bg - s.yz;
+        v = s.yz + rel / (1.0 + s.w * length(rel) * _Dt) - bg;
+    }
+    _VelocityOut[id] = v;
+}
+
+[numthreads(8, 8, 1)]
+void CSCurl(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    float2 c = _Velocity[id];
+    float2 l = VelAt(id + int2(-1, 0), c), r = VelAt(id + int2(1, 0), c), b = VelAt(id + int2(0, -1), c), t = VelAt(id + int2(0, 1), c);
+    _ScalarOut[id] = IsSolid(id) ? 0.0 : 0.5 / _Dx * ((r.y - l.y) - (t.x - b.x));
+}
+
+float CurlAt(int2 p) { return abs(_Curl[clamp(p, 0, _Size - 1)]); }
+
+[numthreads(8, 8, 1)]
+void CSForces(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    if (IsSolid(id)) { _VelocityOut[id] = 0.0; return; }
+    // toward the middle of each swirl, turned a quarter: speeds up the swirls the grid wears down
+    float2 f = 0.5 / _Dx * float2(CurlAt(id + int2(0, 1)) - CurlAt(id + int2(0, -1)), CurlAt(id + int2(1, 0)) - CurlAt(id + int2(-1, 0)));
+    f *= rsqrt(max(2.4414e-4, dot(f, f)));
+    f *= _Vorticity * _Dx * _Curl[id] * float2(1.0, -1.0);
+    float4 d = _Dye[id];
+    f.y += _Buoyancy.x * d.a - _Buoyancy.y * dot(d.rgb, 1.0 / 3.0);
+    _VelocityOut[id] = _Velocity[id] + _Dt * f;
+}
+
+// ---- 4. pressure and projection
+
+[numthreads(8, 8, 1)]
+void CSDivergence(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    float2 c = _Velocity[id];
+    float2 l = VelAt(id + int2(-1, 0), c), r = VelAt(id + int2(1, 0), c), b = VelAt(id + int2(0, -1), c), t = VelAt(id + int2(0, 1), c);
+    _ScalarOut[id] = IsSolid(id) ? 0.0 : 0.5 / _Dx * ((r.x - l.x) + (t.y - b.y));
+}
+
+// one Jacobi iteration: alpha = -dx^2, beta = 4
+[numthreads(8, 8, 1)]
+void CSPressure(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    float c = _Pressure[id];
+    float sum = PressureAt(id + int2(-1, 0), c) + PressureAt(id + int2(1, 0), c) + PressureAt(id + int2(0, -1), c) + PressureAt(id + int2(0, 1), c);
+    _ScalarOut[id] = IsSolid(id) ? 0.0 : (sum + _Alpha * _Divergence[id]) * _RBeta;
+}
+
+[numthreads(8, 8, 1)]
+void CSProject(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    float c = _Pressure[id];
+    float2 grad = 0.5 / _Dx * float2(PressureAt(id + int2(1, 0), c) - PressureAt(id + int2(-1, 0), c), PressureAt(id + int2(0, 1), c) - PressureAt(id + int2(0, -1), c));
+    _VelocityOut[id] = IsSolid(id) ? 0.0 : _Velocity[id] - grad;
+}
+
+// ---- solid cells hold what the advection's bilinear read should meet there: the mirrored velocity, the neighbours' dye
+
+static const int2 kNext[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+
+[numthreads(8, 8, 1)]
+void CSGhostVelocity(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    float2 v = _Velocity[id];
+    if (_Solid[id].x > 0.5)
+    {
+        float2 sum = 0.0; float n = 0.0;
+        for (int i = 0; i < 4; i++) { int2 p = id + kNext[i]; if (!Outside(p) && _Solid[p].x <= 0.5) { sum += _Velocity[p]; n += 1.0; } }
+        float2 wall = _Solid[id].yz - BackgroundAt(id);
+        v = n > 0.0 ? 2.0 * wall - sum / n : wall;
+    }
+    _VelocityOut[id] = v;
+}
+
+[numthreads(8, 8, 1)]
+void CSGhostDye(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Size)) return;
+    float4 d = _Dye[id];
+    if (_Solid[id].x > 0.5)
+    {
+        float4 sum = 0.0; float n = 0.0;
+        for (int i = 0; i < 4; i++) { int2 p = id + kNext[i]; if (!Outside(p) && _Solid[p].x <= 0.5) { sum += _Dye[p]; n += 1.0; } }
+        d = n > 0.0 ? sum / n : 0.0;
+    }
+    _DyeOut[id] = d;
+}
+
+[numthreads(8, 8, 1)]
+void CSClear(uint3 tid : SV_DispatchThreadID)
+{
+    if (any((int2)tid.xy >= _Size)) return;
+    _ScalarOut[tid.xy] = 0.0;
+}
+
+// ---- a picture of the state: 0 dye, 1 velocity, 2 pressure, 3 swirl
+
+[numthreads(8, 8, 1)]
+void CSView(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _ViewSize)) return;
+    float2 uv = (id + 0.5) / _ViewSize;
+    int2 cell = min((int2)(uv * _Size), _Size - 1);
+    float3 o;
+    if (_Solid[cell].x > 0.5) o = 0.32;
+    else if (_ViewMode == 1)
+    {
+        float2 v = _Velocity.SampleLevel(sampler_linear_clamp, uv, 0.0) * _ViewScale;
+        float s = length(v), a = atan2(v.y, v.x);
+        o = saturate(s) * (0.55 + 0.45 * cos(a - float3(0.0, 2.0944, 4.1888)));
+    }
+    else if (_ViewMode >= 2)
+    {
+        float v = (_ViewMode == 2 ? _Pressure.SampleLevel(sampler_linear_clamp, uv, 0.0) : _Curl.SampleLevel(sampler_linear_clamp, uv, 0.0)) * _ViewScale;
+        o = lerp(float3(0.93, 0.93, 0.90), v < 0.0 ? float3(0.13, 0.32, 0.66) : float3(0.74, 0.20, 0.17), saturate(abs(v)));
+    }
+    else
+    {
+        float4 d = _Dye.SampleLevel(sampler_linear_clamp, uv, 0.0);
+        o = 1.0 - exp(-max(d.rgb, 0.0) * _ViewScale);
+    }
+    _ViewOut[id] = float4(o, 1.0);
+}

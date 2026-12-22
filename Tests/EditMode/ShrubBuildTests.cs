@@ -219,5 +219,206 @@ namespace TerrainGen.Tests
             }
             finally { Release(d); }
         }
+
+        // ---- bramble (2026-12-22): rooting canes, prickles, compound leaves; one seed per test --------------------------
+        const string BramblePath = "Assets/TerrainGen/Config/Shrub/BrambleShrub.asset";
+
+        static ShrubSpecies Bramble()
+        {
+            var s = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(BramblePath);
+            Assert.That(s, Is.Not.Null, BramblePath);
+            Assert.That(s.grammar, Is.Not.Null, "bramble grammar");
+            Assert.That(s.grammar.IsValid, Is.True, "bramble grammar parses");
+            Assert.That(s.build.rootCaneTips, Is.True, "bramble roots its cane tips");
+            return s;
+        }
+
+        static ShrubData BuildBramble(uint seed)
+        {
+            ShrubData d = ShrubBuild.Build(Bramble(), seed);
+            Assert.That(d.Truncated, Is.False, "rewriter truncated");
+            Assert.That(d.CaneCount, Is.GreaterThanOrEqualTo(4), "canes");
+            return d;
+        }
+
+        // Every cane comes back down and ends tipBuryDepth under the ground (offline harness: 64 / 64 canes over 11 seeds).
+        [Test]
+        public void Bramble_EveryCaneRootsBelowGround()
+        {
+            ShrubSpecies sp = Bramble();
+            ShrubData d = BuildBramble(5u);
+            try
+            {
+                Assert.That(d.GroundedTips.Length, Is.EqualTo(d.CaneCount), "rooted tips / canes");
+                foreach (int gi in d.GroundedTips)
+                {
+                    ShrubSegment sg = d.Segments[gi];
+                    Assert.That(sg.level, Is.EqualTo(0), "a rooted tip is on a cane");
+                    Assert.That(sg.End.y, Is.EqualTo(-sp.build.tipBuryDepth).Within(1e-3f), "tip depth, segment " + gi);
+                    Assert.That(sg.Pivot.y, Is.GreaterThan(sg.End.y), "the tip goes down into the ground");
+                    for (int c = 0; c < d.Segments.Length; c++)
+                        Assert.That(d.Segments[c].parent, Is.Not.EqualTo(gi), "nothing grows on past a buried tip");
+                }
+            }
+            finally { Release(d); }
+        }
+
+        // Only the canes go into the soil: side shoots, petiole twigs, leaves and volumes stay above it.
+        [Test]
+        public void Bramble_OnlyCanesEnterTheGround()
+        {
+            ShrubData d = BuildBramble(17u);
+            try
+            {
+                var rooted = new HashSet<int>();
+                foreach (int gi in d.GroundedTips) rooted.Add(d.Segments[gi].axisStart);
+                for (int i = 0; i < d.Segments.Length; i++)
+                {
+                    ShrubSegment x = d.Segments[i];
+                    if (x.parent < 0 || (x.level == 0 && rooted.Contains(x.axisStart))) continue;
+                    Assert.That(Mathf.Min(x.Pivot.y, x.End.y), Is.GreaterThan(0.05f), "segment " + i + " (level " + x.level + ") under the ground");
+                }
+                foreach (ShrubLeaf l in d.Leaves)
+                    Assert.That((d.Volumes[l.Volume].AttachPoint + l.localPos).y, Is.GreaterThan(0.05f), "leaf base under the ground");
+            }
+            finally { Release(d); }
+        }
+
+        // Prickles: in the LOD0 bark only, each vertex tagged with a real segment of level <= thornMaxLevel and its t, and
+        // within (radius + prickle length) of that segment's line, so the wind carries them with the bark.
+        [Test]
+        public void Bramble_ThornsSitOnTheirSegment()
+        {
+            ShrubSpecies sp = Bramble();
+            ShrubData d = BuildBramble(29u);
+            try
+            {
+                ShrubBarkGeometry g = d.BarkGeometry;
+                int tips = 0;
+                float reach = Mathf.Max(sp.build.thornLength.x, sp.build.thornLength.y) * 1.05f + 0.002f;
+                for (int i = 0; i < g.Positions.Length; i++)
+                {
+                    if (g.Uv0[i].z != 0f) continue;                   // ring vertex
+                    int id = Mathf.RoundToInt(g.Uv1[i].x);
+                    ShrubSegment sg = d.Segments[id];
+                    if (!(g.Uv1[i].z == 3f && sg.level <= 1)) continue;   // a tip cap, not a prickle tip
+                    tips++;
+                    Assert.That(sg.level, Is.LessThanOrEqualTo(sp.build.thornMaxLevel), "prickle on level " + sg.level);
+                    Assert.That(g.Uv1[i].y, Is.InRange(0f, 1f), "prickle t");
+                    Vector3 a = sg.Pivot, b = sg.End, p = g.Positions[i];
+                    float t = Mathf.Clamp01(Vector3.Dot(p - a, b - a) / Mathf.Max(1e-12f, (b - a).sqrMagnitude));
+                    float dist = (a + (b - a) * t - p).magnitude;
+                    float r = Mathf.Max(sg.axisRadius0.w, sg.sideRadius1.w) * 1.8f;   // lumps, collar
+                    Assert.That(dist, Is.LessThan(r + reach + 0.08f * sg.Length), "prickle tip " + i + " far from segment " + id);
+                }
+                Assert.That(tips, Is.GreaterThan(100), "prickles in LOD0");
+                foreach (ShrubBarkGeometry lod in d.BarkLodGeometry)
+                    for (int i = 0; i < lod.Positions.Length; i++)
+                        Assert.That(!(lod.Uv0[i].z == 0f && lod.Uv1[i].z == 3f && d.Segments[Mathf.RoundToInt(lod.Uv1[i].x)].level <= 1), "prickle in a distance LOD");
+            }
+            finally { Release(d); }
+        }
+
+        // Compound leaves: the leaflets of one leaf share their petiole base (segment, t, position) and thinning rank;
+        // 1..leafletsPerLeaf.y per base and mostly 3 or 5; all on volume twigs; the budget holds.
+        [Test]
+        public void Bramble_LeafletsShareOnePetioleBase()
+        {
+            ShrubSpecies sp = Bramble();
+            ShrubData d = BuildBramble(44u);
+            try
+            {
+                Assert.That(d.Leaves.Length, Is.LessThanOrEqualTo(sp.build.maxLeaves));
+                var groups = new Dictionary<(uint, Vector3), List<ShrubLeaf>>();
+                foreach (ShrubLeaf l in d.Leaves)
+                {
+                    Assert.That(d.Segments[l.Segment].level, Is.GreaterThanOrEqualTo(3), "leaflet off a volume twig");
+                    var key = (l.segmentT, l.localPos);
+                    if (!groups.TryGetValue(key, out var list)) groups[key] = list = new List<ShrubLeaf>();
+                    list.Add(l);
+                }
+                int odd = 0;
+                foreach (var kv in groups)
+                {
+                    Assert.That(kv.Value.Count, Is.InRange(1, sp.build.leafletsPerLeaf.y), "leaflets per leaf");
+                    if (kv.Value.Count == 3 || kv.Value.Count == 5) odd++;
+                    uint rank = kv.Value[0].volumeRank >> 16;
+                    foreach (ShrubLeaf l in kv.Value) Assert.That(l.volumeRank >> 16, Is.EqualTo(rank), "leaflets thin together");
+                }
+                Assert.That(odd, Is.GreaterThan(groups.Count * 2 / 3), "palmate 3 / 5 (the last leaf of a volume takes the remainder)");
+            }
+            finally { Release(d); }
+        }
+
+        // Wind: the canes may sway but a rooted tip never comes out of the soil (30 m/s gusting, 3 s; harness TIPLIFT:
+        // the tip end rises at most ~16 cm of its 22 cm).
+        [Test]
+        public void Bramble_TipsStayBuriedIn30msGusts()
+        {
+            ShrubData d = BuildBramble(5u);
+            try
+            {
+                var st = ShrubWindModel.CreateState(d);
+                const float dt = 1f / 60f;
+                ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true);
+                for (int k = 0; k < 180; k++)
+                {
+                    float t = k * dt;
+                    ShrubWindModel.Step(d, st, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(t * 3f + p.x)), 0f, 9f * Mathf.Cos(t * 2.3f), 1f), dt, t, false);
+                    foreach (int gi in d.GroundedTips)
+                    {
+                        Vector3 end = ShrubWindModel.MovePoint(st.frames[gi], d.Segments[gi], 1f, d.Segments[gi].End);
+                        Assert.That(end.y, Is.LessThan(0f), "tip of segment " + gi + " out of the soil at " + t + " s");
+                    }
+                }
+            }
+            finally { Release(d); }
+        }
+
+        // The ShrubSystem instance box holds a seated (tilted) bramble in a 30 m/s pose (rule: every bound holds every
+        // wind pose); the lab tilts brambles onto the ground plane.
+        [Test]
+        public void Bramble_InstanceBoundsHoldWindPose()
+        {
+            ShrubData d = BuildBramble(17u);
+            try
+            {
+                var p = ShrubSystemCpu.Pack(new[] { d });
+                var pos = new Vector3(2f, 0.5f, 1f);
+                Quaternion rot = ShrubGround.TiltTo(new Vector3(-0.2f, 1f, 0.1f).normalized);
+                Bounds b = ShrubSystemCpu.InstanceBounds(p.variants[0], pos, rot, 1f);
+                var st = ShrubWindModel.CreateState(d);
+                const float dt = 1f / 60f;
+                ShrubWindModel.Step(d, st, x => Vector4.zero, dt, 0f, true);
+                for (int k = 0; k < 180; k++) ShrubWindModel.Step(d, st, x => new Vector4(30f, 0f, 0f, 1f), dt, k * dt, false);
+                for (int i = 0; i < d.Segments.Length; i++)
+                    foreach (float t in new[] { 0f, 1f })
+                    {
+                        Vector3 w = pos + ShrubGround.Rotate(rot, ShrubWindModel.LinePoint(d, st, i, t));
+                        Assert.That(b.Contains(w) || (b.ClosestPoint(w) - w).magnitude < 1e-4f, "segment " + i + " t " + t + " at " + w + " outside " + b);
+                    }
+            }
+            finally { Release(d); }
+        }
+
+        // ShrubGround: on a planar slope the fit is the plane, and a seated bramble's cane entries meet the ground.
+        [Test]
+        public void ShrubGround_SeatsBrambleOnASlope()
+        {
+            System.Func<float, float, float> ground = (x, z) => 3f + 0.2f * x - 0.1f * z;
+            ShrubGround.FitPlane(ground, 4f, -2f, 1.3f, 8, out float y0, out Vector3 n);
+            Assert.That(y0, Is.EqualTo(ground(4f, -2f)).Within(1e-4f), "height over the crown");
+            Vector3 want = new Vector3(-0.2f, 1f, 0.1f).normalized;
+            Assert.That(Vector3.Angle(n, want), Is.LessThan(0.05f), "plane normal");
+            Quaternion q = ShrubGround.TiltTo(n);
+            Assert.That(Vector3.Angle(ShrubGround.Rotate(q, Vector3.up), n), Is.LessThan(0.05f), "tilt takes up to the normal");
+            ShrubData d = BuildBramble(29u);
+            try
+            {
+                float err = ShrubGround.WorstEntryError(d, ground, new Vector3(4f, y0, -2f), q, 1f);
+                Assert.That(Mathf.Abs(err), Is.LessThan(0.005f), "cane entry off the sloping ground");
+            }
+            finally { Release(d); }
+        }
     }
 }

@@ -7,6 +7,7 @@ using UnityEngine;
 public static class WindLabSceneBuilder
 {
     const string kScene = "Assets/Scenes/WindLab.unity", kSource = "Assets/Scenes/GrassLab.unity";
+    static readonly string[] kCreatures = { "KomodoDragon", "Pterodactyl" };
     static readonly string[] kTrees = { "OakPlant", "TreePlant", "BanyanPlant" };
 
     [MenuItem("Marching Cubes/Labs/Build WindLab")]
@@ -31,6 +32,9 @@ public static class WindLabSceneBuilder
         if (lab.grassLab == null) lab.grassLab = Object.FindFirstObjectByType<GrassLab>();
         if (lab.trees == null)
             lab.trees = kTrees.Select(t => AssetDatabase.LoadAssetAtPath<PlantPrototypeSet>("Assets/TerrainGen/Config/Flora/Prototypes/" + t + "_Prototypes.asset")).FirstOrDefault(t => t != null);
+        if (lab.creatureMaterial == null) lab.creatureMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/TerrainGen/Config/Creatures/Creature.mat");
+        if (lab.creatures == null || lab.creatures.Length == 0)
+            lab.creatures = kCreatures.Select(c => AssetDatabase.LoadAssetAtPath<CreatureSpecies>("Assets/TerrainGen/Config/Creatures/" + c + ".asset")).Where(c => c != null).ToArray();
         EditorSceneManager.MarkSceneDirty(scene);
         EditorSceneManager.SaveScene(scene);
         Selection.activeGameObject = lab.gameObject;

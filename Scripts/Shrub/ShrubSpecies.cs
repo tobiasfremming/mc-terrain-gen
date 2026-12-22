@@ -115,4 +115,38 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float faceOutward = 0.35f;
     [Tooltip("Random tilt of the leaf face, degrees.")]
     public float faceJitter = 22f;
+
+    // Bramble (2026-12-22). Every knob below defaults to OFF, so a species asset without them (the hazel) builds
+    // exactly as before.
+    [Header("Compound leaves (off: 1, 1)")]
+    [Tooltip("Leaflets per compound leaf, picked per leaf (odd counts read palmate: 3 or 5 for a bramble). Each leaflet is one ordinary GPU leaf record; the leaflets of a leaf share one petiole base on the twig and fan out around its face. (1, 1) = simple leaves (the hazel path).")]
+    public Vector2Int leafletsPerLeaf = new Vector2Int(1, 1);
+    [Tooltip("Angle between neighbouring leaflets of a compound leaf, degrees (the terminal leaflet points along the leaf).")]
+    public float leafletSpread = 55f;
+    [Tooltip("Size of the outermost leaflets relative to the terminal one (the ones in between interpolate).")]
+    [Range(0.3f, 1f)] public float leafletOuterScale = 0.7f;
+
+    [Header("Thorns (off: 0)")]
+    [Tooltip("Prickles per metre of axis (level <= thornMaxLevel, thicker than thornMinAxisRadius), baked into the LOD0 bark mesh as small 3-sided cones with their segment's UV1 (id, t), so the wind moves them with the bark. 0 = none.")]
+    public float thornsPerMetre = 0f;
+    [Tooltip("Prickle length range, metres.")]
+    public Vector2 thornLength = new Vector2(0.004f, 0.007f);
+    [Tooltip("Prickle base radius, metres (clamped to 0.8 x the axis radius).")]
+    public float thornBaseRadius = 0.0016f;
+    [Tooltip("Axes thinner than this get no prickles, metres.")]
+    public float thornMinAxisRadius = 0.0015f;
+    [Tooltip("Highest branch level that carries prickles (0 canes, 1 side shoots).")]
+    public int thornMaxLevel = 1;
+
+    [Header("Rooting canes (off: false)")]
+    [Tooltip("Arching stems (level 0 axes) that bow over and come back down are cut where they first pass tipBuryDepth below the ground (y = 0) after rising tipMinRise: the tip ends buried, everything past it is dropped. The rooting look of a bramble.")]
+    public bool rootCaneTips = false;
+    [Tooltip("How far below the ground a rooted cane tip ends, metres (after the height fit). Holds the tip in the soil while wind lifts the cane a little (harness: tip lift).")]
+    public float tipBuryDepth = 0.1f;
+    [Tooltip("A cane must have risen this high (metres, after the fit) before a descent counts as touching down.")]
+    public float tipMinRise = 0.3f;
+    [Tooltip("Stiffness floor for every stem (level 0) segment, 0..1 (0 = off): a rooted cane is held at both ends, so it bends less in the wind (target bend x (1 - 0.55 stiffness)).")]
+    [Range(0f, 1f)] public float caneStiffness = 0f;
+    [Tooltip("Leaf volumes whose attach point is lower than this (metres, after the fit) are dropped, so foliage near a descending cane tip does not sit in the ground. Negative = off.")]
+    public float volumeMinHeight = -1f;
 }

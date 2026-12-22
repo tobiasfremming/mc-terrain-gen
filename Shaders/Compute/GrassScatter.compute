@@ -161,8 +161,10 @@ float4 _GrassKindHeadColor[GRASS_MAX_TYPES];  // per kind: sRGB rgb head colour
 // radius follows curved ground exactly (a centre-owned tuft lifts every stem onto the owner's plane: cm off on the lab's
 // hills at that radius). A patch is kept by chance x the bald boost x the coverage preference, all read at the centre's
 // grid-plane point, so every triangle agrees; the triangle's biome/slope gate then thins its own stems.
-float4 _GrassCluster4;       // x 1 = per-stem ownership (patches), y preferred main coverage, z its width (0 = no
-                             // preference), w the fraction of stems (hash) of another kind than the patch's
+float4 _GrassCluster4;       // x 1 = per-stem ownership (patches; 2 = the same, and with a legacy chance the old patches
+                             // keep their mixed-patch draw: bramble + clover plan Task 2, a layer that was mixed before
+                             // its kinds were appended), y preferred main coverage, z its width (0 = no preference),
+                             // w the fraction of stems (hash) of another kind than the patch's
 float4 _GrassKindPetal2[GRASS_MAX_TYPES];     // per kind: sRGB rgb second petal colour (per patch toward it)
 // Stands (meadow pass Task 2, patch layers only): x stems per m^2 of patch disc (0 = the stem count is picked from
 // _GrassCluster2.xy as before; above 0 it follows the patch's area, x 0.85..1.15 by hash, clamped to _GrassCluster2.xy),
@@ -738,7 +740,10 @@ void GrassScatterPatches(float3 p0, float3 p1, float3 p2, float3 n0, float3 n1, 
         float clusterV = (2.0 * GrassHash01(ci.hash ^ 0xCC9E2D51u) - 1.0) * _GrassCluster3.y;
         float petalV = GrassHash01(ci.hash ^ 0xD1B54A32u);
         float mix = _GrassCluster4.w;
-        [branch] if (_GrassCluster5.w > 0.0 && !(legacy && old) && GrassHash01(ci.hash ^ 0x3F84D5B5u) < _GrassCluster5.w)
+        // old patches are never mixed (the flower layer's mixed patches came with its appended kinds) unless the layer
+        // was mixed before (_GrassCluster4.x 2: they keep the same draw as before, so they stay exactly as they were)
+        bool oldMixOk = _GrassCluster4.x > 1.5;
+        [branch] if (_GrassCluster5.w > 0.0 && (!(legacy && old) || oldMixOk) && GrassHash01(ci.hash ^ 0x3F84D5B5u) < _GrassCluster5.w)
             mix = GRASS_PATCH_MIXED;   // a mixed patch
         [loop] for (uint j = GrassPatchFirstStem(ci, dot(dq, dq)); j < ci.stems && k < last; j++)
         {
@@ -1084,8 +1089,9 @@ void CSClearArgs(uint3 id : SV_DispatchThreadID)
         _SlotCull[w] = 0u;
 }
 
-// One thread per slot of the CPU list: the slot's padded AABB against last frame's pyramid (no pyramid: _GrassHiZSize.x
-// 0, nothing is occluded and this only copies the list). Only SLOT_MAIN can be lost: shadow casters never use Hi-Z.
+// One thread per slot of the CPU list: the slot's padded AABB against last frame's pyramid. Dispatched only when a pyramid
+// is bound (without one GrassSystem skips this kernel and dispatches CSCull directly over the CPU list). Only SLOT_MAIN
+// can be lost: shadow casters never use Hi-Z.
 [numthreads(64, 1, 1)]
 void CSSlotCull(uint3 id : SV_DispatchThreadID)
 {

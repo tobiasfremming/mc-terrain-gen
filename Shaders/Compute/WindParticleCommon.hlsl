@@ -5,7 +5,9 @@
 
 #define WIND_PARTICLE_COUNT 4096
 #define WIND_PARTICLE_LEAF 0u     // a leaf or a grass bit: small two-sided cutout quad that tumbles
-#define WIND_PARTICLE_STREAK 1u   // a faint, velocity-stretched streak (transparent)
+#define WIND_PARTICLE_RIBBON 1u   // a long faint ribbon along the path it has flown (transparent)
+#define WIND_RIBBON_COUNT 160u    // slots 0 .. 159 of the pool are ribbons, the rest leaves
+#define WIND_TRAIL_POINTS 24u     // past positions per ribbon (float4: position, speed), a ring all ribbons step together
 
 // 32 bytes; mirrors WindGustParticles.Particle (C#).
 struct WindParticle
@@ -32,11 +34,11 @@ float WindRand01(uint seed, uint salt)
 uint WindParticleKind(WindParticle p) { return p.seedKind & 1u; }
 uint WindParticleSeed(WindParticle p) { return p.seedKind >> 1; }
 
-// Total lifetime (s) from the seed: leaves 4..9 s, streaks 0.7..1.5 s.
+// Total lifetime (s) from the seed: leaves 4..9 s, ribbons 2..4.5 s.
 float WindParticleLifetime(uint seed, uint kind)
 {
     float r = WindRand01(seed, 1u);
-    return kind == WIND_PARTICLE_LEAF ? lerp(4.0, 9.0, r) : lerp(0.7, 1.5, r);
+    return kind == WIND_PARTICLE_LEAF ? lerp(4.0, 9.0, r) : lerp(2.0, 4.5, r);
 }
 
 // The particle's share of the wind (brief: 0.8..1.1): light bits ride the wind, heavier ones lag it.

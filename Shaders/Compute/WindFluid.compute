@@ -1,0 +1,144 @@
+// The wind round the viewer in Fluid mode (Scripts/Wind/WindFluid.cs, WIND.md). FluidSim2D holds the difference that things make to the wind;
+//   CSShapes   what stands and moves in the air, into the fluid's _Solid: x solid, yz its velocity, w drag (1/m)
+//   CSCompose  _WindOut = today's wind + that difference: the texture grass, shrubs and particles read
+//   CSPicture  a look at it from above: colour = speed, moving grain = direction
+#pragma kernel CSShapes
+#pragma kernel CSCompose
+#pragma kernel CSPicture
+
+struct WindShape
+{
+    float2 at;        // world x / z
+    float radius;     // m
+    float solid;      // 1: air goes round, 0: air is slowed (drag)
+    float2 velocity;  // m/s
+    float drag;       // 1/m at the middle
+    float pad;
+};
+
+Texture2D<float4> _Drive;      // today's wind: rg m/s, b gust
+Texture2D<float2> _Flow;       // the fluid
+Texture2D<float4> _Shapes2D;   // CSShapes' result
+Texture2D<float4> _Wind;       // CSCompose's result
+Texture2D<float> _Heights;     // the ground, m
+StructuredBuffer<WindShape> _Shapes;
+SamplerState sampler_linear_clamp;
+RWTexture2D<float4> _SolidOut;
+RWTexture2D<float4> _WindOut;
+RWTexture2D<float4> _PictureOut;
+
+int _Cells;            // per side
+float4 _Grid;          // xy world x/z of the min corner, z cell (m), w extent (m)
+int _ShapeCount;
+float4 _HeightGrid;    // xy min corner, z 1 / extent, w 1 = there is ground to read
+float4 _Slope;         // x drag of rises and lees (1/m), y slope from which a bank is a wall
+int _PictureSize;
+float _PictureTime;
+
+// 0 at the edge of the square .. 1 from 'cells' cells in: things come into the fluid softly
+float EdgeFade(float2 p, float cells) { float2 d = min(p, _Cells - p); return smoothstep(1.0, cells, min(d.x, d.y)); }
+
+float HeightAt(float2 xz) { return _Heights.SampleLevel(sampler_linear_clamp, (xz - _HeightGrid.xy) * _HeightGrid.z, 0.0); }
+
+[numthreads(8, 8, 1)]
+void CSShapes(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Cells)) return;
+    float2 p = id + 0.5, xz = _Grid.xy + p * _Grid.z;
+    float drag = 0.0, solid = 0.0;
+    float2 push = 0.0, wall = 0.0;
+    for (int i = 0; i < _ShapeCount; i++)
+    {
+        WindShape s = _Shapes[i];
+        float2 d = xz - s.at;
+        float r = max(s.radius, (s.solid > 0.5 ? 1.25 : 0.9) * _Grid.z);   // smaller than the cells: spread over a few
+        float u2 = dot(d, d) / (r * r);
+        if (u2 >= 1.0) continue;
+        if (s.solid > 0.5) { solid = 1.0; wall = s.velocity; continue; }
+        float k = s.drag * min(1.0, 2.0 * (1.0 - u2)) * saturate(s.radius / r);
+        drag += k; push += k * s.velocity;
+    }
+    if (_HeightGrid.w > 0.0)
+    {
+        const float e = 1.25;
+        float h = HeightAt(xz);
+        float2 grad = float2(HeightAt(xz + float2(e, 0.0)) - HeightAt(xz - float2(e, 0.0)), HeightAt(xz + float2(0.0, e)) - HeightAt(xz - float2(0.0, e))) / (2.0 * e);
+        float steep = length(grad);
+        if (steep > _Slope.y) solid = 1.0;
+        float2 w = _Drive.SampleLevel(sampler_linear_clamp, p / _Cells, 0.0).xy;
+        float2 dir = w / max(length(w), 0.05);
+        // a bank the wind meets holds it back, so it turns along the bank; behind a rise it is calm
+        float rise = smoothstep(0.25, 0.9, dot(grad, dir));
+        float lee = 0.0;
+        for (int k = 1; k <= 3; k++) { float d = 4.0 * k; lee = max(lee, (HeightAt(xz - dir * d) - h) / d); }
+        drag += _Slope.x * (rise + smoothstep(0.25, 0.8, lee));
+    }
+    float fade = EdgeFade(p, 10.0);
+    _SolidOut[id] = float4(fade > 0.5 ? solid : 0.0, solid > 0.5 ? wall : push / max(drag, 1e-5), drag * fade);
+}
+
+[numthreads(8, 8, 1)]
+void CSCompose(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _Cells)) return;
+    float2 p = id + 0.5;
+    float4 drive = _Drive.SampleLevel(sampler_linear_clamp, p / _Cells, 0.0);
+    float4 s = _Shapes2D[id];
+    float2 w = s.x > 0.5 ? s.yz : drive.rg + _Flow[id] * EdgeFade(p, 10.0);
+    // the gust (flutter, particles) weakens in shelter and grows where the air is squeezed
+    float ratio = (length(w) + 0.25) / (length(drive.rg) + 0.25);
+    float gust = saturate(drive.b * min(ratio, 1.5));
+    // inside a swirl (more turning than shearing) things flutter and leaves are picked up
+    int2 lo = max(id - 1, 0), hi = min(id + 1, _Cells - 1);
+    float2 dx = (_Flow[int2(hi.x, id.y)] - _Flow[int2(lo.x, id.y)]) / (2.0 * _Grid.z), dy = (_Flow[int2(id.x, hi.y)] - _Flow[int2(id.x, lo.y)]) / (2.0 * _Grid.z);
+    float turn = dx.y - dy.x, s1 = dx.x - dy.y, s2 = dx.y + dy.x;
+    float whirl = sqrt(max(turn * turn - s1 * s1 - s2 * s2, 0.0));
+    gust = max(gust, 0.85 * smoothstep(0.8, 3.0, whirl) * EdgeFade(p, 10.0));
+    _WindOut[id] = float4(w, gust, 0.0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+float Grain(int2 c)
+{
+    uint h = (uint)c.x * 0x8DA6B343u ^ (uint)c.y * 0xD8163841u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+    return (h >> 8) * (1.0 / 16777216.0);
+}
+
+float3 SpeedColour(float t)
+{
+    const float3 c0 = float3(0.09, 0.13, 0.30), c1 = float3(0.13, 0.42, 0.55), c2 = float3(0.42, 0.76, 0.60), c3 = float3(0.98, 0.85, 0.40), c4 = float3(0.90, 0.30, 0.18);
+    t = saturate(t) * 4.0;
+    return t < 1.0 ? lerp(c0, c1, t) : t < 2.0 ? lerp(c1, c2, t - 1.0) : t < 3.0 ? lerp(c2, c3, t - 2.0) : lerp(c3, c4, t - 3.0);
+}
+
+[numthreads(8, 8, 1)]
+void CSPicture(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy;
+    if (any(id >= _PictureSize)) return;
+    float2 uv = (id + 0.5) / _PictureSize;
+    float2 w = _Wind.SampleLevel(sampler_linear_clamp, uv, 0.0).xy;
+    // grain smeared along the wind, the smear's window running with it
+    float sum = 0.0, norm = 0.0;
+    for (int side = -1; side <= 1; side += 2)
+    {
+        float2 q = id + 0.5;
+        for (int k = side < 0 ? 1 : 0; k < 12; k++)
+        {
+            float2 v = _Wind.SampleLevel(sampler_linear_clamp, q / _PictureSize, 0.0).xy;
+            float m = 0.6 + 0.4 * cos(6.2831853 * (side * k / 12.0 - _PictureTime));
+            sum += m * Grain((int2)floor(q * 0.5)); norm += m;
+            q += side * 1.5 * v / max(length(v), 0.3);
+        }
+    }
+    float3 c = SpeedColour(length(w) / 12.0) * lerp(1.0, 0.45 + 1.1 * smoothstep(0.32, 0.68, sum / norm), 0.6);
+    float4 s = _Shapes2D[min((int2)(uv * _Cells), _Cells - 1)];
+    if (s.x > 0.5) c = 0.2;
+    else if (dot(s.yz, s.yz) > 0.04) c = lerp(c, 1.0, saturate(s.w));
+    else c = lerp(c, float3(0.10, 0.22, 0.08), 0.55 * saturate(s.w * 5.0));
+    _PictureOut[id] = float4(pow(saturate(c), 2.2), 1.0);   // the screen turns linear into sRGB
+}

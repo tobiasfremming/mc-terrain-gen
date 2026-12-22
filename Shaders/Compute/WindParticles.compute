@@ -1,14 +1,15 @@
 // Gust particles (grass-ghost Task 5; driven by Scripts/Wind/WindGustParticles.cs). Ghost of Tsushima shows its wind
-// with things the gusts carry: leaves, grass bits and faint streaks. 4096 particles in one pool.
+// with things the gusts carry: leaves, grass bits and faint ribbons. 4096 particles in one pool: slots 0..159 ribbons, the rest leaves.
 //
 //   CSSpawn   thread 0 resets the args mirror; every dead slot rolls _SpawnParams.x, picks a point within
 //             _Target.w (40 m) of the target, and spawns there only if the wind's gust channel is above
 //             _SpawnParams.y (0.55) or the point is inside a live vorticle: particles appear where gusts are.
-//             kind 0 (leaf / grass bit, from near the ground) or 1 (streak, 0.4..3.5 m up).
+//             Leaves start near the ground, ribbons 0.4..3.5 m up. Fast bodies (_Movers) kick leaves up behind them, gust or not.
 //   CSUpdate  vel -> wind x WindParticleWindFactor (0.8..1.1) with drag; leaves fall, are lifted by gusts and flutter,
-//             lie still on the ground unless a gust pushes them; streaks ride the wind. Dead or too far (_SpawnParams.w)
-//             -> life 0. Every live particle appends its index: leaves from the front of _Alive, streaks from the back,
-//             and counts itself in the args mirror (instance count of draw 0 = leaves, draw 1 = streaks).
+//             lie still on the ground unless a gust pushes them, gather in whirls; ribbons ride the wind at their height above the
+//             ground and write where they are into _Trail. Dead or too far (_SpawnParams.w)
+//             -> life 0. Every live particle appends its index: leaves from the front of _Alive, ribbons from the back,
+//             and counts itself in the args mirror (instance count of draw 0 = leaves, draw 1 = ribbons).
 // The mirror is a Structured buffer; C# copies it into the IndirectArguments buffer (D3D11: no UAV on args buffers).
 #pragma kernel CSSpawn
 #pragma kernel CSUpdate
@@ -18,14 +19,20 @@
 #include "WindParticleCommon.hlsl"
 
 RWStructuredBuffer<WindParticle> _Particles;
-RWStructuredBuffer<uint> _Args;      // 8 uints: two IndirectDrawArgs (vertices 6, instances, 0, 0): leaves, streaks
-RWStructuredBuffer<uint> _Alive;     // WIND_PARTICLE_COUNT particle indices: leaves at [0, n0), streaks at [N - n1, N)
+RWStructuredBuffer<float4> _Trail;   // WIND_RIBBON_COUNT x WIND_TRAIL_POINTS: position, speed
+RWStructuredBuffer<uint> _Args;      // 8 uints: two IndirectDrawArgs (vertices, instances, 0, 0): leaves, ribbons
+RWStructuredBuffer<uint> _Alive;     // WIND_PARTICLE_COUNT particle indices: leaves at [0, n0), ribbons at [N - n1, N)
 StructuredBuffer<float> _Ground;     // ground heights, _GroundGrid.w x _GroundGrid.w samples
 StructuredBuffer<WindVorticle> _WindVorticles;
 
 float4 _GroundGrid;   // xy world x/z of sample (0, 0), z spacing (m), w samples per side
 float4 _Target;       // xyz the target's ground point, w spawn radius (m)
-float4 _SpawnParams;  // x spawn chance per dead slot this frame, y gust threshold, z leaf fraction, w kill radius (m)
+float4 _SpawnParams;  // x spawn chance per dead leaf slot this frame, y gust threshold, z the same as x for ribbons, w kill radius (m)
+#define MAX_MOVERS 16
+float4 _Movers[MAX_MOVERS];    // xy world x/z, z radius (m), w how hard it kicks 0..1
+float4 _MoverVel[MAX_MOVERS];  // xy m/s
+float4 _Kick;         // x chance per dead leaf slot this frame, y movers
+uint _TrailHead;      // the ring's newest point: this frame's position goes there
 float _Dt;
 float _ParticleTime;  // s, wraps (flutter phase only)
 uint _Frame;
@@ -63,14 +70,35 @@ void CSSpawn(uint3 id : SV_DispatchThreadID)
     if (id.x == 0)
     {
         _Args[0] = 6u; _Args[1] = 0u; _Args[2] = 0u; _Args[3] = 0u;
-        _Args[4] = 6u; _Args[5] = 0u; _Args[6] = 0u; _Args[7] = 0u;
+        _Args[4] = (WIND_TRAIL_POINTS - 1u) * 6u; _Args[5] = 0u; _Args[6] = 0u; _Args[7] = 0u;
     }
     if (id.x >= WIND_PARTICLE_COUNT) return;
     WindParticle p = _Particles[id.x];
     if (p.life > 0.0) return;
 
     uint seed = WindPcg(id.x * 9781u + _Frame * 6271u + 1u);
-    if (WindRand01(seed, 11u) >= _SpawnParams.x) return;
+    uint s = seed >> 1;
+    uint kind = id.x < WIND_RIBBON_COUNT ? WIND_PARTICLE_RIBBON : WIND_PARTICLE_LEAF;
+    float roll = WindRand01(seed, 11u);
+    float kick = kind == WIND_PARTICLE_LEAF ? _Kick.x : 0.0;
+    if (roll < kick)
+    {
+        uint i = min((uint)(WindRand01(seed, 17u) * _Kick.y), (uint)_Kick.y - 1u);
+        float4 m = _Movers[i];
+        if (WindRand01(seed, 18u) >= m.w) return;
+        float2 v = _MoverVel[i].xy;
+        float a = WindRand01(seed, 12u) * 6.2831853;
+        float2 out2 = float2(cos(a), sin(a));
+        float2 at = m.xy + out2 * (m.z * sqrt(WindRand01(seed, 13u))) - normalize(v) * (m.z * 1.5 * WindRand01(seed, 19u));
+        p.pos = float3(at.x, GroundAt(at) + lerp(0.2, 0.7, WindRand01(seed, 15u)), at.y);
+        float2 side = v * lerp(0.2, 0.6, WindRand01(seed, 14u)) + out2 * 1.2;
+        p.vel = float3(side.x, lerp(2.5, 5.5, WindRand01(seed, 16u)), side.y);
+        p.life = WindParticleLifetime(s, kind);
+        p.seedKind = (s << 1) | kind;
+        _Particles[id.x] = p;
+        return;
+    }
+    if (roll - kick >= (kind == WIND_PARTICLE_RIBBON ? _SpawnParams.z : _SpawnParams.x)) return;
 
     float ang = WindRand01(seed, 12u) * 6.2831853;
     float rad = sqrt(WindRand01(seed, 13u)) * _Target.w;   // uniform over the disc
@@ -78,18 +106,31 @@ void CSSpawn(uint3 id : SV_DispatchThreadID)
     float g = GroundAt(xz);
     float4 w = WindSample(float3(xz.x, g, xz.y));
     if (!(w.w > _SpawnParams.y) && !InsideVorticle(xz)) return;
+    if (dot(w.xz, w.xz) < 0.25) return;   // still air: inside a rock
 
-    uint kind = WindRand01(seed, 14u) < _SpawnParams.z ? WIND_PARTICLE_LEAF : WIND_PARTICLE_STREAK;
-    uint s = seed >> 1;
     float h = kind == WIND_PARTICLE_LEAF ? lerp(0.05, 0.6, WindRand01(seed, 15u)) : lerp(0.4, 3.5, WindRand01(seed, 15u));
     p.pos = float3(xz.x, g + h, xz.y);
-    // a leaf is plucked: it starts slower than the wind and rising; a streak starts at the wind
+    // a leaf is plucked: it starts slower than the wind and rising; a ribbon starts at the wind
     p.vel = kind == WIND_PARTICLE_LEAF
         ? float3(w.x * 0.4, lerp(0.5, 1.5, WindRand01(seed, 16u)), w.z * 0.4)
         : w.xyz * WindParticleWindFactor(s);
     p.life = WindParticleLifetime(s, kind);
     p.seedKind = (s << 1) | kind;
     _Particles[id.x] = p;
+    if (kind == WIND_PARTICLE_RIBBON)   // it has been nowhere else yet
+        for (uint k = 0; k < WIND_TRAIL_POINTS; k++) _Trail[id.x * WIND_TRAIL_POINTS + k] = float4(p.pos, length(p.vel));
+}
+
+// Which way a whirl's middle is, x how much of a whirl it is (0..1): zero where the wind shears more than it turns.
+float2 WhirlPull(float3 pos, float2 wind)
+{
+    const float e = 1.0;
+    float2 dx = (WindSample(pos + float3(e, 0.0, 0.0)).xz - WindSample(pos - float3(e, 0.0, 0.0)).xz) / (2.0 * e);
+    float2 dz = (WindSample(pos + float3(0.0, 0.0, e)).xz - WindSample(pos - float3(0.0, 0.0, e)).xz) / (2.0 * e);
+    float turn = dx.y - dz.x, s1 = dx.x - dz.y, s2 = dx.y + dz.x;
+    float whirl = smoothstep(0.6, 2.5, sqrt(max(turn * turn - s1 * s1 - s2 * s2, 0.0)));
+    float2 round = wind - _WindGlobal.xy;   // the whirl's own part of the wind: at right angles to it lies the middle
+    return whirl * (turn > 0.0 ? 1.0 : -1.0) * float2(-round.y, round.x);
 }
 
 [numthreads(64, 1, 1)]
@@ -120,7 +161,8 @@ void CSUpdate(uint3 id : SV_DispatchThreadID)
     if (kind == WIND_PARTICLE_LEAF)
     {
         float fall = lerp(0.6, 1.3, WindRand01(seed, 4u));   // terminal fall speed, m/s
-        target.y = w.w * 2.2 - fall;                          // gusts lift, calm lets it settle
+        target.y = w.w * 2.2 * (1.0 - smoothstep(4.0, 9.0, above)) - fall;   // gusts lift, calm lets it settle
+        target.xz += 0.35 * WhirlPull(p.pos, w.xz);                         // else a whirl flings its leaves out
         // flutter: a tumbling leaf sideslips and bobs
         float f1 = lerp(2.0, 5.0, WindRand01(seed, 5u)), f2 = lerp(3.0, 7.0, WindRand01(seed, 6u));
         float3 fl = float3(sin(t * f1 + ph), sin(t * f2 + ph * 1.7), cos(t * f1 * 0.8 + ph * 2.3));
@@ -131,8 +173,11 @@ void CSUpdate(uint3 id : SV_DispatchThreadID)
     }
     else
     {
-        target.y = 0.15 * sin(t * 1.3 + ph);
-        drag = 5.0;
+        // over the ground at its own height, weaving a little
+        float up = lerp(0.6, 3.4, WindRand01(seed, 7u));
+        target.y = clamp((up - above) * 1.2, -2.5, 2.5) + 0.5 * sin(t * lerp(1.2, 2.4, WindRand01(seed, 8u)) + ph);
+        target.xz += float2(-target.z, target.x) * (0.12 * sin(t * lerp(1.5, 3.0, WindRand01(seed, 9u)) + ph * 1.7));
+        drag = 8.0;
     }
     p.vel = lerp(target, p.vel, exp(-drag * _Dt));
     p.pos += p.vel * _Dt;
@@ -141,9 +186,10 @@ void CSUpdate(uint3 id : SV_DispatchThreadID)
     {
         p.pos.y = floorY;
         p.vel.y = max(p.vel.y, 0.0);
-        if (kind == WIND_PARTICLE_STREAK) p.life = min(p.life, 0.2);   // a streak that touches down fades out
+        if (kind == WIND_PARTICLE_RIBBON) p.life = min(p.life, 0.4);   // a ribbon that touches down fades out
     }
     _Particles[id.x] = p;
+    if (kind == WIND_PARTICLE_RIBBON) _Trail[id.x * WIND_TRAIL_POINTS + _TrailHead] = float4(p.pos, length(p.vel));
 
     uint slot;
     InterlockedAdd(_Args[kind * 4u + 1u], 1u, slot);

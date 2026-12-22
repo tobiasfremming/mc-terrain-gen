@@ -529,7 +529,7 @@ namespace TerrainGen.Tests
                                           Load<GrassSettings>(kStandAwn), Load<GrassSettings>(kStrawHead) })
                 Assert.AreNotEqual(other.layerSeed, wd.layerSeed, "own seed vs " + other.name);
 
-            Assert.That(wd.TypeCount, Is.InRange(3, 4), "3-4 weed kinds");
+            Assert.That(wd.TypeCount, Is.InRange(3, 5), "3-5 weed kinds (bramble + clover plan Task 2: white clover appended)");
             var heads = new HashSet<FlowerHead>();
             float scale = Mathf.Clamp(wd.flowerSizeScale, 0.5f, 2f);
             for (int i = 0; i < wd.TypeCount; i++)
@@ -542,20 +542,48 @@ namespace TerrainGen.Tests
                 float leaf = t.weedLeafLength * scale;
                 if (t.flowerHead == FlowerHead.Plantain || t.flowerHead == FlowerHead.Sorrel)
                     Assert.That(stalk, Is.InRange(0.28f, 0.6f), "seed spike stalk " + t.name);
+                if (t.flowerHead == FlowerHead.WhiteClover)
+                {
+                    // bramble + clover plan Task 2: low trefoils on short petioles, the head's stalk only a little taller
+                    float share = Mathf.Clamp(t.flowerCentreSize, 0.05f, 0.6f);
+                    float leafTop = leaf * (1f - share) * Mathf.Sin(t.flowerCupDeg * Mathf.Deg2Rad * 1.25f) + 0.012f;
+                    Assert.That(leafTop, Is.InRange(0.01f, 0.06f), "clover leaves lie near the ground");
+                    Assert.That(stalk, Is.InRange(1.5f * leafTop, 0.2f), "the head's stalk a little taller than the leaves");
+                    Assert.That(leaf * share, Is.InRange(0.01f, 0.03f), "a leaflet 1-3 cm");
+                    Assert.That(t.weedSpikeRadius * scale, Is.InRange(0.006f, 0.012f), "a round head 1.2-2.4 cm across");
+                    Assert.That(t.flowerAccentChance, Is.InRange(0.2f, 0.8f), "some plants flower, some are leaf-only");
+                }
                 if (t.flowerHead == FlowerHead.Fern)
                     Assert.That(stalk, Is.InRange(0.2f, 0.4f), "fern frond " + t.name);
                 else
                     Assert.That(leaf, Is.InRange(0.05f, 0.25f), "rosette leaf " + t.name);
-                // CSCull's Hi-Z sphere (centre half a record height up, radius 1.25 heights) at the shortest record (height
-                // jitter, clump variation, the patch rim's 0.85) holds the longest leaf lying flat: +15 % per plant, +15 %
-                // per leaf, and a far survivor's widen growth capped at weedLeafWidenCap (fix round 1; was uncapped sqrt(2))
+                // CSCull's Hi-Z box (shrub GPU system plan Task 4: radius 1.12 h + width + 0.06, + MaxHeadReach on top) at the
+                // shortest record (height jitter, clump variation, the patch rim's 0.85) holds the longest leaf lying flat
+                // even without the head reach: +15 % per plant, +15 % per leaf, and a far survivor's widen growth capped at
+                // weedLeafWidenCap (fix round 1). Was the old sphere (1.25 h), which the short-stalked clover cannot meet.
+                // Margins today: plantain 0.224 < 0.293, rosette 0.258 < 0.332, fern 0.129 < 0.280, sorrel 0.155 < 0.397,
+                // clover 0.112 < 0.143.
                 float hMin = stalk * (1f - wd.heightVariation) * (1f - wd.clumpHeightVariation) * 0.85f;
                 float cap = GrassSystem.WeedUniform(wd).y;
                 Assert.That(cap, Is.InRange(1f, 1.4f), "the leaves' widen growth is capped");
-                float reach = Mathf.Sqrt(Mathf.Pow(leaf * 1.15f * 1.15f * cap, 2f) + Mathf.Pow(0.5f * hMin, 2f));
-                Assert.Less(reach, GrassHiZCpu.RadiusPerHeight * hMin, "cull bound holds the leaves of " + t.name);
+                float reach = leaf * 1.15f * 1.15f * cap;
+                Assert.Less(reach, GrassHiZCpu.BoxRadiusPerHeight * hMin + GrassHiZCpu.TwinOffset, "cull bound holds the leaves of " + t.name);
             }
             Assert.AreEqual(wd.TypeCount, heads.Count, "every kind its own head");
+            // bramble + clover plan Task 2: the clover is appended behind the four old kinds, which keep their patches
+            // (Weed_CloverKeepsOldPatches): legacy kinds 4, the old chance 0.75 as the legacy chance, the old mixed patches kept
+            if (wd.TypeCount > 4)
+            {
+                Assert.AreEqual(FlowerHead.WhiteClover, wd.TypeAt(4).flowerHead, "the clover appended at the end");
+                var old = new[] { FlowerHead.Plantain, FlowerHead.DandelionRosette, FlowerHead.Fern, FlowerHead.Sorrel };
+                for (int i = 0; i < 4; i++) Assert.AreEqual(old[i], wd.TypeAt(i).flowerHead, "old kind order");
+                Assert.AreEqual(4, wd.clusterLegacyKinds);
+                Assert.AreEqual(0.75f, wd.clusterLegacyChance, 1e-6f, "the chance before the raise");
+                Assert.Greater(wd.clusterChance, wd.clusterLegacyChance, "the raise adds the clover's patches");
+                Assert.IsTrue(wd.clusterLegacyMixed, "the old patches were mixed before: they keep their mixed draw");
+                Assert.AreEqual(2f, GrassSystem.ClusterParams4(wd, true).x, "the legacy-mixed flag reaches the scatter");
+            }
+            Assert.AreEqual(1f, GrassSystem.ClusterParams4(fl, true).x, "the flower layer's old patches stay unmixed");
 
             // uniforms
             var k1 = new Vector4[GrassSettings.MaxTypes]; var k2 = new Vector4[GrassSettings.MaxTypes]; var k3 = new Vector4[GrassSettings.MaxTypes];
@@ -639,6 +667,70 @@ namespace TerrainGen.Tests
                 var f = w.Split(',');
                 Assert.IsTrue(roots.Add(f[0] + "," + f[2]), "a root owned twice");
             }
+        }
+
+        // Bramble + clover plan Task 2: appending white clover behind the weed layer's four kinds (clusterLegacyKinds 4) and
+        // raising the chance 0.75 -> 0.9 with clusterLegacyChance 0.75 and clusterLegacyMixed leaves every weed the old
+        // layer had exactly as it was (record for record, its mixed patches included); the added patches are mostly
+        // clover. Without clusterLegacyMixed some old (mixed) weeds change: the flag is what keeps them. One seed.
+        [Test, Category("GPU")]
+        public void Weed_CloverKeepsOldPatches()
+        {
+            if (!SystemInfo.supportsComputeShaders) Assert.Ignore("no compute shader support");
+            System.Func<GrassType[], int, float, float, bool, GrassSettings> make = (types, legacy, chance, legacyChance, legacyMixed) =>
+            {
+                var s = NewSettings();
+                s.maxSlots = 8;
+                s.slotCapacity = 16384;
+                s.layerSeed = 8;
+                s.clusterCellSize = 2f;
+                s.clusterChance = chance;
+                s.clusterOwnEachStem = true;
+                s.clusterStems = new Vector2Int(3, 12);
+                s.clusterRadius = new Vector2(0.35f, 1f);
+                s.clusterKindMix = 0.25f;
+                s.clusterMixedPatchChance = 0.3f;
+                s.clusterRagged = 0.4f; s.clusterFalloff = 0.5f; s.clusterStrayFraction = 0.35f; s.clusterStrayReach = 2.5f;
+                s.clusterLegacyKinds = legacy;
+                s.clusterLegacyChance = legacyChance;
+                s.clusterLegacyMixed = legacyMixed;
+                s.types = types;
+                return s;
+            };
+            var old4 = new[]
+            {
+                new GrassType { name = "plantain", density = 0.34f, flowerHead = FlowerHead.Plantain },
+                new GrassType { name = "dandelion rosette", density = 0.28f, flowerHead = FlowerHead.DandelionRosette },
+                new GrassType { name = "fern", density = 0.2f, flowerHead = FlowerHead.Fern, tiltScale = 2.6f },
+                new GrassType { name = "sorrel", density = 0.18f, flowerHead = FlowerHead.Sorrel },
+            };
+            var all5 = new[] { old4[0], old4[1], old4[2], old4[3],
+                               new GrassType { name = "white clover", density = 0.25f, flowerHead = FlowerHead.WhiteClover, heightScale = 0.32f } };
+            var biome = GrassSystem.BiomeParams.Uniform(60f, Color.green, Color.yellow);
+            var big = FlatTile(16, 16f);   // ~50 patches: enough mixed ones for the no-flag check
+
+            var sysOld = new GrassSystem(make(old4, 0, 0.75f, 0f, false)); _dispose.Add(sysOld);
+            var sysNew = new GrassSystem(make(all5, 4, 0.9f, 0.75f, true)); _dispose.Add(sysNew);
+            var sysNoFlag = new GrassSystem(make(all5, 4, 0.9f, 0.75f, false)); _dispose.Add(sysNoFlag);
+            var before = Stems(sysOld, big, Matrix4x4.identity, biome);
+            var after = Stems(sysNew, big, Matrix4x4.identity, biome);
+            Assert.Greater(before.Count, 4 * 3, "patches grow");
+            var afterSet = new HashSet<string>(after);
+            foreach (var w in before) Assert.IsTrue(afterSet.Contains(w), "an old weed changed: " + w);
+            var beforeSet = new HashSet<string>(before);
+            int added = 0, addedClover = 0;
+            foreach (var w in after)
+            {
+                if (beforeSet.Contains(w)) continue;
+                added++;
+                if (((uint.Parse(w.Split(',')[6]) >> 16) & 0xFFu) == 4u) addedClover++;
+            }
+            Assert.Greater(added, 0, "the raise adds patches");
+            Assert.Greater(addedClover, added / 2, "the added patches are mostly clover (some stems re-pick an old kind)");
+            var noFlag = new HashSet<string>(Stems(sysNoFlag, big, Matrix4x4.identity, biome));
+            int lost = 0;
+            foreach (var w in before) if (!noFlag.Contains(w)) lost++;
+            Assert.Greater(lost, 0, "without clusterLegacyMixed the old mixed patches lose their mix (the flag is needed)");
         }
 
         static float AsFloat(string word) => System.BitConverter.ToSingle(System.BitConverter.GetBytes(uint.Parse(word)), 0);
@@ -923,6 +1015,25 @@ namespace TerrainGen.Tests
                                 if (t.flowerHead == FlowerHead.DandelionRosette)
                                     foreach (var (lobe, _) in lobes) Assert.IsTrue(seen.Contains(lobe ^ 1), k + ": a leaf keeps both segments");
                                 if (t.flowerHead == FlowerHead.Plantain) Assert.IsTrue(seen.Contains(9), k + ": the seed spike stays");
+                                if (t.flowerHead == FlowerHead.WhiteClover)
+                                {
+                                    // bramble + clover plan Task 2: a flowering plant keeps its camera-facing head disc, unwidened;
+                                    // every kept leaflet is one of a real trefoil, from distinct leaves; low == far (no pop-in)
+                                    int leaves = Mathf.Clamp(t.flowerPetals, 1, 3) + (alt ? 0 : 1);
+                                    if (alt) Assert.IsTrue(lobes.Contains((9, false)), k + ": the head stays");
+                                    var leafSeen = new HashSet<int>();
+                                    foreach (var (lobe, wide) in lobes)
+                                    {
+                                        if (alt && lobe >= 9) continue;
+                                        Assert.IsTrue(wide, k + ": a kept leaflet widens over its trefoil");
+                                        Assert.Less(lobe, 3 * leaves, k + ": a leaflet of a drawn leaf");
+                                        Assert.IsTrue(leafSeen.Add(lobe / 3), k + ": one leaflet per leaf");
+                                    }
+                                    Assert.AreEqual(Mathf.Min(leaves, room - (alt ? 1 : 0)), leafSeen.Count, k + ": as many leaves as fit");
+                                    var lowL = GrassSystem.FlowerLodLobes(t, low.pieces, alt, out _);
+                                    foreach (var e in GrassSystem.FlowerLodLobes(t, fr.pieces, alt, out _))
+                                        Assert.IsTrue(lowL.Contains(e), k + ": far lobes are a subset of low");
+                                }
                                 if (t.flowerHead == FlowerHead.Clustered)
                                     foreach (var (lobe, _) in lobes)
                                         if (lobe >= 3) Assert.IsTrue(seen.Contains(lobe < 7 ? 3 : 7), k + ": a side head keeps its pedicel");
@@ -969,6 +1080,32 @@ namespace TerrainGen.Tests
                 Assert.AreEqual(a4, a2, 1e-3f, "head area kept, shape " + shape);
                 Assert.AreEqual(GrassBladeCpu.StrawHeadNodeP(1f, 4, shape), GrassBladeCpu.StrawHeadNodeP(1f, 2, shape), 1e-6f);
                 Assert.AreEqual(GrassBladeCpu.StrawHeadProfile(0.5f, shape), GrassBladeCpu.StrawHeadNodeP(0.5f, 4, shape), 1e-6f, "4 rows: the profile itself");
+            }
+        }
+
+        // Bramble + clover plan Task 2 fix round 1: every kind of every shipped flower-variant layer (flowers, weeds), normal
+        // and accent geometry, keeps at the far level a subset of its low level's lobes (a lobe low lacks would pop in at
+        // the far switch: daisy, cornflower, dandelion, poppy and yarrow did, low 4 / far 3 lobes).
+        [Test]
+        public void Lod_FarLobesSubsetOfLow()
+        {
+            var main = Load<GrassSettings>(kMain);
+            foreach (var s in new[] { main.flowerLayer, main.weedLayer })
+            {
+                Assert.IsNotNull(s);
+                int lowRoom = GrassSystem.LowStrip(s).pieces, farRoom = GrassSystem.FarStrip(s).pieces;
+                Assert.LessOrEqual(farRoom, lowRoom, s.name);
+                for (int i = 0; i < s.TypeCount; i++)
+                {
+                    var t = s.TypeAt(i);
+                    foreach (bool alt in new[] { false, true })
+                    {
+                        var lowSet = new HashSet<int>();
+                        foreach (var (lobe, _) in GrassSystem.FlowerLodLobes(t, lowRoom, alt, out _)) lowSet.Add(lobe);
+                        foreach (var (lobe, _) in GrassSystem.FlowerLodLobes(t, farRoom, alt, out _))
+                            Assert.IsTrue(lowSet.Contains(lobe), $"{s.name} {t.name} ({t.flowerHead}) alt {alt}: far lobe {lobe} not in low");
+                    }
+                }
             }
         }
 

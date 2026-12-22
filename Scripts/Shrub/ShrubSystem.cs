@@ -112,6 +112,8 @@ public sealed class ShrubSystem : IDisposable
     public int debugView;
     [Tooltip("The camera whose cull the stats come from, and whose eye picks the wind slots. Empty: stats from whichever camera culled last, slots from Camera.main.")]
     public Camera statsCamera;
+    [Tooltip("Copy and read back the stats (two small CopyBuffers per frame + a readback twice a second). Off: no stats cost; Stats keeps its last value. GrassLab turns it on while the F1 HUD shows.")]
+    public bool collectStats = true;
 
     public ShrubSystemSettings Settings => _settings;
     public ShrubSystemStats Stats => _stats;
@@ -672,7 +674,7 @@ public sealed class ShrubSystem : IDisposable
         // F2 freeze cull: the frozen camera keeps its eye (cull, thinning, LOD) and planes; every other camera is live
         Vector3 eye = PlantCullFreeze.CullEye(cam, cam.transform.position);
         PlantCullFreeze.CullPlanes(cam, _planes);
-        bool stats = statsCamera == null || cam == statsCamera;
+        bool stats = collectStats && (statsCamera == null || cam == statsCamera);
         var cmd = _cullCmd ??= new CommandBuffer { name = "ShrubSystem cull cmd" };   // not the sampler's name
         cmd.Clear();
         cmd.BeginSample(CullSampler);
@@ -1009,7 +1011,7 @@ public sealed class ShrubSystem : IDisposable
     // ---- stats (async readback of the stats camera's copy, twice a second) ------------------------------------------
     void PumpStats()
     {
-        if (_statsCounters == null || _statsMesh == null || _statsPending || Time.unscaledTime < _nextStats) return;
+        if (!collectStats || _statsCounters == null || _statsMesh == null || _statsPending || Time.unscaledTime < _nextStats) return;
         _nextStats = Time.unscaledTime + 0.5f;
         _statsPending = true;
         int gen = _statsGen;

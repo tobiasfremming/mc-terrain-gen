@@ -333,19 +333,24 @@ public sealed class GrassSystem : System.IDisposable
         bool flower = FlowerVariant(s), straw = s.material.IsKeywordEnabled("_GRASS_STRAW");
         if (!flower && !straw) return 0f;
         float r = 0f;
+        // far heads are widened by sqrt(GrassFarWiden), and GrassFarWiden reaches max(maxPixelWiden, 4)
+        float headWiden = Mathf.Sqrt(Mathf.Max(4f, s.maxPixelWiden));
         for (int i = 0; i < s.TypeCount; i++)
         {
             var t = s.TypeAt(i);
             if (straw)
             {
                 if (t.pendantCount > 0) r = Mathf.Max(r, 1.15f * (t.pendantPedicel + t.pendantLength) + t.pendantWidth);
-                if (t.headLength > 0f) r = Mathf.Max(r, 0.5f * t.headWidth * s.bladeWidth * t.widthScale * (1f + s.widthVariation));
+                if (t.headLength > 0f) r = Mathf.Max(r, 0.5f * t.headWidth * s.bladeWidth * t.widthScale * (1f + s.widthVariation) * headWiden);
             }
             if (flower)
             {
                 float size = Mathf.Max(0.5f, s.flowerSizeScale);
                 if (t.flowerHead >= FlowerHead.Plantain) r = Mathf.Max(r, 1.15f * 1.15f * 1.4f * t.weedLeafLength * size);
-                r = Mathf.Max(r, FlowerHeadReachRadii * 1.15f * t.flowerHeadRadius * size);
+                // white clover (bramble + clover plan Task 2): the head ball (radius weedSpikeRadius) sits on the stalk's top,
+                // its centre 0.75 radii past it: 1.75 radii, far-widened as the spikes
+                if (t.flowerHead == FlowerHead.WhiteClover) r = Mathf.Max(r, 1.15f * 1.75f * t.weedSpikeRadius * size * headWiden);
+                r = Mathf.Max(r, FlowerHeadReachRadii * 1.15f * t.flowerHeadRadius * size * headWiden);
             }
         }
         return r;
@@ -649,14 +654,15 @@ public sealed class GrassSystem : System.IDisposable
     }
 
     // The patch uniform (_GrassCluster4, GrassScatter.compute): x 1 = per-stem ownership (clusterOwnEachStem on a cluster
-    // layer), y preferred main coverage, z its width (0 = off; also 0 without a coverage source), w the kind mix. Every
+    // layer; 2 = the same, and the legacy patches keep their mixed-patch draw, clusterLegacyMixed: bramble + clover plan
+    // Task 2), y preferred main coverage, z its width (0 = off; also 0 without a coverage source), w the kind mix. Every
     // grass layer (clusterCellSize 0) and the straws: x = 0.
     public static Vector4 ClusterParams4(GrassSettings s, bool hasCoverageSource)
     {
         bool on = s.clusterOwnEachStem && s.clusterCellSize > 0f;
         if (!on) return Vector4.zero;
         float width = hasCoverageSource ? Mathf.Clamp01(s.clusterCoverageWidth) : 0f;
-        return new Vector4(1f, Mathf.Clamp01(s.clusterCoveragePreferred), width, Mathf.Clamp(s.clusterKindMix, 0f, 0.5f));
+        return new Vector4(s.clusterLegacyMixed ? 2f : 1f, Mathf.Clamp01(s.clusterCoveragePreferred), width, Mathf.Clamp(s.clusterKindMix, 0f, 0.5f));
     }
 
     // _GrassCluster5 (GrassScatter.compute): x stems per m^2 of patch disc, y the rim height (patch layers only; 0 = off:
@@ -710,7 +716,9 @@ public sealed class GrassSystem : System.IDisposable
     //   _GrassFlowerCentre / _GrassFlowerAccent  per kind: sRGB rgb, a 0
     //   _GrassWeedKind     per kind (meadow pass Task 4; weed heads only, may be null): spike radius / seed branch half width
     //                      (m, x flowerSizeScale), leaf sag, ribs, second stalk / frond chance. A weed's _GrassFlowerKind.y is
-    //                      its leaf length (weedLeafLength x flowerSizeScale) instead of a head radius.
+    //                      its leaf length (weedLeafLength x flowerSizeScale) instead of a head radius. White clover
+    //                      (bramble + clover plan Task 2): x is its head radius.
+    // Weeds: Plantain (8) and every id after it (WhiteClover 12 included) = the shader's _GrassFlowerKind.x > 7.5.
     public static bool IsWeed(FlowerHead h) => (int)h >= (int)FlowerHead.Plantain;
 
     // _GrassWeed (weed heads; meadow pass Task 4 fix round 1): x the layer's upBlend (the shader recovers the ground normal
@@ -809,6 +817,22 @@ public sealed class GrassSystem : System.IDisposable
         }
     }
 
+    // n of the nMax lobes AddEven(first, count, nMax) picks, evenly spaced among them (bramble + clover plan Task 2 fix
+    // round 1): a smaller room keeps a subset of a larger one's lobes, so the far strip's petals are low's (nothing pops
+    // in at the far switch). n == nMax: exactly AddEven.
+    static void AddEvenNested(List<(int, bool)> list, int first, int count, int n, int nMax, bool widen)
+    {
+        nMax = Mathf.Max(nMax, n);
+        var all = new List<(int, bool)>();
+        AddEven(all, first, count, nMax, widen);
+        int m = all.Count;
+        for (int i = 0; i < n && m > 0; i++)
+        {
+            var e = all[Mathf.Min(Mathf.RoundToInt(i * (float)m / n), m - 1)];
+            if (!list.Contains(e)) list.Add(e);
+        }
+    }
+
     // The head lobes (Grass.shader GrassFlowerHeadPt / GrassWeedPoint numbering) a low / far strip with room lobes keeps,
     // per head type, and how much their flat parts widen: the centre disc unwidened plus evenly spaced petals / florets
     // widened by their share of the dropped ones (a little less: petals overlap); balls keep their crossed discs; weeds
@@ -831,7 +855,7 @@ public sealed class GrassSystem : System.IDisposable
                 float k = t.flowerHead == FlowerHead.Cup ? 0.75f : 0.62f;
                 list.Add((0, false));
                 n = Mathf.Max(r - 1, 1);
-                AddEven(list, 1, p, n, true);
+                AddEvenNested(list, 1, p, n, MaxLodLobes - 1, true);
                 widen = Mathf.Clamp(k * p / n, 1f, 3.5f);
                 break;
             }
@@ -853,20 +877,20 @@ public sealed class GrassSystem : System.IDisposable
                 if (alt) { foreach (int l in new[] { 0, 2, 4, 1 }) if (list.Count < r) list.Add((l, false)); break; }
                 list.Add((0, false));
                 n = Mathf.Max(r - 1, 1);
-                AddEven(list, 1, 8, n, true);
+                AddEvenNested(list, 1, 8, n, MaxLodLobes - 1, true);
                 widen = Mathf.Clamp(0.6f * 8f / n, 1f, 3.5f);
                 break;
             case FlowerHead.Poppy:
                 if (alt) { for (int l = 0; l < Mathf.Min(r, 5); l++) list.Add((l, false)); break; }
                 list.Add((1, false));
                 n = Mathf.Max(r - 1, 1);
-                AddEven(list, 2, 4, n, true);
+                AddEvenNested(list, 2, 4, n, MaxLodLobes - 1, true);
                 widen = Mathf.Clamp(0.7f * 4f / n, 1f, 3.5f);
                 break;
             case FlowerHead.Yarrow:
                 list.Add((0, true));
                 n = Mathf.Max(r - 1, 1);
-                AddEven(list, 1, 8, n, true);
+                AddEvenNested(list, 1, 8, n, MaxLodLobes - 1, true);
                 widen = Mathf.Clamp(0.55f * 9f / r, 1f, 3f);
                 break;
             case FlowerHead.Plantain:
@@ -874,7 +898,7 @@ public sealed class GrassSystem : System.IDisposable
                 int leaves = Mathf.Clamp(t.flowerPetals, 1, 9);
                 list.Add((9, false));
                 n = Mathf.Max(r - 1, 1);
-                AddEven(list, 0, leaves, n, true);
+                AddEvenNested(list, 0, leaves, n, MaxLodLobes - 1, true);
                 widen = Mathf.Clamp(0.6f * leaves / n, 1f, 2.2f);
                 break;
             }
@@ -907,6 +931,25 @@ public sealed class GrassSystem : System.IDisposable
                 AddEven(list, 0, leaves, n1, true);
                 AddEven(list, 4, 8, r - n1, true);   // rust seed branches up the panicle
                 widen = Mathf.Clamp(0.4f * 8f / Mathf.Max(r - n1, 1), 1f, 2.2f);
+                break;
+            }
+            case FlowerHead.WhiteClover:
+            {
+                // bramble + clover plan Task 2. Leaf i is lobes 3i .. 3i + 2 (its three leaflets); a flowering plant (alt:
+                // the shader's hash < flowerAccentChance) has its head in lobes 9 (the camera-facing disc) .. 11. Kept: the
+                // head's camera-facing disc (so a head shows from every side at one lobe), then one leaflet of evenly
+                // spaced leaves (leaflet i % 3, so the kept ones point different ways), widened to cover the trefoil.
+                // Low and far have the same room on the weed layer, so far == low (a subset, nothing pops in).
+                int leaves = Mathf.Clamp(t.flowerPetals, 1, 3) + (alt ? 0 : 1);
+                if (alt) list.Add((9, false));
+                n = Mathf.Min(Mathf.Max(r - list.Count, 1), leaves);
+                for (int i = 0; i < n && list.Count < r; i++)
+                {
+                    int leaf = Mathf.Min(Mathf.RoundToInt(i * (float)leaves / n), leaves - 1);
+                    int l = 3 * leaf + leaf % 3;
+                    if (!list.Contains((l, true))) list.Add((l, true));
+                }
+                widen = Mathf.Clamp(0.55f * 3f * leaves / n, 1f, 1.8f);
                 break;
             }
         }
@@ -1048,7 +1091,7 @@ public sealed class GrassSystem : System.IDisposable
         // Task 4 fix round 1: the slot box (CSSlotCull only) also holds the drawn far-widened width, the twin offset
         // and the layer's heads / pieces; the CPU frustum test keeps `pad` as before.
         float headReach = MaxHeadReach(_settings);
-        float slotPad = 0.5f * Mathf.Max(1f, _settings.maxPixelWiden) * _settings.bladeWidth + GrassBladeCpu.SecondOffset + headReach;
+        float slotPad = 0.5f * Mathf.Max(4f, _settings.maxPixelWiden) * _settings.bladeWidth + GrassBladeCpu.SecondOffset + headReach;
         // F2 freeze cull: the frozen camera keeps its eye (cull, LOD, thinning, draw bounds) and planes; else live.
         eye = PlantCullFreeze.CullEye(cam, eye);
         PlantCullFreeze.CullPlanes(cam, _planes);

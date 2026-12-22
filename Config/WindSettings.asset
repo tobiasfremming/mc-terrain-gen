@@ -62,5 +62,7 @@ MonoBehaviour:
   benderSpeedRef: 4
   benderDrag: 0.4
   compute: {fileID: 7200000, guid: 7718619ce26cb663dd2839ca8a3e9910, type: 3}
+  windFluidCompute: {fileID: 7200000, guid: 28abedf45b9047d083eddabab69e0bc9, type: 3}
+  fluidCompute: {fileID: 7200000, guid: b474460ee874fdb4683ff9b2ed623072, type: 3}
   particleCompute: {fileID: 7200000, guid: 6c05d95e9b5db6eab7a0b91fea58bfba, type: 3}
   particleMaterial: {fileID: 2100000, guid: abfbf4acbeea8c3e8c9b535ed3bac20d, type: 2}

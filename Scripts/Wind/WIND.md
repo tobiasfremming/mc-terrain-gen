@@ -85,18 +85,23 @@ per 256 s, `GrassSwayHz`, so the wrap is seamless and the phase stays float-exac
 pass uses the Prev textures, `_WindFinePrev` and `_WindSwayTime.y` for every term.
 
 ## Gust particles (`WindGustParticles`)
-GoT shows its wind with what the gusts carry. `WindGustParticles` (GrassLab adds it; G toggles) keeps 4096 particles on the
-GPU (`Shaders/Compute/WindParticles.compute`, 32-byte `WindParticle` in `WindParticleCommon.hlsl`):
-- **CSSpawn:** a dead slot spawns within 40 m of the target, only where the gust channel is above 0.55 or inside a live
-  vorticle's core. Kind 0 (70 %) = leaf or grass bit from near the ground, kind 1 = faint streak 0.4..3.5 m up.
-- **CSUpdate:** velocity eases toward wind x 0.8..1.1 (per particle) with drag; leaves fall, are lifted by gusts
-  (gust x 2.2 m/s) and flutter, and lie still on the ground unless a gust pushes them; streaks ride the wind and die on
-  touchdown. Live particles are listed (leaves from the front of `_Alive`, streaks from the back) and counted into a
-  Structured mirror of two IndirectDrawArgs, `Graphics.CopyBuffer`'d into the args buffer (D3D11 rule).
+GoT shows its wind with what the gusts carry. `WindGustParticles` (GrassLab and so WindLab add it; G toggles) keeps 4096 particles on the
+GPU (`Shaders/Compute/WindParticles.compute`, 32-byte `WindParticle` in `WindParticleCommon.hlsl`). Slots 0..159 are ribbons, the rest leaves
+and grass bits. Both ride `_WindTex`, so in Fluid mode they go round things and curl in swirls.
+- **CSSpawn:** a dead slot spawns within 40 m of the target, only where the gust channel is above 0.55 (gusts, whirls) or inside a live
+  vorticle's core, and never in still air (inside a rock). **Kicks:** a body faster than `kickSpeed.x` throws leaves up behind it, gust or
+  not (`WindShapes.Movers`: everything moving in the fluid; Cheap mode: the grass benders only). At most 16 bodies.
+- **CSUpdate:** leaves ease toward the wind x 0.8..1.1, are lifted by gusts up to about 9 m, flutter, are drawn toward the middle of a whirl
+  (`WhirlPull`; drag alone flings them out), and lie still on the ground unless a gust pushes them. Ribbons keep a height above the ground,
+  weave a little and write where they are into `_Trail`. Live particles are listed (leaves from the front of `_Alive`, ribbons from the back)
+  and counted into a Structured mirror of two IndirectDrawArgs, `Graphics.CopyBuffer`'d into the args buffer (D3D11 rule).
+- **Trails:** 24 past positions per ribbon in one ring that all ribbons step together (`ribbonSeconds` / 23, at most one step a frame). The
+  fade is computed from the age, not the index, so the tail does not jump when the ring steps.
 - **Draw** (`Shaders/WindParticle.shader`, `Materials/WindParticle.mat` via `WindSettings.particleMaterial`): one
   `RenderPrimitivesIndirect` per kind (one material each: leaves AlphaTest with depth/normals/motion/shadow passes,
-  streaks Transparent). Leaves tumble about a seeded axis (rotation from seed and time) and lie flat at rest; streaks are
-  velocity-stretched camera-facing quads, alpha 0.15, premultiplied half-additive.
+  ribbons Transparent). Leaves tumble about a seeded axis (rotation from seed and time) and lie flat at rest; ribbons are
+  camera-facing strips, `_StreakAlpha` 0.3, premultiplied half-additive.
+- **Cost** in the Editor (2026-12-22, WindLab, 952 x 614): about 0.25 ms a frame, of which 0.1 ms simulation.
 - Ground height comes from `groundHeight` (GrassLab: `GroundHeight`) sampled on a 33^2 grid around the target.
 
 ## Knobs (`Config/WindSettings.asset`)
@@ -179,4 +184,25 @@ GoT tramples grass around every character, not only the hero. Anything that shou
 - Planets: the field is horizontal in world x/z; a globe needs a tangent-frame version.
 - Bender ground on planets: the height fade and the splat are world-y / world-xz; a globe needs the tangent-frame version too.
 - Gust particles on real terrain: `groundHeight` needs a terrain height source (TerrainGrass does not add the component yet).
-- Particle minors: flutter phase jumps at `_time % 3600`, resting leaf y-bob, streaks are unfogged.
+- Particle minors: flutter phase jumps at `_time % 3600`, resting leaf y-bob, ribbons are unfogged.
+
+## Fluid mode
+
+`WindSettings.mode` / `WindField.mode`: **Cheap** (everything above) or **Fluid**: the same wind, taken round trees, rocks, banks and bodies by
+`FluidSim2D` (`Scripts/Fluid/FLUID.md`). Default Cheap; WindLab runs Fluid (V switches). Design:
+`docs/superpowers/specs/2026-12-22-fluid-wind-design.md`. Knobs: `WindSettings.fluid`.
+
+`CSWind` writes to `_drive` instead of `_WindTex`; `WindFluid` steps the fluid over the same 160 m square (256^2) and writes drive + fluid to
+`_WindTex`, so grass, shrubs and particles need no change. The fluid is **only the difference** things make. Never simulate the whole wind with
+it: gust fronts are air piling up, which the pressure step removes.
+
+Things in the air (`WindShapes`, circles): every `GrassBender`, every spine creature of the `CreatureWorld` (three circles; a wingbeat near the
+ground is a blast vorticle), and whoever calls `WindShapes.Add` (`IWindShapes`; WindLab's trees and rocks). Not yet: `PlantScatter`'s trees, the
+octopus. The ground is read every 2.5 m from `WindField.ground` or the WindSystem.
+
+Swirls: `WindFluidSettings.swirl` is FluidLab's swirls slider (vorticity confinement): it strengthens swirls that are there. Open ground has
+none, so eddies (`eddies`, `eddyRadius`, `eddySpin`) are spun up in the fluid at random
+places and left to it: they drift, stretch, merge and die within `wakeSeconds`. Where the wind turns more than it shears, the gust channel rises, so
+blades flutter and gust particles spawn and lift there.
+
+Cost of the whole wind step in the Editor, CPU + GPU, 80 shapes: Cheap 0.2 ms, Fluid 0.75 ms (2026-12-22). CPU callers (`WindSystem.Sample`) do not see the fluid.
