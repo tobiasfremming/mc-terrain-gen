@@ -23,16 +23,86 @@ Material:
   m_SavedProperties:
     serializedVersion: 3
     m_TexEnvs:
+    - _DryAlbedo:
+        m_Texture: {fileID: 2800000, guid: 0a53b17f1851c33a4677be3433b0ceac, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _DryMask:
+        m_Texture: {fileID: 2800000, guid: c0be6e24d5176f0c18e9ffe5b3100f9c, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _DryNormal:
+        m_Texture: {fileID: 2800000, guid: 94cb289d30640a037f1dfb85f534b801, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
     - _GrassColorTex:
         m_Texture: {fileID: 2800000, guid: 6a6c5842ff60a03c27f2fd3fb9f55d51, type: 3}
         m_Scale: {x: 1, y: 1}
         m_Offset: {x: 0, y: 0}
+    - _MossAlbedo:
+        m_Texture: {fileID: 2800000, guid: 9dceb78b90d81afccd28383777d50704, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MossMask:
+        m_Texture: {fileID: 2800000, guid: ec33ec2731d9b3d4c8fb916734beafc0, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MossNormal:
+        m_Texture: {fileID: 2800000, guid: b69193dfea3809832eeec93d8a5d8364, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MudAlbedo:
+        m_Texture: {fileID: 2800000, guid: d9016d63fd73fc5ba33762568f95317d, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MudMask:
+        m_Texture: {fileID: 2800000, guid: 5d9850e4eec22d915a553a2efdf8f76e, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MudNormal:
+        m_Texture: {fileID: 2800000, guid: 0723f26ac33f8f90bad5c41c9f832c8d, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _SoilAlbedo:
+        m_Texture: {fileID: 2800000, guid: a1a4ac72b2c3d0ebfc9eb739ec697ce5, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _SoilMask:
+        m_Texture: {fileID: 2800000, guid: 7209731211e63afa231d79f6bc0eaa31, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _SoilNormal:
+        m_Texture: {fileID: 2800000, guid: 0f6b72892e7395a1daf6ed5d7ff606c1, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
     m_Ints: []
     m_Floats:
+    - _AntiTile: 1
+    - _BiomeTint: 0.15
     - _ColorTile: 25
+    - _DepthNormalsTextured: 0
+    - _DryGrassMix: 0.7
+    - _DryTile: 1.5
     - _FarMul: 0.85
     - _GrassCoverage: 1
+    - _HeightBlend: 0.7
+    - _MossAmount: 0
+    - _MossMaxHeight: 0
+    - _MossTile: 2
+    - _MudAmount: 0.45
+    - _MudScale: 5
+    - _MudTile: 3
+    - _NormalStrength: 1
+    - _RoughnessMul: 1.1
+    - _SoilTile: 2
+    - _TintVariation: 0.12
     - _TipYellow: 0.35
+    - _UnderDarken: 0.6
     m_Colors:
+    - _CoverageRange: {r: 0.45, g: 0.9, b: 0, a: 0}
+    - _DryTint: {r: 0.92, g: 0.95, b: 0.82, a: 1}
+    - _MossTint: {r: 0.7, g: 0.75, b: 0.55, a: 1}
+    - _MudTint: {r: 0.88, g: 0.78, b: 0.64, a: 1}
     - _SoilColor: {r: 0.14, g: 0.19, b: 0.09, a: 1}
+    - _SoilTint: {r: 1, g: 1, b: 1, a: 1}
   m_BuildTextureStacks: []

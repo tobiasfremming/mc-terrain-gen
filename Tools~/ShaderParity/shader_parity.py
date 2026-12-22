@@ -51,7 +51,7 @@ SHADERS = [
     dict(name='PlantImpostor', path=TG + 'Shaders/PlantImpostor.shader',
          variants=[['INSTANCING_ON'], ['PROCEDURAL_INSTANCING_ON']]),
     dict(name='Rock', path=TG + 'Shaders/Rocks/Rock.shader', variants=[['INSTANCING_ON'], ['PROCEDURAL_INSTANCING_ON']]),
-    dict(name='Grass', path=TG + 'Shaders/Grass.shader', variants=[[]]),
+    dict(name='Grass', path=TG + 'Shaders/Grass.shader', variants=[[], ['_GRASS_STRAW']]),
     dict(name='WindParticle', path=TG + 'Shaders/WindParticle.shader', variants=[[]]),
     dict(name='Creature', path=TG + 'Shaders/Creature.shader', variants=[[], ['_CREATURE_FOUR_BONES']], sc='none'),
     dict(name='CreatureOctopus', path=TG + 'Shaders/CreatureOctopus.shader', variants=[[]], sc='none'),

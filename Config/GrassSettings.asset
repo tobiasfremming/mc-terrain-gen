@@ -76,4 +76,6 @@ MonoBehaviour:
   shadowDepthOffset: 0.03
   shadowFakeStrength: 0.3
   groundMaterial: {fileID: 2100000, guid: 3e9a5c71d0b84a2f9c6d18e7b4a05f32, type: 2}
+  groundCoverageBake: {fileID: 7200000, guid: 479a0f654f3b3a84ae0b0cae821b2c97, type: 3}
   underLayer: {fileID: 11400000, guid: 191f14cd46bd7fb87758f2e6c9b3cf9f, type: 2}
+  strawLayer: {fileID: 11400000, guid: ff13085234dbf44d2d9d789cd1ce4678, type: 2}

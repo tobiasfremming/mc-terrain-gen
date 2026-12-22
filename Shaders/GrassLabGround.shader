@@ -1,45 +1,94 @@
-// The GrassLab ground: soil colour near, the grass colour painted into the ground far away (Ghost of Tsushima:
-// where the blades thin out, the terrain itself carries the grass colour, so the field still reads as grass).
+// The GrassLab ground: photo-scanned texture layers near the camera, the grass colour painted into the ground far away
+// (Ghost of Tsushima: where the blades thin out, the terrain itself carries the grass colour, so the field still reads
+// as grass).
 //
-//   albedo = lerp(soil, GrassFarColor x 0.85, coverage x smoothstep(thinStart x 0.6, fadeEnd, camera distance))
+// Straws/thatch/ground pass Task 3 (replaces the procedural litter / pebbles / moss and their finite-difference
+// micro-normal, ~1400 instruction slots per pixel, with texture layers mixed by a baked coverage texture):
+//
+//   coverage  one bilinear sample of _GrassCoverageTex (GrassCoverageBake.compute: the main layer's GrassGroundCoverage
+//             baked at 10 cm texels over the lab by GrassLab after every main scatter), 1 outside _GrassCoverageRect or
+//             when nothing is bound. dense = smoothstep(_CoverageRange.x, _CoverageRange.y, coverage).
+//   layers    (CC0 ambientCG sets in Textures/Ground, see SOURCES.md; each albedo sRGB + normal (OpenGL) + mask
+//             R roughness G AO B height)
+//               DryGrass   flattened dry grass     dense x _DryGrassMix (+- a slow noise)
+//               Soil       dark soil / dirt        dense x the rest, and the bald spots outside the mud patches
+//               CrackedMud dried cracked mud       bald-to-medium cover x macro patches (2-octave noise, _MudScale m)
+//               Moss       optional, low default   dense cover below _MossMaxHeight (damp hollows), taken from Soil
+//             At most 3 layers (the smallest weight is subtracted); a layer with zero weight is not sampled ([branch]).
+//             Dry grass / dark soil under dense grass and the mud patches are sharp masks, so most pixels read 1 layer.
+//   height    score = weight x (1 + height x contrast), the top within a softness band survives, x the weight again
+//             (classic height blend that fades out with its weight), so the borders follow cracks, clods and straws.
+//   tiling    a slow noise (~4 m) picks hashed rotation/offset variants per layer; neighbouring variants blend over a
+//             narrow band, so most pixels read one tap; plus a low-frequency brightness/warmth variation (_TintVariation).
+//   normals   the taps' and layers' tangent normals blended by weight, whiteout onto the geometric normal (top-down
+//             projection: u = world x, v = world z). DepthNormals writes the geometric normal unless the material's
+//             _GROUND_DEPTHNORMALS_TEXTURED toggle is on (then the dominant layer's normal, one tap).
+//   lighting  URP GGX (roughness from the masks), SH ambient x the mask AO, vertex AO, main light shadows, fog.
+//   under the grass the albedo and AO are darkened by _UnderDarken x dense (the blades shade it).
+//
+//   albedo = lerp(textured near, GrassFarColor x _FarMul, coverage x smoothstep(thinStart x 0.6, fadeEnd, distance))
 //
 // GrassFarColor (Compute/GrassFarColor.hlsl) is the same colour map, base/tip mix and dryness the blades flatten to
 // (Grass.shader), so blades and ground converge. Globals set by GrassLab: _GrassFarBase / _GrassFarTip (sRGB rgb),
-// _GrassFarRange (x thinStart, y fadeEnd), _GrassFarMap / _GrassFarMapParams (the scatter's grass map).
-// World-space sampling only: the lab's tiles carry position, normal and colour (a = AO), no UVs. Lit as a simple
-// diffuse: main light + shadows + SH ambient + fog.
-// coverage = 1 in the lab (a material property); a terrain would feed its grass-biome mask there.
-//
-// Grass ground pass Task 1: near the camera the ground follows the grass. GrassGroundCoverage (GrassCommon.hlsl) is
-// the blades' expected cover from the same clump field and type map CSScatter uses (published by
-// GrassSystem.PublishGroundGlobals as _GrassGround*), so a bald patch on the ground is where blades are really missing:
-//   dense (coverage >= _CoverageRange.y): soil -> dark green-brown, darkened x _UnderDarken (the blades shade it);
-//   bald  (coverage <= _CoverageRange.x): damp soil + dead-grass litter streaks + small pebbles + moss patches.
-// All procedural (value noise + a one-cell Voronoi), on top of _SoilColor (the biome tint stays the base), with a
-// micro-normal from finite differences of the same height (pebble domes, litter). The detail fades to its mean colour
-// (GroundPlain: the bald / dense means at the typical cover GROUND_MEAN_DENSE) over _DetailFade x 0.5 .. _DetailFade, so
-// the luminance stays continuous; the fine litter / pebbles also fade by pixel footprint. Beyond it that mean replaces
-// plain _SoilColor in the soil -> far grass colour lerp (Task 2 review fix: ~0.6x darker than _SoilColor before).
-// DepthNormals keeps the geometric normal (SSAO).
+// _GrassFarRange (x thinStart, y fadeEnd), _GrassFarMap / _GrassFarMapParams; _GrassCoverageTex / _GrassCoverageRect
+// (GrassCoverageBake). Beyond fadeEnd (far weight 1) no layer is sampled at all.
+// World-space sampling only: the lab's tiles carry position, normal and colour (a = AO), no UVs.
+// Null texture slots fall back to grey albedo, a flat normal ("bump") and a white mask (roughness 1, AO 1, height 1).
 // TODO(sandterrain): call GrassFarColor in SandTerrain.shader under grass biomes (7 min compile; user schedules).
 Shader "MarchingCubes/GrassLabGround"
 {
     Properties
     {
-        _SoilColor ("Soil colour", Color) = (0.14, 0.19, 0.09, 1)
+        _SoilColor ("Biome soil colour (its hue tints the layers by Biome tint amount)", Color) = (0.14, 0.19, 0.09, 1)
+        _BiomeTint ("Biome tint amount", Range(0, 1)) = 0.15
         _GrassCoverage ("Grass coverage (1 in the lab)", Range(0, 1)) = 1
         _FarMul ("Far colour multiplier", Range(0.5, 1.2)) = 0.85
         _TipYellow ("Tip yellow (copied from the Grass material)", Range(0, 1)) = 0.35
         _GrassColorTex ("Colour map (sRGB, grey 0.5 = x1)", 2D) = "grey" {}
         _ColorTile ("Colour map tile (m)", Float) = 25
-        [Header(Ground under the grass (near detail))]
-        _LitterAmount ("Litter amount: dead-grass streaks, mostly in bald spots", Range(0, 1)) = 0.6
-        _PebbleDensity ("Pebble density: fraction of 8 cm cells with a 2-4 cm pebble (bald spots)", Range(0, 1)) = 0.12
-        _MossAmount ("Moss amount: green patches, more under dense grass", Range(0, 1)) = 0.35
+
+        [Header(Soil (dirt, bald spots and between the dry grass))]
+        [NoScaleOffset] _SoilAlbedo ("Soil albedo (sRGB)", 2D) = "grey" {}
+        [NoScaleOffset] _SoilNormal ("Soil normal (OpenGL)", 2D) = "bump" {}
+        [NoScaleOffset] _SoilMask ("Soil mask (R rough, G AO, B height; linear)", 2D) = "white" {}
+        _SoilTile ("Soil tile size (m)", Range(0.5, 6)) = 2
+        _SoilTint ("Soil tint", Color) = (1, 1, 1, 1)
+
+        [Header(Cracked mud (dried patches where the grass is thin))]
+        [NoScaleOffset] _MudAlbedo ("Mud albedo (sRGB)", 2D) = "grey" {}
+        [NoScaleOffset] _MudNormal ("Mud normal (OpenGL)", 2D) = "bump" {}
+        [NoScaleOffset] _MudMask ("Mud mask (R rough, G AO, B height; linear)", 2D) = "white" {}
+        _MudTile ("Mud tile size (m)", Range(0.5, 6)) = 3
+        _MudTint ("Mud tint: the grey scan toward a warm dry earth", Color) = (0.88, 0.78, 0.64, 1)
+        _MudAmount ("Mud patch amount (fraction of the thin-grass ground)", Range(0, 1)) = 0.45
+        _MudScale ("Mud patch scale (m)", Range(1, 12)) = 5
+
+        [Header(Dry grass (flattened straw under the dense grass))]
+        [NoScaleOffset] _DryAlbedo ("Dry grass albedo (sRGB)", 2D) = "grey" {}
+        [NoScaleOffset] _DryNormal ("Dry grass normal (OpenGL)", 2D) = "bump" {}
+        [NoScaleOffset] _DryMask ("Dry grass mask (R rough, G AO, B height; linear)", 2D) = "white" {}
+        _DryTile ("Dry grass tile size (m)", Range(0.5, 6)) = 1.5
+        _DryTint ("Dry grass tint", Color) = (0.92, 0.95, 0.82, 1)
+        _DryGrassMix ("Dry grass share under dense grass (area of sharp patches; rest is dark soil)", Range(0, 1)) = 0.7
+
+        [Header(Moss (optional, damp dense hollows))]
+        [NoScaleOffset] _MossAlbedo ("Moss albedo (sRGB)", 2D) = "grey" {}
+        [NoScaleOffset] _MossNormal ("Moss normal (OpenGL)", 2D) = "bump" {}
+        [NoScaleOffset] _MossMask ("Moss mask (R rough, G AO, B height; linear)", 2D) = "white" {}
+        _MossTile ("Moss tile size (m)", Range(0.5, 6)) = 2
+        _MossTint ("Moss tint (the scan is bright green)", Color) = (0.7, 0.75, 0.55, 1)
+        _MossAmount ("Moss amount (0 = off, never sampled; opt-in)", Range(0, 1)) = 0
+        _MossMaxHeight ("Moss below this world height (m, fades over 1.5 m)", Float) = 0
+
+        [Header(Blend)]
+        _CoverageRange ("Coverage range: x bald at or below, y dense at or above (baked GrassGroundCoverage)", Vector) = (0.45, 0.9, 0, 0)
+        _HeightBlend ("Height-blend sharpness (0 = soft weight blend, 1 = edges follow the height maps)", Range(0, 1)) = 0.7
         _UnderDarken ("Under-grass darkening: albedo x this where the grass is dense (AO-like)", Range(0.3, 1)) = 0.6
-        _DetailFade ("Detail fade distance (m): detail gone by here, half faded at 75%", Float) = 22
-        _CoverageRange ("Coverage range: x bald at or below, y dense at or above (GrassGroundCoverage)", Vector) = (0.45, 0.9, 0, 0)
-        _DetailNormal ("Micro-normal strength (pebble / litter relief)", Range(0, 2)) = 1
+        _NormalStrength ("Normal strength", Range(0, 2)) = 1
+        _RoughnessMul ("Roughness multiplier (masks' roughness x this)", Range(0.5, 1.5)) = 1.1
+        [Toggle] _AntiTile ("Anti-tiling: hashed rotation/offset variants picked by a slow noise (off = one plain tap)", Float) = 1
+        _TintVariation ("Low-frequency tint variation", Range(0, 0.5)) = 0.12
+        [Toggle(_GROUND_DEPTHNORMALS_TEXTURED)] _DepthNormalsTextured ("DepthNormals: textured normal for SSAO (dominant layer, one tap; off = geometric)", Float) = 0
     }
 
     SubShader
@@ -51,18 +100,26 @@ Shader "MarchingCubes/GrassLabGround"
 
         CBUFFER_START(UnityPerMaterial)
         half4 _SoilColor;
+        half _BiomeTint;
         half _GrassCoverage;
         half _FarMul;
         half _TipYellow;
         float _ColorTile;
         float4 _GrassColorTex_ST;
-        half _LitterAmount;
-        half _PebbleDensity;
+        float _SoilTile, _MudTile, _DryTile, _MossTile;
+        half4 _SoilTint, _MudTint, _DryTint, _MossTint;
+        half _MudAmount;
+        float _MudScale;
+        half _DryGrassMix;
         half _MossAmount;
-        half _UnderDarken;
-        float _DetailFade;
+        float _MossMaxHeight;
         float4 _CoverageRange;
-        half _DetailNormal;
+        half _HeightBlend;
+        half _UnderDarken;
+        half _NormalStrength;
+        half _RoughnessMul;
+        half _AntiTile;
+        half _TintVariation;
         CBUFFER_END
 
         #include "Compute/GrassFarColor.hlsl"
@@ -71,12 +128,285 @@ Shader "MarchingCubes/GrassLabGround"
         float4 _GrassFarTip;     // sRGB rgb
         float4 _GrassFarRange;   // x far thinning start, y fade end
 
+        // One sampler for every layer texture (they share the import settings: repeat, trilinear, aniso 4), so the
+        // pass stays far below the 16-sampler limit.
+        TEXTURE2D(_SoilAlbedo); SAMPLER(sampler_SoilAlbedo); TEXTURE2D(_SoilNormal); TEXTURE2D(_SoilMask);
+        TEXTURE2D(_MudAlbedo);  TEXTURE2D(_MudNormal);  TEXTURE2D(_MudMask);
+        TEXTURE2D(_DryAlbedo);  TEXTURE2D(_DryNormal);  TEXTURE2D(_DryMask);
+        TEXTURE2D(_MossAlbedo); TEXTURE2D(_MossNormal); TEXTURE2D(_MossMask);
+
+        // GrassCoverageBake: R = the main layer's GrassGroundCoverage at texel centres. Rect: xy world xz of the min
+        // corner, zw 1 / size (m). z = 0: nothing baked, coverage 1.
+        TEXTURE2D(_GrassCoverageTex); SAMPLER(sampler_GrassCoverageTex);
+        float4 _GrassCoverageRect;
+
         struct Attributes
         {
             float3 positionOS : POSITION;
             float3 normalOS : NORMAL;
             float4 color : COLOR;   // a = baked AO
         };
+
+        // The baked coverage, bilinear; 1 outside the baked rect. dxz / dyz: screen derivatives of posWS.xz (taken
+        // by the caller outside any branch).
+        half GroundCoverageBaked(float2 xz, float2 dxz, float2 dyz)
+        {
+            if (!(_GrassCoverageRect.z > 0.0)) return 1.0h;
+            float2 uv = (xz - _GrassCoverageRect.xy) * _GrassCoverageRect.zw;
+            if (any(uv < 0.0) || any(uv > 1.0)) return 1.0h;
+            return (half)SAMPLE_TEXTURE2D_GRAD(_GrassCoverageTex, sampler_GrassCoverageTex, uv,
+                                               dxz * _GrassCoverageRect.zw, dyz * _GrassCoverageRect.zw).r;
+        }
+
+        // A layer's taps summed: slope = the tangent normal's xy turned into world xz (each tap's rotation undone), nz its
+        // z; mask = (roughness, AO, height).
+        struct GroundLayer
+        {
+            half3 albedo;
+            half2 slope;
+            half nz;
+            half3 mask;
+        };
+
+        // Anti-tiling (fix round 1): a slow noise picks a tile variant v (GROUND_VARIANTS per unit of noise); variant k is
+        // a hashed rotation + offset (shared by the layers, each adds a fixed offset). Tap A uses floor(v), tap B floor(v) + 1, blended by b over a narrow
+        // band around the middle of each step, so most pixels read one tap and the switch is never a seam (at the step
+        // A takes over exactly the variant B had). _AntiTile 0: one plain tap, no variants.
+        #define GROUND_VARIANTS 6.0
+        void GroundVariant(float k, uint salt, out float2 rot, out float2 off)
+        {
+            uint h = GrassHash((uint)(int)k * 0x9E3779B9u ^ salt);
+            float ang = (float)(h & 0xFFFFu) * (GRASS_TWO_PI / 65536.0);
+            sincos(ang, rot.y, rot.x);
+            uint h2 = GrassHash(h ^ 0x68E31DA4u);
+            off = float2(h2 & 0xFFFFu, h2 >> 16) * (1.0 / 65536.0);
+        }
+
+        // uv' = R uv + off, R = (c -s; s c): the tap's tangent xy maps back to world xz by R^T (mul(v, R)).
+        void GroundTap(TEXTURE2D_PARAM(albTex, samp), TEXTURE2D(nrmTex), TEXTURE2D(mskTex), float2 uv, float2 dx, float2 dy,
+                       float2 rot, float2 off, half w, inout GroundLayer o)
+        {
+            float2x2 R = float2x2(rot.x, -rot.y, rot.y, rot.x);
+            float2 u = mul(R, uv) + off, du = mul(R, dx), dv = mul(R, dy);
+            half3 n = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(nrmTex, samp, u, du, dv), 1.0h);
+            o.albedo += SAMPLE_TEXTURE2D_GRAD(albTex, samp, u, du, dv).rgb * w;
+            o.mask += SAMPLE_TEXTURE2D_GRAD(mskTex, samp, u, du, dv).rgb * w;
+            o.slope += (half2)mul((float2)n.xy, R) * w;
+            o.nz += n.z * w;
+        }
+
+        // The tile coordinates of a layer and which variant pair a pixel reads.
+        // Shared by every layer (one hash + sincos per tap, not per layer and tap); each layer adds its own fixed offset.
+        struct GroundTiling
+        {
+            float variant;          // floor(v): tap A's variant, tap B = variant + 1
+            half b;                 // tap B's weight
+            bool on;                // _AntiTile
+            float2 rotA, offA;      // variant's rotation (cos, sin) and offset; identity when off
+            float2 rotB, offB;      // variant + 1
+        };
+
+        GroundLayer GroundLayerSample(TEXTURE2D_PARAM(albTex, samp), TEXTURE2D(nrmTex), TEXTURE2D(mskTex),
+                                      float2 xz, float2 dxz, float2 dyz, float tile, float2 layerOff, GroundTiling t)
+        {
+            GroundLayer o = (GroundLayer)0;
+            float inv = 1.0 / max(tile, 0.05);
+            float2 uv = xz * inv, dx = dxz * inv, dy = dyz * inv;
+            [branch] if (t.b < 1.0h)
+                GroundTap(TEXTURE2D_ARGS(albTex, samp), nrmTex, mskTex, uv, dx, dy, t.rotA, t.offA + layerOff, 1.0h - t.b, o);
+            [branch] if (t.b > 0.0h)
+                GroundTap(TEXTURE2D_ARGS(albTex, samp), nrmTex, mskTex, uv, dx, dy, t.rotB, t.offB + layerOff, t.b, o);
+            return o;
+        }
+
+        // One normal tap (DepthNormals' textured option): world-xz slope in xy, nz in z.
+        half3 GroundTapNormal(TEXTURE2D_PARAM(nrmTex, samp), float2 xz, float2 dxz, float2 dyz, float tile, float2 rot, float2 off)
+        {
+            float inv = 1.0 / max(tile, 0.05);
+            float2x2 R = float2x2(rot.x, -rot.y, rot.y, rot.x);
+            half3 n = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(nrmTex, samp, mul(R, xz * inv) + off, mul(R, dxz * inv), mul(R, dyz * inv)), 1.0h);
+            return half3((half2)mul((float2)n.xy, R), n.z);
+        }
+
+        struct GroundSurface
+        {
+            half3 albedo;
+            float3 normalWS;
+            half roughness;
+            half occlusion;
+        };
+
+        #define GROUND_LAYER_EPS 1e-3h
+        // Per-layer tile offsets (uv units), so the layers' variants never line up.
+        #define GROUND_OFF_SOIL float2(0.00, 0.00)
+        #define GROUND_OFF_MUD  float2(0.37, 0.61)
+        #define GROUND_OFF_DRY  float2(0.71, 0.19)
+        #define GROUND_OFF_MOSS float2(0.23, 0.83)
+
+        // Layer weights (soil, mud, dry grass, moss), at most 3 non-zero, summing to 1; the anti-tiling pair; the tint noise.
+        struct GroundWeights
+        {
+            half4 w;
+            half dense;
+            GroundTiling tiling;
+            half tintN;
+        };
+
+        GroundWeights GroundWeightsAt(float3 posWS, float2 dxz, float2 dyz)
+        {
+            float2 xz = posWS.xz;
+            half cov = GroundCoverageBaked(xz, dxz, dyz);
+            half dense = (half)smoothstep(_CoverageRange.x, max(_CoverageRange.y, _CoverageRange.x + 1e-3), cov);
+            half bald = 1.0h - dense;
+
+            // Macro masks (value noise -1..1, world-keyed). Dry grass vs dark soil under dense grass is a sharp patch mask
+            // (most dense pixels read one layer), _DryGrassMix its area fraction.
+            float invMud = 1.0 / max(_MudScale, 0.1);
+            float mudN = GrassValueNoise(xz * invMud, 0x4B01) * 0.65 + GrassValueNoise(xz * (invMud * 2.3), 0x4B02) * 0.35;
+            float mudTh = lerp(0.6, -0.6, _MudAmount);
+            half mudP = (half)smoothstep(mudTh - 0.12, mudTh + 0.12, mudN) * (half)step(0.001, _MudAmount);
+            float dryN = GrassValueNoise(xz * 0.45, 0x4B03);
+            float dryTh = lerp(0.75, -0.75, _DryGrassMix);
+            half dryMix = (half)smoothstep(dryTh - 0.1, dryTh + 0.1, dryN);
+
+            half wDry = dense * dryMix;
+            half wMud = bald * mudP;
+            half wSoil = dense * (1.0h - dryMix) + bald * (1.0h - mudP);
+            half wMoss = 0.0h;
+            [branch] if (_MossAmount > 0.0h)
+            {
+                half low = saturate((half)((_MossMaxHeight - posWS.y) / 1.5 + 0.5));
+                half mossP = (half)smoothstep(0.1, 0.5, -dryN);   // the patches where the dry grass is sparse
+                wMoss = min(wSoil, _MossAmount * 2.0h * dense * low * mossP);
+                wSoil -= wMoss;
+            }
+            // At most 3 layers: subtract the smallest weight (continuous; 0 unless all four are present), renormalise.
+            half4 w4 = half4(wSoil, wMud, wDry, wMoss);
+            w4 = max(w4 - min(min(w4.x, w4.y), min(w4.z, w4.w)), 0.0h);
+            w4 *= 1.0h / max(w4.x + w4.y + w4.z + w4.w, 1e-4h);
+
+            GroundWeights o;
+            o.w = w4;
+            o.dense = dense;
+            float v = (GrassValueNoise(xz * 0.27, 0x4B04) * 0.5 + 0.5) * GROUND_VARIANTS;
+            o.tiling.variant = floor(v);
+            o.tiling.on = _AntiTile > 0.5h;
+            o.tiling.b = o.tiling.on ? (half)smoothstep(0.42, 0.58, frac(v)) : 0.0h;
+            o.tiling.rotA = float2(1.0, 0.0); o.tiling.offA = 0.0;
+            o.tiling.rotB = float2(1.0, 0.0); o.tiling.offB = 0.0;
+            [branch] if (o.tiling.on)
+            {
+                GroundVariant(o.tiling.variant, 0x51A7u, o.tiling.rotA, o.tiling.offA);
+                GroundVariant(o.tiling.variant + 1.0, 0x51A7u, o.tiling.rotB, o.tiling.offB);
+            }
+            o.tintN = (half)GrassValueNoise(xz * 0.07, 0x4B05);
+            return o;
+        }
+
+        // The textured near ground at a world point. nGeo: the interpolated geometric normal (normalised).
+        GroundSurface GroundSurfaceAt(float3 posWS, half3 nGeo, float2 dxz, float2 dyz)
+        {
+            float2 xz = posWS.xz;
+            GroundWeights gw = GroundWeightsAt(posWS, dxz, dyz);
+            half4 w4 = gw.w;
+
+            GroundLayer ls = (GroundLayer)0, lm = (GroundLayer)0, lg = (GroundLayer)0, lk = (GroundLayer)0;
+            [branch] if (w4.x > GROUND_LAYER_EPS)
+                ls = GroundLayerSample(TEXTURE2D_ARGS(_SoilAlbedo, sampler_SoilAlbedo), _SoilNormal, _SoilMask, xz, dxz, dyz, _SoilTile, GROUND_OFF_SOIL, gw.tiling);
+            [branch] if (w4.y > GROUND_LAYER_EPS)
+                lm = GroundLayerSample(TEXTURE2D_ARGS(_MudAlbedo, sampler_SoilAlbedo), _MudNormal, _MudMask, xz, dxz, dyz, _MudTile, GROUND_OFF_MUD, gw.tiling);
+            [branch] if (w4.z > GROUND_LAYER_EPS)
+                lg = GroundLayerSample(TEXTURE2D_ARGS(_DryAlbedo, sampler_SoilAlbedo), _DryNormal, _DryMask, xz, dxz, dyz, _DryTile, GROUND_OFF_DRY, gw.tiling);
+            [branch] if (w4.w > GROUND_LAYER_EPS)
+                lk = GroundLayerSample(TEXTURE2D_ARGS(_MossAlbedo, sampler_SoilAlbedo), _MossNormal, _MossMask, xz, dxz, dyz, _MossTile, GROUND_OFF_MOSS, gw.tiling);
+
+            // Height blend (fix round 1): score = weight x (1 + height x contrast), so a layer's score goes to 0 with its
+            // weight; layers within 'depth' of the top score survive, and the survivors are weighted by their weight
+            // again, so a vanishing layer fades out instead of winning the band and dropping out with a hard edge.
+            half contrast = 3.0h * _HeightBlend, depth = lerp(1.0h, 0.08h, _HeightBlend);
+            half4 on = (half4)(w4 > GROUND_LAYER_EPS);
+            half4 s4 = w4 * on * (1.0h + half4(ls.mask.b, lm.mask.b, lg.mask.b, lk.mask.b) * contrast);
+            half top = max(max(s4.x, s4.y), max(s4.z, s4.w));
+            half4 bw = max(s4 - (top - depth), 0.0h) * w4 * on;
+            bw *= 1.0h / max(bw.x + bw.y + bw.z + bw.w, 1e-4h);
+
+            half3 albedo = ls.albedo * _SoilTint.rgb * bw.x + lm.albedo * _MudTint.rgb * bw.y
+                         + lg.albedo * _DryTint.rgb * bw.z + lk.albedo * _MossTint.rgb * bw.w;
+            half3 mask = ls.mask * bw.x + lm.mask * bw.y + lg.mask * bw.z + lk.mask * bw.w;
+            half2 slope = (ls.slope * bw.x + lm.slope * bw.y + lg.slope * bw.z + lk.slope * bw.w) * _NormalStrength;
+            half nz = max(ls.nz * bw.x + lm.nz * bw.y + lg.nz * bw.z + lk.nz * bw.w, 0.05h);
+
+            // The biome's hue (luminance normalised) and the low-frequency variation.
+            half3 soilLin = max(_SoilColor.rgb, 1e-4h);
+            half3 hue = soilLin / max(dot(soilLin, half3(0.2126h, 0.7152h, 0.0722h)), 1e-3h);
+            albedo *= lerp(1.0h, hue, _BiomeTint);
+            albedo *= 1.0h + _TintVariation * gw.tintN * half3(1.0h, 0.85h, 0.6h);
+            albedo *= lerp(1.0h, _UnderDarken, gw.dense);
+
+            GroundSurface s;
+            s.albedo = albedo;
+            // Whiteout onto the geometric normal (top-down projection: tangent x = world x, tangent y = world z).
+            s.normalWS = normalize(float3(slope.x + nGeo.x, nz * nGeo.y, slope.y + nGeo.z));
+            s.roughness = saturate(mask.r * _RoughnessMul);
+            s.occlusion = mask.g * lerp(1.0h, 0.8h, gw.dense);
+            return s;
+        }
+
+        // DepthNormals' textured option (_GROUND_DEPTHNORMALS_TEXTURED): the dominant layer's normal, one tap (the
+        // heavier of the pair), no height blend; faded to the geometric normal by the far weight.
+        float3 GroundNormalDominant(float3 posWS, half3 nGeo, float2 dxz, float2 dyz, half w)
+        {
+            float3 nOut = nGeo;
+            [branch] if (w < 1.0h)
+            {
+                float2 xz = posWS.xz;
+                GroundWeights gw = GroundWeightsAt(posWS, dxz, dyz);
+                half4 w4 = gw.w;
+                bool useB = gw.tiling.b > 0.5h;
+                float2 rot = useB ? gw.tiling.rotB : gw.tiling.rotA, off = useB ? gw.tiling.offB : gw.tiling.offA;
+                half m = max(max(w4.x, w4.y), max(w4.z, w4.w));
+                half3 n;
+                [branch] if (w4.x >= m)
+                    n = GroundTapNormal(TEXTURE2D_ARGS(_SoilNormal, sampler_SoilAlbedo), xz, dxz, dyz, _SoilTile, rot, off + GROUND_OFF_SOIL);
+                else [branch] if (w4.y >= m)
+                    n = GroundTapNormal(TEXTURE2D_ARGS(_MudNormal, sampler_SoilAlbedo), xz, dxz, dyz, _MudTile, rot, off + GROUND_OFF_MUD);
+                else [branch] if (w4.z >= m)
+                    n = GroundTapNormal(TEXTURE2D_ARGS(_DryNormal, sampler_SoilAlbedo), xz, dxz, dyz, _DryTile, rot, off + GROUND_OFF_DRY);
+                else
+                    n = GroundTapNormal(TEXTURE2D_ARGS(_MossNormal, sampler_SoilAlbedo), xz, dxz, dyz, _MossTile, rot, off + GROUND_OFF_MOSS);
+                half2 slope = n.xy * _NormalStrength;
+                float3 nt = normalize(float3(slope.x + nGeo.x, max(n.z, 0.05h) * nGeo.y, slope.y + nGeo.z));
+                nOut = normalize(lerp((float3)nGeo, nt, 1.0 - w));
+            }
+            return nOut;
+        }
+
+        // The far weight (the grass colour painted in): 0 near, 1 from fadeEnd on.
+        half GroundFarWeight(float3 posWS)
+        {
+            float dist = distance(_WorldSpaceCameraPos, posWS);
+            return _GrassCoverage * (half)smoothstep(_GrassFarRange.x * 0.6, max(_GrassFarRange.y, _GrassFarRange.x * 0.6 + 1.0), dist);
+        }
+
+        // Near surface faded toward the far ground (geometric normal, roughness 1, no texture AO) by the far weight;
+        // nothing is sampled once the far weight is 1.
+        GroundSurface GroundSurfaceFaded(float3 posWS, half3 nGeo, float2 dxz, float2 dyz, half w)
+        {
+            GroundSurface s;
+            s.albedo = 0.0h;
+            s.normalWS = nGeo;
+            s.roughness = 1.0h;
+            s.occlusion = 1.0h;
+            [branch] if (w < 1.0h)
+            {
+                GroundSurface n = GroundSurfaceAt(posWS, nGeo, dxz, dyz);
+                s.albedo = n.albedo;
+                s.normalWS = normalize(lerp((float3)nGeo, n.normalWS, 1.0 - w));
+                s.roughness = lerp(n.roughness, 1.0h, w);
+                s.occlusion = lerp(n.occlusion, 1.0h, w);
+            }
+            return s;
+        }
         ENDHLSL
 
         Pass
@@ -92,13 +422,6 @@ Shader "MarchingCubes/GrassLabGround"
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
             #pragma dynamic_branch _ FOG_LINEAR FOG_EXP FOG_EXP2
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
-
-            // The scatter's clump field and type map (GrassSystem.PublishGroundGlobals). Unpublished (x = 0): coverage 1.
-            float4 _GrassGroundClumpParams;            // = _GrassClumpParams: x cell size (m), z root pull
-            float4 _GrassGroundClumpParams2;           // = _GrassClumpParams2: x warp, y outskirts height, w outskirts band
-            float4 _GrassGroundTypeParams2[GRASS_MAX_TYPES];   // = _GrassTypeParams2: y clump cell scale, z density
-            float4 _GrassGroundTypeMapParams;          // = _GrassTypeMapParams: x 1 / tile, yz size, w types on the map
-            Texture2D<float4> _GrassGroundTypeMap;
 
             struct Varyings
             {
@@ -118,143 +441,16 @@ Shader "MarchingCubes/GrassLabGround"
                 return o;
             }
 
-            // The grass's expected cover here (flat world: up = Y, the lab's scatter up).
-            float GroundCoverage(float3 posWS)
-            {
-                if (!(_GrassGroundClumpParams.x > 0.0)) return 1.0;
-                float4 w = GrassTypeWeightsLoad(_GrassGroundTypeMap, _GrassGroundTypeMapParams, posWS.xz);
-                float4 dens = float4(_GrassGroundTypeParams2[0].z, _GrassGroundTypeParams2[1].z, _GrassGroundTypeParams2[2].z, _GrassGroundTypeParams2[3].z);
-                float4 cells = float4(_GrassGroundTypeParams2[0].y, _GrassGroundTypeParams2[1].y, _GrassGroundTypeParams2[2].y, _GrassGroundTypeParams2[3].y);
-                return GrassGroundCoverage(posWS, float3(0.0, 1.0, 0.0), _GrassGroundClumpParams, _GrassGroundClumpParams2,
-                                           w, dens, cells, (uint)_GrassGroundTypeMapParams.w);
-            }
-
-            // Dead-grass litter, 0..1: two layers of stretched value noise (lattice 15-17 cm along x 1.7-1.9 cm across,
-            // so short straws) at two crossing directions, the cross coordinate bent by a slow noise so the straws curve
-            // and the direction wanders. Thresholded by amount (more straws as it rises).
-            // bendN = GrassValueNoise(xz * 1.7, 0x4A01), passed in: it is slow, so the micro-normal's offset samples
-            // reuse the centre's.
-            float Litter(float2 xz, float bendN, float amount)
-            {
-                const float2 d1 = float2(0.8191520, 0.5735764);    // 35 deg
-                const float2 d2 = float2(-0.2588190, 0.9659258);   // 105 deg
-                float2 r1 = float2(dot(xz, d1), dot(xz, float2(-d1.y, d1.x)) + 0.06 * bendN);
-                float2 r2 = float2(dot(xz, d2), dot(xz, float2(-d2.y, d2.x)) - 0.05 * bendN);
-                float a = GrassValueNoise(r1 * float2(6.0, 58.0), 0x4A02);
-                float b = GrassValueNoise(r2 * float2(6.8, 52.0), 0x4A03);
-                float lo = lerp(0.85, 0.2, amount);
-                return max(smoothstep(lo, lo + 0.3, a), 0.8 * smoothstep(lo + 0.05, lo + 0.35, b));
-            }
-
-            // One pebble per 8 cm cell (where its hash < density): the point jittered inside the inner half so a
-            // 2-4 cm pebble never crosses into a neighbour (one cell, no 3x3). xy: mask 0..1 (soft rim), height (m).
-            // z: the pebble's brightness hash.
-            float3 Pebble(float2 xz, float density)
-            {
-                const float cell = 0.08;
-                float2 c = floor(xz / cell);
-                uint h = GrassHashInt3(int3((int)c.x, (int)c.y, 0x4A04));
-                if (GrassHash01(h) >= density) return 0.0;
-                uint h2 = GrassHash(h);
-                float2 centre = (c + 0.25 + 0.5 * float2(h2 & 0xFFFFu, h2 >> 16) * (1.0 / 65536.0)) * cell;
-                float rad = lerp(0.01, 0.02, GrassHash01(h ^ 0x5F3759DFu));
-                float ang = GrassHash01(h ^ 0x2C1B3C6Du) * GRASS_TWO_PI;
-                float2 d = xz - centre;
-                float2 e = float2(dot(d, float2(cos(ang), sin(ang))), dot(d, float2(-sin(ang), cos(ang)))) * float2(1.0, 1.35);
-                float k = 1.0 - dot(e, e) / (rad * rad);
-                if (k <= 0.0) return 0.0;
-                // k (2 - k): a dome with a finite slope at the rim (sqrt(k) is vertical there and spikes the micro-normal)
-                return float3(saturate(k * 5.0), k * (2.0 - k) * rad * 0.55, GrassHash01(h ^ 0x68E31DA4u));
-            }
-
-            // The relief the micro-normal comes from (m): pebble domes and litter straws.
-            float GroundHeight(float2 xz, float bendN, float litterAmt, float pebbleDen)
-            {
-                return Pebble(xz, pebbleDen).y + Litter(xz, bendN, litterAmt) * 0.003;
-            }
-
-            // Near albedo and the micro-normal. fine: 1 where a pixel resolves the detail, 0 when it is too coarse.
-            void GroundDetail(float3 posWS, half3 soil, half3 n, half fine, out half3 albedo, out half3 nOut, out half denseOut)
-            {
-                float2 xz = posWS.xz;
-                half dense = (half)smoothstep(_CoverageRange.x, max(_CoverageRange.y, _CoverageRange.x + 1e-3), GroundCoverage(posWS));
-                denseOut = dense;
-                half bald = 1.0h - dense;
-
-                // Damp soil: browner than the biome tint, mottled dark/light.
-                float m1 = GrassValueNoise(xz * 3.1, 0x4A06), m2 = GrassValueNoise(xz * 11.0, 0x4A07);
-                half3 bareSoil = soil * half3(1.35h, 1.0h, 0.72h) * (half)(0.85 + 0.15 * m1 + 0.08 * m2);
-                // Moss: slow patches, more of them under the dense grass.
-                float mn = GrassValueNoise(xz * 0.9, 0x4A08) * 0.65 + GrassValueNoise(xz * 2.7, 0x4A09) * 0.35;
-                half mossAmt = _MossAmount * lerp(0.7h, 1.3h, dense);
-                half moss = (half)smoothstep(1.0 - mossAmt * 1.4, 1.15 - mossAmt * 1.4, mn * 0.5 + 0.5);
-                half3 mossCol = soil * half3(0.78h, 1.3h, 0.6h) * (half)(0.9 + 0.15 * m2);
-                // Litter (dry yellow-brown straws): mostly in bald spots.
-                half litterAmt = _LitterAmount * lerp(0.35h, 1.0h, bald);
-                float bendN = GrassValueNoise(xz * 1.7, 0x4A01);
-                float litterRaw = Litter(xz, bendN, litterAmt);
-                half litter = (half)litterRaw * fine;
-                half3 straw = (half3)MC_SrgbToLinear(GRASS_DRY_TIP_SRGB) * (half)(0.42 + 0.1 * m2);
-                // Pebbles: slightly lighter, greyed soil; bald spots only (thinned under dense grass).
-                half pebDen = _PebbleDensity * lerp(0.25h, 1.0h, bald);
-                float3 peb = Pebble(xz, pebDen);
-                half pebble = (half)peb.x * fine;
-                half3 pebbleCol = lerp(bareSoil, (half3)dot(bareSoil, half3(0.333h, 0.334h, 0.333h)), 0.6h) * (half)(1.45 + 0.35 * peb.z) + 0.01h;
-
-                half3 baldCol = lerp(bareSoil, mossCol, moss * 0.8h);
-                baldCol = lerp(baldCol, straw, litter);
-                baldCol = lerp(baldCol, pebbleCol, pebble);
-                // Under dense grass: dark green-brown (soil, moss, old thatch), shaded by the blades.
-                half3 denseCol = lerp(bareSoil, mossCol, 0.35h + 0.5h * moss);
-                denseCol = lerp(denseCol, straw * 0.6h, litter * 0.5h) * _UnderDarken;
-                albedo = lerp(baldCol, denseCol, dense);
-
-                // Micro-normal: forward differences of the same height, 3 mm steps (flat-world tangent plane).
-                const float e = 0.003;
-                float h0 = (float)peb.y + litterRaw * 0.003;
-                float hx = GroundHeight(xz + float2(e, 0.0), bendN, litterAmt, pebDen);
-                float hz = GroundHeight(xz + float2(0.0, e), bendN, litterAmt, pebDen);
-                float2 grad = float2(hx - h0, hz - h0) * (1.0 / e) * (_DetailNormal * fine);
-                nOut = (half3)normalize((float3)n + float3(-grad.x, 0.0, -grad.y));
-            }
-
-            // The detail's mean colours (GroundDetail without its noise: mottling mean 0.85, moss 35 % under dense
-            // grass, litter / pebbles / moss patches left out, they are small and sparse) mixed by the dense weight.
-            #define GROUND_MEAN_DENSE 0.85h   // dense weight of a typical lab pixel (coverage ~0.8 over (0.45, 0.9))
-            half3 GroundPlain(half3 soil, half dense)
-            {
-                half3 bareMean = soil * half3(1.35h, 1.0h, 0.72h) * 0.85h;
-                half3 mossMean = soil * half3(0.78h, 1.3h, 0.6h) * 0.9h;
-                half3 denseMean = lerp(bareMean, mossMean, 0.35h) * _UnderDarken;
-                return lerp(bareMean, denseMean, dense);
-            }
-
             half4 Frag(Varyings i) : SV_Target
             {
-                half3 n = normalize(i.normalWS);
-                float dist = distance(_WorldSpaceCameraPos, i.posWS);
-                // Pixel footprint (m) outside the branch (derivatives): straws are ~1.7 cm, pebbles 2-4 cm.
-                float foot = length(fwidth(i.posWS.xz));
-                half fine = (half)(1.0 - smoothstep(0.003, 0.012, foot));
-                half w = _GrassCoverage * (half)smoothstep(_GrassFarRange.x * 0.6, max(_GrassFarRange.y, _GrassFarRange.x * 0.6 + 1.0), dist);
-                half3 soil = _SoilColor.rgb;
-                half detailW = (half)(1.0 - smoothstep(_DetailFade * 0.5, max(_DetailFade, 1e-3), dist));
-                // The detail fades to its own mean, not to plain soil: the dense mean is ~_UnderDarken x the bald one, so
-                // fading to _SoilColor would brighten the ground ~1.6x over the fade band. Plain = the bald / dense means
-                // mixed by the pixel's dense weight, which itself slides to GROUND_MEAN_DENSE (the field's typical cover)
-                // as the detail fades, so beyond _DetailFade (no coverage lookup) the colour is that same constant.
-                half3 near = GroundPlain(soil, GROUND_MEAN_DENSE);
-                [branch] if (detailW > 0.0h)
-                {
-                    half3 dAlb, dN;
-                    half dense;
-                    GroundDetail(i.posWS, soil, n, fine, dAlb, dN, dense);
-                    near = lerp(GroundPlain(soil, lerp(GROUND_MEAN_DENSE, dense, detailW)), dAlb, detailW);
-                    n = normalize(lerp(n, dN, detailW));
-                }
-                half3 albedo = near;
+                half3 nGeo = normalize(i.normalWS);
+                float2 dxz = ddx(i.posWS.xz), dyz = ddy(i.posWS.xz);   // outside every branch
+                half w = GroundFarWeight(i.posWS);
+                GroundSurface s = GroundSurfaceFaded(i.posWS, nGeo, dxz, dyz, w);
+                half3 albedo = s.albedo;
                 [branch] if (w > 0.0h)
-                    albedo = lerp(near, GrassFarColor(i.posWS, _GrassFarBase.rgb, _GrassFarTip.rgb) * _FarMul, w);
+                    albedo = lerp(albedo, GrassFarColor(i.posWS, _GrassFarBase.rgb, _GrassFarTip.rgb) * _FarMul, w);
+                half3 n = (half3)s.normalWS;
 
                 float4 shadowCoord = TransformWorldToShadowCoord(i.posWS);
             #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
@@ -265,8 +461,14 @@ Shader "MarchingCubes/GrassLabGround"
                 [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord)))
                     L.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);
             #endif
-                half ao = lerp(0.6h, 1.0h, i.aoFog.x);
-                half3 rgb = albedo * (L.color * (L.shadowAttenuation * saturate(dot(n, L.direction))) + SampleSH(n)) * ao;
+                BRDFData brdf;
+                half alpha = 1.0h;
+                InitializeBRDFData(albedo, 0.0h, half3(0.0h, 0.0h, 0.0h), 1.0h - s.roughness, alpha, brdf);
+                half3 V = GetWorldSpaceNormalizeViewDir(i.posWS);
+                half vertexAO = lerp(0.6h, 1.0h, i.aoFog.x);
+                half3 direct = LightingPhysicallyBased(brdf, L, n, V) * lerp(1.0h, s.occlusion, 0.5h);
+                half3 ambient = SampleSH(n) * brdf.diffuse * s.occlusion;
+                half3 rgb = (direct + ambient) * vertexAO;
                 rgb = MixFog(rgb, i.aoFog.y);
                 return half4(rgb, 1.0h);
             }
@@ -353,23 +555,37 @@ Shader "MarchingCubes/GrassLabGround"
             #pragma vertex NormVert
             #pragma fragment NormFrag
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+            #pragma shader_feature_local_fragment _ _GROUND_DEPTHNORMALS_TEXTURED
             #include "DepthNormalsOut.hlsl"
 
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
-                half3 normalWS : TEXCOORD0;
+                float3 posWS : TEXCOORD0;
+                half3 normalWS : TEXCOORD1;
             };
 
             Varyings NormVert(Attributes a)
             {
                 Varyings o;
-                o.positionCS = TransformObjectToHClip(a.positionOS);
+                o.posWS = TransformObjectToWorld(a.positionOS);
+                o.positionCS = TransformWorldToHClip(o.posWS);
                 o.normalWS = (half3)TransformObjectToWorldNormal(a.normalOS);
                 return o;
             }
 
-            half4 NormFrag(Varyings i) : SV_Target { return MC_DepthNormalsOut(i.normalWS); }
+            // Fix round 1 (controller ruling): the geometric normal by default (SSAO from the mesh, as before Task 3); the
+            // material toggle _GROUND_DEPTHNORMALS_TEXTURED writes the dominant layer's normal (one tap, no height blend).
+            half4 NormFrag(Varyings i) : SV_Target
+            {
+            #if defined(_GROUND_DEPTHNORMALS_TEXTURED)
+                half3 nGeo = normalize(i.normalWS);
+                float2 dxz = ddx(i.posWS.xz), dyz = ddy(i.posWS.xz);
+                return MC_DepthNormalsOut(GroundNormalDominant(i.posWS, nGeo, dxz, dyz, GroundFarWeight(i.posWS)));
+            #else
+                return MC_DepthNormalsOut(i.normalWS);
+            #endif
+            }
             ENDHLSL
         }
     }

@@ -1,0 +1,37 @@
+// Grass straws/thatch/ground pass Task 3: bakes the main grass layer's expected ground cover (GrassGroundCoverage,
+// GrassCommon.hlsl, the very function the lab ground used to call per pixel) into a world-space R8 texture, so the
+// ground (GrassLabGround.shader) reads one bilinear sample instead of a 3x3 clump search per pixel.
+//
+// Texel (i, j) holds the coverage at its centre: _GrassCoverageBakeRect.xy + (i + 0.5, j + 0.5) x texel (m), up = +Y
+// (the lab's flat world). The clump field and type map are the scatter's (GrassSystem.BindGroundCoverage sets the
+// same vectors PublishGroundGlobals publishes). Dispatched by GrassCoverageBake.Bake after every main scatter.
+// Mirrored on the CPU by GrassCoverageBake.TexelCentre + GrassClumpCpu.GroundCoverage (GrassClumpTests).
+#pragma kernel CSBakeCoverage
+
+#include "GrassCommon.hlsl"
+
+float4 _GrassGroundClumpParams;                    // = _GrassClumpParams: x cell size (m), z root pull
+float4 _GrassGroundClumpParams2;                   // = _GrassClumpParams2: x warp, y outskirts height, w outskirts band
+float4 _GrassGroundTypeParams2[GRASS_MAX_TYPES];   // = _GrassTypeParams2: y clump cell scale, z density
+float4 _GrassGroundTypeMapParams;                  // = _GrassTypeMapParams: x 1 / tile, yz size, w types on the map
+Texture2D<float4> _GrassGroundTypeMap;
+
+float4 _GrassCoverageBakeRect;   // xy world xz of the texture's min corner (m), z texel size (m)
+uint4 _GrassCoverageBakeSize;    // xy texels
+RWTexture2D<float> _GrassCoverageOut;
+
+[numthreads(8, 8, 1)]
+void CSBakeCoverage(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GrassCoverageBakeSize.x || id.y >= _GrassCoverageBakeSize.y) return;
+    float2 xz = _GrassCoverageBakeRect.xy + (float2(id.xy) + 0.5) * _GrassCoverageBakeRect.z;
+    float3 p = float3(xz.x, 0.0, xz.y);
+    float4 w = GrassTypeWeightsLoad(_GrassGroundTypeMap, _GrassGroundTypeMapParams, xz);
+    float4 dens = float4(_GrassGroundTypeParams2[0].z, _GrassGroundTypeParams2[1].z, _GrassGroundTypeParams2[2].z, _GrassGroundTypeParams2[3].z);
+    float4 cells = float4(_GrassGroundTypeParams2[0].y, _GrassGroundTypeParams2[1].y, _GrassGroundTypeParams2[2].y, _GrassGroundTypeParams2[3].y);
+    float cov = 1.0;
+    if (_GrassGroundClumpParams.x > 0.0)
+        cov = GrassGroundCoverage(p, float3(0.0, 1.0, 0.0), _GrassGroundClumpParams, _GrassGroundClumpParams2,
+                                  w, dens, cells, (uint)_GrassGroundTypeMapParams.w);
+    _GrassCoverageOut[id.xy] = cov;
+}

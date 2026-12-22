@@ -101,11 +101,63 @@ Shader "MarchingCubes/Grass"
         float4 _PlanetCenter; // w = 1 on a globe
         float4 _PixelFloor;   // x 2 tan(fov/2) / pixel height, y min blade pixels, z max widen, w blade width (0 = off)
         float4 _GrassShadow;  // x shadowDistance, y its fade band, z far fake strength (0 = no casters), w shadow-pass depth offset (m)
-        // Layers (grass ground pass Task 2, the thatch; GrassSettings.layer*), per draw so two GrassSystems sharing this
-        // material never see each other's: x wind scale (push, bob, flutter; every pass, it moves the position), y spec
-        // scale. _GrassLayerTint: linear rgb x the blade colours. The main layer sends (1, 1) and white.
+        // Layers (grass ground pass Task 2, the thatch; GrassSettings.layer*; GrassSystem.LayerUniforms), per draw so two
+        // GrassSystems sharing this material never see each other's: x wind scale (push, bob, flutter; every pass, it
+        // moves the position), y spec scale, z olive variation (per blade, the green tint toward GRASS_LAYER_OLIVE),
+        // w twin height variation (a short blade's second blade x (1 - w x hash); every pass, it moves the position).
+        // _GrassLayerTint: linear rgb green tint x the blade colours. _GrassLayerDry: linear rgb straw colour, a the
+        // fraction of blades (hash) drawn dry. The main layer sends (1, 1, 0, 0), white and a = 0: exactly neutral
+        // (x 1, never dry); a hand-made block that leaves _GrassLayerDry unset reads 0 = no dry blades.
         float4 _GrassLayer;
         float4 _GrassLayerTint;
+        float4 _GrassLayerDry;
+        #define GRASS_LAYER_OLIVE half3(1.0, 0.80, 0.36)   // linear multiplier: yellower, less blue, a little darker
+
+        // Straws (straws/thatch/ground pass Task 4): the _GRASS_STRAW variant (Materials/GrassStraw.mat) draws each record
+        // as a round stiff stem (GrassBlade.hlsl, GrassStrawShape); the grass variant never compiles any of it. Per draw
+        // (GrassSystem.StrawUniforms), per kind = the record's type byte (GrassSettings.types):
+        //   _GrassStraw      x rounded-normal angle at the strip's edges (rad; ~0.45 pi: a tube), y sway frequency
+        //                    reduction (bob and flutter Hz x (1 - y)), z the wind's share on p2 (stiff: the bend sits in
+        //                    the top third), w stem smoothness
+        //   _GrassStrawNode  x node widen, y node darkening (per pixel rings), z root darkening, w the ShadowCaster's
+        //                    narrowest strip (m)
+        //   _GrassKindShape  x head length (fraction of the stem, 0 = no head), y head width (x stem), z head shape
+        //                    (0 ear .. 1 cylinder), w the stem's top taper
+        //   _GrassKindKink   x node kink (rad, max), y chance of a second node kink, z chance the stem is broken, w the
+        //                    broken node's fold (rad)
+        //   _GrassKindHead   x head smoothness, y head translucency (x the material's), zw -
+        // The record's base colour is the stem's, its tip colour the head's (headless kinds: the bleached tip), both
+        // chosen per cluster at scatter (GrassScatterClusters).
+        #if defined(_GRASS_STRAW)
+        float4 _GrassStraw;
+        float4 _GrassStrawNode;
+        float4 _GrassKindShape[GRASS_MAX_TYPES];
+        float4 _GrassKindKink[GRASS_MAX_TYPES];
+        float4 _GrassKindHead[GRASS_MAX_TYPES];
+        // Which way the strips face: w 0 the camera, 1 the direction xyz, 2 toward the position xyz. The ShadowCaster
+        // turns them to the light, so a stem casts its full width.
+        static float4 g_GrassFaceDir = float4(0.0, 0.0, 0.0, 0.0);
+        // Half the narrowest strip the ShadowCaster draws (m; 0 elsewhere): a 5 mm stem is below a shadow texel at 25 m,
+        // so its caster is widened to about one texel (GrassSettings.strawShadowMinWidth, _GrassStrawNode.w).
+        static float g_GrassMinHalfWidth = 0.0;
+
+        // The tube normal at the pixel (Forward and DepthNormals), from the strip's facing N and across direction B (both
+        // unit, the same on both edges, so they interpolate cleanly) and u (0 .. 1 across the strip): a true circle
+        // profile n = N sqrt(1 - s^2) + B s, s = (2u - 1) sin(_GrassStraw.x). Per vertex (+-a at the edges, interpolated)
+        // the profile was atan(5.8 s): sideways over most of the width, a creased ribbon with a hairline highlight.
+        void GrassStrawTubeParts(float3 N, float3 B, float u, out float3 faceN, out float3 acrossN)
+        {
+            float sx = (2.0 * u - 1.0) * sin(_GrassStraw.x);
+            faceN = N * sqrt(saturate(1.0 - sx * sx));
+            acrossN = B * sx;
+        }
+
+        // 0..1 per pixel: how close t is to a node (nodes: t of node A / B), so a node reads as a ring.
+        float GrassStrawNodeRing(float t, float2 nodes)
+        {
+            return saturate(1.0 - abs(t - nodes.x) / GRASS_STRAW_NODE_BAND) + saturate(1.0 - abs(t - nodes.y) / GRASS_STRAW_NODE_BAND);
+        }
+        #endif
 
         struct BladeVertex
         {
@@ -121,6 +173,9 @@ Shader "MarchingCubes/Grass"
             half ao;
             half3 meanAlbedo;  // the blade's colour without root/tip and tint contrast (far flatten)
             half far;          // the far thinning, 0 near .. 1 at the fade end
+        #if defined(_GRASS_STRAW)
+            float4 strawLook;  // x smoothness, y translucency multiplier (stem .. head), zw t of node A / B
+        #endif
         };
 
         // The shading normal (Forward lighting and DepthNormals): the rounded normal of the face the camera sees,
@@ -186,6 +241,84 @@ Shader "MarchingCubes/Grass"
             return GrassTangentDir(up, ang);
         }
 
+        #if defined(_GRASS_STRAW)
+        float3 GrassStrawFacingV(float3 posWS)
+        {
+            if (g_GrassFaceDir.w > 1.5) return normalize(g_GrassFaceDir.xyz - posWS);
+            if (g_GrassFaceDir.w > 0.5) return g_GrassFaceDir.xyz;
+            return normalize(_WorldSpaceCameraPos - posWS);
+        }
+
+        // The record's straw shape: its kind's head and taper, node heights / turns from its hash; a broken stem (the
+        // kind's chance) folds over at node A, outward along its tilt direction.
+        GrassStrawShape GrassStrawShapeOf(Blade b, float3 up, float3 tiltDir)
+        {
+            uint kind = min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u);
+            float4 ks = _GrassKindShape[kind];
+            float4 kk = _GrassKindKink[kind];
+            uint h = GrassBladeHash(b);
+            GrassStrawShape s;
+            s.top = ks.x > 0.0 ? 1.0 - min(ks.x, 0.5) : 1.0;
+            s.headWidth = max(ks.y, 0.0);
+            s.headShape = saturate(ks.z);
+            s.tipTaper = saturate(ks.w);
+            s.nodeWiden = _GrassStrawNode.x;
+            bool broken = GrassHash01(h ^ 0x4F1BBCDCu) < kk.z;
+            s.nodeA = s.top * (broken ? lerp(0.38, 0.6, GrassHash01(h ^ 0x1B873593u)) : lerp(0.22, 0.42, GrassHash01(h ^ 0x1B873593u)));
+            s.nodeB = s.top * lerp(0.52, 0.76, GrassHash01(h ^ 0x85EBCA77u));
+            float az = GrassHash01(h ^ 0xC2B2AE3Du) * GRASS_TWO_PI;
+            float3 dA = broken ? tiltDir : GrassTangentDir(up, az);
+            float3 dB = GrassTangentDir(up, az + 3.14159265 + (GrassHash01(h ^ 0x27D4EB2Fu) - 0.5) * 1.2);   // zigzag
+            s.angA = broken ? kk.w * lerp(0.85, 1.15, GrassHash01(h ^ 0x165667B1u)) : kk.x * lerp(0.4, 1.0, GrassHash01(h ^ 0x165667B1u));
+            s.angB = (!broken && GrassHash01(h ^ 0xD3A2646Cu) < kk.y) ? kk.x * lerp(0.4, 1.0, GrassHash01(h ^ 0xFD7046C5u)) : 0.0;
+            s.axisA = normalize(cross(up, dA));
+            s.axisB = normalize(cross(up, dB));
+            return s;
+        }
+
+        // = GrassBladePoint for a straw: the sway at the layer's lower frequencies, the stiff control points, the nodes,
+        // a strip facing the camera (or the light, g_GrassFaceDir) widened by GrassStrawWidth (at least
+        // g_GrassMinHalfWidth). outFaceN / outAcrossN: the strip's unit N and B; the fragment rebuilds the tube normal
+        // from them (GrassStrawTubeParts).
+        // +-_GrassStraw.x across it. outN: the strip's unit facing (the shadow bias normal).
+        void GrassStrawPoint(GrassBladeParams bp, GrassStrawShape ss, float3 wind, GrassSway sw, float halfWidth,
+                             float t, float side, out float3 outPos, out float3 outFaceN, out float3 outAcrossN, out float3 outN)
+        {
+            float fm = 1.0 - _GrassStraw.y;
+            precise float bob = GrassBob(sw.time, sw.hashBob, t, sw.wind01, float4(_WindGrassBob.x * fm, _WindGrassBob.yzw)) * _GrassLayer.x;
+            precise float flutter = GrassFlutter(sw.time, sw.hashFlut, sw.gust, _WindGrassBob.w * fm, _WindGrassFlutter.x, _WindGrassFlutter.y) * _GrassLayer.x;
+            precise float3 sway = bp.facingDir * bob + bp.sideDir * flutter;
+
+            precise float3 p0, p1, p2, p3;
+            GrassStrawControlPoints(bp, wind, sway, _GrassStraw.z, p0, p1, p2, p3);
+            precise float3 curvePos, tangent;
+            GrassBezier(p0, p1, p2, p3, t, curvePos, tangent);
+            // the upper node first, then the lower (its turn carries the upper part along)
+            [branch] if (ss.angB != 0.0)
+            {
+                precise float3 pv, tv;
+                GrassBezier(p0, p1, p2, p3, ss.nodeB, pv, tv);
+                GrassStrawNode(pv, ss.axisB, ss.angB, ss.nodeB, t, curvePos, tangent);
+            }
+            [branch] if (ss.angA != 0.0)
+            {
+                precise float3 pv, tv;
+                GrassBezier(p0, p1, p2, p3, ss.nodeA, pv, tv);
+                GrassStrawNode(pv, ss.axisA, ss.angA, ss.nodeA, t, curvePos, tangent);
+            }
+
+            precise float3 V = GrassStrawFacingV(curvePos);
+            precise float3 T, B, N;
+            GrassStrawFrame(tangent, V, bp.sideDir, bp.up, T, B, N);
+            precise float halfW = side * max(halfWidth * GrassStrawWidth(t, ss), g_GrassMinHalfWidth);
+            precise float3 posWS = curvePos + B * halfW;
+            outPos = posWS;
+            outFaceN = N;
+            outAcrossN = B;
+            outN = N;
+        }
+        #endif
+
         // windTime: _WindSwayTime.x for this frame, .y for the motion-vector pass' previous position (both the wind
         // clock wrapped by GRASS_SWAY_PERIOD; the sway snaps its frequencies to it, GrassSwayHz);
         // prevWind picks WindSamplePrev for that pass.
@@ -221,6 +354,8 @@ Shader "MarchingCubes/Grass"
                 b.pos += sideDir * GRASS_SECOND_OFFSET;
                 sideDir = GrassSideDir(up, GrassBladeFacing(b));
                 heightScale *= 1.0 - morph;
+                // the layer's twin variety (thatch v2): its own height, so the two stems differ (w 0: x 1, unchanged)
+                heightScale *= 1.0 - _GrassLayer.w * GrassHash01(GrassBladeHash(b) ^ 0x9B05688Cu);
             }
             float3 facingDir = cross(sideDir, up);             // blade face normal at rest
             // The static tilt's own direction (record azimuth: random blended away from the clump centre, + downhill),
@@ -239,6 +374,11 @@ Shader "MarchingCubes/Grass"
             bp.bend = GrassBladeBend(b);
             bp.sideCurve = GrassBladeSideCurve(b);
             float width = GrassBladeWidth(b, _BladeSize.y);
+        #if defined(_GRASS_STRAW)
+            // straws: their own rows (one on each node, the head's rows over its length), from the shape of this record
+            GrassStrawShape ss = GrassStrawShapeOf(b, up, tiltDir);
+            t = GrassStrawRowT(row, segs, ss);
+        #endif
 
             // --- wind (WindCommon.hlsl, the WindField). Tip push in blade heights: inside the interaction texture the
             // WindField's underdamped spring, whose rest point is the absolute-speed lean (leanMax x (1 - exp(-U^2/U0^2)),
@@ -273,11 +413,17 @@ Shader "MarchingCubes/Grass"
 
             precise float3 posWS;
             float3 faceN, acrossN;
+        #if defined(_GRASS_STRAW)
+            float3 strawN;
+            GrassStrawPoint(bp, ss, wind, sw, halfWidth, t, side, posWS, faceN, acrossN, strawN);
+        #else
             GrassBladePoint(bp, wind, sw, halfWidth, t, side, posWS, faceN, acrossN);
+        #endif
 
             // LOD morph (high draw only, _GrassLod.z): over the last morphRange metres the 7-segment vertex slides onto
             // the 3-segment blade's straight edge (its rows sit at GrassTipT(k / 3), the same mapping) at the same t, so at
             // the switch distance it IS the low blade.
+        #if !defined(_GRASS_STRAW)   // straws draw every row at their own t (no morph; their layer keeps one LOD to fadeEnd)
             [branch] if (_GrassLod.z > 0.5 && morph > 0.0)
             {
                 float lt = u * (float)GRASS_LOW_SEGMENTS;
@@ -296,6 +442,7 @@ Shader "MarchingCubes/Grass"
                 faceN = lerp(faceN, lerp(fA, fB, f), morph);
                 acrossN = lerp(acrossN, lerp(cA, cB, f), morph);
             }
+        #endif
 
             // Colours were biome-blended when the blade was scattered. The
             // record holds them in sRGB, as authored (Biome.grassColorBase/Tip
@@ -314,11 +461,44 @@ Shader "MarchingCubes/Grass"
             o.up = up;
             o.restFacing = facingDir;
             o.side = (half)side;
-            half3 layerTint = (half3)_GrassLayerTint.rgb;
-            o.albedo = GrassBladeAlbedo(base, tipC, (half)t) * tint * layerTint;
+            // Layer colour (thatch v2): the green tint, per blade turned toward olive by up to _GrassLayer.z; a fraction
+            // _GrassLayerDry.a of the blades (hash) is dry straw instead, by a per-blade amount 0.6 .. 1 (the tip-yellow
+            // ramp only partly carries over: the dry target runs it on the straw colours, which already sit close to its dry
+            // yellow). Main layer: z 0 (tint x exactly 1) and a 0 (never dry), the same albedo as before.
+            uint lh = GrassBladeHash(b);
+            half olive = (half)(_GrassLayer.z * GrassHash01(lh ^ 0x3C6EF372u));
+            half3 layerTint = (half3)_GrassLayerTint.rgb * lerp((half3)1.0, GRASS_LAYER_OLIVE, olive);
+            half3 albedo = GrassBladeAlbedo(base, tipC, (half)t) * tint * layerTint;
+            half3 meanAlbedo = GrassFarMeanAlbedo(base, tipC) * layerTint;
+            [branch] if (GrassHash01(lh ^ 0xA54FF53Au) < _GrassLayerDry.a)
+            {
+                half3 straw = (half3)_GrassLayerDry.rgb;
+                half3 dryBase = straw * 0.62h, dryTip = straw * 1.12h;   // darker root, paler bleached tip
+                half k = (half)lerp(0.6, 1.0, GrassHash01(lh ^ 0x510E527Fu));
+                albedo = lerp(albedo, GrassBladeAlbedo(dryBase, dryTip, (half)t) * tint, k);
+                meanAlbedo = lerp(meanAlbedo, GrassFarMeanAlbedo(dryBase, dryTip), k);
+            }
+        #if defined(_GRASS_STRAW)
+            // Straw colour: the record's stem colour, darker toward the root and at the nodes, into the head colour over
+            // the head (headless: toward the bleached tip over the top half); the per-blade tint and the layer tint.
+            {
+                half rootK = (half)lerp(1.0 - _GrassStrawNode.z, 1.0, saturate(t / 0.35));
+                bool headed = ss.top < 1.0;
+                half headM = headed ? (half)smoothstep(ss.top - 0.015, ss.top + 0.02, t) : 0.0h;
+                half tipM = headed ? headM : (half)(0.6 * smoothstep(0.55, 1.0, t));
+                albedo = lerp(base * rootK, tipC, tipM) * tint * layerTint;   // node rings: per pixel (Forward)
+                meanAlbedo = lerp(base * 0.92h, tipC, headed ? 0.15h : 0.2h) * layerTint;
+                uint kind = min(GrassBladeType(b), (uint)GRASS_MAX_TYPES - 1u);
+                float4 kh = _GrassKindHead[kind];
+                o.strawLook = float4(lerp(_GrassStraw.w, kh.x, (float)headM), lerp(1.0, kh.y, (float)headM), ss.nodeA, ss.nodeB);
+                o.normalWS = strawN;     // the strip faces the camera (the light in the ShadowCaster): bias along it
+                o.restFacing = strawN;
+            }
+        #endif
+            o.albedo = albedo;
             o.t = (half)t;
             o.ao = (half)ao;
-            o.meanAlbedo = GrassFarMeanAlbedo(base, tipC) * layerTint;
+            o.meanAlbedo = meanAlbedo;
             o.far = (half)smoothstep(_FadeParams.x, _FadeParams.y, eyeDist);
             return o;
         }
@@ -333,6 +513,7 @@ Shader "MarchingCubes/Grass"
 
             HLSLPROGRAM
             #pragma target 4.5
+            #pragma shader_feature_local _GRASS_STRAW
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
@@ -364,6 +545,9 @@ Shader "MarchingCubes/Grass"
                 half4 color : COLOR;          // rgb albedo without the texture terms, a = t
                 half3 misc : TEXCOORD4;       // x ao, y fog, z far flatten (0..1)
                 half3 meanAlbedo : TEXCOORD5; // the far-flatten colour before the texture terms
+            #if defined(_GRASS_STRAW)
+                float4 strawLook : TEXCOORD6; // x smoothness, y translucency multiplier, zw t of the nodes
+            #endif
             };
 
             Varyings Vert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
@@ -378,6 +562,9 @@ Shader "MarchingCubes/Grass"
                 o.color = half4(b.albedo, b.t);
                 o.misc = half3(b.ao, ComputeFogFactor(o.positionCS.z), b.far * _FarFlatten);
                 o.meanAlbedo = b.meanAlbedo;
+            #if defined(_GRASS_STRAW)
+                o.strawLook = b.strawLook;
+            #endif
                 return o;
             }
 
@@ -385,7 +572,16 @@ Shader "MarchingCubes/Grass"
             {
                 float3 posWS = i.posU.xyz;
                 float u = i.posU.w;
+            #if defined(_GRASS_STRAW)
+                isFront = true;   // the strip always faces the camera and its normals already face it
+            #endif
+            #if defined(_GRASS_STRAW)
+                float3 tubeF, tubeC;
+                GrassStrawTubeParts(normalize(i.faceNFar.xyz), normalize(i.acrossN), i.posU.w, tubeF, tubeC);
+                float3 nS = GrassShadingNormal(tubeF, tubeC, i.up, i.faceNFar.w, isFront);
+            #else
                 float3 nS = GrassShadingNormal(i.faceNFar.xyz, i.acrossN, i.up, i.faceNFar.w, isFront);
+            #endif
                 // Spec normal: the shading normal leaned toward the clump/terrain normal (up) by _SpecNormalUp, so an
                 // upright blade (rounded normal near horizontal) can reach the sun's half-vector; diffuse keeps nS.
                 float3 nSpec = normalize(lerp(nS, (float3)i.up, (float)_SpecNormalUp));
@@ -401,6 +597,10 @@ Shader "MarchingCubes/Grass"
                 half vein = SAMPLE_TEXTURE2D(_GrassVeinTex, sampler_GrassVeinTex, float2(u, 0.5)).r;
                 half veinMean = SAMPLE_TEXTURE2D_LOD(_GrassVeinTex, sampler_GrassVeinTex, float2(0.5, 0.5), 8.0).r;   // 1x1 mip
                 vein = lerp(vein / max(veinMean, 0.05h), 1.0h, farFlat);
+            #if defined(_GRASS_STRAW)
+                // a round stem has no leaf veins across it; its nodes are darker rings (per pixel from t)
+                vein = (half)(1.0 - _GrassStrawNode.y * saturate(GrassStrawNodeRing((float)i.color.a, i.strawLook.zw)));
+            #endif
                 half gloss = SAMPLE_TEXTURE2D(_GrassGlossTex, sampler_GrassGlossTex, float2(u, 0.5)).r;
                 half3 albedo = lerp(i.color.rgb * colourMul * vein, GrassFarFlattenTarget(posWS, i.meanAlbedo), farFlat);
 
@@ -437,6 +637,9 @@ Shader "MarchingCubes/Grass"
                 half back = pow(saturate(dot(V, -Ld)), 4.0h);
                 half3 trans = back * _Translucency * (0.3h + 0.7h * tShade) * occ * half3(1.0h, 0.95h, 0.55h)
                             * (L.shadowAttenuation * shine);
+            #if defined(_GRASS_STRAW)
+                trans *= i.strawLook.y;   // the head's own (a foxtail glows back-lit)
+            #endif
                 sun += L.color * trans;
 
                 // --- specular (GoT "very glossy"): GGX (URP's minimal-roughness D x V approximation) on the spec normal,
@@ -444,6 +647,11 @@ Shader "MarchingCubes/Grass"
                 // widened by the specular AA (alpha^2 + normal variance); Schlick Fresnel from F0 0.045. White light
                 // only (never tints the albedo). Far: x (1 - 0.3 far), the field-wide sheen stays to the fade end.
                 float smoothness = min((float)gloss * lerp(GRASS_TIP_GLOSS_ROOT, GRASS_TIP_GLOSS_TIP, (float)t), GRASS_SMOOTH_MAX);
+            #if defined(_GRASS_STRAW)
+                // straw is glossy along its whole length (the tube's normals make the highlight a narrow stripe); the
+                // head has its own
+                smoothness = min((float)i.strawLook.x, GRASS_SMOOTH_MAX);
+            #endif
                 float farS = saturate(i.faceNFar.w);
                 float rough = lerp(1.0 - smoothness, GRASS_FAR_ROUGH, farS);   // perceptual; alpha = rough^2, alpha^2 = rough^4
                 float a2 = MC_SpecAAAlpha2(rough * rough * rough * rough, specVar);
@@ -479,6 +687,7 @@ Shader "MarchingCubes/Grass"
 
             HLSLPROGRAM
             #pragma target 4.5
+            #pragma shader_feature_local _GRASS_STRAW
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
             #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
@@ -494,6 +703,15 @@ Shader "MarchingCubes/Grass"
                 // GrassSystem's shadow bin only (ShadowsOnly, 3 segments, no morph; short blades as the same twins as
                 // bin 1): the same BuildBlade chain as every other pass, so the caster is the drawn blade up to the
                 // 7-vs-3-segment chord near the camera, which the offset below covers.
+            #if defined(_GRASS_STRAW)
+                // straws face the light here, so a stem casts its full width
+                #if _CASTING_PUNCTUAL_LIGHT_SHADOW
+                g_GrassFaceDir = float4(_LightPosition, 2.0);
+                #else
+                g_GrassFaceDir = float4(_LightDirection, 1.0);
+                #endif
+                g_GrassMinHalfWidth = 0.5 * _GrassStrawNode.w;
+            #endif
                 BladeVertex b = BuildBlade(vid, iid);
             #if _CASTING_PUNCTUAL_LIGHT_SHADOW
                 float3 lightDir = normalize(_LightPosition - b.posWS);
@@ -532,6 +750,7 @@ Shader "MarchingCubes/Grass"
 
             HLSLPROGRAM
             #pragma target 4.5
+            #pragma shader_feature_local _GRASS_STRAW
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
 
@@ -558,6 +777,7 @@ Shader "MarchingCubes/Grass"
 
             HLSLPROGRAM
             #pragma target 4.5
+            #pragma shader_feature_local _GRASS_STRAW
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
@@ -570,6 +790,9 @@ Shader "MarchingCubes/Grass"
                 float4 faceNFar : TEXCOORD0;   // xyz rounded normal's face part, w far
                 float3 acrossN : TEXCOORD1;
                 float3 up : TEXCOORD2;
+            #if defined(_GRASS_STRAW)
+                float side01 : TEXCOORD3;      // across the strip, 0 .. 1 (the tube normal)
+            #endif
             };
 
             Varyings DepthNormalsVert(uint vid : SV_VertexID, uint iid : SV_InstanceID)
@@ -580,12 +803,24 @@ Shader "MarchingCubes/Grass"
                 o.faceNFar = float4(b.faceN, b.far);
                 o.acrossN = b.acrossN;
                 o.up = b.up;
+            #if defined(_GRASS_STRAW)
+                o.side01 = b.side * 0.5 + 0.5;
+            #endif
                 return o;
             }
 
             half4 DepthNormalsFrag(Varyings i, bool isFront : SV_IsFrontFace) : SV_Target
             {
+            #if defined(_GRASS_STRAW)
+                isFront = true;   // as the Forward pass
+            #endif
+            #if defined(_GRASS_STRAW)
+                float3 tubeF, tubeC;
+                GrassStrawTubeParts(normalize(i.faceNFar.xyz), normalize(i.acrossN), i.side01, tubeF, tubeC);
+                return MC_DepthNormalsOut(GrassShadingNormal(tubeF, tubeC, i.up, i.faceNFar.w, isFront));
+            #else
                 return MC_DepthNormalsOut(GrassShadingNormal(i.faceNFar.xyz, i.acrossN, i.up, i.faceNFar.w, isFront));
+            #endif
             }
             ENDHLSL
         }
@@ -602,6 +837,7 @@ Shader "MarchingCubes/Grass"
 
             HLSLPROGRAM
             #pragma target 4.5
+            #pragma shader_feature_local _GRASS_STRAW
             #pragma vertex MotionVert
             #pragma fragment MotionFrag
 
@@ -641,6 +877,7 @@ Shader "MarchingCubes/Grass"
 
             HLSLPROGRAM
             #pragma target 4.5
+            #pragma shader_feature_local _GRASS_STRAW
             #pragma vertex AlbedoVert
             #pragma fragment AlbedoFrag
 

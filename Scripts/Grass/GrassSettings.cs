@@ -21,6 +21,35 @@ public class GrassType
     [Range(0.1f, 4f)] public float clumpCellScale = 1f;
     [Tooltip("Blade density x this, relative to the biome's grassDensity (which still multiplies). Blended by the type map's weights per triangle; the per-blade pick is weighted by it too.")]
     [Range(0f, 4f)] public float density = 1f;
+
+    // Straws/thatch/ground pass Task 4: a cluster layer (GrassSettings.clusterCellSize > 0) drawn with a _GRASS_STRAW
+    // material treats each type as a straw kind: the cluster picks one by the types' density (as weights), and these
+    // shape and colour it. Grass layers ignore them.
+    [Header("Straw kind (cluster layers drawn with a _GRASS_STRAW material; grass ignores these)")]
+    [Tooltip("sRGB stem colour. Each cluster moves it toward GrassSettings.clusterGreenColor or clusterBleachColor (clusterColorVariation).")]
+    public Color strawColor = new Color(0.80f, 0.70f, 0.45f, 1f);
+    [Tooltip("sRGB seed-head colour (headLength > 0), moved per cluster like the stem but less.")]
+    public Color headColor = new Color(0.70f, 0.55f, 0.28f, 1f);
+    [Tooltip("Fraction of the stem's length that is a seed head at the top (0 = no head: the tip bleaches instead).")]
+    [Range(0f, 0.5f)] public float headLength = 0f;
+    [Tooltip("The head's widest point x the stem's width.")]
+    [Range(1f, 5f)] public float headWidth = 2.5f;
+    [Tooltip("0 = an ear (wheat/oat: widens fast, narrows toward the top), 1 = a cylinder (foxtail/timothy).")]
+    [Range(0f, 1f)] public float headShape = 0f;
+    [Tooltip("The head's smoothness (the stem's is GrassSettings.strawSmoothness). Ears are rougher than the glossy stem.")]
+    [Range(0f, 0.9f)] public float headSmoothness = 0.45f;
+    [Tooltip("The head's translucency x the material's (a fluffy foxtail head glows when back-lit).")]
+    [Range(0f, 4f)] public float headTranslucency = 1f;
+    [Tooltip("The stem narrows by this over its top 30 % (under a head: the neck).")]
+    [Range(0f, 0.8f)] public float tipTaper = 0.3f;
+    [Tooltip("Degrees. Most a node turns the stem above it (each node by 40..100 % of this, by hash).")]
+    [Range(0f, 30f)] public float nodeKinkDeg = 6f;
+    [Tooltip("Chance a stem has a second, upper node kink (zigzag); the lower one is always there.")]
+    [Range(0f, 1f)] public float secondNodeChance = 0.5f;
+    [Tooltip("Chance a stem is broken: it folds over at its lower node, outward, by brokenFoldDeg.")]
+    [Range(0f, 1f)] public float brokenChance = 0f;
+    [Tooltip("Degrees a broken stem folds at its node (+-15 % by hash).")]
+    [Range(0f, 150f)] public float brokenFoldDeg = 95f;
 }
 
 // Everything that tunes the GPU grass, as an asset shared by TerrainGrass (the
@@ -105,6 +134,8 @@ public class GrassSettings : ScriptableObject
     public float morphRange = 4f;
     [Tooltip("Vertex rows toward the blade tip (GoT): row r of N sits at t = 1 - (1 - r/N)^bias along the blade, so the bend is smoother near the tip. 1 = even rows. Both LODs.")]
     [Range(1f, 2.5f)] public float vertexTipBias = 1.6f;
+    [Tooltip("Segments of the high-LOD strip (vertices = 2 x this + 1). 7 for grass; a straw layer uses more (its head and its nodes each want rows). Per layer: the index buffer is built per GrassSystem.")]
+    [Range(3, 16)] public int highLodSegments = 7;
     [Tooltip("Metres. Within highLodDistance, blades shorter than this draw as two 3-segment blades (the second re-hashed, offset 6 cm) instead of one 7-segment blade.")]
     public float shortBladeHeight = 0.3f;
     [Tooltip("Anti-aliasing: a blade is never drawn narrower than this many pixels. Blades farther out widen and the cull keeps the same fraction of them, so the covered ground stays the same (fewer, wider blades) instead of sub-pixel blades sparkling as the camera moves. 0 = off.")]
@@ -150,20 +181,71 @@ public class GrassSettings : ScriptableObject
 
     [Tooltip("GrassLab's ground when its own groundMaterial is empty: soil near, the grass colour painted in far away (GrassLabGround.shader). TODO(sandterrain): the real terrain shader gets GrassFarColor later.")]
     public Material groundMaterial;
+    [Tooltip("Bakes this layer's ground coverage (GrassGroundCoverage) into the texture the lab ground samples (Shaders/Compute/GrassCoverageBake.compute; GrassLab rebakes after every main scatter). Empty: no bake, the ground reads as fully covered.")]
+    public ComputeShader groundCoverageBake;
 
     [Header("Layer (grass ground pass Task 2: the thatch)")]
     [Tooltip("A second, short layer drawn under this one (GoT layers short grass under tall), from its own settings asset (Config/GrassThatchSettings.asset). GrassLab draws it (T toggles). Only read on the main layer: a layer's own underLayer is ignored.")]
     public GrassSettings underLayer;
-    [Tooltip("Multiplied on the biome's blade colours (sRGB, as the colours are authored). White = the biome colours. The thatch: darker, drier, browner.")]
-    public Color layerTint = Color.white;
+    [Tooltip("The layer's green tint: multiplied on the biome's blade colours (sRGB, as the colours are authored; above 1 lightens). White = the biome colours. The thatch: a touch lighter than the main grass so it reads in the gaps. Dry blades (layerDryFraction) do not take it.")]
+    [ColorUsage(false, true)] public Color layerTint = Color.white;
     [Tooltip("The wind's effect on this layer's blades (lean push and trample, bob, flutter) x this. The WindField is shared, so both layers sway with the same wind; short thatch sways less.")]
     [Range(0f, 2f)] public float layerWindScale = 1f;
     [Tooltip("This layer's specular x this (on top of the Grass material's _Specular, which both layers share).")]
     [Range(0f, 2f)] public float layerSpecScale = 1f;
+    [Tooltip("Per blade (hash), up to this much of the green tint turns olive (yellower, less blue): fresh-to-olive variety. 0 = off; the main layer leaves it 0.")]
+    [Range(0f, 1f)] public float layerOliveVariation = 0f;
+    [Tooltip("The fraction of this layer's blades (chosen per blade by hash) drawn as dry straw in layerDryColor instead of the green biome colour; the tip-yellow ramp only partly carries over (the dry target runs it on the straw colours, already close to its dry yellow). 0 = off; the main layer leaves it 0.")]
+    [Range(0f, 1f)] public float layerDryFraction = 0f;
+    [Tooltip("The dry blades' straw colour (sRGB); roots a little darker, tips a little paler.")]
+    public Color layerDryColor = new Color(0.82f, 0.72f, 0.44f, 1f);
+    [Tooltip("Short blades drawn as twins (shortBladeHeight, highLodDistance): the second blade's height x (1 - this x a per-blade hash), so the two stems differ. 0 = the same height (the main layer leaves it 0).")]
+    [Range(0f, 0.9f)] public float layerTwinHeightVariation = 0f;
     [Tooltip("0 for the main layer (keep it 0: the lab ground follows the main layer's unshifted clumps). Another layer uses its own number, so its blades and clumps do not mirror the main ones: the per-triangle seed salt changes and the clump lookup shifts by this x (131.7, 97.3, 71.9) m.")]
     [Range(0, 16)] public int layerSeed = 0;
     [Tooltip("More of this layer where the layer it sits under is bald: density x lerp(1, 1 + this, 1 - that layer's GrassGroundCoverage) (GrassSystem.coverageSource). 0 = off; the main layer leaves it 0.")]
     [Range(0f, 2f)] public float baldDensityBoost = 0f;
+
+    [Tooltip("The straw layer (straws/thatch/ground pass Task 4, Config/GrassStrawSettings.asset): sparse tufts of dry stems in several kinds. GrassLab draws it (Y toggles). Only read on the main layer.")]
+    public GrassSettings strawLayer;
+
+    [Header("Cluster scatter (straws, Task 4; flowers reuse it)")]
+    [Tooltip("Metres. Above 0 this layer scatters tufts instead of a lawn: cluster centres on a jittered world grid of this cell size (one per cell at most), each with a stem count, radius, kind, height and dryness of its own. 0 = off (every grass layer).")]
+    public float clusterCellSize = 0f;
+    [Tooltip("Chance a cell has a cluster, x the bald boost (1 + baldDensityBoost x (1 - the main grass's coverage): more tufts where the tall grass is bald) and x the biome/slope gate.")]
+    [Range(0f, 1f)] public float clusterChance = 0.5f;
+    [Tooltip("Metres: the cluster's radius range (x min, y max), per cluster by hash. Stems sit denser toward the centre.")]
+    public Vector2 clusterRadius = new Vector2(0.12f, 0.3f);
+    [Tooltip("Stems per cluster (x min, y max), per cluster by hash.")]
+    public Vector2Int clusterStems = new Vector2Int(6, 20);
+    [Tooltip("Static tilt (sin) of a stem at the cluster's centre (x) and at its edge (y), pointing away from the centre: the tuft fans out. x the kind's tiltScale.")]
+    public Vector2 clusterTilt = new Vector2(0.04f, 0.42f);
+    [Tooltip("How far each cluster's colour moves from the kind's toward greenish-dry (clusterGreenColor) or bleached (clusterBleachColor), by hash; stems vary a little more within a cluster.")]
+    [Range(0f, 1f)] public float clusterColorVariation = 0.8f;
+    [Tooltip("sRGB: the greenish-dry end of the per-cluster colour variation.")]
+    public Color clusterGreenColor = new Color(0.58f, 0.62f, 0.34f, 1f);
+    [Tooltip("sRGB: the bleached end.")]
+    public Color clusterBleachColor = new Color(0.93f, 0.89f, 0.74f, 1f);
+    [Tooltip("Moves the stem colour (the kind's, after the cluster variation) this far toward the biome's grass tip colour, so the biome still leads the palette (TerrainGrass). 0 = the kind colours only. Cluster layers only.")]
+    [Range(0f, 1f)] public float clusterBiomeTint = 0.25f;
+
+    [Header("Straw shape (drawn with a _GRASS_STRAW material: Materials/GrassStraw.mat)")]
+    [Tooltip("Radians: the tube normal at the strip's edges is turned this far from the facing (rebuilt per pixel as a circle profile, so ~0.45 pi reads as a round stem). The grass blade uses 0.4.")]
+    [Range(0f, 1.55f)] public float strawRoundness = 1.4f;
+    [Tooltip("Straws sway slower than grass: the bob and flutter frequencies x (1 - this).")]
+    [Range(0f, 0.9f)] public float strawSwaySlowdown = 0.25f;
+    [Tooltip("The share of the wind's tip push that the stem's middle (p2) gets: low = stiff, bending in its top third (grass: 0.5).")]
+    [Range(0f, 1f)] public float strawWindMid = 0.2f;
+    [Tooltip("The stem's smoothness: straw is glossy, and the tube's normals turn it into a narrow stripe along the stem.")]
+    [Range(0f, 0.9f)] public float strawSmoothness = 0.78f;
+    [Tooltip("A node is this much wider than the stem.")]
+    [Range(0f, 1f)] public float strawNodeWiden = 0.3f;
+    [Tooltip("A node is this much darker.")]
+    [Range(0f, 0.5f)] public float strawNodeDarken = 0.12f;
+    [Tooltip("The stem darkens toward the root by this (over its bottom 35 %).")]
+    [Range(0f, 0.8f)] public float strawRootDarken = 0.3f;
+    [Tooltip("Metres: the ShadowCaster draws a stem at least this wide (about one shadow texel at the shadow distance), so thin stems still cast at 25 m instead of dropping out between texels.")]
+    [Range(0f, 0.05f)] public float strawShadowMinWidth = 0.015f;
 
     // Bumped by every inspector edit (OnValidate). Height, width, facing and tilt are baked into the blades when they
     // are scattered, so owners that keep blades (GrassLab) rescatter when this changes. Not saved.
@@ -212,6 +294,7 @@ public class GrassSettings : ScriptableObject
         {
             var t = TypeAt(i);
             h = System.HashCode.Combine(h, t.heightScale, t.widthScale, t.tiltScale, t.bendScale, t.tipYellow, t.clumpCellScale, t.density);
+            h = System.HashCode.Combine(h, t.strawColor, t.headColor, t.headLength);   // cluster layers bake these too
         }
         return h;
     }
@@ -239,6 +322,10 @@ public class GrassSettings : ScriptableObject
         typeMapTile = Mathf.Max(0.01f, typeMapTile);
         if (types != null && types.Length > MaxTypes) System.Array.Resize(ref types, MaxTypes);
         if (levelDensity == null || levelDensity.Length == 0) levelDensity = new[] { 1f };
+        clusterCellSize = Mathf.Max(0f, clusterCellSize);
+        clusterRadius = new Vector2(Mathf.Max(0f, clusterRadius.x), Mathf.Max(clusterRadius.x, clusterRadius.y));
+        clusterStems = new Vector2Int(Mathf.Clamp(clusterStems.x, 1, 64), Mathf.Clamp(clusterStems.y, Mathf.Clamp(clusterStems.x, 1, 64), 64));
+        highLodSegments = Mathf.Clamp(highLodSegments, 3, 16);
         version++;
     }
 }

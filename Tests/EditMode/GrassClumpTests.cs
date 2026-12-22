@@ -180,6 +180,85 @@ namespace TerrainGen.Tests
             Assert.Greater(denseMean - zeroMean, 0.1, "by a clear margin (JS mirror: 0.83 - 0.66)");
         }
 
+        // Straws/thatch/ground pass Task 3 (Review Focus 4): the ground's baked coverage (GrassCoverageBake.compute writes
+        // GrassGroundCoverage at texel centres into an R8 texture; GrassLabGround.shader samples it bilinearly) matches
+        // the analytic coverage. CPU mirror: GrassCoverageBake.Layout / TexelCentre / QuantizeR8 / SampleBilinear over
+        // GrassClumpCpu.GroundCoverage, the asset's clump settings, meadow only, 0.1 m texels over 4 x 4 clump cells.
+        // GrassGroundCoverage itself jumps (up to ~0.35 within 1 mm) where the second-nearest clump point switches inside
+        // the pull band, and is steep near its det clamp, so no bilinear bake is within 0.05 everywhere. Checked:
+        //   texel centres reproduce the function (R8 quantisation only);
+        //   where the bilinear footprint stays in one (nearest, second-nearest) pair (the function is continuous there):
+        //     at least 97% of points within 0.05, mean error below 0.012 (offline .NET run: 98.3%, 0.0071);
+        //   everywhere: mean error below 0.02 (offline: 0.011, 95th percentile 0.046);
+        //   outside the rect, or with nothing baked: 1.
+        [Test]
+        public void Ground_BakedCoverageMatchesAnalytic()
+        {
+            var clumpParams = new Vector4(kCell, 0.25f, 0.3f, 0.25f);
+            var clumpParams2 = new Vector4(0.35f, 0.55f, 0.5f, 0.5f);
+            var typeW = new Vector4(1f, 0f, 0f, 0f);
+            var typeDensity = new Vector4(1f, 1.2f, 1f, 1f);
+            var typeCell = Vector4.one;
+            var min = new Vector2(37.3f, -12.1f);
+            var size = new Vector2(4f * kCell, 4f * kCell);
+            GrassCoverageBake.Layout(size, GrassCoverageBake.DefaultTexel, out int w, out int h, out float t);
+            Assert.AreEqual(72, w, "7.2 m at 0.1 m texels");
+            Assert.AreEqual(72, h);
+            Assert.AreEqual(0.1f, t, 1e-6f);
+
+            float Analytic(Vector2 p) => GrassClumpCpu.GroundCoverage(new Vector3(p.x, 0f, p.y), Vector3.up, clumpParams, clumpParams2,
+                                                                       typeW, typeDensity, typeCell, 1);
+            ulong Pair(Vector2 p)
+            {
+                var c = GrassClumpCpu.At(new Vector3(p.x, 0f, p.y), Vector3.up, kCell, clumpParams2.x);
+                return ((ulong)c.id << 32) | c.secondId;
+            }
+            var tex = new float[w * h];
+            var pair = new ulong[w * h];
+            for (int j = 0; j < h; j++)
+            for (int i = 0; i < w; i++)
+            {
+                var c = GrassCoverageBake.TexelCentre(min, t, i, j);
+                tex[j * w + i] = GrassCoverageBake.QuantizeR8(Analytic(c));
+                pair[j * w + i] = Pair(c);
+            }
+            var rect = GrassCoverageBake.ShaderRect(min, w, h, t);
+
+            var rng = new System.Random(20261222);
+            for (int k = 0; k < 200; k++)
+            {
+                int i = rng.Next(w), j = rng.Next(h);
+                var c = GrassCoverageBake.TexelCentre(min, t, i, j);
+                Assert.AreEqual(Analytic(c), GrassCoverageBake.SampleBilinear(tex, w, h, rect, c), 0.5f / 255f + 1e-4f, "texel centre " + c);
+            }
+
+            const int n = 20000;
+            int smoothN = 0, smoothOk = 0;
+            double smoothSum = 0.0, allSum = 0.0;
+            for (int k = 0; k < n; k++)
+            {
+                // inside the texel-centre hull: the outer half texel clamps to the edge texels (the lab ground ends there)
+                var p = new Vector2(min.x + 0.5f * t + (float)rng.NextDouble() * (size.x - t), min.y + 0.5f * t + (float)rng.NextDouble() * (size.y - t));
+                float d = Mathf.Abs(GrassCoverageBake.SampleBilinear(tex, w, h, rect, p) - Analytic(p));
+                allSum += d;
+                int i0 = Mathf.FloorToInt((p.x - min.x) / t - 0.5f), j0 = Mathf.FloorToInt((p.y - min.y) / t - 0.5f);
+                ulong k0 = pair[j0 * w + i0];
+                if (pair[j0 * w + i0 + 1] != k0 || pair[(j0 + 1) * w + i0] != k0 || pair[(j0 + 1) * w + i0 + 1] != k0) continue;
+                smoothN++;
+                smoothSum += d;
+                if (d <= 0.05f) smoothOk++;
+            }
+            double okFrac = smoothOk / (double)smoothN, smoothMean = smoothSum / smoothN, allMean = allSum / n;
+            Debug.Log($"[GrassClumpTests] baked coverage: {smoothN} continuous footprints, {okFrac:P1} within 0.05, mean {smoothMean:F4}; all {n}: mean {allMean:F4}");
+            Assert.Greater(smoothN, n / 2, "most footprints lie in one clump pair");
+            Assert.Greater(okFrac, 0.97, "continuous region: within 0.05");
+            Assert.Less(smoothMean, 0.012, "continuous region: mean error");
+            Assert.Less(allMean, 0.02, "overall mean error");
+
+            Assert.AreEqual(1f, GrassCoverageBake.SampleBilinear(tex, w, h, rect, min - Vector2.one), "outside the rect: 1");
+            Assert.AreEqual(1f, GrassCoverageBake.SampleBilinear(tex, w, h, Vector4.zero, min + 0.5f * size), "nothing baked: 1");
+        }
+
         static ulong Key(uint a, uint b) => a < b ? ((ulong)a << 32) | b : ((ulong)b << 32) | a;
 
         // Look pass 1 Task 1: the facing / tilt-azimuth / tilt / bend word packs and reads back (9 + 7 + 8 + 8 bits).

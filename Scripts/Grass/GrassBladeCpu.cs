@@ -282,4 +282,115 @@ public static class GrassBladeCpu
         float a = side * RoundNormal;
         return N * Mathf.Cos(a) + B * Mathf.Sin(a);
     }
+    // ------------------------------------------------------------------ straws (straws/thatch/ground pass Task 4)
+    // = GrassBlade.hlsl's straw half (GrassStrawShape and friends).
+    public const float StrawP1 = 0.3333f, StrawP2 = 0.6667f;       // = GRASS_STRAW_P1 / P2
+    public const float StrawNodP2 = 0.12f, StrawNodP3 = 0.35f;     // = GRASS_STRAW_NOD_P2 / P3
+    public const int StrawHeadSegs = 4;                            // = GRASS_STRAW_HEAD_SEGS
+    public const float StrawNodeSoft = 0.01f, StrawNodeBand = 0.012f;
+
+    public struct StrawShape
+    {
+        public float top, headWidth, headShape, tipTaper, nodeWiden;
+        public float nodeA, nodeB, angA, angB;
+        public Vector3 axisA, axisB;
+    }
+
+    // = GrassStrawControlPoints
+    public static void StrawControlPoints(in Params b, Vector3 windVec, Vector3 sway, float midShare,
+                                          out Vector3 p0, out Vector3 p1, out Vector3 p2, out Vector3 p3)
+    {
+        float h = b.height;
+        Vector3 dir = b.up * Mathf.Cos(b.tilt) + b.tiltDir * Mathf.Sin(b.tilt);
+        Vector3 nod = b.tiltDir * (b.bend * h);
+        p0 = b.root;
+        p1 = p0 + dir * (h * StrawP1);
+        p2 = p0 + dir * (h * StrawP2) + nod * StrawNodP2;
+        p3 = p0 + dir * h + nod * StrawNodP3;
+        Vector3 push = (windVec + sway) * h;
+        p3 += push;
+        p2 += push * midShare;
+        float L0 = (p3 - p0).magnitude;
+        float L1 = (p1 - p0).magnitude + (p2 - p1).magnitude + (p3 - p2).magnitude;
+        float s = h / Mathf.Max((2f * L0 + L1) * (1f / 3f), 1e-5f);
+        p1 = p0 + (p1 - p0) * s;
+        p2 = p0 + (p2 - p0) * s;
+        p3 = p0 + (p3 - p0) * s;
+    }
+
+    // = GrassStrawRowT (HLSL round = half away from zero; the arguments here are positive)
+    public static float StrawRowT(int row, int segs, in StrawShape sh)
+    {
+        int H = sh.top < 1f ? (segs >= 8 ? StrawHeadSegs : 1) : 0;
+        int S = segs - Mathf.Min(H, segs - 1);
+        if (row >= S) return H == 0 ? 1f : Mathf.Lerp(sh.top, 1f, (row - S) / (float)(segs - S));
+        float fr = row, fs = S;
+        if (S >= 4)
+        {
+            float rA = Mathf.Clamp(Mathf.Floor(fs * sh.nodeA / sh.top + 0.5f), 1f, fs - 2f);
+            float rB = Mathf.Clamp(Mathf.Floor(fs * sh.nodeB / sh.top + 0.5f), rA + 1f, fs - 1f);
+            if (fr <= rA) return sh.nodeA * (fr / rA);
+            if (fr <= rB) return Mathf.Lerp(sh.nodeA, sh.nodeB, (fr - rA) / (rB - rA));
+            return Mathf.Lerp(sh.nodeB, sh.top, (fr - rB) / (fs - rB));
+        }
+        if (S >= 2) return fr <= 1f ? sh.nodeA * fr : Mathf.Lerp(sh.nodeA, sh.top, (fr - 1f) / (fs - 1f));
+        return sh.top * fr / fs;
+    }
+
+    // = GrassRotateAbout (Rodrigues)
+    public static Vector3 RotateAbout(Vector3 v, Vector3 axis, float ang)
+    {
+        float c = Mathf.Cos(ang), s = Mathf.Sin(ang);
+        return v * c + Vector3.Cross(axis, v) * s + axis * (Vector3.Dot(axis, v) * (1f - c));
+    }
+
+    // = GrassStrawNode
+    public static void StrawNode(Vector3 pivot, Vector3 axis, float ang, float tNode, float t, ref Vector3 pos, ref Vector3 tangent)
+    {
+        float a = ang * SmoothStep(tNode - StrawNodeSoft, tNode + StrawNodeSoft, t);
+        pos = pivot + RotateAbout(pos - pivot, axis, a);
+        tangent = RotateAbout(tangent, axis, a);
+    }
+
+    // = GrassStrawNodeBump
+    public static float StrawNodeBump(float t, in StrawShape sh) =>
+        Mathf.Clamp01(1f - Mathf.Abs(t - sh.nodeA) / StrawNodeBand) + Mathf.Clamp01(1f - Mathf.Abs(t - sh.nodeB) / StrawNodeBand);
+
+    // = GrassStrawHeadProfile
+    public static float StrawHeadProfile(float s, float shape)
+    {
+        float ear = SmoothStep(0f, 0.3f, s) * (1f - 0.35f * SmoothStep(0.5f, 1f, s));
+        float cyl = SmoothStep(0f, 0.12f, s) * (1f - 0.25f * SmoothStep(0.7f, 1f, s));
+        return Mathf.Lerp(ear, cyl, shape);
+    }
+
+    // = GrassStrawWidth
+    public static float StrawWidth(float t, in StrawShape sh)
+    {
+        float neck = 1f - sh.tipTaper;
+        float w = 1f - sh.tipTaper * SmoothStep(0.7f, 1f, Mathf.Clamp01(t / sh.top));
+        w *= 1f + sh.nodeWiden * StrawNodeBump(t, sh);
+        if (t > sh.top)
+            w = Mathf.Lerp(neck, sh.headWidth, StrawHeadProfile(Mathf.Clamp01((t - sh.top) / Mathf.Max(1f - sh.top, 1e-4f)), sh.headShape));
+        return w;
+    }
+
+    // The straw's centre line at t (= GrassStrawPoint before the strip is widened): the stiff curve, then its nodes,
+    // the upper one first.
+    public static Vector3 StrawCenter(in Params b, in StrawShape sh, Vector3 windVec, Vector3 sway, float midShare, float t)
+    {
+        StrawControlPoints(b, windVec, sway, midShare, out var p0, out var p1, out var p2, out var p3);
+        Bezier(p0, p1, p2, p3, t, out var pos, out var tangent);
+        if (sh.angB != 0f)
+        {
+            Bezier(p0, p1, p2, p3, sh.nodeB, out var pv, out _);
+            StrawNode(pv, sh.axisB, sh.angB, sh.nodeB, t, ref pos, ref tangent);
+        }
+        if (sh.angA != 0f)
+        {
+            Bezier(p0, p1, p2, p3, sh.nodeA, out var pv, out _);
+            StrawNode(pv, sh.axisA, sh.angA, sh.nodeA, t, ref pos, ref tangent);
+        }
+        return pos;
+    }
 }

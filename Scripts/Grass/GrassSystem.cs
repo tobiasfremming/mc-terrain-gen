@@ -41,13 +41,17 @@ public sealed class GrassSystem : System.IDisposable
     struct SlotRef { public uint slot, bladeBase, flags, pad1; }   // flags: SlotMain | SlotShadow (= GRASS_SLOT_*)
     const uint SlotMain = 1u, SlotShadow = 2u;
 
-    // GoT LOD (grass-ghost Task 6): 0 = high (7 segments, 15 vertices, morphs), 1 = low (3 segments, 7 vertices).
+    // GoT LOD (grass-ghost Task 6): 0 = high (7 segments, 15 vertices, morphs; GrassSettings.highLodSegments per layer,
+    // Task 4), 1 = low (3 segments, 7 vertices).
     // The old 1-triangle LOD is gone (as in GoT; a triangle cannot morph from the 3-segment blade without popping).
     // Offline estimate (Task 6 report): the far ring now dominates the vertex count, ~2x the old scheme in total; if
     // the GPU timing says so, a 1-triangle bin past ~40 m is the first thing to bring back. = GRASS_LOD_COUNT.
     public const int LodCount = 2;
     public const int HighSegments = 7, LowSegments = 3;
-    static readonly int[] kLodSegments = { HighSegments, LowSegments };
+    // Segments per LOD bin of this instance: the high strip has GrassSettings.highLodSegments (7 for grass; a straw layer
+    // more, Task 4), the low one always LowSegments.
+    readonly int[] _lodSegments;
+    public static int HighSegmentsOf(GrassSettings s) => Mathf.Clamp(s.highLodSegments, LowSegments, 16);
     // Shadow casters (look pass 1 Task 7): a third bin after the LOD bins (= GRASS_SHADOW_BIN), 3 segments, drawn
     // ShadowsOnly; the LOD draws cast nothing. = GRASS_BIN_COUNT.
     public const int ShadowBin = LodCount, BinCount = LodCount + 1;
@@ -177,16 +181,28 @@ public sealed class GrassSystem : System.IDisposable
         kShadowParams = Shader.PropertyToID("_ShadowParams"), kShadowSweep = Shader.PropertyToID("_ShadowSweep"),
         kGrassShadow = Shader.PropertyToID("_GrassShadow"),
         kGrassLayer = Shader.PropertyToID("_GrassLayer"), kGrassLayerTint = Shader.PropertyToID("_GrassLayerTint"),
+        kGrassLayerDry = Shader.PropertyToID("_GrassLayerDry"),
         kGrassLayerParams = Shader.PropertyToID("_GrassLayerParams"), kMaxPerTri = Shader.PropertyToID("_MaxPerTri"),
         kMainClumpParams = Shader.PropertyToID("_GrassMainClumpParams"), kMainClumpParams2 = Shader.PropertyToID("_GrassMainClumpParams2"),
         kMainTypeMapParams = Shader.PropertyToID("_GrassMainTypeMapParams"), kMainTypeCell = Shader.PropertyToID("_GrassMainTypeCell"),
         kMainTypeDensity = Shader.PropertyToID("_GrassMainTypeDensity"), kMainOffset = Shader.PropertyToID("_GrassMainOffset"),
-        kMainTypeMap = Shader.PropertyToID("_GrassMainTypeMap");
+        kMainTypeMap = Shader.PropertyToID("_GrassMainTypeMap"),
+        kCluster = Shader.PropertyToID("_GrassCluster"), kCluster2 = Shader.PropertyToID("_GrassCluster2"),
+        kCluster3 = Shader.PropertyToID("_GrassCluster3"), kClusterGreen = Shader.PropertyToID("_GrassClusterGreen"),
+        kClusterBleach = Shader.PropertyToID("_GrassClusterBleach"), kKindColor = Shader.PropertyToID("_GrassKindColor"),
+        kKindHeadColor = Shader.PropertyToID("_GrassKindHeadColor"),
+        kGrassStraw = Shader.PropertyToID("_GrassStraw"), kGrassStrawNode = Shader.PropertyToID("_GrassStrawNode"),
+        kKindShape = Shader.PropertyToID("_GrassKindShape"), kKindKink = Shader.PropertyToID("_GrassKindKink"),
+        kKindHead = Shader.PropertyToID("_GrassKindHead");
 
     // 1x1 linear fallback (never sRGB-decoded): the neutral grass map (height scale 1.0, dryness 0.5).
     static Texture2D s_neutralGrassMap, s_neutralTypeMap;
     readonly Vector4[] _typeParams = new Vector4[GrassSettings.MaxTypes], _typeParams2 = new Vector4[GrassSettings.MaxTypes];
     readonly Vector4[] _mainTypeParams = new Vector4[GrassSettings.MaxTypes], _mainTypeParams2 = new Vector4[GrassSettings.MaxTypes];   // coverageSource's
+    // Cluster layers (Task 4): per kind sRGB stem colour (a = head length) and head colour for CSScatter; per kind shape,
+    // node and head uniforms for Grass.shader's _GRASS_STRAW variant.
+    readonly Vector4[] _kindColor = new Vector4[GrassSettings.MaxTypes], _kindHeadColor = new Vector4[GrassSettings.MaxTypes];
+    readonly Vector4[] _kindShape = new Vector4[GrassSettings.MaxTypes], _kindKink = new Vector4[GrassSettings.MaxTypes], _kindHead = new Vector4[GrassSettings.MaxTypes];
 
     static Texture2D Solid1x1(string name, Color c)
     {
@@ -228,6 +244,7 @@ public sealed class GrassSystem : System.IDisposable
         _capacity = Mathf.Clamp(settings.slotCapacity, 64, 1 << 18);
         _maxSlots = Mathf.Clamp(settings.maxSlots, 1, 2048);
         _lodCapacity = Mathf.Clamp(settings.maxVisiblePerLod, 1024, 1 << 22);
+        _lodSegments = new[] { HighSegmentsOf(settings), LowSegments };
 
         _kClearSlot = _cs.FindKernel("CSClearSlot");
         _kMeasure = _cs.FindKernel("CSMeasure");
@@ -256,7 +273,7 @@ public sealed class GrassSystem : System.IDisposable
         var args = new uint[kCounterWords];
         for (int l = 0; l < LodCount; l++)
         {
-            int segs = kLodSegments[l];
+            int segs = _lodSegments[l];
             int start = idx.Count;
             for (int s = 0; s < segs - 1; s++)
             {
@@ -294,7 +311,8 @@ public sealed class GrassSystem : System.IDisposable
         s != null && s.compute == _cs && s.material == _material &&
         Mathf.Clamp(s.slotCapacity, 64, 1 << 18) == _capacity &&
         Mathf.Clamp(s.maxSlots, 1, 2048) == _maxSlots &&
-        Mathf.Clamp(s.maxVisiblePerLod, 1024, 1 << 22) == _lodCapacity;
+        Mathf.Clamp(s.maxVisiblePerLod, 1024, 1 << 22) == _lodCapacity &&
+        HighSegmentsOf(s) == _lodSegments[0];
 
     public Slot Acquire()
     {
@@ -455,6 +473,61 @@ public sealed class GrassSystem : System.IDisposable
         // The kernels always need a texture bound, boost or not.
         _cs.SetTexture(_kMeasure, kMainTypeMap, mainMap);
         _cs.SetTexture(_kScatter, kMainTypeMap, mainMap);
+
+        // Cluster scatter (Task 4): x = 0 for every grass layer (off), set on every scatter like the rest.
+        ClusterParams(_settings, out var c1, out var c2, out var c3);
+        _cs.SetVector(kCluster, c1);
+        _cs.SetVector(kCluster2, c2);
+        _cs.SetVector(kCluster3, c3);
+        Color g = _settings.clusterGreenColor, w = _settings.clusterBleachColor;   // sRGB, as the record stores colours
+        _cs.SetVector(kClusterGreen, new Vector4(g.r, g.g, g.b, 1f));
+        _cs.SetVector(kClusterBleach, new Vector4(w.r, w.g, w.b, 1f));
+        KindColors(_settings, _kindColor, _kindHeadColor);
+        _cs.SetVectorArray(kKindColor, _kindColor);
+        _cs.SetVectorArray(kKindHeadColor, _kindHeadColor);
+    }
+
+    // The cluster scatter's uniforms (GrassScatter.compute): a = (cell size, keep chance, radius min, radius max),
+    // b = (stems min, stems max, tilt at the centre, tilt at the edge), c = (kinds, colour variation, biome tint, 0).
+    // clusterCellSize 0 (every grass layer): a.x = 0, the per-triangle scatter as before.
+    public static void ClusterParams(GrassSettings s, out Vector4 a, out Vector4 b, out Vector4 c)
+    {
+        float cell = Mathf.Max(0f, s.clusterCellSize);
+        a = new Vector4(cell, Mathf.Clamp01(s.clusterChance), Mathf.Max(0f, s.clusterRadius.x), Mathf.Max(s.clusterRadius.x, s.clusterRadius.y));
+        int sMin = Mathf.Clamp(s.clusterStems.x, 1, 64);
+        b = new Vector4(sMin, Mathf.Clamp(s.clusterStems.y, sMin, 64), Mathf.Clamp01(s.clusterTilt.x), Mathf.Clamp01(s.clusterTilt.y));
+        c = new Vector4(s.TypeCount, Mathf.Clamp01(s.clusterColorVariation), Mathf.Clamp01(s.clusterBiomeTint), 0f);
+    }
+
+    // Per kind (type) sRGB stem colour with a = head length, and sRGB head colour (CSScatter bakes them into the record).
+    public static void KindColors(GrassSettings s, Vector4[] stem, Vector4[] head)
+    {
+        for (int i = 0; i < GrassSettings.MaxTypes; i++)
+        {
+            var t = s.TypeAt(i < s.TypeCount ? i : 0);
+            stem[i] = new Vector4(t.strawColor.r, t.strawColor.g, t.strawColor.b, Mathf.Clamp(t.headLength, 0f, 0.5f));
+            head[i] = new Vector4(t.headColor.r, t.headColor.g, t.headColor.b, 1f);
+        }
+    }
+
+    // The straw uniforms of Grass.shader's _GRASS_STRAW variant (per draw; a grass variant reads none of them):
+    //   _GrassStraw      x roundness (rad), y sway slowdown, z wind share on p2, w stem smoothness
+    //   _GrassStrawNode  x node widen, y node darkening, z root darkening, w ShadowCaster min width (m)
+    //   _GrassKindShape  per kind: head length, head width, head shape, top taper
+    //   _GrassKindKink   per kind: node kink (rad), second-node chance, broken chance, broken fold (rad)
+    //   _GrassKindHead   per kind: head smoothness, head translucency, 0, 0
+    public static void StrawUniforms(GrassSettings s, out Vector4 straw, out Vector4 node, Vector4[] shape, Vector4[] kink, Vector4[] head)
+    {
+        straw = new Vector4(Mathf.Clamp(s.strawRoundness, 0f, 1.55f), Mathf.Clamp(s.strawSwaySlowdown, 0f, 0.9f),
+            Mathf.Clamp01(s.strawWindMid), Mathf.Clamp(s.strawSmoothness, 0f, 0.9f));
+        node = new Vector4(Mathf.Max(0f, s.strawNodeWiden), Mathf.Clamp01(s.strawNodeDarken), Mathf.Clamp01(s.strawRootDarken), Mathf.Max(0f, s.strawShadowMinWidth));
+        for (int i = 0; i < GrassSettings.MaxTypes; i++)
+        {
+            var t = s.TypeAt(i < s.TypeCount ? i : 0);
+            shape[i] = new Vector4(Mathf.Clamp(t.headLength, 0f, 0.5f), Mathf.Max(0f, t.headWidth), Mathf.Clamp01(t.headShape), Mathf.Clamp01(t.tipTaper));
+            kink[i] = new Vector4(t.nodeKinkDeg * Mathf.Deg2Rad, Mathf.Clamp01(t.secondNodeChance), Mathf.Clamp01(t.brokenChance), t.brokenFoldDeg * Mathf.Deg2Rad);
+            head[i] = new Vector4(Mathf.Clamp(t.headSmoothness, 0f, 0.9f), Mathf.Max(0f, t.headTranslucency), 0f, 0f);
+        }
     }
 
     // The scatter's clump / type-map uniforms (_GrassClumpParams, _GrassClumpParams2, _GrassTypeMapParams), one source for
@@ -487,6 +560,19 @@ public sealed class GrassSystem : System.IDisposable
         Shader.SetGlobalVectorArray(kGroundTypeParams2, _typeParams2);
         Shader.SetGlobalVector(kGroundTypeMapParams, TypeMapParams(_settings, typeMap, mapTypes));
         Shader.SetGlobalTexture(kGroundTypeMap, typeMap);
+    }
+
+    // Straws/thatch/ground pass Task 3: the same clump field and type map as PublishGroundGlobals, set on a compute
+    // kernel (GrassCoverageBake.compute bakes GrassGroundCoverage into a texture from them).
+    public void BindGroundCoverage(ComputeShader cs, int kernel)
+    {
+        int mapTypes = _settings.FillTypeParams(_typeParams, _typeParams2);
+        Texture2D typeMap = TypeMapOrNeutral(_settings);
+        cs.SetVector(kGroundClumpParams, ClumpParams(_settings));
+        cs.SetVector(kGroundClumpParams2, ClumpParams2(_settings));
+        cs.SetVectorArray(kGroundTypeParams2, _typeParams2);
+        cs.SetVector(kGroundTypeMapParams, TypeMapParams(_settings, typeMap, mapTypes));
+        cs.SetTexture(kernel, kGroundTypeMap, typeMap);
     }
 
     // Cull and draw every slot in `slots` that is visible and inside the
@@ -599,9 +685,9 @@ public sealed class GrassSystem : System.IDisposable
 
         // Layers (Task 2), per draw so two systems sharing Grass.mat never see each other's: _GrassLayer x wind scale (bob,
         // flutter, push), y spec scale; _GrassLayerTint linear rgb x the blade colours (= the sRGB colour x the sRGB tint).
-        var layer4 = new Vector4(Mathf.Max(0f, _settings.layerWindScale), Mathf.Max(0f, _settings.layerSpecScale), 0f, 0f);
-        Color lt = _settings.layerTint.linear;
-        var layerTint = new Vector4(lt.r, lt.g, lt.b, 1f);
+        LayerUniforms(_settings, out var layer4, out var layerTint, out var layerDry);
+        // Straws (Task 4): read only by the _GRASS_STRAW variant (a straw layer's material).
+        StrawUniforms(_settings, out var straw4, out var strawNode, _kindShape, _kindKink, _kindHead);
 
         // Shadow casters: the low LOD's strip, never morphing (_GrassLod.z 0), ShadowsOnly, bounded by the cast reach
         // so cascades that cannot hold a caster skip it.
@@ -620,7 +706,7 @@ public sealed class GrassSystem : System.IDisposable
             m.SetBuffer(kBlades, _blades);
             m.SetBuffer(kVisibleBlades, _visibleBlades);
             m.SetInt(kLodOffset, l * _lodCapacity);
-            m.SetInt(kSegments, shadowBin ? LowSegments : kLodSegments[l]);
+            m.SetInt(kSegments, shadowBin ? LowSegments : _lodSegments[l]);
             m.SetVector(kBladeSize, bladeSize);
             m.SetVector(kFadeParams, fade);
             m.SetVector(kGrassLod, new Vector4(_settings.highLodDistance, _settings.morphRange, l == 0 ? 1f : 0f, 0f));
@@ -631,6 +717,12 @@ public sealed class GrassSystem : System.IDisposable
             m.SetVector(kGrassShadow, grassShadow);
             m.SetVector(kGrassLayer, layer4);
             m.SetVector(kGrassLayerTint, layerTint);
+            m.SetVector(kGrassLayerDry, layerDry);
+            m.SetVector(kGrassStraw, straw4);
+            m.SetVector(kGrassStrawNode, strawNode);
+            m.SetVectorArray(kKindShape, _kindShape);
+            m.SetVectorArray(kKindKink, _kindKink);
+            m.SetVectorArray(kKindHead, _kindHead);
             if (shadowBin) { srp.matProps = m; Graphics.RenderPrimitivesIndexedIndirect(srp, MeshTopology.Triangles, _indices, _args, 1, l); }
             else { rp.matProps = m; Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _indices, _args, 1, l); }
         }
@@ -702,6 +794,21 @@ public sealed class GrassSystem : System.IDisposable
         _cs.SetVectorArray(kGrassHiZMips, p.mips);
         _cs.SetVector(kGrassHiZParams, new Vector4(p.reversedZ ? 1f : 0f, Mathf.Max(0f, _settings.occlusionDepthMargin), p.flipY ? 1f : 0f, _settings.bladeWidth));
         _cs.SetVector(kGrassHiZCamFwd, p.camForward);
+    }
+
+    // The per-draw layer uniforms (Grass.shader), shared by every bin:
+    //   _GrassLayer     x wind scale, y spec scale, z olive variation, w twin second-blade height variation
+    //   _GrassLayerTint linear rgb green tint x the blade colours (= the sRGB colour x the sRGB tint), a 1
+    //   _GrassLayerDry  linear rgb dry straw colour, a dry fraction (0 = no blade is dry)
+    // A main layer (defaults: wind/spec 1, tint white, olive/twin/dry 0) is exactly neutral: x 1, + 0, never dry.
+    public static void LayerUniforms(GrassSettings s, out Vector4 layer, out Vector4 tint, out Vector4 dry)
+    {
+        layer = new Vector4(Mathf.Max(0f, s.layerWindScale), Mathf.Max(0f, s.layerSpecScale),
+            Mathf.Clamp01(s.layerOliveVariation), Mathf.Clamp(s.layerTwinHeightVariation, 0f, 0.9f));
+        Color lt = s.layerTint.linear;
+        tint = new Vector4(lt.r, lt.g, lt.b, 1f);
+        Color dc = s.layerDryColor.linear;
+        dry = new Vector4(dc.r, dc.g, dc.b, Mathf.Clamp01(s.layerDryFraction));
     }
 
     void PumpStats()

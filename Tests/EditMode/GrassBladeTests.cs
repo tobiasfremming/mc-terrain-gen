@@ -226,5 +226,65 @@ namespace TerrainGen.Tests
             var tipB = GrassBladeCpu.Evaluate(bb, Vector3.zero, 0f, 1f) - bb.root;
             Assert.Greater((tipA - tipB).magnitude, 0.01f, "the two blades lean different ways");
         }
+        // Straws/thatch/ground Task 4: a straw's rows sit exactly on its nodes and its head, the nodes turn the stem
+        // without changing its length, the head widens to headWidth and a broken straw folds its top over. One seed.
+        [Test]
+        public void Straw_RowsOnNodes_LengthKept()
+        {
+            var sh = new GrassBladeCpu.StrawShape
+            {
+                top = 0.86f, headWidth = 2.6f, headShape = 0f, tipTaper = 0.25f, nodeWiden = 0.3f,
+                nodeA = 0.3f, nodeB = 0.6f, angA = 6f * Mathf.Deg2Rad, angB = -5f * Mathf.Deg2Rad,
+                axisA = Vector3.right, axisB = Vector3.forward,
+            };
+            const int segs = 12;
+            bool hitA = false, hitB = false, hitTop = false;
+            float prev = -1f;
+            for (int r = 0; r <= segs; r++)
+            {
+                float t = GrassBladeCpu.StrawRowT(r, segs, sh);
+                Assert.Greater(t, prev, "rows rise, row " + r);
+                prev = t;
+                hitA |= Mathf.Abs(t - sh.nodeA) < 1e-6f;
+                hitB |= Mathf.Abs(t - sh.nodeB) < 1e-6f;
+                hitTop |= Mathf.Abs(t - sh.top) < 1e-6f;
+            }
+            Assert.AreEqual(1f, prev, 0f, "the last row is the tip");
+            Assert.IsTrue(hitA && hitB && hitTop, "a row on each node and on the head's base");
+            // the 3-segment shadow strip: monotone, ends at the tip
+            prev = -1f;
+            for (int r = 0; r <= 3; r++) { float t = GrassBladeCpu.StrawRowT(r, 3, sh); Assert.Greater(t, prev); prev = t; }
+            Assert.AreEqual(1f, prev, 0f);
+
+            Assert.AreEqual(sh.headWidth, GrassBladeCpu.StrawWidth(sh.top + 0.5f * (1f - sh.top), sh), 0.05f, "the ear's middle is headWidth wide");
+            Assert.AreEqual(1f + sh.nodeWiden, GrassBladeCpu.StrawWidth(sh.nodeA, sh), 1e-4f, "the node bulges");
+
+            var b = Blade(0.1f, 0.5f, 0f);
+            var wind = new Vector3(0.3f, 0f, 0.1f);
+            float Len(in GrassBladeCpu.StrawShape s)
+            {
+                float len = 0f;
+                var p = GrassBladeCpu.StrawCenter(b, s, wind, Vector3.zero, 0.2f, 0f);
+                for (int i = 1; i <= 200; i++)
+                {
+                    var q = GrassBladeCpu.StrawCenter(b, s, wind, Vector3.zero, 0.2f, i / 200f);
+                    len += (q - p).magnitude;
+                    p = q;
+                }
+                return len;
+            }
+            var straight = sh; straight.angA = 0f; straight.angB = 0f;
+            Assert.AreEqual(Len(straight), Len(sh), 1e-3f, "nodes turn the stem, they do not stretch it");
+            Assert.AreEqual(b.height, Len(straight), b.height * 0.08f, "about the record height long");
+
+            var broken = straight;
+            broken.angA = 95f * Mathf.Deg2Rad;
+            broken.nodeA = 0.5f;
+            broken.axisA = Vector3.Cross(Vector3.up, Vector3.forward);   // folds toward +z
+            var tipUp = GrassBladeCpu.StrawCenter(b, straight, Vector3.zero, Vector3.zero, 0.2f, 1f);
+            var tipDown = GrassBladeCpu.StrawCenter(b, broken, Vector3.zero, Vector3.zero, 0.2f, 1f);
+            Assert.Less(tipDown.y - b.root.y, 0.6f * (tipUp.y - b.root.y), "a broken straw's top hangs over");
+            Assert.Greater(tipDown.y, b.root.y, "but stays above the ground");
+        }
     }
 }

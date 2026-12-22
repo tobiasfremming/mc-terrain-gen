@@ -149,4 +149,136 @@ float3 GrassGlancingDir(float3 V, float3 T, float3 B, float3 N)
     return gl > 1e-4 ? g * (s / gl) : B;
 }
 
+// ------------------------------------------------------------------ straws (straws/thatch/ground pass Task 4)
+// A straw is the same record drawn as a round, stiff stem (Grass.shader's _GRASS_STRAW variant; GrassSettings straw
+// knobs, the kind's GrassType straw fields): near-constant width (a slight taper over the stem's top 30 %), a
+// camera-facing strip whose normals roll +-_GrassStraw.x across it (a tube), straight below and bending in its top third
+// (the wind pushes p3 fully and p2 only by the layer's share), 1-2 nodes where the stem kinks (a vertex row sits on each
+// node, GrassStrawRowT), an optional seed head over the top headLength (an ear or a cylinder, headWidth x the stem) and,
+// for broken straws, one node that folds the stem over outward. Mirrored in GrassBladeCpu (Straw*).
+#define GRASS_STRAW_P1 0.3333       // p1 / p2 sit on the straight stem axis at these fractions of h
+#define GRASS_STRAW_P2 0.6667
+#define GRASS_STRAW_NOD_P2 0.12     // the nod (record bend): p2 / p3 move along the tilt direction by this x bend x h
+#define GRASS_STRAW_NOD_P3 0.35
+#define GRASS_STRAW_HEAD_SEGS 4u    // a headed stem's head segments (strips of 8+ segments; 1 below that)
+#define GRASS_STRAW_NODE_SOFT 0.01  // t either side of a node over which its turn eases in
+#define GRASS_STRAW_NODE_BAND 0.012 // t half-width of a node's widen / darken bump (only the node's own row reaches 1)
+#define GRASS_STRAW_SIDE_BIAS 0.1   // the strip's across direction leans this much toward the record's sideDir (stable
+                                    // when the camera looks along the stem)
+
+struct GrassStrawShape
+{
+    float top;        // t where the stem ends and the head begins (1 = no head)
+    float headWidth;  // the head's widest x the stem's width
+    float headShape;  // 0 ear (spindle: widens fast, narrows to the top) .. 1 cylinder (foxtail)
+    float tipTaper;   // the stem narrows by this over its top 30 % (the neck under a head)
+    float nodeWiden;  // a node is this much wider than the stem
+    float nodeA;      // t of the lower node (the break node of a broken straw)
+    float nodeB;      // t of the upper node
+    float angA;       // radians the stem turns at node A (0 = straight)
+    float angB;
+    float3 axisA;     // unit rotation axes (perpendicular to up): each turns the stem above its node
+    float3 axisB;
+};
+
+// = GrassControlPoints for a stiff stem: p1, p2 on the straight axis (up tilted by the record's tilt), the nod (bend)
+// toward tiltDir at the top, the wind fully on p3 and by midShare on p2, then the same length normalisation.
+void GrassStrawControlPoints(GrassBladeParams b, float3 windVec, float3 sway, float midShare,
+                             out float3 p0, out float3 p1, out float3 p2, out float3 p3)
+{
+    float h = b.height;
+    float3 dir = b.up * cos(b.tilt) + b.tiltDir * sin(b.tilt);
+    float3 nod = b.tiltDir * (b.bend * h);
+    p0 = b.root;
+    p1 = p0 + dir * (h * GRASS_STRAW_P1);
+    p2 = p0 + dir * (h * GRASS_STRAW_P2) + nod * GRASS_STRAW_NOD_P2;
+    p3 = p0 + dir * h + nod * GRASS_STRAW_NOD_P3;
+
+    float3 push = (windVec + sway) * h;
+    p3 += push;
+    p2 += push * midShare;
+
+    float L0 = length(p3 - p0);
+    float L1 = length(p1 - p0) + length(p2 - p1) + length(p3 - p2);
+    float s = h / max((2.0 * L0 + L1) * (1.0 / 3.0), 1e-5);
+    p1 = p0 + (p1 - p0) * s;
+    p2 = p0 + (p2 - p0) * s;
+    p3 = p0 + (p3 - p0) * s;
+}
+
+// Row -> t on a straw: the head's GRASS_STRAW_HEAD_SEGS segments evenly over [top, 1]; the stem's rows piecewise linear
+// through 0, nodeA, nodeB, top, so a vertex row sits exactly on each node (a crisp kink). Short strips (the 3-segment
+// shadow caster) keep one row on node A.
+float GrassStrawRowT(uint row, uint segs, GrassStrawShape sh)
+{
+    uint H = sh.top < 1.0 ? (segs >= 8u ? GRASS_STRAW_HEAD_SEGS : 1u) : 0u;
+    uint S = segs - min(H, segs - 1u);
+    if (row >= S) return H == 0u ? 1.0 : lerp(sh.top, 1.0, (float)(row - S) / (float)(segs - S));
+    float fr = (float)row, fs = (float)S;
+    if (S >= 4u)
+    {
+        float rA = clamp(round(fs * sh.nodeA / sh.top), 1.0, fs - 2.0);
+        float rB = clamp(round(fs * sh.nodeB / sh.top), rA + 1.0, fs - 1.0);
+        if (fr <= rA) return sh.nodeA * (fr / rA);
+        if (fr <= rB) return lerp(sh.nodeA, sh.nodeB, (fr - rA) / (rB - rA));
+        return lerp(sh.nodeB, sh.top, (fr - rB) / (fs - rB));
+    }
+    if (S >= 2u) return fr <= 1.0 ? sh.nodeA * fr : lerp(sh.nodeA, sh.top, (fr - 1.0) / (fs - 1.0));
+    return sh.top * fr / fs;
+}
+
+// Rodrigues: v turned about the unit axis by ang.
+float3 GrassRotateAbout(float3 v, float3 axis, float ang)
+{
+    float c = cos(ang), s = sin(ang);
+    return v * c + cross(axis, v) * s + axis * (dot(axis, v) * (1.0 - c));
+}
+
+// A node: the stem above tNode turns about the pivot (the unturned curve's point at tNode) by ang, eased in over
+// +-GRASS_STRAW_NODE_SOFT. Apply the upper node first, then the lower (whose turn carries the upper part with it).
+void GrassStrawNode(float3 pivot, float3 axis, float ang, float tNode, float t, inout float3 pos, inout float3 tangent)
+{
+    float a = ang * smoothstep(tNode - GRASS_STRAW_NODE_SOFT, tNode + GRASS_STRAW_NODE_SOFT, t);
+    pos = pivot + GrassRotateAbout(pos - pivot, axis, a);
+    tangent = GrassRotateAbout(tangent, axis, a);
+}
+
+// 0..1: how close t is to a node (1 on the node's own row).
+float GrassStrawNodeBump(float t, GrassStrawShape sh)
+{
+    return saturate(1.0 - abs(t - sh.nodeA) / GRASS_STRAW_NODE_BAND) + saturate(1.0 - abs(t - sh.nodeB) / GRASS_STRAW_NODE_BAND);
+}
+
+// The head's width profile at s (0 at the head's base .. 1 at its top), 0..1.
+float GrassStrawHeadProfile(float s, float shape)
+{
+    float ear = smoothstep(0.0, 0.3, s) * (1.0 - 0.35 * smoothstep(0.5, 1.0, s));
+    float cyl = smoothstep(0.0, 0.12, s) * (1.0 - 0.25 * smoothstep(0.7, 1.0, s));
+    return lerp(ear, cyl, shape);
+}
+
+// The straw's width at t, x the record's width: ~1 along the stem (the slight top taper, the node bumps), then the
+// head from the neck's width up to headWidth.
+float GrassStrawWidth(float t, GrassStrawShape sh)
+{
+    float neck = 1.0 - sh.tipTaper;
+    float w = 1.0 - sh.tipTaper * smoothstep(0.7, 1.0, saturate(t / sh.top));
+    w *= 1.0 + sh.nodeWiden * GrassStrawNodeBump(t, sh);
+    if (t > sh.top)
+        w = lerp(neck, sh.headWidth, GrassStrawHeadProfile(saturate((t - sh.top) / max(1.0 - sh.top, 1e-4)), sh.headShape));
+    return w;
+}
+
+// The straw's frame: T the unit tangent, B across the strip facing V (perpendicular to T and the view ray, leaning
+// GRASS_STRAW_SIDE_BIAS toward sideDir so it stays put when V runs along the stem), N = cross(B, T) toward V.
+void GrassStrawFrame(float3 tangent, float3 V, float3 sideDir, float3 up, out float3 T, out float3 B, out float3 N)
+{
+    T = normalize(tangent + up * 1e-6);
+    float3 s = sideDir - T * dot(sideDir, T);
+    B = cross(T, V) + s * GRASS_STRAW_SIDE_BIAS;
+    float bl = length(B);
+    B = bl > 1e-5 ? B / bl : normalize(cross(T, abs(T.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
+    N = cross(B, T);
+}
+
 #endif
