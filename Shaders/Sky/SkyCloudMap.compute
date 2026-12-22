@@ -4,6 +4,7 @@
 #pragma kernel CSReach
 #pragma kernel CSSunDepth
 #pragma kernel CSFill
+#pragma kernel CSReachFar
 
 #include "SkyCelestial.hlsl"
 #include "SkyCloudDensity.hlsl"
@@ -26,10 +27,10 @@ float2 ClTexelRel(uint2 id, float2 size, int k)
 float ClReachOf(float2 rel, ClLayer l, ClColumn c)
 {
     float reach = -1.0;
-    float2 cell = SkyMod(rel + _SkyCloudL[l.id * 4 + 3].xy, float2(80.0, 80.0)) - 40.0;      // the storm's tile
-    float edge = 10.0 + 17.0 * min(l.scale, 1.75);
+    float edge = ClTowerCircle(min(l.scale, 1.75));
     bool storm = l.kind == 6;
-    if (storm) reach = dot(cell, cell) < edge * edge ? 1.0 : -1.0;
+    if (storm && _SkyTowerCount.y < 0.5) { float2 cell = SkyMod(rel + _SkyCloudL[l.id * 4 + 3].xy, float2(80.0, 80.0)) - 40.0; reach = dot(cell, cell) < edge * edge ? 1.0 : -1.0; }
+    else if (storm) [loop] for (int j = 0; j < (int)_SkyTowerCount.x; j++) { float2 q = rel - _SkyTowers[j].xy; if (dot(q, q) < edge * edge) reach = 1.0; }
     [loop] for (int i = 0; i < (storm ? 0 : 8); i++)
     {
         float f = (i + 0.5) / 8.0, h = l.base + f * l.thick * c.top;
@@ -122,4 +123,48 @@ void CSFill(uint3 id : SV_DispatchThreadID)
     _ClFillOut[uint2(0, 0)] = float4(0.42 * SkyAir(normalize(float3(-h.x, 0.82, -h.y))) + 0.29 * SkyAir(normalize(float3(-h.y, 1.28, h.x)))
         + 0.29 * SkyAir(normalize(float3(h.y, 1.28, -h.x))), 1.0);
     _ClFillOut[uint2(1, 0)] = float4(SKY_SUN_POWER * _SkyAirB.xyz * SkyLightT(0.0, s.y) * max(0.0, s.y) / SKY_PI, 1.0);
+}
+
+// How far off, seen from the main camera, each deck begins and ends: x azimuth, y deck; km along the ground. A ray then marches only the decks that stand on its
+// way, and weather that is the same everywhere costs what it did. Whatever is not sure counts as cloud: a texel stands for its neighbours too.
+RWTexture2D<float2> _ClFarOut;
+groupshared float2 g_far[CL_AZIMUTHS * CL_LAYERS];
+[numthreads(CL_AZIMUTHS, 1, 1)]
+void CSReachFar(uint3 id : SV_DispatchThreadID)
+{
+    float a = (id.x + 0.5) / CL_AZIMUTHS * 2.0 * SKY_PI;
+    float2 way = float2(sin(a), cos(a)), found[CL_LAYERS];
+    int k, i;
+    [unroll] for (k = 0; k < CL_LAYERS; k++) found[k] = _SkyCloudPlace.x > 0.5 ? float2(1e6, -1.0) : float2(0.0, 1e6);
+    [branch] if (_SkyCloudPlace.x > 0.5)
+    {
+        const int N = 56;
+        float before = 0.0, r = 0.0;
+        [loop] for (i = 0; i < N; i++)
+        {
+            float u = (i + 1.0) / N, next = 160.0 * u * lerp(0.35, 1.0, u);      // the map ends 100 km off and goes on as at its edge
+            float2 uv = (way * r + _SkyWorld.xy - _SkyCloudInputArea.xy) / _SkyCloudInputArea.z;
+            float4 air = _SkyCloudAir.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
+            float thunder = _SkyCloudInput.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).b;
+            [unroll] for (k = 0; k < CL_LAYERS; k++)
+                if (k != CL_STORM && ClPlace(k, air.x, air.z, thunder) > 0.004) found[k] = float2(min(found[k].x, max(0.0, before - 3.0)), i == N - 1 ? 1e6 : next + 3.0);
+            before = r; r = next;
+        }
+        float edge = ClTowerCircle(min(_SkyCloudL[CL_STORM * 4 + 1].x, 1.75)) + 2.0;
+        if (_SkyTowerCount.y < 0.5) found[CL_STORM] = float2(0.0, 1e6);
+        [loop] for (i = 0; i < (int)_SkyTowerCount.x; i++)
+        {
+            float2 q = _SkyTowers[i].xy;
+            float along = dot(q, way), half2 = edge * edge - dot(q, q) + along * along;
+            [branch] if (dot(q, q) < edge * edge || half2 > 0.0 && along > 0.0)
+                found[CL_STORM] = float2(min(found[CL_STORM].x, max(0.0, along - sqrt(max(0.0, half2)))), max(found[CL_STORM].y, along + sqrt(max(0.0, half2))));
+        }
+    }
+    for (k = 0; k < CL_LAYERS; k++) g_far[id.x * CL_LAYERS + k] = found[k];
+    GroupMemoryBarrierWithGroupSync();
+    for (k = 0; k < CL_LAYERS; k++)
+    {
+        float2 l = g_far[(id.x + CL_AZIMUTHS - 1) % CL_AZIMUTHS * CL_LAYERS + k], m = g_far[id.x * CL_LAYERS + k], n = g_far[(id.x + 1) % CL_AZIMUTHS * CL_LAYERS + k];
+        _ClFarOut[uint2(id.x, k)] = float2(min(l.x, min(m.x, n.x)), max(l.y, max(m.y, n.y)));
+    }
 }

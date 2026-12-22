@@ -46,3 +46,7 @@ Relative to the larger of the two values, with a floor of 2 % of b's mean, so ne
 - sky_hlsl runs compute only (no vertex/pixel shaders), mip 0 only, no cube maps, no append buffers. GPU times are rough while the Editor or other jobs share the card, and an
   idle card reports slow times until its clock rises: use `repeat`. It cannot stop a dispatch that is too long (Windows resets the GPU, and Unity with it, at 2 s): start small.
 - Kernels that include `Packages/...` need `PlantGates/grass_fxc.py` to have run once (it makes the copy of the URP headers).
+
+## Ground fog: fog_picture.py
+A made-up land with trees through `SkyFog.compute` and the composite's own fragment function: `python Tools~/SkyHarness/fog_picture.py --out C:/scratch --view valley,in,hill,night,wisps`,
+`--time` for ms, `--same HEAD` to see that the picture without fog is that revision's, `--set fog=0.5` and so on (BASE in the script).

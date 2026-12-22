@@ -6,25 +6,39 @@
 #define MC_SKY_CLOUD_DENSITY_INCLUDED
 #include "SkyShared.hlsl"
 
-#define CL_LAYERS 3
+// Every kind of cloud that places can have is a layer of its own ("deck") with its own shell, caches and drift; how much of it stands where follows from the
+// weather map (ClPlace). 0 Ns, 1 Sc or St, 2 Cu, 3 Ac, 4 As, 5 Cb, 6 Ci or Cc, 7 Cs; without a weather map 0 low, 6 high and 3 the third of the settings.
+#define CL_LAYERS 8
+#define CL_TOWERS 8
+#define CL_STORM 5
+#define CL_AZIMUTHS 128
 #define CL_VOL_D 16.0        // slices of one layer in _SkyCloudSunDepth
 #define CL_LOBE 0.84         // the noise's own extremes: no lobe is higher, no fine read above 0.88 (measured on the volume, with room)
 #define CL_FINE 0.88
-float4 _SkyCloudL[12];       // per layer 4: (base, thickness, coverage, density) (scale, feature size, ice, range) (axis xy, seed y, kind) (storm offset xy, erosion, weather class)
-float4 _SkyCloudN[18];       // per layer 6: scale xy and phase xy of a noise read: 0 region, 1..4 the kind's own, 5 life
-float4 _SkyCloudMapUV[3];    // per layer: 1 / extent, phase xy, 1 when the map may be read
+// (new names: the Editor keeps the size a global array once had)
+#define _SkyCloudL _SkyDeckL
+#define _SkyCloudN _SkyDeckN
+#define _SkyCloudMapUV _SkyDeckUV
+#define _SkyCloudLifeT _SkyDeckLifeT
+float4 _SkyCloudL[4 * CL_LAYERS];   // per layer 4: (base, thickness, coverage, density) (scale, feature size, ice, range) (axis xy, seed y, kind) (storm offset xy, erosion, weather class)
+float4 _SkyCloudN[6 * CL_LAYERS];   // per layer 6: scale xy and phase xy of a noise read: 0 region, 1..4 the kind's own, 5 life
+float4 _SkyCloudMapUV[CL_LAYERS];   // per layer: 1 / extent, phase xy, 1 when the map may be read
 float4 _SkyCloudShape;       // billow, detail, turbulence, top variation
 float4 _SkyCloudLife;        // amount (0 = off), growth, erosion, unused
-float4 _SkyCloudLifeT;       // xyz clock phase of each layer
+float4 _SkyCloudLifeT[CL_LAYERS];   // x clock phase of each layer
 float4 _SkyCloudWeather;     // mode 0..4, strength, humidity, instability
 float4 _SkyCloudWeatherUV;   // 1 / map size, phase xy, front strength
 float4 _SkyCloudFront;       // axis xy, distance (km) of the front at rel = 0, width
 float4 _SkyCloudInputArea;   // world km origin xy, size, 1 = on
+float4 _SkyCloudPlace;       // x 1 = the decks stand by place, y the cover above which the low clouds close to a sheet
+float4 _SkyTowers[CL_TOWERS];   // the weather's thunder towers: xy km from the main camera, z grown 0..1
+float4 _SkyTowerCount;       // x how many, y 1 = these are all there are; else one in every 80 km tile (weather set by hand, settings); z the same, eased
 float4 _SkyCloudLight;       // xyz toward the light the sun-depth volume was made for (sun, or moon at night), w 1 while clouds are on
 float4 _SkyCloudOrigin;      // xy: this camera minus the main camera, km (march only; 0 for everyone else)
 
 Texture3D<float4> _SkyCloudNoise;          // Buffer D: r shape, g erosion, b weather; texel i holds the value at i / 64
 Texture2D<float4> _SkyCloudWeatherTex;     // the four periodic weather fields
+Texture2D<float4> _SkyCloudAir;            // over the same area: x rain 0..1, z cover 0..1
 Texture2D<float4> _SkyCloudInput;          // r coverage x, g density x, b storm 0..1, a top x
 Texture2DArray<float4> _SkyCloudMap;       // per layer 2 slices: (cover, region r, region g, density / 3 of the layer's) (top factor, erosion / 2, 1 where the shape can reach, unused)
 Texture3D<float3> _SkyCloudSunDepth;       // the layers stacked in z: optical depth to the light, r own layer beyond the two near samples, g other layers, b own layer whole
@@ -98,6 +112,30 @@ void ClWeather(float2 rel, int level, inout float coverage, inout float density)
     coverage = lerp(coverage, cover, amount);
     density *= lerp(1.0, factor, amount);
 }
+// How much of deck k (0..1) stands where the weather has this much rain, cover, thunder. Two neighbours overlap: between them there is no gap. The middles
+// are WeatherRules.Cloud's limits; SkyDecks.Place in SkyWeather.cs is the same.
+float ClPlace(int k, float rain, float cover, float thunder)
+{
+    // round a tower the rain is the tower's own, and its anvil the veil: only what falls beside that makes rain clouds
+    rain = lerp(rain, saturate(1.0 - (1.0 - rain) / max(0.05, 1.0 - 0.95 * thunder)), _SkyTowerCount.z);
+    float high0 = smoothstep(0.20, 0.40, thunder) * (1.0 - _SkyTowerCount.z);
+    float wet = smoothstep(0.28, 0.42, rain), sheet = smoothstep(_SkyCloudPlace.y - 0.03, _SkyCloudPlace.y + 0.04, cover), veil = smoothstep(0.51, 0.575, cover);
+    float free = 1.0 - smoothstep(0.04, 0.12, thunder), high = max(smoothstep(0.14, 0.26, rain), high0), w = 1.0;
+    if (k == 0) w = 1.6 * wet;
+    else if (k == 1) w = min(1.0, 1.6 * sheet) * min(1.0, 1.6 * (1.0 - wet));
+    else if (k == 2) w = min(1.0, 1.6 * (1.0 - sheet)) * min(1.0, 1.6 * (1.0 - wet));
+    else if (k == 3) w = min(1.0, 1.6 * (1.0 - veil)) * free;
+    else if (k == 4) w = min(1.0, 1.6 * veil) * free;
+    else if (k == 6) w = 1.6 * (1.0 - high);
+    else if (k == 7) w = 1.6 * high;
+    return saturate(w);
+}
+float ClPlaceAt(float2 rel, int k)
+{
+    float2 uv = (rel + _SkyWorld.xy - _SkyCloudInputArea.xy) / _SkyCloudInputArea.z;
+    float4 a = _SkyCloudAir.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
+    return ClPlace(k, a.x, a.z, _SkyCloudInput.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).b);
+}
 // Everything about a column that does not depend on height, straight from the noise.
 ClColumn ClColumnDirect(float2 rel, ClLayer l)
 {
@@ -109,14 +147,16 @@ ClColumn ClColumnDirect(float2 rel, ClLayer l)
         float2 uv = (rel + _SkyWorld.xy - _SkyCloudInputArea.xy) / _SkyCloudInputArea.z;
         float4 w = _SkyCloudInput.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
         coverage = saturate(coverage * w.r); density *= w.g; c.top *= saturate(w.a);
-        if (l.kind == 6) density *= smoothstep(0.05, 0.45, w.b);      // towers stand only where the weather has a storm
+        if (_SkyCloudPlace.x > 0.5) { float here = ClPlaceAt(rel, l.id); coverage *= here; density *= min(1.0, 2.0 * here); }
+        if (l.kind == 6 && _SkyTowerCount.y < 0.5) density *= smoothstep(0.05, 0.45, w.b);      // towers stand only where the weather has a storm
+        if (l.kind == 6 && _SkyTowerCount.y > 0.5) { coverage = 0.8 * l.coverage; c.top = 1.0; }     // the tower itself says how big it is
     }
     ClWeather(rel, (int)(_SkyCloudL[l.id * 4 + 3].w + 0.5), coverage, density);
     float amount = saturate(_SkyCloudLife.x);
     if (amount > 0.0)
     {
         float3 age = ClRead(l.id, 5, rel, 0.27 + l.seedY * 0.021);
-        float phase = frac(_SkyCloudLifeT[l.id] + age.r * 0.91 + age.g * 0.22);
+        float phase = frac(_SkyCloudLifeT[l.id].x + age.r * 0.91 + age.g * 0.22);
         float decay = smoothstep(0.57, 0.96, phase);
         float activity = smoothstep(0.035, 0.35, phase) * (1.0 - decay);
         float height = smoothstep(0.08, 0.51, phase) * (1.0 - smoothstep(0.72, 1.0, phase));
@@ -246,42 +286,62 @@ float2 ClIce(float2 rel, float f, float detail, ClLayer l, ClColumn c)
     float sigma = smoothstep(0.0, lerp(0.32, 0.19, detail), field) * profile;
     return float2(sigma * c.density * lerp(1.45, 0.94, veil), smoothstep(0.02, 0.30, field) * profile * 0.65);
 }
-// One tower with its anvil in every 80 km tile.
-float2 ClStorm(float2 rel, float h, float f, float detail, ClLayer l, ClColumn c)
+// The thunder towers: a trunk with its anvil, shoulders and a feeder; all of them in one noise. The storm's shape round one place, flow = km from it along the
+// layer's axis. grown 0..1: a young one is lower and thinner, its anvil comes last. x the envelope, y how much of it is anvil.
+float ClTowerCircle(float scale) { return 10.0 + 17.0 * scale; }      // the whole cell lies inside
+float2 ClTower(float2 flow, float f, float grown, float3 shapeW, float scale, ClColumn c)
 {
+    f /= lerp(0.22, 1.0, grown);
     float2 result = 0.0;
-    float scale = min(l.scale, 1.75), y = h + l.seedY;
-    float2 flow = ClFlow(SkyMod(rel + _SkyCloudL[l.id * 4 + 3].xy, float2(80.0, 80.0)) - 40.0, l);
-    float radius = scale * lerp(3.8, 7.8, saturate(c.cover));
-    float trunkR = radius * lerp(0.76, 1.20, smoothstep(0.05, 0.66, f));
-    float trunk = (1.0 - smoothstep(0.55, 1.23, length((flow - float2(3.6 * f * f, 0.0)) / float2(trunkR, trunkR * 0.85)))) *
-        smoothstep(0.0, 0.05, f) * (1.0 - smoothstep(0.81, 0.97, f));
-    float anvilHeight = smoothstep(0.65, 0.79, f) * (1.0 - smoothstep(0.89, 1.0, f));
-    float anvil = (1.0 - smoothstep(0.52, 1.05, length((flow - float2(7.0 + 2.5 * f, 0.1)) / float2(15.5 * scale, 6.7 * scale)))) * anvilHeight;
-    float env = max(trunk, anvil);
-    float edge = 10.0 + 17.0 * scale;      // the whole cell lies inside this circle; without the test the read below costs the whole sky
-    [branch] if (dot(flow, flow) < edge * edge)
+    [branch] if (f < 1.0)
     {
-        float3 shapeW = ClRead(l.id, 1, rel, y * _SkyCloudN[l.id * 6 + 1].x + 0.61);
+        float radius = scale * lerp(3.8, 7.8, saturate(c.cover)) * lerp(0.40, 1.0, grown);
+        float trunkR = radius * lerp(0.76, 1.20, smoothstep(0.05, 0.66, f));
+        float trunk = (1.0 - smoothstep(0.55, 1.23, length((flow - float2(3.6 * f * f, 0.0)) / float2(trunkR, trunkR * 0.85)))) *
+            smoothstep(0.0, 0.05, f) * (1.0 - smoothstep(0.81, 0.97, f));
+        float anvilHeight = smoothstep(0.65, 0.79, f) * (1.0 - smoothstep(0.89, 1.0, f)), spread = lerp(0.35, 1.0, smoothstep(0.55, 1.0, grown));
+        float anvil = (1.0 - smoothstep(0.52, 1.05, length((flow - float2(7.0 + 2.5 * f, 0.1) * spread) / (float2(15.5, 6.7) * scale * spread)))) * anvilHeight;
         float2 shift = (shapeW.rg - 0.5) * radius * 0.26;
         float2 sideA = flow - float2(-radius * 0.89, -radius * 0.40) - shift, sideB = flow - float2(-radius * 0.32, radius * 0.71) + shift;
         float shoulder = (1.0 - smoothstep(0.40, 1.12, length(sideA / (radius * float2(0.75, 0.60))))) * smoothstep(0.0, 0.09, f) * (1.0 - smoothstep(0.48, 0.73, f));
         float feeder = (1.0 - smoothstep(0.37, 1.10, length(sideB / (radius * float2(0.63, 0.68))))) * smoothstep(0.0, 0.07, f) * (1.0 - smoothstep(0.30, 0.58, f));
-        env = max(env, max(shoulder * 0.93, feeder * 0.89)) * lerp(0.76, 1.18, shapeW.g);
+        result = float2(max(max(trunk, anvil), max(shoulder * 0.93, feeder * 0.89)) * lerp(0.76, 1.18, shapeW.g) * smoothstep(0.0, 0.25, grown), anvilHeight);
     }
-    [branch] if (env >= 0.005)
+    return result;
+}
+float2 ClStorm(float2 rel, float h, float f, float detail, ClLayer l, ClColumn c)
+{
+    float2 result = 0.0;
+    float scale = min(l.scale, 1.75), y = h + l.seedY, edge = ClTowerCircle(scale);
+    int count = (int)_SkyTowerCount.x;
+    bool list = _SkyTowerCount.y > 0.5;
+    float2 tile = list ? 0.0 : SkyMod(rel + _SkyCloudL[l.id * 4 + 3].xy, float2(80.0, 80.0)) - 40.0;
+    bool near = !list && dot(tile, tile) < edge * edge;
+    [loop] for (int i = 0; i < count && !near; i++) { float2 q = rel - _SkyTowers[i].xy; near = dot(q, q) < edge * edge; }
+    [branch] if (near)      // without the test the reads below cost the whole sky
     {
-        float field = env * 0.75 + (ClRead(l.id, 2, rel, y / (12.0 * scale)).r - 0.50) * 0.90 - 0.29;
-        [branch] if (field >= -0.15)
+        float3 shapeW = ClRead(l.id, 1, rel, y * _SkyCloudN[l.id * 6 + 1].x + 0.61);
+        float2 env = 0.0;
+        if (!list) env = ClTower(ClFlow(tile, l), f, 1.0, shapeW, scale, c);
+        else [loop] for (int j = 0; j < count; j++)
         {
-            [branch] if (detail > 0.001)
+            float2 q = rel - _SkyTowers[j].xy;
+            [branch] if (dot(q, q) < edge * edge) { float2 e = ClTower(ClFlow(q, l), f, _SkyTowers[j].z, shapeW, scale, c); if (e.x > env.x) env = e; }
+        }
+        [branch] if (env.x >= 0.005)
+        {
+            float field = env.x * 0.75 + (ClRead(l.id, 2, rel, y / (12.0 * scale)).r - 0.50) * 0.90 - 0.29;
+            [branch] if (field >= -0.15)
             {
-                field += (ClRead(l.id, 3, rel, y * _SkyCloudN[l.id * 6 + 3].x + 0.71).g - 0.50) * 0.68 * _SkyCloudShape.x * detail;
-                [branch] if (abs(field) < 0.24)
-                    field -= 0.13 * c.erosion * detail * (1.0 - ClRead(l.id, 4, rel, y * _SkyCloudN[l.id * 6 + 4].x + 0.53).g);
+                [branch] if (detail > 0.001)
+                {
+                    field += (ClRead(l.id, 3, rel, y * _SkyCloudN[l.id * 6 + 3].x + 0.71).g - 0.50) * 0.68 * _SkyCloudShape.x * detail;
+                    [branch] if (abs(field) < 0.24)
+                        field -= 0.13 * c.erosion * detail * (1.0 - ClRead(l.id, 4, rel, y * _SkyCloudN[l.id * 6 + 4].x + 0.53).g);
+                }
+                result.x = smoothstep(0.0, lerp(0.25, 0.11, detail), field) * env.x * c.density * lerp(8.2, 2.5, env.y);
+                result.y = smoothstep(0.02, 0.34, field) * sqrt(env.x);
             }
-            result.x = smoothstep(0.0, lerp(0.25, 0.11, detail), field) * env * c.density * lerp(8.2, 2.5, anvilHeight);
-            result.y = smoothstep(0.02, 0.34, field) * sqrt(env);
         }
     }
     return result;

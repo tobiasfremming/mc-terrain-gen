@@ -3,9 +3,13 @@
 
   python wind_harness.py test [filter ...]   build and run Tests/EditMode/WindModelTests.cs
   python wind_harness.py maps                timings + out/maps.png: world (six moments), region and local maps on a stand-in world
+  python wind_harness.py climate [seeds [days]]             the climate check: a table per climate zone, out/climate.png
+  python wind_harness.py weather [seed [day [hours [n]]]]   the weather in n steps from a day of the year, out/weather.png and out/places.png
+  python wind_harness.py speed               ms of the weather on this machine (.NET; Unity's Mono takes two to three times as long)
 """
 import os, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
 
 
 def draw(out):
@@ -47,6 +51,11 @@ dll = os.path.join(HERE, "bin", "Release", "net8.0", "WindHarness.dll")
 args = sys.argv[1:] or ["test"]
 out = os.path.join(HERE, "out")
 if args[0] == "maps": args = ["maps", out]
+if args[0] in ("climate", "weather"): args = [args[0], ROOT, out] + args[1:]
+if args[0] == "speed": args = ["speed", ROOT]
 rc = subprocess.run(["dotnet", dll] + args).returncode
 if rc == 0 and args[0] == "maps": draw(out)
+if rc == 0 and args[0] in ("climate", "weather"):
+    import weather_pictures
+    getattr(weather_pictures, args[0])(out)
 sys.exit(rc)

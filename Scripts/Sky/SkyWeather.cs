@@ -3,8 +3,37 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 
-// The weather round the camera on a coarse grid, out of the wind's world: where air is wet, rises over a mountain or lies in a low it clouds over; behind the
-// mountain and in a high it clears. Worked out a few rows a frame into a second copy, which takes over when it is whole. Plain maths, no scene.
+// Weather set by hand: one choice for all of it, single values over that, and what belongs together kept together, whoever set it: no rain without a cloud, no
+// storm under a clear sky. -1: the world decides.
+public struct SkyHandWeather
+{
+    public float cover, storm, rain, snow, fog;
+    public bool Any => cover >= 0f || storm >= 0f || rain >= 0f || snow >= 0f || fog >= 0f;
+    public float Falls => Mathf.Max(rain, snow);
+    // The least cover that goes with the rest. A storm alone needs little: its tower may stand in a clear sky.
+    public float LeastCover => Mathf.Max(storm > 0f ? 0.14f * storm : 0f, Falls > 0f ? 0.60f + 0.20f * Falls : 0f);
+
+    static SkyHandWeather H(float cover, float storm, float rain, float snow, float fog) => new SkyHandWeather { cover = cover, storm = storm, rain = rain, snow = snow, fog = fog };
+    public static SkyHandWeather Of(SkyWeatherSettings s)
+    {
+        var h = s.choice switch
+        {
+            SkyWeatherSettings.Choice.Clear => H(0.06f, 0f, 0f, 0f, 0f), SkyWeatherSettings.Choice.Cloudy => H(0.58f, 0f, 0f, 0f, 0f), SkyWeatherSettings.Choice.Rain => H(0.95f, 0f, 0.7f, 0f, 0f),
+            SkyWeatherSettings.Choice.Storm => H(0.72f, 1f, 0.9f, 0f, 0f), SkyWeatherSettings.Choice.Snow => H(0.92f, 0f, 0f, 0.7f, 0f), SkyWeatherSettings.Choice.Fog => H(0.20f, 0f, 0f, 0f, 1f),
+            _ => H(-1f, -1f, -1f, -1f, -1f),
+        };
+        if (s.overrideCoverage >= 0f) h.cover = s.overrideCoverage;
+        if (s.overrideStorm >= 0f) h.storm = s.overrideStorm;
+        if (s.overrideRain >= 0f) h.rain = s.overrideRain;
+        if (s.overrideSnow >= 0f) h.snow = s.overrideSnow;
+        if (s.overrideFog >= 0f) h.fog = s.overrideFog;
+        if (h.cover >= 0f) h.cover = Mathf.Max(h.cover, h.LeastCover);
+        return h;
+    }
+}
+
+// The weather round the camera on a coarse grid: the world's weather (WeatherSim, worked out by the wind's thread) read for the sky, with what was set by hand on
+// top. Worked out a few rows a frame into a second copy, which takes over when it is whole. Plain maths, no scene.
 public sealed class SkyWeatherGrid
 {
     public const int N = 64;
@@ -18,12 +47,14 @@ public sealed class SkyWeatherGrid
         public float latitude, day, hour;   // at the camera
     }
 
-    public struct Point { public float saturation, storm, rain, temperature; }   // temperature: at sea level, deg C
+    public struct Point { public float saturation, storm, rain, temperature, fog; }   // temperature: at sea level, deg C
 
     sealed class Map
     {
         public readonly Vector4[] cloud = new Vector4[N * N];   // r coverage x, g density x, b storm, a top x
         public readonly Vector4[] rain = new Vector4[N * N];    // x how ready it is to rain, y temperature at sea level, z saturation, w storm
+        public readonly Vector4[] ground = new Vector4[N * N];  // x fog 0..1, y its height above the ground (m), z snow on the ground (cm), w wetness of the ground 0..1
+        public readonly Vector4[] kinds = new Vector4[N * N];   // kinds of the low, middle, high clouds (SkyClouds 1..10, 0 none), w base of the low ones above the sea (km)
         public Vector2 corner;                                  // world km
         public float size;
     }
@@ -39,11 +70,22 @@ public sealed class SkyWeatherGrid
 
     public Vector4[] Cloud => _front.cloud;
     public Vector4[] Rain => _front.rain;
+    public Vector4[] Ground => _front.ground;
+    public Vector4[] Kinds => _front.kinds;
     public Vector2 Corner => _front.corner;
     public float Size => _front.size;
     public int Version { get; private set; }     // counts the finished sweeps
+    // The most any value may change in this sweep, as a share of its range: weather set by hand comes in over some seconds. The world's own is slower than this.
+    public float Share { get; set; } = float.MaxValue;
+    // Whether towers are places of their own (SkyClouds.TowersOwn), and the cover at which low clouds close: for Shows.
+    public float TowersOwn { get; set; }
+    public float SheetCover { get; set; } = 0.62f;
     public float Wettest { get; private set; }   // the highest readiness to rain on the map
     public float Stormiest { get; private set; }
+    public float Soaked { get; private set; }    // the wettest ground on it
+    // The most of a layer of SkyClouds that stands anywhere on the map, 0..1.
+    public float Shows(int layer) => _shows[layer];
+    float[] _shows = new float[SkyClouds.LayerCount], _showsBack = new float[SkyClouds.LayerCount];
 
     static float Step01(float a, float b, float x) { x = Mathf.Clamp01((x - a) / (b - a)); return x * x * (3f - 2f * x); }
 
@@ -59,7 +101,7 @@ public sealed class SkyWeatherGrid
     // 1 = all snow, 0 = all rain, sleet between (PRECIP_MODE 1 of the prototype). altitude in km.
     public static float SnowShare(float seaLevelTemperature, float altitude) => 1f - Step01(-1f, 2f, seaLevelTemperature - 6.5f * altitude);
 
-    // How full of cloud the air is, 0 clear .. 1 overcast. lift: how fast the wind climbs the land, m/s; lee: m of mountain just upwind that stand higher.
+    // Of a wind without its weather (tests, old callers): how full of cloud the air is, 0 clear .. 1 overcast. lift: how fast the wind climbs the land, m/s; lee: m of mountain just upwind that stand higher.
     public static float Saturation(float moisture, float pressure, float storm, float lift, float lee, float mountain) =>
         0.40f + 0.95f * (moisture - 0.70f) + 0.55f * storm - 1.10f * (pressure - 0.53f)
         + mountain * (0.35f * lift / (0.8f + Mathf.Abs(lift)) - 0.40f * Step01(150f, 1500f, lee));
@@ -90,16 +132,16 @@ public sealed class SkyWeatherGrid
 
         for (int n = now ? 2 * N : rows; n > 0 && _row < 2 * N; n--, _row++)
         {
-            if (_row < N) GroundRow(w, _row, cell); else AirRow(w, s, _row - N, cell);
+            if (_row < N) GroundRow(w, _row, cell); else { if (_row == N) Array.Clear(_showsBack, 0, _showsBack.Length); AirRow(w, s, _row - N, cell); Ease(_row - N, cell, now); }
             if (_row == N - 1) { Smooth(); _groundReady = true; }
         }
         if (_row < 2 * N) return false;
         _row = 0;
         _back.corner = _groundCorner; _back.size = _groundSize;
-        (_front, _back) = (_back, _front);
-        float wet = 0f, storm = 0f;
-        for (int i = 0; i < N * N; i++) { wet = Mathf.Max(wet, _front.rain[i].x); storm = Mathf.Max(storm, _front.cloud[i].z); }
-        Wettest = wet; Stormiest = storm;
+        (_front, _back) = (_back, _front); (_shows, _showsBack) = (_showsBack, _shows);
+        float wet = 0f, storm = 0f, soaked = 0f;
+        for (int i = 0; i < N * N; i++) { wet = Mathf.Max(wet, _front.rain[i].x); storm = Mathf.Max(storm, _front.cloud[i].z); soaked = Mathf.Max(soaked, _front.ground[i].w); }
+        Wettest = wet; Stormiest = storm; Soaked = soaked;
         Version++;
         return true;
     }
@@ -139,13 +181,28 @@ public sealed class SkyWeatherGrid
         return (_height[c] * (1f - x) + _height[c + 1] * x) * (1f - y) + (_height[c + N] * (1f - x) + _height[c + N + 1] * x) * y;
     }
 
+    // Day of the year (1..366) and hour of the world's clock, as SkyCelestial.FromClock has them.
+    static void Calendar(WindParams p, double t, out float day, out float hour)
+    {
+        double d = t / p.DaySeconds, y = d / Math.Max(1.0, p.yearDays);
+        hour = (float)((d - Math.Floor(d)) * 24.0); day = (float)((79.615 + (y - Math.Floor(y)) * 365.2425) % 365.2425);
+    }
+
     void AirRow(in Input w, SkyWeatherSettings s, int j, float cell)
     {
-        var st = w.state;
+        var st = w.state; var hand = SkyHandWeather.Of(s); var world = st != null && w.model != null ? st.weather : null;
+        float worldDay = 0f, worldHour = 0f, worldLat = w.latitude; bool elsewhere = false;     // the sky stands at another hour, day or latitude than the world (labs)
+        if (world != null)
+        {
+            Calendar(w.model.p, st.time, out worldDay, out worldHour);
+            worldLat = 90f * w.model.frame.Latitude(w.originZ + (_groundCorner.y + 0.5f * _groundSize) * 1000.0);
+            float hours = Mathf.Abs(Mathf.DeltaAngle(worldHour * 15f, w.hour * 15f)) / 15f, days = Mathf.Abs(Mathf.DeltaAngle(worldDay, w.day));
+            elsewhere = hours > 0.25f || days > 9f || Mathf.Abs(worldLat - w.latitude) > 1f;    // a day of the world is 7.6 of the sky's
+        }
         for (int i = 0; i < N; i++)
         {
             int c = j * N + i;
-            float sat, storm, lat = w.latitude;
+            float sat, storm, lat = w.latitude, falls = -1f, temperature = float.NaN, fog = 0f, lies = 0f, soaked = 0f, speed = 6f, damp = 0.6f;
             if (w.model != null && st != null)
             {
                 double mx = w.originX + (_groundCorner.x + (i + 0.5) * cell) * 1000.0, mz = w.originZ + (_groundCorner.y + (j + 0.5) * cell) * 1000.0;
@@ -158,45 +215,116 @@ public sealed class SkyWeatherGrid
                 storm = st.storm[k] * w0 + st.storm[k + 1] * w1 + st.storm[k2] * w2 + st.storm[k2 + 1] * w3;
                 float[] mo = st.moisture;
                 float moisture = mo != null ? mo[k] * w0 + mo[k + 1] * w1 + mo[k2] * w2 + mo[k2 + 1] * w3 : w.model.map.Bilinear(w.model.map.vapour, uv);
-                float speed = v.magnitude, lift = 0f, lee = 0f;
-                if (speed > 0.1f)
+                speed = v.magnitude; float lift = 0f, lee = 0f;
+                bool lands = world == null || Mathf.Abs(s.mountainEffect - 1f) > 0.01f;     // the world's weather has its mountains already
+                if (speed > 0.1f && lands)
                 {
                     Vector2 d = v / speed; float reach = 6f / cell;     // 12 km across: the scale at which clouds answer
                     lift = (Height(i + d.x * reach, j + d.y * reach) - Height(i - d.x * reach, j - d.y * reach)) / 12000f * speed;
                     float up = Mathf.Max(Height(i - d.x * 2f * reach, j - d.y * 2f * reach), Height(i - d.x * 3.5f * reach, j - d.y * 3.5f * reach));
                     lee = up - Height(i, j);
                 }
-                sat = Saturation(moisture, pressure, storm, lift, lee * Step01(1f, 6f, speed), s.mountainEffect);
+                if (world == null) sat = Saturation(moisture, pressure, storm, lift, lee * Step01(1f, 6f, speed), s.mountainEffect);
+                else
+                {
+                    var p = new WeatherMap.Spot { i = k, a = w0, b = w1, c = w2, d = w3 };
+                    sat = world.Read(world.cover, p); falls = world.Read(world.rain, p); fog = world.Read(world.fog, p); lies = world.Read(world.snow, p); soaked = world.Read(world.wet, p);
+                    temperature = world.Read(world.temperature, p); damp = world.Read(world.humidity, p);
+                    if (lands) sat += (s.mountainEffect - 1f) * (0.35f * lift / (0.8f + Mathf.Abs(lift)) - 0.40f * Step01(150f, 1500f, lee * Step01(1f, 6f, speed)));
+                    storm = Wide(world, k, st.w, st.h);
+                }
                 lat = w.latitude + 90f * (w.model.frame.Latitude(mz) - w.model.frame.Latitude(w.originZ + (_groundCorner.y + 0.5f * _groundSize) * 1000.0));
             }
             else { sat = s.cloudiness >= 0f ? s.cloudiness : 0.45f; storm = s.storminess; }
             sat += s.moistureBias;
-            if (s.overrideStorm >= 0f) { storm = s.overrideStorm; sat = Mathf.Max(sat, 0.60f * storm); }
-            if (s.overrideCoverage >= 0f) sat = s.overrideCoverage;
-            float temperature = Temperature(_warm[c], lat, _land[c], w.day, w.hour) + s.warmer;
-            Clouds(sat, storm, Step01(-2f, 16f, temperature), out Vector4 cloud, out float rain);
-            if (s.overrideStorm >= 0f) cloud.z = storm;     // by hand: a tower whatever the season
-            float byHand = Mathf.Max(s.overrideRain, s.overrideSnow);
+            if (hand.storm >= 0f) { storm = hand.storm; sat = Mathf.Max(sat, 0.60f * storm); }
+            if (hand.cover >= 0f) sat = hand.cover; else sat = Mathf.Max(sat, hand.LeastCover);
+            if (float.IsNaN(temperature)) temperature = Temperature(_warm[c], lat, _land[c], w.day, w.hour);
+            else if (elsewhere) temperature += Temperature(_warm[c], lat, _land[c], w.day, w.hour) - Temperature(_warm[c], worldLat + lat - w.latitude, _land[c], worldDay, worldHour);
+            temperature += s.warmer;
+            bool own = falls >= 0f && hand.cover < 0f && hand.storm < 0f;     // rain and thunder as the world has them, not guessed from the cover
+            Clouds(sat, own ? 0f : storm, Step01(-2f, 16f, temperature), out Vector4 cloud, out float rain);
+            if (own)
+            {
+                cloud.z = storm; cloud.w = Mathf.Max(cloud.w, Mathf.Lerp(0.55f, 1f, storm));
+                rain = Mathf.Clamp01(falls + (s.moistureBias != 0f ? rain - Step01(0.60f, 0.92f, sat - s.moistureBias) : 0f));
+            }
+            if (hand.storm >= 0f) cloud.z = storm;     // by hand: a tower whatever the season
+            float byHand = hand.Falls;
             if (byHand >= 0f)
             {
                 rain = byHand;
                 if (byHand > 0f)
                 {
-                    temperature = Mathf.Lerp(-8f, 12f, Mathf.Max(0f, s.overrideRain) / (Mathf.Max(0f, s.overrideRain) + Mathf.Max(0f, s.overrideSnow)));
-                    if (s.overrideCoverage < 0f) { sat = Mathf.Max(sat, 0.60f + 0.35f * byHand); Clouds(sat, storm, 1f, out Vector4 wet, out _); wet.z = cloud.z; cloud = wet; }
+                    temperature = Mathf.Lerp(-8f, 12f, Mathf.Max(0f, hand.rain) / (Mathf.Max(0f, hand.rain) + Mathf.Max(0f, hand.snow)));
+                    if (hand.cover < 0f) { sat = Mathf.Max(sat, 0.60f + 0.35f * byHand); Clouds(sat, storm, 1f, out Vector4 wet, out _); wet.z = cloud.z; cloud = wet; }
                 }
             }
             cloud.x = Mathf.Min(2f, cloud.x * s.cloudGain.x); cloud.y = Mathf.Min(2f, cloud.y * s.cloudGain.y);
             _back.cloud[c] = cloud;
             _back.rain[c] = new Vector4(rain, temperature, Mathf.Clamp01(sat), Mathf.Clamp01(storm));
+            if (hand.fog >= 0f) fog = hand.fog; else if (rain > 0.15f) fog = 0f;
+            _back.ground[c] = new Vector4(fog, WeatherRules.FogHeight(fog), lies, soaked);
+            float rise = 0.001f * _height[c], at = temperature - WeatherRules.Lapse * rise, low = rise + 0.001f * Mathf.Clamp(WeatherRules.BasePerDegree * (at - WeatherRules.DewPoint(at, damp)), 150f, 3000f);
+            _back.kinds[c] = sat <= 0.05f && cloud.z <= 0.05f ? new Vector4(0f, 0f, 0f, low)
+                : new Vector4(WeatherRules.Cloud(0, rain, sat, cloud.z, speed, at), WeatherRules.Cloud(2, rain, sat, cloud.z, speed, at), WeatherRules.Cloud(1, rain, sat, cloud.z, speed, at), low);
         }
     }
 
+    // A finished row no further from the map in use than Share allows; and what kinds stand in it.
+    void Ease(int j, float cell, bool now)
+    {
+        bool ease = !now && Share < 1f && Version > 0 && Mathf.Abs(_front.size - _groundSize) < 0.01f;
+        int di = ease ? Mathf.RoundToInt((_groundCorner.x - _front.corner.x) / cell) : 0, dj = j + (ease ? Mathf.RoundToInt((_groundCorner.y - _front.corner.y) / cell) : 0);
+        ease &= dj >= 0 && dj < N;
+        for (int i = 0; i < N; i++)
+        {
+            int c = j * N + i, o = i + di;
+            if (ease && o >= 0 && o < N)
+            {
+                o += dj * N;
+                Toward(ref _back.cloud[c], _front.cloud[o], new Vector4(2f, 2f, 1f, 1f) * Share); Toward(ref _back.rain[c], _front.rain[o], new Vector4(1f, 20f, 1f, 1f) * Share);
+            }
+            Vector4 r = _back.rain[c]; float thunder = _back.cloud[c].z;
+            for (int k = 0; k < _showsBack.Length; k++) if (_showsBack[k] < 1f) _showsBack[k] = Mathf.Max(_showsBack[k], k == SkyClouds.StormLayer ? Step01(0.05f, 0.45f, thunder) : Place(k, r.x, r.z, thunder, SheetCover, TowersOwn));
+        }
+    }
+    static void Toward(ref Vector4 a, Vector4 from, Vector4 most) { for (int i = 0; i < 4; i++) a[i] = Mathf.Clamp(a[i], from[i] - most[i], from[i] + most[i]); }
+
+    // How much of a layer of SkyClouds stands where the weather has this much rain, cover and thunder: ClPlace of SkyCloudDensity.hlsl. The middles are the limits of
+    // WeatherRules.Cloud; two neighbours overlap, so between them there is no gap.
+    public static float Place(int layer, float rain, float cover, float thunder, float sheetCover, float towersOwn)
+    {
+        rain = Mathf.Lerp(rain, Mathf.Clamp01(1f - (1f - rain) / Mathf.Max(0.05f, 1f - 0.95f * thunder)), towersOwn);
+        switch (layer)
+        {
+            case 0: return Over(Step01(0.28f, 0.42f, rain));
+            case 1: return Over(Step01(sheetCover - 0.03f, sheetCover + 0.04f, cover)) * Over(1f - Step01(0.28f, 0.42f, rain));
+            case 2: return Over(1f - Step01(sheetCover - 0.03f, sheetCover + 0.04f, cover)) * Over(1f - Step01(0.28f, 0.42f, rain));
+            case 3: return Over(1f - Step01(0.51f, 0.575f, cover)) * (1f - Step01(0.04f, 0.12f, thunder));
+            case 4: return Over(Step01(0.51f, 0.575f, cover)) * (1f - Step01(0.04f, 0.12f, thunder));
+            case 6: case 7:
+                float high = Mathf.Max(Step01(0.14f, 0.26f, rain), Step01(0.20f, 0.40f, thunder) * (1f - towersOwn));
+                return Over(layer == 7 ? high : 1f - high);
+            default: return 1f;
+        }
+    }
+    static float Over(float x) => Mathf.Min(1f, 1.6f * x);
+
+    // A tower and its anvil are wider than the core that thunders: the strongest within some 9 km.
+    static float Wide(WeatherMap m, int k, int w, int h)
+    {
+        float[] t = m.thunder; int i = k % w, j = k / w, a = Math.Max(i - 4, 0) + j * w, b = Math.Min(i + 4, w - 1) + j * w, c = Math.Max(j - 4, 0) * w + i, d = Math.Min(j + 4, h - 1) * w + i;
+        return Mathf.Max(t[k], 0.8f * Mathf.Max(Mathf.Max(t[a], t[b]), Mathf.Max(t[c], t[d])));
+    }
+
+    // Fog, its height, snow and wetness at a place of the world, km.
+    public Vector4 GroundAt(Vector2 km) => Read(_front.ground, km);
     // At a place of the world, km.
     public Point At(Vector2 km)
     {
         Vector4 r = Read(_front.rain, km), c = Read(_front.cloud, km);
-        return new Point { rain = r.x, temperature = r.y, saturation = r.z, storm = c.z };
+        return new Point { rain = r.x, temperature = r.y, saturation = r.z, storm = c.z, fog = Read(_front.ground, km).x };
     }
     Vector4 Read(Vector4[] a, Vector2 km)
     {
@@ -205,10 +333,11 @@ public sealed class SkyWeatherGrid
         int i = (int)x, j = (int)y, c = j * N + i; x -= i; y -= j;
         return (a[c] * (1f - x) + a[c + 1] * x) * (1f - y) + (a[c + N] * (1f - x) + a[c + N + 1] * x) * y;
     }
-    // The strongest storm within km of a place, less with the distance.
-    public float StormNear(Vector2 at, float km)
+    // The strongest storm within km of a place, less with the distance; where: its middle, world km.
+    public float StormNear(Vector2 at, float km) => StormNear(at, km, out _);
+    public float StormNear(Vector2 at, float km, out Vector2 where)
     {
-        float cell = _front.size / N, most = 0f;
+        float cell = _front.size / N, most = 0f; where = at;
         if (cell <= 0f) return 0f;
         for (int j = 0; j < N; j += 2)
             for (int i = 0; i < N; i += 2)
@@ -216,13 +345,14 @@ public sealed class SkyWeatherGrid
                 float b = _front.cloud[j * N + i].z;
                 if (b <= most) continue;
                 var d = _front.corner + new Vector2(i + 0.5f, j + 0.5f) * cell - at;
-                most = Mathf.Max(most, b * Mathf.Clamp01(2f - 2f * d.magnitude / km));
+                b *= Mathf.Clamp01(2f - 2f * d.magnitude / km);
+                if (b > most) { most = b; where = at + d; }
             }
         return most;
     }
 }
 
-// One of the three cloud layers: its kind follows the weather, but only through nothing: it fades out, changes, fades in.
+// One layer of clouds. Two of them have a choice of kinds: it follows the weather at the camera, but only through nothing: the layer fades out, changes, fades in.
 public struct SkyDeck
 {
     public const float Hold = 8f;   // s another kind must have been wanted
@@ -241,12 +371,18 @@ public struct SkyDeck
     public float Density => s_kinds[kind].y * Mathf.Clamp01(shown * 2f);
     public float Scale => s_kinds[kind].z;
 
-    // Layer 0 low, 1 high, 2 between, or the storm. storm: the strongest one in sight.
+    // What the weather's rules want over a place. Layer 0 low, 1 high, 2 between, or the storm. storm: the strongest one in sight.
     public static int Choose(int layer, in SkyWeatherGrid.Point w, float storm, float speed)
+        => WeatherRules.Cloud(layer, w.rain, w.saturation, storm, speed, w.temperature);
+
+    // The kinds of SkyClouds' layers; 0: one of the two below.
+    static readonly int[] s_fixed = { 10, 0, 1, 4, 7, 6, 0, 9 };
+    // What a layer of SkyClouds is to be, seen from here: stratus or stratocumulus, cirrus or cirrocumulus; where the weather here says neither, it stays.
+    public static int Wanted(int layer, int now, in SkyWeatherGrid.Point here, float speed)
     {
-        if (layer == 0) return w.rain > 0.35f ? 10 : w.saturation > 0.62f ? 2 : w.saturation > 0.50f && speed < 6f && w.temperature < 12f ? 3 : 1;
-        if (layer == 1) return w.rain > 0.20f || storm > 0.30f ? 9 : w.saturation > 0.45f && w.saturation < 0.60f ? 8 : 5;
-        return storm > 0.12f ? 6 : w.saturation > 0.55f ? 7 : 4;
+        if (s_fixed[layer] > 0) return s_fixed[layer];
+        int kind = Choose(layer == 1 ? 0 : 1, here, 0f, speed);
+        return layer == 1 ? kind == 2 || kind == 3 ? kind : now > 0 ? now : 2 : kind == 5 || kind == 8 ? kind : now > 0 ? now : 5;
     }
 
     public void Follow(int want, float dt, float seconds, bool now)
@@ -289,6 +425,10 @@ public sealed class SkyWeather : ISkyModule
     public static float Wetness { get; private set; }
     // Soaked (1) or dry (0) at once; from there the weather goes on.
     public static void Soak(float wet) { if (s_active != null) Wetness = Mathf.Clamp01(wet); }
+    // Fog at a place (m): how thick, 0..1, and how high above the ground, m.
+    public static Vector2 FogAt(Vector3 world) { if (s_active == null) return Vector2.zero; Vector4 g = s_active._grid.GroundAt(new Vector2(world.x, world.z) * 0.001f); return new Vector2(g.x, g.y); }
+    // Snow lying at a place, cm, as the world's weather has it. Not drawn yet.
+    public static float SnowDepthAt(Vector3 world) => s_active != null ? s_active._grid.GroundAt(new Vector2(world.x, world.z) * 0.001f).z : 0f;
     // Air temperature, deg C.
     public static float TemperatureAt(Vector3 world) => s_active != null && s_active._grid.Version > 0 ? s_active._grid.At(new Vector2(world.x, world.z) * 0.001f).temperature - 0.0065f * (world.y - s_active._seaLevel) : 15f;
     // A strike: where (world, m: the foot of the bolt, or the light in the cloud) and how strong 0..1, in the frame its light comes. Sound is 1 s later per 340 m.
@@ -304,9 +444,14 @@ public sealed class SkyWeather : ISkyModule
     public SkyLightning Lightning => _lightning;
     public SkyPrecip Precipitation => _precip;
     public SkyDeck Deck(int layer) => _decks[layer];
+    public SkyHandWeather Hand { get; private set; }     // what the settings fix
     public Vector3 Wind(int layer) => new Vector3(_decks[layer].wind.x, 0f, _decks[layer].wind.y) * 1000f;     // m/s
     public Texture2D CloudMap => _cloudMaps[_shown];     // r coverage x, g density x, b storm, a top x
-    public Texture2D RainMap { get; private set; }
+    public Texture2D RainMap => _airMaps[_shown];        // x how ready it is to rain, y temperature at sea level, z cover, w storm
+    // Over the same area as CloudMap (Grid.Corner, Grid.Size), made when first asked for: x fog, y its height (m), z snow (cm), w wetness; and the kinds of cloud by place.
+    public Texture2D GroundMap { get { if (_groundMap == null) { _groundMap = NewMap("Sky weather, ground"); _groundMap.SetPixelData(_grid.Ground, 0); _groundMap.Apply(false); } return _groundMap; } }
+    public Texture2D KindMap { get { if (_kindMap == null) { _kindMap = NewMap("Sky weather, kinds of cloud"); _kindMap.filterMode = FilterMode.Point; _kindMap.SetPixelData(_grid.Kinds, 0); _kindMap.Apply(false); } return _kindMap; } }
+    Texture2D _groundMap, _kindMap;
     public SkyWeatherGrid.Point Here { get; private set; }
     // The way to the nearest storm tower, km east and north.
     public bool NearestStorm(out Vector2 way)
@@ -317,8 +462,8 @@ public sealed class SkyWeather : ISkyModule
     }
     public float CpuMs { get; private set; }             // this module's Tick, averaged
 
-    static readonly int kRain = Shader.PropertyToID("_SkyRain"), kWet = Shader.PropertyToID("_SkyWet"), kWetAt = Shader.PropertyToID("_SkyWetAt");
-    static readonly Vector2[] s_stormAt = { new(8f, 19f), new(35.3f, -17.7f), new(-45.7f, 74.3f) };     // SkyClouds.Pack: the tower's place in its 80 km tile, per layer
+    static readonly int kRain = Shader.PropertyToID("_SkyRain"), kWet = Shader.PropertyToID("_SkyWet"), kWetAt = Shader.PropertyToID("_SkyWetAt"), kWetArea = Shader.PropertyToID("_SkyWetArea"), kWetMap = Shader.PropertyToID("_SkyWetMap");
+    static readonly Vector2[] s_stormAt = { new(8f, 19f), new(35.3f, -17.7f), new(-45.7f, 74.3f) };     // SkyClouds.Pack: the tower's place in its 80 km tile, by SkyClouds.Home
     const float kTile = 80f, kSeen = 110f;
     const float kClockJump = 120f, kCameraJump = 200f;     // s, m in one frame
     const int kRowsPerFrame = 2;
@@ -326,16 +471,21 @@ public sealed class SkyWeather : ISkyModule
     readonly SkyWeatherGrid _grid = new SkyWeatherGrid();
     readonly SkyPrecip _precip;
     readonly SkyLightning _lightning = new SkyLightning();
-    readonly SkyDeck[] _decks = new SkyDeck[3];
-    readonly Vector2[] _windWanted = new Vector2[3];
+    readonly SkyDeck[] _decks = new SkyDeck[SkyClouds.LayerCount];
+    readonly bool[] _stands = new bool[SkyClouds.LayerCount];
+    readonly Vector2[] _windWanted = new Vector2[SkyClouds.LayerCount];
+    readonly SkyTowers _storms = new SkyTowers();
     readonly SkyLightning.Tower[] _towers = new SkyLightning.Tower[9];
     readonly System.Diagnostics.Stopwatch _watch = new System.Diagnostics.Stopwatch();
     bool _first = true, _on, _hadModel;
     int _towerCount;
-    readonly Texture2D[] _cloudMaps = new Texture2D[2];
+    readonly Texture2D[] _cloudMaps = new Texture2D[2], _airMaps = new Texture2D[2];
     int _shown;
     Vector3 _camera;
-    float _windIn, _speed, _seaLevel, _stormNear, _dim;
+    float _windIn, _speed, _seaLevel, _dim, _swept, _stormShown, _own, _sheet = 0.62f;
+    int _windTurn;
+    bool _byPlace;       // towers stand where the weather has them; else, weather by hand, one in every 80 km
+    Vector2 _anvils;     // the wind up there
 
     public SkyWeather(ComputeShader compute, Shader drops)
     {
@@ -351,7 +501,7 @@ public sealed class SkyWeather : ISkyModule
         RenderPipelineManager.endContextRendering -= LightOff;
         Off();
         _precip.Dispose();
-        CoreUtils.Destroy(_cloudMaps[0]); CoreUtils.Destroy(_cloudMaps[1]); CoreUtils.Destroy(RainMap); _cloudMaps[0] = _cloudMaps[1] = RainMap = null;
+        CoreUtils.Destroy(_cloudMaps[0]); CoreUtils.Destroy(_cloudMaps[1]); CoreUtils.Destroy(_airMaps[0]); CoreUtils.Destroy(_airMaps[1]); CoreUtils.Destroy(_groundMap); CoreUtils.Destroy(_kindMap); _groundMap = _kindMap = null; _cloudMaps[0] = _cloudMaps[1] = _airMaps[0] = _airMaps[1] = null;
         if (s_active == this) { s_active = null; Wetness = 0f; }
     }
 
@@ -359,11 +509,11 @@ public sealed class SkyWeather : ISkyModule
     {
         SkyLightning.Clear();
         Clouds.Release();
-        Shader.SetGlobalVector(kRain, Vector4.zero); Shader.SetGlobalVector(kWet, Vector4.zero);
+        Shader.SetGlobalVector(kRain, Vector4.zero); Shader.SetGlobalVector(kWet, Vector4.zero); Shader.SetGlobalVector(kWetArea, Vector4.zero);
         _precip.Off();
         _flash = Vector3.zero; _dim = 0f;
         if (SkySystem.Active != null) SkySystem.Active.Overcast = 0f;
-        _on = false; _first = true; _hadModel = false; _towerCount = 0;
+        _on = false; _first = true; _hadModel = false; _towerCount = 0; _storms.Clear();
         if (s_active == this) Wetness = 0f;
     }
 
@@ -386,20 +536,43 @@ public sealed class SkyWeather : ISkyModule
         var here = new Vector2(f.camera.x, f.camera.z) * 0.001f;
         Clouds.Find();
         // without a wind and without a word in the settings the clouds' own layers stay
-        bool drive = input.model != null || s.cloudiness >= 0f || s.storminess > 0f || Mathf.Max(Mathf.Max(s.overrideCoverage, s.overrideStorm), Mathf.Max(s.overrideRain, s.overrideSnow)) >= 0f;
+        Hand = SkyHandWeather.Of(s);
+        bool drive = input.model != null || s.cloudiness >= 0f || s.storminess > 0f || Hand.Any;
 
-        if (_grid.Step(input, s, here, kRowsPerFrame, now) || RainMap == null) { Upload(); _stormNear = _grid.StormNear(here, 90f); }
+        // towers by the weather's own map, or, by hand and without a world, the pattern of one in 80 km. From one to the other through none.
+        bool byPlace = input.model != null && Hand.storm < 0f;
+        if (now) { _byPlace = byPlace; _stormShown = 1f; _own = byPlace ? 1f : 0f; }
+        float fade = f.dt / Mathf.Max(0.1f, s.changeSeconds);
+        _stormShown = Mathf.MoveTowards(_stormShown, byPlace == _byPlace ? 1f : 0f, fade);
+        if (_stormShown <= 0f && byPlace != _byPlace) { _byPlace = byPlace; _storms.Clear(); }
+        _own = Mathf.MoveTowards(_own, byPlace ? 1f : 0f, fade);
+        _grid.TowersOwn = _own; _grid.SheetCover = _sheet;
+
+        // a hand on the weather is eased, on the faster of the two clocks
+        _swept += Mathf.Max(f.dt, Mathf.Abs(f.worldDt));
+        _grid.Share = _swept / Mathf.Max(0.1f, s.changeSeconds);
+        if (_grid.Step(input, s, here, kRowsPerFrame, now) || RainMap == null)
+        {
+            _swept = 0f; Upload();
+            if (_byPlace) _storms.Read(_grid.Cloud, _grid.Corner, _grid.Size, _grid.Stormiest, now);
+            for (int k = 0; k < _stands.Length; k++) _stands[k] = _grid.Shows(k) > (_stands[k] ? 0.001f : 0.01f);
+        }
         Here = _grid.At(here);
 
         // drift: the wind at the layers' heights, eased
         _windIn -= f.dt;
-        if (_windIn <= 0f || now) { _windIn = 0.25f; ReadWind(f, s); }
+        if (now) for (int k = 0; k < _decks.Length; k++) ReadWind(k, f, s);
+        else if (_windIn <= 0f) { _windIn = 0.03f; _windTurn = (_windTurn + 1) % _decks.Length; ReadWind(_windTurn, f, s); }
         float ease = now ? 1f : 1f - Mathf.Exp(-f.dt / Mathf.Max(0.01f, s.windEase));
-        for (int k = 0; k < 3; k++)
+        for (int k = 0; k < _decks.Length; k++)
         {
+            if (k == SkyClouds.StormLayer) _anvils = now ? _windWanted[k] : Vector2.Lerp(_anvils, _windWanted[k], 1f - Mathf.Exp(-f.dt / 60f));
             _decks[k].wind = Vector2.Lerp(_decks[k].wind, _windWanted[k], ease);
-            _decks[k].Follow(SkyDeck.Choose(k, Here, _stormNear, _speed), f.dt, s.changeSeconds, now);
+            _decks[k].Follow(SkyDeck.Wanted(k, now ? 0 : _decks[k].kind, Here, _speed), f.dt, s.changeSeconds, now);
         }
+        if (_byPlace) { _storms.Tick(_decks[2].wind / Mathf.Max(0.01f, s.driftGain), f.dt, f.worldDt); if (_storms.Count > 0) _decks[SkyClouds.StormLayer].wind = _storms.Velocity; }
+        float sheet = _decks[1].kind == 3 ? 0.50f : 0.62f;
+        _sheet = now ? sheet : Mathf.MoveTowards(_sheet, sheet, 0.12f * fade);
         Clouds.Send(this, drive, f.latitude);
         float cover = drive && Clouds.On ? s.overcastDims * SkyCelestial.Smooth(0.60f, 0.95f, Here.saturation) : 0f;
         _dim = now ? cover : Mathf.Lerp(_dim, cover, 1f - Mathf.Exp(-f.dt / 4f));
@@ -422,7 +595,14 @@ public sealed class SkyWeather : ISkyModule
         // above the height where it freezes nothing is wet; where it rains it does not freeze
         float freezes = f.camera.y + Mathf.Max(degrees / 0.0065f, _precip.Rain > 0.02f ? 150f : -1e5f);
         Shader.SetGlobalVector(kWet, new Vector4(Wetness * s.wetness, s.wetDarkening, s.wetGloss, s.puddles));
-        Shader.SetGlobalVector(kWetAt, new Vector4(freezes, Wetness > 0f ? Open(f, s, now) : 1f, 0f, 0f));
+        // far off the ground is as wet as the weather has it there; rain by hand falls everywhere
+        bool places = input.state != null && input.state.weather != null && Hand.Falls < 0f;
+        _wetPlaces = now ? (places ? 1f : 0f) : Mathf.MoveTowards(_wetPlaces, places ? 1f : 0f, fade);
+        bool wet = Wetness > 0f || _grid.Soaked > 0.01f;
+        float open = wet ? Open(f, s, now) : 1f, perM = SkyWeatherGrid.N / Mathf.Max(1f, 1000f * _grid.Size);
+        Shader.SetGlobalVector(kWetAt, new Vector4(freezes, open, s.wetness, _roof));
+        Shader.SetGlobalTexture(kWetMap, GroundMap);
+        Shader.SetGlobalVector(kWetArea, new Vector4(-1000f * _grid.Corner.x * perM - 0.5f, -1000f * _grid.Corner.y * perM - 0.5f, perM, wet && s.wetness > 0f ? _wetPlaces : 0f));
 
         _first = false;
         _watch.Stop();
@@ -439,7 +619,9 @@ public sealed class SkyWeather : ISkyModule
     }
 
     // 0 where the camera has rock over it on all sides, 1 under the sky: shaders that do not know about caves (creatures, plants, props) take it from here.
-    float _open = 1f, _openWanted = 1f, _openIn;
+    float _open = 1f, _openWanted = 1f, _openIn, _wetPlaces;
+    float _roof;      // m that roof reaches: a hut dries what is under it, not the meadow; a cave everything
+    static readonly float[] s_rings = { 3f, 8f, 20f, 60f, 150f };
     static readonly Vector3[] s_up = { new(0f, 1f, 0f), new(0.7f, 0.7f, 0f), new(-0.7f, 0.7f, 0f), new(0f, 0.7f, 0.7f), new(0f, 0.7f, -0.7f) };
     float Open(in SkyFrame f, SkyWeatherSettings s, bool now)
     {
@@ -450,6 +632,22 @@ public sealed class SkyWeather : ISkyModule
             int hits = 0;
             foreach (var up in s_up) if (Physics.Raycast(f.camera, up, 300f, s.shelter, QueryTriggerInteraction.Ignore)) hits++;
             _openWanted = Mathf.Clamp01((s_up.Length - hits) * 0.5f);
+            if (_openWanted < 1f)
+            {
+                // from high above, down to the camera's height: what is met on the way lies over that place
+                float reach = 1e5f;
+                for (int r = 0; r < s_rings.Length && reach > 1e4f; r++)
+                {
+                    int over = 0;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        var side = new Vector3(i == 0 ? s_rings[r] : i == 1 ? -s_rings[r] : 0f, 300f, i == 2 ? s_rings[r] : i == 3 ? -s_rings[r] : 0f);
+                        if (Physics.Raycast(f.camera + side, Vector3.down, 299.5f, s.shelter, QueryTriggerInteraction.Ignore)) over++;
+                    }
+                    if (over < 3) reach = r == 0 ? 2f : s_rings[r - 1];
+                }
+                _roof = reach;
+            }
         }
         return _open = now ? _openWanted : Mathf.MoveTowards(_open, _openWanted, 0.7f * f.dt);
     }
@@ -472,29 +670,29 @@ public sealed class SkyWeather : ISkyModule
     {
         if (RainMap == null)
         {
-            _cloudMaps[0] = NewMap("Sky weather, clouds"); _cloudMaps[1] = NewMap("Sky weather, clouds"); RainMap = NewMap("Sky weather, rain");
+            for (int i = 0; i < 2; i++) { _cloudMaps[i] = NewMap("Sky weather, clouds"); _airMaps[i] = NewMap("Sky weather, rain"); }
         }
-        _shown ^= 1;    // SkyClouds still reads the other one, with its own area
+        _shown ^= 1;    // SkyClouds still reads the other ones, with their own area
         CloudMap.SetPixelData(_grid.Cloud, 0); CloudMap.Apply(false);
         RainMap.SetPixelData(_grid.Rain, 0); RainMap.Apply(false);
+        if (_groundMap != null) { _groundMap.SetPixelData(_grid.Ground, 0); _groundMap.Apply(false); }
+        if (_kindMap != null) { _kindMap.SetPixelData(_grid.Kinds, 0); _kindMap.Apply(false); }
     }
     static Texture2D NewMap(string name) => new Texture2D(SkyWeatherGrid.N, SkyWeatherGrid.N, TextureFormat.RGBAFloat, false, true)
     {
         name = name, wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear, hideFlags = HideFlags.HideAndDontSave,
     };
 
-    void ReadWind(in SkyFrame f, SkyWeatherSettings s)
+    void ReadWind(int k, in SkyFrame f, SkyWeatherSettings s)
     {
         var w = WindSystem.Active;
-        for (int k = 0; k < 3; k++)
-        {
-            Vector2 v = s.wind;
-            float km = 2f;
-            if (_decks[k].kind > 0) { Vector2 h = SkyClouds.DefaultHeights(_decks[k].kind, f.latitude); km = h.x + 0.4f * Mathf.Min(h.y, 4f); }
-            if (w != null && w.Sample(f.camera, km * 1000f, out WindSample a)) v = new Vector2(a.velocity.x, a.velocity.z);
-            if (k == 0) _speed = v.magnitude;
-            _windWanted[k] = Aloft(v, km, f.latitude, s) * (0.001f * s.driftGain);
-        }
+        Vector2 v = s.wind;
+        float km = 2f;
+        int kind = _decks[k].kind > 0 ? _decks[k].kind : SkyDeck.Wanted(k, 0, default, 0f);
+        Vector2 h = SkyClouds.DefaultHeights(kind, f.latitude); km = h.x + 0.4f * Mathf.Min(h.y, 4f);
+        if (w != null && w.Sample(f.camera, km * 1000f, out WindSample a)) v = new Vector2(a.velocity.x, a.velocity.z);
+        if (k == 0) _speed = v.magnitude;
+        _windWanted[k] = Aloft(v, km, f.latitude, s) * (0.001f * s.driftGain);
     }
     // The wind system's own top is about 1 km up; above that the wind grows and turns.
     public static Vector2 Aloft(Vector2 v, float km, float latitude, SkyWeatherSettings s)
@@ -504,14 +702,26 @@ public sealed class SkyWeather : ISkyModule
         return new Vector2(v.x * c - v.y * n, v.x * n + v.y * c);
     }
 
-    // The storm towers that stand within sight: SkyCloudDensity.hlsl puts one in every 80 km tile, the weather's storm map lets it be.
+    // The storm towers that stand within sight, for the lightning: the weather's own, or, by hand and from the settings, one in every 80 km tile as
+    // SkyCloudDensity.hlsl has them.
     int FindTowers(in SkyFrame f, Vector2 here)
     {
         int k = 0;
-        while (k < 3 && (Clouds.Layer(k).kind != 6 || Clouds.Layer(k).coverage < 0.1f)) k++;
-        if (k == 3 || !Clouds.On) return 0;
+        while (k < SkyClouds.LayerCount && (Clouds.Layer(k).kind != 6 || Clouds.Layer(k).coverage < 0.1f)) k++;
+        if (k == SkyClouds.LayerCount || !Clouds.On) return 0;
         SkyCloudLayer l = Clouds.Layer(k);
-        Vector2 at = Clouds.Displacement(k) + s_stormAt[k] - here;
+        if (Clouds.Driven && _byPlace)
+        {
+            int m = 0;
+            for (int i = 0; i < _storms.Count; i++)
+            {
+                var t = _storms[i];
+                float b = Mathf.Clamp01((t.thunder - 0.05f) / 0.4f) * SkyCelestial.Smooth(0.4f, 0.8f, t.grown);
+                if (b > 0.05f && (t.at - here).magnitude < kSeen) _towers[m++] = new SkyLightning.Tower { at = t.at, baseKm = l.baseKm, thickKm = l.thicknessKm * Mathf.Lerp(0.22f, 1f, t.grown), scale = l.scale, strength = b };
+            }
+            return m;
+        }
+        Vector2 at = Clouds.Displacement(k) + s_stormAt[SkyClouds.Home(k)] - here;
         at = here + new Vector2(at.x - kTile * Mathf.Round(at.x / kTile), at.y - kTile * Mathf.Round(at.y / kTile));
         int n = 0;
         for (int j = -1; j <= 1; j++)
@@ -568,18 +778,32 @@ public sealed class SkyWeather : ISkyModule
             s_clouds.LayersDriven = drive;
             s_clouds.WeatherInput = drive ? w.CloudMap : null;
             s_clouds.WeatherInputArea = drive ? new Vector4(w._grid.Corner.x, w._grid.Corner.y, w._grid.Size, 1f) : Vector4.zero;
+            s_clouds.WeatherAir = drive ? w.RainMap : null;
+            s_clouds.TowerCount = -1; s_clouds.StormHeading = float.NaN;
             if (!drive) return;
+            s_clouds.SheetCover = w._sheet; s_clouds.TowersOwn = w._own;
+            if (w._byPlace)
+            {
+                s_clouds.TowerCount = w._storms.Count; s_clouds.StormHeading = Mathf.Atan2(w._anvils.x, w._anvils.y) * Mathf.Rad2Deg;
+                for (int i = 0; i < w._storms.Count; i++) { var t = w._storms[i]; s_clouds.Towers[i] = new Vector3(t.at.x, t.at.y, t.grown); }
+            }
             for (int k = 0; k < SkyClouds.LayerCount; k++)
             {
                 SkyDeck d = w._decks[k];
+                bool storm = k == SkyClouds.StormLayer, stands = storm && w._byPlace ? w._storms.Count > 0 : w._stands[k];     // a kind that is nowhere costs nothing
                 Vector2 h = SkyClouds.DefaultHeights(d.kind, latitude);
-                s_clouds.Layers[k] = new SkyCloudLayer { kind = d.kind, baseKm = h.x, thicknessKm = h.y, coverage = d.Coverage, density = d.Density, scale = d.Scale, windKmPerS = d.wind };
+                s_clouds.Layers[k] = new SkyCloudLayer
+                {
+                    kind = d.kind, baseKm = h.x, thicknessKm = h.y, coverage = stands ? d.Coverage : 0f, density = d.Density * (storm ? w._stormShown : 1f), scale = d.Scale, windKmPerS = d.wind,
+                };
             }
+            // SkyAir takes the height of a covered sky from the first layer: without rain clouds it is that of the low ones there are
+            if (!w._stands[0]) s_clouds.Layers[0].baseKm = Mathf.Lerp(s_clouds.Layers[2].baseKm, s_clouds.Layers[1].baseKm, SkyCelestial.Smooth(w._sheet - 0.1f, w._sheet + 0.1f, w.Here.saturation));
         }
         public static void Release()
         {
             if (s_clouds == null) return;
-            s_clouds.LayersDriven = false; s_clouds.WeatherInput = null; s_clouds.WeatherInputArea = Vector4.zero;
+            s_clouds.LayersDriven = false; s_clouds.WeatherInput = s_clouds.WeatherAir = null; s_clouds.TowerCount = -1; s_clouds.StormHeading = float.NaN; s_clouds.WeatherInputArea = Vector4.zero;
             s_clouds = null;
         }
     }

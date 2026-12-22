@@ -16,8 +16,8 @@
   <ItemGroup>
     <Compile Include="$(TG)\Scripts\WindSystem\*.cs" Exclude="$(TG)\Scripts\WindSystem\WindSystem.cs;$(TG)\Scripts\WindSystem\WindSystemSettings.cs;$(TG)\Scripts\WindSystem\WindLab.cs" />
     <Compile Include="$(TG)\Scripts\WorldDomain\WorldDomainMaps.cs;$(TG)\Scripts\WorldDomain\WorldDomainSettings.cs" />
-    <Compile Include="$(TG)\Tests\EditMode\WindModelTests.cs" />
-    <Compile Include="..\CreatureHarness\MiniNUnit.cs;Program.cs;DomainPort.cs" />
+    <Compile Include="$(TG)\Tests\EditMode\WindModelTests.cs;$(TG)\Tests\EditMode\WeatherTests.cs" />
+    <Compile Include="..\CreatureHarness\MiniNUnit.cs;Program.cs;Climate.cs;DomainPort.cs" />
     <Reference Include="UnityEngine.CoreModule"><HintPath>$(UnityData)\Managed\UnityEngine\UnityEngine.CoreModule.dll</HintPath><Private>true</Private></Reference>
   </ItemGroup>
 </Project>

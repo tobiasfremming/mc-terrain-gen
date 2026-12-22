@@ -1,0 +1,103 @@
+using System;
+using NUnit.Framework;
+using UnityEngine;
+
+namespace TerrainGen.Tests
+{
+    // The world's weather (Scripts/WindSystem/Weather*.cs). Unity-free: also runs offline, Tools~/WindHarness. One seed.
+    public class WeatherTests
+    {
+        // Land everywhere, dry in the west and wet in the east, flat, warm in the middle.
+        static WindModel Model()
+        {
+            const int w = 160, h = 90;
+            var m = new WindMapData
+            {
+                width = w, height = h, seaLevel = 0.67f, worldScale = 1.75f, maxCoastDistance = 0.35f, settingsHash = 7,
+                elevation = new float[w * h], coast = new float[w * h], pressure = new float[w * h],
+                temperature = new float[w * h], precipitation = new float[w * h], vapour = new float[w * h],
+            };
+            for (int j = 0; j < h; j++)
+                for (int i = 0; i < w; i++)
+                {
+                    float wet = WeatherRules.Smooth(0.35f, 0.65f, (i + 0.5f) / w), v = (j + 0.5f) / h; int c = j * w + i;
+                    m.elevation[c] = 0.69f; m.coast[c] = 0.5f; m.pressure[c] = 0.5f + 0.2f * Mathf.Cos(9f * v);
+                    m.temperature[c] = 0.85f - 1.2f * Mathf.Abs(v - 0.5f); m.precipitation[c] = Mathf.Lerp(0.06f, 0.55f, wet); m.vapour[c] = Mathf.Lerp(0.15f, 0.75f, wet);
+                }
+            return new WindModel(m, new WindParams());
+        }
+
+        [Test]
+        public void DryLandStaysClear_WetLandGetsRainAndDryHours()
+        {
+            var m = Model(); var sim = new WeatherSim(m); var o = new WeatherMap(m.world.w, m.world.h);
+            sim.Start(20 * m.p.DaySeconds, o);
+            double dryRain = 0, wetRain = 0, dryClear = 0, wetClear = 0; int n = 0, steps = (int)(10 * m.p.DaySeconds / sim.step);
+            for (int s = 0; s < steps; s++)
+            {
+                while (!sim.Work(o)) { }
+                if (s % 5 != 0) continue;
+                for (int j = o.h / 3; j < 2 * o.h / 3; j += 3)
+                    for (int i = o.w / 20; i < o.w / 4; i += 3)
+                    {
+                        int a = j * o.w + i, b = j * o.w + o.w - 1 - i; n++;
+                        if (o.rain[a] > 0.1f) dryRain++; if (o.rain[b] > 0.1f) wetRain++;
+                        if (o.cover[a] < 0.45f) dryClear++; if (o.cover[b] < 0.45f) wetClear++;
+                    }
+            }
+            Assert.Less(dryRain / n, 0.06, "hours of rain in the desert"); Assert.Greater(dryClear / n, 0.80, "clear hours in the desert");
+            Assert.Greater(wetRain / n, 0.12, "hours of rain in the wet land"); Assert.Less(wetRain / n, 0.55, "it does not rain all the time");
+            Assert.Greater(wetClear / n, 0.05, "clear hours in the wet land");
+        }
+
+        [Test]
+        public void AfterAJumpOfTheClock_WeatherAtOnce_InRange_AndTheSameEveryTime()
+        {
+            var m = Model(); var a = new WeatherMap(m.world.w, m.world.h); var b = new WeatherMap(m.world.w, m.world.h);
+            var run = new WeatherRun(m);
+            foreach (double day in new[] { 3.3, 40.6, 11.5 })
+            {
+                double t = day * m.p.DaySeconds;
+                run.Advance(t, a); new WeatherRun(m).Advance(t, b);
+                float clear = 1f, thick = 0f;
+                for (int c = 0; c < a.cover.Length; c++)
+                {
+                    Assert.AreEqual(b.cover[c], a.cover[c], "the same whatever was before"); Assert.AreEqual(b.temperature[c], a.temperature[c]);
+                    foreach (var f in new[] { a.cover, a.rain, a.thunder, a.fog, a.wet, a.humidity, a.instability }) Assert.IsTrue(f[c] >= 0f && f[c] <= 1f, "0..1: " + f[c]);
+                    Assert.IsTrue(a.temperature[c] > -80f && a.temperature[c] < 60f); Assert.IsTrue(a.snow[c] >= 0f);
+                    clear = Mathf.Min(clear, a.cover[c]); thick = Mathf.Max(thick, a.cover[c]);
+                }
+                Assert.Less(clear, 0.1f); Assert.Greater(thick, 0.8f, "weather in the first moment");
+            }
+        }
+
+        [Test]
+        public void TheForecastComesTrue_AndNothingJumps()
+        {
+            var m = Model(); var now = new WeatherMap(m.world.w, m.world.h); var before = new WeatherMap(m.world.w, m.world.h); var run = new WeatherRun(m);
+            double t = 5.2 * m.p.DaySeconds, x = 0.8 * m.frame.WidthM, z = 0.5 * m.frame.HeightM;
+            run.Advance(t, now, 2000);
+            var ahead = new WeatherPoint[6]; Assert.AreEqual(6, run.forecast.Read(x, z, t, ahead));
+            int next = 0; float worst = 0f, off = 0f;
+            for (; next < ahead.Length; t += 2.0)
+            {
+                before.CopyFrom(now); run.Advance(t, now);
+                for (int c = 0; c < now.cover.Length; c += 7) worst = Mathf.Max(worst, Mathf.Abs(now.cover[c] - before.cover[c]));
+                if (t < ahead[next].time) continue;
+                var p = WeatherRules.Point(now, m.frame.UV(x, z), m.MapElevation(x, z), 0f, 5f);
+                off = Mathf.Max(off, Mathf.Abs(p.cover - ahead[next].cover)); Assert.AreEqual(p.temperature, ahead[next].temperature, 2.5f); next++;
+            }
+            Assert.Less(off, 0.25f, "cover foretold and come"); Assert.Less(worst, 0.12f, "largest change of cover in two seconds");
+        }
+
+        [Test]
+        public void HumidityDewPointCloudBaseAndSnow()
+        {
+            Assert.AreEqual(20f, WeatherRules.DewPoint(20f, 1f), 0.05f, "full air: fog");
+            Assert.AreEqual(9.3f, WeatherRules.DewPoint(20f, 0.5f), 0.2f);
+            Assert.AreEqual(1f, WeatherRules.SnowShare(-3f)); Assert.AreEqual(0f, WeatherRules.SnowShare(4f));
+            Assert.AreEqual(WeatherKind.Storm, WeatherRules.Kind(0.8f, 0.8f, 0f, 0.8f, 0f)); Assert.AreEqual(WeatherKind.Snow, WeatherRules.Kind(0.9f, 0.5f, 1f, 0f, 0f));
+            Assert.AreEqual(WeatherKind.Fog, WeatherRules.Kind(0.1f, 0f, 0f, 0f, 0.8f)); Assert.AreEqual(WeatherKind.Clear, WeatherRules.Kind(0.1f, 0f, 0f, 0f, 0f));
+        }
+    }
+}

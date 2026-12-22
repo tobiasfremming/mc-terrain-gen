@@ -65,10 +65,10 @@ public class SkyLab : MonoBehaviour
     int _msAt;
     readonly FrameTiming[] _timing = new FrameTiming[1];
     float _gpu, _median, _medianAt;
-    Vector4 _byHand;    // the asset's own overrides: the presets change them for this Play only
+    SkySettings _asset;    // the scene's own Sky.asset: this Play runs on a copy, so nothing here writes to it but "save as default"
 
     // GPU ms of the parts, by their passes' names; 0 when a part does nothing. Median-like: eased.
-    static readonly string[] kPasses = { "Sky maps and volumes", "Sky clouds", "Sky rain", "Sky god rays", "Sky composite", "Sky aurora" }, kShort = { "maps", "clouds", "curtains", "rays", "air", "aurora" };
+    static readonly string[] kPasses = { "Sky maps and volumes", "Sky clouds", "Sky rain", "Sky god rays", "Sky composite", "Sky aurora", "Sky fog" }, kShort = { "maps", "clouds", "curtains", "rays", "air", "aurora", "fog" };
     readonly UnityEngine.Profiling.Recorder[] _parts = new UnityEngine.Profiling.Recorder[kPasses.Length];
     readonly float[] _partMs = new float[kPasses.Length];
     string _partText = "";
@@ -78,12 +78,13 @@ public class SkyLab : MonoBehaviour
         _sky = GetComponent<SkySystem>();
         _wind = FindFirstObjectByType<WindLab>();
         _sky.overrideHour = _sky.overrideDay = _sky.overrideLatitude = true;
-        if (_sky.settings != null) { var w = _sky.settings.weather; _byHand = new Vector4(w.overrideCoverage, w.overrideStorm, w.overrideRain, w.overrideSnow); }
+        _asset = _sky.settings;
+        if (_asset != null) { _sky.settings = Instantiate(_asset); _sky.settings.name = _asset.name + " (this Play)"; }
     }
 
     void OnDestroy()
     {
-        if (_sky != null && _sky.settings != null) { var w = _sky.settings.weather; w.overrideCoverage = _byHand.x; w.overrideStorm = _byHand.y; w.overrideRain = _byHand.z; w.overrideSnow = _byHand.w; }
+        if (_asset != null && _sky != null) { var copy = _sky.settings; _sky.settings = _asset; if (copy != _asset) Destroy(copy); }
         SkyWeather.GroundHeight = null;
     }
 
@@ -95,18 +96,37 @@ public class SkyLab : MonoBehaviour
         Push();
     }
 
+#if UNITY_EDITOR
+    // What the sliders found, into Sky.asset, for every scene that uses it. Not the weather by hand: that would stand over all of them. Undo takes it back.
+    void SaveAsDefault()
+    {
+        if (_asset == null || _sky.settings == _asset) return;
+        UnityEditor.Undo.RecordObject(_asset, "Save the sky as default");
+        var o = _asset.weather; var hand = (o.choice, o.overrideCoverage, o.overrideStorm, o.overrideRain, o.overrideSnow, o.overrideFog); string name = _asset.name;
+        UnityEditor.EditorUtility.CopySerialized(_sky.settings, _asset);
+        o = _asset.weather; (o.choice, o.overrideCoverage, o.overrideStorm, o.overrideRain, o.overrideSnow, o.overrideFog) = hand; _asset.name = name;
+        UnityEditor.EditorUtility.SetDirty(_asset); UnityEditor.AssetDatabase.SaveAssetIfDirty(_asset);
+        Debug.Log("SkyLab: saved to " + UnityEditor.AssetDatabase.GetAssetPath(_asset), _asset);
+    }
+#endif
+
+    // One choice for the whole weather; the sliders start from it again.
+    public void Choose(SkyWeatherSettings.Choice c) { ByHand(c, -1f, -1f, -1f, -1f); Renew(); }
+    bool ByHand(SkyWeatherSettings.Choice c, float cover, float storm, float rain, float snow)
+    {
+        var s = _sky.settings.weather;
+        if (s.choice == c && s.overrideCoverage == cover && s.overrideStorm == storm && s.overrideRain == rain && s.overrideSnow == snow && s.overrideFog < 0f) return false;
+        s.choice = c; s.overrideCoverage = cover; s.overrideStorm = storm; s.overrideRain = rain; s.overrideSnow = snow; s.overrideFog = -1f;
+        return true;
+    }
+
     public void Apply(int i)
     {
         if (presets == null || presets.Length == 0) return;
         _preset = (i % presets.Length + presets.Length) % presets.Length;
         var p = presets[_preset];
         hour = p.hour; day = p.day; latitude = p.latitude;
-        var sky = _sky.settings.weather;
-        if (sky.overrideCoverage != p.cover || sky.overrideStorm != p.storm || sky.overrideRain != p.rain || sky.overrideSnow != p.snow)
-        {
-            sky.overrideCoverage = p.cover; sky.overrideStorm = p.storm; sky.overrideRain = p.rain; sky.overrideSnow = p.snow;
-            Renew();
-        }
+        if (ByHand(SkyWeatherSettings.Choice.World, p.cover, p.storm, p.rain, p.snow)) Renew();
         for (int n = 0, seed = _sky.settings.aurora.seed; p.aurora && n < 60 && (SkyAurora.NightForm(day, seed) != 2 || SkyAurora.Activity(day, seed) < 0.3f); n++) day = day % 365f + 1f;
         Push();
         var m = SkyCelestial.At(day, hour, latitude, _sky.settings.atmosphere.longitude, _sky.settings.atmosphere.utcOffset);
@@ -134,7 +154,7 @@ public class SkyLab : MonoBehaviour
 
     // Where the panel is. In a narrow Game view the weather goes under WindLab's box, and away while WindLab's map is open.
     static bool Narrow => Screen.width < 1300;
-    const float kPanel = 420f, kWeatherHigh = 346f;
+    const float kPanel = 420f, kWeatherHigh = 404f;
     Rect WeatherBox => Narrow && _wind != null && _wind.MapShown ? Rect.zero : new Rect(440f, Narrow ? 110f : 10f, kPanel, kWeatherHigh);
     Rect LeftBox => new Rect(10f, 10f, kPanel, 322f + (presets.Length + 2) / 3 * 26f);
     bool OnPanel(Vector2 p) => showPanel && (LeftBox.Contains(p) || WeatherBox.Contains(p));
@@ -222,34 +242,27 @@ public class SkyLab : MonoBehaviour
         Slider(x, y + 57f, "latitude", ref latitude, -90f, 90f, latitude.ToString("0.#"));
         float s = Mathf.Sqrt(speed);
         if (Slider(x, y + 83f, "minutes a second", ref s, 0f, 24.5f, running ? speed.ToString("0.#") : "stands")) { speed = s * s; running = true; }
-        // the asset itself, as its inspector would: what you find stays
         var r = _sky.settings.aurora; float act = r.overrideActivity ? r.activity : 0f;
-        bool changed = Slider(x, y + 135f, "aurora (at night)", ref act, 0f, 1f, r.overrideActivity ? act.ToString("P0") : "the night's");
-        if (changed) { r.overrideActivity = act > 0.01f; r.activity = act; }
+        if (Slider(x, y + 135f, "aurora (at night)", ref act, 0f, 1f, r.overrideActivity ? act.ToString("P0") : "the night's")) { r.overrideActivity = act > 0.01f; r.activity = act; }
         ref float far = ref _sky.settings.air.hazeDistanceScale;
-        changed |= Slider(x, y + 161f, "haze over land x", ref far, 0f, 30f, far.ToString("0.#"));
-        changed |= Slider(x, y + 187f, "sun on the land", ref a.dayOnScene, 0f, 1f, a.dayOnScene.ToString("0.##"));
-        changed |= Slider(x, y + 213f, "sky on the land", ref a.daySkyOnScene, 0f, 1.5f, a.daySkyOnScene.ToString("0.##"));
-        if (Slider(x, y + 109f, "haze", ref a.haze, 0f, 10f, a.haze.ToString("0.##")) | changed)
-        {
-#if UNITY_EDITOR
-            UnityEditor.EditorUtility.SetDirty(_sky.settings);
-#endif
-        }
+        Slider(x, y + 161f, "haze over land x", ref far, 0f, 30f, far.ToString("0.#"));
+        Slider(x, y + 187f, "sun on the land", ref a.dayOnScene, 0f, 1f, a.dayOnScene.ToString("0.##"));
+        Slider(x, y + 213f, "sky on the land", ref a.daySkyOnScene, 0f, 1.5f, a.daySkyOnScene.ToString("0.##"));
+        Slider(x, y + 109f, "haze", ref a.haze, 0f, 10f, a.haze.ToString("0.##"));
         y += 250f;
         for (int i = 0; i < presets.Length; i++)
             if (GUI.Button(new Rect(x + i % 3 * 140f, y + i / 3 * 26f, 138f, 24f), (i == _preset ? "> " : "") + presets[i].name)) Apply(i);
         if (WeatherBox.width > 0f) Weather(WeatherBox.x, WeatherBox.y, w);
     }
 
-    static string ByHand(float v) => v < 0f ? "the wind's" : v.ToString("0.##");
-    // Left end: the wind decides. Anything else is by hand.
+    // Left end: as chosen in the row above, or as the world has it. Anything else is by hand.
     bool Hand(float x, float y, string name, ref float v)
     {
         float n = v < 0f ? -0.05f : v;
-        if (!Slider(x, y, name, ref n, -0.05f, 1f, ByHand(v))) return false;
+        if (!Slider(x, y, name, ref n, -0.05f, 1f, v >= 0f ? v.ToString("0.##") : _sky.settings.weather.choice == SkyWeatherSettings.Choice.World ? "the world's" : "as chosen")) return false;
         v = n < 0f ? -1f : n; _renew = true; return true;
     }
+    static readonly string[] kChoices = { "world", "clear", "cloudy", "rain", "storm", "snow", "fog" };     // SkyWeatherSettings.Choice
     void Weather(float x, float y, float w)
     {
         var s = _sky.settings.weather; var c = _sky.settings.clouds; var a = _sky.settings.air;
@@ -257,23 +270,26 @@ public class SkyLab : MonoBehaviour
         GUI.Box(new Rect(x, y, w, kWeatherHigh), GUIContent.none);
         GUI.Label(new Rect(x + 8f, y + 6f, w - 16f, 40f), _partText + (wx != null ? $"\nweather CPU {wx.CpuMs:F2} ms   {wx.Here.temperature:F0} deg C   rain {wx.Precipitation.Rain:F2}   snow {wx.Precipitation.Snow:F2}" : ""));
         y += 44f;
+        for (int i = 0; i < kChoices.Length; i++)
+            if (GUI.Button(new Rect(x + 6f + i * 58.4f, y, 57f, 24f), (int)s.choice == i ? "[" + kChoices[i] + "]" : kChoices[i])) Choose((SkyWeatherSettings.Choice)i);
+        y += 30f;
         Hand(x, y, "cloud cover", ref s.overrideCoverage);
         Hand(x, y + 26f, "storm", ref s.overrideStorm);
-        // rain and snow bring their own cloud, unless a cover set by hand is in the way
-        if (Hand(x, y + 52f, "rain", ref s.overrideRain) | Hand(x, y + 78f, "snow", ref s.overrideSnow) && Mathf.Max(s.overrideRain, s.overrideSnow) > 0f && s.overrideCoverage < 0.7f) s.overrideCoverage = -1f;
-        bool changed = Slider(x, y + 104f, "cloud amount x", ref s.cloudGain.x, 0f, 2f, s.cloudGain.x.ToString("0.##"));
-        _renew |= changed;
-        changed |= Slider(x, y + 130f, "cloud speed x", ref s.driftGain, 0f, 20f, s.driftGain.ToString("0.#"));
-        bool lives = Slider(x, y + 156f, "cloud life", ref c.lifeAmount, 0f, 1f, c.lifeAmount.ToString("0.##"));
+        Hand(x, y + 52f, "rain", ref s.overrideRain);
+        Hand(x, y + 78f, "snow", ref s.overrideSnow);
+        _renew |= Slider(x, y + 104f, "cloud amount x", ref s.cloudGain.x, 0f, 2f, s.cloudGain.x.ToString("0.##"));
+        Slider(x, y + 130f, "cloud speed x", ref s.driftGain, 0f, 20f, s.driftGain.ToString("0.#"));
+        Slider(x, y + 156f, "cloud life", ref c.lifeAmount, 0f, 1f, c.lifeAmount.ToString("0.##"));
         float minutes = c.lifePeriod / 60f;
-        if (Slider(x, y + 182f, "life, minutes", ref minutes, 0.5f, 30f, minutes.ToString("0.#"))) { c.lifePeriod = 60f * minutes; lives = true; }
-        changed |= lives | Switch(x + 8f, y + 210f, "clouds", ref c.enabled) | Switch(x + 144f, y + 210f, "weather", ref s.enabled) | Switch(x + 280f, y + 210f, "god rays", ref a.rays)
-            | Switch(x + 8f, y + 236f, "reduced flashes", ref s.reducedFlashes);
+        if (Slider(x, y + 182f, "life, minutes", ref minutes, 0.5f, 30f, minutes.ToString("0.#"))) c.lifePeriod = 60f * minutes;
+        Switch(x + 8f, y + 210f, "clouds", ref c.enabled); Switch(x + 144f, y + 210f, "weather", ref s.enabled); Switch(x + 280f, y + 210f, "god rays", ref a.rays);
+        Switch(x + 8f, y + 236f, "reduced flashes", ref s.reducedFlashes);
         if (GUI.Button(new Rect(x + 144f, y + 236f, 130f, 24f), "lightning")) SkyWeather.TriggerLightning();
         if (GUI.Button(new Rect(x + 280f, y + 236f, 130f, 24f), SkyWeather.Wetness < 0.5f ? "soak the land" : "dry the land")) SkyWeather.Soak(SkyWeather.Wetness < 0.5f ? 1f : 0f);
-        GUI.Label(new Rect(x + 8f, y + 264f, w - 16f, 36f), "The weather changes when you let go of a slider. Speed and life show over some minutes.");
+        GUI.Label(new Rect(x + 8f, y + 264f, w - 16f, 36f), s.choice == SkyWeatherSettings.Choice.Fog ? "Fog lies in the hollows. Here it comes at once, in the world over some minutes." : "The weather changes when you let go of a slider. Speed and life show over some minutes.");
 #if UNITY_EDITOR
-        if (changed) UnityEditor.EditorUtility.SetDirty(_sky.settings);
+        if (_asset != null && GUI.Button(new Rect(x + 8f, y + 300f, 130f, 24f), "save as default")) SaveAsDefault();
+        GUI.Label(new Rect(x + 144f, y + 302f, w - 150f, 22f), "All else here lasts for this Play only.");
 #endif
     }
     static bool Switch(float x, float y, string name, ref bool on)

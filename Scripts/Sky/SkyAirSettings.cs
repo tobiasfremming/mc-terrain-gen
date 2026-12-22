@@ -31,6 +31,14 @@ public class SkyAirSettings
     [Tooltip("Samples along a ray; every 4 x 4 pixels share theirs, so 12 are 192.")]
     [Range(6, 32)] public int raySteps = 12;
 
+    [Header("Ground fog")]
+    [Tooltip("How thick the fog is where the weather has some. 1: sight of about 90 m in the thickest. 0 = none, and no cost.")]
+    [Range(0f, 2f)] public float fogAmount = 1f;
+    [Tooltip("How high it stands in the valleys: x the weather's 30 to 180 m. Where the hills are low it is lower by itself, so that they look out of it.")]
+    [Range(0.2f, 3f)] public float fogHeight = 1f;
+    [Tooltip("How fast it drifts and changes shape. 1: with the wind, at most 2.5 m/s. 0 = it stands still.")]
+    [Range(0f, 3f)] public float fogDrift = 1f;
+
     [Header("Shadow of the clouds")]
     [Tooltip("TERRAIN_CLOUD_SHADOWS: how much of the sunlight or moonlight a cloud takes from the ground; 0 = no shadows and no cost.")]
     [Range(0f, 1f)] public float cloudShadows = 0.85f;

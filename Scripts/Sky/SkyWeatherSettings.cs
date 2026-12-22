@@ -82,11 +82,15 @@ public class SkyWeatherSettings
     [Tooltip("m/s, east and north.")]
     public Vector2 wind = new Vector2(8f, 3f);
 
+    public enum Choice { World, Clear, Cloudy, Rain, Storm, Snow, Fog }
     [Header("By hand (labs)")]
-    [Tooltip("-1: the weather decides. 0 clear .. 1 overcast.")]
+    [Tooltip("World: the world's own weather. Anything else sets cover, thunder, rain, snow and fog together; the values below only adjust it.")]
+    public Choice choice = Choice.World;
+    [Tooltip("-1: as chosen. 0 clear .. 1 overcast. Rain, snow and storms keep the cloud they need.")]
     [Range(-1f, 1f)] public float overrideCoverage = -1f;
     [Range(-1f, 1f)] public float overrideStorm = -1f;
-    [Tooltip("-1: the weather decides. 0..1: this much, whatever the clouds are.")]
+    [Tooltip("-1: as chosen. 0..1: this much.")]
     [Range(-1f, 1f)] public float overrideRain = -1f;
     [Range(-1f, 1f)] public float overrideSnow = -1f;
+    [Range(-1f, 1f)] public float overrideFog = -1f;
 }

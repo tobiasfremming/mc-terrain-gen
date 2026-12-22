@@ -38,6 +38,7 @@ public class WindMapsWindow : EditorWindow
     Vector2 scroll;
     Rect mapRect;
     Vector2? hover;
+    WeatherForecast forecast; readonly WeatherPoint[] ahead = new WeatherPoint[12]; int known;
 
     [MenuItem("Marching Cubes/Wind Maps")]
     static void Open()
@@ -51,7 +52,7 @@ public class WindMapsWindow : EditorWindow
     {
         worker = new WindWorker();
         // private fields survive a recompile or Play, the worker and its grids do not
-        waiting = false; stale = true; shown = null; model = brokenModel = null; map = null; status = ""; lastPost = 0.0;
+        waiting = false; stale = true; shown = null; forecast = null; model = brokenModel = null; map = null; status = ""; lastPost = 0.0;
         wantsMouseMove = true;
         if (settings == null) settings = AssetDatabase.LoadAssetAtPath<WindSystemSettings>(WindMapBaker.kSettingsPath);
         lastTick = EditorApplication.timeSinceStartup;
@@ -86,6 +87,7 @@ public class WindMapsWindow : EditorWindow
         else if (now >= rebuildAt || model == null && rebuildAt == double.MaxValue && status == "") Rebuild();
         if (model == null || model == brokenModel) return;
         if (live == null && playing) { clock += dt * speed; moving = true; }
+        if (live == null && known < ahead.Length) moving = true;     // a standing clock still works on the forecast
         if (moving && now - lastPost > (Application.isPlaying ? 1.0 : 0.25)) stale = true;   // what the user changes is asked for at once
 
         try
@@ -96,7 +98,8 @@ public class WindMapsWindow : EditorWindow
                 if (r.req.model == model && r.req.layer == layer)
                 {
                     worker.Recycle(shown);
-                    shown = r;
+                    shown = r; forecast = live != null && live.Latest != null ? live.Latest.forecast : r.forecast;
+                    known = forecast != null ? forecast.Read(Place.x, Place.y, clock, ahead) : 0;
                     status = "";
                     Fit();
                 }
@@ -141,6 +144,7 @@ public class WindMapsWindow : EditorWindow
             q.longTerm = layer == WindLayer.Local && (view == WindMapView.StrongWind || view == WindMapView.TreeSuitability);
         }
         var live = Live;
+        if (live == null) q.forecastWork = playing ? 0 : 16;
         if (live != null)
         {
             q.terrainRevision = live.TerrainRevision;
@@ -250,6 +254,8 @@ public class WindMapsWindow : EditorWindow
         EditorGUILayout.LabelField("Place", settings.position == Vector2.zero ? "chosen automatically" : $"{Place.x / 1000f:F1}, {Place.y / 1000f:F1} km");
         if (settings.position != Vector2.zero && GUILayout.Button("Choose automatically")) SetPlace(Vector2.zero);
 
+        Forecast();
+
         EditorGUILayout.Space();
         if (GUILayout.Button(new GUIContent("Revert to when opened", "Settings as this window first showed them (undoable).")))
         {
@@ -263,6 +269,21 @@ public class WindMapsWindow : EditorWindow
         EditorGUI.BeginChangeCheck();
         settingsEditor.OnInspectorGUI();
         if (EditorGUI.EndChangeCheck()) Touched();
+    }
+
+    void Forecast()
+    {
+        EditorGUILayout.Space();
+        EditorGUILayout.LabelField("The day ahead there", EditorStyles.boldLabel);
+        if (model == null) return;
+        double hour = model.p.DaySeconds / 24.0;
+        for (int i = 0; i < ahead.Length; i++)
+        {
+            if (i >= known) { EditorGUILayout.LabelField(playing && Live == null ? "..." : "being worked out", EditorStyles.miniLabel); break; }
+            var a = ahead[i]; string falls = a.rain + a.snow > 0.08f ? $"   {a.millimetres:F1} mm/h" : "", snow = a.snowDepth >= 1f ? $"   {a.snowDepth:F0} cm snow" : "";
+            EditorGUILayout.LabelField($"{a.time / hour % 24.0:00}:00", $"{a.kind}   {a.temperature:F0} deg C   cover {a.cover:P0}{falls}{snow}", EditorStyles.miniLabel);
+        }
+        if (playing && Live == null && known < ahead.Length) EditorGUILayout.LabelField("Stop \"Run the weather\" to have all of it quickly.", EditorStyles.miniLabel);
     }
 
     void Touched() { EditorUtility.SetDirty(settings); settings.version++; Changed(); }
@@ -301,10 +322,17 @@ public class WindMapsWindow : EditorWindow
             int i = Mathf.Clamp((int)((mx - q.x0) / q.cell), 0, q.nx - 1), j = Mathf.Clamp((int)((mz - q.z0) / q.cell), 0, q.nz - 1);
             var s = shown.samples[j * q.nx + i];
             string strong = shown.longTerm != null ? $"   long-term strong wind {shown.longTerm[j * q.nx + i].x:F1} m/s" : "";
-            GUI.Box(new Rect(mapRect.x + 6, mapRect.yMax - 62, 520, 56),
+            string sky = "";
+            var of = q.given ?? shown.state;
+            if (of.weather != null)
+            {
+                var a = WeatherRules.Point(of.weather, q.model.frame.UV(mx, mz), s.ground, q.model.frame.Latitude(mz), s.world.magnitude);
+                sky = $"\n{a.kind}: {a.temperature:F0} deg C (dew point {a.dewPoint:F0}), humidity {a.humidity:P0}, cover {a.cover:P0}, {a.millimetres:F1} mm/h, thunder {a.thunder:P0}, fog {a.fog:P0}, snow {a.snowDepth:F0} cm";
+            }
+            GUI.Box(new Rect(mapRect.x + 6, mapRect.yMax - 76, 620, 70),
                 $"{mx / 1000:F1}, {mz / 1000:F1} km   ground {s.ground:F0} m   {(s.roughness < -0.5f ? "sea" : "land")}{strong}\n" +
                 $"wind {s.Speed:F1} m/s (region {s.region.magnitude:F1}, world {s.world.magnitude:F1})   up {s.velocity.y:+0.0;-0.0}   turbulence {s.turbulence:P0}\n" +
-                $"pressure {s.pressure:F2}   storm {s.storm:P0}   moisture {s.moisture:P0}   shelter {s.shelter:P0}", EditorStyles.helpBox);
+                $"pressure {s.pressure:F2}   storm {s.storm:P0}   moisture {s.moisture:P0}   shelter {s.shelter:P0}" + sky, EditorStyles.helpBox);
             if (e.type == EventType.MouseDown && e.button == 0 && q.layer != WindLayer.Local)
             {
                 SetPlace(new Vector2((float)(mx / model.frame.WidthM), (float)(mz / model.frame.HeightM)));
@@ -317,7 +345,7 @@ public class WindMapsWindow : EditorWindow
         GUI.Label(new Rect(legend.x + 4, legend.y + 1, 56, 18), lo.ToString("0.#"), EditorStyles.miniLabel);
         GUI.Label(new Rect(legend.x + 306, legend.y + 1, 160, 18), hi.ToString("0.#") + " " + unit, EditorStyles.miniLabel);
         GUI.Label(new Rect(legend.x + 4, legend.y + 20, legend.width, 18),
-            $"{ex / 1000:F0} x {ez / 1000:F0} km, north up.  {(q.layer == WindLayer.Local ? "" : "Click to choose the place (Region, Local and WindLab show it).  ")}{shown.windMs:F0} ms per update, off the main thread",
+            $"{ex / 1000:F0} x {ez / 1000:F0} km, north up.  {(q.layer == WindLayer.Local ? "" : "Click to choose the place (Region, Local and WindLab show it).  ")}{shown.windMs:F0} ms per update ({shown.weatherMs:F1} the weather), off the main thread",
             EditorStyles.miniLabel);
     }
 }

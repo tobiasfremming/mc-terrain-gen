@@ -22,20 +22,23 @@ public struct SkyCloudLayer
 [UnityEngine.Scripting.Preserve]     // SkySystem finds it by name
 public sealed class SkyClouds : ISkyModule
 {
-    public const int LayerCount = 3, Slices = 16;
+    // One layer per kind of cloud that places can have (CL_LAYERS of SkyCloudDensity.hlsl): 0 nimbostratus, 1 strato, 2 cumulus, 3 altocumulus, 4 altostratus,
+    // 5 cumulonimbus, 6 cirrus or cirrocumulus, 7 cirrostratus. From the settings: 0 their low one, 6 the high one, 3 the third.
+    public const int LayerCount = 8, StormLayer = 5, Slices = 16;
     const int MapSize = 512, VolumeSize = 512, Block = 128, SliceStep = 4, NoiseSize = 64;
     const int Jobs = VolumeSize / Block * (VolumeSize / Block) * (Slices / SliceStep);     // of one layer's volume
     const int MapEvery = 2;          // frames between two layers' maps
+    const int MostHurry = 18;         // urgent jobs in one frame
     const float FarRebuildKm = 20f, UrgentFrames = 12f, TurnPerRefresh = 0.3f * Mathf.Deg2Rad;
 
     static int Id(string s) => Shader.PropertyToID(s);
-    static readonly int kL = Id("_SkyCloudL"), kN = Id("_SkyCloudN"), kMapUV = Id("_SkyCloudMapUV"), kShape = Id("_SkyCloudShape"), kLife = Id("_SkyCloudLife"), kLifeT = Id("_SkyCloudLifeT"),
+    static readonly int kL = Id("_SkyDeckL"), kN = Id("_SkyDeckN"), kMapUV = Id("_SkyDeckUV"), kShape = Id("_SkyCloudShape"), kLife = Id("_SkyCloudLife"), kLifeT = Id("_SkyDeckLifeT"),
         kWeather = Id("_SkyCloudWeather"), kWeatherUV = Id("_SkyCloudWeatherUV"), kFront = Id("_SkyCloudFront"), kInputArea = Id("_SkyCloudInputArea"), kLight = Id("_SkyCloudLight"),
-        kOrigin = Id("_SkyCloudOrigin"), kNoise = Id("_SkyCloudNoise"), kWeatherTex = Id("_SkyCloudWeatherTex"), kInput = Id("_SkyCloudInput"), kMap = Id("_SkyCloudMap"),
+        kOrigin = Id("_SkyCloudOrigin"), kNoise = Id("_SkyCloudNoise"), kWeatherTex = Id("_SkyCloudWeatherTex"), kInput = Id("_SkyCloudInput"), kAir = Id("_SkyCloudAir"), kPlace = Id("_SkyCloudPlace"), kTowers = Id("_SkyTowers"), kTowerCount = Id("_SkyTowerCount"), kMap = Id("_SkyCloudMap"),
         kSunDepth = Id("_SkyCloudSunDepth"), kColorTex = Id("_SkyCloudColor"), kDataTex = Id("_SkyCloudData"), kTransmittance = Id("_SkyTransmittance"),
         kNoiseBuf = Id("_ClNoiseBuf"), kNoiseOut = Id("_ClNoiseOut"), kWeatherOut = Id("_ClWeatherOut"), kMip = Id("_ClMip"),
         kLayerId = Id("_ClLayerId"), kSlice = Id("_ClSlice"), kCorner = Id("_ClCorner"), kMapOut = Id("_ClMapOut"), kSlowOut = Id("_ClSlowOut"), kSlow = Id("_ClSlow"),
-        kSunDepthOut = Id("_ClSunDepthOut"), kFillOut = Id("_ClFillOut"), kFill = Id("_ClFill"),
+        kSunDepthOut = Id("_ClSunDepthOut"), kFillOut = Id("_ClFillOut"), kFar = Id("_ClFar"), kFarOut = Id("_ClFarOut"), kFill = Id("_ClFill"),
         kRight = Id("_ClRight"), kUp = Id("_ClUp"), kForward = Id("_ClForward"), kSize = Id("_ClSize"), kTrace = Id("_ClTrace"), kTile = Id("_ClTile"), kDepthParams = Id("_ClDepthParams"),
         kEye = Id("_ClEye"), kLook = Id("_ClLook"), kDepth = Id("_ClDepth"), kLimitOut = Id("_ClLimitOut"), kLimit = Id("_ClLimit"), kColorOut = Id("_ClColorOut"), kDataOut = Id("_ClDataOut"),
         kColor = Id("_ClColor"), kData = Id("_ClData"), kHistColor = Id("_ClHistColor"), kHistData = Id("_ClHistData"), kPrev = Id("_ClPrevViewProj"), kMove = Id("_ClMove"), kBlend = Id("_ClBlend");
@@ -48,15 +51,26 @@ public sealed class SkyClouds : ISkyModule
     // Over an area round the camera: r coverage x 0..2, g density x 0..2, b storm 0..1 (cumulonimbus only stands where there is one), a height of the tops x 0..1.
     public Texture WeatherInput { get; set; }
     public Vector4 WeatherInputArea { get; set; }     // world km of its corner (x, z), size km, 1 = on
+    // Over the same area: x rain, z cover. With it each layer stands only where its kind belongs (ClPlace); without, every layer everywhere.
+    public Texture WeatherAir { get; set; }
+    public float SheetCover { get; set; } = 0.62f;    // the cover above which the low clouds close to a sheet
+    // Thunder towers, world km, z grown 0..1. TowerCount -1: one in every 80 km. TowersOwn 0..1: that rain round a tower is the tower's own, eased.
+    public Vector3[] Towers { get; } = new Vector3[SkyTowers.Most];
+    public int TowerCount { get; set; } = -1;
+    public float TowersOwn { get; set; }
+    public float StormHeading { get; set; } = float.NaN;    // the way the anvils point, degrees; NaN: the settings'
     // How far a layer has drifted (km east, north) since the start.
     public Vector2 Displacement(int layer) => new Vector2((float)_moved[layer].x, (float)_moved[layer].y);
     public bool Visible { get; private set; }
+    int Drawn { get { int n = 0; foreach (bool a in _active) if (a) n++; return n; } }
 
     // ---- pure parts ---------------------------------------------------------------------------------------------------
 
     public struct Double2 { public double x, y; public Double2(double x, double y) { this.x = x; this.y = y; } }
 
     static readonly Vector3[] s_seeds = { new Vector3(15.4f, 2.7f, 7.8f), new Vector3(42.7f, 4.1f, -28.9f), new Vector3(-38.3f, 9.5f, 63.1f) };
+    // Which of the settings' three layers (0 low, 1 high, 2 between) a layer has its seed and heading from.
+    public static int Home(int layer) => layer < 3 ? 0 : layer < 6 ? 2 : 1;
     static readonly Vector2[] s_heights = { new(1.6f, 3.2f), new(1.25f, 2.1f), new(0.95f, 1.05f), new(0.40f, 0.42f), new(3.8f, 1.0f), new(8.2f, 1.25f), new(0.95f, 10.6f), new(3.1f, 1.8f), new(8.0f, 0.70f), new(7.5f, 1.15f), new(0.80f, 4.4f) };
 
     // Base and thickness (km) of a kind at a latitude.
@@ -99,14 +113,14 @@ public sealed class SkyClouds : ISkyModule
         return new Double2(-b - d, -b + d);
     }
 
-    // The constants of one layer: 4 of _SkyCloudL, 6 of _SkyCloudN, 1 of _SkyCloudMapUV. camera, moved: km. All that grows is folded here, in double.
+    // The constants of one layer: 4 of _SkyDeckL, 6 of _SkyDeckN, 1 of _SkyDeckUV. camera, moved: km. All that grows is folded here, in double.
     public static void Pack(int k, in SkyCloudLayer l, float heading, float erosion, double lifeScale, Double2 camera, Double2 moved, Vector4[] L, Vector4[] N, Vector4[] uv)
     {
         int kind = Mathf.Clamp(l.kind, 0, 10);
         float s = Mathf.Max(0.15f, l.scale), baseKm = Mathf.Max(0.05f, l.baseKm);
         float a = heading * Mathf.Deg2Rad;
         Vector2 axis = heading == 70f ? new Vector2(0.94f, 0.34f) : new Vector2(Mathf.Sin(a), Mathf.Cos(a));     // the prototype's own rounding
-        Vector3 seed = s_seeds[k];
+        Vector3 seed = s_seeds[Home(k)];
         double qx = camera.x - moved.x + seed.x, qy = camera.y - moved.y + seed.z;
         double stormX = Wrap(camera.x - moved.x - 8.0 - (seed.x - 15.4) + 40.0, 80.0), stormY = Wrap(camera.y - moved.y - 19.0 - (seed.z - 7.8) + 40.0, 80.0);
         int weather = kind == 6 ? 3 : kind == 5 || kind == 8 || kind == 9 || baseKm >= 5.5f ? 2 : kind == 4 || kind == 7 || baseKm >= 2.8f ? 1 : 0;
@@ -177,17 +191,17 @@ public sealed class SkyClouds : ISkyModule
     readonly ComputeShader _noiseCs, _mapCs, _marchCs;
     readonly LocalKeyword _reference;
     readonly bool _ok;
-    readonly int _kMap, _kReach, _kSunDepth, _kFill, _kLimit, _kMarch, _kResolve;
+    readonly int _kMap, _kReach, _kSunDepth, _kFill, _kFar, _kLimit, _kMarch, _kResolve;
     readonly Dictionary<Camera, View> _views = new();
     readonly List<Camera> _dead = new();
     readonly Double2[] _moved = new Double2[LayerCount];
-    readonly Vector4[] _l = new Vector4[LayerCount * 4], _n = new Vector4[LayerCount * 6], _uv = new Vector4[LayerCount];
+    readonly Vector4[] _l = new Vector4[LayerCount * 4], _n = new Vector4[LayerCount * 6], _uv = new Vector4[LayerCount], _lifeT = new Vector4[LayerCount], _towers = new Vector4[SkyTowers.Most];
     readonly Vector3[] _made = new Vector3[LayerCount];     // kind, scale, base + thickness the caches of a layer were made for; x < 0: none
     readonly int[] _urgent = new int[LayerCount];           // jobs of a layer's volume that cannot wait
     readonly int[] _next = new int[LayerCount];             // its next job
     readonly bool[] _active = new bool[LayerCount];
-    RenderTexture _noise, _weather, _map, _slow, _sunDepth, _fill;
-    RTHandle _fillHandle;
+    RenderTexture _noise, _weather, _map, _slow, _sunDepth, _fill, _far;
+    RTHandle _fillHandle, _farHandle;
     Texture2D _clear; Texture2DArray _noMap; Texture3D _noDepth;
     double _weatherMoved;
     Vector3 _light, _camera;
@@ -205,7 +219,7 @@ public sealed class SkyClouds : ISkyModule
         _marchCs = UnityEngine.Object.Instantiate(march);      // it gets a keyword
         _marchCs.hideFlags = HideFlags.HideAndDontSave;
         _reference = new LocalKeyword(_marchCs, "SKY_CLOUD_REFERENCE");
-        _kMap = map.FindKernel("CSMap"); _kReach = map.FindKernel("CSReach"); _kSunDepth = map.FindKernel("CSSunDepth"); _kFill = map.FindKernel("CSFill");
+        _kMap = map.FindKernel("CSMap"); _kReach = map.FindKernel("CSReach"); _kSunDepth = map.FindKernel("CSSunDepth"); _kFill = map.FindKernel("CSFill"); _kFar = map.FindKernel("CSReachFar");
         _kLimit = march.FindKernel("CSLimit"); _kMarch = march.FindKernel("CSMarch"); _kResolve = march.FindKernel("CSResolve");
         _ok = true;
     }
@@ -247,6 +261,8 @@ public sealed class SkyClouds : ISkyModule
         cmd.SetGlobalTexture(kColorTex, Texture2D.blackTexture); cmd.SetGlobalTexture(kDataTex, _clear);
         cmd.SetComputeTextureParam(_mapCs, _kFill, kFillOut, _fill);
         cmd.DispatchCompute(_mapCs, _kFill, 1, 1, 1);
+        cmd.SetComputeTextureParam(_mapCs, _kFar, kFarOut, _far);
+        cmd.DispatchCompute(_mapCs, _kFar, 1, 1, 1);
         Caches(cmd, s, rebuild, turned);
 
         if (f.jumped) foreach (var v in _views.Values) v.valid = false;
@@ -255,9 +271,10 @@ public sealed class SkyClouds : ISkyModule
 
     void FromSettings(SkyCloudSettings s, float latitude)
     {
-        for (int k = 0; k < LayerCount; k++)
+        Array.Clear(Layers, 0, LayerCount);
+        for (int i = 0; i < 3; i++)
         {
-            var from = s[k];
+            var from = s[i]; int k = i == 0 ? 0 : i == 1 ? 6 : 3;
             float a = from.heading * Mathf.Deg2Rad;
             Vector2 h = from.autoHeight && from.kind != SkyCloudSettings.Kind.Custom ? DefaultHeights((int)from.kind, latitude) : new Vector2(from.baseKm, from.thicknessKm);
             Layers[k] = new SkyCloudLayer
@@ -272,18 +289,17 @@ public sealed class SkyClouds : ISkyModule
     {
         var cam = new Double2(f.camera.x * 0.001, f.camera.z * 0.001);
         double lifeScale = Math.Max(8.0, s.lifeScaleKm);
-        var life = Vector4.zero;
         for (int k = 0; k < LayerCount; k++)
         {
-            Pack(k, Layers[k], s[k].heading, s.erosion, lifeScale, cam, _moved[k], _l, _n, _uv);
+            Pack(k, Layers[k], k == StormLayer && !float.IsNaN(StormHeading) ? StormHeading : s[Home(k)].heading, s.erosion, lifeScale, cam, _moved[k], _l, _n, _uv);
             int kind = Layers[k].kind;
             double rate = kind == 5 || kind == 8 || kind == 9 ? 1.65 : kind == 3 || kind == 7 || kind == 10 ? 1.45 : kind == 6 ? 1.2 : 1.0;
-            life[k] = (float)Frac(f.clock / (Math.Max(3.0, s.lifePeriod) * rate));
+            _lifeT[k].x = (float)Frac(f.clock / (Math.Max(3.0, s.lifePeriod) * rate));
         }
         Shader.SetGlobalVectorArray(kL, _l); Shader.SetGlobalVectorArray(kN, _n); Shader.SetGlobalVectorArray(kMapUV, _uv);
         Shader.SetGlobalVector(kShape, new Vector4(s.billow, s.detail, s.turbulence, s.topVariation));
         Shader.SetGlobalVector(kLife, new Vector4(s.lifeAmount, s.lifeGrowth, s.lifeErosion, 0f));
-        Shader.SetGlobalVector(kLifeT, life);
+        Shader.SetGlobalVectorArray(kLifeT, _lifeT);
         Shader.SetGlobalVector(kWeather, new Vector4((int)s.weather, s.weatherStrength, s.humidity, s.instability));
         double a = s.weatherHeading * Math.PI / 180.0, ax = Math.Sin(a), ay = Math.Cos(a), size = Math.Max(30.0, s.mapSizeKm);
         Shader.SetGlobalVector(kWeatherUV, new Vector4((float)(1.0 / size), (float)Frac((cam.x - ax * _weatherMoved) / size + 0.17 + Frac(0.173 * s.seed)),
@@ -292,6 +308,12 @@ public sealed class SkyClouds : ISkyModule
         bool input = WeatherInput != null && WeatherInputArea.w > 0.5f && WeatherInputArea.z > 0f;
         Shader.SetGlobalTexture(kInput, input ? WeatherInput : Texture2D.whiteTexture);
         Shader.SetGlobalVector(kInputArea, input ? WeatherInputArea : new Vector4(0f, 0f, 1f, 0f));
+        input &= WeatherAir != null;
+        Shader.SetGlobalTexture(kAir, input ? WeatherAir : Texture2D.whiteTexture);
+        Shader.SetGlobalVector(kPlace, new Vector4(input ? 1f : 0f, SheetCover, 0f, 0f));
+        for (int i = 0; i < SkyTowers.Most; i++) _towers[i] = i < TowerCount ? new Vector4((float)(Towers[i].x - cam.x), (float)(Towers[i].y - cam.y), Towers[i].z, 0f) : Vector4.zero;
+        Shader.SetGlobalVectorArray(kTowers, _towers);
+        Shader.SetGlobalVector(kTowerCount, new Vector4(Mathf.Max(0, TowerCount), input && TowerCount >= 0 ? 1f : 0f, input ? TowersOwn : 0f, 0f));
     }
 
     // Maps before volumes: a volume is made from the maps.
@@ -327,10 +349,10 @@ public sealed class SkyClouds : ISkyModule
         for (int k = 0; k < LayerCount; k++)
         {
             if (!_active[k]) { _urgent[k] = 0; continue; }
-            for (int n = Mathf.Min(_urgent[k], Mathf.CeilToInt(Jobs / UrgentFrames)); n > 0; n--) { Volume(cmd, k, _next[k]); Step(k); _urgent[k]--; hurry++; }
+            for (int n = Mathf.Min(_urgent[k], Mathf.CeilToInt(Jobs / UrgentFrames)); n > 0 && hurry < MostHurry; n--) { Volume(cmd, k, _next[k]); Step(k); _urgent[k]--; hurry++; }
         }
         if (hurry > 0) return;
-        for (_owed += active * Jobs / frames; _owed >= 1f; _owed -= 1f)
+        for (_owed += Mathf.Min(active, 4) * Jobs / frames; _owed >= 1f; _owed -= 1f)      // more kinds in sight: each a little less often
         {
             do _volumeLayer = (_volumeLayer + 1) % LayerCount; while (!_active[_volumeLayer]);
             Volume(cmd, _volumeLayer, _next[_volumeLayer]); Step(_volumeLayer);
@@ -375,7 +397,7 @@ public sealed class SkyClouds : ISkyModule
     // True when they were made now: everything in them has to be.
     bool Textures(CommandBuffer cmd)
     {
-        if (_noise != null && _noise.IsCreated() && _weather.IsCreated() && _map.IsCreated() && _slow.IsCreated() && _sunDepth.IsCreated() && _fill.IsCreated()) return false;
+        if (_noise != null && _noise.IsCreated() && _weather.IsCreated() && _map.IsCreated() && _slow.IsCreated() && _sunDepth.IsCreated() && _fill.IsCreated() && _far.IsCreated()) return false;
         ReleaseTextures();
         _noise = Make("Sky cloud noise", NoiseSize, NoiseSize, GraphicsFormat.A2B10G10R10_UNormPack32, TextureDimension.Tex3D, NoiseSize);
         _weather = Make("Sky cloud weather", 512, 512, GraphicsFormat.R16G16B16A16_UNorm);
@@ -384,6 +406,8 @@ public sealed class SkyClouds : ISkyModule
         _sunDepth = Make("Sky cloud sun depth", VolumeSize, VolumeSize, GraphicsFormat.B10G11R11_UFloatPack32, TextureDimension.Tex3D, Slices * LayerCount);
         _fill = Make("Sky cloud fill light", 2, 1, GraphicsFormat.R32G32B32A32_SFloat, wrap: TextureWrapMode.Clamp);
         _fillHandle = RTHandles.Alloc(_fill);
+        _far = Make("Sky cloud decks, how far", 128, LayerCount, GraphicsFormat.R32G32_SFloat, wrap: TextureWrapMode.Clamp);
+        _farHandle = RTHandles.Alloc(_far);
 
         int cells = _noiseCs.FindKernel("CSNoise"), copy = _noiseCs.FindKernel("CSNoiseMip"), weather = _noiseCs.FindKernel("CSWeather");
         var buf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, NoiseSize * NoiseSize * NoiseSize, 16);
@@ -397,9 +421,9 @@ public sealed class SkyClouds : ISkyModule
 
     void ReleaseTextures()
     {
-        _fillHandle?.Release(); _fillHandle = null;
-        foreach (var t in new[] { _noise, _weather, _map, _slow, _sunDepth, _fill }) if (t != null) { t.Release(); CoreUtils.Destroy(t); }
-        _noise = _weather = _map = _slow = _sunDepth = _fill = null;
+        _fillHandle?.Release(); _farHandle?.Release(); _fillHandle = _farHandle = null;
+        foreach (var t in new[] { _noise, _weather, _map, _slow, _sunDepth, _fill, _far }) if (t != null) { t.Release(); CoreUtils.Destroy(t); }
+        _noise = _weather = _map = _slow = _sunDepth = _fill = _far = null;
     }
 
     void MakeNeutral()
@@ -420,7 +444,7 @@ public sealed class SkyClouds : ISkyModule
         Array.Clear(_l, 0, _l.Length); Array.Clear(_n, 0, _n.Length); Array.Clear(_uv, 0, _uv.Length);
         Shader.SetGlobalVectorArray(kL, _l); Shader.SetGlobalVectorArray(kN, _n); Shader.SetGlobalVectorArray(kMapUV, _uv);
         Shader.SetGlobalTexture(kNoise, _noDepth); Shader.SetGlobalTexture(kSunDepth, _noDepth); Shader.SetGlobalTexture(kMap, _noMap);
-        Shader.SetGlobalTexture(kWeatherTex, Texture2D.whiteTexture); Shader.SetGlobalTexture(kInput, Texture2D.whiteTexture);
+        Shader.SetGlobalTexture(kWeatherTex, Texture2D.whiteTexture); Shader.SetGlobalTexture(kInput, Texture2D.whiteTexture); Shader.SetGlobalTexture(kAir, Texture2D.whiteTexture);
         Shader.SetGlobalTexture(kColorTex, Texture2D.blackTexture); Shader.SetGlobalTexture(kDataTex, _clear);
     }
 
@@ -454,7 +478,7 @@ public sealed class SkyClouds : ISkyModule
         public ComputeShader cs;
         public int limit, march, resolve, w, h, tw, th;
         public bool reference, hasDepth;
-        public TextureHandle depth, limitTex, rayColor, rayData, oldColor, oldData, color, data, fill;
+        public TextureHandle depth, limitTex, rayColor, rayData, oldColor, oldData, color, data, fill, far;
         public Vector4 right, up, forward, size, trace, tile, depthParams, eye, look, origin, blend;
         public Matrix4x4 prev;
         public readonly Vector4[] move = new Vector4[LayerCount];
@@ -489,8 +513,8 @@ public sealed class SkyClouds : ISkyModule
         d.right = right / p.m00; d.up = up / p.m11; d.forward = right * (p.m02 / p.m00) + up * (p.m12 / p.m11) - back;
         d.size = new Vector4(w, h, fw, fh);
         d.trace = s.reference ? new Vector4(1f, 1f, 0f, 0f) : new Vector4(2f, 2f, s_x[phase], s_y[phase]);
-        d.tile = new Vector4(0f, 0f, s.reference ? 0f : Mathf.Repeat((v.frame >> 2 & 1023) * Golden, 1f), s.reference ? 100f : _active[0] && _active[1] && _active[2] ? s.steps * 4 / 3 : s.steps);
-        d.eye = new Vector4(Mathf.Max(0.002f, (at.y - f.seaLevel) * 0.001f), 0.52f * 2f / (p.m11 * fh), 0f, 0f);
+        d.tile = new Vector4(0f, 0f, s.reference ? 0f : Mathf.Repeat((v.frame >> 2 & 1023) * Golden, 1f), s.reference ? 100f : Drawn >= 3 ? s.steps * 4 / 3 : s.steps);
+        d.eye = new Vector4(Mathf.Max(0.002f, (at.y - f.seaLevel) * 0.001f), 0.52f * 2f / (p.m11 * fh), (at - _camera).sqrMagnitude < 1e4f ? 1f : 0f, 0f);
         d.look = new Vector4(s.lightGain, s.silver, s.glow, s.skyLight);
         d.origin = new Vector4((at.x - f.camera.x) * 0.001f, (at.z - f.camera.z) * 0.001f, 0f, 0f);
         d.hasDepth = res.cameraDepthTexture.IsValid();
@@ -522,10 +546,10 @@ public sealed class SkyClouds : ISkyModule
             b.UseTexture(d.oldColor); b.UseTexture(d.oldData);
         }
         d.color = graph.ImportTexture(v.handle[write]); d.data = graph.ImportTexture(v.handle[write + 1]);
-        d.fill = graph.ImportTexture(_fillHandle);
+        d.fill = graph.ImportTexture(_fillHandle); d.far = graph.ImportTexture(_farHandle);
         // without a depth texture the shader still wants one bound
         d.depth = d.hasDepth ? res.cameraDepthTexture : graph.defaultResources.blackTexture;
-        b.UseTexture(d.depth); b.UseTexture(d.fill);
+        b.UseTexture(d.depth); b.UseTexture(d.fill); b.UseTexture(d.far);
         b.UseTexture(d.color, AccessFlags.Write); b.UseTexture(d.data, AccessFlags.Write);
         b.SetGlobalTextureAfterPass(d.color, kColorTex); b.SetGlobalTextureAfterPass(d.data, kDataTex);
         b.AllowPassCulling(false);
@@ -549,7 +573,7 @@ public sealed class SkyClouds : ISkyModule
         cmd.SetComputeTextureParam(cs, d.limit, kDepth, d.depth); cmd.SetComputeTextureParam(cs, d.limit, kLimitOut, d.limitTex);
         cmd.DispatchCompute(cs, d.limit, (d.w + 7) / 8, (d.h + 7) / 8, 1);
 
-        cmd.SetComputeTextureParam(cs, d.march, kLimit, d.limitTex); cmd.SetComputeTextureParam(cs, d.march, kFill, d.fill);
+        cmd.SetComputeTextureParam(cs, d.march, kLimit, d.limitTex); cmd.SetComputeTextureParam(cs, d.march, kFill, d.fill); cmd.SetComputeTextureParam(cs, d.march, kFar, d.far);
         cmd.SetComputeTextureParam(cs, d.march, kColorOut, d.reference ? d.color : d.rayColor); cmd.SetComputeTextureParam(cs, d.march, kDataOut, d.reference ? d.data : d.rayData);
         if (d.reference)
         {

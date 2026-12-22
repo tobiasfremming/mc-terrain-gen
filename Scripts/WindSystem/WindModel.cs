@@ -23,6 +23,10 @@ public sealed class WindModel
 
     const int kSeasons = 4, kDirections = 8;
     readonly Lazy<WindWorldState[]> climate;   // season winds without weather
+    readonly Lazy<WeatherClimate> odds;
+    public WeatherClimate weather => odds.Value;
+    // The usual wind of quarter k of the year (0: from the spring equinox), on the world's grid.
+    public Vector2[] SeasonWind(int k) => climate.Value[k].wind;
 
     public WindModel(WindMapData map, WindParams settings, IWindTerrain terrain = null)
     {
@@ -32,6 +36,7 @@ public sealed class WindModel
         world = new WindWorldLayer(map, p);
         region = new WindTileCache(p.regionCell, p.maxTiles, BakeRegion);
         local = new WindTileCache(p.localCell, p.maxTiles, BakeLocal);
+        odds = new Lazy<WeatherClimate>(() => new WeatherClimate(map, p, world.w, world.h));
         climate = new Lazy<WindWorldState[]>(() =>
         {
             var s = new WindWorldState[kSeasons];

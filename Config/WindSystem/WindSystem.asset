@@ -31,7 +31,7 @@ MonoBehaviour:
     stormSlots: 24
     stormRadius: 0.11
     stormDepth: 0.2
-    stormCrossMinutes: 20
+    stormCrossMinutes: 12
     stormLifeRadii: 6
     climateStormWind: 8
     regionCell: 250

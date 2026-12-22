@@ -11,7 +11,15 @@ public static class Program
     public static int Main(string[] a)
     {
         string cmd = a.Length > 0 ? a[0] : "test";
-        return cmd == "maps" ? Maps(a.Length > 1 ? a[1] : "out") : Tests(a.Skip(1).ToArray());
+        double D(int i, double v) => a.Length > i ? double.Parse(a[i], System.Globalization.CultureInfo.InvariantCulture) : v;
+        return cmd switch
+        {
+            "maps" => Maps(a.Length > 1 ? a[1] : "out"),
+            "climate" => Climate.Check(a[1], a[2], (int)D(3, 3), (int)D(4, 48)),
+            "weather" => Climate.Pictures(a[1], a[2], (int)D(3, 1), D(4, 12.0), D(5, 3), (int)D(6, 8)),
+            "speed" => Climate.Speed(a[1]),
+            _ => Tests(a.Skip(1).ToArray()),
+        };
     }
 
     static int Tests(string[] filter)
@@ -57,10 +65,6 @@ public static class Program
         double t0 = p.DaySeconds * (12 + 14.0 / 24);
         for (int k = 0; k < 20; k++) m.world.Evaluate(t0 + k, s);
         Console.WriteLine($"world evaluate {Ms() / 20:F2} ms");
-        var mo = new WindMoisture(m); mo.Advance(s); Ms();
-        for (int k = 0; k < 20; k++) { s.time += 0.5; mo.Advance(s); }
-        Console.WriteLine($"moisture step {Ms() / 20:F2} ms");
-
         // a mountainous land spot at mid latitude
         double bx = 0, bz = 0; float best = 0;
         for (int j = 0; j < 60; j++) for (int i = 0; i < 100; i++)

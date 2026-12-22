@@ -45,12 +45,17 @@ void SkyPrecipAt(float2 uv, float distKm, out float3 radiance, out float transmi
 
 // ---- the march ----
 float4 _SkyRainArea;                // xy world km of the source map's corner, z its size
-float4 _SkyRainL[3];                // per cloud layer: x how willing to rain, y virga length (km, 0 = reaches the ground), z extra ice threshold (1 or 0.35), w ice height
-float4 _SkyRainD[3];                // xy km the rain is carried per km it falls, zw axis of the layer's wind (the noise is laid along it)
-float4 _SkyRainN[6];                // noise phases, 2 per layer: curtain xy, gust xy; patch xy, wisp xy
+#define CL_RAINS 4                  // what falls out of the low clouds, the high, the middle ones, the storm
+static const int CL_RAIN_OF[CL_LAYERS] = { 0, 0, 0, 2, 2, 3, 1, 1 };
+float4 _SkyFallL[CL_LAYERS];        // per deck: x how willing to rain, z extra ice threshold (1 or 0.35), w ice height
+float4 _SkyFallG[CL_RAINS];         // per rain: x 1 = there may be some, y virga length (km, 0 = reaches the ground), z base of its clouds (km)
+float4 _SkyFallD[CL_RAINS];         // xy km the rain is carried per km it falls, zw axis of the layer's wind (the noise is laid along it)
+float4 _SkyFallN[2 * CL_RAINS];     // noise phases, 2 per rain: curtain xy, gust xy; patch xy, wisp xy
 float4 _SkyRainFall;                // phases of the falling: over 17, 8.1, 6.5 km; w evaporation
 float4 _SkyRainLook;                // x strength, y snow patchiness, z flurry scale, w how readily a cloud rains 0..1 (PRECIP_COVERAGE)
-Texture2D<float4> _SkyRainMap;      // rgb how much falls out of each layer 0..1, a temperature at sea level (deg C)
+Texture2D<float4> _SkyRainMap;      // how much falls 0..1, per rain
+float4 _PrWeatherArea;              // xy world km of the weather grid's corner, z its size
+Texture2D<float4> _PrWeather;       // x how much the weather lets a layer rain 0..1, y temperature at sea level (deg C)
 
 struct SkyFalling { float rain, snow, source; };
 
@@ -59,31 +64,33 @@ float SkyRainSource(float2 rel, int k)
 {
     float s = 0.0;
     ClLayer l = ClGet(k);
-    [branch] if (_SkyRainL[k].x > 0.0 && ClActive(l) && _SkyCloudLight.w > 0.5)
+    [branch] if (_SkyFallL[k].x > 0.0 && ClActive(l) && _SkyCloudLight.w > 0.5)
     {
-        bool ice = _SkyRainL[k].z < 1.0;
-        float rho = ClField(rel, l.base + l.thick * _SkyRainL[k].w, 0.0, l).x;
-        float threshold = lerp(0.90, 0.06, _SkyRainLook.w) * _SkyRainL[k].z;
-        s = _SkyRainL[k].x * smoothstep(threshold, threshold + (ice ? 0.36 : 0.85), rho);
+        bool ice = _SkyFallL[k].z < 1.0;
+        float rho = ClField(rel, l.base + l.thick * _SkyFallL[k].w, 0.0, l).x;
+        float threshold = lerp(0.90, 0.06, _SkyRainLook.w) * _SkyFallL[k].z;
+        s = _SkyFallL[k].x * smoothstep(threshold, threshold + (ice ? 0.36 : 0.85), rho);
     }
     return s;
 }
-SkyFalling SkyFallingAt(float2 rel, float h)
+// outside 0..1: seen by someone who stands in the dry, where shafts stand out one by one
+SkyFalling SkyFallingAt(float2 rel, float h, float outside = 0.0)
 {
     SkyFalling o = (SkyFalling)0;
     float2 corner = _SkyRainArea.xy - _SkyWorld.xy;
-    float snow = 1.0 - smoothstep(-1.0, 2.0, _SkyRainMap.SampleLevel(sky_linear_clamp_sampler, (rel - corner) / _SkyRainArea.z, 0.0).a - 6.5 * h);
-    [loop] for (int k = 0; k < CL_LAYERS; k++)
+    float snow = 1.0 - smoothstep(-1.0, 2.0, _PrWeather.SampleLevel(sky_linear_clamp_sampler, (rel + _SkyWorld.xy - _PrWeatherArea.xy) / _PrWeatherArea.z, 0.0).y - 6.5 * h);
+    [loop] for (int k = 0; k < CL_RAINS; k++)
     {
-        float4 L = _SkyRainL[k], D = _SkyRainD[k];
-        float base = _SkyCloudL[k * 4].x, depth = base - h;
+        float4 L = _SkyFallG[k], D = _SkyFallD[k];
+        float base = L.z, depth = base - h;
         [branch] if (L.x > 0.0 && depth > 0.0 && h >= 0.002)
         {
             float survival = exp(-depth * (0.035 + 0.24 * _SkyRainFall.w));
             if (L.y > 0.0) { float len = min(max(0.10, L.y), base * 0.88); survival *= 1.0 - smoothstep(len * 0.12, len, depth); }
             float2 from = rel - D.xy * depth;
 #ifdef SKY_PRECIP_REFERENCE
-            float anchor = SkyRainSource(from, k);
+            float anchor = 0.0;
+            [loop] for (int j = 0; j < CL_LAYERS; j++) if (CL_RAIN_OF[j] == k) anchor = max(anchor, SkyRainSource(from, j));
 #else
             float anchor = _SkyRainMap.SampleLevel(sky_linear_clamp_sampler, (from - corner) / _SkyRainArea.z, 0.0)[k];
 #endif
@@ -91,9 +98,10 @@ SkyFalling SkyFallingAt(float2 rel, float h)
             {
                 float attach = smoothstep(0.0, min(0.18, base * 0.32), depth), amount = anchor * survival * _SkyRainLook.x;
                 float2 flow = float2(dot(rel, D.zw), dot(rel, float2(-D.w, D.z)));
-                float4 n0 = _SkyRainN[k * 2], n1 = _SkyRainN[k * 2 + 1];
+                float4 n0 = _SkyFallN[k * 2], n1 = _SkyFallN[k * 2 + 1];
                 float2 q = flow / 4.8 + n0.xy;
-                float curtain = lerp(0.36, 1.35, smoothstep(0.20, 0.84, ClNoise(float3(q.x, h / 17.0 + _SkyRainFall.x, q.y)).r));
+                float shaft = ClNoise(float3(q.x, h / 17.0 + _SkyRainFall.x, q.y)).r;
+                float curtain = lerp(lerp(0.36, 1.35, smoothstep(0.20, 0.84, shaft)), lerp(0.10, 2.10, smoothstep(0.34, 0.66, shaft)), outside);
                 o.rain += amount * attach * curtain * (1.0 - snow) * 0.32;
                 [branch] if (snow > 0.001)
                 {
@@ -127,7 +135,7 @@ void SkyPrecipMarch(float3 d, float eye, float2 origin, float maxKm, float jitte
     const int N = 20;
     float3 L = 0.0, W = 0.0;
     float T = 1.0, top = 0.0;
-    [unroll] for (int k = 0; k < CL_LAYERS; k++) if (_SkyRainL[k].x > 0.0) top = max(top, _SkyCloudL[k * 4].x);
+    [unroll] for (int k = 0; k < CL_RAINS; k++) if (_SkyFallG[k].x > 0.0) top = max(top, _SkyFallG[k].z);
     float2 ab = top > 0.0 ? ClInterval(eye, d.y, 0.0, top, min(maxKm, SKY_RAIN_KM)) : 0.0;
     float len = ab.y - ab.x;
     [branch] if (len > 0.001)
@@ -138,13 +146,14 @@ void SkyPrecipMarch(float3 d, float eye, float2 origin, float maxKm, float jitte
         float3 totalT = SkyLightT(eye, d.y), skyFill = SkyRainFill(s), air = SkyAir(normalize(float3(d.x, max(d.y, 0.0), d.z)));
         float jit = (jitter - 0.5) * 0.18, edge = (frac(jitter * 7.0 + 0.37) - 0.5) * 0.84;
         float3 p = ro + d * ab.x;
-        SkyFalling prev = SkyFallingAt(p.xz + origin, SkyAltitude(p));
+        float outside = 1.0 - saturate(4.0 * (_SkyRain.x + _SkyRain.y));
+        SkyFalling prev = SkyFallingAt(p.xz + origin, SkyAltitude(p), outside);
         [loop] for (int i = 0; i < N && T >= 0.008; i++)
         {
             float a = i == 0 ? 0.0 : (i + edge) / N, b = i == N - 1 ? 1.0 : (i + 1 + edge) / N;
             float t0 = ab.x + len * (0.45 * a + 0.55 * a * a), t1 = ab.x + len * (0.45 * b + 0.55 * b * b), ds = t1 - t0;
             p = ro + d * t1;
-            SkyFalling next = SkyFallingAt(p.xz + origin, SkyAltitude(p));
+            SkyFalling next = SkyFallingAt(p.xz + origin, SkyAltitude(p), outside);
             float rain = 0.5 * (prev.rain + next.rain), snow = 0.5 * (prev.snow + next.snow), source = 0.5 * (prev.source + next.source);
             prev = next;
             float mid = lerp(t0, t1, 0.5 + jit);
@@ -158,12 +167,14 @@ void SkyPrecipMarch(float3 d, float eye, float2 origin, float maxKm, float jitte
                 float3 direct = SKY_SUN_POWER * SkyLightT(h, sy) * lerp(0.72, 0.12, source);
                 float3 light = direct * lerp(rainPhase, snowPhase, frozen) * lerp(0.66, 0.55, frozen)
                     + SKY_SUN_POWER * SkyIndirect(h, sy) * lerp(0.35, 0.20, frozen) + skyFill * lerp(0.12, 0.09, frozen);
+                float under = outside * smoothstep(0.05, 0.6, source);      // under its cloud a shaft, and the air in front of it, is darker than the sky beside it
+                light *= 1.0 - 0.72 * under;
                 float3 world = float3(p.x + origin.x + _SkyWorld.x, h, p.z + origin.y + _SkyWorld.y);
                 light += SkyLightningGlow(world) * 0.20 + SkyLightningGround(world) * 0.65;
                 light += float3(0.000035, 0.000060, 0.00010) * (1.0 + 4.0 * max(0.0, dot(up, moon)) * _SkyMoon.w);
                 float localMu = ((SKY_R + eye) * d.y + mid) / (SKY_R + h);
                 float3 viewT = down ? 1.0 : saturate(totalT / max(1e-7, SkyLightT(h, localMu)));
-                L += w * (light * viewT + air * saturate((1.0 - viewT) / max(1e-5, 1.0 - totalT)));
+                L += w * (light * viewT + air * (1.0 - 0.5 * under) * saturate((1.0 - viewT) / max(1e-5, 1.0 - totalT)));
                 W += w * (1.0 - frozen) * direct * viewT;
                 T *= tr;
             }

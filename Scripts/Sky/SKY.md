@@ -24,19 +24,26 @@ The V10 sky: the user's Shadertoy sky (`docs/SkyWeather/Reference/ShadertoyV9_9`
 - `SkyAurora`: a texture per camera. `SkyAir` puts it on the sky; without a `SkyAir`, `SkyFeature` does (`SkyAuroraAdd.shader`).
 
 ## Clouds
-`SkyClouds`: three layers, marched at half size, a quarter of the pixels a frame, the rest from the frames before (after a cut a plain mean, so it settles
-in under a second). What the march reads is made ahead and refreshed in small pieces: a map per layer and a volume of the light's depth (about 50 MB).
+`SkyClouds`: eight layers, one per kind of cloud a place can have, marched at half size, a quarter of the pixels a frame, the rest from the frames before (after a cut a plain mean, so it settles
+in under a second). What the march reads is made ahead and refreshed in small pieces: a map per layer and a volume of the light's depth (about 150 MB).
+- By place: rain, cover and thunder of the weather's map say how much of each kind stands where (`ClPlace` in `SkyCloudDensity.hlsl`, the same in `SkyWeatherGrid.Place`:
+  change both). Neighbours overlap, so there is no border. A kind that is nowhere is not drawn; `CSReachFar` tells a ray which kinds stand on its way.
+  Each kind has one base height for the whole sky. Stratus or stratocumulus, cirrus or cirrocumulus are chosen at the camera and change through nothing.
+- Thunder towers (`SkyTowers`): one per storm of the weather map, eight at most, 28 km apart. They follow their storm and grow or sink in about 1.5 minutes. A storm by hand
+  has one tower in every 80 km instead.
+- Without a weather the settings' three layers are 0 (low), 3 (third) and 6 (high) of the eight.
 - `lifeAmount`, `lifePeriod`: clouds grow and dissolve. 360 s; the original's time-lapse had 48, where a lone cloud blinks. It is the world's clock: WindLab
   runs that at 8, SkyLab at 1.
 - `reference` is the original's full march, for comparing single small pictures. At full size it can hit the GPU's time limit.
 - A jump of the hour or of 20 km makes everything new in one frame (about 13 ms GPU). A clock that leaps in every frame does not: it is spread.
 
 ## Weather
-`SkyWeather` reads the wind's world (`SkyWeatherGrid`: moisture, pressure, storms, mountains) and says which clouds stand where, how they drift, where it rains.
-Overrides in `Sky.asset` or the lab's panel: cover, storm, rain, snow; -1 = the wind decides.
+What makes the weather, with the numbers: `WEATHER.md`. `SkyWeather` reads the world's weather (`SkyWeatherGrid`) and says which clouds stand where, how they drift, where it rains.
+By hand, in `Sky.asset` or the lab's panel: one choice (world, clear, cloudy, rain, storm, snow, fog), then cover, storm, rain, snow, fog one by one; -1 = as chosen.
+Rain, snow and storms keep the cloud they need, whatever the cover says. Fog: see Air.
 - For the game: `SkyWeather.RainAt / SnowAt / TemperatureAt(world)`, `Wetness`, `Struck` (lightning), `TriggerLightning()`, `GroundHeight` (where there are no
   colliders). No clouds, no rain.
-- Drops and flakes round the camera follow `_WindTex`; colliders keep them off (`shelter`). Curtains far away are marched at a quarter of the size.
+- Drops and flakes round the camera follow `_WindTex`; colliders keep them off (`shelter`). Curtains far away are marched at a quarter of the size; seen from the dry they are darker and stand apart as shafts.
 - A strike lights the scene through the ambient probe for its frames; drops add it themselves. `reducedFlashes`: a slow glow, no flash on the land.
 - Under a closed cover the eye opens (`SkySystem.OvercastOpens`) and the sky's light on the land turns grey and weaker (`overcastDims`).
 
@@ -47,12 +54,14 @@ build, and 1 where no sky runs. Unity's own shadows stay as they are. A new lit 
 
 ## Wet in the rain
 `SkyWeather.Wetness` (half a minute of rain, four minutes to dry) goes to every lit shader as `_SkyWet`; `Shaders/Sky/SkyWet.hlsl` says how to use it: pores darken, a film
-mirrors the ambient probe, flat ground gets puddles. No keyword, no sampler, a few instructions when dry. Settings: `wetness`, `wetDarkening`, `wetGloss`, `puddles`.
-- Dry: undersides, below the terrain's own roof (`CaveLight`), above the freezing height. Shaders that do not know about caves take the camera's place (five rays up).
+mirrors the ambient probe, flat ground gets puddles. From 1 to 5 km off the wetness is the weather map's own (`GroundMap`, `_SkyWetMap`), so a valley without rain stays dry; far off the film mirrors
+next to nothing, else wet plains look like a lake. No keyword, no sampler, a few instructions when dry. Settings: `wetness`, `wetDarkening`, `wetGloss`, `puddles`.
+- Dry: undersides, below the terrain's own roof (`CaveLight`), above the freezing height. Shaders that do not know about caves take the camera's place (five rays up), as far as its roof reaches (rays down in rings of 3 to 150 m): a hut does not dry the meadow.
 - Not known: the dry ground under a tree, a roof or a shallow overhang.
 - `MarchingCubes/Sky Lit` is URP/Lit with the clouds' shadow and the rain, for props. Picture without the Editor: `Tools~/SkyHarness/wet_picture.py`.
 
 ## Known limits
+- Under a closed cover the sun still shows as a small pale point where one looks straight at it.
 - Unity's own shaders (URP/Lit) read neither the clouds' shadow nor the rain: under a closed cover they stay sunlit and look white. Use `MarchingCubes/Sky Lit`.
   The labs get it with `Shader.Find`, which in a player build finds only shaders that a material or scene in the build uses.
 - MSAA above 1 is not supported: the composite's picture has one sample, the depth would have more.
@@ -65,6 +74,10 @@ mirrors the ambient probe, flat ground gets puddles. No keyword, no sampler, a f
 - By day the faded land goes to the air's own colour below the horizon; at night to the sky just above it, else a black band stands there.
 - Transparent things (water) get no haze themselves.
 - Halo, sun dogs and corona are added in the cloud march (`SKY_OPTICS_IN_CLOUDS`), the rainbow in the composite.
+- Ground fog (`SkyFog`, `SkyFog.compute`): the weather's fog fills the hollows up to a level over the lowest ground within some 200 m, lower where the hills are low, so they look out
+  of it. The land's shape is the `WindSystem`'s own 4 km grid; without a WindSystem the fog is level. A volume of an eighth of the picture's size and 64 slices is filled per camera
+  and put on last in the composite; hills, clouds and (within the shadow distance) trees shade it. No fog within about 2 km: no passes, no textures.
+  Settings `fogAmount`, `fogHeight`, `fogDrift`. A transparent shader calls `SkyApplyFog` of `Shaders/Sky/SkyFog.hlsl`; none does yet. Pictures and ms without the Editor: `Tools~/SkyHarness/fog_picture.py`.
 
 ## Brightness: one exposure, one tone curve
 - `exposure = eye x noon scale`. The eye is the prototype's `meter()`; the noon scale makes the sun `noonSun` (1.4) at a clear noon.
@@ -85,9 +98,9 @@ mirrors the ambient probe, flat ground gets puddles. No keyword, no sampler, a f
 ## SkyLab
 WindLab's land, grass, trees, creatures and wind (the WindLab and GrassLab components, not copies), plus `SkyLab`.
 Tab panel, C next preset, X clock runs / stands, `,` `.` back / forward in time. All other keys are WindLab's and GrassLab's.
-The presets have the days and hours of the prototype's own pictures. Haze writes to `Sky.asset`, like its inspector.
+The presets have the days and hours of the prototype's own pictures.
 `Config/Sky/SkyLabWind.asset` is WindLab's wind at another place: a low plain with an open horizon.
-A preset sets the weather's overrides for this Play only; the other sliders write to `Sky.asset`.
+The lab runs on a copy of `Sky.asset`: whatever you move lasts for this Play. "save as default" writes it to the asset (with Undo), all but the weather by hand.
 "soak the land" / "dry the land" makes everything wet or dry at once; from there the weather goes on.
 
 ## Cost (RTX 3050 Laptop on mains power, 1920x1080, Editor, GPU ms; the clouds' shadow still made the old way)

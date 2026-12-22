@@ -14,8 +14,6 @@
 
 // ---- where it falls from ----
 float4 _PrSource;                   // x texels, y first row of this frame
-float4 _PrWeatherArea;              // xy world km of the weather grid's corner, z its size
-Texture2D<float4> _PrWeather;       // x how much the weather lets a layer rain 0..1, y temperature at sea level (deg C)
 RWTexture2D<float4> _PrSourceOut;
 RWStructuredBuffer<uint> _PrGround; // 32 x 32 (rain, snow) as float bits, then the most that falls anywhere on the map
 #define GROUND_N 32
@@ -29,17 +27,17 @@ void CSSource(uint3 id : SV_DispatchThreadID)
     uint2 at = id.xy + uint2(0, (uint)_PrSource.y);
     float2 world = _SkyRainArea.xy + (at + 0.5) / _PrSource.x * _SkyRainArea.z;
     float4 w = _PrWeather.SampleLevel(sky_linear_clamp_sampler, (world - _PrWeatherArea.xy) / _PrWeatherArea.z, 0.0);
-    float3 s = 0.0;
+    float4 s = 0.0;
     [branch] if (w.x > 0.001)
     {
         [loop] for (int k = 0; k < CL_LAYERS; k++)
         {
             float f = SkyRainSource(world - _SkyWorld.xy, k) * w.x;
-            s += f * (k == int3(0, 1, 2));
+            s = max(s, f * (CL_RAIN_OF[k] == int4(0, 1, 2, 3)));
         }
     }
-    _PrSourceOut[at] = float4(s, w.y);
-    float most = max(s.x, max(s.y, s.z));
+    _PrSourceOut[at] = s;
+    float most = max(max(s.x, s.y), max(s.z, s.w));
     if (most > 0.001) InterlockedMax(_PrGround[2 * GROUND_N * GROUND_N], asuint(most));
 }
 

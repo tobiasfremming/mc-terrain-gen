@@ -23,7 +23,7 @@ public sealed class SkyPrecip
         kColorIn = Id("_PrColorIn"), kSunIn = Id("_PrSunIn"), kColorOut = Id("_PrColorOut"), kSunOut = Id("_PrSunOut"), kCloudData = Id("_SkyCloudData"),
         kDrops = Id("_PrDrops"), kCover = Id("_PrCover"), kBoxMin = Id("_PrBoxMin"), kBoxSize = Id("_PrBoxSize"), kMove = Id("_PrMove"), kWind = Id("_PrWind"), kWindTex = Id("_WindTex"),
         kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"), kLightGain = Id("_PrLight"), kSunGain = Id("_PrSunLight"), kUpLight = Id("_PrUpLight"), kSideLight = Id("_PrSideLight"),
-        kL = Id("_SkyRainL"), kD = Id("_SkyRainD"), kN = Id("_SkyRainN"), kFall = Id("_SkyRainFall"), kLook = Id("_SkyRainLook"), kArea = Id("_SkyRainArea"), kMap = Id("_SkyRainMap"),
+        kL = Id("_SkyFallL"), kG = Id("_SkyFallG"), kD = Id("_SkyFallD"), kN = Id("_SkyFallN"), kFall = Id("_SkyRainFall"), kLook = Id("_SkyRainLook"), kArea = Id("_SkyRainArea"), kMap = Id("_SkyRainMap"),
         kOutTex = Id("_SkyPrecipTex"), kOutSun = Id("_SkyPrecipSun"), kOutSize = Id("_SkyPrecipSize");
     static int Id(string s) => Shader.PropertyToID(s);
 
@@ -83,7 +83,7 @@ public sealed class SkyPrecip
         if (!Curtains) Shader.SetGlobalVector(kOutSize, Vector4.zero);
 
         Vector2 want = s.precipitation ? At(f.camera, w.Grid) : Vector2.zero;
-        if (s.precipitation && SkyWeather.Clouds.On && Mathf.Max(s.overrideRain, s.overrideSnow) >= 0f) want = new Vector2(Mathf.Max(0f, s.overrideRain), Mathf.Max(0f, s.overrideSnow));
+        if (s.precipitation && SkyWeather.Clouds.On && w.Hand.Falls >= 0f) want = new Vector2(Mathf.Max(0f, w.Hand.rain), Mathf.Max(0f, w.Hand.snow));
         float ease = now ? 1f : 1f - Mathf.Exp(-f.dt / 1.5f);
         Rain = Settle(Rain, want.x, ease); Snow = Settle(Snow, want.y, ease);
         Drops(f, s, w, cmd, now);
@@ -95,11 +95,15 @@ public sealed class SkyPrecip
     readonly RenderTexture[] _maps = new RenderTexture[2];
     readonly RTHandle[] _handles = new RTHandle[2];
     readonly Vector4[] _areas = new Vector4[2];
-    readonly Vector4[] _l = new Vector4[3], _d = new Vector4[3], _n = new Vector4[6];
+    readonly Vector4[] _l = new Vector4[SkyClouds.LayerCount], _g = new Vector4[kRains], _d = new Vector4[kRains], _n = new Vector4[2 * kRains];
+    // Falls together: out of the low clouds, the high, the middle ones, the storm (CL_RAIN_OF of SkyPrecip.hlsl). Each is carried by one of its layers.
+    const int kRains = 4;
+    static readonly int[] s_rainOf = { 0, 0, 0, 2, 2, 3, 1, 1 }, s_by = { 0, 7, 4, SkyClouds.StormLayer }, s_byFixed = { 0, 6, 3, SkyClouds.StormLayer };
     GraphicsBuffer _groundBuffer;
     readonly Action<AsyncGPUReadbackRequest> _onRead;
     int _strip, _back, _generation;
     bool _mapReady, _reading, _answered;
+    readonly float[] _base = new float[kRains];
     float _lowest = 100f;      // km, the lowest cloud that is not ice
     readonly float[] _groundData = new float[2 * Ground * Ground + 1];
     int _askedOf;
@@ -114,24 +118,39 @@ public sealed class SkyPrecip
     {
         double x = f.camera.x * 0.001, y = f.camera.z * 0.001, inv = 1.0 / Mathf.Max(0.2f, s.snowFlurryScale);
         _lowest = 100f;
-        for (int k = 0; k < 3; k++)
+        for (int k = 0; k < kRains; k++) _g[k] = new Vector4(0f, 0f, 100f, 0f);
+        for (int k = 0; k < SkyClouds.LayerCount; k++)
         {
             SkyCloudLayer d = SkyWeather.Clouds.Layer(k);
             bool on = d.coverage > 0f && d.density > 0f, ice = Ice(d.kind);
-            _l[k] = new Vector4(on ? Eligible(d.kind) : 0f, ice ? s.virgaKm : 0f, ice ? 0.35f : 1f, ice ? 0.28f : 0.25f);
+            _l[k] = new Vector4(on ? Eligible(d.kind) : 0f, 0f, ice ? 0.35f : 1f, ice ? 0.28f : 0.25f);
+            if (!on) continue;
+            ref Vector4 g = ref _g[s_rainOf[k]];
+            g.x = 1f; g.z = Mathf.Min(g.z, d.baseKm); if (ice) g.y = s.virgaKm;
+            if (!ice) _lowest = Mathf.Min(_lowest, d.baseKm);
+        }
+        float ease = 1f - Mathf.Exp(-f.dt / 6f);
+        for (int k = 0; k < kRains; k++)
+        {
+            // a lower cloud that comes in brings the top of the curtains down slowly
+            if (_g[k].x <= 0f) { _base[k] = 0f; _g[k].z = 0f; }
+            else _g[k].z = _base[k] = _base[k] > 0f && !f.jumped ? Mathf.Lerp(_base[k], _g[k].z, ease) : _g[k].z;
+            int by = SkyWeather.Clouds.Driven ? s_by[k] : s_byFixed[k];
+            SkyCloudLayer d = SkyWeather.Clouds.Layer(by);
             // it falls behind the cloud: the prototype's 0.34 km a km, for a wind of 12 m/s
             float speed = d.windKmPerS.magnitude;
             Vector2 lean = speed > 1e-6f ? d.windKmPerS / speed * (0.34f * Mathf.Clamp(speed / 0.012f, 0f, 2f)) : Vector2.zero;
             _d[k] = new Vector4(lean.x, lean.y, 1f, 0f);
-            Vector2 moved = SkyWeather.Clouds.Displacement(k);
+            Vector2 moved = SkyWeather.Clouds.Displacement(by);
             double a = x - moved.x, b = y - moved.y;
             _n[2 * k] = new Vector4(Frac(a / 4.8), Frac(b / 4.8), Frac(a * inv / 14.0), Frac(b * inv / 14.0));
             _n[2 * k + 1] = new Vector4(Frac(a * inv / 6.8), Frac(b * inv / 6.8), Frac(a * inv / 2.2), Frac(b * inv / 2.2));
-            if (on && !ice) _lowest = Mathf.Min(_lowest, d.baseKm);
         }
         double fall = _seconds * s.fallSpeed;
-        Shader.SetGlobalVectorArray(kL, _l); Shader.SetGlobalVectorArray(kD, _d); Shader.SetGlobalVectorArray(kN, _n);
+        Shader.SetGlobalVectorArray(kL, _l); Shader.SetGlobalVectorArray(kG, _g); Shader.SetGlobalVectorArray(kD, _d); Shader.SetGlobalVectorArray(kN, _n);
         Shader.SetGlobalVector(kFall, new Vector4(Frac(fall / 17.0), Frac(fall / 8.1), Frac(fall / 6.5), s.evaporation));
+        // the curtains and the ground near the camera read the temperature where they are
+        Shader.SetGlobalTexture(kWeather, w.RainMap); Shader.SetGlobalVector(kWeatherArea, new Vector4(w.Grid.Corner.x, w.Grid.Corner.y, w.Grid.Size, 0f));
         Shader.SetGlobalVector(kLook, new Vector4(s.strength, s.snowPatchiness, s.snowFlurryScale, s.readiness));
     }
 
@@ -166,8 +185,6 @@ public sealed class SkyPrecip
             }
             cmd.SetComputeVectorParam(_cs, kArea, _areas[_back]);
             cmd.SetComputeVectorParam(_cs, kSource, new Vector4(MapSize, _strip * Strip, 0f, 0f));
-            cmd.SetComputeVectorParam(_cs, kWeatherArea, new Vector4(w.Grid.Corner.x, w.Grid.Corner.y, w.Grid.Size, 0f));
-            cmd.SetComputeTextureParam(_cs, _source, kWeather, w.RainMap);
             cmd.SetComputeTextureParam(_cs, _source, kSourceOut, _maps[_back]);
             cmd.DispatchCompute(_cs, _source, MapSize / 8, Strip / 8, 1);
             if (++_strip < strips) continue;

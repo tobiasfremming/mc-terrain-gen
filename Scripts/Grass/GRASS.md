@@ -305,6 +305,17 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
     - **Knobs:** raise `highLodDistance` for a calmer near look, lower it (and `farLodDistance`) for frame time; `lodDither` / `morphRange`
       for pop; widen factors in `FlowerLodLobes` if low-LOD petals look chunky. HUD: the "meadow LOD" line (full / low / far counts and vertex totals).
 
+## Softness (`GrassSoftFeature`, `Shaders/GrassSoft.shader`)
+A light blur that hides how crisp simulated blades are. It is the wind's own motion blur: motion vector minus the camera's part
+(from depth), over a fixed shutter time (movement / frame time x shutter), so 30, 60 and 120 fps look alike, a lag spike does not
+grow it and turning or walking blurs nothing. Plus a sub-pixel softening of blade edges that grows out to 25 m.
+Which pixels: the MotionVectors passes write stencil bits into the *motion* depth buffer, whose stencil nobody else uses (Grass 64: movement +
+edges, Shrub 32: movement only); creatures, trunks, ground and sky get none. A tap counts only if a plant in front sweeps over the
+pixel, or the pixel is a moving plant and the tap lies behind it, so nothing in front of the grass is smeared.
+Before TAA (event BeforeRenderingTransparents, after the sky's haze, before rain and water), which averages the 4 taps' noise.
+No pass runs while it is off, at strength 0, in the Scene view or when no grass was drawn. `Z` on / off, `Shift+Z` sliders (this Play only; "keep"
+writes them to the feature).
+
 ## Where the knobs live
 | What | Where |
 |---|---|
@@ -329,6 +340,7 @@ Entry points: `GrassSystem` (pool, compute, indirect draws), `GrassLab` (test sc
 | flower layer | `Config/GrassFlowerSettings.asset` (patch cell/chance/radius/count, `clusterCoveragePreferred`, `clusterKindMix`, `clusterMixedPatchChance`, `flowerSizeScale` 1.3, flower look header, `types` kinds); `Materials/GrassFlower.mat`; U toggles |
 | meadow weeds | `Config/GrassWeedSettings.asset` (patch cell/chance/radius/count, loose-patch knobs, `clusterCoveragePreferred` 0.2, `baldDensityBoost`, `types` kinds: `flowerHead` Plantain..WhiteClover, `clusterLegacyKinds` 4 / `clusterLegacyChance` 0.75 / `clusterLegacyMixed`, `weedLeafLength`/`weedLeafSag`/`weedRibs`/`weedSpikeRadius`/`weedSecondChance`, `flowerPetals` = leaves, `flowerCupDeg` = leaf rise, `flowerPetalWidth`, `flowerCentreSize` = spike share / fern stipe); `Materials/GrassFlower.mat`; P toggles |
 | wind | `Config/WindSettings.asset` (WIND.md) |
+| softness | `GrassSoftFeature` on `Assets/Settings/PC_Renderer.asset`, for every scene: `strength` 0.5 (scales the rest), `shutter` 1/15 s, `longest` 10 px, `edge` 1.2 px (at 1080p) |
 | textures | `Tools~/GrassTextures/gen_grass_textures.py` (`python -I`, deterministic) |
 
 ## Rules

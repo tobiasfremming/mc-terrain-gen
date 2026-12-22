@@ -7,7 +7,7 @@ using UnityEngine.Rendering.Universal;
 using UnityEngine.SceneManagement;
 
 // The last part of the sky: puts the air, the clouds, the aurora, god rays, optics, lightning and rain over the opaque picture in one pass (SkyComposite.shader,
-// maths in SkyAir.hlsl), and has the clouds' shadow made that every lit shader reads (SkyShadow.cs).
+// maths in SkyAir.hlsl), and has the clouds' shadow made that every lit shader reads (SkyShadow.cs), and the ground fog (SkyFog.cs).
 // Unity's fog is off while this runs. Made by SkySystem.
 [UnityEngine.Scripting.Preserve]     // SkySystem finds it by name
 public sealed class SkyAir : ISkyModule
@@ -16,13 +16,15 @@ public sealed class SkyAir : ISkyModule
         CloudLightId = Shader.PropertyToID("_SkyCloudLight"), RightId = Shader.PropertyToID("_AirRight"), UpId = Shader.PropertyToID("_AirUp"), ForwardId = Shader.PropertyToID("_AirForward"),
         SizeId = Shader.PropertyToID("_AirSize"), DepthParamsId = Shader.PropertyToID("_AirDepthParams"), EyeId = Shader.PropertyToID("_AirEye"), RaysId = Shader.PropertyToID("_AirRays"), RaysBId = Shader.PropertyToID("_AirRaysB"),
         PartsId = Shader.PropertyToID("_AirParts"), DepthId = Shader.PropertyToID("_AirDepth"), SceneId = Shader.PropertyToID("_AirScene"),
-        RaysTexId = Shader.PropertyToID("_AirRaysTex"), MoonTexId = Shader.PropertyToID("_AirMoonTex"), RaysOutId = Shader.PropertyToID("_AirRaysOut"), MoonOutId = Shader.PropertyToID("_AirMoonOut");
+        RaysTexId = Shader.PropertyToID("_AirRaysTex"), MoonTexId = Shader.PropertyToID("_AirMoonTex"), RaysOutId = Shader.PropertyToID("_AirRaysOut"), MoonOutId = Shader.PropertyToID("_AirMoonOut"),
+        FogOnId = Shader.PropertyToID("_SkyFogOn"), FogId = Shader.PropertyToID("_SkyFogVolume");
     static readonly int NightEyeId = Shader.PropertyToID("_SkyNightEye"), CoverId = Shader.PropertyToID("_SkyCover"), CoverDriftId = Shader.PropertyToID("_SkyCoverDrift");
     static readonly MaterialPropertyBlock s_block = new MaterialPropertyBlock();
 
     readonly ComputeShader _air;
     readonly Material _composite;
     readonly SkyShadow _shadow;
+    readonly SkyFog _fog;
     readonly int _kRays, _kFilter;
     MCChunkManager _chunks; float _nextLook;
     bool _on, _clouds, _aurora, _hooked, _tookFog;
@@ -31,11 +33,11 @@ public sealed class SkyAir : ISkyModule
     Vector4 _haze, _rays, _raysB;
 
     [UnityEngine.Scripting.Preserve]
-    public SkyAir(ComputeShader air, Shader composite, ComputeShader shadow)
+    public SkyAir(ComputeShader air, Shader composite, ComputeShader shadow, ComputeShader fog = null)
     {
         _air = air;
         _kRays = air.FindKernel("CSRays"); _kFilter = air.FindKernel("CSFilter");
-        _composite = CoreUtils.CreateEngineMaterial(composite); _shadow = new SkyShadow(shadow);
+        _composite = CoreUtils.CreateEngineMaterial(composite); _shadow = new SkyShadow(shadow); _fog = new SkyFog(fog);
     }
 
     // ---- once a frame -------------------------------------------------------------------------------------------------
@@ -71,6 +73,7 @@ public sealed class SkyAir : ISkyModule
         Light light = sky == null ? null : sky.sunLight != null ? sky.sunLight : RenderSettings.sun;
         Vector3 cloudLight = Shader.GetGlobalVector(CloudLightId);
         _shadow.Tick(f, cmd, _clouds ? sky.Get<SkyClouds>() : null, cloudLight, light != null ? -light.transform.forward : cloudLight, s.cloudShadows);
+        _fog.Tick(f, cmd, sky, s, new Vector2(_haze.z, _haze.w), Night(f.toSun.y));
         Shader.SetGlobalVector(GainId, s.optics ? new Vector4(s.halo, s.sunDogs, s.corona, s.rainbow) : Vector4.zero);
         Grade(f, s, sky);
         Shader.SetGlobalVector(DropId, new Vector4(s.dropRadius, s.dropSpread, s.alexanderBand, s.moon));
@@ -150,7 +153,7 @@ public sealed class SkyAir : ISkyModule
     void Off()
     {
         _on = _clouds = false;
-        _shadow.Off();
+        _shadow.Off(); _fog.Off();
         GiveFogBack();
         foreach (int id in s_globals) Shader.SetGlobalVector(id, Vector4.zero);
         if (!_hooked) return;
@@ -162,7 +165,7 @@ public sealed class SkyAir : ISkyModule
     public void Dispose()
     {
         Off();
-        CoreUtils.Destroy(_composite); _shadow.Dispose();
+        CoreUtils.Destroy(_composite); _shadow.Dispose(); _fog.Dispose();
     }
 
     // ---- a camera -----------------------------------------------------------------------------------------------------
@@ -203,7 +206,7 @@ public sealed class SkyAir : ISkyModule
     }
 
     sealed class RaysData { public ComputeShader cs; public int rays, filter; public View view; public Vector4 set, setB, parts; public TextureHandle depth, a, b, moonA, moonB; }
-    sealed class CompositeData { public Material mat; public View view; public Vector4 haze, set, setB, parts; public TextureHandle scene, depth, rays, moon; }
+    sealed class CompositeData { public Material mat; public View view; public Vector4 haze, set, setB, parts, fogOn; public TextureHandle scene, depth, rays, moon, fog; }
 
     public void Record(RenderGraph graph, ContextContainer frameData, in SkyFrame f)
     {
@@ -248,13 +251,16 @@ public sealed class SkyAir : ISkyModule
             });
         }
 
+        TextureHandle fog = _fog.Record(graph, frameData, view.right, view.up, view.forward, out Vector4 fogOn);
+
         TextureHandle from = res.activeColorTexture, to = UniversalRenderer.CreateRenderGraphTexture(graph, desc, "_SkyComposite", false, FilterMode.Bilinear);
         using (var b = graph.AddRasterRenderPass<CompositeData>("Sky composite", out var d))
         {
             d.mat = _composite; d.view = view; d.haze = _haze; d.set = _rays; d.setB = _raysB; d.parts = parts;
-            d.scene = from; d.depth = res.cameraDepthTexture; d.rays = rays; d.moon = moon;
+            d.scene = from; d.depth = res.cameraDepthTexture; d.rays = rays; d.moon = moon; d.fog = fog; d.fogOn = fogOn;
             b.UseTexture(from); b.UseTexture(d.depth);
             if (rays.IsValid()) { b.UseTexture(rays); b.UseTexture(moon); }
+            if (fog.IsValid()) b.UseTexture(fog);
             b.UseAllGlobalTextures(true);
             b.SetRenderAttachment(to, 0, AccessFlags.WriteAll);
             b.SetRenderFunc(static (CompositeData c, RasterGraphContext ctx) =>
@@ -262,9 +268,10 @@ public sealed class SkyAir : ISkyModule
                 var m = s_block;
                 m.Clear();
                 c.view.Set(m);
-                m.SetVector(HazeId, c.haze); m.SetVector(RaysId, c.set); m.SetVector(RaysBId, c.setB); m.SetVector(PartsId, c.parts);
+                m.SetVector(HazeId, c.haze); m.SetVector(RaysId, c.set); m.SetVector(RaysBId, c.setB); m.SetVector(PartsId, c.parts); m.SetVector(FogOnId, c.fogOn);
                 m.SetTexture(SceneId, (RTHandle)c.scene); m.SetTexture(DepthId, (RTHandle)c.depth);
                 if (c.rays.IsValid()) { m.SetTexture(RaysTexId, (RTHandle)c.rays); m.SetTexture(MoonTexId, (RTHandle)c.moon); }
+                if (c.fog.IsValid()) m.SetTexture(FogId, (RTHandle)c.fog);
                 ctx.cmd.DrawProcedural(Matrix4x4.identity, c.mat, 0, MeshTopology.Triangles, 3, 1, m);
             });
         }

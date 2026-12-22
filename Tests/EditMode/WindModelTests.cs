@@ -175,18 +175,6 @@ namespace TerrainGen.Tests
             Assert.IsNull(WindMapData.FromBytes(null));
         }
 
-        [Test]
-        public void Moisture_SurvivesTimeJumps()
-        {
-            var m = new WindModel(Map(), P());
-            var s = m.NewState(); var q = new WindMoisture(m);
-            foreach (double t in new[] { 0.0, 0.5, 1.0, 1.0, 500000.0, 3.0, 63.0 })
-            {
-                m.world.Evaluate(t, s); q.Advance(s);
-                foreach (float v in s.moisture) Assert.IsTrue(v >= 0f && v <= 1f, "t " + t);
-            }
-        }
-
         // ---- the solve
 
         static float[] Layer(int n, Func<int, int, float> h)

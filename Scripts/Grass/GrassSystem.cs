@@ -213,6 +213,7 @@ public sealed class GrassSystem : System.IDisposable
     public long PoolBytes => (long)_maxSlots * _capacity * BladeStride;
     // Blades that passed thinning and the frustum but were behind last frame's Hi-Z (async readback, a few frames late).
     public int OccludedCount { get; private set; }
+    public static int LastDrawnFrame { get; private set; } = -10;   // Time.frameCount when any grass was last drawn (GrassSoftFeature sleeps without)
     // True when the last Render tested against a Hi-Z pyramid (settings and occlusionEnabled on, and the camera has one).
     public bool HiZActive { get; private set; }
     // Per-instance switch on top of GrassSettings.occlusionCulling (GrassLab's H key; never writes the asset).
@@ -1213,6 +1214,7 @@ public sealed class GrassSystem : System.IDisposable
 
         if (n == 0) { for (int l = 0; l < LodCount; l++) VisibleCounts[l] = 0; OccludedCount = 0; ShadowCasterCount = 0; SlotsOccluded = 0; CulledThreadsGpu = 0; return; }
 
+        LastDrawnFrame = Time.frameCount;
         var rp = new RenderParams(_material)
         {
             camera = drawCamera,   // null: every camera

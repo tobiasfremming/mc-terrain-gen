@@ -20,7 +20,7 @@ public class SkyCloudTests
 
     static void Pack(int k, SkyCloudLayer l, SkyClouds.Double2 camera, SkyClouds.Double2 moved, out Vector4[] L, out Vector4[] N, out Vector4[] uv)
     {
-        L = new Vector4[12]; N = new Vector4[18]; uv = new Vector4[3];
+        const int n = SkyClouds.LayerCount; L = new Vector4[4 * n]; N = new Vector4[6 * n]; uv = new Vector4[n];
         SkyClouds.Pack(k, l, 70f, 0.65f, 48.0, camera, moved, L, N, uv);
     }
 
@@ -51,6 +51,16 @@ public class SkyCloudTests
         Assert.AreEqual(1f / 460f, uv[2].x, 1e-7f);
         Assert.AreEqual(Vector4.zero, L[0]); Assert.AreEqual(Vector4.zero, N[11]);
         Assert.AreEqual(1f / 48f, N[17].x, 1e-6f, "the life read is the sixth");
+    }
+
+    // Without a weather the settings' three layers look as they always did: seeds and headings by their old places.
+    [Test]
+    public void EveryLayerHasAHomeInTheSettings()
+    {
+        Assert.AreEqual(0, SkyClouds.Home(0)); Assert.AreEqual(1, SkyClouds.Home(6)); Assert.AreEqual(2, SkyClouds.Home(3)); Assert.AreEqual(2, SkyClouds.Home(SkyClouds.StormLayer));
+        var l = new SkyCloudLayer { kind = 4, baseKm = 3.8f, thicknessKm = 1f, coverage = 0.4f, density = 1f, scale = 1f };
+        Pack(3, l, default, default, out var L, out _, out _);
+        Assert.AreEqual(9.5f, L[14].z, 1e-6f);
     }
 
     [Test]

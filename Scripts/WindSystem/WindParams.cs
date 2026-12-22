@@ -55,7 +55,7 @@ public class WindParams
     [Tooltip("Pressure depth of a full-grown system (World Domain pressure units, 0..1).")]
     public float stormDepth = 0.2f;
     [Tooltip("Minutes a system takes to travel its own radius.")]
-    [Min(0.1f)] public float stormCrossMinutes = 20f;
+    [Min(0.1f)] public float stormCrossMinutes = 12f;
     [Tooltip("Life of a system, in radii travelled.")]
     public float stormLifeRadii = 6f;
     [Tooltip("Typical storm wind at mid latitudes, m/s: only used for the long-term wind trees react to.")]

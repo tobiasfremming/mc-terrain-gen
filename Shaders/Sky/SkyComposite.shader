@@ -1,4 +1,4 @@
-// The one composite pass of the sky (Scripts/Sky/SkyAir.cs): air on the opaque things, clouds, optics, god rays: AirCompose in SkyAir.hlsl. Before and after it: SkyGrade.hlsl.
+// The one composite pass of the sky (Scripts/Sky/SkyAir.cs): air on the opaque things, clouds, optics, god rays: AirCompose in SkyAir.hlsl. Before and after it: SkyGrade.hlsl. Last the ground fog: SkyFog.hlsl.
 Shader "Hidden/Marching Cubes/Sky Composite"
 {
     SubShader
@@ -17,6 +17,7 @@ Shader "Hidden/Marching Cubes/Sky Composite"
             #define SKY_COMPOSE
             #include "SkyAir.hlsl"
             #include "SkyGrade.hlsl"
+            #include "SkyFog.hlsl"
 
             Texture2D<float4> _AirScene;
 
@@ -34,7 +35,19 @@ Shader "Hidden/Marching Cubes/Sky Composite"
                 [branch] if (_SkyCover.x > 0.0)
                 {
                     float3 ray = AirRay(uv);
-                    x = SkyCoverBase(x, normalize(ray), depth == _AirDepthParams.w ? 0.0 : 1.0 - smoothstep(0.1, 1.0, 1000.0 * AirKm(depth, ray) / max(1.0, _SkyHaze.w)));
+                    // only where there is cloud: past the edge of the cover the sky keeps its colour
+                    float gap = _AirParts.x > 0.5 ? smoothstep(0.35, 0.95, _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).x) : 0.0;
+                    x = SkyCoverBase(x, normalize(ray), depth == _AirDepthParams.w ? gap : 1.0 - smoothstep(0.1, 1.0, 1000.0 * AirKm(depth, ray) / max(1.0, _SkyHaze.w)));
+                }
+                // ground fog lies before all of it; from above the clouds they hide it
+                [branch] if (_SkyFogOn.x > 0.5)
+                {
+                    float4 fog = SkyFogAt(uv, depth == _AirDepthParams.w ? 1e9 : 1.0 / max(1e-7, _AirDepthParams.x * depth + _AirDepthParams.y));
+                    float low = 1e9, seen = 1.0;
+                    [unroll] for (int k = 0; k < CL_LAYERS; k++) { float4 a = _SkyCloudL[k * 4]; low = min(low, a.z * a.w > 0.0 ? a.x : 1e9); }
+                    [branch] if (_AirParts.x > 0.5 && _AirEye.x > low) seen = lerp(1.0, _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).x, saturate(4.0 * (_AirEye.x - low)));
+                    [branch] if (_SkyFlashB.x > 0.0001) fog.rgb += (1.0 - fog.a) * 0.65 * SkyLightningGround(float3(_AirEye.y, _AirEye.x, _AirEye.z)) * _SkyExposure.x;
+                    x = lerp(x, x * fog.a + fog.rgb, seen);
                 }
                 // the camera's picture has 6 bits a colour (blue 5): the prototype's dither, one step of it
                 float n = frac(52.9829189 * frac(dot(p.xy, float2(0.06711056, 0.00583715)))) - 0.5;

@@ -75,6 +75,43 @@ public class SkyWeatherTests
     }
 
     [Test]
+    public void ByHand_OneChoiceSetsAllAndNothingFights()
+    {
+        // a storm shows whatever cover was set beside it, and rain keeps its cloud
+        var s = new SkyWeatherSettings { overrideCoverage = 0f, overrideStorm = 1f };
+        var g = Grid(s, Place(60f, 172f)); InRange(g);
+        Assert.AreEqual(1f, g.Stormiest); Assert.Greater(g.Cloud[0].x, 0.02f, "a storm under a cover of 0");
+        s = new SkyWeatherSettings { overrideCoverage = 0.1f, overrideRain = 1f };
+        Assert.Greater(Grid(s, Place(60f, 172f)).Cloud[0].x, 1.2f, "rain under a cover of 0.1");
+        SkyWeatherGrid.Point At(SkyWeatherSettings.Choice c) { var h = Grid(new SkyWeatherSettings { choice = c }, Place(60f, 172f)); InRange(h); return h.At(Vector2.zero); }
+        var p = At(SkyWeatherSettings.Choice.Clear); Assert.Less(p.saturation, 0.1f); Assert.AreEqual(0f, p.rain); Assert.AreEqual(0f, p.storm);
+        p = At(SkyWeatherSettings.Choice.Storm); Assert.AreEqual(1f, p.storm); Assert.Greater(p.rain, 0.8f); Assert.Greater(p.saturation, 0.7f);
+        p = At(SkyWeatherSettings.Choice.Snow); Assert.AreEqual(1f, SkyWeatherGrid.SnowShare(p.temperature, 0f), "snow in June"); Assert.AreEqual(0f, p.storm);
+        p = At(SkyWeatherSettings.Choice.Rain); Assert.AreEqual(0f, SkyWeatherGrid.SnowShare(p.temperature, 0f)); Assert.AreEqual(0f, p.storm);
+        Assert.AreEqual(1f, At(SkyWeatherSettings.Choice.Fog).fog);
+        Assert.IsFalse(SkyHandWeather.Of(new SkyWeatherSettings()).Any, "the world decides");
+    }
+
+    [Test]
+    public void TheWorldsWeather_IsTheSkys()
+    {
+        const int w = 160, h = 90; float[] Of(float v) { var a = new float[w * h]; Array.Fill(a, v); return a; }
+        var map = new WindMapData { width = w, height = h, seaLevel = 0.67f, worldScale = 1.75f, maxCoastDistance = 0.35f, settingsHash = 7,
+            elevation = Of(0.69f), coast = Of(1f), pressure = Of(0.5f), temperature = Of(0.5f), precipitation = Of(0.4f), vapour = Of(0.5f) };
+        var m = new WindModel(map, new WindParams()); var st = m.NewState(); st.time = 0.5 * m.p.DaySeconds; var o = st.weather = new WeatherMap(st.w, st.h);
+        SkyWeatherGrid At(float cover, float rain, float thunder)
+        {
+            Array.Fill(o.cover, cover); Array.Fill(o.rain, rain); Array.Fill(o.thunder, thunder); Array.Fill(o.temperature, 14f); Array.Fill(o.humidity, 0.8f); Array.Fill(o.fog, 0.5f); Array.Fill(o.snow, 7f);
+            var g = Grid(new SkyWeatherSettings(), new SkyWeatherGrid.Input { model = m, state = st, originX = 0.5 * m.frame.WidthM, originZ = 0.75 * m.frame.HeightM, latitude = 45f, day = 79.6f, hour = 12f }); InRange(g); return g;
+        }
+        var clear = At(0.03f, 0f, 0f); Assert.AreEqual(0f, clear.Wettest); Assert.AreEqual(0f, clear.Stormiest); Assert.Less(clear.Cloud[0].x, 0.1f);
+        Assert.AreEqual(0.5f, clear.GroundAt(Vector2.zero).x, 1e-3f); Assert.AreEqual(7f, clear.GroundAt(Vector2.zero).z, 1e-3f);
+        Assert.AreEqual(14f, clear.At(Vector2.zero).temperature, 1f);
+        Assert.AreEqual(0.3f, At(0.85f, 0.3f, 0f).At(Vector2.zero).rain, 1e-3f, "its own rain, not a guess from the cover");
+        Assert.AreEqual(0.9f, At(0.7f, 0.6f, 0.9f).Stormiest, 1e-3f);
+    }
+
+    [Test]
     public void AnUnfinishedSweep_ShowsNothingNew()
     {
         var s = new SkyWeatherSettings { cloudiness = 0f };
@@ -84,6 +121,73 @@ public class SkyWeatherTests
         while (!g.Step(Place(60f, 172f), s, Vector2.zero, 2, false)) { Assert.AreEqual(0f, g.Cloud[0].x); steps++; }
         Assert.AreEqual(SkyWeatherGrid.N / 2, steps);
         Assert.Greater(g.Cloud[0].x, 1.9f);
+    }
+
+    [Test]
+    public void AHandOnTheWeather_ComesInSlowly()
+    {
+        var s = new SkyWeatherSettings { cloudiness = 0f };
+        var g = Grid(s, Place(60f, 172f));
+        s.choice = SkyWeatherSettings.Choice.Rain; g.Share = 0.1f;
+        void Sweep(Vector2 at) { while (!g.Step(Place(60f, 172f), s, at, 8, false)) { } }
+        Sweep(Vector2.zero); Assert.AreEqual(0.1f, g.Rain[660].x, 1e-4f); Assert.AreEqual(0.2f, g.Cloud[660].x, 1e-4f);
+        Sweep(new Vector2(20f, 0f)); Assert.AreEqual(0.2f, g.Rain[660].x, 1e-4f, "carried on while the map moves with the camera");
+        for (int i = 0; i < 20; i++) Sweep(new Vector2(20f, 0f));
+        Assert.AreEqual(0.7f, g.Rain[660].x, 1e-4f); Assert.AreEqual(1f, g.Shows(0), 1e-4f);
+    }
+
+    // Every place has clouds of the kinds the weather's rules want there, and going from one weather to another nothing jumps.
+    [Test]
+    public void CloudKindsByPlace_AreTheRulesAndHaveNoBorders()
+    {
+        float P(int k, float r, float c, float t, float own = 0f) => SkyWeatherGrid.Place(k, r, c, t, 0.62f, own);
+        foreach (var (r, c, t) in new[] { (0f, 0.06f, 0f), (0f, 0.35f, 0f), (0f, 0.75f, 0f), (0.7f, 0.95f, 0f), (0.9f, 0.72f, 1f) })
+        {
+            int low = WeatherRules.Cloud(0, r, c, t, 10f, 10f), high = WeatherRules.Cloud(1, r, c, t, 10f, 10f), middle = WeatherRules.Cloud(2, r, c, t, 10f, 10f);
+            Assert.AreEqual(low == 10 ? 1f : 0f, P(0, r, c, t), 1e-4f); Assert.AreEqual(low == 2 ? 1f : 0f, P(1, r, c, t), 1e-4f); Assert.AreEqual(low == 1 ? 1f : 0f, P(2, r, c, t), 1e-4f);
+            Assert.AreEqual(middle == 4 ? 1f : 0f, P(3, r, c, t), 1e-4f); Assert.AreEqual(middle == 7 ? 1f : 0f, P(4, r, c, t), 1e-4f);
+            Assert.AreEqual(high == 5 ? 1f : 0f, P(6, r, c, t), 1e-4f); Assert.AreEqual(high == 9 ? 1f : 0f, P(7, r, c, t), 1e-4f);
+        }
+        for (float x = 0f; x < 1f; x += 0.005f)
+            for (int k = 0; k < 8; k++)
+            {
+                Assert.Less(Mathf.Abs(P(k, x + 0.005f, 0.9f, 0f) - P(k, x, 0.9f, 0f)), 0.12f); Assert.Less(Mathf.Abs(P(k, 0f, x + 0.005f, 0f) - P(k, 0f, x, 0f)), 0.2f);
+                Assert.GreaterOrEqual(Mathf.Max(P(0, x, 0.9f, 0f), Mathf.Max(P(1, x, 0.9f, 0f), P(2, x, 0.9f, 0f))), 0.75f, "no gap between two kinds");
+            }
+        Assert.AreEqual(0f, P(0, 0.85f, 0.9f, 1f, 1f), 1e-4f, "a tower of its own brings its own rain cloud");
+    }
+
+    static Vector4[] Storms(params Vector3[] at)     // km, how strong
+    {
+        const int N = SkyWeatherGrid.N; var a = new Vector4[N * N];
+        for (int c = 0; c < a.Length; c++)
+            foreach (var s in at) a[c].z = Mathf.Max(a[c].z, s.z * Mathf.Clamp01(1.6f - (new Vector2((c % N + 0.5f) * 3.125f - 100f, (c / N + 0.5f) * 3.125f - 100f) - new Vector2(s.x, s.y)).magnitude / 7f));
+        return a;
+    }
+    [Test]
+    public void Towers_StandWhereTheStormsAre_GrowAndFollow()
+    {
+        var corner = new Vector2(-100f, -100f); var t = new SkyTowers();
+        void Read(bool now, params Vector3[] s) { float most = 0f; foreach (var q in s) most = Mathf.Max(most, q.z); t.Read(Storms(s), corner, 200f, most, now); }
+        Read(true, new Vector3(40f, 10f, 1f), new Vector3(-30f, -50f, 0.7f), new Vector3(0f, 80f, 0.1f));
+        Assert.AreEqual(2, t.Count); Assert.AreEqual(1f, t[0].grown); Assert.Less((t[0].at - new Vector2(40f, 10f)).magnitude, 1.5f); Assert.Less((t[1].at - new Vector2(-30f, -50f)).magnitude, 1.5f);
+
+        // the first moves on, the second dies, a third comes
+        Vector2 last = t[0].at; float x = 40f, grown = 1f;
+        for (int i = 0; i < 60 * 240; i++)
+        {
+            if (i % 64 == 0) Read(false, new Vector3(x, 10f, 1f), new Vector3(-10f, 70f, 0.8f));
+            x += 0.015f / 60f; t.Tick(new Vector2(0.01f, 0f), 1f / 60f, 1f / 60f);
+            Assert.Less((t[0].at - last).magnitude, 0.02f, "no jumps"); last = t[0].at;
+            float g = 0f; for (int k = 0; k < t.Count; k++) if (t[k].at.y < -30f) g = t[k].grown;
+            Assert.LessOrEqual(Mathf.Abs(g - (i == 0 ? 1f : grown)), 0.001f); grown = g;
+        }
+        Assert.AreEqual(2, t.Count); Assert.Less((t[0].at - new Vector2(x, 10f)).magnitude, 1.5f); Assert.AreEqual(1f, t[1].grown, 1e-3f); Assert.Greater(t[1].at.y, 60f);
+        Assert.AreEqual(0.0075f, t.Velocity.x, 0.002f, "the mean of one that moves and one that stands");
+        // a whole land of thunder: many, apart from each other
+        var all = new Vector4[SkyWeatherGrid.N * SkyWeatherGrid.N]; Array.Fill(all, new Vector4(0f, 0f, 1f, 0f));
+        t.Read(all, corner, 200f, 1f, true); Assert.AreEqual(SkyTowers.Most, t.Count);
+        for (int i = 0; i < t.Count; i++) for (int k = 0; k < i; k++) Assert.Greater((t[i].at - t[k].at).magnitude, 18f);
     }
 
     [Test]

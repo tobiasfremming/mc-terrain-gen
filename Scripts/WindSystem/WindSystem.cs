@@ -249,6 +249,21 @@ public class WindSystem : MonoBehaviour
         return true;
     }
 
+    // The weather at a scene position: the world's own, whatever a sky was set to by hand (SkyWeather knows that). Main thread, never blocks.
+    public bool WeatherAt(Vector3 scene, out WeatherPoint p)
+    {
+        p = default;
+        if (_next == null || _next.state.weather == null) return false;
+        var q = _next.req; double mx = q.originX + scene.x, mz = q.originZ + scene.z; var uv = q.model.frame.UV(mx, mz);
+        p = WeatherRules.Point(_next.state.weather, uv, q.model.MapElevation(mx, mz), q.model.frame.Latitude(mz), _next.state.Wind(uv).magnitude);
+        return true;
+    }
+
+    // The hours ahead at a scene position, one entry every two hours of the day, nearest first (WeatherPoint.time). It is what will happen, seen
+    // coarsely (9 km). How many of 'into' are known: at the start and after a jump of the clock it fills up over some minutes, a day at most.
+    public int Forecast(Vector3 scene, WeatherPoint[] into) =>
+        _next == null || _next.forecast == null ? 0 : _next.forecast.Read(_next.req.originX + scene.x, _next.req.originZ + scene.z, Clock, into);
+
     // Height of the combined terrain (World Domain + game terrain) above sea level, m.
     public float Ground(float x, float z) => Model != null ? Model.Ground(OriginX + x, OriginZ + z, 0f) : 0f;
 

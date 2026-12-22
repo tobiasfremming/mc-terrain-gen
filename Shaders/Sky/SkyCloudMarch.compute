@@ -15,7 +15,7 @@ float4 _ClSize;                         // xy size of the picture the rays belon
 float4 _ClTrace;                        // xy pixels per traced pixel, zw which of them this frame
 float4 _ClTile;                         // xy first group's pixel (tiled dispatches), z sample jitter of the frame, w steps
 float4 _ClDepthParams;                  // 1 / (x * depth + y) = eye depth in m, z 1 = there is a depth texture, w the depth of the sky
-float4 _ClEye;                          // x altitude of this camera (km), y radians of one full pixel
+float4 _ClEye;                          // x altitude of this camera (km), y radians of one full pixel, z 1 = _ClFar may be read (this is where it was made)
 float4 _ClLook;                         // light gain, silver rims, glow toward the sun, light from the sky (prototype: 0.82, 0.8, 0.72, 0.85)
 
 Texture2D<float> _ClDepth;
@@ -63,29 +63,33 @@ void CSLimit(uint3 id : SV_DispatchThreadID)
     _ClLimitOut[id.xy] = min(CL_FAR, eye * 0.001 * length(_ClForward.xyz) / max(1e-4, dot(q, _ClForward.xyz)) );
 }
 
-struct ClMix { float rho; float3 profile, weights; };       // profile: extinction-weighted inside, height, ice; weights: extinction per layer
+struct ClMix { float rho; float3 profile; int main; float most; };      // profile: extinction-weighted inside, height, ice; the deck with the most extinction, and how much
 ClMix ClMixAt(float3 d, float t, float spacing, uint mask)
 {
     ClMix m = (ClMix)0;
+    m.main = -1;
     float3 p = float3(0.0, _ClEye.x, 0.0) + d * t;
     float h = SkyAltitude(p), nearDetail = 1.0 - smoothstep(8.0, 33.0, t);
-    [loop] for (int k = 0; k < CL_LAYERS; k++)
+    [loop] for (; mask != 0; mask &= mask - 1)
     {
+        int k = firstbitlow(mask);
         ClLayer l = ClGet(k);
-        [branch] if ((mask & (1u << k)) != 0 && h > l.base && h < l.base + l.thick && t < l.range)
+        [branch] if (h > l.base && h < l.base + l.thick && t < l.range)
         {
             float2 f = ClField(p.xz + _SkyCloudOrigin.xy, h, nearDetail * (1.0 - smoothstep(0.14, 0.80, spacing / l.feature)), l);
             float rho = f.x * ClFade(l, t);
             m.rho += rho;
             m.profile += rho * float3(f.y, saturate((h - l.base) / l.thick), l.ice);
-            m.weights += rho * (k == int3(0, 1, 2));
+            if (rho > m.most) { m.most = rho; m.main = k; }
         }
     }
     return m;
 }
 ClMix ClLerp(ClMix a, ClMix b, float x)
 {
-    a.rho = lerp(a.rho, b.rho, x); a.profile = lerp(a.profile, b.profile, x); a.weights = lerp(a.weights, b.weights, x);
+    a.rho = lerp(a.rho, b.rho, x); a.profile = lerp(a.profile, b.profile, x);
+    float p = a.most * (1.0 - x), q = b.most * x;
+    if (a.main == b.main) a.most = p + q; else { a.most = max(p, q); if (q > p) a.main = b.main; }
     return a;
 }
 
@@ -187,45 +191,72 @@ float3 ClAirT(float3 d, float t, float h, bool down, float3 cameraT)
     return down ? saturate(b / max(1e-7, a)) : saturate(a / max(1e-7, b));
 }
 
+Texture2D<float2> _ClFar;       // CSReachFar
+// The next stretch of the ray after `at` on which the same decks stand. merge: a short one goes with the next, for with many decks the least steps of
+// each stretch would be all there are.
+struct ClPart { uint mask; float start, end, scale, request; };
+ClPart ClNextOne(float2 bounds[CL_LAYERS], float at)
+{
+    ClPart q;
+    q.mask = 0; q.start = 1e9; q.end = 1e9; q.scale = 3.0; q.request = 0.0;
+    int k;
+    [unroll] for (k = 0; k < CL_LAYERS; k++) if (bounds[k].y > at + 1e-5) q.start = min(q.start, max(at, bounds[k].x));
+    [unroll] for (k = 0; k < CL_LAYERS; k++)
+    {
+        float2 b = bounds[k];
+        if (b.y > q.start + 1e-5)
+        {
+            if (b.x <= q.start + 1e-5) { q.mask |= 1u << k; q.end = min(q.end, b.y); q.scale = min(q.scale, _SkyCloudL[k * 4 + 1].y); }
+            else q.end = min(q.end, b.x);
+        }
+    }
+    q.request = (q.end - q.start) / (max(0.035, 0.040 + 0.0045 * q.start) * clamp(q.scale, 0.35, 1.6));
+    return q;
+}
+ClPart ClNext(float2 bounds[CL_LAYERS], float at, bool merge)
+{
+    ClPart q = ClNextOne(bounds, at);
+    [loop] for (int i = 0; i < 2 * CL_LAYERS && merge && q.mask != 0; i++)
+    {
+        ClPart o = ClNextOne(bounds, q.end);
+        if (o.mask == 0 || o.start > q.end + 1e-4 || min(o.request, q.request) >= 8.0) break;
+        q.mask |= o.mask; q.end = o.end; q.scale = min(q.scale, o.scale); q.request += o.request;
+    }
+    return q;
+}
 struct ClResult { float3 radiance; float T, dist; };
 ClResult ClMarch(float3 d, float jitter, float limit)
 {
     ClResult c;
     c.radiance = 0.0; c.T = 1.0; c.dist = 0.0;
     float alt = _ClEye.x;
-    float2 bounds[3];
-    float events[6];
-    int k, a, i;
+    // the decks on this ray's way, each from where it begins to where it ends
+    float2 bounds[CL_LAYERS];
+    int n = 0, k, a, i;
+    float across = max(length(d.xz), 1e-4);
+    uint azimuth = (uint)(frac(atan2(d.x, d.z) / (2.0 * SKY_PI)) * CL_AZIMUTHS);
     [unroll] for (k = 0; k < CL_LAYERS; k++)
     {
-        ClLayer l = ClGet(k);
-        float2 ab = ClActive(l) && _SkyCloudLight.w > 0.5 ? ClInterval(alt, d.y, l.base, l.base + l.thick, min(limit, l.range)) : 0.0;
-        bounds[k] = ab;
-        events[2 * k] = ab.x; events[2 * k + 1] = ab.y;
-    }
-    [unroll] for (i = 0; i < 5; i++) [unroll] for (int j = i + 1; j < 6; j++)
-    {
-        float lo = min(events[i], events[j]), hi = max(events[i], events[j]);
-        events[i] = lo; events[j] = hi;
-    }
-    uint masks[5];
-    float requests[5], scales[5];
-    float demand = 0.0, occupied = 0.0;
-    const float MIN_STEPS = 8.0;
-    [unroll] for (a = 0; a < 5; a++)
-    {
-        float start = events[a], end = events[a + 1], mid = 0.5 * (start + end), scale = 3.0;
-        uint mask = 0;
-        [unroll] for (k = 0; k < CL_LAYERS; k++)
-            if (end - start > 1e-5 && mid > bounds[k].x && mid < bounds[k].y) { mask |= 1u << k; scale = min(scale, _SkyCloudL[k * 4 + 1].y); }
-        masks[a] = mask; scales[a] = scale; requests[a] = 0.0;
-        if (mask != 0)
+        float2 ab = 0.0;
+        [branch] if (_SkyCloudL[k * 4].z * _SkyCloudL[k * 4].w > 0.0 && _SkyCloudLight.w > 0.5)
         {
-            requests[a] = max(MIN_STEPS, (end - start) / (max(0.035, 0.040 + 0.0045 * start) * clamp(scale, 0.35, 1.6)));
-            demand += requests[a]; occupied += 1.0;
+            ab = ClInterval(alt, d.y, _SkyCloudL[k * 4].x, _SkyCloudL[k * 4].x + _SkyCloudL[k * 4].y, min(limit, _SkyCloudL[k * 4 + 1].w));
+            [branch] if (_ClEye.z > 0.5) { float2 far = _ClFar[uint2(azimuth, k)]; ab = float2(max(ab.x, far.x / across), min(ab.y, far.y / across)); }
         }
+        ab = ab.y - ab.x > 1e-5 ? ab : -1.0;
+        bounds[k] = ab;
+        n += ab.y > 0.0 ? 1 : 0;
     }
-    if (occupied < 0.5) demand = 1.0;     // nothing on this ray: the loop below finds no work
+    // how many steps each stretch with the same decks asks for
+    float demand = 0.0, occupied = 0.0, at = -0.5;
+    [loop] for (i = 0; i < 2 * CL_LAYERS; i++)
+    {
+        ClPart q = ClNext(bounds, at, n > 3);
+        if (q.mask == 0) break;
+        demand += max(8.0, q.request); occupied += 1.0; at = q.end;
+    }
+    const float MIN_STEPS = min(8.0, 0.8 * _ClTile.w / max(1.0, occupied));
+    demand = max(1.0, demand - occupied * (8.0 - MIN_STEPS));
 
     float3 s = _SkySun.xyz;
     float mu = clamp(dot(d, s), -1.0, 1.0), back = 0.14 * SkyHG(mu, -0.25);
@@ -251,18 +282,27 @@ ClResult ClMarch(float3 d, float jitter, float limit)
     float distSum = 0.0, cutoff = mu > 0.9998 ? 1e-7 : 0.008;
     float share = min(1.0, max(0.0, budget - occupied * MIN_STEPS) / max(1e-5, demand - occupied * MIN_STEPS));
     float shareOf100 = min(1.0, (100.0 - occupied * MIN_STEPS) / max(1e-5, demand - occupied * MIN_STEPS));
-    [loop] for (a = 0; a < 5; a++)
+    ClPart follows = ClNext(bounds, -0.5, n > 3);
+    ClMix previous = (ClMix)0;
+    float t = 0.0;
+    bool joined = false;
+    [loop] for (a = 0; a < (int)occupied && c.T >= cutoff; a++)
     {
-        [branch] if (masks[a] != 0 && c.T >= cutoff)
+        ClPart part = follows;
+        follows = ClNext(bounds, part.end, n > 3);
         {
-            uint mask = masks[a];
-            float start = events[a], end = events[a + 1];
-            float target = MIN_STEPS + share * (requests[a] - MIN_STEPS);
-            int segments = max(8, (int)floor(target + 1e-4));
-            float spacing = (end - start) / max(MIN_STEPS, target), t = start;
+            uint mask = part.mask;
+            float start = part.start, end = part.end, request = max(MIN_STEPS, part.request);
+            float target = MIN_STEPS + share * (request - MIN_STEPS);
+            int segments = max((int)MIN_STEPS, (int)floor(target + 1e-4));
+            float spacing = (end - start) / max(MIN_STEPS, target);
             // the shape's detail follows the prototype's 100 steps, whatever the number here
-            float fine = (end - start) / max(MIN_STEPS, MIN_STEPS + shareOf100 * (requests[a] - MIN_STEPS));
-            ClMix previous = ClMixAt(d, t, fine, mask);
+            float fine = (end - start) / max(MIN_STEPS, MIN_STEPS + shareOf100 * (request - MIN_STEPS));
+            if (!joined) { t = start; previous = ClMixAt(d, t, fine, mask); }
+#ifndef SKY_CLOUD_REFERENCE     // where a deck begins inside another one the steps slide over the border: a step that began at it in every frame showed as a line
+            joined = follows.mask != 0 && follows.start < end + 1e-4;
+            if (joined) mask |= follows.mask;
+#endif
             [loop] for (i = 0; i < segments && c.T >= cutoff; i++)
             {
 #ifdef SKY_CLOUD_REFERENCE
@@ -270,12 +310,12 @@ ClResult ClMarch(float3 d, float jitter, float limit)
 #else        // all steps slide together: over the frames every depth is then sampled alike, and few steps leave no bands
                 float j = jitter - 0.5;
 #endif
-                float next = i == segments - 1 ? end : min(end, start + spacing * (i + 1.0 + j));
+                float next = i == segments - 1 ? (joined ? max(t, end + min(spacing, follows.end - follows.start) * j) : end) : max(t, min(end, start + spacing * (i + 1.0 + j)));
                 float ds = max(1e-6, next - t), mid = 0.5 * (t + next);
                 ClMix after = ClMixAt(d, next, fine, mask), v = ClLerp(previous, after, 0.5);
                 float moment = (previous.rho + 2.0 * after.rho) / 6.0;
 #ifdef SKY_CLOUD_REFERENCE      // the prototype's extra probe; with jitter averaged over the frames, more steps do more for the same time
-                float refine = max(smoothstep(0.25, 0.66, ds / scales[a]), smoothstep(0.045, 0.32, abs(after.rho - previous.rho) * ds));
+                float refine = max(smoothstep(0.25, 0.66, ds / part.scale), smoothstep(0.045, 0.32, abs(after.rho - previous.rho) * ds));
                 if (i == 0 || i == segments - 1) refine = max(0.55, refine);
                 [branch] if (refine > 0.01)
                 {
@@ -289,8 +329,7 @@ ClResult ClMarch(float3 d, float jitter, float limit)
                 {
                     mid = t + ds * clamp(moment / v.rho, 0.12, 0.88);
                     float3 profile = saturate(v.profile / v.rho);
-                    int dominant = v.weights.y > v.weights.x ? 1 : 0;
-                    if (v.weights.z > max(v.weights.x, v.weights.y)) dominant = 2;
+                    int dominant = max(v.main, 0);
                     float3 p = float3(0.0, alt, 0.0) + d * mid;
                     float h = SkyAltitude(p), tr = exp(-v.rho * ds), w = c.T * (1.0 - tr);
                     float detail = (1.0 - smoothstep(8.0, 33.0, mid)) * (1.0 - smoothstep(0.14, 0.80, fine / _SkyCloudL[dominant * 4 + 1].y));
@@ -338,7 +377,7 @@ void CSMarch(uint3 id : SV_DispatchThreadID)
 // ---- the rest of the picture from the frames before ----
 Texture2D<float4> _ClColor, _ClData, _ClHistColor, _ClHistData;     // this frame's rays, last frame's picture
 float4x4 _ClPrevViewProj;       // last frame's, for places relative to this frame's camera, km; y up
-float4 _ClMove[3];              // xy km each layer has moved since
+float4 _ClMove[CL_LAYERS];      // xy km each layer has moved since
 float4 _ClBlend;                // x share of a new ray where there is history, y how far (deviations) history may leave its neighbourhood, z 1 = there is history
 
 // Catmull-Rom in five filtered reads: the picture is read back every frame, and plain filtering would blur it away in a drifting cloud.

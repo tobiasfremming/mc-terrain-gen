@@ -2352,6 +2352,8 @@ Shader "MarchingCubes/Grass"
             Name "MotionVectors"
             Tags { "LightMode" = "MotionVectors" }
             ColorMask RG
+            // marks the motion depth buffer for GrassSoft.shader (grass); no one else uses that buffer's stencil
+            Stencil { Ref 64 WriteMask 96 Pass Replace }
 
             HLSLPROGRAM
             #pragma target 4.5

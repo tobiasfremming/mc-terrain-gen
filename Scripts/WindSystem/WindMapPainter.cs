@@ -1,7 +1,8 @@
 using System;
 using UnityEngine;
 
-public enum WindMapView { Speed, Pressure, Storms, Moisture, Elevation, Turbulence, Shelter, Valleys, Updraft, Roughness, StrongWind, TreeSuitability }
+public enum WindMapView { Speed, Pressure, Storms, Moisture, Elevation, Turbulence, Shelter, Valleys, Updraft, Roughness, StrongWind, TreeSuitability,
+    Weather, Temperature, Humidity, Instability, Fronts, Cover, Rain, Thunder, Fog, SnowDepth }
 
 // Asks the worker to paint its grid too (Result.pixels). scale 0: no picture.
 public struct WindMapPaint
@@ -21,6 +22,10 @@ public static class WindMapPainter
     static readonly Color[] kLand = { C(0x3E, 0x6B, 0x45), C(0x9A, 0x9A, 0x5C), C(0x8C, 0x6A, 0x4A), C(0xF2, 0xF2, 0xF2) };
     static readonly Color[] kSigned = { C(0x2E, 0x5E, 0xA8), C(0xEC, 0xEC, 0xE6), C(0xB8, 0x3A, 0x32) };
     static readonly Color[] kTrees = { C(0xB4, 0x6A, 0x3C), C(0xD8, 0xC8, 0x7A), C(0x2F, 0x7A, 0x3C) };
+    static readonly Color[] kHeat = { C(0x5A, 0x2E, 0x8C), C(0x2E, 0x5E, 0xC8), C(0x58, 0xB8, 0xD8), C(0x5A, 0xB0, 0x5A), C(0xF0, 0xD0, 0x50), C(0xE0, 0x70, 0x30), C(0xA8, 0x20, 0x20) };
+    static readonly Color[] kWater = { C(0x1C, 0x22, 0x2C), C(0x2A, 0x5C, 0xA8), C(0x6A, 0xC8, 0xF0) };
+    static readonly Color[] kThunder = { C(0x1C, 0x1C, 0x24), C(0xA8, 0x30, 0x28), C(0xFF, 0xE0, 0x70) };
+    static readonly Color[] kFog = { C(0x1C, 0x1E, 0x26), C(0xC0, 0xA8, 0xDC) };
     static readonly Color kSea = C(0x27, 0x45, 0x66);
 
     static Color C(int r, int g, int b) => new Color(r / 255f, g / 255f, b / 255f, 1f);
@@ -41,13 +46,21 @@ public static class WindMapPainter
         WindMapView.Updraft => (-4f, 4f, "m/s"),
         WindMapView.StrongWind => (0f, 25f, "m/s"),
         WindMapView.Roughness => (0f, 1f, "bare to wooded"),
+        WindMapView.Temperature => (-30f, 36f, "deg C at sea level"),
+        WindMapView.Fronts => (-1f, 1f, "cold front, warm front"),
+        WindMapView.SnowDepth => (0f, 100f, "cm"),
+        WindMapView.Weather => (0f, 1f, "white cloud, blue rain, cyan snowfall, red thunder, violet fog, white ground snow"),
         _ => (0f, 1f, ""),
     };
 
     public static Color LegendColor(WindMapView v, float t) => v switch
     {
         WindMapView.Speed or WindMapView.StrongWind => Ramp(kWind, t),
-        WindMapView.Pressure or WindMapView.Updraft => Ramp(kSigned, t),
+        WindMapView.Pressure or WindMapView.Updraft or WindMapView.Fronts => Ramp(kSigned, t),
+        WindMapView.Temperature => Ramp(kHeat, t),
+        WindMapView.Rain or WindMapView.Humidity => Ramp(kWater, t),
+        WindMapView.Thunder or WindMapView.Instability => Ramp(kThunder, t),
+        WindMapView.Fog => Ramp(kFog, t),
         WindMapView.Elevation => Ramp(kLand, t),
         WindMapView.TreeSuitability => Ramp(kTrees, t),
         _ => Ramp(kGrey, t),
@@ -69,6 +82,24 @@ public static class WindMapPainter
         _ => WindModel.Suitability(longTerm.x, maxWind, softness),
     };
 
+    static float[] Field(WindMapView v, WeatherMap m) => v switch
+    {
+        WindMapView.Temperature => m.temperature, WindMapView.Humidity => m.humidity, WindMapView.Instability => m.instability, WindMapView.Fronts => m.front, WindMapView.Cover => m.cover,
+        WindMapView.Rain => m.rain, WindMapView.Thunder => m.thunder, WindMapView.Fog => m.fog, WindMapView.SnowDepth => m.snow, _ => null,
+    };
+
+    // What a satellite and a rain radar would show together.
+    static Color Weather(WeatherMap m, in WeatherMap.Spot p, in WindSample s)
+    {
+        Color c = s.roughness < -0.5f ? kSea : Ramp(kLand, s.ground / 3000f);
+        c = Color.LerpUnclamped(c, new Color(0.92f, 0.95f, 1f), 0.8f * Mathf.Clamp01(m.Read(m.snow, p) / 15f));
+        c = Color.LerpUnclamped(c, new Color(0.80f, 0.82f, 0.85f), 0.85f * WeatherRules.Smooth(0.2f, 0.85f, m.Read(m.cover, p)));
+        c = Color.LerpUnclamped(c, new Color(0.72f, 0.60f, 0.86f), 0.8f * m.Read(m.fog, p));
+        float share = WeatherRules.SnowShare(m.Read(m.temperature, p) - 0.0065f * Mathf.Max(0f, s.ground));
+        c = Color.LerpUnclamped(c, Color.LerpUnclamped(new Color(0.10f, 0.32f, 0.85f), new Color(0.35f, 0.82f, 0.95f), share), Mathf.Clamp01(1.3f * m.Read(m.rain, p)));
+        return Color.LerpUnclamped(c, new Color(0.92f, 0.15f, 0.10f), m.Read(m.thunder, p));
+    }
+
     // One grid cell = scale x scale pixels, colours interpolated; hills shaded, coasts drawn. dst: nx*scale x nz*scale.
     public static void Paint(WindWorker.Result r, WindMapView view, int scale, Color32[] dst, float maxWind = 12f, float softness = 4f)
     {
@@ -76,6 +107,7 @@ public static class WindMapPainter
         var (lo, hi, _) = Range(view, r.req.layer);
         var cell = new Color[nx * nz];
         float shade = 1.1f / (float)Math.Max(1.0, r.req.cell) * (r.req.layer == WindLayer.World ? 6f : 1.5f);
+        var weather = (r.req.given ?? r.state).weather; var field = weather != null ? Field(view, weather) : null;
         bool sea = view == WindMapView.Elevation || view == WindMapView.StrongWind || view == WindMapView.TreeSuitability || view == WindMapView.Roughness;
         for (int j = 0; j < nz; j++)
             for (int i = 0; i < nx; i++)
@@ -83,7 +115,10 @@ public static class WindMapPainter
                 int c = j * nx + i;
                 float v = view == WindMapView.Pressure && r.req.layer != WindLayer.World ? r.samples[c].ownPressure
                     : Value(view, r.samples[c], r.longTerm != null ? r.longTerm[c] : default, maxWind, softness);
-                Color o = sea && r.samples[c].roughness < -0.5f ? kSea : LegendColor(view, (v - lo) / (hi - lo));
+                WeatherMap.Spot at = default;
+                if (weather != null && (field != null || view == WindMapView.Weather)) at = weather.At(r.req.model.frame.UV(r.req.x0 + (i + 0.5) * r.req.cell, r.req.z0 + (j + 0.5) * r.req.cell));
+                if (field != null) v = weather.Read(field, at);
+                Color o = view == WindMapView.Weather ? weather != null ? Weather(weather, at, r.samples[c]) : kSea : sea && r.samples[c].roughness < -0.5f ? kSea : LegendColor(view, (v - lo) / (hi - lo));
                 float gx = r.samples[j * nx + Math.Min(i + 1, nx - 1)].ground - r.samples[j * nx + Math.Max(i - 1, 0)].ground;
                 float gz = r.samples[Math.Min(j + 1, nz - 1) * nx + i].ground - r.samples[Math.Max(j - 1, 0) * nx + i].ground;
                 float light = Mathf.Clamp(1f + 0.35f * (float)Math.Tanh((gx - gz) * shade), 0.6f, 1.3f);   // lit from the north-west

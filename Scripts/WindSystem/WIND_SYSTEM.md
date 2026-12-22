@@ -41,7 +41,8 @@ Pressure view of the Region and Local maps shows the level's own highs and lows.
 
 The layers run on one CPU thread (`WindWorker`), once a second; the grass texture runs on the GPU every frame, blending the last two grids
 (`WindTimeline`: a new grid takes over only when the blend has arrived, so pausing, slowing or a late grid never makes the wind step). The
-slow layers are on the CPU because plant placement and terrain heights are C#. Moisture is the only part with memory; it starts over after a jump of the clock.
+slow layers are on the CPU because plant placement and terrain heights are C#. The weather (`WeatherSim`: clouds, rain, thunder, fog,
+snow, `Scripts/Sky/WEATHER.md`) runs on the same thread and is the only part of the world layer with memory; it starts over from the climate's odds after a jump of the clock.
 
 ## Terrain
 
@@ -67,4 +68,4 @@ Play simulates World Domain first, which takes a few seconds.
 
 `Tools~/WindHarness/wind_harness.py test` runs `Tests/EditMode/WindModelTests.cs` without Unity; `maps` draws maps on a stand-in world.
 
-The world wind and the moisture transport follow World Domain, a port of David A. Roberts' work: https://davidar.io/post/sim-glsl. Made to be believable, not a weather model.
+The world wind follows World Domain, a port of David A. Roberts' work: https://davidar.io/post/sim-glsl. Made to be believable, not a weather model.
