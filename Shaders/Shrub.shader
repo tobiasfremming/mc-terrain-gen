@@ -272,6 +272,10 @@ Shader "MarchingCubes/Shrub"
             float4 tangentOS : TANGENT;
             float4 uv0 : TEXCOORD0;
             float4 uv1 : TEXCOORD1;
+        #if defined(_SHRUB_DRYWOOD)
+            float4 uv2 : TEXCOORD2;   // joint fillets (GPU trees Task 3e, ShrubJoint): other segment id, t on it, wind weight, 0
+            float4 uv3 : TEXCOORD3;   // joint fillets: the parent's U, V (m) here, bark weight, +-its girth (- = its U mirrored)
+        #endif
         #if defined(_SHRUB_INSTANCED)
             uint iid : SV_InstanceID;
         #endif
@@ -294,6 +298,10 @@ Shader "MarchingCubes/Shrub"
         #endif
         #if defined(SHRUB_DRY)
             float2 dry;          // x damage d (mesh: UV1.w; tube: the segment's dry share), y the tree's deadwood hue 0..1
+        #endif
+        #if defined(_SHRUB_DRYWOOD)
+            float4 fillet;       // joint fillets: the parent's bark U, V (m), weight, +-girth (UV3); 0 elsewhere
+            float3 filletAxis;   // joint fillets: the parent segment's moved axis (world): its bark's tangent frame
         #endif
         };
 
@@ -484,11 +492,43 @@ Shader "MarchingCubes/Shrub"
             ShrubFrame(seg, prev, q0, q1, pivot);
             precise float4 q = ShrubFrameAt(q0, q1, t);
             precise float3 p = pivot + ShrubQRotate(q, v.positionOS - s.pivotLength.xyz);
+        #if defined(_SHRUB_DRYWOOD)
+            // joint fillets (Task 3e, ShrubJoint.MoveVertex on the CPU): a vertex near a fork also rides the other segment
+            // of the joint (UV2: id, t, weight; 0 elsewhere): its point lerps between the two frames' points (the crotch
+            // stretches instead of the child sliding inside the parent), the normal turns with the nlerp of the frames.
+            // Every pass builds its position here: the same [precise] chain in each.
+            float4 qN = q;
+            float3 axF = float3(0.0, 1.0, 0.0);
+            [branch] if (v.uv2.z > 0.0)
+            {
+                uint segB = (uint)(v.uv2.x + 0.5);
+            #if defined(_SHRUB_INSTANCED)
+                ShrubSegment sB = _Segments[(uint)s_ShrubVar.firstSegment + segB];
+            #else
+                ShrubSegment sB = _Segments[segB];
+            #endif
+                float4 b0, b1; float3 pivB;
+                ShrubFrame(segB, prev, b0, b1, pivB);
+                precise float4 qB = ShrubFrameAt(b0, b1, v.uv2.y);
+                precise float3 pB = pivB + ShrubQRotate(qB, v.positionOS - sB.pivotLength.xyz);
+                precise float wB = v.uv2.z;
+                p = p + (pB - p) * wB;
+                qN = ShrubQNlerp(q, qB, saturate(wB));
+                axF = ShrubQRotate(qB, sB.axisRadius0.xyz);
+            }
+        #endif
             ShrubV o;
             precise float3 pw = ShrubToWorld(p, prev);
             o.posWS = pw;
+        #if defined(_SHRUB_DRYWOOD)
+            o.normalWS = ShrubToWorldDir(ShrubQRotate(qN, v.normalOS));
+            o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(qN, v.tangentOS.xyz)), v.tangentOS.w);
+            o.fillet = v.uv3;
+            o.filletAxis = ShrubToWorldDir(axF);
+        #else
             o.normalWS = ShrubToWorldDir(ShrubQRotate(q, v.normalOS));
             o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(q, v.tangentOS.xyz)), v.tangentOS.w);
+        #endif
         #if defined(_SHRUB_DRYWOOD)
             // uv.w = the seam coordinate U - the ring's low-end U (UV0.w; a broken end's cap stores -1 - lowU) in
             // [0, girth] on every ring, also with bark that follows the twist; the level goes by o.level (dbg.y)
@@ -1444,6 +1484,10 @@ Shader "MarchingCubes/Shrub"
             #if defined(SHRUB_DRY)
                 float2 dry : TEXCOORD8;         // x damage d, y the tree's deadwood hue
             #endif
+            #if defined(_SHRUB_DRYWOOD)
+                float4 fillet : TEXCOORD9;      // joint fillets: the parent's bark U, V, weight, +-girth
+                float3 filletAxis : TEXCOORD10; // joint fillets: the parent's axis (its bark's tangent frame)
+            #endif
             };
 
             Varyings Vert(ShrubVIn v)
@@ -1451,6 +1495,10 @@ Shader "MarchingCubes/Shrub"
                 ShrubV b = ShrubBuildVertex(v, false);
                 Varyings o;
                 precise float4 pcs = TransformWorldToHClip(b.posWS); o.positionCS = pcs;
+            #if defined(_SHRUB_DRYWOOD)
+                o.fillet = b.fillet;
+                o.filletAxis = b.filletAxis;
+            #endif
                 o.posFog = float4(b.posWS, ComputeFogFactor(o.positionCS.z));
                 o.normalWS = b.normalWS;
                 o.tangentWS = b.tangentWS;
@@ -1617,6 +1665,29 @@ Shader "MarchingCubes/Shrub"
                 half3 tn = normalize(lerp(UnpackNormalScale(nA, _BarkNormalScale), UnpackNormalScale(nB, _BarkNormalScale), (half)ws));
                 half4 mask = lerp(SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkMask, uvA), SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkMask, uvB), (half)ws);
             #if defined(_SHRUB_DRYWOOD)
+                // --- joint fillets (Task 3e): the parent's bark flows up the child's base (UV3 = the parent's U, V there,
+                // the weight 1 at the crease .. 0 half a fillet up), a narrow height blend (the parent's plates win where
+                // they stand higher); its normal in the parent's own frame (around its axis; - girth = mirrored U).
+                // A pixel across the parent's U seam (a jump of a girth) keeps its own bark: a thin seam strip, declared.
+                float fR = 0.0;
+                float3 fN = float3(0.0, 0.0, 1.0);
+                [branch] if (i.fillet.z > 0.0 && abs(i.fillet.w) > 1e-4 && fwidth(i.fillet.x) < 0.25 * abs(i.fillet.w))
+                {
+                    float2 fA = i.fillet.xy / max(_BarkTile, 1e-3);
+                    float2 fGx = ddx(fA), fGy = ddy(fA);
+                    half3 fAlb = SAMPLE_TEXTURE2D_GRAD(_BarkAlbedo, sampler_BarkAlbedo, fA, fGx, fGy).rgb;
+                    half3 fTn = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_BarkNormal, sampler_BarkNormal, fA, fGx, fGy), _BarkNormalScale);
+                    half4 fMask = SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, fA, fGx, fGy);
+                    fR = smoothstep(-0.2, 0.2, 2.0 * i.fillet.z - 1.0 + 0.6 * ((float)fMask.b - (float)mask.b)) * saturate(10.0 * i.fillet.z);
+                    float fs = i.fillet.w < 0.0 ? -1.0 : 1.0;
+                    float3 fn0 = normalize(i.normalWS);
+                    float3 ft = cross(i.filletAxis, fn0);
+                    ft = dot(ft, ft) > 1e-8 ? normalize(ft) * fs : normalize(i.tangentWS.xyz);
+                    float3 fb = cross(fn0, ft) * fs;
+                    fN = normalize(ft * fTn.x + fb * fTn.y + fn0 * fTn.z);
+                    alb = lerp(alb, fAlb, (half)fR);
+                    mask = lerp(mask, fMask, (half)fR);
+                }
                 // --- tree dry wood: bare where d + 0.3 (bark height - 0.5) >= 0.5 (the edge follows the bark plates),
                 // the callus lip (0.15 <= d < 0.5) below it; the dry set in the bark's UV0 (its grain follows the twist)
                 // with the same seam blend, sampled only where some dry wood shows (explicit gradients)
@@ -1649,6 +1720,9 @@ Shader "MarchingCubes/Shrub"
                 float3 tG = normalize(i.tangentWS.xyz - nG * dot(i.tangentWS.xyz, nG));
                 float3 bG = cross(nG, tG) * i.tangentWS.w;
                 float3 n = normalize(tG * tn.x + bG * tn.y + nG * tn.z);
+            #if defined(_SHRUB_DRYWOOD)
+                n = fR > 0.0 ? normalize(lerp(n, fN, fR)) : n;
+            #endif
                 float specVar = MC_NormalVariance(n);
                 // hazel grey-brown: the pale grey-green scan desaturated, then tinted; twigs toward the young olive-brown
                 half lum = dot(alb, half3(0.2126h, 0.7152h, 0.0722h));
@@ -2080,6 +2154,8 @@ Shader "MarchingCubes/Shrub"
             #endif
             #if defined(_SHRUB_DRYWOOD)
                 float dry : TEXCOORD7;          // damage d
+                float4 fillet : TEXCOORD8;      // joint fillets (as Forward)
+                float3 filletAxis : TEXCOORD9;
             #endif
             };
 
@@ -2099,6 +2175,8 @@ Shader "MarchingCubes/Shrub"
             #endif
             #if defined(_SHRUB_DRYWOOD)
                 o.dry = b.dry.x;
+                o.fillet = b.fillet;
+                o.filletAxis = b.filletAxis;
             #endif
                 return o;
             }
@@ -2128,7 +2206,27 @@ Shader "MarchingCubes/Shrub"
             #endif
                 float3 tG = normalize(i.tangentWS.xyz - nG * dot(i.tangentWS.xyz, nG));
                 float3 bG = cross(nG, tG) * i.tangentWS.w;
+            #if defined(_SHRUB_DRYWOOD)
+                // joint fillets: the parent's bark normal blended in as Forward (the same weight from the two heights)
+                float3 nOut = normalize(tG * tn.x + bG * tn.y + nG * tn.z);
+                [branch] if (i.fillet.z > 0.0 && abs(i.fillet.w) > 1e-4 && fwidth(i.fillet.x) < 0.25 * abs(i.fillet.w))
+                {
+                    float2 fA = i.fillet.xy / max(_BarkTile, 1e-3);
+                    float2 fGx = ddx(fA), fGy = ddy(fA);
+                    half3 fTn = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_BarkNormal, sampler_BarkNormal, fA, fGx, fGy), _BarkNormalScale);
+                    float hF = (float)SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkNormal, fA, fGx, fGy).b;
+                    float hO = (float)SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkNormal, uvA).b;
+                    float fR = smoothstep(-0.2, 0.2, 2.0 * i.fillet.z - 1.0 + 0.6 * (hF - hO)) * saturate(10.0 * i.fillet.z);
+                    float fs = i.fillet.w < 0.0 ? -1.0 : 1.0;
+                    float3 ft = cross(i.filletAxis, nG);
+                    ft = dot(ft, ft) > 1e-8 ? normalize(ft) * fs : tG;
+                    float3 fb = cross(nG, ft) * fs;
+                    nOut = normalize(lerp(nOut, normalize(ft * fTn.x + fb * fTn.y + nG * fTn.z), fR));
+                }
+                return MC_DepthNormalsOut(nOut);
+            #else
                 return MC_DepthNormalsOut(normalize(tG * tn.x + bG * tn.y + nG * tn.z));
+            #endif
             #else
                 ShrubLeafSurf sf = ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy));
                 clip(sf.cov);

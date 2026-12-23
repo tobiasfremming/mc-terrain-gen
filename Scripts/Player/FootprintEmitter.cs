@@ -27,6 +27,9 @@ public class FootprintEmitter : MonoBehaviour
     [Tooltip("Only used without a CharacterController: how far below the foot point to probe for ground.")]
     public float groundProbeMargin = 0.3f;
 
+    // Set by whoever draws prints of its own at a foot (world): there the terrain is not carved (Scripts/Snow/SandSystem.cs).
+    public static System.Func<Vector3, bool> Elsewhere;
+
     CharacterController _cc;
     MCChunkManager _terrain;
     Vector3 _lastPos;
@@ -79,6 +82,8 @@ public class FootprintEmitter : MonoBehaviour
         _accum = 0f;
 
         Vector3 foot = pos - up * footOffset;
+
+        if (Elsewhere != null && Elsewhere(foot)) { _hasLastStamp = false; return; }
 
         // Soft ground takes footprints; hard rock doesn't. Hardness blends
         // smoothly across biome transitions, so prints fade out gradually.

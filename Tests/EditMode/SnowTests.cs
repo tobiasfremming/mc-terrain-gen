@@ -9,8 +9,8 @@ namespace TerrainGen.Tests
         [Test] public void Settings_AreThere_WithTheirParts()
         {
             var s = Resources.Load<SnowSettings>("Snow/Snow");
-            Assert.IsNotNull(s); Assert.IsNotNull(s.compute); Assert.IsNotNull(s.groundShader); Assert.IsNotNull(s.surfaceShader);
-            foreach (var k in new[] { "CSGrain", "CSDrifts", "CSCompose", "CSPress", "CSFine", "CSPressFine", "CSMeadow" }) Assert.IsTrue(s.compute.HasKernel(k), k);
+            Assert.IsNotNull(s); Assert.IsNotNull(s.compute); Assert.IsNotNull(s.groundShader); Assert.IsNotNull(s.surfaceShader); Assert.IsNotNull(s.streamShader); Assert.IsNotNull(s.plumeShader);
+            foreach (var k in new[] { "CSGrain", "CSDrifts", "CSCompose", "CSPress", "CSFine", "CSPressFine", "CSMeadow", "CSLand" }) Assert.IsTrue(s.compute.HasKernel(k), k);
             Assert.AreEqual(-1f, s.byHand, "the asset must leave the depth to the weather");
         }
 
@@ -89,6 +89,49 @@ namespace TerrainGen.Tests
                 Assert.AreEqual(seen * Mathf.Exp(-1f), t.Get(100.2f, 20.2f), 0.03f);
             }
             finally { t.Dispose(); }
+        }
+
+        // a long ridge 200 m high along z, its crest at x = 0
+        static float Ridge(float x, float z, float filter) => 200f * Mathf.Exp(-x * x / (2f * 220f * 220f));
+        static SnowLand.State Under(SnowLand land, SnowLand.Ground ground, Vector2 wind, Vector2Int middle)
+        {
+            var w = new SnowLand.Wind { grid = new Vector2[SnowLand.WindN * SnowLand.WindN], at = Vector2Int.one * (-SnowLand.WindN / 2) }; for (int i = 0; i < w.grid.Length; i++) w.grid[i] = wind;
+            return land.Make(ground, w, middle);
+        }
+
+        [Test] public void Wind_SweepsTheOpenSide_AndLoadsTheLee()
+        {
+            using var land = new SnowLand();
+            foreach (int way in new[] { 1, -1 })
+            {
+                var s = Under(land, Ridge, new Vector2(12f * way, 0f), Vector2Int.zero);
+                Assert.Less(s.Share(-220f * way, 0f), 0.6f, "windward"); Assert.Greater(s.Share(200f * way, 0f), 1.5f, "lee"); Assert.Less(s.Share(-20f * way, 0f), 0.6f, "crest");
+                Assert.AreEqual(1f, s.Share(9000f, 0f), 1e-4f, "beyond the map as it fell"); 
+                var sharp = Under(land, (x, z, f) => 200f * Mathf.Exp(-Mathf.Abs(x) / 260f), new Vector2(12f * way, 0f), Vector2Int.zero); Assert.Greater(sharp.crests.Length, 0); foreach (var c in sharp.crests) Assert.Less(Mathf.Abs(c.x), 50f, "a plume starts on the crest");
+            }
+            var calm = Under(land, Ridge, new Vector2(1f, 0f), Vector2Int.zero); Assert.AreEqual(1f, calm.Share(-220f, 0f), 0.05f); Assert.AreEqual(1f, calm.Share(150f, 0f), 0.25f); Assert.AreEqual(0, calm.crests.Length);
+            var flat = Under(land, (x, z, f) => 5f, new Vector2(14f, 0f), Vector2Int.zero); Assert.AreEqual(flat.Share(0f, 0f), flat.Share(333f, -71f), 1e-4f); Assert.Greater(flat.Share(0f, 0f), 0.8f);
+        }
+
+        [Test] public void Wind_FromEverySide_FindsTheCrests()
+        {
+            using var land = new SnowLand();
+            for (int a = 0; a < 8; a++)
+            {
+                var d = new Vector2(Mathf.Cos(a * Mathf.PI / 4f), Mathf.Sin(a * Mathf.PI / 4f));
+                var s = Under(land, (x, z, f) => 200f * Mathf.Exp(-Mathf.Abs(x * d.x + z * d.y) / 260f), 12f * d, Vector2Int.zero);
+                Assert.Greater(s.crests.Length, 0, "towards " + d); foreach (var c in s.crests) Assert.Less(Mathf.Abs(Vector2.Dot(c, d)), 50f, "towards " + d);
+            }
+        }
+
+        [Test] public void Wind_ThatHasTurned_StartsFromWhatLay_AlsoAfterWalkingOn()
+        {
+            using var land = new SnowLand(); var pixels = new ushort[8 * SnowLand.N * SnowLand.N];
+            var a = Under(land, Ridge, new Vector2(12f, 0f), Vector2Int.zero); SnowLand.Pair(a, null, pixels); Assert.AreEqual(1f, a.before.Share(40f, 7f), 1e-4f);
+            var before = new float[9]; for (int i = 0; i < 9; i++) before[i] = a.Share(100f * i - 400f, 33f);
+            var b = Under(land, Ridge, new Vector2(-12f, 0f), new Vector2Int(4, -4)); SnowLand.Pair(b, a, pixels);
+            for (int i = 0; i < 9; i++) Assert.AreEqual(before[i], b.before.Share(100f * i - 400f, 33f), 1e-3f);
+            int k = 130 * SnowLand.N + 77; Assert.AreEqual(b.share[k], pixels[4 * k + 1] / 16383.75f, 1e-4f); Assert.AreEqual(b.before.share[k], pixels[4 * k] / 16383.75f, 1e-4f);
         }
 
         [Test] public void Mesh_FacesUp_AndCoversItsGroundOnce()

@@ -68,7 +68,7 @@ public class SkyLab : MonoBehaviour
     SkySettings _asset;    // the scene's own Sky.asset: this Play runs on a copy, so nothing here writes to it but "save as default"
 
     // GPU ms of the parts, by their passes' names; 0 when a part does nothing. Median-like: eased.
-    static readonly string[] kPasses = { "Sky maps and volumes", "Sky clouds", "Sky rain", "Sky god rays", "Sky composite", "Sky aurora", "Sky fog", "Sky leaf rays" }, kShort = { "maps", "clouds", "curtains", "rays", "air", "aurora", "fog", "leaves" };
+    static readonly string[] kPasses = { "Sky maps and volumes", "Sky clouds", "Sky rain", "Sky god rays", "Sky composite", "Sky aurora", "Sky fog", "Sky leaf rays", "Sky glare" }, kShort = { "maps", "clouds", "curtains", "rays", "air", "aurora", "fog", "leaves", "glare" };
     readonly UnityEngine.Profiling.Recorder[] _parts = new UnityEngine.Profiling.Recorder[kPasses.Length];
     readonly float[] _partMs = new float[kPasses.Length];
     string _partText = "";
@@ -154,9 +154,9 @@ public class SkyLab : MonoBehaviour
 
     // Where the panel is. In a narrow Game view the weather goes under WindLab's box, and away while WindLab's map is open.
     static bool Narrow => Screen.width < 1300;
-    const float kPanel = 420f, kWeatherHigh = 430f;
+    const float kPanel = 420f, kWeatherHigh = 456f;
     Rect WeatherBox => Narrow && _wind != null && _wind.MapShown ? Rect.zero : new Rect(440f, Narrow ? 110f : 10f, kPanel, kWeatherHigh);
-    Rect LeftBox => new Rect(10f, 10f, kPanel, 322f + (presets.Length + 2) / 3 * 26f);
+    Rect LeftBox => new Rect(10f, 10f, kPanel, 374f + (presets.Length + 2) / 3 * 26f);
     bool OnPanel(Vector2 p) => showPanel && (LeftBox.Contains(p) || WeatherBox.Contains(p));
 
     void Update()
@@ -236,7 +236,7 @@ public class SkyLab : MonoBehaviour
             $"frame {_median:F1} ms ({1000f / Mathf.Max(0.01f, _median):F0} fps)" + (_gpu > 0f ? $"   GPU {_gpu:F1} ms" : "") + "\n" +
             "Tab panel  C preset  X clock  , . time  M map  Esc frees the mouse");
         y += 78f;
-        GUI.Box(new Rect(x, y, w, 244f), GUIContent.none);
+        GUI.Box(new Rect(x, y, w, 296f), GUIContent.none);
         Slider(x, y + 5f, "time of day", ref hour, 0f, 23.99f, Clock(hour));
         Slider(x, y + 31f, "day of the year", ref day, 1f, 366f, Mathf.FloorToInt(day).ToString());
         Slider(x, y + 57f, "latitude", ref latitude, -90f, 90f, latitude.ToString("0.#"));
@@ -249,7 +249,9 @@ public class SkyLab : MonoBehaviour
         Slider(x, y + 187f, "sun on the land", ref a.dayOnScene, 0f, 1f, a.dayOnScene.ToString("0.##"));
         Slider(x, y + 213f, "sky on the land", ref a.daySkyOnScene, 0f, 1.5f, a.daySkyOnScene.ToString("0.##"));
         Slider(x, y + 109f, "haze", ref a.haze, 0f, 10f, a.haze.ToString("0.##"));
-        y += 250f;
+        Slider(x, y + 239f, "sun size x", ref a.sunSize, 1f, 10f, a.sunSize.ToString("0.#"));
+        Slider(x, y + 265f, "moon size x", ref a.moonSize, 1f, 10f, a.moonSize.ToString("0.#"));
+        y += 302f;
         for (int i = 0; i < presets.Length; i++)
             if (GUI.Button(new Rect(x + i % 3 * 140f, y + i / 3 * 26f, 138f, 24f), (i == _preset ? "> " : "") + presets[i].name)) Apply(i);
         if (WeatherBox.width > 0f) Weather(WeatherBox.x, WeatherBox.y, w);
@@ -283,6 +285,8 @@ public class SkyLab : MonoBehaviour
         float minutes = c.lifePeriod / 60f;
         if (Slider(x, y + 182f, "life, minutes", ref minutes, 0.5f, 30f, minutes.ToString("0.#"))) c.lifePeriod = 60f * minutes;
         Slider(x, y + 208f, "leaf beams", ref a.leafRays, 0f, 3f, a.leafRays.ToString("0.##"));
+        Slider(x, y + 234f, "Sun glare", ref a.sunGlare, 0f, 2f, a.sunGlare.ToString("0.##"));
+        y += 26f;
         Switch(x + 8f, y + 236f, "clouds", ref c.enabled); Switch(x + 144f, y + 236f, "weather", ref s.enabled); Switch(x + 280f, y + 236f, "god rays", ref a.rays);
         Switch(x + 8f, y + 262f, "reduced flashes", ref s.reducedFlashes);
         if (GUI.Button(new Rect(x + 144f, y + 262f, 130f, 24f), "lightning")) SkyWeather.TriggerLightning();

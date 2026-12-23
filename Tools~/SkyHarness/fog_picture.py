@@ -22,9 +22,9 @@ VIEWS = {
 def composite(folder, sky):
     """the fragment function of SkyComposite.shader as a compute kernel"""
     text = open(os.path.join(sky, 'SkyComposite.shader'), encoding='utf-8').read()
-    body = text[text.index('Texture2D<float4> _AirScene;'):text.index('ENDHLSL')]; body = re.sub(r'\n\s*float4 Vert\(.*', '', body).replace(': SV_POSITION', '').replace(': SV_Target', '')
+    body = text[text.index('Texture2D<float4> _AirScene;'):text.index('ENDHLSL')]; new = 'V Vert(' in body; body = re.sub(r'\n\s*(?:float4|V) Vert\(.*', '', body).replace(': SV_POSITION', '').replace(': SV_Target', '')
     inc = '\n'.join('#include "%s/%s"' % (sky.replace('\\', '/'), i) for i in re.findall(r'#include "(Sky\w+\.hlsl)"', text))
-    f = os.path.join(folder, 'composite.compute'); open(f, 'w').write('#define SKY_COMPOSE\n%s\nRWTexture2D<float4> _Out;\n%s\n[numthreads(8, 8, 1)] void Main(uint3 id : SV_DispatchThreadID) { _Out[id.xy] = Frag(float4(id.xy + 0.5, 0.0, 1.0)); }\n' % (inc, body))
+    f = os.path.join(folder, 'composite.compute'); open(f, 'w').write('#define SKY_COMPOSE\n%s\nRWTexture2D<float4> _Out;\n%s\n[numthreads(8, 8, 1)] void Main(uint3 id : SV_DispatchThreadID) { %s; }\n' % (inc, body, 'V i; i.p = float4(id.xy + 0.5, 0.0, 1.0); Once(i); _Out[id.xy] = Frag(i)' if new else '_Out[id.xy] = Frag(float4(id.xy + 0.5, 0.0, 1.0))'))
     return f + ':Main'
 
 def direction(yaw, height): a, b = math.radians(yaw), math.radians(height); return np.array([math.cos(a) * math.cos(b), math.sin(b), math.sin(a) * math.cos(b)])

@@ -36,7 +36,7 @@ Shader "Marching Cubes/Sky Background"
                 if (_SkyViewSize.x < 2.0) return float4(lerp(float3(0.42, 0.50, 0.58), float3(0.10, 0.20, 0.42), sqrt(saturate(d.y))), 1.0);
                 // the same everywhere on the screen, so stars keep their size when the camera turns
                 float pixel = clamp(1.04 / max(1.0, abs(UNITY_MATRIX_P._m11) * _ScaledScreenParams.y), 1e-5, 0.02);
-                // the sun's disc is brighter than a half float holds: enough to saturate, little enough for bloom
+                // stars and lightning may be brighter than a half float holds
                 // a coarse picture is a reflection: no sun in it (the scene's light has its own glint), no stars
                 return float4(min(SkyRadiance(d, pixel, pixel < 0.006) * _SkyExposure.x, 100.0), 1.0);
             }

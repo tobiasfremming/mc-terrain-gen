@@ -65,6 +65,20 @@ void CSLimit(uint3 id : SV_DispatchThreadID)
 
 // How much of the fine shape is wanted t km off. The lobes of a tower are some km wide: they show from very far.
 float ClNear(int k, float t) { return k == CL_STORM && _SkyTowerCount.y > 0.5 ? 1.0 - smoothstep(70.0, 170.0, t) : 1.0 - smoothstep(8.0, 33.0, t); }
+// The towers the ray comes near, on the map: their rim and 1.5 km more, for the samples toward the light lie beside the ray.
+uint ClTowersOn(float3 d)
+{
+    uint m = 0; ClLayer l = ClGet(CL_STORM); float scale = min(l.scale, 1.75);
+    [loop] for (int i = 0; i < (int)_SkyTowerCount.x; i++)
+    {
+        float2 at = _SkyCloudOrigin.xy - _SkyTowers[i].xy; float grown = _SkyTowers[i].z;
+        float2 a = ClTowerRim(ClFlow(at, l), grown, scale), b = ClTowerRim(ClFlow(at + d.xz * 100.0, l), grown, scale) - a;
+        float2 c = a + b * max(-dot(a, b) / max(dot(b, b), 1e-12), 0.0);
+        float reach = 1.0 + 1.5 / (13.5 * scale * lerp(0.5, 1.0, grown));
+        if (dot(c, c) < reach * reach) m |= 1u << i;
+    }
+    return m;
+}
 struct ClMix { float rho; float3 profile; int main; float most; };      // profile: extinction-weighted inside, height, ice; the deck with the most extinction, and how much
 ClMix ClMixAt(float3 d, float t, float spacing, uint mask)
 {
@@ -247,6 +261,7 @@ ClResult ClMarch(float3 d, float jitter, float limit)
     float2 bounds[CL_LAYERS];
     int n = 0, k, a, i;
     float across = max(length(d.xz), 1e-4);
+    if (_SkyTowerCount.y > 0.5) s_clTowers = ClTowersOn(d);
     uint azimuth = (uint)(frac(atan2(d.x, d.z) / (2.0 * SKY_PI)) * CL_AZIMUTHS);
     [unroll] for (k = 0; k < CL_LAYERS; k++)
     {

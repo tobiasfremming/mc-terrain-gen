@@ -36,7 +36,8 @@ void SkyPrecipAt(float2 uv, float distKm, out float3 radiance, out float transmi
             float4 sun = _SkyPrecipSun[q];
             float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) + 0.001;
             w /= 0.02 + abs(z - log2(clamp(sun.a, 0.001, SKY_RAIN_KM)));
-            a += w * _SkyPrecipTex[q]; b += w * sun.rgb; sum += w;
+            // a thing nearer than what the texel saw has less lit rain in front of it: a branch before the sky does not get the sky's rainbow
+            a += w * _SkyPrecipTex[q]; b += w * min(1.0, clamp(distKm, 0.001, SKY_RAIN_KM) / clamp(sun.a, 0.001, SKY_RAIN_KM)) * sun.rgb; sum += w;
         }
         a /= sum; b /= sum;
     }

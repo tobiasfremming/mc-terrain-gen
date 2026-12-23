@@ -47,6 +47,10 @@ public class SkyAirSettings
     [Tooltip("How far from the camera, m. Never farther than the scene's shadows (50).")]
     [Range(10f, 150f)] public float leafReach = 50f;
 
+    [Header("Glare")]
+    [Tooltip("Glow and fine rays round the sun as the eye sees them, as far as clouds, fog, leaves and hills let it through; much fainter round the moon. 0 = none, and no cost.")]
+    [Range(0f, 2f)] public float sunGlare = 1f;
+
     [Header("Shadow of the clouds")]
     [Tooltip("TERRAIN_CLOUD_SHADOWS: how much of the sunlight or moonlight a cloud takes from the ground; 0 = no shadows and no cost.")]
     [Range(0f, 1f)] public float cloudShadows = 0.85f;

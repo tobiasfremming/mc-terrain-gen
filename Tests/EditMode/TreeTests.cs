@@ -592,6 +592,88 @@ namespace TerrainGen.Tests
             Assert.That(PineCheck.EveryDamageKind(trees), Is.Null);
         }
 
+        // ---- Task 3e: joint fillets (ShrubJoint; the checks are ShrubJoint.Check, shared with the offline harness's FILLET
+        // line). The oak and every pine style on its first variant seed: the build with fillets, the same without the offset
+        // (same rings and streams) and with ShrubJoint off. Built once per species (static cache: three oak builds are slow).
+        static readonly Dictionary<int, (string fail, ShrubJoint.Stats st)> FilletCache = new Dictionary<int, (string, ShrubJoint.Stats)>();
+
+        static ShrubJoint.Stats Fillet(int i, out string fail)
+        {
+            if (FilletCache.TryGetValue(i, out var c)) { fail = c.fail; return c.st; }
+            ShrubSpecies sp = Species(i);
+            Assert.That(sp.build.jointFillet, Is.True, GrovePaths[i] + " has joint fillets on");
+            bool en = ShrubJoint.Enabled, off = ShrubJoint.OffsetEnabled;
+            ShrubData on = null, flat = null, none = null;
+            try
+            {
+                ShrubJoint.Enabled = true; ShrubJoint.OffsetEnabled = true; on = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                ShrubJoint.OffsetEnabled = false; flat = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                ShrubJoint.Enabled = false; ShrubJoint.OffsetEnabled = true; none = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                ShrubJoint.Enabled = en; ShrubJoint.OffsetEnabled = off;
+                fail = ShrubJoint.Check(on, flat, none, out ShrubJoint.Stats st);
+                FilletCache[i] = (fail, st);
+                return st;
+            }
+            finally
+            {
+                ShrubJoint.Enabled = en; ShrubJoint.OffsetEnabled = off;
+                ReleaseMeshes(on); ReleaseMeshes(flat); ReleaseMeshes(none);
+            }
+        }
+
+        static void OnEveryTree(System.Func<ShrubJoint.Stats, bool> ok)
+        {
+            for (int i = 0; i < GrovePaths.Length; i++)
+            {
+                ShrubJoint.Stats st = Fillet(i, out string fail);
+                Assert.That(st.joints, Is.GreaterThan(0), GrovePaths[i] + " has fillet joints | " + st);
+                Assert.That(ok(st), Is.True, GrovePaths[i] + " | " + (fail ?? "") + " | " + st);
+            }
+        }
+
+        // the push never flips a triangle and stays under the ring spacing (FoldCap 0.45 of it)
+        [Test]
+        public void Fillet_NoFolds() => OnEveryTree(st => st.folds == 0 && st.maxRatio < 1f);
+
+        // a pushed vertex moves out of its own tube and ends outside the other one
+        [Test]
+        public void Fillet_OutsideBothTubes() => OnEveryTree(st => st.outside == 0 && st.maxPush > 0f);
+
+        // rings away from every joint: bit-identical to ShrubJoint off (positions, normals, tangents, UV0, UV1)
+        [Test]
+        public void Fillet_ZeroAwayFromJoints() => OnEveryTree(st => st.notZero == 0);
+
+        // a child keeps at most one ring wholly inside its parent (the closing one), and a sunk ring never pokes out
+        [Test]
+        public void Fillet_NoBuriedChildRings() => OnEveryTree(st => st.buried == 0 && st.poke == 0);
+
+        // LOD1's fillet vertices lie on LOD0 as closely as without the offset (+ 0.1 local radius)
+        [Test]
+        public void Fillet_LodsAgree() => OnEveryTree(st => st.lodOn <= st.lodOff + 0.1f);
+
+        // the extra rings cost at most +25 % LOD0 / LOD1 triangles (brief estimate +10..20 %)
+        [Test]
+        public void Fillet_CostBounded() => OnEveryTree(st => st.tris0 <= 1.25f * st.trisOff0 && st.tris1 <= 1.25f * st.trisOff1);
+
+        // off (jointFillet false: the shrubs): no fillet streams on any LOD
+        [Test]
+        public void Fillet_OffLeavesNoStreams()
+        {
+            foreach (string path in new[] { "Assets/TerrainGen/Config/Shrub/HazelShrub.asset", "Assets/TerrainGen/Config/Shrub/BrambleShrub.asset" })
+            {
+                var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(path);
+                Assert.That(sp, Is.Not.Null, path);
+                Assert.That(sp.build.jointFillet, Is.False, path);
+                ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                try
+                {
+                    Assert.That(d.BarkGeometry.Uv2 == null && d.BarkGeometry.Uv3 == null, Is.True, path + " LOD0");
+                    foreach (ShrubBarkGeometry g in d.BarkLodGeometry) Assert.That(g.Uv2 == null && g.Uv3 == null, Is.True, path + " LODs");
+                }
+                finally { ReleaseMeshes(d); }
+            }
+        }
+
         // ---- Task 10: tree-scale system settings + ShrubRenderer.ApplySettings ----
         // each species has its own system, so one leaf list must hold every leaf of that species' grove trees (first seed's
         // leaf count x its TreeCounts entry, the worst species)

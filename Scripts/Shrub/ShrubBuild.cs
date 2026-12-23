@@ -121,6 +121,8 @@ public static class ShrubBuild
         mesh.SetTangents(g.Tangents);
         mesh.SetUVs(0, g.Uv0);
         mesh.SetUVs(1, g.Uv1);
+        if (g.Uv2 != null) mesh.SetUVs(2, g.Uv2);   // joint fillets (ShrubJoint): other segment + weights
+        if (g.Uv3 != null) mesh.SetUVs(3, g.Uv3);
         mesh.SetTriangles(g.Indices, 0, true);
         return mesh;
     }
@@ -513,10 +515,26 @@ public static class ShrubBuild
         // broken ends (Task 5): the sweep records each one's last ring; the caps are built after the gnarl deform, from the
         // deformed ring (null without breaks: nothing recorded)
         var caps = breaks ? new[] { new List<BreakCapReq>(), new List<BreakCapReq>(), new List<BreakCapReq>() } : null;
-        ShrubBarkGeometry bark = SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed, shari, zones, caps?[0]);
+        // Joint fillets (Task 3e, ShrubJoint): which forks get one, and the densify windows LOD0 / LOD1 sweep with; off = null,
+        // nothing below changes
+        ShrubJoint.Plan joints = null;
+        if (ShrubJoint.Active(s))
+        {
+            var eligible = new bool[n];
+            for (int i = 0; i < n; i++)
+            {
+                WSeg w = S[i];
+                if ((w.cont && w.parent >= 0) || w.parent < 0 || w.volumeTwig) continue;   // lateral axis starts only
+                int pa = axisStart[w.parent];
+                if (S[pa].volumeTwig || w.r0 < s.straightBelowRadius || S[pa].r0 < s.straightBelowRadius) continue;   // swept curved
+                eligible[i] = true;
+            }
+            joints = ShrubJoint.Prepare(segs, cont, eligible, s);
+        }
+        ShrubBarkGeometry bark = SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed, shari, zones, caps?[0], joints);
         // Distance LODs (ShrubRenderer cross-fades them): fewer ring sides and rings, then the thinnest axes and the
         // twigs inside the leaf volumes dropped. Same UV1 (segment id, t) streams, so every LOD sways identically.
-        var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(s), seed, shari, zones, caps?[1]), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(s), seed, shari, zones, caps?[2]) };
+        var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(s), seed, shari, zones, caps?[1], joints), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(s), seed, shari, zones, caps?[2]) };
         // Gnarl (twist, gnarl noise, knots, sinew; ShrubGnarl): one field, every bark LOD deformed alike; off = skipped.
         bool gnarl = ShrubGnarl.Active(s);
         ShrubGnarl.Field gfCaps = default;
@@ -527,6 +545,15 @@ public static class ShrubBuild
             ShrubGnarl.Deform(ref barkLods[0], in gf, segs);
             ShrubGnarl.Deform(ref barkLods[1], in gf, segs);
             gfCaps = gf;
+        }
+        // Joint fillets (Task 3e): on the deformed LOD0 / LOD1 rings, before the caps (a dropped buried ring renumbers the
+        // vertices: the recorded cap rings follow); the far LOD carries zero streams
+        if (joints != null)
+        {
+            int[] rm0 = ShrubJoint.Apply(ref bark, joints, segs);
+            int[] rm1 = ShrubJoint.Apply(ref barkLods[0], joints, segs);
+            ShrubJoint.ZeroStreams(barkLods[1]);
+            if (caps != null) { RemapCaps(caps[0], rm0); RemapCaps(caps[1], rm1); }
         }
         if (caps != null)
         {
@@ -569,7 +596,7 @@ public static class ShrubBuild
         Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
         foreach (Vector3 p in bark.Positions) { lo = Vector3.Min(lo, p); hi = Vector3.Max(hi, p); }
         // a deformed LOD1 / LOD2 vertex can stand where LOD0 sampled the field lower (gnarl only: off = the old bounds)
-        if (gnarl)
+        if (gnarl || joints != null)
             foreach (ShrubBarkGeometry lg in barkLods)
                 foreach (Vector3 p in lg.Positions) { lo = Vector3.Min(lo, p); hi = Vector3.Max(hi, p); }
         foreach (ShrubLeafVolume vol in vols)
@@ -1352,6 +1379,7 @@ public static class ShrubBuild
         public readonly List<Vector4> tan = new List<Vector4>(), uv0 = new List<Vector4>(), uv1 = new List<Vector4>();
         public readonly List<int> idx = new List<int>();
         public readonly List<float> ts = new List<float>();   // per-segment ring t's (per build: Build stays reentrant)
+        public readonly List<float> extraTs = new List<float>(); // joint fillets: the t's ShrubJoint.Densify added (Task 3e)
         public List<BreakCapReq> caps;                         // broken ends to cap after the deform (Task 5); null: none
     }
 
@@ -1531,7 +1559,8 @@ public static class ShrubBuild
 
     static ShrubBarkGeometry SweepBark(WSeg[] S, int[] cont, ShrubSegment[] segs, float[] along,
                                        List<Vector3> P, ShrubBuildSettings s, BarkLod lod, uint seed,
-                                       ShrubDamage.Strip[] shari = null, ShrubDamage.DeadZone[] zones = null, List<BreakCapReq> caps = null)
+                                       ShrubDamage.Strip[] shari = null, ShrubDamage.DeadZone[] zones = null, List<BreakCapReq> caps = null,
+                                       ShrubJoint.Plan joints = null)
     {
         var B = new BarkBuffers();
         B.caps = caps;
@@ -1549,7 +1578,9 @@ public static class ShrubBuild
                      || (lod.dropSideVolumeTwigs && f.volumeTwig && f.level >= 4)
                      || (f.level >= 1 && f.r0 < lod.dropBelowRadius);
             if (drop) { foreach (int c in chain) dropped[c] = true; continue; }
-            SweepAxis(chain, S, segs, along, P, s, B, lod, seed, ShrubDamage.ForAxis(shari, s0), zones != null ? zones[s0] : default, cont);
+            List<Vector3> jw = null;
+            if (joints != null) joints.windows.TryGetValue(s0, out jw);
+            SweepAxis(chain, S, segs, along, P, s, B, lod, seed, ShrubDamage.ForAxis(shari, s0), zones != null ? zones[s0] : default, cont, jw);
         }
         return new ShrubBarkGeometry
         {
@@ -1560,7 +1591,8 @@ public static class ShrubBuild
 
     static void SweepAxis(List<int> chain, WSeg[] S, ShrubSegment[] segs, float[] along,
                           List<Vector3> P, ShrubBuildSettings s, BarkBuffers B, BarkLod lod, uint seed,
-                          ShrubDamage.Strip[] dmg = null, ShrubDamage.DeadZone dz = default, int[] cont = null)
+                          ShrubDamage.Strip[] dmg = null, ShrubDamage.DeadZone dz = default, int[] cont = null,
+                          List<Vector3> jointWins = null)
     {
         int s0 = chain[0];
         WSeg first = S[s0];
@@ -1716,6 +1748,11 @@ public static class ShrubBuild
                     if (tt > 0.02f && tt < 0.98f) B.ts.Add(tt);
                 }
             B.ts.Sort();
+            // joint fillets (Task 3e, ShrubJoint): extra rings around the sprouts on this axis / over its own emergence
+            // zone; they take the sweep's frame without moving it on (u and prevT advance on the other rings only), so
+            // every other ring is exactly as without them
+            B.extraTs.Clear();
+            if (jointWins != null) ShrubJoint.Densify(B.ts, jointWins, along[si], len, lod.ringScale, B.extraTs);
 
             float lastT = -1f;
             foreach (float t in B.ts)
@@ -1733,11 +1770,12 @@ public static class ShrubBuild
                     Hermite(a, b, ta, tb, t, out c, out T);
                     if (T.sqrMagnitude < 1e-10f) T = ax; else T.Normalize();
                 }
-                u = RotateFromTo(prevT, T, u);
-                u = Vector3.ProjectOnPlane(u, T);
-                if (u.sqrMagnitude < 1e-10f) u = Vector3.ProjectOnPlane(Vector3.right, T);
-                u.Normalize();
-                prevT = T;
+                Vector3 uR = RotateFromTo(prevT, T, u);
+                uR = Vector3.ProjectOnPlane(uR, T);
+                if (uR.sqrMagnitude < 1e-10f) uR = Vector3.ProjectOnPlane(Vector3.right, T);
+                uR.Normalize();
+                bool extraRing = B.extraTs.Count > 0 && B.extraTs.Contains(t);
+                if (!extraRing) { u = uR; prevT = T; }
 
                 float al = along[si] + t * len;
                 float baseR = Mathf.Lerp(w.r0, w.r1, t);
@@ -1754,7 +1792,7 @@ public static class ShrubBuild
                     if (narrowing) { rA *= BreakNarrow(al + ds, endAl, endR); rB *= BreakNarrow(al - ds, endAl, endR); }
                     slope = Mathf.Clamp((rA - rB) / (2f * ds), -2f, 2f);
                 }
-                int ring = EmitRing(B, c, T, u, r, slope, sides, al, axisHash, si, t, level, s, in sec, al - axisAlong0, dmg, segs[si].sideRadius1, in dz);
+                int ring = EmitRing(B, c, T, uR, r, slope, sides, al, axisHash, si, t, level, s, in sec, al - axisAlong0, dmg, segs[si].sideRadius1, in dz);
                 Stitch(B, prevRing, ring, sides);
                 prevRing = ring;
             }
@@ -2089,11 +2127,27 @@ public static class ShrubBuild
             float theta = gf.active && gf.on != null && gf.on[q.seg] ? ShrubGnarl.TwistAt(in gf, segs, q.seg, 1f, 0f) : 0f;
             EmitBreakCap(B, q, segs[q.seg].sideRadius1, theta, s, seed);
         }
+        Vector4[] uv2 = g.Uv2, uv3 = g.Uv3;
         g = new ShrubBarkGeometry
         {
             Positions = B.pos.ToArray(), Normals = B.nrm.ToArray(), Tangents = B.tan.ToArray(),
             Uv0 = B.uv0.ToArray(), Uv1 = B.uv1.ToArray(), Indices = B.idx.ToArray(),
         };
+        // joint fillets (Task 3e): the caps carry no fillet data (zeros), the rings keep theirs
+        if (uv2 != null) { g.Uv2 = new Vector4[g.Positions.Length]; Array.Copy(uv2, g.Uv2, uv2.Length); }
+        if (uv3 != null) { g.Uv3 = new Vector4[g.Positions.Length]; Array.Copy(uv3, g.Uv3, uv3.Length); }
+    }
+
+    // joint fillets (Task 3e): a recorded cap ring after ShrubJoint dropped buried rings (null: nothing moved)
+    static void RemapCaps(List<BreakCapReq> reqs, int[] remap)
+    {
+        if (reqs == null || remap == null) return;
+        for (int i = 0; i < reqs.Count; i++)
+        {
+            BreakCapReq q = reqs[i];
+            q.ring = remap[q.ring];
+            reqs[i] = q;
+        }
     }
 
     static void EmitBreakCap(BarkBuffers B, in BreakCapReq q0, Vector3 side, float theta, ShrubBuildSettings s, uint seed)

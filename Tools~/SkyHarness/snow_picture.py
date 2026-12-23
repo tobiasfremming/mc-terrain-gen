@@ -42,7 +42,7 @@ class Mipped(H.Resource):
         self.make = (5, H.Tex2D(w, h, len(levels), 1, dx, 1, 0, 0, 8, 0, 0)); init = (H.SubData * len(raw))(*[H.SubData(r.ctypes.data, r.shape[1] * ch, 0) for r in raw])
         H.call(self.dev.dev, 5, H.ref(self.make[1]), init, H.ref(self.ptr), types=[H.P, H.P, H.P])
         H.call(self.dev.dev, 7, self.ptr, H.ref(H.View(dx, 4, 0, len(levels))), H.ref(self.srv), types=[H.P, H.P, H.P])
-GLINT = {'_SnowGlint': (1.8, 1.15, 1.5, 130), '_SnowGlintB': (.6, .5, .13, .25)}      # Snow.asset
+GLINT = {'_SnowGlint': (9, 1, 1.5, 130), '_SnowGlintB': (.6, 1.2, .1, .25)}      # Snow.asset
 def snow(depth, melt=0, softness=.8, sparkle=1, closes=3): return {'_SnowHere': (depth, 0, 0, 1 if depth > 0 else 0), '_SnowLook': (softness, sparkle, melt, closes), '_SnowSun': (0, .5, -.87, .7), **GLINT}
 
 if __name__ == '__main__':

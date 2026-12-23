@@ -63,6 +63,10 @@ public sealed class TerrainDrawList : IDisposable
 
     // The material for a bucket (MCChunkManager.PulledMaterialFor). Null, or a null result: the bucket is skipped.
     public Func<uint, Material> MaterialFor;
+    // Drawn once more over all of them, whatever their bucket: the snow (Scripts/Snow/SnowOver.cs). Null: nothing. It has to use TerrainVertexFetch.hlsl.
+    public static Material Over;
+    // Drawn once more over those chunks that have any: prints in the sand (Scripts/Snow/SandSystem.cs). As Over.
+    public static Material Prints; public static Func<Bounds, bool> HasPrints;
 
     public struct FrameStats { public int cameras, commands, buckets; public double cullMs; }
     // The current frame's totals over every camera drawn so far (reset on the
@@ -322,11 +326,26 @@ public sealed class TerrainDrawList : IDisposable
                 }
                 else Issue(cam, cb, arena, terrainLayer, mat, b.worldBounds, call++, b.startCommand, b.commandCount, CommandBase(b, 0, mode));
             }
+            if (Prints != null && HasPrints != null)
+                for (int k = 0, c = 0; k < _buckets.Count; k++)       // the commands stand as BuildCommands has laid them
+                    for (int i = 0; i < _visible.Count; i++)
+                    {
+                        Record r = _recs[_visible[i]]; if (r.shippedMask != _buckets[k].shippedMask) continue;
+                        if (HasPrints(r.worldBounds)) Issue(cam, cb, arena, terrainLayer, Prints, r.worldBounds, call++, c, 1, mode == CommandIdMode.Absolute ? 0 : c, false);
+                        c++;
+                    }
+            if (Over == null) return;
+            for (int k = 0; k < _buckets.Count; k++)
+            {
+                Bucket b = _buckets[k]; bool one = mode == CommandIdMode.PerDraw;
+                for (int i = 0; i < (one ? b.commandCount : 1); i++)
+                    Issue(cam, cb, arena, terrainLayer, Over, b.worldBounds, call++, b.startCommand + i, one ? 1 : b.commandCount, CommandBase(b, i, mode), false);
+            }
         }
     }
 
     static void Issue(Camera cam, CameraBuffers cb, TerrainArena arena, int layer, Material mat, Bounds bounds,
-                      int call, int startCommand, int commandCount, int commandBase)
+                      int call, int startCommand, int commandCount, int commandBase, bool casts = true)
     {
         while (cb.props.Count <= call) cb.props.Add(new MaterialPropertyBlock());
         MaterialPropertyBlock mpb = cb.props[call];
@@ -337,7 +356,7 @@ public sealed class TerrainDrawList : IDisposable
         var rp = new RenderParams(mat)
         {
             layer = layer,
-            shadowCastingMode = ShadowCastingMode.On,
+            shadowCastingMode = casts ? ShadowCastingMode.On : ShadowCastingMode.Off,
             receiveShadows = true,
             lightProbeUsage = LightProbeUsage.Off,
             reflectionProbeUsage = ReflectionProbeUsage.BlendProbes,

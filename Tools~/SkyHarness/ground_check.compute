@@ -1,0 +1,12 @@
+// Is the snow's height the same in TerrainGround.hlsl (what the terrain compiles) as in Sky/SnowDepth.hlsl (everybody else)? ground_check.py
+#pragma kernel Main
+float3 _WorldSpaceCameraPos;
+#include "../../Shaders/Sky/SnowDepth.hlsl"
+#include "../../Shaders/TerrainGround.hlsl"
+RWTexture2D<float4> _Out;
+[numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
+{
+    float2 q = (id.xy + 0.5) / 512.0 - 0.5; float r = length(q) * 2.0;
+    float3 p = float3(q.x * r * r * 24000.0, 90.0 + 80.0 * sin(37.0 * q.x) * cos(23.0 * q.y), q.y * r * r * 24000.0);
+    _Out[id.xy] = float4(SnowRaise(p, float2(3.0, -7.0)), MC_GroundOffset(p, float2(3.0, -7.0), 1.0), MC_GroundMapped(p), 1.0);
+}

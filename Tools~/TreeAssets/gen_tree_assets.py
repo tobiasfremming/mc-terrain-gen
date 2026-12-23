@@ -171,6 +171,9 @@ SPECIES = {
             jinMinRadius=0.03,
             jinKeep=V(0.5, 0.9),
             jinVein=3,
+            # joint fillets (Task 3e): forks grown together, not tubes stuck into tubes
+            jointFillet=True,
+            jointBlend=0.8,
         ),
     ),
 }
@@ -293,6 +296,9 @@ PINE_BUILD = dict(
     jinKeep=V(0.3, 0.7),
     jinVein=4,
     deadApexKeep=V(0.75, 0.9),
+    # joint fillets (Task 3e): every style
+    jointFillet=True,
+    jointBlend=0.8,
 )
 
 

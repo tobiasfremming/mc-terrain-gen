@@ -40,7 +40,9 @@ public sealed class SnowPrints
     public int Newest => _next - 1;
     public int Tiles => _tiles.Count;
 
-    public SnowPrints(int most = Most) { _slots = new Slot[most]; for (int i = 0; i < most; i++) _slots[i].number = -1; }
+    readonly bool _sand;
+    // sand: every print counts, for they stand on each other (SandField); fewer than 24 on one spot. And they reach further.
+    public SnowPrints(int most = Most, bool sand = false) { _sand = sand; _slots = new Slot[most]; for (int i = 0; i < most; i++) _slots[i].number = -1; }
 
     static int At(float x) => Mathf.FloorToInt(x / Tile);
     static long Key(int x, int z) => (long)x << 32 | (uint)z;
@@ -61,8 +63,8 @@ public sealed class SnowPrints
             for (int k = l.last, i = 0, here = 0; k >= 0; i++)
             {
                 ref var s = ref _slots[k % _slots.Length]; int before = s.before;
-                if (i < 24 && Same(s.print, p)) { Remove(k); break; }
-                if (s.print.radius < 1.5f * p.radius && s.print.shape == p.shape && (s.print.under - p.under).sqrMagnitude < 0.12f * 0.12f && ++here > 1) Remove(k);
+                if (!_sand && i < 24 && Same(s.print, p)) { Remove(k); break; }
+                if (s.print.radius < 1.5f * p.radius && s.print.shape == p.shape && (s.print.under - p.under).sqrMagnitude < 0.12f * 0.12f && ++here > (_sand ? 24 : 1)) Remove(k);
                 k = before;
             }
         int at = number % _slots.Length;
@@ -70,10 +72,12 @@ public sealed class SnowPrints
         _slots[at] = new Slot { print = p, number = number, next = -1, before = -1 };
         if (_tiles.TryGetValue(key, out l)) { _slots[l.last % _slots.Length].next = number; _slots[at].before = l.last; l.last = number; }
         else l = new List { first = number, last = number };
-        _tiles[key] = l; Count++; _reach = Mathf.Max(_reach, p.Reach);
+        _tiles[key] = l; Count++; _reach = Mathf.Max(_reach, ReachOf(p));
         if (_next - _oldest > _slots.Length) _oldest = _next - _slots.Length;
         return number;
     }
+    float ReachOf(in SnowPrint p) => _sand ? SandReach(p) : p.Reach;
+    public static float SandReach(in SnowPrint p) => p.along.magnitude + 1.8f * p.radius + 0.34f;     // SandPrint of SandField.hlsl changes nothing beyond
     static bool Same(in SnowPrint a, in SnowPrint b)
     {
         float near = 0.15f * b.radius;
@@ -92,7 +96,7 @@ public sealed class SnowPrints
     public void Clear() { while (_oldest < _next) { if (Get(_oldest, out _)) Remove(_oldest); _oldest++; } }
 
     // Lets go of the oldest, as far as they have filled up, and of any that lie where no snow is now (cm at a place, may be null). A few a call.
-    public void Forget(float fade, System.Func<Vector3, float> depthAt = null)
+    public void Forget(float fade, System.Func<Vector3, float> depthAt = null, float least = 0.003f)
     {
         for (int i = 0; i < 16 && depthAt != null && Count > 0; i++)
         {
@@ -103,7 +107,7 @@ public sealed class SnowPrints
         {
             ref var s = ref _slots[_oldest % _slots.Length];
             if (s.number != _oldest) continue;
-            if (s.print.depth * Mathf.Exp((float)(s.print.fill - Fill) / fade) > 0.003f) return;
+            if (s.print.depth * Mathf.Exp((float)(s.print.fill - Fill) / fade) > least) return;
             Remove(_oldest);
         }
     }
@@ -120,7 +124,7 @@ public sealed class SnowPrints
                 if (!_tiles.TryGetValue(Key(x, z), out var l)) continue;
                 for (int k = l.first; k >= 0 && n < into.Length;)
                 {
-                    ref var s = ref _slots[k % _slots.Length]; float r = s.print.Reach; var p = s.print.under;
+                    ref var s = ref _slots[k % _slots.Length]; float r = ReachOf(s.print); var p = s.print.under;
                     if (p.x + r > from.x && p.x - r < to.x && p.z + r > from.y && p.z - r < to.y) into[n++] = k;
                     k = s.next;
                 }

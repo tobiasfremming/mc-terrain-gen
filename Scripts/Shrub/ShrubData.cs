@@ -219,6 +219,14 @@ public sealed class ShrubBarkGeometry
     // sunk start ring of a lateral is t = 0 and sits inside its parent),
     // z = branch level, w = 0.
     public Vector4[] Uv1;
+    // Joint fillets (GPU trees plan Task 3e, ShrubJoint; null = off: the mesh has no UV2 / UV3, as before). Per vertex:
+    // Uv2 = (the other segment id, t on it, wind weight 0..1, 0): the tree bark variant moves the vertex by
+    // lerp(own frame point, other frame point, weight); 0 = only its own segment. Uv3 = (the parent's U, V in metres at
+    // the nearest parent point, bark weight 0..1, +-that parent ring's girth; negative: the parent's U runs mirrored):
+    // the tree variant height-blends the parent's bark in by the weight (child vertices at a crease; 0 elsewhere). Every
+    // bark LOD of a fillet species carries both (the far LOD all zeros).
+    public Vector4[] Uv2;
+    public Vector4[] Uv3;
     public int[] Indices;
 
     // A vertex of a bark ring (a ring run of a sweep), not of a tip cap (UV0.z 0) or a broken end's cap (UV0.w <= -1).

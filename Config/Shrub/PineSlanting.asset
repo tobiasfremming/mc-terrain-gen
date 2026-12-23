@@ -130,6 +130,8 @@ MonoBehaviour:
     jinVein: 4
     deadApexChance: 0.15
     deadApexKeep: {x: 0.75, y: 0.9}
+    jointFillet: 1
+    jointBlend: 0.8
   barkTileMetres: 1.2
   barkTint: {r: 0.88, g: 0.76, b: 0.66, a: 1}
   youngBarkTint: {r: 0.78, g: 0.52, b: 0.32, a: 1}

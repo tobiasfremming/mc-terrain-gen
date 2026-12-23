@@ -174,7 +174,6 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma shader_feature_local_fragment _ MC_STYLE_SULFUR
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
-            #define SNOW_TERRAIN_LEAN       // the snow without the glitter and the far meadow: with them this shader takes longer to compile than Unity allows
             #include "TerrainVertexFetch.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "CaveLight.hlsl"
@@ -195,7 +194,7 @@ Shader "MarchingCubes/Sand Terrain"
             #include "Biomes/TerrainLighting.hlsl"
             #include "Water/WaterCaustics.hlsl"
             #include "Sky/SkyShadow.hlsl"
-            #include "Sky/SkyWet.hlsl"
+            #include "TerrainRain.hlsl"
 
             // Per-pixel biome weights (1) or per-vertex weights interpolated
             // across the triangle (0). Per-pixel gives exact boundaries on every
@@ -407,12 +406,11 @@ Shader "MarchingCubes/Sand Terrain"
                 sandy = saturate(sandy);
                 float wetAll;   // WaterWetness here, once: the albedo darkening below and the wet specular use it
                 WaterApplyCausticsWet(i.positionWS, n, albedo, wetAll);   // underwater caustics; no-op without water
-                // rain (Sky/SkyWet.hlsl; none underground, little on snow and ice). Under and beside water the ground is wet already
+                // rain (TerrainRain.hlsl; none underground, little on snow and ice). Under and beside water the ground is wet already. Snow: Snow/SnowTerrain.shader
                 SkyWet rain = SkyWetness(i.positionWS, n, saturate(4.0 * MC_CaveSkyV(i.vcol.g) - 3.0) * (1.0 - 0.8 * saturate(surf.cold)));
                 SkyWetPuddles(rain, i.positionWS, n);
                 rain.puddle *= 1.0 - wetAll;
                 rain.soak = max(rain.soak - wetAll, 0.0);
-                rain.snow *= 1.0 - wetAll;   // no snow under water
                 SkyWetAlbedo(rain, 0.9, albedo);
 
                 tnX = half3(tnX.xy + (half2)n.zy, abs(tnX.z) * (half)n.x);
@@ -422,7 +420,7 @@ Shader "MarchingCubes/Sand Terrain"
                 // with the sharpened ones its modules sampled with
                 float3 wN = lerp(w, wS, 1.0 - (float)sandy);
                 float3 nDetail = normalize(tnX.zyx * wN.x + tnY.xzy * wN.y + tnZ.xyz * wN.z);
-                sandy *= (half)(1.0 - max(rain.soak, rain.snow));   // wet sand neither glitters nor sheens, nor does sand under snow
+                sandy *= (half)(1.0 - rain.soak);   // wet sand neither glitters nor sheens
 
                 // large-scale brightness variation to break texture tiling
                 float tv = VNoise(i.positionWS.xz / max(_TintScale, 0.5));
@@ -493,8 +491,7 @@ Shader "MarchingCubes/Sand Terrain"
                 if (nVariance > 1e6) wet = 0.0h;
             #endif
                 color += MC_TerrainSpecular(nDetail, V, mainLight, surf, wet, nVariance) * lerp(1.0h, occ, 0.35h);
-                SkySnowLight(rain, color, i.positionWS, nDetail, n, mainLight.direction, mainLight.color * mainLight.shadowAttenuation, occ);
-                SkyWetFilm(rain, color, i.positionWS, nDetail, n, mainLight.direction, 0.0, occ, 0.0);   // the sun is in the line above
+                SkyWetFilm(rain, color, i.positionWS, nDetail, n, occ);
 
                 // sparse sparkle glints near the sun's mirror direction.
                 // TAA-stable (2026-12-18, T3): with TAA on the view cameras, a
@@ -553,7 +550,6 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma multi_compile_local_vertex _ MC_TERRAIN_PULLED
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
-            #define SNOW_TERRAIN_LEAN       // the snow without the glitter and the far meadow: with them this shader takes longer to compile than Unity allows
             #include "TerrainVertexFetch.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 
@@ -598,7 +594,6 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma multi_compile_local_vertex _ MC_TERRAIN_PULLED
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
-            #define SNOW_TERRAIN_LEAN       // the snow without the glitter and the far meadow: with them this shader takes longer to compile than Unity allows
             #include "TerrainVertexFetch.hlsl"
 
             struct Varyings { float4 positionCS : SV_POSITION; };
@@ -634,7 +629,6 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
-            #define SNOW_TERRAIN_LEAN       // the snow without the glitter and the far meadow: with them this shader takes longer to compile than Unity allows
             #include "TerrainVertexFetch.hlsl"
             #include "DepthNormalsOut.hlsl"
 

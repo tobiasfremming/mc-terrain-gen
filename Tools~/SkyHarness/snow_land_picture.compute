@@ -1,0 +1,50 @@
+// A range of mountains under snow the wind has laid, for snow_land_picture.py.
+#pragma kernel Main
+float4 unity_SHAr, unity_SHAg, unity_SHAb, unity_SHBr, unity_SHBg, unity_SHBb, unity_SHC;
+float3 _WorldSpaceCameraPos;
+#define half float
+#define half3 float3
+#include "../../Shaders/Sky/SkyWet.hlsl"
+#define MC_SNOW_GRAIN
+#include "../../Shaders/Snow/SnowBlow.hlsl"
+float4 _Sun, _SunCol, _View; int2 _Tile;
+float4 _Plumes[64], _PlumeWinds[64]; int _PlumeCount;
+float3 Air(float3 v) { return _SunCol.rgb * SnowBlowSun(dot(v, _Sun.xyz)) + SkyWetSky(float3(0, 1, 0)) * 0.95; }
+Texture2D<float> _Land;     // m, 8 m a texel, 768 x 768 round (0, 1024)
+RWTexture2D<float4> _Out; RWTexture2D<float> _Depth;
+float LandRaw(float2 p)
+{
+    float2 q = clamp((p - float2(0, 1024)) / 8 + 384, 1, 765.99), f = frac(q); int3 i = int3((int2)q, 0);
+    return lerp(lerp(_Land.Load(i), _Land.Load(i, int2(1, 0)), f.x), lerp(_Land.Load(i, int2(0, 1)), _Land.Load(i, int2(1, 1)), f.x), f.y);
+}
+float3 Nor(float2 p, float e) { return normalize(float3(LandRaw(p - float2(e, 0)) - LandRaw(p + float2(e, 0)), 2 * e, LandRaw(p - float2(0, e)) - LandRaw(p + float2(0, e)))); }
+[numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
+{
+    id.xy += _Tile; float2 size; _Out.GetDimensions(size.x, size.y); if (any(id.xy >= (uint2)size)) return;
+    float2 uv = (id.xy + 0.5) / size * 2 - 1; uv.y = -uv.y; uv.x *= size.x / size.y; float cy = cos(_View.x), sy = sin(_View.x), cp = cos(_View.y), sp = sin(_View.y);
+    float3 ez = float3(cp * sy, sp, cp * cy), ex = float3(cy, 0, -sy), ey = cross(ez, ex), d = normalize(ez + ex * uv.x * _View.z + ey * uv.y * _View.z), o = _WorldSpaceCameraPos, p = o; float t = 1; bool hit = false;
+    [loop] for (int k = 0; k < 400; k++) { p = o + d * t; float h = p.y - LandRaw(p.xz); if (h < 0.0006 * t) { hit = true; break; } t += max(0.4 * h, 0.002 * t); if (t > 4500) break; }
+    float3 col = SkyWetSky(d) * 0.95;
+    if (hit)
+    {
+        float3 n = Nor(p.xz, max(5, 0.003 * t)); float f = SkyWetNoise(p * 0.13), g = SkyWetNoise(p * 0.7); n = normalize(n + 0.35 * (float3(SkyWetNoise(p * 0.11 + 5), 0.5, SkyWetNoise(p * 0.11 + 9)) - 0.5) * (1 - smoothstep(0.75, 0.95, n.y)));
+        float shade = 1, s = 14; [loop] for (int j = 0; j < 40; j++) { float3 q = p + _Sun.xyz * s; shade = min(shade, saturate(0.5 + 12 * (q.y - LandRaw(q.xz)) / s)); s *= 1.13; }
+        float3 a = lerp(float3(0.15, 0.125, 0.05), float3(0.11, 0.105, 0.10) * (0.6 + 0.8 * f), smoothstep(0.90, 0.72, n.y + 0.1 * (g - 0.5))) * (0.7 + 0.6 * g), sun = _SunCol.rgb * shade;
+        SkyWet w = SkyWetness(p, n); SkyWetAlbedo(w, 0.6, a); col = a * (sun * saturate(dot(n, _Sun.xyz)) + SkyWetSky(n));
+        SkyWetFilm(w, col, p, n, n, _Sun.xyz, sun, 1, 0); col = lerp(col, SkyWetSky(float3(d.x, 0.12, d.z)) * 1.05, 1 - exp(-t * 0.00016));
+    }
+    float angle = 2 * _View.z / size.y;
+    [branch] if (hit && _BlowWind.z > 0 && t < _BlowWind.w)
+    {
+        float3 n = Nor(p.xz, 5); float a = (1 - smoothstep(0.55, 1, t / _BlowWind.w)) * smoothstep(0.55, 0.85, n.y) * _BlowWind.z * SnowLoose(p) * smoothstep(0.5, 2.5, t);
+        a *= SnowStream(p.xz, ex.xz * angle * t, normalize(d.xz) * angle * t / max(-dot(d, n), 0.04)); a = 0.75 * (1 - exp(-a * clamp(0.35 / max(abs(d.y), 0.08), 0.7, 2.6))); col = lerp(col, Air(d) , a);
+    }
+    [loop] for (int c = 0; c < _PlumeCount; c++)
+    {
+        SnowPlume u = SnowPlumeOf(_Plumes[c], _PlumeWinds[c], o); [branch] if (u.strength < 0.003) continue;
+        float3 m = cross(u.along, u.up); float far = dot(u.root - o, m) / dot(d, m); if (far <= 0 || far > (hit ? t : 1e9)) continue;
+        float3 at = o + d * far - u.root; float2 q = float2(dot(at, u.along) / u.length, dot(at, u.up)); float s = lerp(SNOW_PLUME_ROOT, 1, q.x); if (q.x < 0 || q.x > 1 || q.y < u.low * s || q.y > u.high * s) continue;
+        float a = 0.8 * SnowPlumeAt(u, q, float2(angle * far, 0), float2(0, angle * far)) * saturate(((hit ? t : 1e9) - far) / 6); col = lerp(col, Air(d), a);
+    }
+    _Depth[id.xy] = hit ? t : 1e9; col *= _View.w; col = saturate(col * (2.51 * col + 0.03) / (col * (2.43 * col + 0.59) + 0.14)); _Out[id.xy] = float4(pow(col, 1 / 2.2), 1);
+}

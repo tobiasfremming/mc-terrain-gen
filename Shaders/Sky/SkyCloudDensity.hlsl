@@ -363,6 +363,7 @@ float2 ClTowerCells(float2 flow, float f, float grown, float seed, float3 shapeW
     }
     return result;
 }
+static uint s_clTowers = 255u;      // a bit for each tower that has to be looked at; the march leaves out those its ray does not come near
 float2 ClStorm(float2 rel, float h, float f, float detail, ClLayer l, ClColumn c)
 {
     float2 result = 0.0;
@@ -371,16 +372,26 @@ float2 ClStorm(float2 rel, float h, float f, float detail, ClLayer l, ClColumn c
     bool list = _SkyTowerCount.y > 0.5;
     float2 tile = list ? 0.0 : SkyMod(rel + _SkyCloudL[l.id * 4 + 3].xy, float2(80.0, 80.0)) - 40.0;
     bool near = !list && dot(tile, tile) < edge * edge;
-    [loop] for (int i = 0; i < count && !near; i++) { float2 q = rel - _SkyTowers[i].xy; if (list) q = ClTowerRim(ClFlow(q, l), _SkyTowers[i].z, scale) * edge; near = dot(q, q) < edge * edge; }
+    uint found = 0;
+    [branch] if (list)
+    {
+        [loop] for (uint m = s_clTowers & ((1u << count) - 1u); m != 0; m &= m - 1)
+        {
+            uint i = firstbitlow(m); float2 q = ClTowerRim(ClFlow(rel - _SkyTowers[i].xy, l), _SkyTowers[i].z, scale);
+            if (dot(q, q) < 1.0) found |= 1u << i;
+        }
+        near = found != 0;
+    }
+    else [loop] for (int i = 0; i < count && !near; i++) { float2 q = rel - _SkyTowers[i].xy; near = dot(q, q) < edge * edge; }
     [branch] if (near)      // without the test the reads below cost the whole sky
     {
         float3 shapeW = ClRead(l.id, 1, rel, y * _SkyCloudN[l.id * 6 + 1].x + 0.61);
         float2 env = 0.0;
         if (!list) env = ClTower(ClFlow(tile, l), f, 1.0, shapeW, scale, c);
-        else [loop] for (int j = 0; j < count; j++)
+        else [loop] for (uint m = found; m != 0; m &= m - 1)
         {
-            float2 q = ClFlow(rel - _SkyTowers[j].xy, l), rim = ClTowerRim(q, _SkyTowers[j].z, scale);
-            [branch] if (dot(rim, rim) < 1.0) { float2 e = ClTowerCells(q, f, _SkyTowers[j].z, _SkyTowers[j].w, shapeW, scale); if (e.x > env.x) env = e; }
+            uint j = firstbitlow(m);
+            float2 e = ClTowerCells(ClFlow(rel - _SkyTowers[j].xy, l), f, _SkyTowers[j].z, _SkyTowers[j].w, shapeW, scale); if (e.x > env.x) env = e;
         }
         [branch] if (env.x >= 0.005)
         {

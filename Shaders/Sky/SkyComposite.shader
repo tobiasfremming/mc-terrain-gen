@@ -1,4 +1,4 @@
-// The one composite pass of the sky (Scripts/Sky/SkyAir.cs): air on the opaque things, clouds, optics, god rays: AirCompose in SkyAir.hlsl. Before and after it: SkyGrade.hlsl. Last the ground fog (SkyFog.hlsl) and the beams between leaves (SkyLeafRays.hlsl).
+// The one composite pass of the sky (Scripts/Sky/SkyAir.cs): air on the opaque things, clouds, optics, god rays: AirCompose in SkyAir.hlsl. Before and after it: SkyGrade.hlsl. Last the ground fog (SkyFog.hlsl), the beams between leaves (SkyLeafRays.hlsl) and the glare of the sun (SkyGlare.hlsl). Second pass: one pixel, how much of the sun is seen and where the land under it ends.
 Shader "Hidden/Marching Cubes/Sky Composite"
 {
     SubShader
@@ -19,13 +19,22 @@ Shader "Hidden/Marching Cubes/Sky Composite"
             #include "SkyGrade.hlsl"
             #include "SkyFog.hlsl"
             #include "SkyLeafRays.hlsl"
+            #include "SkyGlare.hlsl"
 
             Texture2D<float4> _AirScene;
 
-            float4 Vert(uint id : SV_VertexID) : SV_POSITION { return GetFullScreenTriangleVertexPosition(id); }
-
-            float4 Frag(float4 p : SV_POSITION) : SV_Target
+            struct V { float4 p : SV_POSITION; nointerpolation float4 at : TEXCOORD0; nointerpolation float4 sun : TEXCOORD1; nointerpolation float4 more : TEXCOORD2; };
+            void Once(inout V o)
             {
+                SkyGlareIn g = (SkyGlareIn)0;
+                [branch] if (_SkyGlareOn.w > 0.5) { s_SkySunDrop = _SkyGlareSeen[uint2(0, 0)].z; if (_SkyGlareOn.x + _SkyGlareOn.y > 0.0) g = SkyGlareOnce(); }
+                o.at = g.at; o.sun = g.sun; o.more = g.more;
+            }
+            V Vert(uint id : SV_VertexID) { V o; o.p = GetFullScreenTriangleVertexPosition(id); Once(o); return o; }
+
+            float4 Frag(V i) : SV_Target
+            {
+                float4 p = i.p;
                 int2 at = (int2)p.xy;
                 float2 uv = p.xy / _AirSize.xy;
                 float3 x = _AirScene[at].rgb;
@@ -33,6 +42,7 @@ Shader "Hidden/Marching Cubes/Sky Composite"
                 [branch] if (_SkyNightEye.x + _SkyNightEye.y > 0.0 && depth != _AirDepthParams.w) x = SkyNightEye(x);
                 [branch] if (_SkyNightEye.w > 0.0 && depth != _AirDepthParams.w) x = SkyDayShade(x);
                 [branch] if (_SkyFogOn.x > 0.5 && depth == _AirDepthParams.w) x = AirStars(x, normalize(AirRay(uv)), SkyFogAt(uv, 1e9).a);
+                [branch] if (_SkyGlareOn.w > 0.5) s_SkySunDrop = _SkyGlareSeen[uint2(0, 0)].z;
                 x = AirCompose(uv, x, depth);
                 [branch] if (_SkyCover.x + _SkyCoverDrift.y > 0.0)
                 {
@@ -58,10 +68,29 @@ Shader "Hidden/Marching Cubes/Sky Composite"
                     x = lerp(x, x * fog.a + fog.rgb, seen);
                 }
                 [branch] if (_SkyLeafOn.x > 0.5) x += SkyLeafRays(uv, depth == _AirDepthParams.w ? 1e9 : 1.0 / max(1e-7, _AirDepthParams.x * depth + _AirDepthParams.y));
+                [branch] if (i.sun.r + i.more.y > 0.0) { SkyGlareIn g; g.at = i.at; g.sun = i.sun; g.more = i.more; x += SkyGlare(normalize(AirRay(uv)), g); }
                 // the camera's picture has 6 bits a colour (blue 5): the prototype's dither, one step of it
                 float n = frac(52.9829189 * frac(dot(p.xy, float2(0.06711056, 0.00583715)))) - 0.5;
                 return float4(max(0.0, x * (1.0 + _AirParts.w * n * float3(1.0, 1.0, 2.0) / 96.0)), 1.0);
             }
+            ENDHLSL
+        }
+        Pass
+        {
+            Name "SkyGlareSeen"
+            Cull Off ZWrite Off ZTest Always
+
+            HLSLPROGRAM
+            #pragma target 5.0
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #define SKY_COMPOSE
+            #include "SkyAir.hlsl"
+            #include "SkyFog.hlsl"
+            #include "SkyGlare.hlsl"
+            float4 Vert(uint id : SV_VertexID) : SV_POSITION { return GetFullScreenTriangleVertexPosition(id); }
+            float4 Frag() : SV_Target { return SkyGlareLook(); }
             ENDHLSL
         }
     }

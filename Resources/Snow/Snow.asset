@@ -19,19 +19,20 @@ MonoBehaviour:
   softness: 0.75
   glitter: 1
   sparkle: 1
-  glints: 1.8
-  glintSize: 1.15
+  glints: 9
+  glintSize: 1
   glintSpread: 1.5
   glintReach: 130
   glintColour: 0.6
-  glintFine: 0.5
-  glintContrast: 0
+  glintFine: 1.2
+  glintContrast: 0.1
   glintEvening: 0.25
   glintOnGrass: 0.7
   surface: 1
   thickest: 0.45
   uneven: 0.5
   hollows: 0.7
+  windLays: 1
   printDepth: 1
   rim: 0.25
   refill: 1
@@ -39,3 +40,6 @@ MonoBehaviour:
   compute: {fileID: 7200000, guid: c2737ca6fa7d4c0a91ce2649c824cd2b, type: 3}
   groundShader: {fileID: 4800000, guid: a37a5affa9ff45e0877c1bec0f9d8c78, type: 3}
   surfaceShader: {fileID: 4800000, guid: b722ab64b0364307822f89e730c3b0c7, type: 3}
+  terrainShader: {fileID: 4800000, guid: 6b1f0d3c5e8a4f27a9c4d2e7f1038b56, type: 3}
+  streamShader: {fileID: 4800000, guid: c3dd1403285844528ac5069b4de4e966, type: 3}
+  plumeShader: {fileID: 4800000, guid: 730c7ffd230b46bf9effc647f1d26ef2, type: 3}

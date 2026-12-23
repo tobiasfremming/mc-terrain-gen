@@ -1,0 +1,88 @@
+// Prints in sand round the viewer (Scripts/Snow/SandField.cs): 16 m of 8 mm texels and 64 m of 3 cm ones. Texels belong to places and repeat over the world. All heights lie
+// in the maps as they were at the map's own time; the wind has worn them since, by exp(-how much the place wears * the wear since then), and whoever reads them reckons with that.
+// How much a place has been dug over does not wear: it only counts where there is some height left.
+#pragma kernel CSPrint
+#pragma kernel CSPrintWide
+#pragma kernel CSAge
+#pragma kernel CSAgeShown
+#pragma kernel CSLift
+#pragma kernel CSSettle
+#pragma kernel CSLay
+#include "SandField.hlsl"
+RWTexture2D<uint> _SandRawOut; Texture2D<uint> _SandRaw;                // as pressed: height 16 bits, dug over 8, wet 8
+RWTexture2D<float> _SandWideOut;                                      // the wide one: only the height
+RWTexture2D<float> _SandNearOut;                                      // height as it has slid: what is shown
+RWTexture2D<float2> _SandSlideOut; Texture2D<float2> _SandSlide;        // while it slides: height, how much higher than its neighbour a texel may be
+Texture2D<float> _SandWears; SamplerState sampler_LinearRepeat;
+StructuredBuffer<SandFoot> _SandFeet;
+int4 _SandRect;                          // texels: from, how many
+int4 _SandList;                          // from, how many; z 1: made anew from memory
+float4 _SandAt;                          // x m a texel, y texels a side, z wear since the map's own time, w how far what is shown goes towards what it is to be
+
+float2 SandPlace(int2 c) { return (c + 0.5) * _SandAt.x; }
+int2 SandTexel(int2 c) { return c & ((int)_SandAt.y - 1); }
+float SandWear(float2 p) { return _SandWears.SampleLevel(sampler_LinearRepeat, (0.5 * p + 0.5) / 32.0, 0); }
+float3 SandUnpack(uint a) { return float3(f16tof32(a & 0xffff), ((a >> 16) & 0xff) / 255.0, (a >> 24) / 255.0); }
+uint SandPack(float3 a) { uint2 b = (uint2)(saturate(a.yz) * 255.0 + 0.5); return f32tof16(a.x) | b.x << 16 | b.y << 24; }
+
+float3 SandAll(float2 p, float3 a)
+{
+    if (_SandList.y <= 0) return a;
+    float wears = SandWear(p), last = _SandList.z ? _SandFeet[_SandList.x].when.x : 0.0;
+    [loop] for (int i = 0; i < _SandList.y; i++)
+    {
+        SandFoot f = _SandFeet[_SandList.x + i]; a.x *= exp(wears * (last - f.when.x)); last = f.when.x;
+        float2 was = a.xy; SandPrint(p, f, a.x, a.y); if (a.y > was.y) a.z = f.when.y;
+    }
+    a.x *= exp(wears * last); return a;
+}
+[numthreads(8, 8, 1)]
+void CSPrint(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _SandRect.zw)) return; int2 c = _SandRect.xy + (int2)id.xy, t = SandTexel(c);
+    float3 a = 0.0; if (!_SandList.z) a = SandUnpack(_SandRawOut[t]);
+    _SandRawOut[t] = SandPack(SandAll(SandPlace(c), a));
+}
+[numthreads(8, 8, 1)]
+void CSPrintWide(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _SandRect.zw)) return; int2 c = _SandRect.xy + (int2)id.xy, t = SandTexel(c);
+    float3 a = 0.0; if (!_SandList.z) a.x = _SandWideOut[t];
+    _SandWideOut[t] = SandAll(SandPlace(c), a).x;
+}
+
+// The map's own time is now
+[numthreads(8, 8, 1)]
+void CSAge(uint3 id : SV_DispatchThreadID)
+{
+    int2 c = _SandRect.xy + (int2)id.xy, t = SandTexel(c); float left = exp(-SandWear(SandPlace(c)) * _SandAt.z);
+    float3 a = SandUnpack(_SandRawOut[t]); a.x *= left; _SandRawOut[t] = SandPack(a);
+}
+[numthreads(8, 8, 1)]
+void CSAgeShown(uint3 id : SV_DispatchThreadID) { int2 c = _SandRect.xy + (int2)id.xy; _SandWideOut[SandTexel(c)] *= exp(-SandWear(SandPlace(c)) * _SandAt.z); }
+
+// What is steeper than it can stand slides, to the grain: what one place loses its neighbour gets
+[numthreads(8, 8, 1)]
+void CSLift(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _SandRect.zw)) return; int2 c = _SandRect.xy + (int2)id.xy; float3 a = SandUnpack(_SandRaw[SandTexel(c)]);
+    _SandSlideOut[id.xy] = float2(a.x, SandHow(a.z).x * _SandAt.x * exp(SandWear(SandPlace(c)) * _SandAt.z));
+}
+[numthreads(8, 8, 1)]
+void CSSettle(uint3 id : SV_DispatchThreadID)
+{
+    int2 c = (int2)id.xy; if (any(c >= _SandRect.zw)) return; float2 a = _SandSlide[c]; float sum = 0.0;
+    [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++) if (x || y)
+    {
+        float2 b = _SandSlide[clamp(c + int2(x, y), 0, _SandRect.zw - 1)]; float d = b.x - a.x, may = 0.5 * (a.y + b.y) * (x && y ? 1.4142 : 1.0);
+        sum += sign(d) * max(abs(d) - may, 0.0) * (x && y ? 0.05 : 0.11);
+    }
+    _SandSlideOut[c] = float2(a.x + sum, a.y);
+}
+// _SandList.xy: where in what has slid the rectangle begins
+[numthreads(8, 8, 1)]
+void CSLay(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _SandRect.zw)) return; int2 t = SandTexel(_SandRect.xy + (int2)id.xy); float want = _SandSlide[(int2)id.xy + _SandList.xy].x;
+    _SandNearOut[t] = _SandAt.w < 1.0 ? lerp(_SandNearOut[t], want, _SandAt.w) : want;
+}

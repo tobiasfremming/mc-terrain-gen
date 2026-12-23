@@ -513,6 +513,12 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float deadApexChance = 0f;
     [Tooltip("Share of the leader's length still living below the dead apex (the apex starts at the first node above it).")]
     public Vector2 deadApexKeep = new Vector2(0.6f, 0.85f);
+
+    [Header("Joint fillets (off: jointFillet false; GPU trees plan 2026-12-23 Task 3e)")]
+    [Tooltip("Branches grown together instead of tubes stuck into tubes: denser rings around every sprout, the child's rings buried in the parent clipped, and the bark pushed out onto a smooth fillet (smin of the two tubes) at each fork, with the parent's bark blended up the child's base and the crotch stretching in the wind (tree bark variant only). LOD0 and LOD1; the far LOD and the tube path keep plain joints. Off = the old joints, bit for bit.")]
+    public bool jointFillet = false;
+    [Tooltip("Fillet blend radius in the smaller local radius (child base / parent at the sprout): 0.6 a tight natural crotch .. 1.0 a soft one; above ~1.2 the crotch swells.")]
+    [Range(0.3f, 1.5f)] public float jointBlend = 0.8f;
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the

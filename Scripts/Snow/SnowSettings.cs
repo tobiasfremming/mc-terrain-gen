@@ -22,8 +22,8 @@ public class SnowSettings : ScriptableObject
     public float glitter = 1f;
     [Range(0f, 3f), Tooltip("How bright they are.")]
     public float sparkle = 1f;
-    [Range(0f, 10f), Tooltip("How many.")]
-    public float glints = 1.8f;
+    [Range(0f, 20f), Tooltip("How many.")]
+    public float glints = 9f;
     [Range(0.7f, 2.5f), Tooltip("How big: 1 is about two pixels, however far away. Below 1 they may flicker.")]
     public float glintSize = 1.15f;
     [Range(0.5f, 4f), Tooltip("How far round the way of the sun they are seen.")]
@@ -32,8 +32,8 @@ public class SnowSettings : ScriptableObject
     public float glintReach = 130f;
     [Range(0f, 1f), Tooltip("Hints of the rainbow.")]
     public float glintColour = 0.6f;
-    [Range(0f, 1f), Tooltip("How bright the many small ones between the few bright ones are.")]
-    public float glintFine = 0.5f;
+    [Range(0f, 2f), Tooltip("How bright the many small ones between the few bright ones are.")]
+    public float glintFine = 1.2f;
     [Range(0f, 0.4f), Tooltip("How much darker the snow under a high sun is between them, so that they are seen at noon.")]
     public float glintContrast = 0.13f;
     [Range(0f, 3f), Tooltip("How many more there are when the sun is low.")]
@@ -51,6 +51,10 @@ public class SnowSettings : ScriptableObject
     [Range(0f, 1.5f), Tooltip("How much of it gathers in hollows and is missing on bumps.")]
     public float hollows = 0.7f;
 
+    [Header("Wind")]
+    [Tooltip("The wind over hills and mountains lays it: crests and windward slopes thin, lee sides and hollows deep. Off: as it fell.")]
+    public bool windLays = true;
+
     [Header("Prints")]
     [Range(0f, 1f), Tooltip("How far a foot presses it down: 1 to the ground, but for a thin packed layer.")]
     public float printDepth = 1f;
@@ -64,5 +68,10 @@ public class SnowSettings : ScriptableObject
     [Header("Parts")]
     public ComputeShader compute;
     public Shader groundShader;
+    public Shader terrainShader;
     public Shader surfaceShader;
+    [Tooltip("Loose snow over the ground in a strong wind. None: it does not blow.")]
+    public Shader streamShader;
+    [Tooltip("The same, off the crests of mountains.")]
+    public Shader plumeShader;
 }

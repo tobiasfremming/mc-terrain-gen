@@ -2,6 +2,7 @@
 #pragma kernel CSGrain
 #pragma kernel CSDrifts
 #pragma kernel CSMeadow
+#pragma kernel CSLand
 #pragma kernel CSCompose
 #pragma kernel CSPress
 #pragma kernel CSFine
@@ -53,6 +54,16 @@ void CSDrifts(uint3 id : SV_DispatchThreadID)
     _DriftsOut[id.xy] = float2(SnDrift(u + float2(e, 0)) - SnDrift(u - float2(e, 0)), SnDrift(u + float2(0, e)) - SnDrift(u - float2(0, e))) * (0.045 / (2.0 * e));
 }
 
+// The snow the wind has laid (SnowLand.cs), on its way from what it was to what it will be: under the weather's 64 rows of _SnowMap
+Texture2D<float4> _LandPair;      // 1 is 4
+RWTexture2D<float2> _LandOut; float _LandBlend;
+[numthreads(8, 8, 1)]
+void CSLand(uint3 id : SV_DispatchThreadID)
+{
+    float4 v = 4.0 * _LandPair.Load(int3(id.xy, 0));
+    _LandOut[id.xy + uint2(0, 64)] = float2(lerp(v.x, v.y, _LandBlend), lerp(v.z, v.w, _LandBlend));
+}
+
 // What still stands out of so much snow (SkySnowMeadow): a thousand made-up blades of the meadow for every depth, by the numbers the drawn ones have.
 RWTexture2D<float4> _MeadowOut;
 float4 _MeadowBlades;       // x height (m), y how much it varies (share), z blades a m2 x their mean width (1 / m)
@@ -80,7 +91,7 @@ int2 _GroundAt;             // world texel of its first one
 int4 _Rect;                 // world texel of the first one to do, and how many
 float4 _Lies;               // x depth (m), y world y it is meant for, z more of it a metre higher (share), w m from which there is a surface at all
 float4 _Drift;              // xy the way the wind blows (its length 0..1: how much it carries), z how uneven it lies, w how much hollows gather
-float4 _Fill;               // x what is left of a print since this place was done last, 0..1; z 1 = new here: no prints
+float4 _Fill;               // x what is left of a print since this place was done last, 0..1; y 1 = the snow may lie otherwise than the last time; z 1 = new here: no prints
 RWTexture2D<float> _TopOut, _ThickOut, _PressOut;
 float _WaterCount, _WaterLevels[8];
 float4 _WaterCentres[8], _WaterRadii[8], _WaterUps[8], _WaterFieldWetRect;
@@ -135,6 +146,12 @@ float SnFresh(int2 t, float2 p, float g, float depth)
     float n = SnNoise(p * 0.21, 0, 11) * 0.6 + SnNoise(p * 0.67, 0, 12) * 0.4;
     float hold = smoothstep(0.60, 0.86, up + 0.10 * (n - 0.5)) * (1.0 - smoothstep(0.55, 0.9, edge));      // steep ground sheds it, and nothing hangs over an edge
     float d = depth * clamp(1.0 + (g - _Lies.y) * _Lies.z, 0.0, 2.5);
+    [branch] if (_SnowLandAt.w > 0.0)
+    {
+        // as SnowLayer has it for the ground further off: first how much lies there, then no thicker than the ground is raised
+        float laid = SnowLand(p) * max(0.01 * _SnowHere.x / max(_Lies.x, 1e-4), 1.0);
+        d *= laid > 1.0 ? min(laid, max(_SnowFar.x / max(d, 1e-4), 1.0)) : laid;
+    }
     // behind what stands in the wind it gathers, on the windward side it is swept off
     float2 w = _Drift.xy; float lee = 0.0;
     [branch] if (dot(w, w) > 1e-4)
@@ -150,6 +167,8 @@ float SnFresh(int2 t, float2 p, float g, float depth)
 }
 
 float SnDive(float thick) { return 0.03 * (1.0 - smoothstep(0.0, 0.02, thick)); }     // where there is none it dives under the ground
+// Snow that gets thinner takes its prints along, each a share of its depth: what is packed under a foot is not gone before the rest. On top of a print it only gets thicker.
+float SnThinner(float fresh, float was) { return _Fill.y > 0.5 && was > 1e-4 ? saturate(fresh / was) : 1.0; }
 void SnWrite(int2 c, float g, float fresh, float press)
 {
     float thick = max(fresh + press, 0.0);
@@ -166,7 +185,7 @@ void CSCompose(uint3 id : SV_DispatchThreadID)
     if (g < -1e5) { _PressOut[c] = 0.0; _ThickOut[c] = 0.0; _TopOut[c] = -1e4; return; }
     float fresh = SnFresh(t, p, g, _Lies.x), press = 0.0;
     // a share of itself, and nothing from its neighbours: so a print pressed again from memory (SnowPrints.cs) is the same as one that has lain here all the time
-    if (_Fill.z < 0.5) press = max(_PressOut[c] * _Fill.x, -fresh);
+    if (_Fill.z < 0.5) press = max(_PressOut[c] * _Fill.x * SnThinner(fresh, _ThickOut[c] - _PressOut[c]), -fresh);
     SnWrite(c, g, fresh, press);
 }
 
@@ -227,12 +246,14 @@ float SnWall(float deep) { return 0.42 * min(deep, 0.12) + 0.80 * max(deep - 0.1
 // The press (m) that comes out of the press that was, under this foot.
 float SnPrint(float2 p, float now, float g, float press, bool fine)
 {
-    float fresh = now * SnThen(p, g), r = _Foot.w, own = 7.3 * _FootShape.w, shallow, d = SnOutline(p, fine, shallow);
+    // in thinner snow than it was made in: made in that, and the whole of it thinner by as much (SnThinner)
+    float then = SnThen(p, g), thin = max(then, 1.0); now *= thin; press *= thin;
+    float fresh = now * min(then, 1.0), r = _Foot.w, own = 7.3 * _FootShape.w, shallow, d = SnOutline(p, fine, shallow);
     // what is left under it is packed; its underside, or that, whichever is higher
     // deep snow bears before one is through it: a firm floor, a little uneven
     float left = max(min(_FootTo.z * fresh, 0.5), min(clamp(0.22 * fresh, 0.015, 0.03) + max(fresh - 0.14, 0.0) * (0.22 + 0.16 * SnNoise(p * 2.6, 0, 30)), 0.6 * fresh));
     float want = max(_Foot.y, g + left) - (g + fresh);
-    if (want >= 0.0) return press;
+    if (want >= 0.0) return press / thin;
     want *= 1.0 - shallow;
     float deep = -want, wall, f, rough = 1.0 / (1.0 + 7.0 * max(deep - 0.06, 0.0));      // on a long wall crumbs would be ribs
     [branch] if (_FootShape.x == 0.0 || !fine && _FootShape.x == 3.0)
@@ -256,7 +277,7 @@ float SnPrint(float2 p, float now, float g, float press, bool fine)
     if (fine) lumps = 0.8 * lumps + 0.2 * SnNoise(p * 34.0, 0, 29);
     bool smooth0 = press > -0.004 * e;
     float shape = e * (want * f + (smooth0 ? ring * min(_FootTo.w * deep, 0.035) * (0.35 + 0.65 * lumps) : 0.0));
-    [branch] if (_FootWas.z > 0.5) return max(shape < 0.0 ? min(press, shape) : smooth0 ? max(press, shape) : press, -now);
+    [branch] if (_FootWas.z > 0.5) return max(shape < 0.0 ? min(press, shape) : smooth0 ? max(press, shape) : press, -now) / thin;
     // Every foot shakes down what stands round it, broken snow more than whole, and no edge is left between two pits: in the end a trodden, lumpy floor, a little
     // higher than the last foot went. So the order counts, and that every print is made once: SnowField.cs does a place again from memory when a foot has come to rest.
     float bed = min(-e * (fresh - left - min(0.18 * fresh, 0.045)), 0.0), part = smoothstep(min(0.10 + 0.9 * fresh, 0.45), 0.0, d);
@@ -267,7 +288,7 @@ float SnPrint(float2 p, float now, float g, float press, bool fine)
         press = min(low, max(low - 0.25 * h * h * k, bed));
     }
     else if (smooth0) press += shape;
-    return max(press, -now);
+    return max(press, -now) / thin;
 }
 
 float SnPrints(float2 p, float now, float g, float press, bool fine)
@@ -307,6 +328,13 @@ float2 SnBase(float2 p)
     }
     return s;
 }
+// How deep the snow was when this texel was written: its height is thick - SnDive(thick) over the ground, which only rises with thick.
+float SnFineWas(int2 c, float g)
+{
+    float up = _FineTopOut[c] - g, a = 0.0, b = 0.02;
+    [branch] if (up >= b) a = up; else { [loop] for (int i = 0; i < 12; i++) { float m = 0.5 * (a + b); if (m - SnDive(m) < up) a = m; else b = m; } }
+    return a - _FinePressOut[c];
+}
 void SnWriteFine(int2 c, float2 b, float press) { _FinePressOut[c] = press; _FineTopOut[c] = b.x + press - SnDive(b.y + press); }
 
 [numthreads(8, 8, 1)]
@@ -314,7 +342,7 @@ void CSFine(uint3 id : SV_DispatchThreadID)
 {
     if (any((int2)id.xy >= _Rect.zw)) return;
     int2 t = _Rect.xy + (int2)id.xy, c = SnWrapFine(t); float2 b = SnBase((t + 0.5) * _SnowFine.x);
-    float press = _Fill.z < 0.5 ? _FinePressOut[c] * _Fill.x : 0.0;
+    float press = _Fill.z < 0.5 ? _FinePressOut[c] * _Fill.x * SnThinner(b.y, SnFineWas(c, b.x - b.y)) : 0.0;
     SnWriteFine(c, b, max(press, -b.y));
 }
 

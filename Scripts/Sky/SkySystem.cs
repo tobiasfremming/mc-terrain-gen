@@ -41,7 +41,7 @@ public class SkySystem : MonoBehaviour
 
     static readonly int kSun = Shader.PropertyToID("_SkySun"), kMoon = Shader.PropertyToID("_SkyMoon"), kWorld = Shader.PropertyToID("_SkyWorld"), kExposure = Shader.PropertyToID("_SkyExposure"),
         kTime = Shader.PropertyToID("_SkyTime"), kPlace = Shader.PropertyToID("_SkyPlace"), kAirA = Shader.PropertyToID("_SkyAirA"), kAirB = Shader.PropertyToID("_SkyAirB"),
-        kLut = Shader.PropertyToID("_SkyLutSize"), kView = Shader.PropertyToID("_SkyViewSize"), kStars = Shader.PropertyToID("_SkyStars");
+        kLut = Shader.PropertyToID("_SkyLutSize"), kView = Shader.PropertyToID("_SkyViewSize"), kStars = Shader.PropertyToID("_SkyStars"), kDiscs = Shader.PropertyToID("_SkyDiscs");
     // the order they run in, whatever the order they come in
     static readonly string[] kOrder = { "SkyAtmosphere", "SkyClouds", "SkyAurora", "SkyWeather", "SkyAir" };
     const float kLightTopKm = 4f;   // the light falls on the ground: from higher up it does not get any whiter
@@ -212,7 +212,7 @@ public class SkySystem : MonoBehaviour
         Restore();
         Overcast = 0f;
         // shaders see a table size of 0: there is no sky
-        foreach (int id in new[] { kSun, kMoon, kWorld, kExposure, kTime, kPlace, kAirA, kAirB, kLut, kView, kStars }) Shader.SetGlobalVector(id, Vector4.zero);
+        foreach (int id in new[] { kSun, kMoon, kWorld, kExposure, kTime, kPlace, kAirA, kAirB, kLut, kView, kStars, kDiscs }) Shader.SetGlobalVector(id, Vector4.zero);
     }
 
     // ---- frame --------------------------------------------------------------------------------------------------------
@@ -284,6 +284,7 @@ public class SkySystem : MonoBehaviour
         Shader.SetGlobalVector(kAirA, SkyAtmosphere.AirA(a)); Shader.SetGlobalVector(kAirB, SkyAtmosphere.AirB(a));
         Shader.SetGlobalVector(kLut, SkyAtmosphere.LutSize); Shader.SetGlobalVector(kView, SkyAtmosphere.ViewSize);
         Shader.SetGlobalVector(kStars, new Vector4(a.starBrightness, a.starDensity, a.starTwinkle, a.meteorRate));
+        Shader.SetGlobalVector(kDiscs, new Vector4(a.sunSize, a.moonSize, 1f, 0f));
     }
 
     // ---- light on the scene -------------------------------------------------------------------------------------------

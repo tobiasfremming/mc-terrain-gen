@@ -55,3 +55,7 @@ A made-up land with trees through `SkyFog.compute` and the composite's own fragm
 The project's own oaks (`leaf_wood.py` reads the prototypes and draws them with OpenGL, package moderngl) on a made-up land, with a shadow map as URP's (2 cascades of 1024), through `SkyLeafRays.compute`, `SkyFog.compute` and the composite's own fragment function:
 `python Tools~/SkyHarness/leaf_picture.py --out C:/scratch --view edge,noon,damp,lone,fog,away,open,moon` writes each with and `_without`, in fog also `_old` (the fog's own coarse shafts);
 `--set damp=0.5` and so on (W in the script), `--time` for ms.
+
+## Sun, moon and glare: sun_picture.py
+`python Tools~/SkyHarness/sun_picture.py --out C:/scratch --view noon,hazy,cloud,trees,low,set,full,half,thin,mlow,mfog --set sun=3 moon=4 glare=1`: the drawn discs and the glare over
+fog_picture.py's land. `--adapter basic` runs it on the processor (Windows' software renderer) while the graphics card is busy; `--time` for ms. The cloud is made up.

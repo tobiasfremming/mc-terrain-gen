@@ -19,6 +19,14 @@ The V10 sky: the user's Shadertoy sky (`docs/SkyWeather/Reference/ShadertoyV9_9`
 - `SkyAtmosphere`: transmittance and multiple scattering (made when the air changes), sky view (when the sun or the altitude has moved).
   `SkyAirTable` is a small CPU copy for the light on the scene: nothing is read back from the GPU.
 - `SkyBackground.shader` is the skybox: air, sun, moon, stars, meteors, twilight band (`SkyCelestial.hlsl`).
+- The sun and the moon are drawn larger than they are: `sunSize` (3), `moonSize` (4), 1 = real. Only the picture; light, dusk, haze and halo keep the real
+  `SKY_SUN_RADIUS`. Near the horizon the larger sun sinks a little lower, so its last edge goes when the real one and its light do (`SkySunSeen`). Its brightness
+  is held at what the film shows as white (`SkySunBright`), so it is a pale disc through thin cloud. By day the haze round it is held back,
+  in the evening the sky within some 15 degrees gets deeper (gold, orange, red): the film bleaches it to the sun's own brightness, or the disc drowns in it. The disc
+  stays the brightest thing; only in the last degree its lower edge goes red (`SkySunOn`). Check: scene brightness of the disc is 2.5 to 10 times the sky 2 degrees off.
+- Where there is a composite it draws the sun, not the skybox (`_SkyDiscs.w`, set per camera by `SkyAir`): it knows the depth. The land hides the sun as far as one
+  still sees it (`AirSunFree`), and where the land ends under the horizon (a hill, the end of the world) the sun sets there (`SkyGlareDrop`, `s_SkySunDrop`).
+- The moon has a face from about 2 on (`SkyMoonFace`), north to the celestial pole, and earthshine.
 - The reflection cubemap is a 64 px probe, a face a frame. Realtime probes are off in the project's quality settings; `SkySystem` switches them on while
   it runs.
 - `SkyAurora`: a texture per camera. `SkyAir` puts it on the sky; without a `SkyAir`, `SkyFeature` does (`SkyAuroraAdd.shader`).
@@ -87,6 +95,9 @@ next to nothing, else wet plains look like a lake. No keyword, no sampler, a few
   exactly: it needs no TAA. In ground fog it takes the trees' shadow out of the fog's own sunlight (`_FogSunOut`), and the fog's coarser tree shadow stays off. Settings `leafRays`, `leafDamp`,
   `leafReach`. Only what casts into the shadow map makes beams: real leaves do, far cards do not, and nothing does past the shadow distance (50 m). No shadow map, no caster or a closed
   cover: no passes. Pictures: `Tools~/SkyHarness/leaf_picture.py`.
+- Glare (`SkyGlare.hlsl`, `sunGlare` 0..2): a soft glow and a few fine rays round the sun, a faint glow round the moon, over everything before them. How much of the
+  drawn disc is seen (48 places: depth, clouds, ground fog, horizon) goes into one pixel per camera, eased over 0.08 s, with the end of the land under the sun (0.8 s); out of the picture it fades within 0.3 of half
+  its size. Pictures: `Tools~/SkyHarness/sun_picture.py`.
 
 ## Brightness: one exposure, one tone curve
 - `exposure = eye x noon scale`. The eye is the prototype's `meter()`; the noon scale makes the sun `noonSun` (1.4) at a clear noon.

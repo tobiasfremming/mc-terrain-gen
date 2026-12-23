@@ -5,7 +5,7 @@ Settings with tooltips: `Resources/Snow/Snow.asset`. By hand: the slider in the 
 
 **On everything**: `Shaders/Sky/SkyWet.hlsl`, in the calls that make things wet. Patches first, in the grain of one small texture, then closed; melts from the south side and
 the thin places and leaves wet ground. A shader that must stay clear of it sets `rain.snow = 0` (toon, water); creatures take a dusting. How deep it is stands in
-`Sky/SnowDepth.hlsl`, which vertex and compute shaders can include too. **Every terrain and rock variant compiles both files: a change costs minutes.**
+`Sky/SnowDepth.hlsl`, which vertex and compute shaders can include too. **Every rock variant compiles both files: a change costs minutes.** The terrain does not, see below.
 
 **Soft snow round the viewer**: `SnowField`, 72 m of 4.7 cm texels in three textures (top, thickness, prints), 18 m of 1.2 cm ones
 close by where a print has its shape, and a mesh of five rings raised to them, 30 m far.
@@ -15,6 +15,7 @@ close by where a print has its shape, and a mesh of five rings raised to them, 3
   of tiles (`SnowTiles`). One that comes in is laid and gets all its prints in one frame (one dispatch, a list of prints), the nearest first; until then it does not
   count: `_SnowFieldAt.y` and `_SnowFine.w` reach only as far as all is done, and beyond that the next coarser snow shows. What is on the screen is always what the
   memory gives, to the texel: a print loses a share of itself, not mm. When the depth has changed by 1 cm, tiles are made again; after a leap all is laid in one frame.
+  In thinner snow than it was made in a print is a share of the depth (`SnThinner`, `thin` in `SnPrint`), so what is packed in it is not bare before the rest; in deeper snow it stays as many mm.
 - Prints work on each other: a foot shakes down what stands round it, so many of them end in a trodden, lumpy floor, a third of the depth thick in deep snow. So their
   order counts and each may be made only once: a foot that is going down (`_landing`) is drawn with `goesOn`, and when it rests its surroundings are made again from memory.
 - Steep ground, edges and water carry none; hollows and the lee of stones more. No collider changes: one stands on the ground, the snow is round one's feet.
@@ -28,17 +29,45 @@ close by where a print has its shape, and a mesh of five rings raised to them, 3
 the place alone, so chunks and LODs stay closed. Over the last 7 m the soft surface goes over into it. Drifts are slopes from one small texture, laid down twice (`SkySnowDrift`), near and far. Trails: `SnowTrail`,
 half a metre a texel, 224 m far, from the same remembered prints; only darker, no shape. Colliders are not raised.
 
+**The wind over the land** (`windLays`): `SnowLand` works out, on a thread of its own, what share of the snow lies at every place: windward slopes and crests thin, the lee, hollows and the edge behind a
+crest deep, steep faces bare with their snow at the foot. 256 x 256 cells of 16 m and as many of 64 m round the viewer, 1 beyond 8 km. From the ground of the `WindSystem` and its wind of the last
+three hours. `SnowLandView` asks when that has turned or the viewer is 256 m on, and goes over in 40 s (4 s at the start and after a jump of the clock; what comes late at the start takes 40).
+- It is in the rows from 64 on of `_SnowMap` (`_SnowLandAt`), and `SnowLand(xz)` in SnowDepth.hlsl multiplies by it: terrain, grass, trees and the soft surface; `SnowSystem.DepthAt` the same in C#.
+- Elsewhere than in WindLab and on the generated terrain the wind blows over a country that is not on the screen. No `WindSystem`: as it fell.
+- Prints fill faster where it is swept, hardly in the lee.
+
+**Loose snow** (`SnowBlow`): fresh, below about 0 degrees, wind over 6 m/s: streamers over the ground, 160 m far, laid on what the depth texture shows (`SnowStreams.shader`); over 8 m/s plumes from up to
+48 crests (`SnowPlumes.shader`, a card each; only in the game's world). Both read y of the same map: how freely it blows. No shadow falls on plumes but that of clouds.
+
 **Grass**: `Shaders/Snow/SnowGrass.hlsl`. A dusting on the tips; from 1 cm on the blades bow, the tall ones first; from 6 lie down, and what lies under the snow is culled. One tuft in 35 m2 stays, frozen.
 Beside a print they are trodden down. `CSCull` works it out once a blade (`_BladeSnow`), `Grass.shader` only bends. Another shader that draws from `_Blades` must bind `_BladeSnow`.
 
-**Beyond the last blade** the ground stands in for them (`SkySnowMeadow` in GrassLabGround and SandTerrain): how much of the blades still shows and how white they are, for every depth, in a
+**Beyond the last blade** the ground stands in for them (`SkySnowMeadow` in GrassLabGround and SnowTerrain.shader): how much of the blades still shows and how white they are, for every depth, in a
 table of 64 texels (`CSMeadow`). Blades and table share `Shaders/Snow/SnowBlade.hlsl`: change a blade under snow there only. Who draws grass calls `SnowSystem.Grass(...)` every frame. Its share of
-white is in the albedo, so `lit` goes down with it: both would count twice. `_SnowLandAt` (SnowDepth.hlsl) is a place for the snow the wind moves; nobody sets it yet.
+white is in the albedo, so `lit` goes down with it: both would count twice.
 
-**Glitter** (`SkySnowGlitter`): one crystal in every cell of a lattice on the ground, each shines for a narrow angle. Cells grow with the distance, so there are as many on the screen everywhere. Snow that is
-only in the albedo (blades, shrubs, the meadow far off) has it too, on a blade it sways with it (`SkyWet.still`); plants and trees have none, their shader knows no shade. How many, how bright, how big, how far round the sun, how far off, colour: all in `Snow.asset`, heading Glitter, and none of it
-needs a shader compile. In the labs the slider "glitter" (over the grass softness) turns all of it from 0 to 4; the asset's own value is 1. What looks right goes into the asset.
+**The generated terrain** knows nothing of snow: `SandTerrain` compiles for ten minutes, again for every changed byte in a file it includes. Its snow is a drawing of its own over the same chunks
+(`Shaders/Snow/SnowTerrain.shader`, `SnowOver`, `TerrainDrawList.Over`), three seconds to compile, only while snow lies. What SandTerrain still has is in two files to be left alone: `TerrainGround.hlsl`
+(vertices up and down: the snow's height, the same formula as `SnowRaise`, **change both**, `ground_check.py` compares them; and `_GroundMap`, any height C# likes round the viewer, for sand and mud) and `TerrainRain.hlsl` (rain, a copy of
+SkyWet's). The rocks still compile SkyWet.hlsl.
+
+**Glitter** (`SkySnowGlitter`): crystals in the cells of two lattices turned against each other, each shines for a narrow angle; a pixel or so, few bigger, in clusters. Cells grow with the distance, so there
+are as many on the screen everywhere. Snow that is only in the albedo (blades, shrubs, the meadow far off) has it too, on a blade it sways with it (`SkyWet.still`); plants and trees have none, their shader
+knows no shade. All of it is set in `Snow.asset`, heading Glitter, without a shader compile. In the labs the slider "glitter" turns all of it from 0 to 4; the asset's own value is 1.
 
 **Trees far off**: the baked cards carry a snow mask (`PlantPrototypeBaker`); after pulling, plants need baking once.
 
-Pictures and times without the Editor: `Tools~/SkyHarness/snow_picture.py`, `snow_far_picture.py` (far out, with grass), `snow_field_picture.py` (`--test`: stayed against remembered, a much trodden place, the slider down and up), `snow_cost.py`.
+**Sand** (`SandSystem`, `Resources/Snow/Sand.asset`): prints on the generated terrain where it is nothing but Sand style, less the harder it is, none on rock. The same feet (`SnowTracks`), memory (`SnowPrints`, one of
+its own) and tiles as in snow. What a foot pushes away stands round it as a wall.
+- `SandShape` works each print out once, from the sand as it lies there: how deep, and how high the wall must be to hold `keep` of what has gone. It does that on a coarse map; the factors at the end of `Press` are measured
+  on what the shader lays (`sand_field_picture.py`). **Change a shape in SandField.hlsl and SandShape.cs, both.**
+- `SandField.compute` presses the prints in their order and lets steep sand slide, 30 steps: that is the dear part, so a foot's sand comes in two goes and a trail's every third frame. 16 m of 8 mm, 64 m of 3 cm.
+- Wind and rain wear them (`wear`, `rainWear`): the maps keep heights as of a time of their own and readers multiply. Crests faster than hollows. No new ones under more than `snowKeepsOff` of snow.
+- `SandPrints.shader` draws the chunks once more where there are prints (`TerrainDrawList.Prints`), traces the sand and shades it with SandTerrain's own includes: **what changes in SandTerrain's fragment must change there.**
+  Triangles with no print near are dropped in the vertex shader; that counts on cells of at most 1 m within `reach`. Pixels that come out as the ground are dropped before the shading.
+- Depth: walls are written in the prepass up to 12 m off, hollows cannot be (the chunk's own depth is nearer). So a foot stands at the height of the ground, over its print, and what is below the ground in a hollow is hidden.
+  While snow lies no walls are written. Colliders and terrain stay as they are, and `FootprintEmitter` is quiet there (`quietTerrainPrints`).
+
+Pictures and times without the Editor: `Tools~/SkyHarness/snow_picture.py`, `snow_far_picture.py` (far out, with grass), `snow_field_picture.py` (`--test`: stayed against remembered, a much trodden place, the slider down and up), `snow_cost.py`,
+`snow_land_picture.py` (a range the wind has swept; its input comes from SnowLand, run in a console).
+Sand: `sand_field_picture.py` (how much lies round the prints; `--test`: made against remembered), `sand_pass_picture.py` (the pass itself, with depth priming as URP has it, and its times).

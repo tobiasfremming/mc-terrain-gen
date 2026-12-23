@@ -38,6 +38,7 @@ public static class Program {
       if (d.Parts.Length > 0) Parts(d, s);
       if (s.shellInner > 0f) CoreModel(d, s, skel, seed);
       if (seed == vseeds[0]) TubeChecks(d, s);
+      if (seed == vseeds[0]) Fillet(s, skel, seed);
       if (args.Length > 1) Dump(d, args[1] + "/dump_" + seed + ".txt");
     }
     return 0;
@@ -165,6 +166,18 @@ public static class Program {
     Console.WriteLine($"     TUBETEST rings {rings} (sunk {sunk}) worst centre {wc * 1000f:F4} mm radius {wr * 1000f:F4} mm at {at} | joints {joints} bad {bad} order {order} (wind moved them up to {moved * 100f:F1} cm) | leaf base {wl * 1000f:F3} mm | NaN {nanT}");
   }
 
+  // GPU trees Task 3e (2026-12-23): joint fillets (ShrubJoint.Check = TreeTests Fillet_*) on the first variant seed: the
+  // build with fillets, without the offset (rings + streams only) and with ShrubJoint off; LOD0 / LOD1 triangle deltas.
+  static void Fillet(ShrubBuildSettings s, LSkeleton skel, uint seed) {
+    if (!ShrubJoint.Active(s)) { Console.WriteLine("     fillet: off"); return; }
+    bool sc = ShrubBuild.ShellCoreEnabled; ShrubBuild.ShellCoreEnabled = false;   // the default build
+    string fail;
+    ShrubJoint.Stats st;
+    try { fail = ShrubJoint.Check(() => ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape), out st); }
+    finally { ShrubBuild.ShellCoreEnabled = sc; }
+    Console.WriteLine($"     FILLET {(fail == null ? "ok" : "FAIL " + fail)} | {st}");
+  }
+
   // GPU trees Task 2 (2026-12-23): trunk sections on the first stem (segment 0's axis): its level-0 ring sides per bark LOD,
   // max/min radius about the centroid of its LOD0 ring nearest 1.3 m up, and the buttress ratio = the max radius of its
   // lowest ring above the stem base over that of its ring nearest buttressHeightRadii x base radius up (1.00-ish: round).
@@ -290,7 +303,7 @@ public static class Program {
     void Arr<T>(T[] a) where T : struct { if (a == null) return; int n = System.Runtime.InteropServices.Marshal.SizeOf<T>(); var buf = new byte[n * a.Length];
       var hd = System.Runtime.InteropServices.GCHandle.Alloc(a, System.Runtime.InteropServices.GCHandleType.Pinned);
       try { System.Runtime.InteropServices.Marshal.Copy(hd.AddrOfPinnedObject(), buf, 0, buf.Length); } finally { hd.Free(); } B(buf); }
-    void G(ShrubBarkGeometry g) { Arr(g.Positions); Arr(g.Normals); Arr(g.Tangents); Arr(g.Uv0); Arr(g.Uv1); Arr(g.Indices); }
+    void G(ShrubBarkGeometry g) { Arr(g.Positions); Arr(g.Normals); Arr(g.Tangents); Arr(g.Uv0); Arr(g.Uv1); Arr(g.Indices); Arr(g.Uv2); Arr(g.Uv3); }   // Uv2 / Uv3: joint fillets only (null otherwise: older digests stand)
     Arr(d.Segments); Arr(d.DepthStart); Arr(d.Volumes); Arr(d.Leaves); Arr(d.Tubes); Arr(d.Parts); G(d.BarkGeometry); foreach (var g in d.BarkLodGeometry) G(g);
     if (d.Cores.Length > 0) { Arr(d.Cores); Arr(d.CoreBind); }   // shell + core (2026-12-22): only when built, so older digests stand
     return h;

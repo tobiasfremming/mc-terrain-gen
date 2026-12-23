@@ -27,6 +27,12 @@ public class SkyAtmosphereSettings
     [Tooltip("The ground's colour, linear: light it throws back into the air, and what is seen below the horizon.")]
     public Vector3 groundAlbedo = new Vector3(0.12f, 0.13f, 0.10f);
 
+    [Header("Sun and moon")]
+    [Tooltip("How large the sun is drawn, times its real size (half a degree). Only what is seen: light, dusk and dawn stay as they are.")]
+    [Range(1f, 10f)] public float sunSize = 3f;
+    [Tooltip("How large the moon is drawn, times its real size (half a degree). From about 2 on its face shows.")]
+    [Range(1f, 10f)] public float moonSize = 4f;
+
     [Header("Night")]
     [Range(0f, 8f)] public float starBrightness = 1f;
     [Range(0f, 3f)] public float starDensity = 1f;

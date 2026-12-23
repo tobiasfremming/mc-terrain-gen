@@ -325,10 +325,21 @@ float3 AirStars(float3 x, float3 d, float fogT)
     {
         float3 points = max(0.0, x - SkyRadiance(d, _AirEye.w, false) * _SkyExposure.x);
         float keep = smoothstep(0.35, 1.0, fogT);
-        x -= points * (1.0 - max(keep * keep * fogT, smoothstep(0.10, 0.02, length(d - _SkyMoon.xyz))));
+        x -= points * (1.0 - max(keep * keep * fogT, smoothstep(0.10, 0.02, length(d - _SkyMoon.xyz) - SkyMoonSeenRadius() + SKY_MOON_RADIUS)));
     }
     return x;
 }
+
+// How much of a thing km away has become the sky behind it, where the world ends.
+float AirGone(float3 ray, float km)
+{
+    float2 flat = abs(ray.xz) / length(ray) * km * 1000.0; float gone = smoothstep(_SkyHaze.z, _SkyHaze.w, max(flat.x, flat.y));
+    return max(_SkyHaze.w > 0.0 ? gone : 0.0, _AirUp.w > 0.0 ? smoothstep(_AirRight.w, _AirUp.w, km * 1000.0 / length(ray)) : 0.0);
+}
+// The sun shines through land only where nothing is left of it to see.
+float AirSunFree(float gone) { return smoothstep(0.8, 1.0, gone); }
+
+static const float2 AIR_BOW_LAND = float2(1.0, 6.0);      // km: before land nearer than x there is no rainbow, from y on all of it
 
 // scene(): x is the picture so far (scene brightness: the opaque things and the sky with sun, moon and stars), depth the raw depth there.
 float3 AirCompose(float2 uv, float3 x, float depth)
@@ -337,20 +348,19 @@ float3 AirCompose(float2 uv, float3 x, float depth)
     float km = AirKm(depth, ray), exposure = max(_SkyExposure.x, 1e-6), gone = 0.0;
     float3 open = 0.0;
     x /= exposure;
-    [branch] if (km >= AIR_FAR) { float3 none; x = AirBelow(x, d, none); if (_AirParts.z > 0.5) x += SkyAurora(uv); }
+    [branch] if (km >= AIR_FAR) { float3 none; x = AirBelow(x, d, none); if (_SkyDiscs.w > 0.5) x = SkySunOn(x, d, _AirEye.w, 1.0); if (_AirParts.z > 0.5) x += SkyAurora(uv); }
     else
     {
         [branch] if (_AirParts.z > 0.5) x += SkyAuroraGround(d, _SkyAirB.xyz);
         [branch] if (_SkyHaze.x > 0.0) { SkyHaze a = SkyHazeTo(_AirEye.x, d, km); x = x * a.T + a.light; }
         // where the world ends it has become the sky behind it
-        float2 flat = abs(d.xz) * km * 1000.0;
-        gone = smoothstep(_SkyHaze.z, _SkyHaze.w, max(flat.x, flat.y));
-        gone = max(_SkyHaze.w > 0.0 ? gone : 0.0, _AirUp.w > 0.0 ? smoothstep(_AirRight.w, _AirUp.w, km * 1000.0 / length(ray)) : 0.0);
+        gone = AirGone(ray, km);
         [branch] if (gone > 0.0)
         {
             float3 sky = SkyRadiance(d, _AirEye.w, false);
             if (_AirParts.z > 0.5) sky += SkyAurora(uv);
             [branch] if (d.y < SkyHorizon(_AirEye.x)) sky = AirBelow(sky, d, open); else sky = AirBehind(sky, d, open);
+            [branch] if (_SkyDiscs.w > 0.5) sky = SkySunOn(sky, d, _AirEye.w, AirSunFree(gone));       // the sun sets behind land one still sees
             // under the horizon the open sky beside it has the rays and the rain of its own direction, and so has the land
             open.z *= smoothstep(-0.003, 0.0, d.y - SkyHorizon(_AirEye.x));
 #if SKY_AIR_PRECIP
@@ -388,6 +398,9 @@ float3 AirCompose(float2 uv, float3 x, float depth)
         [branch] if (_AirParts.y > 0.5 && dot(onRain, 1.0) > 1e-7)
         {
             float3 bow = SkyOpticsRainbow(d, _SkySun.xyz, SkyOpticsAA(degrees(_AirEye.w)), dark);
+            // before land the bow only adds, and goes out towards the near ground: there its foot stood as dark red and green on the trees
+            float sky = km >= AIR_FAR ? 1.0 : gone;
+            bow *= lerp(smoothstep(AIR_BOW_LAND.x, AIR_BOW_LAND.y, km), 1.0, sky); dark *= sky;
             x = max(0.0, x + onRain * (bow - 0.66 * SkyRainPhase(dot(d, _SkySun.xyz)) * dark));
         }
     }

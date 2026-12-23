@@ -7,7 +7,7 @@ using Object = UnityEngine.Object;
 // The soft snow round the viewer: 72 m of 4.7 cm texels that hold the height of the snow and what has been pressed into it, and 18 m of 1.2 cm ones close by, where
 // a print has its shape (Shaders/Snow/SnowField.compute); and the surface drawn from them (SnowSurface.shader). Texels belong to places in the world, so a print never
 // moves. What leaves a window is pressed again from memory (SnowPrints) when it comes back: tile by tile (SnowTiles), each in one go and shown only then. SnowSystem owns it and lets go of it without snow.
-public sealed class SnowField
+public sealed class SnowField : ISoftGround
 {
     public const int N = 1536, Step = 64;      // texels: a side; a tile, and how far the window jumps
     public const float Texel = 3f / 64f, Side = N * Texel, Reach = 30f, Fade = 7f;      // m
@@ -23,6 +23,7 @@ public sealed class SnowField
         public float depth, height, perMetre;   // m of snow, the world y that is meant for, how much more of it a metre higher
         public Vector2 drift;                   // where the wind blows it, length 0..1
         public float fill;                      // m that prints fill in this frame
+        public int land; public bool quickly;   // SnowLandView.Step: how the wind has laid it has changed; and by much
     }
     static SnowField s_active;
     static readonly int kField = Shader.PropertyToID("_SnowField"), kFieldAt = Shader.PropertyToID("_SnowFieldAt"), kMesh = Shader.PropertyToID("_SnowMesh"),
@@ -33,9 +34,9 @@ public sealed class SnowField
         kFine = Shader.PropertyToID("_SnowFine"), kFineTop = Shader.PropertyToID("_SnowFineTop"), kFinePress = Shader.PropertyToID("_SnowFinePress"),
         kFineTopOut = Shader.PropertyToID("_FineTopOut"), kFinePressOut = Shader.PropertyToID("_FinePressOut"),
         kWaterWet = Shader.PropertyToID("_WaterFieldWet"), kWaterFloor = Shader.PropertyToID("_WaterFieldFloor"),
-        kHere = Shader.PropertyToID("_SnowHere"), kLook = Shader.PropertyToID("_SnowLook"), kArea = Shader.PropertyToID("_SnowArea"), kMap = Shader.PropertyToID("_SnowMap"), kFar = Shader.PropertyToID("_SnowFar"),
+        kHere = Shader.PropertyToID("_SnowHere"), kLook = Shader.PropertyToID("_SnowLook"), kArea = Shader.PropertyToID("_SnowArea"), kMap = Shader.PropertyToID("_SnowMap"), kFar = Shader.PropertyToID("_SnowFar"), kLandAt = Shader.PropertyToID("_SnowLandAt"),
         kTrailAt = Shader.PropertyToID("_SnowTrailAt"), kTrail = Shader.PropertyToID("_SnowTrail");
-    internal static Vector4 Here, Look, Area, Far; internal static Texture Map;      // the globals of the same names, from SnowSystem, for BindGrass
+    internal static Vector4 Here, Look, Area, Far, Land; internal static Texture Map;      // the globals of the same names, from SnowSystem, for BindGrass
 
     readonly SnowSettings _s;
     readonly ComputeShader _cs;
@@ -72,7 +73,7 @@ public sealed class SnowField
     public SnowField(SnowSettings s, SnowPrints prints)
     {
         _prints = prints;
-        _s = s; _cs = s.compute; _kCompose = _cs.FindKernel("CSCompose"); _kPress = _cs.FindKernel("CSPress"); _kFine = _cs.FindKernel("CSFine"); _kPressFine = _cs.FindKernel("CSPressFine");
+        _landOf = new int[_wide.Count]; _s = s; _cs = s.compute; _kCompose = _cs.FindKernel("CSCompose"); _kPress = _cs.FindKernel("CSPress"); _kFine = _cs.FindKernel("CSFine"); _kPressFine = _cs.FindKernel("CSPressFine");
         _top = Make("Snow, top", N); _thick = Make("Snow, thickness", N); _press = Make("Snow, prints", N); _fineTop = Make("Snow, top close by", FineN); _finePress = Make("Snow, prints close by", FineN);
         _ground = new SnowGround(s.groundShader, N);
         _feetBuffer = new ComputeBuffer(MaxList, 64);
@@ -107,7 +108,7 @@ public sealed class SnowField
 
     // Something presses into the snow: the middle of its underside (world), its radius, half its length along the ground (which is also the way it points); how much of
     // the snow it leaves lying 0..1 and how high a rim it pushes up, a share of the depth; its shape close by. Remembered also where no window is.
-    public bool Press(Vector3 under, float radius, Vector2 along, float leave, float rim, SnowShape shape = SnowShape.Round, int side = 1, int toes = 0)
+    public bool Press(Vector3 under, float radius, Vector2 along, float leave, float rim, SnowShape shape = SnowShape.Round, int side = 1, int toes = 0, bool stands = false)
     {
         if (_depth <= 0.01f || _newCount >= _new.Length) return false;
         int n = _prints.Add(new SnowPrint
@@ -141,12 +142,13 @@ public sealed class SnowField
 
         // A leap (the slider, much snow at once, other ground) is laid everywhere in one frame, so no edge runs over the snow. What only creeps goes in turns.
         float depth = Mathf.Min(w.depth, _s.thickest);
-        bool leap = Mathf.Abs(depth - _laid) > 0.002f || (w.drift - _drift).sqrMagnitude > 0.0025f; _depth = depth;
+        bool leap = Mathf.Abs(depth - _laid) > 0.002f || (w.drift - _drift).sqrMagnitude > 0.0025f || w.quickly && w.land != _land; _depth = depth; _land = w.land;
         _list = 0;
         if (leap) { _laid = depth; _drift = w.drift; }
 
         cmd.SetComputeVectorParam(_cs, kField, new Vector4(Texel, N, 1f / Side, 1f)); cmd.SetComputeVectorParam(_cs, kFine, FineVector);
         cmd.SetComputeVectorParam(_cs, kLies, new Vector4(_depth, w.height, w.perMetre, Mathf.Clamp(0.01f * _s.closedAt + 0.005f, 0.02f, 0.05f)));
+        cmd.SetComputeVectorParam(_cs, kLandAt, Land); cmd.SetComputeVectorParam(_cs, kHere, Here); cmd.SetComputeVectorParam(_cs, kFar, Far);
         cmd.SetComputeVectorParam(_cs, kDrift, new Vector4(_drift.x, _drift.y, _s.uneven, _s.hollows));
         _ints2[0] = at.x; _ints2[1] = at.y; cmd.SetComputeIntParams(_cs, kGroundAt, _ints2);
         Texture wet = Or(Shader.GetGlobalTexture(kWaterWet)), floor = Or(Shader.GetGlobalTexture(kWaterFloor));
@@ -155,8 +157,8 @@ public sealed class SnowField
 
         if ((leap || other) && _wide.Open < _wide.Count)
         {
-            Compose(cmd, at.x, at.y, N, N, 1f, false); Fine(cmd, fineAt.x, fineAt.y, FineN, FineN, 1f, false);
-            for (int i = 0; i < _wide.Count; i++) _wide.Laid(i, _depth, other);
+            Compose(cmd, at.x, at.y, N, N, 1f, false, true); Fine(cmd, fineAt.x, fineAt.y, FineN, FineN, 1f, false, true);
+            for (int i = 0; i < _wide.Count; i++) { _wide.Laid(i, _depth, other); _landOf[i] = _land; }
             for (int i = 0; i < _near.Count; i++) _near.Laid(i, _depth, other);
         }
         Age(cmd, w.fill > 0.001f);
@@ -200,6 +202,7 @@ public sealed class SnowField
     }
     Vector3 _viewer;
     float _laid = -1f;       // the depth all was laid for in one go, the last time
+    int _land; readonly int[] _landOf;       // SnowLandView.Step, now and of the wide tiles
     Vector4 FineVector => new Vector4(FineTexel, FineN, 1f / FineSide, _fineReach);
 
     // What is not known yet or has to be done again: laid afresh, and in the same frame every print that is remembered there, in the order they were made. The nearest first.
@@ -215,7 +218,7 @@ public sealed class SnowField
     }
     int Again(CommandBuffer cmd, SnowTiles t, int i, bool fine)
     {
-        var c = t.Corner(i); t.Done(i, _depth, _fill);
+        var c = t.Corner(i); t.Done(i, _depth, _fill); if (!fine) _landOf[i] = _land;
         return Again(cmd, c.x, c.y, t.Size, t.Size, t.Texel, fine);
     }
     int Again(CommandBuffer cmd, int x, int z, int w, int h, float texel, bool fine)
@@ -258,7 +261,7 @@ public sealed class SnowField
         for (int k = 0; k < t.Count && left > 0; k++)
         {
             int i = t.Turn(); if (!t.Ready(i)) continue;
-            float fill = (float)(_fill - t.Fill(i)); bool deeper = !fine && Mathf.Abs(t.Lay(i) - _depth) > 0.0003f;
+            float fill = (float)(_fill - t.Fill(i)); bool deeper = !fine && (Mathf.Abs(t.Lay(i) - _depth) > 0.0003f || _landOf[i] != _land);
             if (!deeper && (!prints || fill < 0.0001f)) continue;
             left--; Age(cmd, t, i, fine);
         }
@@ -267,23 +270,25 @@ public sealed class SnowField
     {
         var c = t.Corner(i); int n = t.Size; float stays = Mathf.Exp((float)(t.Fill(i) - _fill) / FadeOver); t.Aged(i, _fill);
         if (fine) { Fine(cmd, c.x, c.y, n, n, stays, false); return; }
-        Compose(cmd, c.x, c.y, n, n, stays, false);
-        if (Mathf.Abs(t.Lay(i) - _depth) < 1e-6f) return;
+        bool other = Mathf.Abs(t.Lay(i) - _depth) >= 1e-6f || _landOf[i] != _land;
+        Compose(cmd, c.x, c.y, n, n, stays, false, other);
+        if (!other) return;
         // the fine ones on it, and two more all round, whose curve reaches into it
-        t.Laid(i, _depth, false);
+        t.Laid(i, _depth, false); _landOf[i] = _land;
         int x0 = Mathf.Max(_fineAt.x, 4 * (c.x - 2)), x1 = Mathf.Min(_fineAt.x + FineN, 4 * (c.x + n + 2)), z0 = Mathf.Max(_fineAt.y, 4 * (c.y - 2)), z1 = Mathf.Min(_fineAt.y + FineN, 4 * (c.y + n + 2));
-        if (x1 > x0 && z1 > z0) Fine(cmd, x0, z0, x1 - x0, z1 - z0, 1f, false);
+        if (x1 > x0 && z1 > z0) Fine(cmd, x0, z0, x1 - x0, z1 - z0, 1f, false, true);
     }
 
-    void Compose(CommandBuffer cmd, int x, int z, int w, int h, float stays, bool fresh)
+    // other: the snow may be thinner than the last time, and the prints with it
+    void Compose(CommandBuffer cmd, int x, int z, int w, int h, float stays, bool fresh, bool other = false)
     {
-        cmd.SetComputeVectorParam(_cs, kFill, new Vector4(stays, 0f, fresh ? 1f : 0f, 0f));
+        cmd.SetComputeVectorParam(_cs, kFill, new Vector4(stays, other ? 1f : 0f, fresh ? 1f : 0f, 0f));
         Rect(cmd, x, z, w, h);
         cmd.DispatchCompute(_cs, _kCompose, (w + 7) / 8, (h + 7) / 8, 1);
     }
-    void Fine(CommandBuffer cmd, int x, int z, int w, int h, float stays, bool fresh)
+    void Fine(CommandBuffer cmd, int x, int z, int w, int h, float stays, bool fresh, bool other = false)
     {
-        cmd.SetComputeVectorParam(_cs, kFill, new Vector4(stays, 0f, fresh ? 1f : 0f, 0f));
+        cmd.SetComputeVectorParam(_cs, kFill, new Vector4(stays, other ? 1f : 0f, fresh ? 1f : 0f, 0f));
         Rect(cmd, x, z, w, h);
         cmd.DispatchCompute(_cs, _kFine, (w + 7) / 8, (h + 7) / 8, 1);
     }
@@ -337,7 +342,7 @@ public sealed class SnowField
     }
     void Under(CommandBuffer cmd, int k, Texture wet, Texture floor)
     {
-        cmd.SetComputeTextureParam(_cs, k, kGround, _ground.Texture); cmd.SetComputeTextureParam(_cs, k, kWaterWet, wet); cmd.SetComputeTextureParam(_cs, k, kWaterFloor, floor);
+        cmd.SetComputeTextureParam(_cs, k, kMap, Map != null ? Map : Texture2D.blackTexture); cmd.SetComputeTextureParam(_cs, k, kGround, _ground.Texture); cmd.SetComputeTextureParam(_cs, k, kWaterWet, wet); cmd.SetComputeTextureParam(_cs, k, kWaterFloor, floor);
     }
 
     // For GrassScatter.compute's cull, which drops blades that lie under the snow (Shaders/Snow/SnowGrass.hlsl). Without snow: bound all the same, and off.
@@ -348,7 +353,7 @@ public sealed class SnowField
         cmd.SetComputeVectorParam(cs, kFieldAt, on ? f.FieldAt(f._viewer) : Vector4.zero);
         cmd.SetComputeTextureParam(cs, kernel, kThick, on ? f._thick : Texture2D.blackTexture);
         cmd.SetComputeTextureParam(cs, kernel, kPress, on ? f._press : Texture2D.blackTexture);
-        cmd.SetComputeVectorParam(cs, kHere, Here); cmd.SetComputeVectorParam(cs, kLook, Look); cmd.SetComputeVectorParam(cs, kArea, Area); cmd.SetComputeVectorParam(cs, kFar, Far);
+        cmd.SetComputeVectorParam(cs, kHere, Here); cmd.SetComputeVectorParam(cs, kLook, Look); cmd.SetComputeVectorParam(cs, kArea, Area); cmd.SetComputeVectorParam(cs, kFar, Far); cmd.SetComputeVectorParam(cs, kLandAt, Land);
         cmd.SetComputeTextureParam(cs, kernel, kMap, Map != null ? Map : Texture2D.blackTexture);
         cmd.SetComputeVectorParam(cs, kTrailAt, SnowTrail.At); cmd.SetComputeTextureParam(cs, kernel, kTrail, SnowTrail.Texture);
     }
