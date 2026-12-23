@@ -88,6 +88,14 @@ namespace TerrainGen.Tests
             var l = Lands(); var bad = ScriptableObject.CreateInstance<LandType>(); var all = new[] { l[0], bad, null, l[1] }; Assert.AreSame(l[1], GroundLab.Next(all, l[0], 1)); Assert.AreSame(l[0], GroundLab.Next(all, l[1], -1)); Assert.AreSame(l[0], GroundLab.Next(all, l[1], 1)); Assert.IsNull(GroundLab.Next(new[] { bad }, bad, 1));
         }
 
+        [Test] public void BackGoesTheWayYouCame()
+        {
+            var l = Lands(); GroundLab.View V(int i, bool above, int seed) => new GroundLab.View { ground = l[i].flat, land = l[i], above = above, seed = seed };
+            var t = new GroundLab.Trail(); Assert.IsFalse(t.Back(out _), "nowhere to go at first"); t.Left(V(0, false, 1)); t.Left(V(0, true, 1)); t.Left(V(1, true, 2)); Assert.AreEqual(3, t.Count);
+            Assert.IsTrue(t.Back(out var v)); Assert.AreSame(l[1], v.land); Assert.AreEqual(2, v.seed, "the same place, not only the same land"); Assert.IsTrue(t.Back(out v)); Assert.IsTrue(v.above); Assert.IsTrue(t.Back(out v)); Assert.IsFalse(v.above, "down on the ground again"); Assert.AreSame(l[0].flat, v.ground); Assert.IsFalse(t.Back(out _));
+            for (int i = 0; i < 500; i++) t.Left(V(0, false, i)); Assert.LessOrEqual(t.Count, 100); Assert.IsTrue(t.Back(out v)); Assert.AreEqual(499, v.seed, "the oldest are dropped, not the newest");
+        }
+
         [Test] public void EveryLandWithRocksHasItsCounts() { foreach (var l in Lands()) { var g = GroundLab.RockGround(l, null); bool rocks = l.name != "Sulfur"; Assert.AreEqual(rocks, g != null && g.rocks != null, l.name); if (rocks) Assert.AreEqual(g.rocks.name, GroundLab.RocksOf(l, g).style, l.name); } }
     }
 }

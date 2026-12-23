@@ -21,6 +21,7 @@ One ground fills the scene, on a real land with its rocks, or the land is seen f
 | Esc / click beside the panel | free the mouse / take it back |
 | N, B | next, previous ground (from above: land) |
 | L | the land from above, and back |
+| Backspace | back to the view before, as often as you like |
 | M | map: off, grounds, hardness (blue soft, red hard) |
 | P | plants and grass, off at first because they hide the ground |
 | H | hide the panel |

@@ -65,8 +65,8 @@ public class CaveLab : MonoBehaviour
              "Its window starts on the search centre and moves to a site outside it when you go there; springs sit at the cave stream heads and fall tops. " +
              "Keys: K spring where you look, J rain, H fast-forward, R digs.")]
     public bool useWaterField = true;
-    [Tooltip("The Gems water (GemsCaveLake) in the lake nearest you, in place of all the other water here. Under trial: the streams and the other lakes stay dry. Read at Start.")]
-    public bool gemsLake;
+    [Tooltip("The Gems water (GemsCaveLake) in the lake nearest you, or round the stretch of stream nearest you, in place of all the other water here. One such place has water at a time. Off: the older water. Read at Start.")]
+    public bool gemsLake = true;
     public ComputeShader waterFieldSim, waterFieldColumns;
     public Shader waterFieldShader;
     [Tooltip("The water field's surface (null: by name / path).")]

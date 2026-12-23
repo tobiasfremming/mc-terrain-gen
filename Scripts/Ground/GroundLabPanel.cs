@@ -17,7 +17,7 @@ public sealed class GroundLabPanel : MonoBehaviour
 
     void Update()
     {
-        if (Input.GetKeyDown(KeyCode.H)) s_hidden = !s_hidden; if (Input.GetKeyDown(KeyCode.N)) Step(1); if (Input.GetKeyDown(KeyCode.B)) Step(-1); if (Input.GetKeyDown(KeyCode.P)) _lab.Plants = !_lab.Plants; if (Input.GetKeyDown(KeyCode.M)) _lab.Map = (LandMap.Kind)(((int)_lab.Map + 1) % 3);
+        if (Input.GetKeyDown(KeyCode.H)) s_hidden = !s_hidden; if (Input.GetKeyDown(KeyCode.Backspace)) GroundLab.Back(); if (Input.GetKeyDown(KeyCode.N)) Step(1); if (Input.GetKeyDown(KeyCode.B)) Step(-1); if (Input.GetKeyDown(KeyCode.P)) _lab.Plants = !_lab.Plants; if (Input.GetKeyDown(KeyCode.M)) _lab.Map = (LandMap.Kind)(((int)_lab.Map + 1) % 3);
         if (Input.GetKeyDown(KeyCode.L)) { if (_lab.FromAbove) GroundLab.Open(_lab.Ground, _lab.Land); else GroundLab.OpenLand(_lab.Land); }
     }
 
@@ -31,8 +31,10 @@ public sealed class GroundLabPanel : MonoBehaviour
     void OnGUI()
     {
         if (_lab == null || _lab.Land == null || _lab.Ground == null) return;       // the scene is about to load again
+        if (GroundLab.LookIsBeingBuilt) GUI.Box(new Rect(Screen.width * 0.5f - 230f, 12f, 460f, 44f), "Unity is still building shaders. A land seen for the first time\nis blue and cyan until its own is ready, up to a few minutes.");
         if (s_hidden) { GUI.Label(new Rect(12f, 8f, 200f, 22f), "H: panel"); return; }
         GUILayout.BeginArea(Box, GUI.skin.box); _scroll = GUILayout.BeginScrollView(_scroll);
+        GUI.enabled = GroundLab.CanGoBack; if (GUILayout.Button("back to where you were (Backspace)")) GroundLab.Back(); GUI.enabled = true;
         if (_lab.FromAbove) LandPart(); else GroundPart();
         GUILayout.Space(8f); EditPart(); GUILayout.EndScrollView(); GUILayout.EndArea();
     }
@@ -42,24 +44,32 @@ public sealed class GroundLabPanel : MonoBehaviour
         var g = _lab.Ground; GUILayout.Label($"<b>{g.displayName}</b> on {_lab.Land.displayName}", Rich);
         GUILayout.Label(_lab.Spot.share >= 0.6f ? $"{100f * _lab.Spot.share:0} % of the ground round the start is {g.displayName.ToLowerInvariant()}" : $"Only {100f * _lab.Spot.share:0} % of the ground round the start is {g.displayName.ToLowerInvariant()}: this land has little of it");
         GUILayout.BeginHorizontal(); if (GUILayout.Button("< B")) Step(-1); if (GUILayout.Button("another place")) GroundLab.OtherPlace(); if (GUILayout.Button("N >")) Step(1); GUILayout.EndHorizontal();
-        for (int i = 0; i < _lab.grounds.Length; i++)
-        {
-            if (i % 3 == 0) GUILayout.BeginHorizontal(); var o = _lab.grounds[i]; if (o == null) { GUILayout.Label("(missing)", GUILayout.Width(kW / 3f - 14f)); if (i % 3 == 2 || i == _lab.grounds.Length - 1) GUILayout.EndHorizontal(); continue; } bool has = GroundLab.LandsOf(o).Count > 0; GUI.enabled = has && o != g; if (GUILayout.Button(has ? o.displayName : o.displayName + " (no land)", GUILayout.Width(kW / 3f - 14f))) GroundLab.Open(o); GUI.enabled = true;
-            if (i % 3 == 2 || i == _lab.grounds.Length - 1) GUILayout.EndHorizontal();
-        }
+        Grounds(g);
         GUILayout.Space(6f); Drag(g, "hardness", "hardness"); Own(g, "footprint", "footprints", g.Print); Own(g, "liveWater", "washed away by water", g.Wash); Own(g, "slowErosion", "holds against erosion", g.Resist); Drag(g, "steepest", "steepest it lies");
         GUILayout.Label("Water digging here comes later."); Rocks();
         GUILayout.Space(6f); GUILayout.Label("Its lands, from above:"); foreach (var l in GroundLab.LandsOf(g)) if (GUILayout.Button(l.displayName)) GroundLab.OpenLand(l);
         GUILayout.Label("Its lands, on the ground:"); foreach (var l in GroundLab.LandsOf(g)) { GUI.enabled = l != _lab.Land; if (GUILayout.Button(l.displayName)) GroundLab.Open(g, l); GUI.enabled = true; }
     }
 
+    // now: the one you stand on, not to be pressed
+    void Grounds(GroundType now)
+    {
+        for (int i = 0; i < _lab.grounds.Length; i++)
+        {
+            if (i % 3 == 0) GUILayout.BeginHorizontal(); var o = _lab.grounds[i]; if (o == null) { GUILayout.Label("(missing)", GUILayout.Width(kW / 3f - 14f)); if (i % 3 == 2 || i == _lab.grounds.Length - 1) GUILayout.EndHorizontal(); continue; } bool has = GroundLab.LandsOf(o).Count > 0; GUI.enabled = has && o != now; if (GUILayout.Button(has ? o.displayName : o.displayName + " (no land)", GUILayout.Width(kW / 3f - 14f))) GroundLab.Open(o); GUI.enabled = true;
+            if (i % 3 == 2 || i == _lab.grounds.Length - 1) GUILayout.EndHorizontal();
+        }
+    }
+
     void LandPart()
     {
         var l = _lab.Land; GUILayout.Label($"<b>{l.displayName}</b> from above. Q up, E down, Shift fast", Rich);
         GUILayout.BeginHorizontal(); if (GUILayout.Button("< B")) Step(-1); if (GUILayout.Button("another place")) GroundLab.OtherPlace(); if (GUILayout.Button("N >")) Step(1); GUILayout.EndHorizontal();
+        if (GUILayout.Button($"down to the ground: {_lab.Ground.displayName} (L)")) GroundLab.Open(_lab.Ground, l);
         foreach (var (g, where) in new[] { (l.steep, "steep"), (l.middle, "between"), (l.flat, "level") }) if (g == null) GUILayout.Label(where + ": no ground set"); else if (GUILayout.Button($"{where}: {g.displayName}")) GroundLab.Open(g, l);
         GUILayout.BeginHorizontal(); GUILayout.Label("map (M)", GUILayout.Width(60f)); for (int i = 0; i < 3; i++) { bool on = (int)_lab.Map == i; if (GUILayout.Toggle(on, ((LandMap.Kind)i).ToString().ToLowerInvariant(), GUI.skin.button) && !on) _lab.Map = (LandMap.Kind)i; } GUILayout.EndHorizontal();
         GUILayout.Space(6f); GUILayout.Label("The land is built again when you let go:"); foreach (var k in l.keySettings) Drag(l.Generator, k, LandSlider.Words(k), true); Rocks();
+        GUILayout.Space(6f); GUILayout.Label("All grounds:"); Grounds(null);
     }
 
     void Rocks()
@@ -97,7 +107,7 @@ public sealed class GroundLabPanel : MonoBehaviour
         GUILayout.BeginHorizontal(); GUI.enabled = Edits.CanUndo; if (GUILayout.Button("undo")) { Edits.Undo(); _lab.MapAgain(); } GUI.enabled = Edits.CanRedo; if (GUILayout.Button("redo")) { Edits.Redo(); _lab.MapAgain(); } GUI.enabled = true;
         ScriptableObject o = _lab.FromAbove ? _lab.Land.Generator : (ScriptableObject)_lab.Ground; if (GUILayout.Button("as it was at Play")) { Edits.BackToOpened(o); _lab.MapAgain(); } GUILayout.EndHorizontal();
         GUI.enabled = Edits.Unsaved; if (GUILayout.Button(Edits.Unsaved ? "save *" : "saved")) try { Edits.Save(); _said = "Saved. The version before is in Config/Ground/History~."; } catch (System.Exception e) { _said = "Not saved: " + e.Message; Debug.LogException(e); } GUI.enabled = true;
-        if (_said != "") GUILayout.Label(_said); GUILayout.Label("Esc mouse, H panel, N B next, L land or ground, P plants");
+        if (_said != "") GUILayout.Label(_said); GUILayout.Label("Esc mouse, H panel, Backspace back, N B next, L land or ground, P plants");
     }
 
     static GUIStyle s_rich; static GUIStyle Rich => s_rich ??= new GUIStyle(GUI.skin.label) { richText = true };

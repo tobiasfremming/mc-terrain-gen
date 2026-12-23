@@ -16,7 +16,7 @@ public sealed class GroundLab : MonoBehaviour
     public static GroundLab Active { get; private set; }
     static GroundType s_ground; static LandType s_land; static bool s_over; static int s_seed = 1; static float s_rocks = 1f; static LandMap.Kind s_map; static bool s_plants;
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-    static void Fresh() { s_ground = null; s_land = null; s_over = false; s_seed = 1; s_rocks = 1f; s_map = LandMap.Kind.Off; s_plants = false; }
+    static void Fresh() { s_ground = null; s_land = null; s_over = false; s_seed = 1; s_rocks = 1f; s_map = LandMap.Kind.Off; s_plants = false; s_trail.Clear(); s_mouseFree = false; }
 
     public GroundType Ground => s_ground;
     public LandType Land => s_land;
@@ -29,16 +29,39 @@ public sealed class GroundLab : MonoBehaviour
 
     LandMap _map; Biome _biome; PlantSpecies[] _plants, _everywhere; WorldConfig _config; BiomeDensityField _world;
 
+    // ---- the way back ----------------------------------------------------------------------------------
+
+    public struct View { public GroundType ground; public LandType land; public bool above; public int seed; }
+    public sealed class Trail
+    {
+        const int kMost = 100; readonly List<View> _seen = new List<View>(); public int Count => _seen.Count;
+        public void Left(View v) { _seen.Add(v); if (_seen.Count > kMost) _seen.RemoveAt(0); }
+        public bool Back(out View v) { v = default; if (_seen.Count == 0) return false; v = _seen[_seen.Count - 1]; _seen.RemoveAt(_seen.Count - 1); return true; }
+        public void Clear() => _seen.Clear();
+    }
+    static readonly Trail s_trail = new Trail(); static bool s_mouseFree; int _freeFor;
+    static void Leave() => s_trail.Left(new View { ground = s_ground, land = s_land, above = s_over, seed = s_seed });
+    public static bool CanGoBack => s_trail.Count > 0;
+    public static void Back() { if (Active == null || !s_trail.Back(out var v)) return; s_ground = v.ground; s_land = v.land; s_over = v.above; s_seed = v.seed; Again(); }
+
+    // Each land has a version of the terrain shader of its own. The Editor builds one the first time it is seen and draws blue and cyan pieces until it is there
+    public static bool LookIsBeingBuilt =>
+#if UNITY_EDITOR
+        UnityEditor.ShaderUtil.anythingCompiling;
+#else
+        false;
+#endif
+
     // ---- another one -----------------------------------------------------------------------------------
 
     // land null: the one with most of it
     public static void Open(GroundType g, LandType land = null)
     {
         if (Active == null || g == null) return; if (land == null) land = GroundSpot.Best(g, Active.lands, s_seed, out _); if (land == null) { Debug.LogWarning($"[GroundLab] No land has {g.displayName} yet."); return; }
-        s_ground = g; s_land = land; s_over = false; s_map = LandMap.Kind.Off; Again();
+        Leave(); s_ground = g; s_land = land; s_over = false; s_map = LandMap.Kind.Off; Again();
     }
-    public static void OpenLand(LandType land) { if (Active == null || land == null || !land.Whole) return; if (s_ground != land.steep && s_ground != land.middle && s_ground != land.flat) s_ground = land.flat; s_land = land; s_over = true; Again(); }
-    public static void OtherPlace() { s_seed++; Again(); }
+    public static void OpenLand(LandType land) { if (Active == null || land == null || !land.Whole) return; Leave(); if (s_ground != land.steep && s_ground != land.middle && s_ground != land.flat) s_ground = land.flat; s_land = land; s_over = true; Again(); }
+    public static void OtherPlace() { Leave(); s_seed++; Again(); }
     public static List<LandType> LandsOf(GroundType g) => GroundSpot.LandsOf(g, Active != null ? Active.lands : new LandType[0]);
 
     // The next one that is whole, round the end; null: there is none
@@ -46,7 +69,7 @@ public sealed class GroundLab : MonoBehaviour
 
     static void Again()
     {
-        var scene = SceneManager.GetActiveScene();
+        s_mouseFree = Cursor.lockState != CursorLockMode.Locked; var scene = SceneManager.GetActiveScene();
 #if UNITY_EDITOR
         UnityEditor.SceneManagement.EditorSceneManager.LoadSceneInPlayMode(scene.path, new LoadSceneParameters(LoadSceneMode.Single));      // it is in no build list
 #else
@@ -60,12 +83,13 @@ public sealed class GroundLab : MonoBehaviour
     [SerializeField, HideInInspector] GroundType _keptGround; [SerializeField, HideInInspector] LandType _keptLand; [SerializeField, HideInInspector] bool _keptOver; [SerializeField, HideInInspector] int _keptSeed;
     void Update()
     {
+        if (_freeFor > 0) { _freeFor--; Cursor.lockState = CursorLockMode.None; Cursor.visible = true; }     // the new player takes the mouse in its first frames; whoever clicked a button still needs it
         if (s_land != null || _keptLand == null) return; Active = this; s_ground = _keptGround; s_land = _keptLand; s_over = _keptOver; s_seed = _keptSeed; Again();
     }
 
     void Awake()
     {
-        Active = this;
+        Active = this; _freeFor = s_mouseFree ? 5 : 0;
         GroundSpot.Spot spot = default; if (s_ground == null) foreach (var g in grounds) { s_land = GroundSpot.Best(g, lands, s_seed, out spot); if (s_land != null) { s_ground = g; break; } }
         if (s_land == null || s_land.world == null) { Debug.LogError("[GroundLab] No ground has a land: run Marching Cubes/Build/Ground Assets.", this); enabled = false; return; }
         if (!spot.found) spot = GroundSpot.Find(s_land.world.defaultDensity, s_land, s_ground, s_seed); Spot = spot; _keptGround = s_ground; _keptLand = s_land; _keptOver = s_over; _keptSeed = s_seed;
