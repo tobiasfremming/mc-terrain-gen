@@ -3,7 +3,7 @@
 
   python fxc_variants.py                       Grass.shader: 3 variants x 3 light configs, working tree vs HEAD
   python fxc_variants.py --base HEAD~1         compare against another commit of the submodule
-  python fxc_variants.py --shader Shrub        Shrub.shader: 9 variants x 3 light configs ('' and _SHRUB_LEAF identical)
+  python fxc_variants.py --shader Shrub        Shrub.shader: 11 variants x 3 light configs ('' and _SHRUB_LEAF identical)
   python fxc_variants.py --allow-grass-diff    report, but do not fail, when the plain grass variant changed
 
 Each config compiles every pass (vs + ps) with grass_fxc.py for both trees (the base tree comes from
@@ -20,9 +20,11 @@ SHADERS = {
     # Shrub: the old ShrubRenderer path ('' bark, _SHRUB_LEAF) must stay byte-identical (the F3 baseline; shrub GPU
     # system plan, Task 5); the ShrubSystem variants (_SHRUB_INSTANCED; _SHRUB_TUBE, Task 6, implies it) report only.
     # _SHRUB_PART (berries and flowers, bramble plan 2026-12-22 Task 3) and its instanced form report only; so do
-    # _SHRUB_CORE (the volume core, shrub shell-core plan 2026-12-22) and its instanced form.
+    # _SHRUB_CORE (the volume core, shrub shell-core plan 2026-12-22) and its instanced form. _SHRUB_DRYWOOD (tree bark:
+    # dry wood + callus by UV1.w, GPU trees plan 2026-12-23 Task 6) and its instanced form report only.
     'Shrub': dict(variants=['', '_SHRUB_LEAF', '_SHRUB_INSTANCED', '_SHRUB_LEAF,_SHRUB_INSTANCED', '_SHRUB_TUBE',
-                            '_SHRUB_PART', '_SHRUB_PART,_SHRUB_INSTANCED', '_SHRUB_CORE', '_SHRUB_CORE,_SHRUB_INSTANCED'],
+                            '_SHRUB_PART', '_SHRUB_PART,_SHRUB_INSTANCED', '_SHRUB_CORE', '_SHRUB_CORE,_SHRUB_INSTANCED',
+                            '_SHRUB_DRYWOOD', '_SHRUB_DRYWOOD,_SHRUB_INSTANCED'],
                   identical=['', '_SHRUB_LEAF']),
 }
 ap = argparse.ArgumentParser()

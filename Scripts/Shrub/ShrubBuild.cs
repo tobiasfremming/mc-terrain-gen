@@ -56,6 +56,10 @@ public static class ShrubBuild
     // species' trunk curve / coil / lean knobs. Read at build time only.
     public static bool TrunkSplineEnabled = true;
 
+    // Bark damage A/B (GPU trees plan 2026-12-23, Task 4; ShrubDamage): false sweeps undamaged bark whatever the species'
+    // shari knobs. Read at build time only.
+    public static bool DamageEnabled = true;
+
     public static TurtleSettings Turtle
     {
         get
@@ -133,6 +137,12 @@ public static class ShrubBuild
         public bool cont;         // continues its parent's axis
         public bool volumeTwig;
         public int depth;         // chain depth
+        // Task 5 (ShrubDamage.ChooseBreaks; all false without breaks)
+        public bool dead;         // dry wood: a jin's subtree, the dead apex and its branches, a dead stub
+        public bool deadRoot;     // the start of a dead lateral (a jin, a dead stub): its parent gets the wound
+        public bool jin;          // a picked jin's start (ShrubData.JinAxes)
+        public bool apex;         // the dead apex' first segment (ShrubData.DeadApex)
+        public bool brokenTip;    // the cut end of a broken limb (the jagged cap)
     }
 
     struct WVolume
@@ -176,7 +186,7 @@ public static class ShrubBuild
         Quaternion[] markerRot = TrunkSplineEnabled && ShrubSpline.Active(s) ? ShrubSpline.Warp(skel, P, s, seed) : null;
         // wind bias (Task 3d, windswept): the grammar laterals turn toward the downwind side, after the trunk warp (same
         // switch: a skeleton-level bend); off = nothing below changes
-        if (TrunkSplineEnabled && ShrubSpline.BiasActive(s)) ShrubSpline.Bias(skel, P, s, ref markerRot);
+        if (TrunkSplineEnabled && ShrubSpline.BiasActive(s)) ShrubSpline.Bias(skel, P, s, ref markerRot, seed);
         var endingAt = new int[skel.Nodes.Count];
         for (int i = 0; i < endingAt.Length; i++) endingAt[i] = -1;
         var contChild = new List<int>(skel.Segments.Count + 1024);
@@ -191,14 +201,28 @@ public static class ShrubBuild
         bool clearTips = rootTips && s.tipClearance > 0f;
         float clearY = clearTips ? s.tipClearance : 0f;
         float groundY0 = clearTips && groundAt != null ? groundAt(0f, 0f) : 0f;   // the rise is measured from the crown's ground
-        bool[] deadNode = rootTips ? new bool[skel.Nodes.Count] : null;
+        // Broken branches and jin (Task 5, ShrubDamage.ChooseBreaks): skeleton picks; off (the hazel / bramble) = none, and
+        // nothing below changes. A cut segment is shortened along its line and its end node is dead (as a rooted cane tip:
+        // its continuation, laterals and markers there and beyond are dropped); a dead segment (a jin's subtree, the dead
+        // apex) is thinned by jinThin and carries no foliage.
+        ShrubDamage.Breaks brk = DamageEnabled && ShrubDamage.BreaksActive(s) ? ShrubDamage.ChooseBreaks(skel, fit, s, seed) : new ShrubDamage.Breaks { apex = -1 };
+        bool breaks = brk.Any;
+        float[] cutAt = null; bool[] cutBroken = null, jinStart = null;
+        if (breaks)
+        {
+            cutAt = new float[skel.Segments.Count]; cutBroken = new bool[skel.Segments.Count]; jinStart = new bool[skel.Segments.Count];
+            for (int k = 0; k < brk.cutSeg.Length; k++) { cutAt[brk.cutSeg[k]] = brk.cutFrac[k]; cutBroken[brk.cutSeg[k]] = brk.cutBroken[k]; }
+            foreach (int j in brk.jinAxes) jinStart[j] = true;
+        }
+        float jinThin = Mathf.Clamp(s.jinThin, 0.2f, 1f);
+        bool[] deadNode = rootTips || breaks ? new bool[skel.Nodes.Count] : null;
         var gDepth = new List<int>(skel.Segments.Count);       // the skeleton Depth of each working segment
         var axisTop = rootTips ? new List<float>(skel.Segments.Count) : null;
         var grounded = new List<int>();
         for (int i = 0; i < skel.Segments.Count; i++)
         {
             LSkeletonSegment g = skel.Segments[i];
-            if (rootTips && deadNode[g.From]) { deadNode[g.To] = true; continue; }
+            if (deadNode != null && deadNode[g.From]) { deadNode[g.To] = true; continue; }
             var w = new WSeg
             {
                 from = g.From, to = g.To,
@@ -220,6 +244,27 @@ public static class ShrubBuild
                 // taken literally it would make the child a cone. Start from its
                 // own width; the collar does the flare.
                 w.r0 = w.r1 * 1.06f;
+            }
+            if (breaks)
+            {
+                bool pDead = w.parent >= 0 && W[w.parent].dead;
+                if (pDead || jinStart[i] || i == brk.apex)
+                {
+                    w.dead = true;
+                    w.jin = !pDead && jinStart[i];
+                    w.apex = i == brk.apex;
+                    w.deadRoot = w.jin;
+                    if (!w.apex) w.r0 = Mathf.Max(s.minRadius, w.r0 * jinThin);   // the apex starts at the living leader's width
+                    w.r1 = Mathf.Max(s.minRadius, w.r1 * jinThin);
+                }
+                if (cutAt[i] > 0f)
+                {
+                    float tc = cutAt[i];
+                    P[g.To] = Vector3.LerpUnclamped(P[g.From], P[g.To], tc);
+                    w.r1 = Mathf.Lerp(w.r0, w.r1, tc);
+                    deadNode[g.To] = true;
+                    w.brokenTip = cutBroken[i] && !w.dead;
+                }
             }
             if (rootTips)
             {
@@ -280,7 +325,8 @@ public static class ShrubBuild
             if (mk.Symbol != VolumeSymbol) continue;
             int a = mk.Node >= 0 && mk.Node < endingAt.Length ? endingAt[mk.Node] : -1;
             if (a < 0) continue; // a V with no segment under it: nothing to ride on
-            if (rootTips && deadNode[mk.Node]) continue;                              // on a buried cane tip
+            if (deadNode != null && deadNode[mk.Node]) continue;                      // on a buried cane tip / past a cut
+            if (W[a].dead) continue;                                                  // dead wood carries no foliage
             if (s.volumeMinHeight > 0f && P[W[a].to].y < s.volumeMinHeight) continue;   // too near the ground
             var rng = new LRandom(seed, 0x5A170000u + (uint)V.Count);
 
@@ -308,6 +354,34 @@ public static class ShrubBuild
             AddVolumeTwigs(ref vol, ref rng, s, P, W, contChild, tw, vol.core ? s.shellTwigReach : 0f);
             vol.twigCount = tw.Count - vol.twigStart;
             V.Add(vol);
+        }
+
+        // dead stubs (Task 5): a broken limb with no foliage left on it (nor on anything it still carries) dies - dry wood
+        // from its base, the wound on its parent, its jagged end kept
+        int deadStubs = 0;
+        if (breaks)
+        {
+            var carries = new bool[W.Count];
+            foreach (WVolume vol in V) for (int c = vol.attachSeg; c >= 0 && !carries[c]; c = W[c].parent) carries[c] = true;
+            var stub = new bool[W.Count];
+            for (int wi = 0; wi < W.Count; wi++)
+            {
+                if (!W[wi].brokenTip) continue;
+                int st = wi;
+                while (W[st].cont && W[st].parent >= 0) st = W[st].parent;
+                if (carries[st] || W[st].parent < 0) continue;
+                stub[st] = true; deadStubs++;
+            }
+            if (deadStubs > 0)
+                for (int wi = 0; wi < W.Count; wi++)
+                {
+                    WSeg w = W[wi];
+                    bool start = stub[wi], inside = !start && w.parent >= 0 && stub[w.parent];
+                    if (!start && !inside) continue;
+                    stub[wi] = true;
+                    w.dead = true; w.deadRoot = start;
+                    W[wi] = w;
+                }
         }
 
         // -- leaf budget ---------------------------------------------------------------------
@@ -388,21 +462,81 @@ public static class ShrubBuild
         }
 
         // -- bark ----------------------------------------------------------------------------
-        ShrubBarkGeometry bark = SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed);
+        // Bark damage (Task 4, ShrubDamage): a damaged tree's strips live in its segments' frames (the LOD0 side vectors),
+        // so a side pre-pass sweeps LOD0 once (geometry dropped; the real LOD0 sweep writes the same sides again) before
+        // they are chosen. Undamaged: no pre-pass, shari null, every ring as before.
+        // Broken branches and jin (Task 5): per axis its dead zone (a dead axis all dry; the leader dry from the dead apex
+        // up; a broken limb's splintered end), and a wound strip on the parent of each dead lateral, after the strips (the
+        // same pre-pass frames). No breaks: zones null, nothing changes.
+        ShrubDamage.DeadZone[] zones = null;
+        List<int> woundRoots = null;
+        if (breaks)
+        {
+            zones = new ShrubDamage.DeadZone[n];
+            woundRoots = new List<int>();
+            for (int s0 = 0; s0 < n; s0++)
+            {
+                if (S[s0].cont && S[s0].parent >= 0) continue;   // not an axis start
+                if (S[s0].dead)
+                {
+                    zones[s0] = ShrubDamage.AllDead();
+                    if (S[s0].deadRoot && S[s0].parent >= 0) woundRoots.Add(s0);
+                    continue;
+                }
+                int last = s0, apexSeg = -1;
+                for (int c = s0; c >= 0; c = cont[c]) { last = c; if (apexSeg < 0 && S[c].dead) apexSeg = c; }
+                if (apexSeg >= 0)
+                {
+                    float r = S[apexSeg].r0;
+                    zones[s0] = ShrubDamage.DryFrom(along[apexSeg], 1.2f * r, 0.8f * r, s.callusLift, Hash(seed, 0xDEA5u));
+                }
+                else if (S[last].brokenTip)
+                {
+                    float r = Mathf.Max(s.minRadius, S[last].r1), end = along[last] + segs[last].pivotLength.w;
+                    zones[s0] = ShrubDamage.DryFrom(end - (1f + 0.5f * Mathf.Max(0f, s.breakJag)) * r, 0.7f * r, 0.6f * r, s.callusLift, Hash(seed, 0xB4E5u + (uint)last));
+                }
+            }
+        }
+        ShrubDamage.Strip[] shari = null;
+        int shariCount = 0;
+        if (DamageEnabled && (ShrubDamage.Active(s) || breaks))
+        {
+            SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed);
+            bool[] deadAxis = null;
+            if (breaks) { deadAxis = new bool[n]; for (int i = 0; i < n; i++) deadAxis[i] = S[i].dead; }
+            shari = ShrubDamage.ChooseStrips(segs, cont, s, seed, deadAxis);
+            shariCount = shari != null ? shari.Length : 0;
+            if (breaks) shari = ShrubDamage.AddWounds(shari, segs, cont, woundRoots, s, seed);
+        }
+        // broken ends (Task 5): the sweep records each one's last ring; the caps are built after the gnarl deform, from the
+        // deformed ring (null without breaks: nothing recorded)
+        var caps = breaks ? new[] { new List<BreakCapReq>(), new List<BreakCapReq>(), new List<BreakCapReq>() } : null;
+        ShrubBarkGeometry bark = SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed, shari, zones, caps?[0]);
         // Distance LODs (ShrubRenderer cross-fades them): fewer ring sides and rings, then the thinnest axes and the
         // twigs inside the leaf volumes dropped. Same UV1 (segment id, t) streams, so every LOD sways identically.
-        var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(s), seed), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(s), seed) };
+        var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(s), seed, shari, zones, caps?[1]), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(s), seed, shari, zones, caps?[2]) };
         // Gnarl (twist, gnarl noise, knots, sinew; ShrubGnarl): one field, every bark LOD deformed alike; off = skipped.
         bool gnarl = ShrubGnarl.Active(s);
+        ShrubGnarl.Field gfCaps = default;
         if (gnarl)
         {
             ShrubGnarl.Field gf = ShrubGnarl.Prepare(segs, cont, s, seed);
             ShrubGnarl.Deform(ref bark, in gf, segs);
             ShrubGnarl.Deform(ref barkLods[0], in gf, segs);
             ShrubGnarl.Deform(ref barkLods[1], in gf, segs);
+            gfCaps = gf;
         }
-        // Tube strands (ShrubSystem's _SHRUB_TUBE bark): after the LOD0 sweep, which recorded every seam side.
-        ShrubTube[] tubes = BuildTubes(S, cont, segs, along, s);
+        if (caps != null)
+        {
+            AppendBreakCaps(ref bark, caps[0], in gfCaps, segs, s, seed);
+            AppendBreakCaps(ref barkLods[0], caps[1], in gfCaps, segs, s, seed);
+            AppendBreakCaps(ref barkLods[1], caps[2], in gfCaps, segs, s, seed);
+        }
+        // Tube strands (ShrubSystem's _SHRUB_TUBE bark): after the LOD0 sweep, which recorded every seam side. A damaged
+        // tree's strands carry each segment's dry share from the LOD0 bark (Task 6: a jin / dead apex drawn by tubes is
+        // dry wood too); undamaged: null, pad 0 as before.
+        float[] segDry = shari != null || zones != null ? SegmentDryShare(bark, n) : null;
+        ShrubTube[] tubes = BuildTubes(S, cont, segs, along, s, segDry);
 
         // -- volumes and leaves, with sorted segment indices ------------------------------
         var vols = new ShrubLeafVolume[V.Count];
@@ -466,7 +600,21 @@ public static class ShrubBuild
             GrammarSegmentCount = grammarSegs,
             Seed = seed,
             Wind = ShrubWindResponse.From(s),
+            ShariStrips = shariCount,
+            DeadStubs = deadStubs,
         };
+        if (breaks)
+        {
+            var bt = new List<int>(); var ja = new List<int>();
+            for (int i = 0; i < n; i++)
+            {
+                if (S[i].brokenTip) bt.Add(i);
+                if (S[i].jin) ja.Add(i);
+                if (S[i].apex) data.DeadApex = i;
+            }
+            data.BrokenTips = bt.ToArray(); data.JinAxes = ja.ToArray();   // ascending (i order)
+            data.BrokenBranches = bt.Count; data.JinBranches = ja.Count;
+        }
         // berries and flowers at the side-shoot ends (bramble plan 2026-12-22 Task 3; off for the hazel), after the tubes:
         // each stalk base is put on the bark centreline (ShrubTubeCpu.RingAt = the bark sweep's rings)
         if (s.berryClusterChance > 0f && vols.Length > 0)
@@ -525,6 +673,7 @@ public static class ShrubBuild
         for (int i = 0; i < S.Length; i++)
         {
             if (S[i].level < 1 || S[i].level > Mathf.Clamp(s.berryMaxLevel, 1, 2) || S[i].volumeTwig || cont[i] >= 0) continue;   // a side-shoot (or spur, berryMaxLevel 2) tip
+            if (S[i].dead || S[i].brokenTip) continue;   // Task 5: dead wood and broken ends bear nothing
             var rng = new LRandom(Hash(seed, 0xBE77u + (uint)i), 0xBE77u + (uint)i);
             if (rng.NextFloat() >= s.berryClusterChance) continue;
             Vector3 tip = segs[i].End;
@@ -1194,6 +1343,16 @@ public static class ShrubBuild
         public readonly List<Vector4> tan = new List<Vector4>(), uv0 = new List<Vector4>(), uv1 = new List<Vector4>();
         public readonly List<int> idx = new List<int>();
         public readonly List<float> ts = new List<float>();   // per-segment ring t's (per build: Build stays reentrant)
+        public List<BreakCapReq> caps;                         // broken ends to cap after the deform (Task 5); null: none
+    }
+
+    // A broken end's last ring as swept (Task 5): its first vertex, sides, T and seam direction u (the slots' rest
+    // frame, which the gnarl deform keeps), the segment, level, end along and end radius.
+    struct BreakCapReq
+    {
+        public int ring, sides, seg, level;
+        public Vector3 T, u;
+        public float alongEnd, r;
     }
 
     static readonly float[] _collarRings = { 0.8f, 2f, 4f };   // in own radii from the pivot
@@ -1212,13 +1371,15 @@ public static class ShrubBuild
         public float straightBelowRadius; // swept straight when thinner (max with the settings')
         public bool thorns;             // the settings' prickles (LOD0 only: sub-pixel past ~10 m)
         public int splitSidesPerStrand; // split stems get at least this many ring sides per strand (ShrubTrunk.SplitSides; 0 = none)
+        public bool smooth;             // smoothCentreline applies (LOD0, LOD1; Far hands over to tubes and keeps its 1 ring)
 
-        public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true, splitSidesPerStrand = 8 };
+        public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true, splitSidesPerStrand = 8, smooth = true };
         // ~1/3 of LOD0's triangles (ShrubBuildTests.Build_BarkLodsShrink: < 1/2)
         // the species' ringSidesLod1 / ringSidesLod2 when set (trees: more sides on the trunk so its section reads)
         public static BarkLod Mid(ShrubBuildSettings s) => new BarkLod
         {
             sides = s != null && s.ringSidesLod1 != null && s.ringSidesLod1.Length > 0 ? s.ringSidesLod1 : new[] { 6, 5, 3, 3, 3 }, ringScale = 2.5f, maxRings = 2, dropSideVolumeTwigs = true, straightBelowRadius = 0.006f,
+            smooth = true,
             splitSidesPerStrand = 4,   // a split stem keeps its strands as a full flute at mid distance
         };
         // ~1/10 (test: < 1/6)
@@ -1235,7 +1396,7 @@ public static class ShrubBuild
     // parent radius, the axis start) and its neighbours' ids for the end tangents, so the vertex shader rebuilds the same
     // rings (ShrubTubeCpu) from the segment table alone; maxRadius is a build-time bound of everything the strand draws
     // around its moved centreline end points (CSTubeCull's box pad).
-    static ShrubTube[] BuildTubes(WSeg[] S, int[] cont, ShrubSegment[] segs, float[] along, ShrubBuildSettings s)
+    static ShrubTube[] BuildTubes(WSeg[] S, int[] cont, ShrubSegment[] segs, float[] along, ShrubBuildSettings s, float[] segDry = null)
     {
         var tubes = new List<ShrubTube>();
         var chain = new List<int>();
@@ -1313,17 +1474,52 @@ public static class ShrubBuild
                     flags = flags,
                     maxRadius = reach,
                     axisStart = (uint)s0,
-                    pad = 0u,
+                    pad = TubeDryPack(segDry, ids, count),
                 });
             }
         }
         return tubes.ToArray();
     }
 
+    // Per segment the share of its LOD0 bark ring vertices that are dry wood (UV1.w >= ShrubDamage.DryAt); caps excluded.
+    internal static float[] SegmentDryShare(ShrubBarkGeometry bark, int n)
+    {
+        var all = new int[n];
+        var dry = new int[n];
+        if (bark != null && bark.Uv0 != null && bark.Uv1 != null)
+            for (int i = 0; i < bark.Uv1.Length; i++)
+            {
+                if (!ShrubBarkGeometry.IsRingVertex(bark.Uv0[i])) continue;
+                int sg = (int)(bark.Uv1[i].x + 0.5f);
+                if (sg < 0 || sg >= n) continue;
+                all[sg]++;
+                if (bark.Uv1[i].w >= ShrubDamage.DryAt) dry[sg]++;
+            }
+        var share = new float[n];
+        for (int i = 0; i < n; i++) share[i] = all[i] > 0 ? (float)dry[i] / all[i] : 0f;
+        return share;
+    }
+
+    // ShrubTube.pad (Task 6): unorm8 dry share of the strand's segment k in bits 8k..8k+7 (0 unused / living / no damage).
+    internal static uint TubeDryPack(float[] segDry, uint[] ids, int count)
+    {
+        if (segDry == null) return 0u;
+        uint pad = 0u;
+        for (int k = 0; k < count && k < 4; k++)
+        {
+            uint id = ids[k];
+            float d = id < (uint)segDry.Length ? segDry[id] : 0f;
+            pad |= (uint)Mathf.Clamp(Mathf.RoundToInt(d * 255f), 0, 255) << (8 * k);
+        }
+        return pad;
+    }
+
     static ShrubBarkGeometry SweepBark(WSeg[] S, int[] cont, ShrubSegment[] segs, float[] along,
-                                       List<Vector3> P, ShrubBuildSettings s, BarkLod lod, uint seed)
+                                       List<Vector3> P, ShrubBuildSettings s, BarkLod lod, uint seed,
+                                       ShrubDamage.Strip[] shari = null, ShrubDamage.DeadZone[] zones = null, List<BreakCapReq> caps = null)
     {
         var B = new BarkBuffers();
+        B.caps = caps;
         int n = S.Length;
         var chain = new List<int>();
         var dropped = new bool[n];   // parents first: an axis off a dropped one is dropped too
@@ -1338,7 +1534,7 @@ public static class ShrubBuild
                      || (lod.dropSideVolumeTwigs && f.volumeTwig && f.level >= 4)
                      || (f.level >= 1 && f.r0 < lod.dropBelowRadius);
             if (drop) { foreach (int c in chain) dropped[c] = true; continue; }
-            SweepAxis(chain, S, segs, along, P, s, B, lod, seed);
+            SweepAxis(chain, S, segs, along, P, s, B, lod, seed, ShrubDamage.ForAxis(shari, s0), zones != null ? zones[s0] : default, cont);
         }
         return new ShrubBarkGeometry
         {
@@ -1348,7 +1544,8 @@ public static class ShrubBuild
     }
 
     static void SweepAxis(List<int> chain, WSeg[] S, ShrubSegment[] segs, float[] along,
-                          List<Vector3> P, ShrubBuildSettings s, BarkBuffers B, BarkLod lod, uint seed)
+                          List<Vector3> P, ShrubBuildSettings s, BarkBuffers B, BarkLod lod, uint seed,
+                          ShrubDamage.Strip[] dmg = null, ShrubDamage.DeadZone dz = default, int[] cont = null)
     {
         int s0 = chain[0];
         WSeg first = S[s0];
@@ -1379,6 +1576,13 @@ public static class ShrubBuild
         {
             ShrubSegment ps = segs[first.parent];
             parentR = Mathf.Lerp(ps.axisRadius0.w, ps.sideRadius1.w, first.attachT);
+            // the parent narrows into a break there (Task 5): its narrowed radius
+            if (cont != null)
+            {
+                int e = first.parent;
+                while (cont[e] >= 0) e = cont[e];
+                if (S[e].brokenTip) parentR *= BreakNarrow(along[s0], along[e] + segs[e].pivotLength.w, Mathf.Max(s.minRadius, S[e].r1));
+            }
         }
         float flare = isRoot ? s.rootFlare : s.collar;
         float ownR = Mathf.Max(s.minRadius, first.r1);
@@ -1429,7 +1633,7 @@ public static class ShrubBuild
         {
             Vector3 c = P[first.from] - T0 * sink;
             float r = RingRadius(first.r0, 0f, -sink, flare, ownR, parentR, isRoot, axisAlong0 - sink, axisHash, s);
-            prevRing = EmitRing(B, c, T0, u, r, 0f, sides, axisAlong0 - sink, axisHash, s0, 0f, level, s, in sec, -sink);
+            prevRing = EmitRing(B, c, T0, u, r, 0f, sides, axisAlong0 - sink, axisHash, s0, 0f, level, s, in sec, -sink, dmg, segs[s0].sideRadius1, in dz);
         }
 
         for (int k = 0; k < nc; k++)
@@ -1476,9 +1680,25 @@ public static class ShrubBuild
             }
             // smooth centreline (Task 3d): extra rings where the Hermite bends, placed by its turn, so no ring-to-ring step
             // turns more than ~6 deg (x sqrt(ringScale) at the coarser LODs) and a joint never shows as a polyline corner
-            if (s.smoothCentreline && !straight && len > 1e-6f) SmoothRingTs(B.ts, a, b, ta, tb, m, SmoothTurn * Mathf.Sqrt(Mathf.Max(1f, lod.ringScale)),
-                                                                        2 * Mathf.Max(maxRings, s.maxRingsPerSegment));
+            bool smoothHere = s.smoothCentreline && lod.smooth && !straight && len > 1e-6f;
+            int nFixed = B.ts.Count;   // t = 0 and the collar rings
+            if (smoothHere)
+                SmoothRingTs(B.ts, a, b, ta, tb, m, SmoothTurn * Mathf.Sqrt(Mathf.Max(1f, lod.ringScale)), 2 * maxRings);   // the LOD's own budget
             else for (int q = 1; q <= m; q++) B.ts.Add(q / (float)m);
+            // smooth: a collar ring a sliver (< CollarMergeRadii x radius) from a regular ring is dropped - the thin band
+            // between two near-coincident rings shades as a horizontal crease (seen low on the trunk)
+            if (smoothHere && nFixed > 1) DropNearCollarRings(B.ts, nFixed, CollarMergeRadii * ownR / len);
+            // a broken limb (Task 5) narrows into its tear over the last BreakNarrowRadii end radii: two extra rings there
+            // (over the axis' last BreakNarrowRadii end radii, whichever segments they fall on)
+            int lastSeg = chain[nc - 1];
+            bool narrowing = S[lastSeg].brokenTip;
+            float endAl = along[lastSeg] + segs[lastSeg].pivotLength.w, endR = Mathf.Max(s.minRadius, S[lastSeg].r1);
+            if (narrowing && len > 1e-6f)
+                foreach (float back in new[] { 0.75f * BreakNarrowRadii * endR, 0.3f * BreakNarrowRadii * endR })
+                {
+                    float tt = (endAl - back - along[si]) / len;
+                    if (tt > 0.02f && tt < 0.98f) B.ts.Add(tt);
+                }
             B.ts.Sort();
 
             float lastT = -1f;
@@ -1506,6 +1726,7 @@ public static class ShrubBuild
                 float al = along[si] + t * len;
                 float baseR = Mathf.Lerp(w.r0, w.r1, t);
                 float r = RingRadius(baseR, t, al - axisAlong0, flare, ownR, parentR, isRoot, al, axisHash, s);
+                if (narrowing) r *= BreakNarrow(al, endAl, endR);
                 // dr/ds along the axis (taper, collar, flare, lumps), so the
                 // normals tilt with the surface instead of staying radial.
                 float slope = 0f;
@@ -1514,27 +1735,41 @@ public static class ShrubBuild
                     float dt = Mathf.Min(0.05f, 0.004f / len), ds = dt * len;
                     float rA = RingRadius(Mathf.LerpUnclamped(w.r0, w.r1, t + dt), t + dt, al + ds - axisAlong0, flare, ownR, parentR, isRoot, al + ds, axisHash, s);
                     float rB = RingRadius(Mathf.LerpUnclamped(w.r0, w.r1, t - dt), t - dt, al - ds - axisAlong0, flare, ownR, parentR, isRoot, al - ds, axisHash, s);
+                    if (narrowing) { rA *= BreakNarrow(al + ds, endAl, endR); rB *= BreakNarrow(al - ds, endAl, endR); }
                     slope = Mathf.Clamp((rA - rB) / (2f * ds), -2f, 2f);
                 }
-                int ring = EmitRing(B, c, T, u, r, slope, sides, al, axisHash, si, t, level, s, in sec, al - axisAlong0);
+                int ring = EmitRing(B, c, T, u, r, slope, sides, al, axisHash, si, t, level, s, in sec, al - axisAlong0, dmg, segs[si].sideRadius1, in dz);
                 Stitch(B, prevRing, ring, sides);
                 prevRing = ring;
             }
         }
 
-        // Tip cap.
+        // Tip cap (Task 5: a broken limb's jagged splintered end instead; a dead tip - a jin, the dead apex - a long sharp
+        // point of jinTipTaper end radii, dry).
+        if (S[chain[nc - 1]].brokenTip)
+        {
+            // recorded; built after the deform (AppendBreakCaps) from the deformed ring. The side pre-pass records none.
+            int sl = chain[nc - 1];
+            B.caps?.Add(new BreakCapReq
+            {
+                ring = prevRing, sides = sides, seg = sl, level = level, T = prevT, u = u,
+                alongEnd = along[sl] + segs[sl].pivotLength.w, r = Mathf.Max(s.minRadius, S[sl].r1),
+            });
+        }
+        else
         {
             int sl = chain[nc - 1];
             WSeg w = S[sl];
             Vector3 c = P[w.to];
             float r = Mathf.Max(s.minRadius, w.r1);
-            Vector3 tip = c + prevT * (r * 1.3f);
+            float point = w.dead ? Mathf.Max(1.3f, s.jinTipTaper) : 1.3f;
+            Vector3 tip = c + prevT * (r * point);
             int tv = B.pos.Count;
             B.pos.Add(tip);
             B.nrm.Add(prevT);
             B.tan.Add(new Vector4(u.x, u.y, u.z, 1f));
-            B.uv0.Add(new Vector4(0f, along[sl] + segs[sl].pivotLength.w + r * 1.3f, 0f, 0f));
-            B.uv1.Add(new Vector4(sl, 1f, level, 0f));
+            B.uv0.Add(new Vector4(0f, along[sl] + segs[sl].pivotLength.w + r * point, 0f, 0f));
+            B.uv1.Add(new Vector4(sl, 1f, level, w.dead ? 1f : 0f));
             for (int k = 0; k < sides; k++)
             {
                 B.idx.Add(prevRing + k); B.idx.Add(prevRing + k + 1); B.idx.Add(tv);
@@ -1637,6 +1872,7 @@ public static class ShrubBuild
             if (s.splitDepth > 0f) k *= 1.35f;
         }
         if (ShrubGnarl.Active(s)) k += 0.6f;
+        if (DamageEnabled && (ShrubDamage.Active(s) || ShrubDamage.BreaksActive(s))) k *= 1f + Mathf.Clamp(s.callusLift, 0f, 0.5f);   // a callus lip (Task 4; Task 5 wounds)
         return 1.05f * k;
     }
 
@@ -1658,9 +1894,9 @@ public static class ShrubBuild
     // alongFromStart = metres from the axis start (the section's buttress and fork-swell coordinate).
     static int EmitRing(BarkBuffers B, Vector3 c, Vector3 T, Vector3 u, float r, float slope, int sides,
                         float alongM, float axisHash, int seg, float t, int level, ShrubBuildSettings s,
-                        in ShrubTrunk.AxisSection sec, float alongFromStart)
+                        in ShrubTrunk.AxisSection sec, float alongFromStart, ShrubDamage.Strip[] dmg, Vector3 side, in ShrubDamage.DeadZone dz)
     {
-        if (sec.active) return EmitSectionRing(B, c, T, u, r, slope, sides, alongM, axisHash, seg, t, level, s, in sec, alongFromStart);
+        if (sec.active || dmg != null || dz.on) return EmitSectionRing(B, c, T, u, r, slope, sides, alongM, axisHash, seg, t, level, s, in sec, alongFromStart, dmg, side, in dz);
         int start = B.pos.Count;
         Vector3 v = Vector3.Cross(T, u);
         float girth = 2f * Mathf.PI * r;
@@ -1689,7 +1925,7 @@ public static class ShrubBuild
     // seam period). The ovality fades out like a 2-lobe pattern where the ring has too few sides for it (<= 4: none).
     static int EmitSectionRing(BarkBuffers B, Vector3 c, Vector3 T, Vector3 u, float r, float slope, int sides,
                                float alongM, float axisHash, int seg, float t, int level, ShrubBuildSettings s,
-                               in ShrubTrunk.AxisSection sec, float alongFromStart)
+                               in ShrubTrunk.AxisSection sec, float alongFromStart, ShrubDamage.Strip[] dmg, Vector3 side, in ShrubDamage.DeadZone dz)
     {
         int start = B.pos.Count;
         Vector3 v = Vector3.Cross(T, u);
@@ -1698,6 +1934,10 @@ public static class ShrubBuild
         const float dA = 1e-3f;
         float dS = Mathf.Max(1e-4f, 0.05f * r);
         var ring = new Vector3[sides];
+        // bark damage (Task 4): slot angle -> pre-twist angle in the segment frame (u and the frame share T, so a constant
+        // offset); the section scale x the damage scale, d into UV1.w
+        bool damaged = dmg != null || dz.on;
+        float dOff = damaged ? ShrubDamage.AngleOf(side, T, u) : 0f;
         for (int k = 0; k < sides; k++)
         {
             float ang = k * (2f * Mathf.PI / sides);
@@ -1706,11 +1946,23 @@ public static class ShrubBuild
             Vector3 tg = Vector3.Cross(T, dir);   // d dir / d ang
             float ov = 1f + ovA * Mathf.Cos(2f * ang + phase);
             float sn = Mathf.Sin(2f * ang + phase);
-            float sc = ShrubTrunk.RadiusScale(in sec, ang, alongFromStart, r, sides);
+            float sc, scA, scS, dmgD = 0f;
+            if (!damaged)
+            {
+                sc = ShrubTrunk.RadiusScale(in sec, ang, alongFromStart, r, sides);
+                scA = (ShrubTrunk.RadiusScale(in sec, ang + dA, alongFromStart, r, sides) - ShrubTrunk.RadiusScale(in sec, ang - dA, alongFromStart, r, sides)) / (2f * dA);
+                scS = (ShrubTrunk.RadiusScale(in sec, ang, alongFromStart + dS, r, sides) - ShrubTrunk.RadiusScale(in sec, ang, alongFromStart - dS, r, sides)) / (2f * dS);
+            }
+            else
+            {
+                float a2 = ang + dOff;
+                dmgD = Mathf.Max(dmg != null ? ShrubDamage.AmountMax(dmg, a2, alongM) : 0f, ShrubDamage.DeadAmount(in dz, a2, alongM));
+                sc = DamagedScale(in sec, dmg, in dz, ang, a2, alongFromStart, alongM, r, sides);
+                scA = (DamagedScale(in sec, dmg, in dz, ang + dA, a2 + dA, alongFromStart, alongM, r, sides) - DamagedScale(in sec, dmg, in dz, ang - dA, a2 - dA, alongFromStart, alongM, r, sides)) / (2f * dA);
+                scS = (DamagedScale(in sec, dmg, in dz, ang, a2, alongFromStart + dS, alongM + dS, r, sides) - DamagedScale(in sec, dmg, in dz, ang, a2, alongFromStart - dS, alongM - dS, r, sides)) / (2f * dS);
+            }
             float R = r * ov * sc;
             ring[k] = c + dir * R;
-            float scA = (ShrubTrunk.RadiusScale(in sec, ang + dA, alongFromStart, r, sides) - ShrubTrunk.RadiusScale(in sec, ang - dA, alongFromStart, r, sides)) / (2f * dA);
-            float scS = (ShrubTrunk.RadiusScale(in sec, ang, alongFromStart + dS, r, sides) - ShrubTrunk.RadiusScale(in sec, ang, alongFromStart - dS, r, sides)) / (2f * dS);
             float dRds = (slope * ov - r * ovA * sn * 5.3f) * sc + r * ov * scS;
             float dRda = r * (-2f * ovA * sn * sc + ov * scA);
             Vector3 nrm = (dir - T * dRds - tg * (dRda / Mathf.Max(R, 1e-6f))).normalized;
@@ -1720,7 +1972,7 @@ public static class ShrubBuild
             B.nrm.Add(nrm);
             B.tan.Add(new Vector4(tt.x, tt.y, tt.z, 1f));
             B.uv0.Add(Vector4.zero);   // U filled below
-            B.uv1.Add(new Vector4(seg, Mathf.Clamp01(t), level, 0f));
+            B.uv1.Add(new Vector4(seg, Mathf.Clamp01(t), level, dmgD));
         }
         float perim = 0f;
         var us = new float[sides + 1];
@@ -1732,6 +1984,213 @@ public static class ShrubBuild
         B.uv0.Add(new Vector4(perim, alongM, perim, 0f));
         B.uv1.Add(B.uv1[start]);
         return start;
+    }
+
+    // the trunk section's scale (1 off) x the bark damage's (ShrubDamage: sunk dry core, rolled callus lip; Task 5: the
+    // dead zone's lip) at slot angle ang / pre-twist angle a2
+    static float DamagedScale(in ShrubTrunk.AxisSection sec, ShrubDamage.Strip[] dmg, in ShrubDamage.DeadZone dz, float ang, float a2,
+                              float alongFromStart, float alongM, float r, int sides)
+    {
+        float sc = sec.active ? ShrubTrunk.RadiusScale(in sec, ang, alongFromStart, r, sides) : 1f;
+        float dS = 0f;
+        if (dmg != null) { dS = ShrubDamage.AmountMax(dmg, a2, alongM); sc *= ShrubDamage.RadiusFromAmount(dS, dmg[0].depth, dmg[0].lift); }
+        if (dz.on) sc *= ShrubDamage.DeadRadius(in dz, ShrubDamage.DeadAmount(in dz, a2, alongM), dS);
+        return sc;
+    }
+
+    // A broken limb narrows into its tear (Task 5): x 1 .. BreakNarrowEnd over the last BreakNarrowRadii end radii
+    const float BreakNarrowRadii = 2f, BreakNarrowEnd = 0.7f;
+    static float BreakNarrow(float al, float endAl, float endR)
+    {
+        float x = (al - (endAl - BreakNarrowRadii * endR)) / (BreakNarrowRadii * endR);
+        x = Mathf.Clamp01(x);
+        return 1f - (1f - BreakNarrowEnd) * x * x * (3f - 2f * x);
+    }
+
+    // Teeth round a broken end, on a fixed grid in the segment frame (the same on every LOD: the cap's silhouette does not
+    // pop in the cross-fade).
+    internal const int BreakTeeth = 24;
+
+    // The tear of a broken limb (Task 5): per tooth j (angle j x 2 pi / BreakTeeth in the segment frame, pre-twist) its
+    // height above the cut (metres) and how far its tip is pulled in (radial fraction). A limb tears on one side: 2-3
+    // wedge-shaped slivers there (the tooth L, its neighbours 0.55 L, the next 0.2 L), >= 3 teeth apart, each L =
+    // 2.5-5 x breakJag end radii (the 2nd / 3rd x 0.75), never under 2.5 x breakJag (2 r at the default 0.8); a torn lip
+    // rising toward them; the whole rim ragged (0.125-0.44) x breakJag end radii (0.1-0.35 r at 0.8). Everything scales
+    // with breakJag: 0 = a flat cut. Hashed per segment only, so every LOD reads the same teeth.
+    internal static void BreakTooth(uint seed, int seg, float r, float breakJag, int j, out float height, out float inset)
+    {
+        uint h = Hash(seed, 0xB4EAu + (uint)seg);
+        float jag = Mathf.Max(0f, breakJag) * r;
+        int n = BreakTeeth;
+        int tear = (int)(Hash01(Hash(h, 0xFFFFu)) * n) % n;
+        int slivers = 2 + (Hash01(Hash(h, 0xFFFEu)) < 0.5f ? 1 : 0);
+        int side = Hash01(Hash(h, 0xFFFDu)) < 0.5f ? 1 : -1;
+        float best = 0f;
+        for (int q = 0; q < slivers; q++)
+        {
+            // sliver 0 on the tear, 1 three or four teeth to one side, 2 three or four to the other
+            int gap = 3 + (Hash01(Hash(h, 0xFF00u + (uint)q)) < 0.5f ? 0 : 1);
+            int off = q == 0 ? 0 : (q == 1 ? side : -side) * gap;
+            int at = ((tear + off) % n + n) % n;
+            float L = jag * Mathf.Max(2.5f, (2.5f + 2.5f * Hash01(Hash(h, 0xFF10u + (uint)q))) * (q == 0 ? 1f : 0.75f));
+            int dj = Mathf.Abs(j - at); dj = Mathf.Min(dj, n - dj);
+            float f = dj == 0 ? 1f : dj == 1 ? 0.55f : dj == 2 ? 0.2f : 0f;   // a wedge
+            best = Mathf.Max(best, L * f);
+        }
+        float ang = (j - tear) * (2f * Mathf.PI / n);
+        float lip = Mathf.Max(0f, Mathf.Cos(ang));
+        float rim = jag * (0.125f + 0.3125f * Hash01(Hash(h, (uint)j)) + 0.35f * lip * lip);
+        height = Mathf.Max(best, rim);
+        inset = Mathf.Lerp(0.95f, 0.7f, Mathf.Clamp01(height / Mathf.Max(1e-6f, 2f * jag)));
+    }
+
+    // Broken ends (Task 5), built after the gnarl deform from each one's deformed last ring (BreakCapReq): a collar of
+    // BreakTeeth points on the ring's outline, stitched to the ring by angle (a zipper: the ring has the LOD's sides, the
+    // collar the fixed grid), the teeth on it (BreakTooth: a one-sided tear with wedge slivers, a ragged rim), and the
+    // torn cross-section on its own vertices: a fan from copies of the teeth through a ring of fibre ridges at half
+    // radius down to a recessed centre.
+    // Twist: the deform keeps every ring slot at its rest angle and brings the wood of pre-twist angle a - theta there, so
+    // tooth j (segment-frame angle j x 2 pi / BreakTeeth, the wood's) stands at ring angle j x step - dOff + theta: the
+    // zipper joins matching angles and the tear turns with the wood.
+    // UVs: each tooth column (collar point, tooth, fan copy, ridge) takes the deformed ring's U at its collar point
+    // (linear between the two slots: the bark-follow shift and a counter-twist's mirror included), V = along; the columns
+    // run in ring order with a seam column repeating the first at U + the ring's U span, and the zipper starts from a copy
+    // of the last collar point at U - that span. UV0.z = the ring's girth (Shrub.shader's seam blend covers the cap as it
+    // does the ring), UV0.w = -1 - the ring's low-end U marks the cap and still carries that low end (decode: lowU =
+    // w < -0.5 ? -1 - w : w; Task 6's seam packing U - lowU then spans [-1 collar step, girth + 1 step] on the cap as
+    // [0, girth] on the ring; ring scans: IsRingVertex, w > -0.5; a ring's w is its low-end U >= 0).
+    // UV1 = (segment, 1, level, 1: dry wood). Normals from the cap's own faces (seam copies share theirs, the fan centre
+    // is smooth). Appended at the end of the mesh.
+    static void AppendBreakCaps(ref ShrubBarkGeometry g, List<BreakCapReq> reqs, in ShrubGnarl.Field gf, ShrubSegment[] segs,
+                                ShrubBuildSettings s, uint seed)
+    {
+        if (reqs == null || reqs.Count == 0) return;
+        var B = new BarkBuffers();
+        B.pos.AddRange(g.Positions); B.nrm.AddRange(g.Normals); B.tan.AddRange(g.Tangents);
+        B.uv0.AddRange(g.Uv0); B.uv1.AddRange(g.Uv1); B.idx.AddRange(g.Indices);
+        foreach (BreakCapReq q in reqs)
+        {
+            float theta = gf.active && gf.on != null && gf.on[q.seg] ? ShrubGnarl.TwistAt(in gf, segs, q.seg, 1f, 0f) : 0f;
+            EmitBreakCap(B, q, segs[q.seg].sideRadius1, theta, s, seed);
+        }
+        g = new ShrubBarkGeometry
+        {
+            Positions = B.pos.ToArray(), Normals = B.nrm.ToArray(), Tangents = B.tan.ToArray(),
+            Uv0 = B.uv0.ToArray(), Uv1 = B.uv1.ToArray(), Indices = B.idx.ToArray(),
+        };
+    }
+
+    static void EmitBreakCap(BarkBuffers B, in BreakCapReq q0, Vector3 side, float theta, ShrubBuildSettings s, uint seed)
+    {
+        int n = BreakTeeth, ring = q0.ring, sides = q0.sides, seg = q0.seg, level = q0.level;
+        Vector3 T = q0.T, u = q0.u, c = Vector3.zero;
+        for (int k = 0; k < sides; k++) c += B.pos[ring + k];
+        c /= sides;   // the deformed ring's centre (the swept one, P[to], when nothing moved it off)
+        float r = q0.r, alongEnd = q0.alongEnd;
+        float jag = Mathf.Max(0f, s.breakJag) * r;
+        uint h = Hash(seed, 0xB4EAu + (uint)seg);
+        Vector3 v = Vector3.Cross(T, u);
+        float dOff = ShrubDamage.AngleOf(side, T, u);   // segment-frame angle = ring angle + dOff (at rest)
+        float step = 2f * Mathf.PI / sides;
+        float span = B.uv0[ring + sides].x - B.uv0[ring].x;   // the ring's U span (the perimeter; negative when mirrored)
+        float girth = B.uv0[ring].z;
+        float capW = -1f - Mathf.Max(0f, B.uv0[ring].w);   // the cap marker, carrying the ring's low-end U
+        float tw = span < 0f ? -1f : 1f;   // a mirrored ring's U runs against the angle: its tangents are flipped (xyz, w)
+        int o0 = B.pos.Count, idx0 = B.idx.Count;
+        int Add(Vector3 p, float U, float alongM)
+        {
+            B.pos.Add(p); B.nrm.Add(T);
+            B.tan.Add(new Vector4(u.x, u.y, u.z, tw));
+            B.uv0.Add(new Vector4(U, alongM, girth, capW));
+            B.uv1.Add(new Vector4(seg, 1f, level, 1f));
+            return B.pos.Count - 1;
+        }
+        // columns in ascending ring angle from 0: q -> tooth j = order[q]
+        var ringAng = new float[n]; var order = new int[n];
+        for (int j = 0; j < n; j++) { ringAng[j] = Mathf.Repeat(j * (2f * Mathf.PI / n) - dOff + theta, 2f * Mathf.PI); order[j] = j; }
+        System.Array.Sort(order, (a, b) => ringAng[a].CompareTo(ringAng[b]));
+        var P0 = new Vector3[n]; var U = new float[n + 1]; var rho = new float[n]; var dirs = new Vector3[n];
+        var hs = new float[n]; var ins = new float[n];
+        for (int q = 0; q < n; q++)
+        {
+            int j = order[q];
+            float fk = ringAng[j] / step; int k = Mathf.Min(sides - 1, (int)fk); float fr = fk - k;
+            P0[q] = Vector3.LerpUnclamped(B.pos[ring + k], B.pos[ring + k + 1], fr);
+            U[q] = Mathf.LerpUnclamped(B.uv0[ring + k].x, B.uv0[ring + k + 1].x, fr);
+            Vector3 rel = P0[q] - c, rad = rel - T * Vector3.Dot(rel, T);
+            rho[q] = rad.magnitude;
+            dirs[q] = rho[q] > 1e-9f ? rad / rho[q] : (u * Mathf.Cos(ringAng[j]) + v * Mathf.Sin(ringAng[j]));
+            BreakTooth(seed, seg, r, s.breakJag, j, out hs[q], out ins[q]);
+        }
+        U[n] = U[0] + span;
+        int Col(int q) => q < n ? q : 0;   // column n repeats column 0 (at U + span)
+        var baseV = new int[n + 1]; var tipV = new int[n + 1]; var fanT = new int[n + 1]; var fanM = new int[n + 1];
+        for (int q = 0; q <= n; q++)
+        {
+            int c0 = Col(q);
+            Vector3 tip = P0[c0] + T * hs[c0] - dirs[c0] * (rho[c0] * (1f - ins[c0]));
+            baseV[q] = Add(P0[c0], U[q], alongEnd);
+            tipV[q] = Add(tip, U[q], alongEnd + hs[c0]);
+        }
+        int pre = Add(P0[n - 1], U[n - 1] - span, alongEnd);   // the zipper's start: the last collar point, wrapped back
+        // zipper: ring (k = 0 .. sides, ascending angle) -> collar columns 0 .. n-1 (ascending angle), from the wrapped copy
+        {
+            int i = 0, cq = 0, cur = pre;
+            while (i < sides || cq < n)
+            {
+                float nextR = i < sides ? (i + 1) * step : float.MaxValue;
+                float nextC = cq < n ? ringAng[order[cq]] : float.MaxValue;
+                if (nextC <= nextR) { B.idx.Add(ring + i); B.idx.Add(baseV[cq]); B.idx.Add(cur); cur = baseV[cq]; cq++; }
+                else { B.idx.Add(ring + i); B.idx.Add(ring + i + 1); B.idx.Add(cur); i++; }
+            }
+        }
+        // outer wall: collar -> teeth
+        for (int q = 0; q < n; q++)
+        {
+            B.idx.Add(baseV[q]); B.idx.Add(tipV[q + 1]); B.idx.Add(tipV[q]);
+            B.idx.Add(baseV[q]); B.idx.Add(baseV[q + 1]); B.idx.Add(tipV[q + 1]);
+        }
+        // torn cross-section on its own vertices: teeth copies -> fibre ridges at half radius -> recessed centre (one
+        // centre copy per wedge, at the wedge's middle U; one shared normal)
+        for (int q = 0; q <= n; q++)
+        {
+            int c0 = Col(q), j = order[c0];
+            fanT[q] = Add(B.pos[tipV[q]], U[q], alongEnd + hs[c0]);
+            float ridge = (Hash01(Hash(h, 0xF1B0u + (uint)j)) < 0.35f ? 0.22f : 0f) * jag;   // a few fibre ridges
+            float hm = 0.25f * Mathf.Min(hs[c0], 1.5f * jag) + ridge;
+            fanM[q] = Add(c + T * hm + dirs[c0] * (0.45f * rho[c0]), U[q], alongEnd + hm);
+        }
+        var centre = new int[n];
+        for (int q = 0; q < n; q++)
+        {
+            int cv = centre[q] = Add(c - T * (0.06f * jag), 0.5f * (U[q] + U[q + 1]), alongEnd - 0.06f * jag);
+            B.idx.Add(fanT[q]); B.idx.Add(fanT[q + 1]); B.idx.Add(fanM[q + 1]);
+            B.idx.Add(fanT[q]); B.idx.Add(fanM[q + 1]); B.idx.Add(fanM[q]);
+            B.idx.Add(fanM[q]); B.idx.Add(fanM[q + 1]); B.idx.Add(cv);
+        }
+        // normals and tangents of the cap's own vertices from its faces (the ring keeps its own); seam copies and the
+        // centre copies share one normal (summed)
+        var acc = new Vector3[B.pos.Count - o0];
+        for (int k = idx0; k + 2 < B.idx.Count; k += 3)
+        {
+            int a = B.idx[k], b = B.idx[k + 1], d = B.idx[k + 2];
+            Vector3 fn = Vector3.Cross(B.pos[b] - B.pos[a], B.pos[d] - B.pos[a]);
+            if (a >= o0) acc[a - o0] += fn; if (b >= o0) acc[b - o0] += fn; if (d >= o0) acc[d - o0] += fn;
+        }
+        foreach (int[] col in new[] { baseV, tipV, fanT, fanM })
+        {
+            Vector3 sum = acc[col[0] - o0] + acc[col[n] - o0];
+            acc[col[0] - o0] = sum; acc[col[n] - o0] = sum;
+        }
+        { Vector3 sum = acc[baseV[n - 1] - o0] + acc[pre - o0]; acc[baseV[n - 1] - o0] = sum; acc[pre - o0] = sum; }
+        { Vector3 sum = Vector3.zero; foreach (int cv in centre) sum += acc[cv - o0]; foreach (int cv in centre) acc[cv - o0] = sum; }
+        for (int k = 0; k < acc.Length; k++)
+        {
+            Vector3 nn = acc[k].sqrMagnitude > 1e-20f ? acc[k].normalized : T;
+            B.nrm[o0 + k] = nn;
+            Vector3 tg = Vector3.Cross(T, nn); if (tg.sqrMagnitude < 1e-10f) tg = u; tg = tg.normalized * tw;
+            B.tan[o0 + k] = new Vector4(tg.x, tg.y, tg.z, tw);
+        }
     }
 
     // Wound so the outside is the front face (same convention as PlantMeshBuilder).
@@ -1746,6 +2205,23 @@ public static class ShrubBuild
         }
     }
 
+    const float CollarMergeRadii = 0.25f;
+
+    // ts[1 .. nFixed) are collar rings, ts[nFixed ..) the regular ones: removes the collar rings within minDt of a regular
+    static void DropNearCollarRings(List<float> ts, int nFixed, float minDt)
+    {
+        for (int i = nFixed - 1; i >= 1; i--)
+        {
+            for (int j = nFixed; j < ts.Count; j++)
+            {
+                if (Mathf.Abs(ts[i] - ts[j]) >= minDt) continue;
+                ts.RemoveAt(i);
+                nFixed--;
+                break;
+            }
+        }
+    }
+
     // smooth centreline: the largest ring-to-ring turn of the centreline at LOD0 (radians)
     internal const float SmoothTurn = 6f * Mathf.Deg2Rad;
 
@@ -1753,8 +2229,8 @@ public static class ShrubBuild
     // twist count) plus mT = ceil(turn / maxTurn) rings' worth of the Hermite's turn, N = mU + mT rings at equal steps of
     // that cost - so every interval is <= 1 / mU in t AND turns <= turn / mT <= maxTurn (rings gather where the curve
     // bends, which with the averaged node tangents is often at a segment's end). N is capped at `cap` (then the turn
-    // bound loosens). A segment turning < maxTurn / 2 keeps its even rings.
-    static void SmoothRingTs(List<float> ts, Vector3 a, Vector3 b, Vector3 ta, Vector3 tb, int mU, float maxTurn, int cap)
+    // bound loosens, the even part never does). A segment turning < maxTurn / 2 keeps its even rings.
+    internal static void SmoothRingTs(List<float> ts, Vector3 a, Vector3 b, Vector3 ta, Vector3 tb, int mU, float maxTurn, int cap)
     {
         const int S = 32;
         var cum = new float[S + 1];
@@ -1774,7 +2250,10 @@ public static class ShrubBuild
         }
         int mT = Mathf.CeilToInt(turn / maxTurn - 1e-4f);
         int N = Mathf.Min(mU + mT, Mathf.Max(cap, mU));
-        float total = mU + mT;
+        // capped: the turn gets only the rings left over (N - mU), so every step still advances <= 1 / mU in t and the
+        // twist's per-ring bound (TwistRings) holds; N == mU = even rings
+        mT = N - mU;
+        float total = N;
         int s = 0;
         for (int j = 1; j < N; j++)
         {

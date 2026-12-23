@@ -33,6 +33,36 @@ public class ShrubSpecies : ScriptableObject
     [Tooltip("Scan desaturation before the tint (the hazel material's 0.55 greys a coloured set out: 0 for the bramble's). < 0: the material's.")]
     public float barkDesaturate = -1f;
 
+    // GPU trees plan (2026-12-23, Task 6): the tree bark material (Materials/TreeBark.mat, TreeBarkInstanced.mat, keyword
+    // _SHRUB_DRYWOOD) shades the bark mesh's damage (UV1.w, ShrubDamage: >= 0.5 dry wood, 0.15..0.5 the callus lip) as
+    // bare dry wood with this set; tube strands (_SHRUB_TUBE) shade a dead segment with the same colours (no textures).
+    // ShrubLook.SetTree puts them on both paths' property blocks. Off: dryAlbedo empty (the hazel and the bramble).
+    [Header("Tree look (dry wood: off = dryAlbedo empty)")]
+    [Tooltip("Bare dry wood (Textures/Shrub/Wood_Dry_*): the scan's luminance gives the grain, its colour is replaced by the tints below. Grain runs along V, so it follows the bark twist.")]
+    public Texture2D dryAlbedo;
+    public Texture2D dryNormal;
+    [Tooltip("R roughness, G AO, B height (linear), as the bark sets.")]
+    public Texture2D dryMask;
+    [Tooltip("Metres of dry wood one texture tile covers (Wood_Dry: 0.5).")]
+    public float dryTileMetres = 0.5f;
+    [Tooltip("Mean colour of weathered dry wood (sRGB): silver-grey. Bright against the dark living bark.")]
+    public Color dryTint = new Color(0.80f, 0.78f, 0.74f, 1f);
+    [Tooltip("Younger exposure: orange-gold deadwood (the foxtail pine reference).")]
+    public Color dryTintGold = new Color(0.86f, 0.62f, 0.36f, 1f);
+    [Tooltip("Freshly stripped, reddish deadwood (the juniper-on-rock reference).")]
+    public Color dryTintRed = new Color(0.72f, 0.42f, 0.30f, 1f);
+    [Tooltip("Per-tree spread of the deadwood colour: 0 every tree dryTint; 1 trees spread evenly from silver-grey (dryTint) over orange-gold to reddish. Hash per ShrubRenderer seed / per ShrubSystem instance.")]
+    [Range(0f, 1f)] public float dryTintJitter = 1f;
+    [Tooltip("Per-tree brightness spread of the deadwood, +- this fraction.")]
+    [Range(0f, 0.5f)] public float dryValueJitter = 0.12f;
+    [Tooltip("Grain contrast of the dry wood (the scan's luminance around its mean x this): fibrous, strong grain. 1 = the scan's own.")]
+    [Range(0f, 4f)] public float dryGrain = 2f;
+    [Tooltip("Dry-wood normal map strength.")]
+    [Range(0f, 2f)] public float dryNormalScale = 1.3f;
+    [Tooltip("The crease where the callus lip rolls into the dry wood is darkened to this (1 = no crease line). The lip's crown is a lighter, smoother rolled-bark tone.")]
+    [Range(0f, 1f)] public float callusDarken = 0.7f;
+    public bool UsesDryWood => dryAlbedo != null;
+
     [Header("Berry and flower look (renderer; bramble plan 2026-12-22 Task 3)")]
     [Tooltip("Ripeness tints over the neutral drupelet albedo (Textures/Shrub/Berry_Drupelet_*): green (unripe), red (half ripe), black (ripe); the shader blends them by each berry's ripeness.")]
     public Color berryGreen = new Color(0.62f, 0.72f, 0.30f, 1f);
@@ -106,7 +136,7 @@ public class ShrubBuildSettings
     public float rootSink = 0.06f;
     [Tooltip("Axes thinner than this at their base are swept straight between nodes (no curve smoothing), so leaves and side twigs that sit on the segment LINE sit exactly on the bark.")]
     public float straightBelowRadius = 0.004f;
-    [Tooltip("Smooth centreline (GPU trees plan 2026-12-23, Task 3d): every curved axis (thicker than straightBelowRadius) gets extra rings where its centreline bends, so the swept Hermite through the nodes never shows a polyline corner at a joint (each ring-to-ring turn <= ~6 deg at LOD0, ~10 / ~15 deg at LOD1 / LOD2; up to 2 x maxRingsPerSegment rings a segment). Off = the old ring spacing. On for every tree species. The tube path (ShrubSystem _SHRUB_TUBE) keeps its own ring count on the same curve.")]
+    [Tooltip("Smooth centreline (GPU trees plan 2026-12-23, Task 3d): every curved axis (thicker than straightBelowRadius) gets extra rings where its centreline bends, so the swept Hermite through the nodes never shows a polyline corner at a joint (each ring-to-ring turn <= ~6 deg at LOD0, ~10 deg at LOD1; up to 2 x the LOD's ring cap a segment: 2 x maxRingsPerSegment at LOD0, 4 at LOD1; the Far LOD is not smoothed, it hands over to the tubes). Off = the old ring spacing. On for every tree species. The tube path (ShrubSystem _SHRUB_TUBE) keeps its own ring count on the same curve.")]
     public bool smoothCentreline = false;
 
     [Header("Leaf volumes")]
@@ -369,10 +399,82 @@ public class ShrubBuildSettings
     public float trunkCoilRadius = 0f;
     [Tooltip("A straight lean of the whole tree about its base toward +X (turned with the jitter), degrees. Slanting / windswept.")]
     [Range(-60f, 60f)] public float trunkLeanDeg = 0f;
-    [Tooltip("Wind bias (Task 3d; windswept): every grammar lateral (levels 1 and 2) turns about its attach node toward the downwind side - its heading by this x the angle to downwind, its elevation lowered by half of this - more on higher branches (0.55 at the base .. 1 at the top) and again for the level-2 branches on them (outer wood turns most). Rigid: lengths, joint radii, leaf volumes ride along. 0 = off.")]
+    [Tooltip("Wind bias (Task 3d; windswept): every grammar lateral (levels 1 and 2) turns about its attach node toward the downwind side - its heading by this x the angle to downwind, its elevation lowered by half of this - more on higher branches (0.55 at the base .. 1 at the top) and again (x 0.7) for the level-2 branches on them (outer wood turns most). Each branch aims at downwind +- a hashed 25 deg, so the crown fans out on the lee side. Rigid: lengths, joint radii, leaf volumes ride along. 0 = off.")]
     [Range(0f, 1f)] public float windBias = 0f;
     [Tooltip("Downwind direction for windBias, degrees from +X toward +Z in the plant's object space (0 = +X = the unjittered trunkLeanDeg direction). An instance turned by yaw needs this minus its yaw.")]
     public float windDirDeg = 0f;
+
+    // GPU trees plan (2026-12-23, Task 4): bark damage (ShrubDamage) - shari, strips of bare dry wood in the bark mesh
+    // (UV1.w = damage: >= 0.5 dry wood, 0.15..0.5 the callus lip; Shrub.shader's dry-wood look is Task 6). The strips sit
+    // in pre-twist angle space, so the gnarl twist spirals them with the grain. Off: shariChance 0 (nothing below is
+    // read, hazel and bramble bit-identical).
+    [Header("Damage (off: shariChance 0)")]
+    [Tooltip("Share of trees (per seed) with bare dry-wood strips (shari). 0 = off.")]
+    [Range(0f, 1f)] public float shariChance = 0f;
+    [Tooltip("Strips per damaged tree (the first on the trunk from the ground up; with lifelines on: strips on the limbs).")]
+    public Vector2Int shariStrips = new Vector2Int(1, 2);
+    [Tooltip("Strip width, a fraction of the girth (up to 0.9: an old trunk mostly bare).")]
+    public Vector2 shariWidth = new Vector2(0.1f, 0.3f);
+    [Tooltip("Strip length, metres (pointed at both ends; a trunk strip from the ground starts under it). Lifeline mode: how far up the trunk the dry wood reaches.")]
+    public Vector2 shariLength = new Vector2(1f, 4f);
+    [Tooltip("Highest branch level that gets strips (0 stems only, 1 + main limbs).")]
+    [Range(0, 2)] public int shariMaxLevel = 1;
+    [Tooltip("Axes thinner than this at their base get no strips, metres.")]
+    public float shariMinRadius = 0.05f;
+    [Tooltip("How far the dry wood is sunk below the bark, a fraction of the radius.")]
+    [Range(0f, 0.3f)] public float shariDepth = 0.06f;
+    [Tooltip("The callus lip: the living bark's rolled edge stands this fraction of the radius proud.")]
+    [Range(0f, 0.3f)] public float callusLift = 0.08f;
+    [Tooltip("Callus lip width, a fraction of the strip's half-width (never narrower than 1.2 LOD0 ring steps: a narrower lip falls between the ring's vertices).")]
+    [Range(0f, 1f)] public float callusWidth = 0.25f;
+    [Tooltip("Ragged edges: each edge wanders by up to this x half the strip's half-width (lifelines: x half the lifeline's). 0 = clean edges.")]
+    [Range(0f, 1f)] public float shariRagged = 0.35f;
+    [Tooltip("Wavelength of the ragged edge along the strip, metres.")]
+    public float shariRaggedLength = 0.35f;
+    [Tooltip("Lifeline mode (old pines, junipers): the trunk keeps living bark only on this many strips, each aimed at one of the thickest living limbs on it (it spirals up with the twist and arrives under the limb); the rest of the girth is dry wood up to shariLength. 0 = off (plain strips).")]
+    [Range(0, 8)] public int shariLifelines = 0;
+    [Tooltip("Lifeline width, a fraction of the girth each.")]
+    public Vector2 lifelineWidth = new Vector2(0.08f, 0.15f);
+
+    // GPU trees plan (2026-12-23, Task 5): broken branches and jin (ShrubDamage.ChooseBreaks), picked on the skeleton per
+    // tree. A broken limb ends at a cut with a jagged splintered end (everything past it, leaves included, dropped; a stub
+    // with no foliage left dies and turns to dry wood); a jin is a dead, bare limb (no foliage, thinner, UV1.w = 1, a sharp
+    // point), sitting in a dry wound on its parent with a callus lip round it. The dead apex (the leader's top part dead,
+    // the old pines' dead spiky top) is a jin on the leader. Never on the trunk's base: levels >= 1 (the apex keeps the
+    // trunk's lower part living). Off: brokenChance 0, jinChance 0, deadApexChance 0 (nothing below is read).
+    [Header("Broken branches and jin (off: brokenChance 0, jinChance 0, deadApexChance 0)")]
+    [Tooltip("Share of trees (per seed) with broken limbs. 0 = off.")]
+    [Range(0f, 1f)] public float brokenChance = 0f;
+    [Tooltip("Broken limbs per damaged tree.")]
+    public Vector2Int brokenPerTree = new Vector2Int(1, 2);
+    [Tooltip("Limbs thinner than this at their base never break, metres.")]
+    public float brokenMinRadius = 0.03f;
+    [Tooltip("Highest branch level that breaks (1 main limbs, 2 their branches).")]
+    [Range(1, 2)] public int brokenMaxLevel = 2;
+    [Tooltip("Share of the limb's length kept below the break (low = a short stub).")]
+    public Vector2 brokenKeep = new Vector2(0.15f, 0.6f);
+    [Tooltip("Splinter height at the break, in limb radii (the longest tears; most splinters are shorter).")]
+    [Range(0f, 3f)] public float breakJag = 0.8f;
+    [Tooltip("Share of trees (per seed) with jins (dead bare limbs). 0 = off.")]
+    [Range(0f, 1f)] public float jinChance = 0f;
+    [Tooltip("Jins per jinned tree.")]
+    public Vector2Int jinPerTree = new Vector2Int(1, 1);
+    [Tooltip("Limbs thinner than this at their base never turn to jin, metres.")]
+    public float jinMinRadius = 0.02f;
+    [Tooltip("Highest branch level that turns to jin.")]
+    [Range(1, 2)] public int jinMaxLevel = 2;
+    [Tooltip("Jin radius factor (the bark gone, the wood shrunk).")]
+    [Range(0.2f, 1f)] public float jinThin = 0.75f;
+    [Tooltip("Length of a jin's sharp point beyond its last ring, in its end radii.")]
+    [Range(1f, 8f)] public float jinTipTaper = 2.5f;
+    [Tooltip("Share of each jin axis' length kept (its sub-branches too, each its own share): below 1 = short spiky jins. (1, 1) = full length.")]
+    public Vector2 jinKeep = new Vector2(1f, 1f);
+    [Tooltip("The dry wound under a jin runs this many parent radii down its parent as a shari vein (deadwood continuity). 0 = a dry patch round the jin's base only.")]
+    [Range(0f, 30f)] public float jinVein = 6f;
+    [Tooltip("Share of trees (per seed) whose leader's top part is dead (a dead bare apex above the living crown). 0 = off.")]
+    [Range(0f, 1f)] public float deadApexChance = 0f;
+    [Tooltip("Share of the leader's length still living below the dead apex (the apex starts at the first node above it).")]
+    public Vector2 deadApexKeep = new Vector2(0.6f, 0.85f);
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the
@@ -396,6 +498,44 @@ public static class ShrubLook
         if (sp.barkNormal != null) m.SetTexture(kBarkNormal, sp.barkNormal);
         if (sp.barkMask != null) m.SetTexture(kBarkMask, sp.barkMask);
         if (sp.barkDesaturate >= 0f) m.SetFloat(kBarkDesaturate, Mathf.Clamp01(sp.barkDesaturate));
+    }
+
+    static readonly int kDryAlbedo = Shader.PropertyToID("_DryAlbedo"), kDryNormal = Shader.PropertyToID("_DryNormal"),
+        kDryMask = Shader.PropertyToID("_DryMask"), kDryTint = Shader.PropertyToID("_DryTint"),
+        kDryTintGold = Shader.PropertyToID("_DryTintGold"), kDryTintRed = Shader.PropertyToID("_DryTintRed"),
+        kDryWood = Shader.PropertyToID("_ShrubDryWood"), kDryLook = Shader.PropertyToID("_ShrubDryLook"),
+        kDryHue = Shader.PropertyToID("_ShrubDryHue");
+
+    // Shrub.shader _SHRUB_DRYWOOD (mesh bark) and _SHRUB_TUBE (dead tube segments; GPU trees plan 2026-12-23 Task 6):
+    // the dry-wood set, its tints and _ShrubDryWood (x tile m, y callus darken, z normal scale, w 0) / _ShrubDryLook
+    // (x tint jitter, y grain contrast, z value jitter, w 0). Sets nothing unless the species uses dry wood (the hazel and
+    // the bramble keep their blocks as they were). Task 7 extends it with the tree leaves.
+    public static void SetTree(MaterialPropertyBlock m, ShrubSpecies sp)
+    {
+        if (sp == null || !sp.UsesDryWood) return;
+        m.SetTexture(kDryAlbedo, sp.dryAlbedo);
+        if (sp.dryNormal != null) m.SetTexture(kDryNormal, sp.dryNormal);
+        if (sp.dryMask != null) m.SetTexture(kDryMask, sp.dryMask);
+        m.SetColor(kDryTint, sp.dryTint);
+        m.SetColor(kDryTintGold, sp.dryTintGold);
+        m.SetColor(kDryTintRed, sp.dryTintRed);
+        m.SetVector(kDryWood, new Vector4(Mathf.Max(0.01f, sp.dryTileMetres), Mathf.Clamp01(sp.callusDarken), Mathf.Max(0f, sp.dryNormalScale), 0f));
+        m.SetVector(kDryLook, new Vector4(Mathf.Clamp01(sp.dryTintJitter), Mathf.Max(0f, sp.dryGrain), Mathf.Clamp(sp.dryValueJitter, 0f, 0.5f), 0f));
+    }
+
+    // ShrubRenderer (one tree per renderer): the per-tree deadwood hue (0..1) from its seed; ShrubSystem instances take
+    // theirs from the instance hash in the shader (= ShrubHash01 there).
+    public static void SetTreeHue(MaterialPropertyBlock m, ShrubSpecies sp, uint seed)
+    {
+        if (sp == null || !sp.UsesDryWood) return;
+        m.SetFloat(kDryHue, DryHue(seed * 0x9E3779B1u + 0x5D1u));
+    }
+
+    // = ShrubHash01 (ShrubCommon.hlsl)
+    public static float DryHue(uint h)
+    {
+        h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+        return (h >> 8) * (1f / 16777216f);
     }
 
     static readonly int kCoreFade = Shader.PropertyToID("_ShrubCoreFade"), kCoreLook = Shader.PropertyToID("_ShrubCoreLook");

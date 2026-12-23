@@ -1268,6 +1268,7 @@ public sealed class ShrubSystem : IDisposable
             if (mesh == null) continue;
             var mpb = _mpbBark[list] ??= new MaterialPropertyBlock();
             SetCommon(mpb, eye);
+            ShrubLook.SetTree(mpb, _species);   // tree dry wood (nothing unless the species uses it; hue per instance hash)
             mpb.SetInteger(kShListOffset, _offBark + list * barkCap);
             rp.matProps = mpb;
             rp.shadowCastingMode = shadowOnly ? ShadowCastingMode.ShadowsOnly : cast ? ShadowCastingMode.On : ShadowCastingMode.Off;
@@ -1293,6 +1294,7 @@ public sealed class ShrubSystem : IDisposable
             int bin = shadow ? shadowBin : k;
             var mpb = _mpbTube[k] ??= new MaterialPropertyBlock();
             SetCommon(mpb, eye);
+            ShrubLook.SetTree(mpb, _species);   // dead strand segments in the deadwood tints (nothing unless the species uses dry wood)
             mpb.SetBuffer(kShTubes, _tubes);
             mpb.SetInteger(kShTubeBin, bin);
             mpb.SetVector(kShTubeBark0, bark0);

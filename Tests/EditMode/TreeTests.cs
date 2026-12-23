@@ -42,9 +42,9 @@ namespace TerrainGen.Tests
             int n = g.Positions.Length;
             for (int i = 0; i < n;)
             {
-                if (g.Uv0[i].z == 0f) { i++; continue; }
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }
                 int j = i + 1;
-                while (j < n && g.Uv1[j] == g.Uv1[i] && g.Uv0[j].y == g.Uv0[i].y && g.Uv0[j].z != 0f) j++;
+                while (j < n && (Vector3)g.Uv1[j] == (Vector3)g.Uv1[i] && g.Uv0[j].y == g.Uv0[i].y && ShrubBarkGeometry.IsRingVertex(g.Uv0[j])) j++;
                 int sides = j - i - 1;
                 if (g.Uv1[i].z == 0f && sides >= 3)
                 {
@@ -358,6 +358,64 @@ namespace TerrainGen.Tests
         [Test]
         public void Smooth_NoCornersAtJoints() => Assert.That(T3dCheck.NoCorners(out _), Is.Null);
 
+        // ---- Task 4: bark damage, shari (bodies in ShariCheck, mirrored offline); the hazel grammar, seed 23, trunk
+        // sides 20, shariChance 1, shariStrips (2, 2)
+
+        [Test]
+        public void Shari_OnlyOnDamagedTrees() { ShariCheck.Hazel = Build; Assert.That(ShariCheck.OnlyOnDamaged(out _), Is.Null); }
+
+        [Test]
+        public void Shari_LipRisesAndCoreSinks() { ShariCheck.Hazel = Build; Assert.That(ShariCheck.LipRisesCoreSinks(out _), Is.Null); }
+
+        [Test]
+        public void Shari_SameOnEveryLod() { ShariCheck.Hazel = Build; Assert.That(ShariCheck.SameOnEveryLod(out _), Is.Null); }
+
+        [Test]
+        public void Shari_LifelinesFeedLimbs() { ShariCheck.Hazel = Build; Assert.That(ShariCheck.LifelinesFeedLimbs(out _), Is.Null); }
+
+        // ---- Task 5: broken branches and jin (bodies in BreakCheck, mirrored offline); the hazel grammar, seed 23,
+        // brokenChance 1, jinChance 1, minimum radii 0.003 (the hazel's branches qualify). Damage_OffIsToday: ID-BUILD.
+
+        [Test]
+        public void Broken_NothingGrowsPastTheBreak() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.NothingPastBreak(out _), Is.Null); }
+
+        [Test]
+        public void Jin_IsBareAndPale() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.JinBareAndPale(out _), Is.Null); }
+
+        [Test]
+        public void Damage_NeverBreaksTheTrunkAndKeepsFoliage() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.TrunkAndFoliageKept(out _), Is.Null); }
+
+        [Test]
+        public void Broken_SameOnEveryLod() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.BreakSameOnLods(out _), Is.Null); }
+
+        [Test]
+        public void Broken_CapUvContinuous() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.CapUvContinuous(out _), Is.Null); }
+
+        [Test]
+        public void Broken_CapUvFollowsTheTwistedBark()
+        {
+            BreakCheck.Hazel = Build;
+            // (the deform measures twist and grain shift from each run's end: 0 at a cut end, so the twist case checks the
+            // pushed ring's positions and U; the counter-twist's mirror flips U on the whole axis, the cut end's ring too)
+            Assert.That(BreakCheck.CapUvContinuous(BreakCheck.Twisted(1f), 0, out _), Is.Null, "twist, the bark following");
+            Assert.That(BreakCheck.CapUvContinuous(BreakCheck.Twisted(-1f), 2, out _), Is.Null, "counter-twist");
+        }
+
+        [Test]
+        public void Broken_CapNotShearedByTheTwist() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.NoShear(out _), Is.Null); }
+
+        [Test]
+        public void Broken_FlatCutWithoutJag() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.FlatCutWithoutJag(out _), Is.Null); }
+
+        [Test]
+        public void Broken_CapSeamPacking() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.CapSeamPacking(out _), Is.Null); }
+
+        [Test]
+        public void DeadApex_TopIsDryAndBare() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.DeadApexDry(out _), Is.Null); }
+
+        [Test]
+        public void Tubes_DeadWoodIsDry() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.TubesDry(out _), Is.Null); }
+
         static ShrubData BuildGnarlOff(ShrubBuildSettings s)
         {
             bool was = ShrubBuild.GnarlEnabled;
@@ -430,9 +488,9 @@ namespace TerrainGen.Tests
             var g = d.BarkGeometry; var amps = new List<float>(); int n = g.Positions.Length;
             for (int i = 0; i < n;)
             {
-                if (g.Uv0[i].z == 0f) { i++; continue; }
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }
                 int j = i + 1;
-                while (j < n && g.Uv0[j].z != 0f && g.Uv0[j].y == g.Uv0[i].y && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y) j++;
+                while (j < n && ShrubBarkGeometry.IsRingVertex(g.Uv0[j]) && g.Uv0[j].y == g.Uv0[i].y && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y) j++;
                 int sides = j - i - 1, si = (int)(g.Uv1[i].x + 0.5f);
                 ShrubSegment sg = d.Segments[si];
                 float rb = Mathf.Lerp(sg.axisRadius0.w, sg.sideRadius1.w, Mathf.Clamp01(g.Uv1[i].y));
@@ -507,9 +565,9 @@ namespace TerrainGen.Tests
             var runs = new List<(int, int)>(); int n = g.Positions.Length;
             for (int i = 0; i < n;)
             {
-                if (g.Uv0[i].z == 0f) { i++; continue; }
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }
                 int j = i + 1;
-                while (j < n && !IsSeam(g, i, j - 1) && g.Uv0[j].z != 0f && g.Uv0[j].y == g.Uv0[i].y && Same(g.Uv1[j], g.Uv1[i])) j++;
+                while (j < n && !IsSeam(g, i, j - 1) && ShrubBarkGeometry.IsRingVertex(g.Uv0[j]) && g.Uv0[j].y == g.Uv0[i].y && SameRing(g.Uv1[j], g.Uv1[i])) j++;
                 if (j - i - 1 >= 3 && IsSeam(g, i, j - 1)) runs.Add((i, j - i - 1));
                 i = j;
             }
@@ -576,7 +634,7 @@ namespace TerrainGen.Tests
                 {
                     ShrubSegment sg = split.Segments[Seg(a.Uv1[i])];
                     bool inSpan = false, nearEnd = false;
-                    if (sg.level == 0 && a.Uv0[i].z != 0f)
+                    if (sg.level == 0 && ShrubBarkGeometry.IsRingVertex(a.Uv0[i]))
                     {
                         if (!lenOf.TryGetValue(sg.axisStart, out float L)) lenOf[sg.axisStart] = L = AxisLength(split, sg.axisStart);
                         float x = a.Uv0[i].y - split.Segments[sg.axisStart].wind.y, a0 = s.splitStart * L, a1 = s.splitEnd * L;
@@ -821,7 +879,7 @@ namespace TerrainGen.Tests
         // consecutive LOD0 rings of a deformed axis (the sunk start ring excluded: its spacing is the sink): the twist
         // between them / (pi / Lobes) <= 0.9 (+ float slack), unless either ring's segment sits at the ring cap
         // (2 x maxRingsPerSegment rings with t > 0; collar rings count, which only skips more)
-        public static string RingTurnBelowCap(ShrubData d, ShrubBuildSettings s, uint seed, out float worst)
+        public static string RingTurnBelowCap(ShrubData d, ShrubBuildSettings s, uint seed, out float worst, int capOverride = 0)
         {
             worst = 0f;
             ShrubGnarl.Field f = ShrubGnarl.Prepare(d.Segments, Continuations(d), s, seed);
@@ -829,7 +887,7 @@ namespace TerrainGen.Tests
             List<(int i, int sides)> runs = RingRuns(g);
             var ringsOf = new Dictionary<int, int>();
             foreach (var (i, _) in runs) { int si = Seg(g.Uv1[i]); if (g.Uv1[i].y > 0f) ringsOf[si] = (ringsOf.TryGetValue(si, out int c) ? c : 0) + 1; }
-            int cap = 2 * Mathf.Max(1, s.maxRingsPerSegment), tested = 0;
+            int cap = capOverride > 0 ? capOverride : 2 * Mathf.Max(1, s.maxRingsPerSegment), tested = 0;
             for (int q = 1; q < runs.Count; q++)
             {
                 var (i0, n0) = runs[q - 1]; var (i1, n1) = runs[q];
@@ -876,6 +934,8 @@ namespace TerrainGen.Tests
         }
 
         static bool Same(Vector4 a, Vector4 b) => a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+        // one ring: segment, t, level (UV1.w is the bark damage, Task 4: it varies round a ring)
+        static bool SameRing(Vector4 a, Vector4 b) => a.x == b.x && a.y == b.y && a.z == b.z;
         static bool Same(Vector3 a, Vector3 b) => a.x == b.x && a.y == b.y && a.z == b.z;
 
         // positions, normals, tangents, UV0, UV1 and indices of all three bark LODs bit for bit
@@ -912,14 +972,14 @@ namespace TerrainGen.Tests
             if (!twins)
                 for (int i = 0; i < h1.Positions.Length; i++)
                 {
-                    if (h1.Uv0[i].z == 0f) continue;
+                    if (!ShrubBarkGeometry.IsRingVertex(h1.Uv0[i])) continue;
                     int si = Seg(h1.Uv1[i]);
                     float o = DistanceToSegment(rest.BarkGeometry, restBySeg, si, h1.Positions[i]);
                     restWorst[si] = restWorst.TryGetValue(si, out float w0) ? Mathf.Max(w0, o) : o;
                 }
             for (int i = 0; i < g1.Positions.Length; i++)
             {
-                if (g1.Uv0[i].z == 0f) continue;
+                if (!ShrubBarkGeometry.IsRingVertex(g1.Uv0[i])) continue;
                 int si = Seg(g1.Uv1[i]);
                 if (!Deformed(d, s, si) || seen++ % 7 != 0) continue;
                 float r = g1.Uv0[i].z / (2f * Mathf.PI);
@@ -1169,6 +1229,8 @@ namespace TerrainGen.Tests
         public static ShrubBuildSettings Coil() => new ShrubBuildSettings { trunkCoilTurns = 1.25f, trunkCoilRadius = 0.07f, trunkLeanDeg = 8f };
 
         static bool Same(Vector4 a, Vector4 b) => a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+        // one ring: segment, t, level (UV1.w is the bark damage, Task 4: it varies round a ring)
+        static bool SameRing(Vector4 a, Vector4 b) => a.x == b.x && a.y == b.y && a.z == b.z;
         static bool Same(Vector3 a, Vector3 b) => a.x == b.x && a.y == b.y && a.z == b.z;
 
         // segments, volumes, leaves, parts and the three bark LODs bit for bit
@@ -1290,11 +1352,11 @@ namespace TerrainGen.Tests
             ShrubBarkGeometry g = d.BarkGeometry;
             float lo = float.MaxValue;
             for (int i = 0; i < g.Positions.Length; i++)
-                if (g.Uv0[i].z != 0f && (int)(g.Uv1[i].x + 0.5f) == root) lo = Mathf.Min(lo, g.Uv0[i].y);
+                if (ShrubBarkGeometry.IsRingVertex(g.Uv0[i]) && (int)(g.Uv1[i].x + 0.5f) == root) lo = Mathf.Min(lo, g.Uv0[i].y);
             if (lo == float.MaxValue) return "no ring on the root segment";
             int n = 0;
             for (int i = 0; i < g.Positions.Length; i++)
-                if (g.Uv0[i].z != 0f && (int)(g.Uv1[i].x + 0.5f) == root && g.Uv0[i].y <= lo + 1e-5f) { top = Mathf.Max(top, g.Positions[i].y); n++; }
+                if (ShrubBarkGeometry.IsRingVertex(g.Uv0[i]) && (int)(g.Uv1[i].x + 0.5f) == root && g.Uv0[i].y <= lo + 1e-5f) { top = Mathf.Max(top, g.Positions[i].y); n++; }
             if (n < 3) return $"start ring has {n} vertices";
             float r0 = d.Segments[root].axisRadius0.w;
             return top <= 0f ? null : $"start ring stands {top * 1000f:F1} mm ({top / r0:F2} trunk radii) above the ground";
@@ -1400,8 +1462,20 @@ namespace TerrainGen.Tests
             float lo1 = float.MaxValue;
             for (int si = 0; si < d1.Segments.Length; si++)
                 if (f1.on[si]) for (int q = 0; q <= 32; q++) lo1 = Mathf.Min(lo1, ShrubGnarl.RateAt(in f1, si, d1.Segments[si].wind.y + q / 32f * d1.Segments[si].Length) / f1.rate[si]);
-            stats += $"; variation 1: lowest factor {lo1:F3}";
+            // the seam lift fades to 0 at each deformed run's end (where the untouched bark carries on): no texture slide there
+            float liftMax = 0f, liftEnd = 0f;
+            var runEnd = new Dictionary<int, int>();
+            for (int si = 0; si < d1.Segments.Length; si++)
+            {
+                if (!f1.on[si] || f1.lift == null) continue;
+                for (int q = 0; q <= 16; q++) liftMax = Mathf.Max(liftMax, ShrubGnarl.LiftAt(in f1, si, q / 16f));
+                int ax = d1.Segments[si].axisStart;
+                if (!runEnd.TryGetValue(ax, out int cur) || d1.Segments[si].chainDepth > d1.Segments[cur].chainDepth) runEnd[ax] = si;
+            }
+            foreach (int si in runEnd.Values) liftEnd = Mathf.Max(liftEnd, Mathf.Abs(ShrubGnarl.LiftAt(in f1, si, 1f)));
+            stats += $"; variation 1: lowest factor {lo1:F3}, seam lift max {liftMax * 1000f:F2} mm, at run ends {liftEnd * 1000f:F3} mm";
             if (lo1 >= 0f) return "variation 1 never turns back: " + stats;
+            if (liftEnd > 1e-6f) return "the seam lift does not fade at a run end: " + stats;
             e = GnarlCheck.Sane(d1, r) ?? GnarlCheck.SeamInRange(d1, r, Seed, out _, out _);
             return e == null ? null : "variation 1: " + e;
         }
@@ -1436,6 +1510,15 @@ namespace TerrainGen.Tests
             if (dMin / dMax > 0.8f) return "clefts equally deep: " + stats;
             if (wander < 0.05f * even) return "clefts do not wander: " + stats;
             if (w0Max / w0Min > 1.02f) return "variation 0 is uneven: " + stats;
+            // at LOD1's side count (the petal low-passed, < 1 at the crest) the section stays continuous round the ring:
+            // no step where the depth hands over from one cleft to the next
+            // (a step = a spike in the second difference over 720 samples; the smooth section changes slope by < 0.001 a sample)
+            float jump = 0f;
+            var rs = new float[720];
+            for (int k = 0; k < 720; k++) rs[k] = ShrubTrunk.RadiusScale(in a, k * 2f * Mathf.PI / 720f, mid, 0.1f, 12);
+            for (int k = 0; k < 720; k++) jump = Mathf.Max(jump, Mathf.Abs(rs[(k + 1) % 720] - 2f * rs[k] + rs[(k + 719) % 720]));
+            stats += $", largest slope change at 12 sides {jump:F4} a sample";
+            if (jump > 0.003f) return "the section steps at a strand crest: " + stats;
             ShrubData d = Hazel(s);
             int rings = 0;
             foreach (var (i, sides) in GnarlCheck.RingRuns(d.BarkGeometry))
@@ -1527,6 +1610,22 @@ namespace TerrainGen.Tests
             if (na < 10) return "too few laterals: " + stats;
             if (sa < 0.7f || da < 0.7f) return "laterals not downwind: " + stats;
             if (sb >= 0.7f) return "bias 0 already downwind (the test proves nothing): " + stats;
+            // "mostly" downwind: the upper crown keeps a lee-side fan (RMS azimuth off downwind >= 12 deg; a single plane measured 9.4), not one plane
+            float H = 0f; foreach (ShrubSegment g0 in a.Segments) H = Mathf.Max(H, g0.End.y);
+            float ss = 0f; int nu = 0;
+            for (int j = 0; j < a.Segments.Length; j++)
+            {
+                ShrubSegment c0 = a.Segments[j];
+                if (c0.axisStart != j || c0.parent < 0 || c0.level < 1 || c0.level > 2 || c0.Pivot.y < 0.5f * H) continue;
+                Vector3 ch = MaxEnd(a, j) - c0.Pivot; var hz = new Vector3(ch.x, 0f, ch.z);
+                if (hz.sqrMagnitude < 1e-10f) continue;
+                float dz = Vector3.SignedAngle(W, hz, Vector3.up);
+                ss += dz * dz; nu++;
+            }
+            float rms = nu > 0 ? Mathf.Sqrt(ss / nu) : 0f;
+            stats += $"; upper crown spread {rms:F1} deg RMS over {nu}";
+            if (nu < 5) return "too few upper laterals: " + stats;
+            if (rms < 12f) return "the crown collapses into one plane: " + stats;
             string e = SplineCheck.LengthsKept(a, b);
             if (e != null) return e;
             ShrubBuildSettings g = GnarlCheck.Strong();
@@ -1608,8 +1707,720 @@ namespace TerrainGen.Tests
                 float r1 = a.Segments[g.parent].sideRadius1.w;
                 if (Mathf.Abs(g.axisRadius0.w - r1) > 1e-6f * Mathf.Max(1f, r1)) return $"segment {i}: radius steps {r1:F5} -> {g.axisRadius0.w:F5} at its joint";
             }
-            return null;
+            // ring budgets: LOD1 at most 2 x its 2 rings a segment, the Far LOD not smoothed at all (it hands over to tubes)
+            var per = new Dictionary<int, int>();
+            foreach (var (i, _) in GnarlCheck.RingRuns(a.BarkLodGeometry[0])) if (a.BarkLodGeometry[0].Uv1[i].y > 0f) { int si = Seg(a.BarkLodGeometry[0].Uv1[i]); per[si] = (per.TryGetValue(si, out int c) ? c : 0) + 1; }
+            int most1 = 0; foreach (int c in per.Values) most1 = Mathf.Max(most1, c);
+            stats += $"; LOD1 most rings a segment {most1}; Far vertices {a.BarkLodGeometry[1].Positions.Length} vs {b.BarkLodGeometry[1].Positions.Length}";
+            if (most1 > 4) return "LOD1 over its ring budget: " + stats;
+            if (a.BarkLodGeometry[1].Positions.Length != b.BarkLodGeometry[1].Positions.Length) return "the Far LOD is smoothed: " + stats;
+            // the ring placement itself: with the twist's mU rings already at the cap (or near it), the turn rings never
+            // stretch a step past 1 / mU in t (the twist's per-ring bound); uncapped, no step turns more than the limit
+            float worstDt = 0f, worstTurnStep = 0f;
+            var ts = new List<float>();
+            foreach (float bend in new[] { 0.3f, 0.8f, 1.2f, 1.5f })   // up to ~86 deg off the chord at each end
+                foreach (int mU in new[] { 1, 2, 4, 7, 8 })
+                    foreach (int cap in new[] { 8, 64 })
+                    {
+                        Vector3 p0 = Vector3.zero, p1 = new Vector3(0f, 0.2f, 0f);
+                        Vector3 m0 = 0.2f * new Vector3(Mathf.Sin(bend), Mathf.Cos(bend), 0f), m1 = 0.2f * new Vector3(-Mathf.Sin(bend), Mathf.Cos(bend), 0.3f * Mathf.Sin(bend));
+                        ts.Clear(); ts.Add(0f);
+                        ShrubBuild.SmoothRingTs(ts, p0, p1, m0, m1, mU, ShrubBuild.SmoothTurn, cap);
+                        for (int q = 1; q < ts.Count; q++)
+                        {
+                            worstDt = Mathf.Max(worstDt, (ts[q] - ts[q - 1]) * mU);
+                            if (cap < 64) continue;
+                            ShrubBuild.Hermite(p0, p1, m0, m1, ts[q - 1], out _, out Vector3 da);
+                            ShrubBuild.Hermite(p0, p1, m0, m1, ts[q], out _, out Vector3 db);
+                            worstTurnStep = Mathf.Max(worstTurnStep, Vector3.Angle(da, db) / (ShrubBuild.SmoothTurn * Mathf.Rad2Deg));
+                        }
+                    }
+            stats += $"; ring placement: largest step {worstDt:F3} x 1 / mU, largest turn {worstTurnStep:F2} x the limit";
+            if (worstDt > 1f + 1e-3f) return "a turn ring stretches the even spacing: " + stats;
+            if (worstTurnStep > 1.05f) return "an uncapped step turns past the limit: " + stats;
+            // twist + split + smooth on the crooked tree (the olive / old-pine mix): the extra turn rings never stretch the
+            // twist's own ring spacing - every pair below half a lobe period, the ring cap not exempted
+            ShrubBuildSettings tw = GnarlCheck.Split(2.5f);
+            tw.smoothCentreline = true;
+            ShrubData dt = Build(tw, Crooked);
+            float wt = 0f;
+            string e = GnarlCheck.Sane(dt, tw) ?? GnarlCheck.RingTurnBelowCap(dt, tw, Seed, out wt, int.MaxValue);
+            stats += $"; twist + split + smooth: worst ring twist {wt:F3} x half a lobe";
+            return e == null ? null : "twist + split + smooth: " + e;
         }
     }
     // ---- end task 3d checks ----
+
+    // ---- shari checks (mirrored offline) ----
+    // The Task 4 test bodies: plain C# over ShrubData / ShrubDamage, no NUnit / Editor calls.
+    static class ShariCheck
+    {
+        const uint Seed = 23u;
+
+        // the hazel grammar build (seed 23) of TreeTests.Build; the offline mirror sets its own
+        public static System.Func<ShrubBuildSettings, ShrubData> Hazel;
+
+        // the brief's settings: trunk sides 20, two strips on every tree (shariMinRadius 0.005: the hazel's stems are
+        // shrub-thin, ~1-2 cm)
+        public static ShrubBuildSettings Damaged(float chance) => new ShrubBuildSettings
+        {
+            ringSidesByLevel = new[] { 20, 12, 7, 4, 3 }, shariChance = chance, shariStrips = new Vector2Int(2, 2),
+            shariMinRadius = 0.005f, shariLength = new Vector2(0.6f, 1.2f), shariWidth = new Vector2(0.25f, 0.4f),
+        };
+
+        static ShrubBarkGeometry[] Lods(ShrubData d) => new[] { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] };
+        static int Seg(Vector4 uv1) => (int)(uv1.x + 0.5f);
+
+        public static int[] Continuations(ShrubData d)
+        {
+            int n = d.Segments.Length; var cont = new int[n];
+            for (int i = 0; i < n; i++) cont[i] = -1;
+            for (int i = 0; i < n; i++) { int p = d.Segments[i].parent; if (p >= 0 && d.Segments[i].axisStart == d.Segments[p].axisStart) cont[p] = i; }
+            return cont;
+        }
+
+        // The ring centre and T of a bark ring vertex, as SweepAxis placed it (smoothCentreline off): the segment's
+        // Hermite (node tangents = the mean of the adjacent segment directions) or, swept straight at that LOD, the line -
+        // whichever plane the vertex lies in; a sunk start ring lies on the line through the pivot along T.
+        public static void Centre(ShrubData d, int[] cont, int si, float t, Vector3 p, out Vector3 c, out Vector3 T)
+        {
+            ShrubSegment g = d.Segments[si];
+            Vector3 a = g.Pivot, ax = g.Axis; float len = g.Length;
+            Vector3 prev = g.parent >= 0 && cont[g.parent] == si ? d.Segments[g.parent].Axis : ax;
+            Vector3 next = cont[si] >= 0 ? d.Segments[cont[si]].Axis : ax;
+            Vector3 t0 = (prev + ax).sqrMagnitude > 1e-8f ? (prev + ax).normalized : ax, t1 = (ax + next).sqrMagnitude > 1e-8f ? (ax + next).normalized : ax;
+            Vector3 cl = a + ax * (len * t);
+            ShrubBuild.Hermite(a, a + ax * len, t0 * len, t1 * len, t, out Vector3 ch, out Vector3 th);
+            th = th.sqrMagnitude < 1e-10f ? ax : th.normalized;
+            float eh = Mathf.Abs(Vector3.Dot(p - ch, th)), el = Mathf.Abs(Vector3.Dot(p - cl, ax));
+            if (eh <= el) { c = ch; T = th; } else { c = cl; T = ax; }
+            c += T * Vector3.Dot(p - c, T);
+        }
+
+        // (1) shariChance 0: no strips, every UV1.w 0 on all LODs. (2) chance 1: 2 strips, > 2 % of the LOD0 stem ring
+        // vertices dry (UV1.w >= 0.5), every UV1.w in [0, 1].
+        public static string OnlyOnDamaged(out string stats)
+        {
+            stats = null;
+            ShrubData off = Hazel(Damaged(0f));
+            if (off.ShariStrips != 0) return "chance 0: " + off.ShariStrips + " strips";
+            foreach (ShrubBarkGeometry g in Lods(off))
+                foreach (Vector4 w in g.Uv1) if (w.w != 0f) return "chance 0: UV1.w " + w.w;
+            ShrubData on = Hazel(Damaged(1f));
+            if (on.ShariStrips != 2) return "chance 1: " + on.ShariStrips + " strips (want 2)";
+            foreach (ShrubBarkGeometry g in Lods(on))
+                foreach (Vector4 w in g.Uv1) if (!(w.w >= 0f && w.w <= 1f)) return "UV1.w out of range " + w.w;
+            ShrubBarkGeometry b = on.BarkGeometry; int trunk = 0, dry = 0, lip = 0;
+            for (int i = 0; i < b.Positions.Length; i++)
+            {
+                if (!ShrubBarkGeometry.IsRingVertex(b.Uv0[i]) || b.Uv1[i].z != 0f) continue;
+                trunk++;
+                if (b.Uv1[i].w >= ShrubDamage.DryAt) dry++; else if (b.Uv1[i].w >= ShrubDamage.CallusAt) lip++;
+            }
+            float share = dry / (float)Mathf.Max(1, trunk);
+            stats = $"stem ring verts {trunk}: dry {100f * share:F1} %, lip {100f * lip / Mathf.Max(1, trunk):F1} %";
+            return share > 0.02f ? null : "dry share " + share;
+        }
+
+        // On the LOD0 ring with most dry vertices (radii about the true ring centre): the dry vertices' mean radius <
+        // the ring median, and some lip vertex (0.15 <= d < 0.5) stands above the median.
+        public static string LipRisesCoreSinks(out string stats)
+        {
+            stats = null;
+            ShrubData d = Hazel(Damaged(1f)); ShrubBarkGeometry g = d.BarkGeometry; int[] cont = Continuations(d);
+            int best = -1, bestSides = 0, bestDry = 0;
+            foreach (var (i, sides) in GnarlCheck.RingRuns(g))
+            {
+                int dry = 0;
+                for (int k = 0; k < sides; k++) if (g.Uv1[i + k].w >= ShrubDamage.DryAt) dry++;
+                if (dry > bestDry && dry < sides) { bestDry = dry; best = i; bestSides = sides; }
+            }
+            if (best < 0) return "no ring with dry wood";
+            var rad = new float[bestSides];
+            for (int k = 0; k < bestSides; k++)
+            {
+                int v = best + k;
+                Centre(d, cont, Seg(g.Uv1[v]), g.Uv1[v].y, g.Positions[v], out Vector3 c, out _);
+                rad[k] = (g.Positions[v] - c).magnitude;
+            }
+            var sorted = (float[])rad.Clone(); System.Array.Sort(sorted);
+            float med = sorted[bestSides / 2];
+            float dryMean = 0f, lipMax = 0f; int nd = 0;
+            for (int k = 0; k < bestSides; k++)
+            {
+                float w = g.Uv1[best + k].w;
+                if (w >= ShrubDamage.DryAt) { dryMean += rad[k]; nd++; }
+                else if (w >= ShrubDamage.CallusAt) lipMax = Mathf.Max(lipMax, rad[k]);
+            }
+            dryMean /= Mathf.Max(1, nd);
+            stats = $"ring {best} ({bestSides} sides, {bestDry} dry): median {med * 1000f:F2} mm, dry mean {dryMean * 1000f:F2} mm, highest lip {lipMax * 1000f:F2} mm";
+            if (!(dryMean < med)) return "dry core not sunk: " + stats;
+            if (!(lipMax > med)) return "no lip above the median: " + stats;
+            return null;
+        }
+
+        // Every LOD1 (and LOD2) ring vertex of a damaged axis: UV1.w = ShrubDamage.AmountMax of its strips at the vertex's
+        // own pre-twist angle (its direction about the ring centre in the segment frame) and along (UV0.y), within 1e-4;
+        // LOD0 too. Gnarl off (no twist to undo).
+        public static string SameOnEveryLod(out string stats)
+        {
+            stats = null;
+            ShrubBuildSettings s = Damaged(1f);
+            ShrubData d = Hazel(s); int[] cont = Continuations(d);
+            ShrubDamage.Strip[] all = ShrubDamage.ChooseStrips(d.Segments, cont, s, Seed);
+            if (all == null || all.Length != d.ShariStrips) return "ChooseStrips does not repeat the build's strips";
+            float worst = 0f; int tested = 0, dryTested = 0; string at = "";
+            ShrubBarkGeometry[] lods = Lods(d);
+            for (int l = 0; l < 3; l++)
+            {
+                ShrubBarkGeometry g = lods[l];
+                for (int i = 0; i < g.Positions.Length; i++)
+                {
+                    if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) continue;
+                    int si = Seg(g.Uv1[i]);
+                    ShrubDamage.Strip[] mine = ShrubDamage.ForAxis(all, d.Segments[si].axisStart);
+                    if (mine == null) { if (g.Uv1[i].w != 0f) return $"LOD{l} vertex {i}: UV1.w {g.Uv1[i].w} on an undamaged axis"; continue; }
+                    Centre(d, cont, si, g.Uv1[i].y, g.Positions[i], out Vector3 c, out Vector3 T);
+                    Vector3 dir = (g.Positions[i] - c).normalized;
+                    float want = ShrubDamage.AmountMax(mine, ShrubDamage.AngleOf(d.Segments[si].sideRadius1, T, dir), g.Uv0[i].y);
+                    float err = Mathf.Abs(want - g.Uv1[i].w);
+                    tested++; if (want >= ShrubDamage.DryAt) dryTested++;
+                    if (err > worst) { worst = err; at = $"LOD{l} vertex {i} want {want:F5} has {g.Uv1[i].w:F5}"; }
+                }
+            }
+            stats = $"{tested} ring vertices on damaged axes ({dryTested} dry), worst |d - Amount| {worst:E2} ({at})";
+            if (dryTested == 0) return "no dry vertex tested";
+            // 1e-4, not the brief's 1e-5: the test recovers each vertex's angle from float positions (~1e-6 rad), and d
+            // changes by up to ~5 per radian across a callus band; a frame error (RED: slot angles) is ~4e-2
+            return worst <= 1e-4f ? null : "LODs disagree: " + stats;
+        }
+
+        // Lifeline mode (3 lifelines 0.15 of the girth each, dry up to 2 m, twist 0.6 turn / m, 32 trunk sides): most of
+        // the stem is dry (> 50 % of its LOD0 ring vertices low in the span), and the thickest limb on it - always a
+        // lifeline's first target - has bark (d < 0.15) under it after the twist carried the lifeline there; at least as
+        // many limbs in the span have bark under them as there are lifelines (the others may stand over dry wood: Task 5's
+        // jins). And the aim itself: a lifeline centre (the middle between two gaps) + the twist at the thickest limb's
+        // attach (ShrubGnarl.TwistAt) lies within 0.05 rad of the limb's direction (pre-twist aim minus the twist).
+        public static string LifelinesFeedLimbs(out string stats)
+        {
+            stats = null;
+            ShrubBuildSettings s = Lifelines();
+            ShrubData d = Hazel(s); ShrubBarkGeometry g = d.BarkGeometry; int[] cont = Continuations(d);
+            ShrubDamage.Strip[] all = ShrubDamage.ChooseStrips(d.Segments, cont, s, Seed);
+            if (all == null || all.Length == 0 || !all[0].lifeline) return "no lifeline gaps";
+            int axis = all[0].axis; float a1 = all[0].along1, a0 = d.Segments[axis].wind.y;
+            int inSpan = 0, dry = 0;
+            for (int i = 0; i < g.Positions.Length; i++)
+            {
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i]) || d.Segments[Seg(g.Uv1[i])].axisStart != axis) continue;
+                if (g.Uv0[i].y < a0 || g.Uv0[i].y > a1 - 0.3f * (a1 - a0)) continue;
+                inSpan++; if (g.Uv1[i].w >= ShrubDamage.DryAt) dry++;
+            }
+            float share = dry / (float)Mathf.Max(1, inSpan);
+            var limbs = new List<int>();
+            for (int j = 0; j < d.Segments.Length; j++)
+            {
+                ShrubSegment c = d.Segments[j];
+                if (c.axisStart != j || c.parent < 0 || d.Segments[c.parent].axisStart != axis) continue;
+                if (c.wind.y < a0 || c.wind.y > a1) continue;
+                limbs.Add(j);
+            }
+            if (limbs.Count == 0) return "no limbs in the span";
+            limbs.Sort((x, y) => d.Segments[y].axisRadius0.w.CompareTo(d.Segments[x].axisRadius0.w));
+            int fed = 0; bool thickestFed = false;
+            for (int li = 0; li < limbs.Count; li++)
+            {
+                ShrubSegment c = d.Segments[limbs[li]];
+                // the stem ring vertex nearest the point 2 cm out along the limb, on the rings near its attach
+                float bestD = float.MaxValue; int bv = -1;
+                for (int i = 0; i < g.Positions.Length; i++)
+                {
+                    if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i]) || d.Segments[Seg(g.Uv1[i])].axisStart != axis) continue;
+                    if (Mathf.Abs(g.Uv0[i].y - c.wind.y) > 0.6f * c.axisRadius0.w + 0.02f) continue;
+                    float dd = (g.Positions[i] - (c.Pivot + c.Axis * 0.02f)).sqrMagnitude;
+                    if (dd < bestD) { bestD = dd; bv = i; }
+                }
+                if (bv < 0 || g.Uv1[bv].w >= ShrubDamage.CallusAt) continue;
+                fed++; if (li == 0) thickestFed = true;
+            }
+            int k = 0; foreach (ShrubDamage.Strip st in all) if (st.lifeline) k++;
+            // the aim: lifeline centres from the gaps (gap i's high edge .. gap i+1's low edge, sorted round the ring)
+            ShrubSegment top = d.Segments[limbs[0]], par = d.Segments[top.parent];
+            ShrubGnarl.Field gf = ShrubGnarl.Prepare(d.Segments, cont, s, Seed);
+            float theta = ShrubGnarl.TwistAt(in gf, d.Segments, top.parent, Mathf.Clamp01(top.wind.w), 0f);
+            float phi = ShrubDamage.AngleOf(par.sideRadius1, par.Axis, top.Axis);
+            var gaps = new List<ShrubDamage.Strip>(); foreach (ShrubDamage.Strip st in all) if (st.lifeline) gaps.Add(st);
+            gaps.Sort((x, y) => Mathf.Repeat(x.angle0, 2f * Mathf.PI).CompareTo(Mathf.Repeat(y.angle0, 2f * Mathf.PI)));
+            float aimErr = float.MaxValue;
+            for (int i = 0; i < gaps.Count; i++)
+            {
+                float hiEdge = Mathf.Repeat(gaps[i].angle0, 2f * Mathf.PI) + gaps[i].halfWidth;
+                float loNext = Mathf.Repeat(gaps[(i + 1) % gaps.Count].angle0, 2f * Mathf.PI) - gaps[(i + 1) % gaps.Count].halfWidth;
+                if (loNext < hiEdge) loNext += 2f * Mathf.PI;
+                float centre = 0.5f * (hiEdge + loNext);
+                aimErr = Mathf.Min(aimErr, Mathf.Abs(Mathf.DeltaAngle((centre + theta) * Mathf.Rad2Deg, phi * Mathf.Rad2Deg)) * Mathf.Deg2Rad);
+            }
+            stats = $"{k} dry gaps, stem dry {100f * share:F0} % of {inSpan} span verts; limbs with bark under them {fed}/{limbs.Count} (thickest {thickestFed}); aim error {aimErr:F3} rad (twist there {theta:F2} rad)";
+            if (aimErr > 0.05f) return "the lifeline misses the thickest limb: " + stats;
+            if (share < 0.5f) return "stem not mostly dry: " + stats;
+            if (!thickestFed) return "the thickest limb stands over dry wood: " + stats;
+            if (fed < Mathf.Min(s.shariLifelines, limbs.Count)) return "fewer fed limbs than lifelines: " + stats;
+            // Task 5 (carried from the Task 4 review): at shariRagged 0.8 (and a wide lip, callusWidth 0.45: the band at its
+            // 0.9 x narrow cap) a lifeline's middle stays bark - the gaps' ragged edges and their lips stop short of it
+            // (ShrubDamage: band <= 0.9 x narrow - ragged)
+            ShrubBuildSettings sr = Lifelines(); sr.shariRagged = 0.8f; sr.callusWidth = 0.45f;
+            ShrubData dr = Hazel(sr);
+            ShrubDamage.Strip[] rs = ShrubDamage.ChooseStrips(dr.Segments, Continuations(dr), sr, Seed);
+            var rg = new List<ShrubDamage.Strip>(); foreach (ShrubDamage.Strip st in rs) if (st.lifeline) rg.Add(st);
+            rg.Sort((x, y) => Mathf.Repeat(x.angle0, 2f * Mathf.PI).CompareTo(Mathf.Repeat(y.angle0, 2f * Mathf.PI)));
+            var rgA = rg.ToArray(); float worstMid = 0f;
+            for (int i = 0; i < rgA.Length; i++)
+            {
+                float hiEdge = Mathf.Repeat(rgA[i].angle0, 2f * Mathf.PI) + rgA[i].halfWidth;
+                float loNext = Mathf.Repeat(rgA[(i + 1) % rgA.Length].angle0, 2f * Mathf.PI) - rgA[(i + 1) % rgA.Length].halfWidth;
+                if (loNext < hiEdge) loNext += 2f * Mathf.PI;
+                float mid = 0.5f * (hiEdge + loNext);
+                for (int q = 0; q <= 200; q++)
+                    worstMid = Mathf.Max(worstMid, ShrubDamage.AmountMax(rgA, mid, Mathf.Lerp(rgA[0].along0, rgA[0].along1, q / 200f)));
+            }
+            stats += $"; ragged 0.8: worst d at a lifeline middle {worstMid:F3}";
+            if (worstMid != 0f) return "a lifeline's middle is not bark (d 0) at shariRagged 0.8: " + stats;
+            // Task 5 fix round 1: with jins on the stem no lifeline aims at a jin (dead wood feeds nothing): every jin on
+            // the lifeline stem inside the span is > 0.05 rad from every lifeline centre (an aimed one is at 0.000)
+            ShrubBuildSettings sj = Lifelines(); sj.jinChance = 1f; sj.jinPerTree = new Vector2Int(4, 4); sj.jinMinRadius = 0.003f; sj.jinMaxLevel = 1;
+            ShrubData dj = Hazel(sj); int[] contJ = Continuations(dj);
+            bool[] deadJ = BreakCheck.Subtree(dj, dj.JinAxes);
+            ShrubDamage.Strip[] sjs = ShrubDamage.ChooseStrips(dj.Segments, contJ, sj, Seed, deadJ);
+            var gj = new List<ShrubDamage.Strip>(); foreach (ShrubDamage.Strip st in sjs) if (st.lifeline) gj.Add(st);
+            gj.Sort((x, y) => Mathf.Repeat(x.angle0, 2f * Mathf.PI).CompareTo(Mathf.Repeat(y.angle0, 2f * Mathf.PI)));
+            int axJ = gj[0].axis; float a1J = gj[0].along1;
+            ShrubGnarl.Field gfj = ShrubGnarl.Prepare(dj.Segments, contJ, sj, Seed);
+            int jinsTested = 0; float closest = float.MaxValue;
+            foreach (int j in dj.JinAxes)
+            {
+                ShrubSegment c = dj.Segments[j];
+                if (dj.Segments[c.parent].axisStart != axJ || c.wind.y > a1J) continue;
+                ShrubSegment parJ = dj.Segments[c.parent];
+                float ph = ShrubDamage.AngleOf(parJ.sideRadius1, parJ.Axis, c.Axis);
+                float th = ShrubGnarl.TwistAt(in gfj, dj.Segments, c.parent, Mathf.Clamp01(c.wind.w), 0f);
+                for (int i = 0; i < gj.Count; i++)
+                {
+                    float hiEdge = Mathf.Repeat(gj[i].angle0, 2f * Mathf.PI) + gj[i].halfWidth;
+                    float loNext = Mathf.Repeat(gj[(i + 1) % gj.Count].angle0, 2f * Mathf.PI) - gj[(i + 1) % gj.Count].halfWidth;
+                    if (loNext < hiEdge) loNext += 2f * Mathf.PI;
+                    float centre = 0.5f * (hiEdge + loNext);
+                    closest = Mathf.Min(closest, Mathf.Abs(Mathf.DeltaAngle((centre + th) * Mathf.Rad2Deg, ph * Mathf.Rad2Deg)) * Mathf.Deg2Rad);
+                }
+                jinsTested++;
+            }
+            stats += $"; jins on the lifeline stem {jinsTested}, nearest lifeline aim {closest:F3} rad";
+            if (jinsTested == 0) return "no jin on the lifeline stem to test: " + stats;
+            if (closest <= 0.05f) return "a lifeline aims at a jin: " + stats;
+            return null;
+        }
+
+        public static ShrubBuildSettings Lifelines()
+        {
+            ShrubBuildSettings s = Damaged(1f);
+            s.shariLifelines = 3; s.shariLength = new Vector2(2f, 2f); s.lifelineWidth = new Vector2(0.15f, 0.15f);
+            s.gnarlTwistTurnsPerMetre = 0.6f; s.gnarlMinRadius = 0.002f; s.ringSidesByLevel = new[] { 32, 12, 7, 4, 3 };
+            return s;
+        }
+    }
+    // ---- end shari checks ----
+
+    // ---- break checks (mirrored offline) ----
+    // The Task 5 test bodies: plain C# over ShrubData / ShrubDamage, no NUnit / Editor calls.
+    static class BreakCheck
+    {
+        // the hazel grammar build (seed 23) of TreeTests.Build; the offline mirror sets its own
+        public static System.Func<ShrubBuildSettings, ShrubData> Hazel;
+
+        // the brief's settings: a broken limb and a jin on every tree, minimum radii 0.003 m (the hazel's branches qualify)
+        public static ShrubBuildSettings Damaged() => new ShrubBuildSettings
+        {
+            brokenChance = 1f, jinChance = 1f, brokenMinRadius = 0.003f, jinMinRadius = 0.003f,
+        };
+
+        static bool In(int[] a, int v) => System.Array.IndexOf(a, v) >= 0;
+        static int Seg(Vector4 uv1) => (int)(uv1.x + 0.5f);
+
+        // segments inside the subtrees that start at the given segments (sorted: parents come first)
+        public static bool[] Subtree(ShrubData d, int[] starts)
+        {
+            var inside = new bool[d.Segments.Length];
+            for (int i = 0; i < inside.Length; i++)
+                inside[i] = In(starts, i) || (d.Segments[i].parent >= 0 && inside[d.Segments[i].parent]);
+            return inside;
+        }
+
+        // >= 1 broken limb; no segment grows from a cut end; every LOD0 cap vertex of a cut end (UV0.z 0, UV1 = (tip, 1))
+        // is dry (UV1.w 1), at least 2 x sides of them, the tallest splinter >= 0.4 x breakJag end radii past the cut;
+        // no leaf volume attaches to a cut end.
+        public static string NothingPastBreak(out string stats)
+        {
+            stats = null;
+            ShrubBuildSettings s = Damaged();
+            ShrubData d = Hazel(s);
+            if (d.BrokenBranches < 1 || d.BrokenTips.Length != d.BrokenBranches) return $"broken {d.BrokenBranches}, tips {d.BrokenTips.Length}";
+            for (int i = 0; i < d.Segments.Length; i++)
+                if (d.Segments[i].parent >= 0 && In(d.BrokenTips, d.Segments[i].parent)) return $"segment {i} grows from the cut end {d.Segments[i].parent}";
+            ShrubBarkGeometry g = d.BarkGeometry;
+            int cap = 0; float worstJag = float.MaxValue;
+            foreach (int tip in d.BrokenTips)
+            {
+                ShrubSegment sg = d.Segments[tip];
+                float end = sg.wind.y + sg.Length, r = sg.sideRadius1.w, tall = 0f; int mine = 0;
+                for (int v = 0; v < g.Positions.Length; v++)
+                {
+                    if (ShrubBarkGeometry.IsRingVertex(g.Uv0[v]) || Seg(g.Uv1[v]) != tip || g.Uv1[v].y != 1f) continue;
+                    mine++;
+                    if (g.Uv1[v].w != 1f) return $"cap vertex {v} of tip {tip}: UV1.w {g.Uv1[v].w}";
+                    tall = Mathf.Max(tall, g.Uv0[v].y - end);
+                }
+                if (mine < 6) return $"tip {tip}: {mine} cap vertices (no jagged cap)";
+                if (tall / Mathf.Max(1e-6f, r) < 2.5f * s.breakJag * 0.99f) return $"tip {tip}: longest sliver {tall / r:F2} end radii (want >= 2.5 x breakJag)";
+                cap += mine; worstJag = Mathf.Min(worstJag, tall / Mathf.Max(1e-6f, r));
+            }
+            foreach (ShrubLeafVolume vol in d.Volumes)
+                if (In(d.BrokenTips, vol.attachSegment)) return "a leaf volume on the cut end " + vol.attachSegment;
+            stats = $"broken {d.BrokenBranches} (stubs {d.DeadStubs}), {cap} cap vertices, shortest tallest splinter {worstJag:F2} radii";
+            return worstJag >= 0.4f * s.breakJag ? null : "splinters too short: " + stats;
+        }
+
+        // the brief's damage on a twisting hazel (gnarlMinRadius 0.002: the broken limbs twist too), the bark following the
+        // twist; turns < 0 = a counter-twist (Deform mirrors those axes' U)
+        public static ShrubBuildSettings Twisted(float turns)
+        {
+            ShrubBuildSettings s = Damaged();
+            s.gnarlTwistTurnsPerMetre = turns; s.gnarlTwistJitter = 0f; s.gnarlTwistBark = 1f; s.gnarlMinRadius = 0.002f;
+            return s;
+        }
+
+        // a cut end's last ring on a mesh: the ring run of the tip at t 1 (sides + its seam vertex), or (-1, 0)
+        static (int at, int sides) LastRing(ShrubBarkGeometry g, int tip)
+        {
+            var runs = GnarlCheck.RingRuns(g);
+            foreach (var (i, sides) in runs) if (Seg(g.Uv1[i]) == tip && g.Uv1[i].y == 1f) return (i, sides);
+            return (-1, 0);
+        }
+
+        static bool IsCap(ShrubBarkGeometry g, int v, int tip) => g.Uv0[v].w < -0.5f && Seg(g.Uv1[v]) == tip;
+
+        // Cap UVs (fix rounds 2, 3): on every LOD, each collar point of a cut end (a cap vertex at V = the cut) lies on its
+        // ACTUAL (deformed) last ring's outline and takes that ring's U there (linear between the two slots, the seam's
+        // whole span allowed: the seam column and the zipper's wrapped start), UV0.z = the ring's girth, a tooth above it
+        // at the same U; the collar's U spans the ring's span. Untwisted, twisted with the bark following (U shifted) and
+        // counter-twisted (U mirrored).
+        public static string CapUvContinuous(out string stats) => CapUvContinuous(Damaged(), 0, out stats);
+
+        // need: 0 = nothing, 1 = some cut end's ring U shifted (low end > 0), 2 = some ring mirrored (U span < 0)
+        // (a cut end is its axis's end, where Deform's twist and shift are 0: a shifted ring there needs a future lift)
+        public static string CapUvContinuous(ShrubBuildSettings s, int need, out string stats)
+        {
+            stats = null;
+            ShrubData d = Hazel(s);
+            int cols = 0, shifted = 0, mirrored = 0; float worstPos = 0f, worstU = 0f;
+            foreach (ShrubBarkGeometry g in new[] { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] })
+                foreach (int tip in d.BrokenTips)
+                {
+                    var (ring, sides) = LastRing(g, tip);
+                    if (ring < 0) continue;   // dropped on this LOD
+                    ShrubSegment sg = d.Segments[tip];
+                    float end = sg.wind.y + sg.Length, girth = g.Uv0[ring].z, span = g.Uv0[ring + sides].x - g.Uv0[ring].x;
+                    float r = Mathf.Max(1e-6f, sg.sideRadius1.w);
+                    if (Mathf.Min(g.Uv0[ring].x, g.Uv0[ring + sides].x) > 1e-4f) shifted++;
+                    if (span < 0f) mirrored++;
+                    if (Mathf.Abs(Mathf.Abs(span) - girth) > 1e-4f) return $"tip {tip}: ring U span {span:F5}, girth {girth:F5}";
+                    var bases = new List<int>(); var others = new List<int>();
+                    for (int v = 0; v < g.Positions.Length; v++)
+                    {
+                        if (!IsCap(g, v, tip)) continue;
+                        if (g.Uv0[v].z != girth) return $"tip {tip}: cap vertex {v} UV0.z {g.Uv0[v].z:F5}, ring girth {girth:F5}";
+                        if (Mathf.Abs(g.Uv0[v].y - end) < 1e-5f) bases.Add(v); else others.Add(v);
+                    }
+                    if (bases.Count < 4) return $"tip {tip}: {bases.Count} collar points";
+                    float lo = float.MaxValue, hi = float.MinValue;
+                    foreach (int b0 in bases)
+                    {
+                        // the nearest ring edge, and the U there
+                        Vector3 p = g.Positions[b0]; float best = float.MaxValue, uAt = 0f;
+                        for (int k = 0; k < sides; k++)
+                        {
+                            Vector3 a = g.Positions[ring + k], e = g.Positions[ring + k + 1] - a;
+                            float f = Mathf.Clamp01(Vector3.Dot(p - a, e) / Mathf.Max(1e-12f, e.sqrMagnitude));
+                            float dist = (a + e * f - p).magnitude;
+                            if (dist < best) { best = dist; uAt = Mathf.Lerp(g.Uv0[ring + k].x, g.Uv0[ring + k + 1].x, f); }
+                        }
+                        float U = g.Uv0[b0].x, du = Mathf.Min(Mathf.Abs(U - uAt), Mathf.Min(Mathf.Abs(U - span - uAt), Mathf.Abs(U + span - uAt)));
+                        worstPos = Mathf.Max(worstPos, best / r); worstU = Mathf.Max(worstU, du / r);
+                        if (best > 1e-3f * r) return $"tip {tip}: collar point {b0} {best / r:F4} end radii off its ring";
+                        if (du > 1e-3f * r) return $"tip {tip}: collar point {b0} U {U:F5}, its ring {uAt:F5} there (span {span:F5})";
+                        lo = Mathf.Min(lo, U); hi = Mathf.Max(hi, U);
+                        bool found = false;
+                        // (the zipper's wrapped start copy: its tooth is the last column's, one span on)
+                        foreach (int o in others)
+                            if (g.Uv0[o].y > end - 1e-6f && Mathf.Min(Mathf.Abs(g.Uv0[o].x - U), Mathf.Abs(g.Uv0[o].x - span - U)) < 1e-6f) { found = true; break; }
+                        if (!found) return $"tip {tip}: collar point {b0} (U {U:F4}) has no tooth above it at the same U";
+                        cols++;
+                    }
+                    // the collar's columns + the wrapped start span one ring span and one collar step
+                    if (hi - lo < Mathf.Abs(span) - 1e-4f || hi - lo > Mathf.Abs(span) * (1f + 2f / ShrubBuild.BreakTeeth) + 1e-4f)
+                        return $"tip {tip}: collar U spans {hi - lo:F5}, ring span {span:F5}";
+                }
+            stats = $"{cols} collar columns over {d.BrokenTips.Length} cut ends x 3 LODs ({shifted} shifted, {mirrored} mirrored rings), worst {worstPos:E1} r off the ring, U {worstU:E1} r off";
+            if (cols == 0) return "nothing tested";
+            if (need == 1 && shifted == 0) return "no cut end's ring U is shifted: the twist case tests nothing: " + stats;
+            if (need == 2 && mirrored == 0) return "no cut end's ring is mirrored: the counter-twist case tests nothing: " + stats;
+            return null;
+        }
+
+        // No shear (fix round 3): twisted (1 turn / m, the bark following), every zipper triangle of a cut end (a triangle
+        // with a vertex on its last ring and one on the cap) stays local: each edge <= 1.25 x the ring's side chord +
+        // 1 collar step chord, so no triangle crosses the cut face (a cap turned against its ring by theta would span
+        // chords of ~2 sin(theta / 2) radii).
+        public static string NoShear(out string stats)
+        {
+            stats = null;
+            ShrubData d = Hazel(Twisted(1f));
+            int tris = 0; float worst = 0f;
+            foreach (ShrubBarkGeometry g in new[] { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] })
+                foreach (int tip in d.BrokenTips)
+                {
+                    var (ring, sides) = LastRing(g, tip);
+                    if (ring < 0) continue;
+                    Vector3 c = Vector3.zero; for (int k = 0; k < sides; k++) c += g.Positions[ring + k]; c /= sides;
+                    float rho = 0f; for (int k = 0; k < sides; k++) rho += (g.Positions[ring + k] - c).magnitude; rho /= sides;
+                    float limit = 1.25f * (2f * rho * Mathf.Sin(Mathf.PI / sides) + 2f * rho * Mathf.Sin(Mathf.PI / ShrubBuild.BreakTeeth));
+                    for (int t = 0; t < g.Indices.Length; t += 3)
+                    {
+                        int a = g.Indices[t], b = g.Indices[t + 1], e = g.Indices[t + 2];
+                        bool onRing = false, onCap = false;
+                        foreach (int v in new[] { a, b, e }) { if (v >= ring && v <= ring + sides) onRing = true; else if (IsCap(g, v, tip)) onCap = true; }
+                        if (!onRing || !onCap) continue;
+                        tris++;
+                        float m = Mathf.Max((g.Positions[a] - g.Positions[b]).magnitude, Mathf.Max((g.Positions[b] - g.Positions[e]).magnitude, (g.Positions[e] - g.Positions[a]).magnitude));
+                        worst = Mathf.Max(worst, m / limit);
+                        if (m > limit) return $"tip {tip}: zipper triangle {t / 3} edge {m / rho:F2} ring radii (limit {limit / rho:F2})";
+                    }
+                }
+            stats = $"{tris} zipper triangles over {d.BrokenTips.Length} cut ends x 3 LODs, worst edge {worst:F2} x the limit";
+            return tris > 0 ? null : "nothing tested";
+        }
+
+        // Seam packing (fix round 4): counter-twisted (-1 t/m, U mirrored), on every LOD the cap vertices' Task 6 seam
+        // coordinate U - LowEndU stays within [-1 collar step, girth + 1 step] (the ring's own spans [0, girth]), and the
+        // decoded low end equals the ring's.
+        public static string CapSeamPacking(out string stats)
+        {
+            stats = null;
+            ShrubData d = Hazel(Twisted(-1f));
+            int n = 0, mirrored = 0; float lo = float.MaxValue, hi = float.MinValue;
+            foreach (ShrubBarkGeometry g in new[] { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] })
+                foreach (int tip in d.BrokenTips)
+                {
+                    var (ring, sides) = LastRing(g, tip);
+                    if (ring < 0) continue;
+                    float girth = g.Uv0[ring].z, ringLow = Mathf.Max(0f, g.Uv0[ring].w), step = girth / ShrubBuild.BreakTeeth;
+                    if (g.Uv0[ring + sides].x < g.Uv0[ring].x) mirrored++;
+                    for (int v = 0; v < g.Positions.Length; v++)
+                    {
+                        if (!IsCap(g, v, tip)) continue;
+                        n++;
+                        float low = ShrubBarkGeometry.LowEndU(g.Uv0[v]);
+                        if (Mathf.Abs(low - ringLow) > 1e-5f) return $"tip {tip}: cap vertex {v} decodes low end {low:F5}, ring {ringLow:F5}";
+                        float sc = g.Uv0[v].x - low;
+                        lo = Mathf.Min(lo, sc / girth); hi = Mathf.Max(hi, sc / girth);
+                        if (sc < -step - 1e-5f || sc > girth + step + 1e-5f) return $"tip {tip}: cap vertex {v} seam coordinate {sc:F5} outside [-{step:F5}, {girth + step:F5}]";
+                    }
+                }
+            stats = $"{n} cap vertices ({mirrored} mirrored rings), seam coordinate {lo:F3} .. {hi:F3} girths";
+            if (n == 0) return "nothing tested";
+            return mirrored > 0 ? null : "no mirrored ring: " + stats;
+        }
+
+        // breakJag 0 (fix round 3): a flat cut - every cap vertex of every cut end within 1e-5 m of the cut (V and plane)
+        public static string FlatCutWithoutJag(out string stats)
+        {
+            stats = null;
+            ShrubBuildSettings s = Damaged(); s.breakJag = 0f;
+            ShrubData d = Hazel(s);
+            ShrubBarkGeometry g = d.BarkGeometry; int n = 0;
+            foreach (int tip in d.BrokenTips)
+            {
+                var (ring, sides) = LastRing(g, tip);
+                if (ring < 0) return $"tip {tip}: no last ring";
+                ShrubSegment sg = d.Segments[tip];
+                float end = sg.wind.y + sg.Length;
+                Vector3 c = Vector3.zero; for (int k = 0; k < sides; k++) c += g.Positions[ring + k]; c /= sides;
+                Vector3 T = sg.axisRadius0;
+                float dev = 0f; for (int k = 0; k < sides; k++) dev = Mathf.Max(dev, Mathf.Abs(Vector3.Dot(g.Positions[ring + k] - c, T)));
+                for (int v = 0; v < g.Positions.Length; v++)
+                {
+                    if (!IsCap(g, v, tip)) continue;
+                    n++;
+                    if (Mathf.Abs(g.Uv0[v].y - end) > 1e-5f) return $"tip {tip}: cap vertex {v} {g.Uv0[v].y - end:F5} m past the cut";
+                    if (Mathf.Abs(Vector3.Dot(g.Positions[v] - c, T)) > dev + 1e-5f) return $"tip {tip}: cap vertex {v} off the cut plane";
+                }
+            }
+            stats = $"{n} cap vertices on {d.BrokenTips.Length} flat cuts";
+            return n > 0 ? null : "nothing tested";
+        }
+
+        // The break end's silhouette is the same on LOD0 and LOD1 (fix round 1, M1: teeth on a fixed grid in the segment
+        // frame): per cut end, every LOD0 tooth vertex (> 0.25 end radii past the cut) has an LOD1 cap vertex at the same
+        // height (UV0.y within 1e-5) within 0.3 end radii, and the other way round.
+        public static string BreakSameOnLods(out string stats)
+        {
+            stats = null;
+            ShrubData d = Hazel(Damaged());
+            ShrubBarkGeometry g0 = d.BarkGeometry, g1 = d.BarkLodGeometry[0];
+            float worst = 0f; int tested = 0;
+            foreach (int tip in d.BrokenTips)
+            {
+                ShrubSegment sg = d.Segments[tip];
+                float end = sg.wind.y + sg.Length, r = sg.sideRadius1.w;
+                var a = new List<int>(); var b = new List<int>();
+                for (int v = 0; v < g0.Positions.Length; v++) if (!ShrubBarkGeometry.IsRingVertex(g0.Uv0[v]) && Seg(g0.Uv1[v]) == tip && g0.Uv0[v].y - end > 0.25f * r) a.Add(v);
+                for (int v = 0; v < g1.Positions.Length; v++) if (!ShrubBarkGeometry.IsRingVertex(g1.Uv0[v]) && Seg(g1.Uv1[v]) == tip && g1.Uv0[v].y - end > 0.25f * r) b.Add(v);
+                if (a.Count == 0 || a.Count != b.Count) return $"tip {tip}: {a.Count} LOD0 / {b.Count} LOD1 sliver vertices";
+                foreach (var (ga, gb, la, lb) in new[] { (g0, g1, a, b), (g1, g0, b, a) })
+                    foreach (int v in la)
+                    {
+                        float best = float.MaxValue;
+                        foreach (int w in lb) if (Mathf.Abs(gb.Uv0[w].y - ga.Uv0[v].y) < 1e-5f) best = Mathf.Min(best, (gb.Positions[w] - ga.Positions[v]).magnitude / r);
+                        worst = Mathf.Max(worst, best); tested++;
+                    }
+            }
+            stats = $"{tested} sliver vertices on {d.BrokenTips.Length} cut ends, worst LOD0/LOD1 distance {worst:F3} end radii";
+            if (tested == 0) return "nothing tested";
+            return worst <= 0.3f ? null : "break ends differ between LODs: " + stats;
+        }
+
+        // >= 1 jin; no leaf volume, leaf or part on its subtree; every LOD0 bark vertex of those segments dry (UV1.w 1);
+        // its parent carries the wound: some parent-axis ring vertex near the jin's attach in the callus lip.
+        public static string JinBareAndPale(out string stats)
+        {
+            stats = null;
+            ShrubData d = Hazel(Damaged());
+            if (d.JinBranches < 1 || d.JinAxes.Length != d.JinBranches) return $"jins {d.JinBranches}, axes {d.JinAxes.Length}";
+            bool[] dead = Subtree(d, d.JinAxes);
+            foreach (ShrubLeafVolume vol in d.Volumes) if (dead[vol.attachSegment]) return "a leaf volume on jin segment " + vol.attachSegment;
+            foreach (ShrubLeaf lf in d.Leaves) if (dead[(int)(lf.segmentT & 0xFFFFFu)]) return "a leaf on a jin";
+            foreach (ShrubPart pt in d.Parts) if (dead[(int)(pt.segmentT & 0xFFFFFu)]) return "a part on a jin";
+            ShrubBarkGeometry g = d.BarkGeometry;
+            int verts = 0;
+            for (int v = 0; v < g.Positions.Length; v++)
+            {
+                if (!dead[Seg(g.Uv1[v])]) continue;
+                verts++;
+                if (g.Uv1[v].w != 1f) return $"jin vertex {v} (segment {Seg(g.Uv1[v])}): UV1.w {g.Uv1[v].w}";
+            }
+            int lips = 0;
+            foreach (int j in d.JinAxes)
+            {
+                ShrubSegment c = d.Segments[j];
+                int pAxis = d.Segments[c.parent].axisStart;
+                for (int v = 0; v < g.Positions.Length; v++)
+                {
+                    if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[v]) || d.Segments[Seg(g.Uv1[v])].axisStart != pAxis) continue;
+                    if (Mathf.Abs(g.Uv0[v].y - c.wind.y) > 4f * c.axisRadius0.w + 0.01f) continue;
+                    if (g.Uv1[v].w >= ShrubDamage.CallusAt && g.Uv1[v].w < ShrubDamage.DryAt) lips++;
+                }
+            }
+            stats = $"jins {d.JinBranches}, {verts} dry jin vertices, {lips} lip vertices on the parents";
+            if (verts == 0) return "no jin bark: " + stats;
+            return lips > 0 ? null : "no callus lip round the jin: " + stats;
+        }
+
+        // No cut end and no jin on level 0; the damaged build keeps >= 0.7 of the leaf volumes of the undamaged one.
+        public static string TrunkAndFoliageKept(out string stats)
+        {
+            stats = null;
+            ShrubData d = Hazel(Damaged()), off = Hazel(new ShrubBuildSettings());
+            foreach (int i in d.BrokenTips) if (d.Segments[i].level == 0) return "a broken tip on level 0: " + i;
+            foreach (int i in d.JinAxes) if (d.Segments[i].level == 0) return "a jin on level 0: " + i;
+            float kept = d.Volumes.Length / (float)Mathf.Max(1, off.Volumes.Length);
+            stats = $"volumes {d.Volumes.Length} / {off.Volumes.Length} ({100f * kept:F0} %), broken {d.BrokenBranches}, jins {d.JinBranches}";
+            return kept >= 0.7f ? null : "too much foliage lost: " + stats;
+        }
+
+        // deadApexChance 1: a dead apex on the leader (level 0, not its first segment); no leaf volume on the apex or
+        // above it; the leader's ring vertices 1.5 radii above the apex start dry (>= 0.5), those 2.5 radii below it bark
+        // (0); the leader's tip is a dry point >= 2 end radii past its last ring.
+        public static string DeadApexDry(out string stats)
+        {
+            stats = null;
+            ShrubBuildSettings s = new ShrubBuildSettings { deadApexChance = 1f };
+            ShrubData d = Hazel(s);
+            int a = d.DeadApex;
+            if (a < 0) return "no dead apex";
+            ShrubSegment ap = d.Segments[a];
+            if (ap.level != 0 || ap.parent < 0 || ap.axisStart == a) return $"apex {a}: level {ap.level}, parent {ap.parent}";
+            bool[] dead = Subtree(d, new[] { a });
+            foreach (ShrubLeafVolume vol in d.Volumes) if (dead[vol.attachSegment]) return "a leaf volume on the dead apex: " + vol.attachSegment;
+            ShrubBarkGeometry g = d.BarkGeometry;
+            float from = ap.wind.y, r = ap.axisRadius0.w; int up = 0, down = 0, tipV = -1, last = a;
+            for (int i = 0; i < d.Segments.Length; i++) if (d.Segments[i].axisStart == ap.axisStart && i > last && dead[i]) last = i;
+            for (int v = 0; v < g.Positions.Length; v++)
+            {
+                int si = Seg(g.Uv1[v]);
+                if (d.Segments[si].axisStart != ap.axisStart) continue;
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[v])) { if (si == last && g.Uv1[v].y == 1f) tipV = v; continue; }
+                float al = g.Uv0[v].y;
+                if (al > from + 1.5f * r) { up++; if (g.Uv1[v].w < ShrubDamage.DryAt) return $"vertex {v} {al - from:F3} m above the apex start: d {g.Uv1[v].w}"; }
+                else if (al < from - 2.5f * r) { down++; if (g.Uv1[v].w != 0f) return $"vertex {v} {from - al:F3} m below the apex start: d {g.Uv1[v].w}"; }
+            }
+            if (tipV < 0) return "no tip cap on the leader";
+            ShrubSegment ls = d.Segments[last];
+            float point = (g.Uv0[tipV].y - (ls.wind.y + ls.Length)) / Mathf.Max(1e-6f, ls.sideRadius1.w);
+            stats = $"apex at segment {a} ({from:F2} m along), {up} dry verts above, {down} bark verts below, tip point {point:F2} end radii, d {g.Uv1[tipV].w}";
+            if (up == 0 || down == 0) return "nothing tested: " + stats;
+            if (g.Uv1[tipV].w != 1f || point < 2f) return "the leader's tip is no dry point: " + stats;
+            return null;
+        }
+
+        // Task 6 (tube dry share, ShrubTube.pad): undamaged, every strand's pad 0; with a dead apex and jins, every strand
+        // segment inside a jin / the apex above its first segment (wholly dry wood) packs >= 0.9, every living one with no
+        // dry ring vertex packs 0, and each packed share is its LOD0 ring vertices' dry share to 1/255.
+        public static string TubesDry(out string stats)
+        {
+            stats = null;
+            ShrubData off = Hazel(new ShrubBuildSettings());
+            foreach (ShrubTube t in off.Tubes) if (t.pad != 0u) return "undamaged tree with a tube pad " + t.pad;
+            ShrubBuildSettings s = Damaged();
+            s.deadApexChance = 1f;
+            ShrubData d = Hazel(s);
+            int n = d.Segments.Length;
+            var all = new int[n]; var dry = new int[n];
+            ShrubBarkGeometry g = d.BarkGeometry;
+            for (int v = 0; v < g.Positions.Length; v++)
+            {
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[v])) continue;
+                int si = Seg(g.Uv1[v]); all[si]++;
+                if (g.Uv1[v].w >= ShrubDamage.DryAt) dry[si]++;
+            }
+            var starts = new List<int>(d.JinAxes);
+            bool[] dead = Subtree(d, starts.ToArray());
+            bool[] apex = d.DeadApex >= 0 ? Subtree(d, new[] { d.DeadApex }) : new bool[n];
+            int deadSegs = 0, liveSegs = 0;
+            foreach (ShrubTube t in d.Tubes)
+                for (int k = 0; k < t.Count; k++)
+                {
+                    int si = t.Segment(k);
+                    float packed = ((t.pad >> (8 * k)) & 0xFFu) / 255f;
+                    float want = all[si] > 0 ? (float)dry[si] / all[si] : 0f;
+                    if (Mathf.Abs(packed - want) > 0.6f / 255f) return $"segment {si}: packed {packed:F4}, ring share {want:F4}";
+                    bool wholly = dead[si] || (apex[si] && si != d.DeadApex);
+                    if (wholly && all[si] > 0) { deadSegs++; if (packed < 0.9f) return $"dead segment {si} packs {packed:F3}"; }
+                    if (!dead[si] && !apex[si] && dry[si] == 0) { liveSegs++; if (packed != 0f) return $"living segment {si} packs {packed:F3}"; }
+                }
+            for (int k = 0; k < 4; k++)
+                foreach (ShrubTube t in d.Tubes) if (k >= t.Count && ((t.pad >> (8 * k)) & 0xFFu) != 0u) return "an unused strand slot packs a share";
+            stats = $"apex {d.DeadApex}, jins {d.JinBranches}, wholly dead strand segments {deadSegs}, living {liveSegs}, tubes {d.Tubes.Length}";
+            if (deadSegs == 0 || liveSegs == 0) return "nothing tested: " + stats;
+            return null;
+        }
+    }
+    // ---- end break checks ----
 }

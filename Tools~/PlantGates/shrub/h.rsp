@@ -21,4 +21,5 @@ Program.cs
 ../../../Scripts/Shrub/ShrubWindModel.cs
 ../../../Scripts/Shrub/ShrubTubeCpu.cs
 ../../../Scripts/Shrub/ShrubGround.cs
+../../../Scripts/Shrub/ShrubDamage.cs
 /nologo /target:exe /out:out/harness.dll /langversion:9 /nowarn:CS0618,CS0649

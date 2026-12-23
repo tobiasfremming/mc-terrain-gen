@@ -90,7 +90,7 @@ internal static class ShrubGnarl
         public float variation;         // gnarlTwistVariation
         public float halfWave;          // metres: gnarlTwistWavelength / 2 (one noise knot)
         public uint[] axisHash;         // per segment: its axis' hash (the rate noise stream)
-        public float[] lift;            // per segment: its axis' grain-shift lift (metres; a brief reversal would dip U below 0)
+        public float[] lift;            // per segment x LiftSamples: the grain-shift lift (metres; a brief reversal would dip U below 0)
     }
 
     // The settings ask for any gnarl at all (and the A/B switch ShrubBuild.GnarlEnabled is on). A split (ShrubTrunk,
@@ -126,7 +126,7 @@ internal static class ShrubGnarl
         f.bark = Mathf.Clamp01(s.gnarlTwistBark);
         f.variation = Mathf.Clamp01(s.gnarlTwistVariation);
         f.halfWave = 0.5f * Mathf.Max(0.05f, s.gnarlTwistWavelength);
-        if (f.variation > 0f) { f.axisHash = new uint[n]; f.lift = new float[n]; }
+        if (f.variation > 0f) { f.axisHash = new uint[n]; f.lift = new float[n * LiftSamples]; }
         f.maxR0 = 1e-6f;
         for (int i = 0; i < n; i++) f.maxR0 = Mathf.Max(f.maxR0, segs[i].axisRadius0.w);
 
@@ -216,18 +216,22 @@ internal static class ShrubGnarl
                     accS += rate * segs[c].pivotLength.w * RampIntegral(f.minR, segs[c], 0f, true);
                 }
                 // a varying rate can briefly turn back (variation near 1): the grain shift would then dip the wrong way
-                // somewhere along the run, and a ring's low-end U below 0 breaks the shader's seam blend; the axis is lifted
-                // by that dip (a constant per axis, the BarkFollows / SeamInRange rules)
+                // somewhere along the run, and a ring's low-end U below 0 breaks the shader's seam blend; the bark is lifted
+                // by the deepest dip between a ring and the run's end (a suffix minimum: 0 at the run end, where the shift
+                // is 0 and the untouched bark carries on, growing smoothly toward the base - no step where the run stops)
                 if (f.variation > 0f && f.bark > 0f && rate != 0f)
                 {
-                    float dip = 0f, sg = Mathf.Sign(rate);
-                    foreach (int c in chain)
+                    float run = 0f, sg = Mathf.Sign(rate);
+                    for (int k = chain.Count - 1; k >= 0; k--)
                     {
-                        if (!f.on[c]) continue;
-                        for (int q = 0; q <= 16; q++)
-                            dip = Mathf.Min(dip, sg * GrainShiftAt(in f, segs, c, q / 16f, 0f));
+                        int c = chain[k];
+                        if (!f.on[c]) { run = 0f; continue; }
+                        for (int q = LiftSamples - 1; q >= 0; q--)
+                        {
+                            run = Mathf.Min(run, sg * GrainShiftAt(in f, segs, c, q / (float)(LiftSamples - 1), 0f));
+                            f.lift[c * LiftSamples + q] = -1.02f * run;
+                        }
                     }
-                    if (dip < 0f) foreach (int c in chain) f.lift[c] = -1.02f * dip;
                 }
             }
             if (axisOn)
@@ -432,6 +436,16 @@ internal static class ShrubGnarl
         return a + (b - a) * u;
     }
 
+    const int LiftSamples = 17;
+
+    // the grain-shift lift at t of segment si (linear between its samples)
+    internal static float LiftAt(in Field f, int si, float t)
+    {
+        float x = Mathf.Clamp01(t) * (LiftSamples - 1);
+        int q = Mathf.Min(LiftSamples - 2, (int)x);
+        return Mathf.Lerp(f.lift[si * LiftSamples + q], f.lift[si * LiftSamples + q + 1], x - q);
+    }
+
     static float KnotX(uint h, int j) => j + 0.35f * (Hash01(Hash(h, 0x2A00u + (uint)j)) - 0.5f);
     static float KnotV(uint h, int j) => ((j & 1) == 0 ? 1f : -1f) * (0.35f + 0.65f * Hash01(Hash(h, 0x2B00u + (uint)j)));
 
@@ -629,7 +643,7 @@ internal static class ShrubGnarl
                 // the whole shift as the ring's own turns x perimeter (uw - uk on a uniform ring), swapped for the
                 // integrated grain shift: what stays of uw - uk is the wood's place within the ring (lobes, uneven U)
                 float dS = GrainShiftAt(in f, segs, si, w1.y, sAxs[0]) + theta * perim / (2f * Mathf.PI);
-                if (f.lift != null) dS += Mathf.Sign(f.rate[si]) * f.lift[si];   // irregular twist: a brief reversal's dip
+                if (f.lift != null) dS += Mathf.Sign(f.rate[si]) * LiftAt(in f, si, w1.y);   // irregular twist: a brief reversal's dip
                 for (int k = 0; k < sides; k++)
                 {
                     float jf = k - shift;

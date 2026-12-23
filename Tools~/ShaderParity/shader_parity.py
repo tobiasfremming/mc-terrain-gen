@@ -58,7 +58,8 @@ SHADERS = [
     # 2026-12-22): no SV_Depth; its ShadowCaster cuts the leafy outline as seen from the light ('own').
     dict(name='Shrub', path=TG + 'Shaders/Shrub.shader',
          variants=[[], ['_SHRUB_LEAF'], ['_SHRUB_INSTANCED'], ['_SHRUB_LEAF', '_SHRUB_INSTANCED'], ['_SHRUB_TUBE'],
-                   ['_SHRUB_PART'], ['_SHRUB_PART', '_SHRUB_INSTANCED'], ['_SHRUB_CORE'], ['_SHRUB_CORE', '_SHRUB_INSTANCED']],
+                   ['_SHRUB_PART'], ['_SHRUB_PART', '_SHRUB_INSTANCED'], ['_SHRUB_CORE'], ['_SHRUB_CORE', '_SHRUB_INSTANCED'],
+                   ['_SHRUB_DRYWOOD'], ['_SHRUB_DRYWOOD', '_SHRUB_INSTANCED']],
          sc_variants={'_SHRUB_PART': 'own', '_SHRUB_CORE': 'own'}, depth_variants={'_SHRUB_PART'}),
     dict(name='WindParticle', path=TG + 'Shaders/WindParticle.shader', variants=[[]]),
     dict(name='Creature', path=TG + 'Shaders/Creature.shader', variants=[[], ['_CREATURE_FOUR_BONES']], sc='none'),

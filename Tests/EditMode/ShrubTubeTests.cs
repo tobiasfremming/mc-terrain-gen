@@ -50,9 +50,10 @@ namespace TerrainGen.Tests
                 int i = 0;
                 while (i < n)
                 {
-                    if (g.Uv0[i].z == 0f) { i++; continue; }   // tip cap
+                    if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }   // tip cap
                     int j = i + 1;
-                    while (j < n && g.Uv1[j] == g.Uv1[i] && g.Uv0[j].y == g.Uv0[i].y && g.Uv0[j].z != 0f) j++;
+                    // xyz only: UV1.w (bark damage, Task 4) varies round a ring
+                    while (j < n && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y && g.Uv1[j].z == g.Uv1[i].z && g.Uv0[j].y == g.Uv0[i].y && ShrubBarkGeometry.IsRingVertex(g.Uv0[j])) j++;
                     int run = j - i, sides = run - 1;
                     Assert.That(sides, Is.GreaterThanOrEqualTo(3), "ring run at vertex " + i);
                     Vector3 mean = Vector3.zero;

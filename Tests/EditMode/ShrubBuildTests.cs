@@ -125,7 +125,7 @@ namespace TerrainGen.Tests
                 for (int t = 0; t < g.Indices.Length; t += 3)
                 {
                     int i0 = g.Indices[t], i1 = g.Indices[t + 1], i2 = g.Indices[t + 2];
-                    if (g.Uv0[i0].z == 0f || g.Uv0[i1].z == 0f || g.Uv0[i2].z == 0f) continue; // tip caps
+                    if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i0]) || !ShrubBarkGeometry.IsRingVertex(g.Uv0[i1]) || !ShrubBarkGeometry.IsRingVertex(g.Uv0[i2])) continue; // tip caps
                     float a3 = Vector3.Cross(g.Positions[i1] - g.Positions[i0], g.Positions[i2] - g.Positions[i0]).magnitude;
                     Vector2 u1 = (Vector2)(g.Uv0[i1] - g.Uv0[i0]), u2 = (Vector2)(g.Uv0[i2] - g.Uv0[i0]);
                     float a2 = Mathf.Abs(u1.x * u2.y - u1.y * u2.x);
@@ -349,7 +349,7 @@ namespace TerrainGen.Tests
                 float reach = Mathf.Max(sp.build.thornLength.x, sp.build.thornLength.y) * 1.05f + 0.002f;
                 for (int i = 0; i < g.Positions.Length; i++)
                 {
-                    if (g.Uv0[i].z != 0f) continue;                   // ring vertex
+                    if (ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) continue;                   // ring vertex
                     int id = Mathf.RoundToInt(g.Uv1[i].x);
                     ShrubSegment sg = d.Segments[id];
                     if (!(g.Uv1[i].z == 3f && sg.level <= 1)) continue;   // a tip cap, not a prickle tip
@@ -365,7 +365,7 @@ namespace TerrainGen.Tests
                 Assert.That(tips, Is.GreaterThan(100), "prickles in LOD0");
                 foreach (ShrubBarkGeometry lod in d.BarkLodGeometry)
                     for (int i = 0; i < lod.Positions.Length; i++)
-                        Assert.That(!(lod.Uv0[i].z == 0f && lod.Uv1[i].z == 3f && d.Segments[Mathf.RoundToInt(lod.Uv1[i].x)].level <= 1), "prickle in a distance LOD");
+                        Assert.That(!(!ShrubBarkGeometry.IsRingVertex(lod.Uv0[i]) && lod.Uv1[i].z == 3f && d.Segments[Mathf.RoundToInt(lod.Uv1[i].x)].level <= 1), "prickle in a distance LOD");
             }
             finally { Release(d); }
         }

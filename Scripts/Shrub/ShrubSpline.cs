@@ -36,9 +36,11 @@ using UnityEngine;
 // Wind bias (Task 3d; windswept, "the branches point mostly to the side the wind is going towards"): Bias runs after
 // Warp on the same node list. Every grammar lateral (an axis leaving another, levels 1 then 2) turns RIGIDLY about its
 // attach node (on the parent's centreline, so its start stays inside the parent): its heading (the attach -> axis-end
-// chord) by w x the azimuth to downwind (windDirDeg, from +X toward +Z; an upwind branch swings round the side it already
-// leans to), its elevation lowered by w / 2 (flagged branches run flatter); w = windBias x (0.55 + 0.45 x attach height /
-// plant height). The level-2 pass runs on the turned level-1 branches, so outer wood turns most. Lengths, joint radii,
+// chord) by w x the azimuth to its target (downwind = windDirDeg, from +X toward +Z, plus a hashed lee-side spread of
+// +-25 deg so the crown fans downwind instead of flattening into one plane; an upwind branch swings round the side it
+// already leans to), its elevation lowered by w / 2 (flagged branches run flatter); w = windBias x (0.55 + 0.45 x attach
+// height / plant height), x 0.7 for level 2. The level-2 pass runs on the turned level-1 branches, so outer wood turns
+// most. Lengths, joint radii,
 // the subtree's own shape and its leaf volumes (marker frames turn with their node) ride along.
 internal static class ShrubSpline
 {
@@ -63,7 +65,10 @@ internal static class ShrubSpline
 
     // Turns the grammar laterals toward downwind (header). rot: the rotation each node was carried with so far (null =
     // identity; created here), composed with the bias.
-    public static void Bias(LSkeleton skel, List<Vector3> P, ShrubBuildSettings s, ref Quaternion[] rot)
+    const float LeeSpread = 25f * Mathf.Deg2Rad;
+    const float LevelTwoPull = 0.7f;
+
+    public static void Bias(LSkeleton skel, List<Vector3> P, ShrubBuildSettings s, ref Quaternion[] rot, uint seed = 0u)
     {
         int nn = skel.Nodes.Count, ns = skel.Segments.Count;
         float bias = Mathf.Clamp01(s.windBias);
@@ -116,10 +121,14 @@ internal static class ShrubSpline
                 float len = d.magnitude;
                 if (len < 1e-6f) continue;
                 d /= len;
-                float w = bias * (0.55f + 0.45f * Mathf.Clamp01(P[a].y / H));
+                // level 2 pulls 0.7 x level 1, so twigs keep some of their own spread on a downwind limb
+                float w = bias * (0.55f + 0.45f * Mathf.Clamp01(P[a].y / H)) * (lv == 1 ? 1f : LevelTwoPull);
                 float hz = Mathf.Sqrt(d.x * d.x + d.z * d.z);
                 float az = hz > 1e-4f ? Mathf.Atan2(d.z, d.x) : azW;
-                float dAz = Mathf.Repeat(azW - az + Mathf.PI, 2f * Mathf.PI) - Mathf.PI;   // (-pi, pi]: the shorter way round
+                // the target is downwind plus a hashed lee-side spread (+-25 deg), so at bias 1 the crown fans downwind
+                // instead of collapsing into one vertical plane
+                float spread = LeeSpread * (2f * ((ShrubCore.Hash(seed ^ 0xB1A5u, (uint)e) >> 8) * (1f / 16777216f)) - 1f);
+                float dAz = Mathf.Repeat(azW + spread - az + Mathf.PI, 2f * Mathf.PI) - Mathf.PI;   // (-pi, pi]: the shorter way round
                 float az2 = az + w * dAz;
                 float el2 = Mathf.Asin(Mathf.Clamp(d.y, -1f, 1f)) * (1f - 0.5f * w);
                 var d2 = new Vector3(Mathf.Cos(el2) * Mathf.Cos(az2), Mathf.Sin(el2), Mathf.Cos(el2) * Mathf.Sin(az2));

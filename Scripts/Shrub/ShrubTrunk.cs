@@ -24,7 +24,7 @@ using UnityEngine;
 //               (2 hash - 1) + a wander 0.15 v x spacing x n(along) (ShrubGnarl.RateNoise, wavelength gnarlTwistWavelength),
 //               so strands differ in width (>= 1 - 0.7 v of the even one) and drift round the stem; a strand's petal runs
 //               over its own angular span (P = Petal(sin(pi x)), x 0..1 between its clefts), and each cleft has its own
-//               depth d_j in [1 - 0.65 v, 1]: P' = 1 - d (1 - P) on the half strand next to it (a shallow cleft = two
+//               depth d_j in [1 - 0.65 v, 1]: P' = 1 - d (1 - P) on the half strand next to it, smoothstep-blended across the crest (a shallow cleft = two
 //               strands fused along that seam). v = 0 is the even split above, bit for bit.
 // Everything defaults OFF (ShrubBuildSettings "Trunk sections"): an inactive section leaves EmitRing on its old
 // arithmetic, so the hazel and the bramble build bit for bit as before (identity_digest.py).
@@ -201,7 +201,10 @@ internal static class ShrubTrunk
             else { hi = cj; jh = j; break; }
         }
         x = Mathf.Clamp01((rel - lo) / Mathf.Max(1e-6f, hi - lo));
-        depth = x < 0.5f ? a.splitCleftDepth[jl] : a.splitCleftDepth[jh];
+        // the near cleft's depth, blended across the crest (x 0.35 .. 0.65): at mid LODs the low-passed petal is < 1 at the
+        // crest, so a hard switch there would step the radius
+        float u = Mathf.Clamp01((x - 0.35f) / 0.3f);
+        depth = Mathf.Lerp(a.splitCleftDepth[jl], a.splitCleftDepth[jh], u * u * (3f - 2f * u));
     }
 
     // the split's radius multiplier (1 at e = 0)

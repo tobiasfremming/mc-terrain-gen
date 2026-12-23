@@ -63,6 +63,19 @@ public sealed class ShrubData
     public ShrubPart[] Parts = System.Array.Empty<ShrubPart>();
     public int BerryCount, FlowerCount;
 
+    // Bark damage (GPU trees plan 2026-12-23, Task 4; ShrubBuildSettings.shariChance > 0): dry-wood strips written into the
+    // bark meshes' UV1.w (ShrubDamage). 0 on undamaged trees. CPU only.
+    public int ShariStrips;
+
+    // Broken branches and jin (GPU trees plan 2026-12-23, Task 5; ShrubDamage.ChooseBreaks). CPU only; 0 / empty / -1 on
+    // undamaged trees. BrokenTips: sorted segment ids of the cut ends (each carries the jagged cap); JinAxes: sorted axis
+    // start ids of the jins (their subtrees are dead: no foliage, UV1.w 1); DeadApex: the first dead segment of the
+    // leader (the dead top, a jin on the leader; not in JinAxes); DeadStubs: broken limbs with no foliage left, dry wood.
+    public int BrokenBranches, JinBranches, DeadStubs;
+    public int[] BrokenTips = System.Array.Empty<int>();
+    public int[] JinAxes = System.Array.Empty<int>();
+    public int DeadApex = -1;
+
     // Leaf shell + volume core (shrub shell-core plan 2026-12-22; ShrubBuildSettings.shellInner > 0 and
     // ShrubBuild.ShellCoreEnabled): one core record per shell volume, in the ShrubLeaf layout the leaf cull reads (see
     // ShrubCore), and per core ShrubCore.Vertices binding words (segment | t unorm12 << 20: the pin of the volume's leaf
@@ -192,7 +205,10 @@ public sealed class ShrubBarkGeometry
     public Vector4[] Tangents;
     // x = metres around the girth from the seam (0 .. girth), y = metres along
     // the axis from the stool, z = girth of this ring in metres (2 pi r; 0 on
-    // tip-cap vertices), w = 0. Isotropic: one UV unit is one metre in both
+    // tip-cap vertices; a broken end's cap carries its ring's girth, for the
+    // shader's seam blend), w = 0 (twisted bark: the ring's low-end U >= 0; a
+    // broken end's cap: -1 - its ring's low-end U, so lowU = w < -0.5 ? -1 - w : w;
+    // see IsRingVertex). Isotropic: one UV unit is one metre in both
     // directions at every radius, so the shader picks the tile size
     // (ShrubSpecies.barkTileMetres) and thin twigs are never stretched. The
     // seam (x = 0 == x = girth) runs along the underside; the shader can hide
@@ -204,6 +220,14 @@ public sealed class ShrubBarkGeometry
     // z = branch level, w = 0.
     public Vector4[] Uv1;
     public int[] Indices;
+
+    // A vertex of a bark ring (a ring run of a sweep), not of a tip cap (UV0.z 0) or a broken end's cap (UV0.w <= -1).
+    // The -0.5 threshold also keeps a ring whose low-end U rounds to a tiny negative (a counter-twisted axis end).
+    public static bool IsRingVertex(Vector4 uv0) => uv0.z != 0f && uv0.w > -0.5f;
+
+    // The ring's low-end U a vertex carries (a broken end's cap encodes it as -1 - lowU): Task 6's seam coordinate is
+    // U - this.
+    public static float LowEndU(Vector4 uv0) => uv0.w < -0.5f ? -1f - uv0.w : uv0.w;
 }
 
 // One skeleton segment, as the GPU reads it. 80 bytes, std430-friendly
@@ -461,7 +485,8 @@ public struct ShrubInstance
 //       float maxRadius;       // reach of the bark around the strand's moved centreline end points (m, object space):
 //                              // radius x (1 + collar / flare) x (1 + lumps) x (1 + ovality) + the Hermite bulge + the sink
 //       uint axisStart;        // the axis's first segment (own radius, arc length at the pivot)
-//       uint pad;
+//       uint pad;              // GPU trees Task 6: unorm8 dry share of the strand's segment k in bits 8k..8k+7 (the LOD0
+//                              // bark's dry ring vertices; Shrub.shader _SHRUB_TUBE tints dead wood); 0 without damage
 //   };
 [Serializable, StructLayout(LayoutKind.Sequential)]
 public struct ShrubTube

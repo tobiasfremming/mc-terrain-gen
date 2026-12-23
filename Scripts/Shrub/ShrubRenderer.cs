@@ -781,6 +781,14 @@ public class ShrubRenderer : MonoBehaviour
         ShrubLook.SetBark(m, species);   // the species' own bark set, if it has one (nothing for the hazel)
     }
 
+    // Tree bark (_SHRUB_DRYWOOD, GPU trees plan Task 6): the dry-wood set and tints, and this tree's deadwood hue from
+    // its seed. Nothing for a species without dry wood (the hazel, the bramble).
+    void SetTreeBark(MaterialPropertyBlock m)
+    {
+        ShrubLook.SetTree(m, species);
+        ShrubLook.SetTreeHue(m, species, _builtSeed);
+    }
+
     // Bark LOD by distance: a, b the LODs to draw (b = -1: one), f the share of a in the dither (a keeps dither < f).
     void BarkLodPick(float d, out int a, out int b, out float f)
     {
@@ -820,6 +828,7 @@ public class ShrubRenderer : MonoBehaviour
             BarkLodPick(Vector3.Distance(wb.center, eye), out int la, out int lb, out float f);
             if (stats) _barkLodA = la;
             SetCommon(_mpbBarkA, eye, o2w, w2o);
+            SetTreeBark(_mpbBarkA);
             Mesh ma = BarkMesh(la), mb = null;
             if (lb < 0)
             {
@@ -829,6 +838,7 @@ public class ShrubRenderer : MonoBehaviour
             else
             {
                 SetCommon(_mpbBarkB, eye, o2w, w2o);
+                SetTreeBark(_mpbBarkB);
                 _mpbBarkA.SetVector(kLodFade, new Vector4(f, 1f, 0f, 0f));
                 _mpbBarkB.SetVector(kLodFade, new Vector4(f, 2f, 0f, 0f));
                 mb = BarkMesh(lb);

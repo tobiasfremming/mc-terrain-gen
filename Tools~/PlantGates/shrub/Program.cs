@@ -33,6 +33,7 @@ public static class Program {
       Habit(d);
       Trunk(d, s);
       Gnarl(d, s, skel, seed);
+      Damage(d, s, skel, seed);
       if (d.Parts.Length > 0) Parts(d, s);
       if (s.shellInner > 0f) CoreModel(d, s, skel, seed);
       if (seed == vseeds[0]) TubeChecks(d, s);
@@ -66,8 +67,8 @@ public static class Program {
   static void TubeChecks(ShrubData d, ShrubBuildSettings s) {
     var g = d.BarkGeometry; int n = g.Positions.Length, rings = 0, sunk = 0; float wc = 0, wr = 0; string at = "";
     for (int i = 0; i < n;) {
-      if (g.Uv0[i].z == 0f) { i++; continue; }
-      int j = i + 1; while (j < n && g.Uv1[j] == g.Uv1[i] && g.Uv0[j].y == g.Uv0[i].y && g.Uv0[j].z != 0f) j++;
+      if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }
+      int j = i + 1; while (j < n && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y && g.Uv1[j].z == g.Uv1[i].z && g.Uv0[j].y == g.Uv0[i].y && ShrubBarkGeometry.IsRingVertex(g.Uv0[j])) j++;
       int sides = j - i - 1; Vector3 mean = Vector3.zero; for (int k = 0; k < sides; k++) mean += g.Positions[i + k]; mean /= sides;
       float rm = 0; for (int k = 0; k < sides; k++) rm += (g.Positions[i + k] - mean).magnitude; rm /= sides;
       int seg = (int)(g.Uv1[i].x + 0.5f); float t = g.Uv1[i].y; var sg = d.Segments[seg];
@@ -130,8 +131,8 @@ public static class Program {
     var geos = new[] { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] };
     for (int l = 0; l < 3; l++) { var g = geos[l]; var list = new List<(int, Vector3, float, float)>(); int n = g.Positions.Length;
       for (int i = 0; i < n;) {
-        if (g.Uv0[i].z == 0f) { i++; continue; }
-        int j = i + 1; while (j < n && g.Uv1[j] == g.Uv1[i] && g.Uv0[j].y == g.Uv0[i].y && g.Uv0[j].z != 0f) j++;
+        if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }
+        int j = i + 1; while (j < n && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y && g.Uv1[j].z == g.Uv1[i].z && g.Uv0[j].y == g.Uv0[i].y && ShrubBarkGeometry.IsRingVertex(g.Uv0[j])) j++;
         int sides = j - i - 1, sg = (int)(g.Uv1[i].x + 0.5f);
         if (sides >= 3 && g.Uv1[i].z == 0f && d.Segments[sg].axisStart == 0) {
           Vector3 c = Vector3.zero; for (int k = 0; k < sides; k++) c += g.Positions[i + k]; c /= sides;
@@ -146,6 +147,33 @@ public static class Program {
     Console.WriteLine($"     trunk: sides L0 {rings[0][0].sides} L1 {rings[1][0].sides} L2 {rings[2][0].sides} | ring max/min at 1.3 m {at13.mx / Math.Max(1e-9f, at13.mn):F2} | buttress ratio {low.mx / Math.Max(1e-9f, up.mx):F2}");
   }
 
+  // GPU trees Task 4 (2026-12-23): bark damage (ShrubDamage). Off species: "damage: off". On: strips on this seed, the
+  // share of LOD0 bark vertices with dry wood (UV1.w >= 0.5) and with a callus lip (0.15 .. 0.5), the same dry share at
+  // LOD1 / LOD2, and any UV1.w outside [0, 1] or NaN (bad).
+  // Task 5: + broken limbs / jins (dead stubs, the dead apex), leaf volumes kept against the build with
+  // ShrubBuild.DamageEnabled false, leaves (and parts) past a break or on dead wood (want 0).
+  static void Damage(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {
+    bool breaks = ShrubDamage.BreaksActive(s);
+    if (!ShrubDamage.Active(s) && !breaks) { Console.WriteLine("     damage: off"); return; }
+    float Share(ShrubBarkGeometry g, float lo, float hi, ref int bad) { int c = 0; foreach (var w in g.Uv1) { if (!(w.w >= 0f && w.w <= 1f)) bad++; if (w.w >= lo && w.w < hi) c++; } return 100f * c / Math.Max(1, g.Uv1.Length); }
+    int bad = 0; float dry = Share(d.BarkGeometry, 0.5f, 2f, ref bad), lip = Share(d.BarkGeometry, 0.15f, 0.5f, ref bad);
+    float d1 = Share(d.BarkLodGeometry[0], 0.5f, 2f, ref bad), d2 = Share(d.BarkLodGeometry[1], 0.5f, 2f, ref bad);
+    string line = $"     damage: shari {d.ShariStrips} dry verts {dry:F1} % | lip {lip:F1} % | LOD1 dry {d1:F1} % LOD2 dry {d2:F1} % | bad {bad}";
+    if (breaks) {
+      ShrubBuild.DamageEnabled = false; var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false); ShrubBuild.DamageEnabled = true;
+      int n = d.Segments.Length; var past = new bool[n]; var dead = new bool[n];
+      for (int i = 0; i < n; i++) { int p = d.Segments[i].parent;
+        past[i] = Array.IndexOf(d.BrokenTips, i) >= 0 || (p >= 0 && past[p]);
+        dead[i] = Array.IndexOf(d.JinAxes, i) >= 0 || i == d.DeadApex || (p >= 0 && dead[p]); }
+      int lPast = 0, lJin = 0;
+      foreach (var lf in d.Leaves) { int si = (int)(lf.segmentT & 0xFFFFFu); if (past[si]) lPast++; if (dead[si]) lJin++; }
+      foreach (var pt in d.Parts) { int si = (int)(pt.segmentT & 0xFFFFFu); if (past[si]) lPast++; if (dead[si]) lJin++; }
+      float kept = 100f * d.Volumes.Length / Math.Max(1, off.Volumes.Length);
+      line += $" | broken {d.BrokenBranches} jin {d.JinBranches} (stubs {d.DeadStubs}, apex {(d.DeadApex >= 0 ? "yes" : "no")}) | volumes kept {kept:F0} % | leaves past break {lPast} | jin leaves {lJin}";
+    }
+    Console.WriteLine(line);
+  }
+
   // GPU trees Task 3 (2026-12-23): gnarl deformers (ShrubGnarl). Off species: "gnarl: off". On: the push (after the clamp)
   // over LOD0 rest ring vertices of deformed segments, in local radii (segment base radius at t): max |push| and mean |push|;
   // bounds growth = the largest per-axis move of a ShrubData.Bounds face against the build with ShrubBuild.GnarlEnabled
@@ -157,7 +185,7 @@ public static class Program {
     int n = off.Segments.Length; var cont = new int[n]; for (int i = 0; i < n; i++) cont[i] = -1;
     for (int i = 0; i < n; i++) { int p = off.Segments[i].parent; if (p >= 0 && off.Segments[i].axisStart == off.Segments[p].axisStart) cont[p] = i; }
     var f = ShrubGnarl.Prepare(off.Segments, cont, s, seed); var rb = off.BarkGeometry; float mx = 0f, sum = 0f; int cnt = 0;
-    for (int i = 0; i < rb.Positions.Length; i++) { int si = (int)(rb.Uv1[i].x + 0.5f); if (!f.on[si] || rb.Uv0[i].z == 0f) continue; var sg = off.Segments[si];
+    for (int i = 0; i < rb.Positions.Length; i++) { int si = (int)(rb.Uv1[i].x + 0.5f); if (!f.on[si] || !ShrubBarkGeometry.IsRingVertex(rb.Uv0[i])) continue; var sg = off.Segments[si];
       float r = Mathf.Lerp(sg.axisRadius0.w, sg.sideRadius1.w, Mathf.Clamp01(rb.Uv1[i].y)); float pu = Math.Abs(ShrubGnarl.PushAt(f, off.Segments, si, rb.Uv1[i].y, rb.Positions[i])) / Math.Max(1e-6f, r);
       mx = Math.Max(mx, pu); sum += pu; cnt++; }
     Vector3 dMin = d.Bounds.min - off.Bounds.min, dMax = d.Bounds.max - off.Bounds.max;
@@ -166,7 +194,7 @@ public static class Program {
       for (int k = 0; k + 2 < g0.Indices.Length; k += 3) for (int c = 0; c < 3; c++) { int si = (int)(g0.Uv1[g0.Indices[k + c]].x + 0.5f);
         if (!bySeg.TryGetValue(si, out var list)) bySeg[si] = list = new List<int>(); if (list.Count == 0 || list[list.Count - 1] != k) list.Add(k); }
       float worst = 0f; int seen = 0;
-      for (int i = 0; i < g1.Positions.Length; i++) { if (g1.Uv0[i].z == 0f) continue; int si = (int)(g1.Uv1[i].x + 0.5f); if (!f.on[si] || seen++ % 7 != 0) continue;
+      for (int i = 0; i < g1.Positions.Length; i++) { if (!ShrubBarkGeometry.IsRingVertex(g1.Uv0[i])) continue; int si = (int)(g1.Uv1[i].x + 0.5f); if (!f.on[si] || seen++ % 7 != 0) continue;
         float best = float.MaxValue; if (bySeg.TryGetValue(si, out var tris)) foreach (int k in tris) best = Math.Min(best, PointTri(g1.Positions[i], g0.Positions[g0.Indices[k]], g0.Positions[g0.Indices[k + 1]], g0.Positions[g0.Indices[k + 2]]));
         worst = Math.Max(worst, best / (g1.Uv0[i].z / (2f * Mathf.PI))); }
       return worst; }
@@ -181,8 +209,8 @@ public static class Program {
     var axLen = new Dictionary<int, float>(); foreach (var x in d.Segments) axLen[x.axisStart] = (axLen.TryGetValue(x.axisStart, out float l0) ? l0 : 0f) + x.Length;
     bool InSplit(int ax, float y) { if (s.splitDepth <= 0f || d.Segments[ax].level != 0) return false; float L = axLen[ax], o = y - d.Segments[ax].wind.y;
       return o > Math.Min(s.splitStart, s.splitEnd) * L && o < Math.Max(s.splitStart, s.splitEnd) * L; }
-    for (int i = 0; i < n;) { if (g.Uv0[i].z == 0f) { i++; continue; } int j = i + 1;
-      while (j < n && g.Uv0[j].z != 0f && g.Uv0[j].y == g.Uv0[i].y && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y) j++;
+    for (int i = 0; i < n;) { if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; } int j = i + 1;
+      while (j < n && ShrubBarkGeometry.IsRingVertex(g.Uv0[j]) && g.Uv0[j].y == g.Uv0[i].y && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y) j++;
       int sd = j - i - 1, si = (int)(g.Uv1[i].x + 0.5f); var sg = d.Segments[si];
       if (sd >= 3 && f.on[si]) { float th = ShrubGnarl.TwistAt(f, d.Segments, si, g.Uv1[i].y, 0f); int ax = sg.axisStart;
         if (ax == pAx && sd == pSides && pi + pSides + 1 == i) { int L = ShrubGnarl.Lobes(s, sg.level, d.Segments[ax].parent < 0, sd, InSplit(ax, g.Uv0[i].y));
@@ -206,7 +234,7 @@ public static class Program {
     var bg = d.BarkGeometry; var rootedAxis = new HashSet<int>(); var tipY = new List<float>();
     foreach (int gt in d.GroundedTips) { rootedAxis.Add(d.Segments[gt].axisStart); tipY.Add(d.Segments[gt].End.y); }
     float lowOther = 1e9f; for (int i = 0; i < d.Segments.Length; i++) { var x = d.Segments[i]; if (x.parent < 0 || (x.level == 0 && rootedAxis.Contains(x.axisStart))) continue; lowOther = Math.Min(lowOther, Math.Min(x.Pivot.y, x.End.y) - x.axisRadius0.w); }
-    int thorns = 0; for (int i = 0; i < bg.Positions.Length; i++) if (bg.Uv0[i].z == 0f && bg.Uv1[i].z == 3f && d.Segments[(int)(bg.Uv1[i].x + 0.5f)].level <= 1) thorns++;
+    int thorns = 0; for (int i = 0; i < bg.Positions.Length; i++) if (!ShrubBarkGeometry.IsRingVertex(bg.Uv0[i]) && bg.Uv1[i].z == 3f && d.Segments[(int)(bg.Uv1[i].x + 0.5f)].level <= 1) thorns++;
     var bases = new HashSet<(uint, Vector3)>(); float lowLeaf = 1e9f;
     foreach (var L in d.Leaves) { bases.Add((L.segmentT, L.localPos)); lowLeaf = Math.Min(lowLeaf, (d.Volumes[L.Volume].AttachPoint + L.localPos).y); }
     float lowVol = 1e9f; foreach (var v in d.Volumes) lowVol = Math.Min(lowVol, v.Centre.y - v.radii.y);
@@ -433,7 +461,7 @@ public static class Program {
     // texel density per triangle
     var thin = new List<float>(); var thick = new List<float>(); var stretch = new List<float>();
     for (int t = 0; t < bg.Indices.Length; t += 3) { int i0 = bg.Indices[t], i1 = bg.Indices[t+1], i2 = bg.Indices[t+2];
-      if (bg.Uv0[i0].z == 0 || bg.Uv0[i1].z == 0 || bg.Uv0[i2].z == 0) continue;
+      if (!ShrubBarkGeometry.IsRingVertex(bg.Uv0[i0]) || !ShrubBarkGeometry.IsRingVertex(bg.Uv0[i1]) || !ShrubBarkGeometry.IsRingVertex(bg.Uv0[i2])) continue;
       Vector3 e1 = bg.Positions[i1] - bg.Positions[i0], e2 = bg.Positions[i2] - bg.Positions[i0];
       Vector2 u1 = (Vector2)(bg.Uv0[i1] - bg.Uv0[i0]), u2 = (Vector2)(bg.Uv0[i2] - bg.Uv0[i0]);
       float a3 = Vector3.Cross(e1, e2).magnitude * 0.5f, a2 = Mathf.Abs(u1.x*u2.y - u1.y*u2.x) * 0.5f; if (a3 < 1e-10f) continue;

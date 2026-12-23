@@ -54,6 +54,18 @@
 // gloss), its outline cut into leafy cells (the same clip in every camera pass; the ShadowCaster cuts its own, seen from
 // the light). Past the takeover band (_ShrubCoreFade) it grows toward the whole volume and lightens: it then stands for
 // the volume alone. All of it sits inside #if defined(_SHRUB_CORE): the other variants compile to the same DXBC.
+//
+// _SHRUB_DRYWOOD (GPU trees plan 2026-12-23 Task 6; Materials/TreeBark.mat, TreeBarkInstanced.mat with _SHRUB_INSTANCED):
+// tree bark. The mesh bark's UV1.w is the damage d (ShrubDamage: >= 0.5 dry wood, 0.15..0.5 the callus lip): Forward
+// blends the bark into bare dry wood where d + 0.3 (bark height - 0.5) >= 0.5 (the edge follows the bark plates), the dry
+// wood's colour a per-tree tint between silver-grey, orange-gold and reddish (_DryTint*, the hue from the ShrubSystem
+// instance hash or the renderer's _ShrubDryHue), its grain the Wood_Dry scan's luminance with more contrast, in the same
+// UV0 as the bark (it follows the twist); the callus lip a lighter, smoother rolled-bark crown with a dark crease at the
+// dry edge. DepthNormals blends the normals the same way. The bark seam blend reads the seam coordinate U - the ring's
+// low-end U (UV0.w; a broken end's cap -1 - lowU), so bark that follows the twist (gnarlTwistBark) stays seamless; uv.w
+// carries it, the young tint reads the level from dbg.y. Positions untouched. The tube variant (_SHRUB_TUBE) shades a
+// dead strand segment (ShrubTube.pad: unorm8 dry share per segment) with the same tints, untextured (far wood).
+// All of it sits inside #if defined(_SHRUB_DRYWOOD) / SHRUB_DRY: the '' and _SHRUB_LEAF variants compile to the same DXBC.
 Shader "MarchingCubes/Shrub"
 {
     Properties
@@ -88,6 +100,10 @@ Shader "MarchingCubes/Shrub"
         _BerryAlbedo ("Berry albedo (oct map, sRGB, clamp)", 2D) = "grey" {}
         _BerryNormal ("Berry normal (OBJECT space in the berry frame, linear, Default type)", 2D) = "grey" {}
         _BerryMask ("Berry mask (R gloss, G AO, B height, A sepal; linear)", 2D) = "white" {}
+        // _SHRUB_DRYWOOD (tree dry wood; outside UnityPerMaterial; tints and knobs come from ShrubLook.SetTree)
+        _DryAlbedo ("Dry wood albedo (sRGB; luminance = grain)", 2D) = "grey" {}
+        [Normal] _DryNormal ("Dry wood normal (GL)", 2D) = "bump" {}
+        _DryMask ("Dry wood mask (R rough, G AO, B height; linear)", 2D) = "white" {}
     }
 
     SubShader
@@ -99,6 +115,9 @@ Shader "MarchingCubes/Shrub"
         HLSLINCLUDE
         #if defined(_SHRUB_TUBE) && !defined(_SHRUB_INSTANCED)
         #define _SHRUB_INSTANCED   // the tubes read the ShrubSystem buffers like the instanced mesh bark
+        #endif
+        #if defined(_SHRUB_DRYWOOD) || defined(_SHRUB_TUBE)
+        #define SHRUB_DRY 1        // dry wood: textured on the tree mesh bark, the tint alone on tube strands
         #endif
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Compute/WindCommon.hlsl"
@@ -151,6 +170,24 @@ Shader "MarchingCubes/Shrub"
         float4 _ShrubThin;    // ShrubKeepFraction: x start, y end, z LOD distance, w keep fraction at the end
         float4 _ShrubShade;   // x far-shading start (m), y end (m), z billboard start (m), w billboard end (m)
         float _ShrubDebug;    // 0 off, 1 branch level colours, 2 wind response (heat)
+
+    #if defined(SHRUB_DRY)
+        // Tree dry wood (GPU trees plan Task 6; ShrubLook.SetTree per renderer / system, outside UnityPerMaterial).
+        half4 _DryTint;         // silver-grey weathered deadwood (the mean dry-wood colour)
+        half4 _DryTintGold;     // orange-gold (younger exposure)
+        half4 _DryTintRed;      // reddish (freshly stripped)
+        float4 _ShrubDryWood;   // x tile (m), y callus crease darken, z dry normal scale, w 0
+        float4 _ShrubDryLook;   // x per-tree tint jitter, y grain contrast, z per-tree value jitter, w 0
+        float _ShrubDryHue;     // ShrubRenderer: this tree's hue 0..1 (ShrubSystem: the instance hash)
+
+        // The deadwood colour: s = 0 silver (dryTint) .. 0.6 orange-gold .. 1 reddish; the tree's hue x jitter + a local shift.
+        half3 ShrubDryColour(float hue, float shift)
+        {
+            float s = saturate(hue * _ShrubDryLook.x + shift);
+            half3 c = lerp(lerp(_DryTint.rgb, _DryTintGold.rgb, (half)saturate(s * (1.0 / 0.6))), _DryTintRed.rgb, (half)saturate((s - 0.6) * (1.0 / 0.4)));
+            return c * (half)(1.0 + _ShrubDryLook.z * (frac(hue * 7.31 + 0.37) * 2.0 - 1.0));
+        }
+    #endif
 
     #if defined(_SHRUB_INSTANCED)
         // ShrubSystem (one property block per draw): the shared variant buffers above (_Segments, _Volumes, _Leaves
@@ -231,6 +268,9 @@ Shader "MarchingCubes/Shrub"
         #if defined(_SHRUB_INSTANCED)
             float2 lodFade;      // bark LOD cross-fade of this entry: x f, y mode (as _ShrubLodFade.xy); leaves 0
         #endif
+        #if defined(SHRUB_DRY)
+            float2 dry;          // x damage d (mesh: UV1.w; tube: the segment's dry share), y the tree's deadwood hue 0..1
+        #endif
         };
 
     #if defined(_SHRUB_INSTANCED)
@@ -293,6 +333,7 @@ Shader "MarchingCubes/Shrub"
             o.debug = 0.0;
             o.level = 0.0;
             o.lodFade = 0.0;
+            o.dry = float2(0.0, ShrubHash01(s_ShrubInst.hash * 0x9E3779B1u + 0x5D1u));
             o.posWS = asfloat(0x7FC00000u).xxx;   // NaN: culled (unused template ring, or a cap inside the axis)
             [branch] if (j <= last && (!cap || (tb.flags & SHRUB_TUBE_ENDS) != 0u))
             {
@@ -390,6 +431,10 @@ Shader "MarchingCubes/Shrub"
                 o.hash = 0u;
                 o.debug = ShrubQAngleOf(ShrubQMul(float4(-q0.xyz, q0.w), q1));
                 o.level = level;
+                // the dry share of this ring's strand segment (ShrubTube.pad, unorm8 per segment k; the joint / sunk ring
+                // and the cap take segment 0 / the last one): 0 on living wood, 1 on a jin or a dead apex
+                uint kd = i == 0u ? 0u : min((i - 1u) / R, 3u);
+                o.dry.x = (float)((tb.pad >> (8u * kd)) & 0xFFu) * (1.0 / 255.0);
             }
             return o;
         }
@@ -420,7 +465,14 @@ Shader "MarchingCubes/Shrub"
             o.posWS = pw;
             o.normalWS = ShrubToWorldDir(ShrubQRotate(q, v.normalOS));
             o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(q, v.tangentOS.xyz)), v.tangentOS.w);
+        #if defined(_SHRUB_DRYWOOD)
+            // uv.w = the seam coordinate U - the ring's low-end U (UV0.w; a broken end's cap stores -1 - lowU) in
+            // [0, girth] on every ring, also with bark that follows the twist; the level goes by o.level (dbg.y)
+            float lowU = v.uv0.w < -0.5 ? -1.0 - v.uv0.w : v.uv0.w;
+            o.uv = float4(v.uv0.xyz, v.uv0.x - lowU);
+        #else
             o.uv = float4(v.uv0.xyz, v.uv1.z);
+        #endif
             o.volN = 0.0;
             o.ao = lerp(0.55, 1.0, smoothstep(-0.02, 0.7, p.y));   // the stool and the bare interior read darker
             o.hash = 0u;
@@ -428,6 +480,13 @@ Shader "MarchingCubes/Shrub"
             o.level = v.uv1.z;
         #if defined(_SHRUB_INSTANCED)
             o.lodFade = float2((float)(entry.y & 0xFFFFu) * (1.0 / 65535.0), (float)(entry.y >> 16));
+        #endif
+        #if defined(_SHRUB_DRYWOOD)
+        #if defined(_SHRUB_INSTANCED)
+            o.dry = float2(v.uv1.w, ShrubHash01(s_ShrubInst.hash * 0x9E3779B1u + 0x5D1u));
+        #else
+            o.dry = float2(v.uv1.w, _ShrubDryHue);
+        #endif
         #endif
             return o;
         }
@@ -1173,7 +1232,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex Vert
             #pragma fragment Frag
@@ -1187,6 +1246,12 @@ Shader "MarchingCubes/Shrub"
             TEXTURE2D(_BarkAlbedo); SAMPLER(sampler_BarkAlbedo);
             TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
             TEXTURE2D(_BarkMask);   SAMPLER(sampler_BarkMask);
+        #if defined(_SHRUB_DRYWOOD)
+            // read with sampler_BarkNormal (Forward and DepthNormals read _BarkNormal, so the sampler always has its texture)
+            TEXTURE2D(_DryAlbedo);
+            TEXTURE2D(_DryNormal);
+            TEXTURE2D(_DryMask);
+        #endif
 
             #define SHRUB_SPEC_CAP 8.0
 
@@ -1208,6 +1273,9 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 nointerpolation float2 lodFade : TEXCOORD7;
             #endif
+            #if defined(SHRUB_DRY)
+                float2 dry : TEXCOORD8;         // x damage d, y the tree's deadwood hue
+            #endif
             };
 
             Varyings Vert(ShrubVIn v)
@@ -1224,6 +1292,9 @@ Shader "MarchingCubes/Shrub"
                 o.hash = b.hash;
             #if defined(_SHRUB_INSTANCED)
                 o.lodFade = b.lodFade;
+            #endif
+            #if defined(SHRUB_DRY)
+                o.dry = b.dry;
             #endif
                 return o;
             }
@@ -1368,11 +1439,43 @@ Shader "MarchingCubes/Shrub"
                 float2 uvA = i.uv.xy / max(_BarkTile, 1e-3);
                 float2 uvB = uvA - float2(girth / max(_BarkTile, 1e-3), 0.0);
                 float band = min(0.25 * girth, 0.03);
+            #if defined(_SHRUB_DRYWOOD)
+                float ws = girth > 1e-4 ? smoothstep(girth - band, girth, i.uv.w) : 0.0;   // uv.w: the seam coordinate (twisted bark)
+            #else
                 float ws = girth > 1e-4 ? smoothstep(girth - band, girth, i.uv.x) : 0.0;
+            #endif
                 half3 alb = lerp(SAMPLE_TEXTURE2D(_BarkAlbedo, sampler_BarkAlbedo, uvA).rgb, SAMPLE_TEXTURE2D(_BarkAlbedo, sampler_BarkAlbedo, uvB).rgb, (half)ws);
                 half4 nA = SAMPLE_TEXTURE2D(_BarkNormal, sampler_BarkNormal, uvA), nB = SAMPLE_TEXTURE2D(_BarkNormal, sampler_BarkNormal, uvB);
                 half3 tn = normalize(lerp(UnpackNormalScale(nA, _BarkNormalScale), UnpackNormalScale(nB, _BarkNormalScale), (half)ws));
                 half4 mask = lerp(SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkMask, uvA), SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkMask, uvB), (half)ws);
+            #if defined(_SHRUB_DRYWOOD)
+                // --- tree dry wood: bare where d + 0.3 (bark height - 0.5) >= 0.5 (the edge follows the bark plates),
+                // the callus lip (0.15 <= d < 0.5) below it; the dry set in the bark's UV0 (its grain follows the twist)
+                // with the same seam blend, sampled only where some dry wood shows (explicit gradients)
+                float dE = i.dry.x + 0.3 * ((float)mask.b - 0.5);
+                float dAa = clamp(fwidth(dE), 0.02, 0.25);
+                float wDry = smoothstep(0.5 - dAa, 0.5 + dAa, dE);
+                float lip = smoothstep(0.12, 0.3, i.dry.x) * (1.0 - wDry);   // the rolled lip's crown
+                float crease = smoothstep(0.36, 0.5, dE) * (1.0 - wDry);     // where it rolls into the dry wood
+                float dTile = max(_ShrubDryWood.x, 1e-3);
+                float2 dA = i.uv.xy / dTile;
+                float2 dB = dA - float2(girth / dTile, 0.0);
+                float2 dGx = ddx(dA), dGy = ddy(dA);
+                half3 dAlb = half3(0.5h, 0.5h, 0.5h);
+                half4 dMask = half4(0.6h, 1.0h, 1.0h, 1.0h);
+                half dMean = 0.5h;
+                tn = normalize(lerp(tn, half3(0.0h, 0.0h, 1.0h), (half)(0.5 * lip)));   // the lip is smooth, rolled
+                [branch] if (wDry > 0.0)
+                {
+                    dAlb = lerp(SAMPLE_TEXTURE2D_GRAD(_DryAlbedo, sampler_BarkNormal, dA, dGx, dGy).rgb, SAMPLE_TEXTURE2D_GRAD(_DryAlbedo, sampler_BarkNormal, dB, dGx, dGy).rgb, (half)ws);
+                    half4 dnA = SAMPLE_TEXTURE2D_GRAD(_DryNormal, sampler_BarkNormal, dA, dGx, dGy), dnB = SAMPLE_TEXTURE2D_GRAD(_DryNormal, sampler_BarkNormal, dB, dGx, dGy);
+                    half3 dTn = normalize(lerp(UnpackNormalScale(dnA, (half)_ShrubDryWood.z), UnpackNormalScale(dnB, (half)_ShrubDryWood.z), (half)ws));
+                    dMask = lerp(SAMPLE_TEXTURE2D_GRAD(_DryMask, sampler_BarkNormal, dA, dGx, dGy), SAMPLE_TEXTURE2D_GRAD(_DryMask, sampler_BarkNormal, dB, dGx, dGy), (half)ws);
+                    // the scan's mean luminance (its last mip): the grain is the luminance around it
+                    dMean = dot(SAMPLE_TEXTURE2D_LOD(_DryAlbedo, sampler_BarkNormal, float2(0.5, 0.5), 12.0).rgb, half3(0.2126h, 0.7152h, 0.0722h));
+                    tn = normalize(lerp(tn, dTn, (half)wDry));
+                }
+            #endif
                 float3 nG = normalize(i.normalWS);
                 float3 tG = normalize(i.tangentWS.xyz - nG * dot(i.tangentWS.xyz, nG));
                 float3 bG = cross(nG, tG) * i.tangentWS.w;
@@ -1380,13 +1483,38 @@ Shader "MarchingCubes/Shrub"
                 float specVar = MC_NormalVariance(n);
                 // hazel grey-brown: the pale grey-green scan desaturated, then tinted; twigs toward the young olive-brown
                 half lum = dot(alb, half3(0.2126h, 0.7152h, 0.0722h));
+            #if defined(_SHRUB_DRYWOOD)
+                half young = (half)saturate((i.dbg.y - 1.0) * 0.6);   // the level (uv.w is the seam coordinate here)
+            #else
                 half young = (half)saturate((i.uv.w - 1.0) * 0.6);
+            #endif
                 half3 tint = lerp(_BarkTint.rgb, _YoungBarkTint.rgb, young);
                 half3 albedo = lerp(alb, lum.xxx * 1.15h, _BarkDesaturate) * tint;
+            #if defined(_SHRUB_DRYWOOD)
+                // the callus lip: a lighter, greyer rolled-bark crown, a dark crease where it rolls into the dry wood
+                half lumB = dot(albedo, half3(0.2126h, 0.7152h, 0.0722h));
+                albedo = lerp(albedo, lumB * half3(1.45h, 1.38h, 1.28h), (half)(0.5 * lip));
+                albedo *= (half)lerp(1.0, _ShrubDryWood.y, crease);
+                // dry wood: the tree's deadwood tint x the scan's grain (its luminance around the mean, contrast x
+                // _ShrubDryLook.y) x the cracks (mask height); the dark cracks shift toward the warmer tints
+                half gDry = dot(dAlb, half3(0.2126h, 0.7152h, 0.0722h)) / max(dMean, 0.001h);
+                half gc = max(1.0h + (gDry - 1.0h) * (half)_ShrubDryLook.y, 0.05h);
+                half cav = lerp(0.55h, 1.0h, saturate((dMask.b - 0.4h) * 2.0h));
+                half3 dryAlb = ShrubDryColour(i.dry.y, 0.25 * _ShrubDryLook.x * saturate(1.0 - (float)gc)) * (gc * cav);
+                albedo = lerp(albedo, dryAlb, (half)wDry);
+            #elif defined(_SHRUB_TUBE)
+                // far wood: a dead strand segment (a jin, a dead apex) in the tree's deadwood tint (no dry textures; the
+                // area-mean of the mesh bark's dry wood), its dry share blended
+                albedo = lerp(albedo, ShrubDryColour(i.dry.y, 0.0) * (half)lerp(0.85, 1.05, (float)mask.b), (half)saturate(i.dry.x));
+            #endif
                 SkyWet rain = SkyWetness(posWS, nG);
                 SkyWetAlbedo(rain, 0.9, albedo);
                 half occ = mask.g * (half)i.volNAo.w;
                 float rough = max(0.6, (float)mask.r);
+            #if defined(_SHRUB_DRYWOOD)
+                occ = lerp(occ, dMask.g * (half)i.volNAo.w, (half)wDry);
+                rough = lerp(lerp(rough, max(rough, 0.8), lip), max(0.6, (float)dMask.r), wDry);
+            #endif
                 half ndl = (half)dot(n, Ld);
                 half diffuse = max(saturate((ndl + _Wrap * 0.5h) / (1.0h + _Wrap * 0.5h)), _AmbientFloor);
                 half3 sun = L.color * (L.shadowAttenuation * diffuse);
@@ -1467,7 +1595,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
@@ -1649,7 +1777,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
@@ -1718,7 +1846,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
@@ -1726,6 +1854,10 @@ Shader "MarchingCubes/Shrub"
             #include "DepthNormalsOut.hlsl"
 
             TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
+        #if defined(_SHRUB_DRYWOOD)
+            TEXTURE2D(_BarkMask);    // the dry edge follows the bark height; read with sampler_BarkNormal, as the dry set
+            TEXTURE2D(_DryNormal);
+        #endif
 
         #if defined(_SHRUB_PART)
             ShrubPartVaryings DepthNormalsVert(ShrubVIn v) { return ShrubPartVert(v); }
@@ -1757,6 +1889,9 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 nointerpolation float2 lodFade : TEXCOORD6;
             #endif
+            #if defined(_SHRUB_DRYWOOD)
+                float dry : TEXCOORD7;          // damage d
+            #endif
             };
 
             Varyings DepthNormalsVert(ShrubVIn v)
@@ -1773,6 +1908,9 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 o.lodFade = b.lodFade;
             #endif
+            #if defined(_SHRUB_DRYWOOD)
+                o.dry = b.dry.x;
+            #endif
                 return o;
             }
 
@@ -1787,6 +1925,18 @@ Shader "MarchingCubes/Shrub"
                 // the same mapped normal as Forward (without the seam blend: SSAO cannot see it)
                 float2 uvA = i.uv.xy / max(_BarkTile, 1e-3);
                 half3 tn = UnpackNormalScale(SAMPLE_TEXTURE2D(_BarkNormal, sampler_BarkNormal, uvA), _BarkNormalScale);
+            #if defined(_SHRUB_DRYWOOD)
+                // the dry wood and the callus lip as Forward (the same edge from the bark height at uvA)
+                float dE = i.dry + 0.3 * ((float)SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkNormal, uvA).b - 0.5);
+                float dAa = clamp(fwidth(dE), 0.02, 0.25);
+                float wDry = smoothstep(0.5 - dAa, 0.5 + dAa, dE);
+                float lip = smoothstep(0.12, 0.3, i.dry) * (1.0 - wDry);
+                tn = normalize(lerp(tn, half3(0.0h, 0.0h, 1.0h), (half)(0.5 * lip)));
+                float2 dA = i.uv.xy / max(_ShrubDryWood.x, 1e-3);
+                float2 dGx = ddx(dA), dGy = ddy(dA);
+                [branch] if (wDry > 0.0)
+                    tn = normalize(lerp(tn, UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_DryNormal, sampler_BarkNormal, dA, dGx, dGy), (half)_ShrubDryWood.z), (half)wDry));
+            #endif
                 float3 tG = normalize(i.tangentWS.xyz - nG * dot(i.tangentWS.xyz, nG));
                 float3 bG = cross(nG, tG) * i.tangentWS.w;
                 return MC_DepthNormalsOut(normalize(tG * tn.x + bG * tn.y + nG * tn.z));
@@ -1818,7 +1968,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex MotionVert
             #pragma fragment MotionFrag

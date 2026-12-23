@@ -123,7 +123,7 @@ struct ShrubTube
     uint flags;            // 0-2 level, 3 root, 4 straight, 5 collar, 6-8 count, 9 firstOfAxis, 10 endsAxis
     float maxRadius;       // reach around the moved centreline end points (object space, m)
     uint axisStart;        // the axis's first segment
-    uint pad;
+    uint pad;              // unorm8 dry share of segment k in bits 8k..8k+7 (GPU trees Task 6; 0 without damage)
 };
 
 #define SHRUB_REST_POSE 0xFFFFFFFFu
