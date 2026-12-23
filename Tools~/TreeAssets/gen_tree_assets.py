@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Tree species + grammar assets (GPU trees plan 2026-12-23, Tasks 8/9) from the .lsys grammars beside this script and the
+per-asset knob table below.
+
+  python gen_tree_assets.py                       write every asset that does not exist yet (existing ones are left alone:
+                                                  the user tunes these in the Inspector; never wipe edits)
+  python gen_tree_assets.py --force OakTree       also rewrite the named assets (species or grammar names; repeatable,
+                                                  or comma-separated)
+  python gen_tree_assets.py --out DIR             write into DIR instead of Config/Shrub (scratch copies; the grammar
+                                                  reference keeps the real grammar's guid)
+  python gen_tree_assets.py --seeds 1,2,3 ...     override a species' variant seeds (scratch runs with --out)
+
+Assets are exact Unity YAML (fields in the declaration order of Scripts/Shrub/ShrubSpecies.cs, only the knobs the table
+sets: Unity fills the rest with the class defaults), ending with a newline. Fixed guids: md5 of
+'MarchingCubes/Assets/TerrainGen/' + the asset's path (as Tools~/ShrubTextures/gen_bramble_textures.py guid_for), so a
+regenerated asset keeps every scene / asset reference. m_Script guids are HazelShrub.asset's / HazelShrubGrammar.asset's.
+The grammar's source is checked against its .lsys after writing (the same test as PlantGates/shrub/rt.py).
+"""
+import argparse, hashlib, os, re, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TG = os.path.normpath(os.path.join(HERE, '..', '..'))                    # Assets/TerrainGen
+CONFIG = os.path.join(TG, 'Config', 'Shrub')
+SPECIES_SCRIPT = '5d870be16b91315f4879489f9c8472ff'    # ShrubSpecies.cs (HazelShrub.asset m_Script)
+GRAMMAR_SCRIPT = '2e27993a11194c29b3db0e6c5a2c76a0'    # LSystemGrammarAsset.cs (HazelShrubGrammar.asset m_Script)
+
+
+def guid_for(rel):
+    return hashlib.md5(('MarchingCubes/Assets/TerrainGen/' + rel).encode()).hexdigest()
+
+
+def tex(rel):
+    """A texture reference by the guid in its .meta (Textures/Shrub/...)."""
+    meta = os.path.join(TG, rel + '.meta')
+    m = re.search(r'^guid: ([0-9a-f]{32})', open(meta, encoding='utf-8').read(), re.M)
+    if not m: sys.exit('no guid in ' + meta)
+    return ('tex', m.group(1))
+
+
+class V(tuple):            # a vector / colour literal: V(x, y[, z, w]) or V(r, g, b, a, colour=True)
+    def __new__(cls, *v, colour=False):
+        t = super().__new__(cls, v); t.colour = colour; return t
+
+
+def C(r, g, b, a=1):
+    return V(r, g, b, a, colour=True)
+
+
+# ---- the knob table ------------------------------------------------------------------------------------------------
+# One entry per species: its grammar (.lsys beside this script -> <grammar>.asset), the species fields and the build
+# fields it sets. Values verbatim from the task briefs where they give one; the rest are the "For Tasks 8/9" presets of
+# the Task 2-7 reports (.superpowers/sdd/2026-12-23-gpu-trees-oak-pine/task-*-report.md).
+SPECIES = {
+    'OakTree': dict(
+        grammar='OakTreeGrammar', lsys='oak.lsys', grammar_iterations=20,
+        species=dict(
+            iterationsOverride=-1,
+            variantSeeds=[13, 25, 12, 28],   # 13 shari + jin, 25 young undamaged, 12 broken limb, 28 old undamaged
+            barkTileMetres=1.0,
+            barkTint=C(0.86, 0.82, 0.78),
+            youngBarkTint=C(0.62, 0.56, 0.46),
+            barkAlbedo=tex('Textures/Shrub/Bark_Oak_Albedo.jpg'),
+            barkNormal=tex('Textures/Shrub/Bark_Oak_Normal.jpg'),
+            barkMask=tex('Textures/Shrub/Bark_Oak_Mask.png'),
+            barkDesaturate=0.1,
+            dryAlbedo=tex('Textures/Shrub/Wood_Dry_Albedo.jpg'),
+            dryNormal=tex('Textures/Shrub/Wood_Dry_Normal.jpg'),
+            dryMask=tex('Textures/Shrub/Wood_Dry_Mask.png'),
+            dryTileMetres=0.5,
+            dryTint=C(0.72, 0.70, 0.66),
+            dryTintJitter=0.3,
+            leafTop=C(0.17, 0.30, 0.08),
+            leafUnder=C(0.34, 0.43, 0.22),
+            leafAutumn=C(0.58, 0.46, 0.15),
+            yellowingFraction=0.12,
+            damageFraction=0.15,
+            translucency=0.45,
+            bladeWidthRatio=0.6,
+            teethPerSide=0,                 # TreeLeaf*.mat carry the hazel's _Teeth 14; the species value overrides it
+            leafShape=1,                    # ShrubLeafShape.Lobed
+            lobesPerSide=4,                 # Task 7: 4 lobes at ~0.6 read oak (the brief's 5 / 0.45 read wavy)
+            lobeDepth=0.6,
+        ),
+        build=dict(
+            heightRange=V(12, 24),
+            ringSidesByLevel=[32, 12, 7, 4, 3],    # 32: buttress lobes (LobeFade(2 x count, sides)) and ridges draw in full
+            ringSpacingMin=0.05,
+            ringSpacingRadii=0.6,
+            maxRingsPerSegment=8,
+            minRadius=0.002,
+            lumpAmplitude=0.1,
+            lumpLength=0.9,
+            ovality=0.08,
+            collar=0.45,
+            collarLength=2.0,
+            rootFlare=0.5,
+            rootSink=0.15,
+            straightBelowRadius=0.01,
+            smoothCentreline=True,
+            volumeFlatten=0.5,
+            volumeAhead=0.3,
+            volumeLift=0.2,
+            twigsPerVolume=V(6, 10),
+            volumeTwigRadius=V(0.012, 0.004),
+            maxLeaves=13000,                # 18 near verts a leaf: ~234k near leaf verts a tree (Task 10)
+            leavesPerSquareMetre=60,
+            minLeavesPerVolume=12,
+            bladeLength=V(0.12, 0.2),       # stylized: a real 7-12 cm leaf left the crown bare (fix round 1)
+            petioleLength=V(0.003, 0.008),
+            leafSpread=V(40, 75),
+            faceOutward=0.45,
+            faceJitter=25,
+            windBendByLevel=V(0.05, 0.035, 0.03, 0.25),
+            windFrequencyByLevel=V(0.45, 0.6, 0.8, 1.0),
+            windTurbulenceByLevel=V(0.5, 0.7, 1.0, 1.2),
+            windLeafGain=1.0,
+            # sections (Task 2)
+            ridgeCount=V(4, 5),
+            ridgeDepth=0.12,
+            ridgeSharpness=0.6,
+            ridgeMaxLevel=1,
+            buttressCount=V(3, 4),
+            buttressFlare=0.7,
+            buttressHeightRadii=2.5,
+            forkSwell=0.5,
+            forkSwellLengthRadii=2.5,
+            ringSidesLod1=[20, 8, 4, 3, 3],      # >= 20: ridges and buttresses survive LOD1
+            ringSidesLod2=[12, 4, 3, 3, 3],      # a fluted far trunk, not round
+            # gnarl (Task 3 / 3d)
+            gnarlTwistTurnsPerMetre=0.2,
+            gnarlTwistBark=0.8,
+            gnarlTwistJitter=0.5,
+            gnarlTwistVariation=0.7,         # irregular: never a regular rope / drill bit
+            gnarlTwistWavelength=3.0,
+            gnarlNoise=0.35,
+            gnarlNoiseRadii=3.5,
+            gnarlWarp=0.6,
+            gnarlLowHeightFraction=0.35,
+            gnarlTopFactor=0.55,
+            gnarlLimbFactor=1,
+            gnarlRadiusExponent=0.2,
+            gnarlHollows=0.85,
+            gnarlMinRadius=0.04,
+            gnarlMaxLevel=2,
+            knotsPerMetre=0.6,
+            knotBranchBase=0.6,
+            knotScarsPerMetre=0.3,
+            knotHeight=0.35,
+            knotSunkenShare=0.5,
+            sinew=0.8,
+            # damage (Tasks 4, 5): occasional, per tree
+            shariChance=0.2,                # occasional: ~1/3 of oaks damaged in all
+            shariStrips=V(1, 1),
+            shariWidth=V(0.08, 0.2),
+            shariLength=V(1.0, 3.0),
+            shariMaxLevel=1,
+            shariMinRadius=0.08,
+            shariDepth=0.05,
+            callusLift=0.12,
+            callusWidth=0.35,
+            shariRagged=0.55,
+            shariRaggedLength=0.18,
+            brokenChance=0.12,
+            brokenPerTree=V(1, 1),
+            brokenMinRadius=0.05,
+            brokenMaxLevel=2,
+            brokenKeep=V(0.2, 0.6),
+            breakJag=0.9,
+            jinChance=0.08,
+            jinPerTree=V(1, 1),
+            jinMinRadius=0.03,
+            jinKeep=V(0.5, 0.9),
+            jinVein=3,
+        ),
+    ),
+}
+
+
+
+# ---- the pines (Task 9): one template grammar (pine.lsys), one grammar + species asset per style ---------------------
+# The template's #define block is rewritten per style from 'defines' (the only source of the constants; a name the
+# template lacks is an error). Common look / build knobs below, then each style's overrides. Damage chances
+# (shari / broken / jin) are the brief's per style: old styles heavily dead, the young formal upright clean.
+PINE_SPECIES = dict(
+    iterationsOverride=-1,
+    barkTileMetres=1.2,
+    barkTint=C(0.88, 0.76, 0.66),
+    youngBarkTint=C(0.78, 0.52, 0.32),        # the orange upper bark of a Scots pine on limbs and shoots
+    barkAlbedo=tex('Textures/Shrub/Bark_Pine_Albedo.jpg'),
+    barkNormal=tex('Textures/Shrub/Bark_Pine_Normal.jpg'),
+    barkMask=tex('Textures/Shrub/Bark_Pine_Mask.png'),
+    barkDesaturate=0.05,
+    dryAlbedo=tex('Textures/Shrub/Wood_Dry_Albedo.jpg'),
+    dryNormal=tex('Textures/Shrub/Wood_Dry_Normal.jpg'),
+    dryMask=tex('Textures/Shrub/Wood_Dry_Mask.png'),
+    dryTileMetres=0.5,
+    dryTint=C(0.80, 0.78, 0.74),
+    dryTintJitter=1.0,                         # silver-grey .. orange-gold .. reddish per tree (the references)
+    leafTop=C(0.11, 0.22, 0.12),               # dark blue-green needles
+    leafUnder=C(0.24, 0.33, 0.22),
+    leafAutumn=C(0.52, 0.42, 0.18),
+    yellowingFraction=0.06,
+    damageFraction=0.0,
+    translucency=0.3,
+    leafShape=2,                               # ShrubLeafShape.NeedleCard
+    needleCard=tex('Textures/Shrub/Needle_Pine_Card.png'),
+    cardAspect=0.45,
+)
+
+PINE_BUILD = dict(
+    ringSidesByLevel=[32, 10, 6, 4, 3],        # 32: lifelines / plates; [1] >= 10 (Task 5)
+    ringSpacingMin=0.2,                        # many limbs: thin wood gets few rings (cost, Task 10)
+    ringSpacingRadii=0.6,
+    maxRingsPerSegment=5,
+    minRadius=0.002,
+    lumpAmplitude=0.08,
+    lumpLength=1.2,
+    ovality=0.06,
+    collar=0.4,
+    collarLength=2.0,
+    rootFlare=0.45,
+    rootSink=0.15,
+    straightBelowRadius=0.01,
+    smoothCentreline=True,
+    volumeMinHeight=0.8,                       # safety net: no pad sits on the ground (a low drooping limb keeps its wood)
+    volumeFlatten=0.4,                         # flat pads
+    volumeAhead=0.3,
+    volumeLift=0.15,
+    twigsPerVolume=V(5, 8),                    # fewer, bigger, denser pads (fix round 1): more twigs to carry the cards
+    volumeTwigRadius=V(0.01, 0.003),
+    maxLeaves=12000,
+    leavesPerSquareMetre=75,                   # dense pads; maxLeaves still caps the formal
+    minLeavesPerVolume=14,
+    bladeLength=V(0.14, 0.22),                 # the card length (CardFitsCull at aspect 0.45: reach 0.2255 <= 0.24)
+    petioleLength=V(0.003, 0.008),             # drawn but unused (cards start on the twig)
+    leafSpread=V(25, 55),                      # card angle off the twig: tufts fan forward and up
+    faceOutward=0.7,                           # pads not coplanar (Task 7)
+    faceJitter=40,
+    windBendByLevel=V(0.05, 0.035, 0.03, 0.25),
+    windFrequencyByLevel=V(0.45, 0.6, 0.8, 1.0),
+    windTurbulenceByLevel=V(0.5, 0.7, 1.0, 1.2),
+    windLeafGain=1.0,
+    # sections: pine bark plates = many shallow sharp ridges on the trunk
+    ridgeCount=V(6, 8),
+    ridgeDepth=0.05,
+    ridgeSharpness=0.8,
+    ridgeMaxLevel=0,
+    buttressCount=V(3, 5),
+    buttressFlare=0.25,
+    buttressHeightRadii=2.0,
+    forkSwell=0.4,
+    forkSwellLengthRadii=2.5,
+    ringSidesLod1=[20, 8, 4, 3, 3],            # >= 20 with ridges (Task 8 review)
+    ringSidesLod2=[12, 4, 3, 3, 3],
+    # gnarl (per style below: twist / noise)
+    gnarlTwistBark=0.8,
+    gnarlTwistJitter=0.5,
+    gnarlTwistVariation=0.7,
+    gnarlTwistWavelength=3.0,
+    gnarlNoiseRadii=3.0,
+    gnarlWarp=0.6,
+    gnarlLowHeightFraction=0.4,
+    gnarlTopFactor=0.5,
+    gnarlLimbFactor=1,
+    gnarlRadiusExponent=0.2,
+    gnarlHollows=0.85,
+    gnarlMinRadius=0.04,
+    gnarlMaxLevel=2,
+    knotsPerMetre=0.4,
+    knotBranchBase=0.5,                        # whorl swellings
+    knotScarsPerMetre=0.2,
+    knotHeight=0.3,
+    knotSunkenShare=0.5,
+    sinew=0.5,
+    # damage (chances per style)
+    shariStrips=V(1, 1),
+    shariWidth=V(0.1, 0.25),
+    shariLength=V(2.0, 5.0),
+    shariMaxLevel=1,
+    shariMinRadius=0.06,
+    shariDepth=0.05,
+    callusLift=0.12,
+    callusWidth=0.35,
+    shariRagged=0.55,
+    shariRaggedLength=0.18,
+    brokenPerTree=V(1, 2),
+    brokenMinRadius=0.04,
+    brokenMaxLevel=2,
+    brokenKeep=V(0.2, 0.6),
+    breakJag=0.9,
+    jinPerTree=V(1, 2),
+    jinMinRadius=0.03,
+    jinKeep=V(0.3, 0.7),
+    jinVein=4,
+    deadApexKeep=V(0.75, 0.9),
+)
+
+
+def pine(style, defines, seeds, species=None, build=None):
+    sp = dict(PINE_SPECIES); sp['variantSeeds'] = seeds; sp.update(species or {})
+    b = dict(PINE_BUILD); b.update(build or {})
+    return 'Pine' + style, dict(grammar='Pine%sGrammar' % style, lsys='pine.lsys', grammar_iterations=20, defines=defines,
+                                species=sp, build=b)
+
+
+# Twist headroom: the harness's LOD1 turn per ring / half lobe period is 0.94 on windswept (0.16) and literati (0.24) -
+# ALIAS above 1, so neither twist can be raised without more rings. Formal 0.02, informal / slanting 0.1 have room.
+for _name, _entry in (
+    # FormalUpright: dead straight tapering trunk, regular whorls (4-6, golden-angle phase), limbs shortening to the
+    # apex and drooping a little with upturned tips, a full cone of pads, a pointed leader. Clean young wood.
+    pine('FormalUpright',
+         dict(R0=1, AGE0=0, AGE1=1, S0=0.8, S1=0.7, HT=19, TN0=16, TN1=19, TW=0.85, TT=0.915, TK=0, TUP=0, CB=0.38, WE=2,
+              WMIN=4, WMAX=6, AZC=0, AZS=360, AZH=2, STUB=0.5, BW=0.55, BL=0.26, BLT=0.05, CONE=1.1, LA0=104, LA1=78,
+              BK=5, BBD=10, SAG=9, UPT=22, LP=0.28, PR=1.3, APX=0, APD=0, BAL=0, AZB=180, LTP=0.86, LSEG=1.2),
+         [9, 14],
+         build=dict(heightRange=V(14, 28), rootFlare=0.7, buttressFlare=0.4, gnarlTwistTurnsPerMetre=0.02, gnarlNoise=0.03, shariChance=0.1,
+                    shariWidth=V(0.08, 0.15), shariLength=V(1.0, 3.0), brokenChance=0.15, brokenPerTree=V(1, 1),
+                    jinChance=0.1, jinPerTree=V(1, 1), jinKeep=V(0.5, 0.9))),
+    # InformalUpright: an S-curved trunk (two bends, the apex back over the base: trunk spline), tiers of 2-4 limbs every
+    # other node, aimed at the outside of each curve (AZH), medium gnarl.
+    pine('InformalUpright',
+         dict(R0=0, AGE0=0, AGE1=1, S0=0.7, S1=0.7, HT=15, TN0=16, TN1=19, TW=0.55, TT=0.92, TK=1.5, TUP=0, CB=0.35, WE=2,
+              WMIN=2, WMAX=4, AZC=-90, AZS=240, AZH=0.55, STUB=0.55, BW=0.45, BL=0.32, BLT=0.08, CONE=0.9, LA0=90, LA1=65,
+              BK=14, BBD=30, SAG=5, UPT=12, LP=0.3, PR=1.3, APX=0, APD=0, BAL=0, AZB=180),
+         [13, 15],
+         build=dict(heightRange=V(10, 22), trunkCurveX=[0, 0.065, 0.13, 0.1, 0, -0.055, -0.03, 0], trunkCurveJitter=0.3,
+                    gnarlTwistTurnsPerMetre=0.1, gnarlNoise=0.15, shariChance=0.3, brokenChance=0.2, jinChance=0.2,
+                    deadApexChance=0.1)),
+    # Slanting: a straight-ish trunk leaning 15-30 deg (+X in object space: lean + a mild curve), the long low balance limb
+    # on the opposite side, tiers every other node.
+    pine('Slanting',
+         dict(R0=0, AGE0=0, AGE1=1, S0=0.7, S1=0.7, HT=16, TN0=16, TN1=19, TW=0.55, TT=0.92, TK=1.5, TUP=0, CB=0.35, WE=2,
+              WMIN=2, WMAX=4, AZC=90, AZS=300, AZH=2, STUB=0.55, BW=0.45, BL=0.3, BLT=0.08, CONE=0.9, LA0=90, LA1=65,
+              BK=14, BBD=30, SAG=5, UPT=12, LP=0.3, PR=1.3, APX=0, APD=0, BAL=1, AZB=90),
+         [12, 10],
+         build=dict(heightRange=V(10, 22), trunkLeanDeg=20, trunkCurveX=[0, 0.02, 0.05, 0.07, 0.08], trunkCurveJitter=0.15,
+                    gnarlTwistTurnsPerMetre=0.1, gnarlNoise=0.15, shariChance=0.3, brokenChance=0.2, jinChance=0.25,
+                    deadApexChance=0.15)),
+    # Windswept: a stocky trunk leaning 25-40 deg downwind (+X), every limb on the lee half (AZS 200) and swept further by
+    # windBias (ShrubSpline), a bent-over flat top, high gnarl, split strands, heavy deadwood.
+    pine('Windswept',
+         dict(R0=0, AGE0=0.3, AGE1=1, S0=0.7, S1=0.6, HT=15, TN0=16, TN1=19, TW=0.75, TT=0.92, TK=3, TUP=0, CB=0.45, WE=2,
+              WMIN=2, WMAX=4, AZC=-90, AZS=200, AZH=2, STUB=0.6, BW=0.42, BL=0.32, BLT=0.12, CONE=0.6, LA0=90, LA1=70,
+              BK=16, BBD=35, SAG=5, UPT=8, LP=0.3, PR=1.3, APX=30, APD=-90, BAL=0, AZB=180),
+         [15, 8],
+         build=dict(heightRange=V(10, 22), trunkLeanDeg=16, trunkCurveX=[0, 0.01, 0.03, 0.07, 0.12, 0.18, 0.25], trunkCurveJitter=0.1,
+                    windBias=0.9, windDirDeg=0,
+                    gnarlTwistTurnsPerMetre=0.16, gnarlNoise=0.3, sinew=0.8, knotsPerMetre=0.6,
+                    splitDepth=0.45, splitStrands=3, splitStart=0.05, splitEnd=0.4, splitStrandVariation=0.7,
+                    buttressFlare=0.35,
+                    shariChance=0.6, shariStrips=V(1, 2), shariWidth=V(0.25, 0.5), shariLength=V(3.0, 8.0),
+                    brokenChance=0.3, jinChance=0.4, jinPerTree=V(2, 3), jinKeep=V(0.25, 0.6), deadApexChance=0.35)),
+    # Literati: a tall thin crooked trunk (long gentle curve, late kink), bare below ~70 %, 2-4 pads near the top, a
+    # bent-over top often dead, lifelines spiralling up a mostly bare trunk.
+    pine('Literati',
+         dict(R0=1, AGE0=0.4, AGE1=1, S0=0.75, S1=0.6, HT=14, TN0=16, TN1=19, TW=0.4, TT=0.94, TK=5, TUP=3, CB=0.8, WE=2,
+              WMIN=2, WMAX=3, AZC=0, AZS=360, AZH=2, STUB=0.4, BW=0.5, BL=0.24, BLT=0.12, CONE=0.5, LA0=78, LA1=65,
+              BK=18, BBD=40, SAG=3, UPT=10, LP=0.2, PR=1.4, APX=45, APD=0, BAL=0, AZB=180),
+         [13, 7],
+         build=dict(heightRange=V(10, 20), trunkCurveX=[0, 0.05, 0.11, 0.16, 0.19, 0.2, 0.15],
+                    trunkCurveZ=[0, 0, 0, 0.01, 0.03, 0.05, 0.12], trunkCurveJitter=0.6,
+                    gnarlTwistTurnsPerMetre=0.24, gnarlNoise=0.35, sinew=0.8, knotsPerMetre=0.6,
+                    shariChance=0.8, shariLifelines=3, lifelineWidth=V(0.15, 0.25), shariLength=V(3.0, 7.0),
+                    brokenChance=0.25, jinChance=0.5, jinPerTree=V(1, 2), jinKeep=V(0.3, 0.7), deadApexChance=0.3,
+                    deadApexKeep=V(0.92, 0.98))),
+):
+    SPECIES[_name] = _entry
+
+
+def apply_defines(text, defines):
+    """The template with each '#define NAME value' line's value replaced (its comment kept)."""
+    for k, v in (defines or {}).items():
+        text, n = re.subn(r'^(#define\s+%s\s+)(\S+)' % re.escape(k), lambda m: m.group(1) + num(v), text, flags=re.M)
+        if n != 1: sys.exit('template: %d #define %s lines (want 1)' % (n, k))
+    return text
+
+# ---- Unity YAML ----------------------------------------------------------------------------------------------------
+def num(x):
+    if isinstance(x, bool): return '1' if x else '0'
+    if isinstance(x, int): return str(x)
+    s = repr(float(x))
+    return s[:-2] if s.endswith('.0') else s
+
+
+def value(v, indent):
+    """(inline text, block lines) for a field value."""
+    if isinstance(v, tuple) and v and v[0] == 'tex':
+        return '{fileID: 2800000, guid: %s, type: 3}' % v[1], None
+    if isinstance(v, V):
+        keys = 'rgba' if v.colour else 'xyzw'
+        return '{' + ', '.join('%s: %s' % (k, num(c)) for k, c in zip(keys, v)) + '}', None
+    if isinstance(v, list):
+        if not v: return '[]', None
+        return None, [' ' * indent + '- ' + num(x) for x in v]
+    return num(v), None
+
+
+def field_order(cls):
+    """Public serialized field names of a class in Scripts/Shrub/ShrubSpecies.cs, in declaration order."""
+    src = open(os.path.join(TG, 'Scripts', 'Shrub', 'ShrubSpecies.cs'), encoding='utf-8').read()
+    m = re.search(r'\bclass ' + cls + r'\b[^{]*\{', src)
+    depth, i = 1, m.end()
+    while depth:
+        depth += {'{': 1, '}': -1}.get(src[i], 0); i += 1
+    body = src[m.end():i]
+    body = re.sub(r'\{[^{}]*\}', '{}', re.sub(r'\{[^{}]*\}', '{}', body))     # drop method / initializer bodies
+    return re.findall(r'^\s*(?:\[[^\]]*\]\s*)*public\s+(?!static|const|bool\s+\w+\s*=>)[\w\[\]<>.]+\s+(\w+)\s*(?:=|;)', body, re.M)
+
+
+def fields(table, cls, indent):
+    order = field_order(cls)
+    unknown = [k for k in table if k not in order]
+    if unknown: sys.exit('%s has no field(s) %s' % (cls, ', '.join(unknown)))
+    out = []
+    for k in sorted(table, key=order.index):
+        inline, block = value(table[k], indent)
+        if block is None: out.append(' ' * indent + '%s: %s' % (k, inline))
+        else: out.append(' ' * indent + k + ':'); out += block
+    return out
+
+
+def header(script, name, ident):
+    return ('%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n'
+            '  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {fileID: 0}\n  m_PrefabInstance: {fileID: 0}\n'
+            '  m_PrefabAsset: {fileID: 0}\n  m_GameObject: {fileID: 0}\n  m_Enabled: 1\n  m_EditorHideFlags: 0\n'
+            '  m_Script: {fileID: 11500000, guid: %s, type: 3}\n  m_Name: %s\n  m_EditorClassIdentifier: %s\n') % (script, name, ident)
+
+
+def yaml_source(text):
+    """A single-quoted folded scalar as Unity writes it: k newlines in the text = k + 1 line breaks in the file (blank
+    lines empty), continuation lines indented 4; '' escapes a quote. Lines must not start with blanks (folding eats them)."""
+    lines = text.strip('\n').replace("'", "''").split('\n')
+    for ln in lines:
+        if ln != ln.strip(): sys.exit('grammar line with leading / trailing blanks (YAML folding would eat them): %r' % ln)
+    out, gap = lines[0], 0
+    for ln in lines[1:]:
+        if ln == '': gap += 1; continue
+        out += '\n' * (gap + 2) + '    ' + ln
+        gap = 0
+    return "'" + out + "'"
+
+
+def meta(guid):
+    return ('fileFormatVersion: 2\nguid: %s\nNativeFormatImporter:\n  externalObjects: {}\n  mainObjectFileID: 11400000\n'
+            '  userData: \n  assetBundleName: \n  assetBundleVariant: \n') % guid
+
+
+def write(path, text, force, wrote):
+    name = os.path.splitext(os.path.basename(path))[0]
+    if os.path.exists(path) and not force:
+        print('kept   ', path, '(exists; --force %s rewrites it)' % name); return False
+    open(path, 'w', encoding='utf-8', newline='\n').write(text)
+    rel = os.path.relpath(path, TG).replace('\\', '/')
+    if not os.path.exists(path + '.meta'):
+        open(path + '.meta', 'w', encoding='utf-8', newline='\n').write(meta(guid_for(rel)))
+    print('wrote  ', path); wrote.append(path); return True
+
+
+def check_source(asset, lsys_text):
+    import yaml
+    body = '\n'.join(l for l in open(asset, encoding='utf-8').read().splitlines() if not l.startswith('%') and not l.startswith('---'))
+    src = yaml.safe_load(body)['MonoBehaviour']['source']
+    ok = src == lsys_text.strip('\n')
+    print('source ', os.path.basename(asset), 'matches its .lsys' if ok else 'DIFFERS from its .lsys')
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--force', action='append', default=[])
+    ap.add_argument('--out', default=CONFIG)
+    ap.add_argument('--seeds', default=None)
+    a = ap.parse_args()
+    force = {x for f in a.force for x in f.split(',') if x}
+    unknown = force - set(SPECIES) - {sp['grammar'] for sp in SPECIES.values()}
+    if unknown: sys.exit('--force: no asset named ' + ', '.join(sorted(unknown)))
+    os.makedirs(a.out, exist_ok=True)
+    wrote, ok = [], True
+    for name, sp in SPECIES.items():
+        gname = sp['grammar']
+        text = open(os.path.join(HERE, sp['lsys']), encoding='utf-8').read().replace('\r\n', '\n')   # autocrlf checkouts
+        text = apply_defines(text, sp.get('defines'))
+        gpath = os.path.join(a.out, gname + '.asset')
+        g = header(GRAMMAR_SCRIPT, gname, 'TerrainGen.LSystem::LSystems.LSystemGrammarAsset')
+        g += '  source: %s\n  iterations: %d\n' % (yaml_source(text), sp['grammar_iterations'])
+        if write(gpath, g, gname in force, wrote): ok &= check_source(gpath, text)
+        # the grammar reference is always the real asset's guid (Config/Shrub/<grammar>.asset)
+        gguid = guid_for('Config/Shrub/' + gname + '.asset')
+        spec = dict(sp['species'])
+        if a.seeds: spec['variantSeeds'] = [int(x) for x in a.seeds.split(',')]
+        lines = fields({k: v for k, v in spec.items() if k in ('iterationsOverride', 'variantSeeds')}, 'ShrubSpecies', 2)
+        body = header(SPECIES_SCRIPT, name, '')
+        body += '  grammar: {fileID: 11400000, guid: %s, type: 2}\n' % gguid
+        body += ''.join(l + '\n' for l in lines)
+        body += '  build:\n' + ''.join(l + '\n' for l in fields(sp['build'], 'ShrubBuildSettings', 4))
+        rest = {k: v for k, v in spec.items() if k not in ('iterationsOverride', 'variantSeeds')}
+        body += ''.join(l + '\n' for l in fields(rest, 'ShrubSpecies', 2))
+        write(os.path.join(a.out, name + '.asset'), body, name in force, wrote)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()

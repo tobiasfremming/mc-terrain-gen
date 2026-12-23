@@ -1,0 +1,159 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2e27993a11194c29b3db0e6c5a2c76a0, type: 3}
+  m_Name: OakTreeGrammar
+  m_EditorClassIdentifier: TerrainGen.LSystem::LSystems.LSystemGrammarAsset
+  source: '// Oak (open-grown Quercus robur, stylized), for ShrubBuild (Config/Shrub/OakTree.asset). Written by
+
+    // Tools~/TreeAssets/gen_tree_assets.py from Tools~/TreeAssets/oak.lsys: edit the .lsys and regenerate.
+
+    //
+
+    // Architecture (crooked-branches workflow): a short massive trunk (2-4 m, 8-9 kinked internodes, chunky, a small
+
+    // per-seed lean) that drops its 2-4 side scaffold limbs over its top internodes (one per internode, launched 50-75
+
+    // degrees off vertical: broad, heavy, near-horizontal scaffolds) and carries on as the dominant limb (level 0,
+
+    // launched 12-30 degrees), so 3-5 scaffolds in all, never a pin cushion at one node. The scaffold azimuth is carried
+
+    // as a parameter p (golden angle + -25..25 per scaffold, from a random start): every trunk internode ends in $, which
+
+    // resets the turtle''s roll, so a / roll would not accumulate. Every limb is the crooked-branches walk: lumpy width,
+
+    // uneven segments, +-12 pitch / +-18 yaw kinks in a new plane each time, one segment in four a 20-38 degree bend
+
+    // sideways (to side d, in the horizontal plane, +-10 pitch: a symmetric 20-38 degree pitch bend walked low scaffolds
+
+    // into the ground), and a small uneven rise toward the sky ($ ^(u x ramp)) that is weak along the limb
+
+    // and grows over its last segments (ramp = max(0.6, 2.5 - 0.4 k), k segments left): the limbs reach out level and
+
+    // turn up at their ends, so the crown is a dome wider than tall. Scaffolds taper slowly (x0.94 a segment): heavy.
+
+    // Each limb forks 3-4 times at counted segments (fa, nf): the continuation keeps its level and kinks away from the
+
+    // side fork (level + 1, launched 28-48 degrees, shorter, thinner); a level-1 side fork of the leader forks again
+
+    // 2-3 times. Level-2 forks never fork and their rise is lower (-1..2.5: drop branches that sag a little under their pads; a
+
+    // deeper sag walked low scaffolds'' forks into the ground).
+
+    // Along level 0-1 limbs (from their third segment) lateral spurs (level <= 2) leave left and
+
+    // right alternately, 3-4 crooked segments re-finding the sky with a side pad, each ending in a cloud pad; level-2
+
+    // forks carry pads straight on the limb. Every limb tip ends in the biggest pad. So the foliage gathers into distinct pads at the
+
+    // living ends with sky between them, and grammar segments stay at levels 0-2 (3+ are ShrubBuild''s volume twigs).
+
+    //
+
+    // Leaves are NOT placed here. V(r, e): r = pad radius across (metres), e = elongation along the twig; ShrubBuild
+
+    // runs volume twigs into each and fills it with lobed oak leaves. Bark sections, gnarl, twist, damage (shari,
+
+    // broken limbs, jin) are ShrubBuild knobs on the species, not grammar.
+
+    //
+
+    // Per-seed variation: age a (0 young .. 1 old) -> size s = 0.95 + 0.85 a (heights ~12-24 m, FitScale clamps the
+
+    // rest) and a chunkier trunk when old; trunk height, lean and internodes; scaffold count (2-4 side + the leader),
+
+    // launch, length, fork points and count; every kink, spur and pad.
+
+    //
+
+    // Iteration arithmetic: X 1, A 1, trunk T <= 9 segments + its hand-over, limb L <= 13 segments + tip (a side fork
+
+    // starts at its parent''s segment with fewer segments left, so it never ends later), hook S 1, spur P <= 4 + tip:
+
+    // 1 + 1 + 10 + 14 + 1 + 5 = 32. #iterations 36 for margin (every rule is guarded, extra passes change nothing).
+
+    #iterations: 36
+
+
+    #axiom: X
+
+
+    X -> /(rand(360)) A(rand(0,1))
+
+
+    // A(a): the age draws the size and the trunk: T(k, l, w, n, s, d, p) = internodes left, internode length, width
+
+    // (diameter, m), side scaffolds still to drop, size, side, azimuth of the next scaffold. The first internode leans
+
+    // the trunk 2-10 degrees.
+
+    A(a) -> &(rand(2,10)) T(floor(rand(8,9.99)), rand(2.2,3.4)*(0.95+0.85*a)/8.5, rand(0.95,1.15)*(0.95+0.85*a)*(0.85+0.25*a), floor(rand(2,4.99)), 0.95+0.85*a, 1, rand(360))
+
+
+    // T: the trunk. Kinks small (+-7) and pulled upright; the last n internodes each drop one side scaffold at azimuth p
+
+    // (roll /(p) from the $-reset frame, rolled back after the branch) and the trunk narrows past it (pipe model); the
+
+    // next scaffold goes 137.5 +- 25 degrees further round. The leader leans toward the next free azimuth.
+
+    T(k,l,w,n,s,d,p) : k > n -> !(w*rand(0.92,1.1)) F(l*rand(0.8,1.2)) &(rand(-7,7)) +(rand(-7,7)) /(rand(-40,40)) $ ^(rand(1,4)) T(k-1, l, w*0.965, n, s, d, p)
+
+    T(k,l,w,n,s,d,p) : k <= n && k > 0 -> !(w*rand(0.92,1.1)) F(l*rand(0.8,1.2)) $ /(p) [ &(rand(50,75)) L(floor(rand(9,12.99)), rand(1.0,1.25)*s, w*rand(0.6,0.75), rand(0.5,2.5), 0, 1, floor(rand(2,3.99)), floor(rand(3,4.99)), d, s) ] /(-p) &(rand(-6,6)) $ ^(rand(2,5)) T(k-1, l, w*0.9, n, s, -d, p + 137.5 + rand(-25,25))
+
+    T(k,l,w,n,s,d,p) : k <= 0 -> $ /(p) &(rand(12,30)) L(floor(rand(10,12.99)), rand(1.0,1.2)*s, w*0.78, rand(1,3), 0, 0, floor(rand(2,3.99)), floor(rand(3,4.99)), d, s)
+
+
+    // L(k,l,w,u,i,v,fa,nf,d,s): a limb. k segments left, l segment length, w width, u rise per segment (deg), i segments
+
+    // grown, v level (0 leader, 1 scaffold / fork, 2 side fork), fa the segment index of the next fork, nf forks left,
+
+    // d the side of the next lateral, s size.
+
+    // Fork (levels 0-1 only, at i == fa): the side fork (level v + 1) leaves on side d; the continuation kinks away.
+
+    L(k,l,w,u,i,v,fa,nf,d,s) : k > 0 && v < 2 && nf > 0 && i == fa -> !(w*rand(0.88,1.15)) F(l*rand(0.7,1.3)) /(rand(-50,50)) [ +(d*rand(28,48)) ^(rand(0,15)) L(max(2, k - floor(rand(1,2.99))), l*0.9, w*rand(0.58,0.72), (1-v)*u + v*rand(-1,2.5), 0, v+1, floor(rand(2,3.99)), floor(rand(2,3.99)), -d, s) ] -(d*rand(10,20)) $ ^(u*rand(0.5,1.5)*max(0.6, 2.5 - 0.4*k)) L(k-1, l*0.96, w*0.88, u, i+1, v, fa + floor(rand(2,3.99)), nf-1, -d, s)
+
+    L(k,l,w,u,i,v,fa,nf,d,s) : k > 0 && (v >= 2 || nf <= 0 || i != fa) : 0.75 -> !(w*rand(0.85,1.2)) F(l*rand(0.6,1.4)) &(rand(-12,12)) +(rand(-18,18)) /(rand(-40,40)) $ ^(u*rand(0.3,1.9)*max(0.6, 2.5 - 0.4*k)) S(i, v, w, d, s) L(k-1, l*0.96, w*0.94, u, i+1, v, fa, nf, -d, s)
+
+    L(k,l,w,u,i,v,fa,nf,d,s) : k > 0 && (v >= 2 || nf <= 0 || i != fa) : 0.25 -> !(w*rand(0.9,1.25)) F(l*rand(0.5,0.9)) /(rand(360)) $ +(d*rand(20,38)) &(rand(-10,10)) ^(u*rand(0.5,1.5)*max(0.6, 2.5 - 0.4*k)) S(i, v, w, d, s) L(k-1, l*0.96, w*0.94, u, i+1, v, fa, nf, -d, s)
+
+    L(k,l,w,u,i,v,fa,nf,d,s) : k <= 0 -> !(w*0.8) F(l*0.5) $ ^(8) V(rand(1.0,1.35)*s, rand(1.1,1.4))
+
+
+    // S(i,v,w,d,s): per limb segment, on side d. Levels 0-1, from the third segment: a spur (4 in 10), a pad on the
+
+    // limb (15 in 100) or nothing (fewer, denser pads). Level 2 from the second segment: a pad on the limb (5 in 10) or nothing.
+
+    S(i,v,w,d,s) : v < 2 && i >= 2 : 0.4 -> [ +(d*rand(40,70)) /(rand(-30,30)) ^(rand(15,35)) P(floor(rand(3,4.99)), 0.7*s, w*rand(0.3,0.42), s) ]
+
+    S(i,v,w,d,s) : v < 2 && i >= 2 : 0.15 -> [ +(d*rand(50,80)) ^(rand(10,30)) $ V(rand(0.75,1.0)*s, rand(1.0,1.3)) ]
+
+    S(i,v,w,d,s) : v < 2 && i >= 2 : 0.45 -> $
+
+    S(i,v,w,d,s) : v < 2 && i < 2 -> $
+
+    S(i,v,w,d,s) : v >= 2 && i >= 1 : 0.5 -> [ +(d*rand(40,75)) ^(rand(5,25)) $ V(rand(0.75,1.05)*s, rand(1.0,1.3)) ]
+
+    S(i,v,w,d,s) : v >= 2 && i >= 1 : 0.5 -> $
+
+    S(i,v,w,d,s) : v >= 2 && i < 1 -> $
+
+
+    // P(n,l,w,s): a spur: 3-4 crooked segments re-finding the sky, a side pad two segments from its end (the spur
+
+    // kinks away from it), then a pad.
+
+    P(n,l,w,s) : n > 0 && n != 2 -> !(w*rand(0.85,1.15)) F(l*rand(0.7,1.3)) &(rand(-15,15)) +(rand(-15,15)) /(rand(-40,40)) $ ^(rand(10,22)) P(n-1, l*0.85, w*0.8, s)
+
+    P(n,l,w,s) : n == 2 -> !(w*rand(0.85,1.15)) F(l*rand(0.7,1.3)) [ +(rand(50,80)) /(rand(-40,40)) ^(rand(10,25)) $ V(rand(0.6,0.85)*s, rand(1.0,1.3)) ] -(rand(8,16)) $ ^(rand(10,22)) P(n-1, l*0.85, w*0.8, s)
+
+    P(n,l,w,s) : n <= 0 -> $ V(rand(0.8,1.15)*s, rand(1.0,1.3))'
+  iterations: 20

@@ -48,7 +48,7 @@ public class ShrubSpecies : ScriptableObject
     [Tooltip("Mean colour of weathered dry wood (sRGB): silver-grey. Bright against the dark living bark.")]
     public Color dryTint = new Color(0.80f, 0.78f, 0.74f, 1f);
     [Tooltip("Younger exposure: orange-gold deadwood (the foxtail pine reference).")]
-    public Color dryTintGold = new Color(0.86f, 0.62f, 0.36f, 1f);
+    public Color dryTintGold = new Color(0.90f, 0.55f, 0.25f, 1f);
     [Tooltip("Freshly stripped, reddish deadwood (the juniper-on-rock reference).")]
     public Color dryTintRed = new Color(0.72f, 0.42f, 0.30f, 1f);
     [Tooltip("Per-tree spread of the deadwood colour: 0 every tree dryTint; 1 trees spread evenly from silver-grey (dryTint) over orange-gold to reddish. Hash per ShrubRenderer seed / per ShrubSystem instance.")]
@@ -56,7 +56,7 @@ public class ShrubSpecies : ScriptableObject
     [Tooltip("Per-tree brightness spread of the deadwood, +- this fraction.")]
     [Range(0f, 0.5f)] public float dryValueJitter = 0.12f;
     [Tooltip("Grain contrast of the dry wood (the scan's luminance around its mean x this): fibrous, strong grain. 1 = the scan's own.")]
-    [Range(0f, 4f)] public float dryGrain = 2f;
+    [Range(0f, 4f)] public float dryGrain = 1.3f;
     [Tooltip("Dry-wood normal map strength.")]
     [Range(0f, 2f)] public float dryNormalScale = 1.3f;
     [Tooltip("The crease where the callus lip rolls into the dry wood is darkened to this (1 = no crease line). The lip's crown is a lighter, smoother rolled-bark tone.")]
@@ -96,6 +96,44 @@ public class ShrubSpecies : ScriptableObject
     [Range(0.3f, 1.2f)] public float bladeWidthRatio = 0.82f;
     [Tooltip("Number of teeth along one edge of the blade (hazel: doubly serrate, ~14 major teeth).")]
     [Range(0, 30)] public int teethPerSide = 14;
+
+    // GPU trees plan (2026-12-23, Task 7): the tree leaf kinds of Shrub.shader _SHRUB_TREELEAF (Materials/TreeLeaf.mat,
+    // TreeLeafInstanced.mat): Lobed = the hazel blade's envelope with rounded lobes cut inward (oak), NeedleCard = an
+    // alpha-cut needle-spray card (Textures/Shrub/Needle_Pine_Card.png) starting on its twig (no petiole). Blade = the
+    // hazel's leaf on ShrubLeaf.mat (nothing below is read). ShrubLook.SetTree puts the uniforms on the leaf blocks.
+    [Header("Tree leaves (off: leafShape Blade)")]
+    [Tooltip("Blade: the hazel leaf (ShrubLeaf materials). Lobed: an oak leaf (TreeLeaf materials). NeedleCard: pine needle sprays as alpha-cut cards (TreeLeaf materials); cards start on the twig, leafSpread is the card angle off it, bladeLength the card length.")]
+    public ShrubLeafShape leafShape = ShrubLeafShape.Blade;
+    [Tooltip("Lobed: rounded lobes along each edge (oak 4-7). The veins run out to the lobes.")]
+    [Range(1, 9)] public int lobesPerSide = 5;
+    [Tooltip("Lobed: how deep the sinuses between the lobes cut in, a fraction of the half-width (0 = the plain envelope).")]
+    [Range(0f, 0.9f)] public float lobeDepth = 0.45f;
+    [Tooltip("NeedleCard: the needle-spray texture (RGBA, v = 0 at the twig base, rgb grey detail tinted by leafTop, a = coverage at 0.5). Empty: the TreeLeaf material's.")]
+    public Texture2D needleCard;
+    [Tooltip("NeedleCard: card width / length. Its corner must stay inside the leaf cull sphere: sqrt(1 + a^2 / 4) x bladeLength <= bladeLength + 0.02 m (OnValidate warns).")]
+    [Range(0.1f, 1.2f)] public float cardAspect = 0.45f;
+    public bool UsesTreeLeaf => leafShape != ShrubLeafShape.Blade;
+
+    void OnValidate()
+    {
+        if (leafShape == ShrubLeafShape.NeedleCard && build != null && !ShrubLeafShapes.CardFitsCull(build.bladeLength.y, cardAspect))
+            Debug.LogWarning($"ShrubSpecies {name}: a {cardAspect:F2} needle card of {build.bladeLength.y:F3} m reaches {ShrubLeafShapes.CardReach(build.bladeLength.y, cardAspect):F3} m, past the leaf cull sphere ({build.bladeLength.y + ShrubLeafShapes.CullPad:F3} m): its corners can be culled while visible. Lower cardAspect or bladeLength.", this);
+    }
+}
+
+// The tree leaf kinds (Shrub.shader _SHRUB_TREELEAF, _ShrubTreeLeaf.x: 0 lobed, 1 needle card).
+public enum ShrubLeafShape { Blade, Lobed, NeedleCard }
+
+public static class ShrubLeafShapes
+{
+    // CSLeafCull's sphere: (petiole + blade) x grow + this (m)
+    public const float CullPad = 0.02f;
+
+    // The farthest point of a needle card from its base on the twig: the top corner, (+-a/2, 1) blade lengths.
+    public static float CardReach(float blade, float aspect) => Mathf.Sqrt(1f + aspect * aspect * 0.25f) * blade;
+
+    // A card has no petiole, so its sphere is blade + CullPad.
+    public static bool CardFitsCull(float blade, float aspect) => CardReach(blade, aspect) <= blade + CullPad;
 }
 
 // The build knobs. A plain serializable class (not on the ScriptableObject
@@ -508,11 +546,19 @@ public static class ShrubLook
 
     // Shrub.shader _SHRUB_DRYWOOD (mesh bark) and _SHRUB_TUBE (dead tube segments; GPU trees plan 2026-12-23 Task 6):
     // the dry-wood set, its tints and _ShrubDryWood (x tile m, y callus darken, z normal scale, w 0) / _ShrubDryLook
-    // (x tint jitter, y grain contrast, z value jitter, w 0). Sets nothing unless the species uses dry wood (the hazel and
-    // the bramble keep their blocks as they were). Task 7 extends it with the tree leaves.
+    // (x tint jitter, y grain contrast, z value jitter, w 1 = dry wood on). Sets nothing unless the species uses dry wood
+    // (the hazel and the bramble keep their blocks as they were; w then reads 0 and the shader draws no dry wood, so a
+    // damaged species without a dry set never shades its dead wood black). Task 7: the tree leaves (_ShrubTreeLeaf
+    // x kind 0 lobed / 1 card, y lobes per side, z lobe depth, w card aspect; _NeedleCard) when the species uses them.
     public static void SetTree(MaterialPropertyBlock m, ShrubSpecies sp)
     {
-        if (sp == null || !sp.UsesDryWood) return;
+        if (sp == null) return;
+        if (sp.UsesTreeLeaf)
+        {
+            m.SetVector(kTreeLeaf, TreeLeafVector(sp));
+            if (sp.needleCard != null) m.SetTexture(kNeedleCard, sp.needleCard);
+        }
+        if (!sp.UsesDryWood) return;
         m.SetTexture(kDryAlbedo, sp.dryAlbedo);
         if (sp.dryNormal != null) m.SetTexture(kDryNormal, sp.dryNormal);
         if (sp.dryMask != null) m.SetTexture(kDryMask, sp.dryMask);
@@ -520,8 +566,19 @@ public static class ShrubLook
         m.SetColor(kDryTintGold, sp.dryTintGold);
         m.SetColor(kDryTintRed, sp.dryTintRed);
         m.SetVector(kDryWood, new Vector4(Mathf.Max(0.01f, sp.dryTileMetres), Mathf.Clamp01(sp.callusDarken), Mathf.Max(0f, sp.dryNormalScale), 0f));
-        m.SetVector(kDryLook, new Vector4(Mathf.Clamp01(sp.dryTintJitter), Mathf.Max(0f, sp.dryGrain), Mathf.Clamp(sp.dryValueJitter, 0f, 0.5f), 0f));
+        m.SetVector(kDryLook, DryLookVector(sp));
     }
+
+    static readonly int kTreeLeaf = Shader.PropertyToID("_ShrubTreeLeaf"), kNeedleCard = Shader.PropertyToID("_NeedleCard");
+
+    // _ShrubDryLook: x tint jitter, y grain contrast, z value jitter, w 1 when the species has dry wood (else 0: off)
+    public static Vector4 DryLookVector(ShrubSpecies sp) =>
+        new Vector4(Mathf.Clamp01(sp.dryTintJitter), Mathf.Max(0f, sp.dryGrain), Mathf.Clamp(sp.dryValueJitter, 0f, 0.5f), sp.UsesDryWood ? 1f : 0f);
+
+    // _ShrubTreeLeaf: x 0 lobed / 1 needle card, y lobes per side, z lobe depth, w card aspect (width / length)
+    public static Vector4 TreeLeafVector(ShrubSpecies sp) =>
+        new Vector4(sp.leafShape == ShrubLeafShape.NeedleCard ? 1f : 0f, Mathf.Clamp(sp.lobesPerSide, 1, 9),
+                    Mathf.Clamp(sp.lobeDepth, 0f, 0.9f), Mathf.Clamp(sp.cardAspect, 0.1f, 1.2f));
 
     // ShrubRenderer (one tree per renderer): the per-tree deadwood hue (0..1) from its seed; ShrubSystem instances take
     // theirs from the instance hash in the shader (= ShrubHash01 there).

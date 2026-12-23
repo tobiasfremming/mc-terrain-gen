@@ -72,6 +72,7 @@ def species_files(path):
     open(b, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
     seeds = [str(x) for x in (sp.get('variantSeeds') or [11, 23, 37, 41, 59, 73])]
     os.environ['SHRUB_WIDTH'] = str(sp.get('bladeWidthRatio', 0.82))   # the fullness model's leaf width (shell + core plan)
+    os.environ['SHRUB_LEAFSHAPE'] = str(sp.get('leafShape', 0))          # 0 Blade, 1 Lobed, 2 NeedleCard (cards: no petiole)
     return b, seeds, asset_by_guid(sp['grammar']['guid'])
 
 ap = argparse.ArgumentParser()

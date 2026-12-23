@@ -292,3 +292,20 @@ public static class ShrubTubeCpu
         return ShrubWindModel.MovePoint(st.frames[seg], d.Segments[seg], t, p0);
     }
 }
+
+// Tree-scale system distances (GPU trees plan 2026-12-23, Task 10): the one copy, read by ShrubSystemSettings.TreeScale()
+// and the offline harness's TREECOST row (Tools~/PlantGates/shrub; ShrubSystem.cs is not compiled there). Starting values;
+// the user tunes. Kept leaves grow by min(rsqrt(keep), GrowCap) (ShrubSystem.compute CSLeafCull), so the crown's leaf
+// cover keep x grow^2 holds only while keepFar >= 1 / GrowCap^2 (~0.346): below it far crowns go bare.
+public static class ShrubTreeScale
+{
+    public const float WindDistance = 120f;
+    public const int WindPool = 16;
+    public const float ThinStart = 20f, ThinEnd = 70f, KeepFar = 0.35f, LodDistance = 35f;
+    public const float FarShadingStart = 10f, FarShadingEnd = 80f, BillboardStart = 25f, BillboardEnd = 120f;
+    public const float BarkLod1 = 30f, BarkLod2 = 75f, BarkLodFade = 6f;
+    public const float OcclusionDepthMargin = 0.2f;
+    public const int LeafListCapacity = 131072, BarkListCapacity = 64;
+    public const float GrowCap = 1.7f;   // = CSLeafCull's grow clamp
+    public const float MinCoverKeep = 1f / (GrowCap * GrowCap);
+}

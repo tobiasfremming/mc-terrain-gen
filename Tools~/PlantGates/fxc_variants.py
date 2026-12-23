@@ -21,10 +21,12 @@ SHADERS = {
     # system plan, Task 5); the ShrubSystem variants (_SHRUB_INSTANCED; _SHRUB_TUBE, Task 6, implies it) report only.
     # _SHRUB_PART (berries and flowers, bramble plan 2026-12-22 Task 3) and its instanced form report only; so do
     # _SHRUB_CORE (the volume core, shrub shell-core plan 2026-12-22) and its instanced form. _SHRUB_DRYWOOD (tree bark:
-    # dry wood + callus by UV1.w, GPU trees plan 2026-12-23 Task 6) and its instanced form report only.
+    # dry wood + callus by UV1.w, GPU trees plan 2026-12-23 Task 6) and its instanced form report only; so do
+    # _SHRUB_TREELEAF (tree leaves: lobed oak blades, needle cards; Task 7) and its instanced form.
     'Shrub': dict(variants=['', '_SHRUB_LEAF', '_SHRUB_INSTANCED', '_SHRUB_LEAF,_SHRUB_INSTANCED', '_SHRUB_TUBE',
                             '_SHRUB_PART', '_SHRUB_PART,_SHRUB_INSTANCED', '_SHRUB_CORE', '_SHRUB_CORE,_SHRUB_INSTANCED',
-                            '_SHRUB_DRYWOOD', '_SHRUB_DRYWOOD,_SHRUB_INSTANCED'],
+                            '_SHRUB_DRYWOOD', '_SHRUB_DRYWOOD,_SHRUB_INSTANCED',
+                            '_SHRUB_TREELEAF', '_SHRUB_TREELEAF,_SHRUB_INSTANCED'],
                   identical=['', '_SHRUB_LEAF']),
 }
 ap = argparse.ArgumentParser()

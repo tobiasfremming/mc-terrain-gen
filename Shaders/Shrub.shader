@@ -66,6 +66,18 @@
 // carries it, the young tint reads the level from dbg.y. Positions untouched. The tube variant (_SHRUB_TUBE) shades a
 // dead strand segment (ShrubTube.pad: unorm8 dry share per segment) with the same tints, untextured (far wood).
 // All of it sits inside #if defined(_SHRUB_DRYWOOD) / SHRUB_DRY: the '' and _SHRUB_LEAF variants compile to the same DXBC.
+// Every dry blend is x _ShrubDryLook.w (1 only when ShrubLook.SetTree sets a dry set): a species without one draws none.
+//
+// _SHRUB_TREELEAF (GPU trees plan 2026-12-23 Task 7; Materials/TreeLeaf.mat, TreeLeafInstanced.mat with _SHRUB_INSTANCED;
+// defines _SHRUB_LEAF, so it is the leaf path with two shapes picked by _ShrubTreeLeaf.x, a uniform set per renderer /
+// system by ShrubLook.SetTree): 0 lobed (oak) = the hazel strip and envelope with rounded lobes cut inward (w(y) x
+// (1 - depth x sinus(y, lobes)), so the strip and the cull sphere still hold it), veins out to the lobes; 1 needle card
+// (pine) = the same vertex ids (near 0..17, far 32..41, ShrubRenderer's index counts) as a flat card from the twig
+// (ShrubCardVertexXY: 5 / 3 rows, x = +-aspect / 2, the petiole pair and the tip collapsed), cut by the alpha of
+// _NeedleCard (its own sampler, read in every pass: the same clip in ShrubLeafSurface), tinted by the leaf colours,
+// lit mostly by the volume's normal. Card code maps only ids < 64 (a near-only real-needle strip range >= 64 can come
+// later). The uniforms sit outside UnityPerMaterial inside #if defined(_SHRUB_TREELEAF): the other variants compile
+// to the same DXBC.
 Shader "MarchingCubes/Shrub"
 {
     Properties
@@ -104,6 +116,8 @@ Shader "MarchingCubes/Shrub"
         _DryAlbedo ("Dry wood albedo (sRGB; luminance = grain)", 2D) = "grey" {}
         [Normal] _DryNormal ("Dry wood normal (GL)", 2D) = "bump" {}
         _DryMask ("Dry wood mask (R rough, G AO, B height; linear)", 2D) = "white" {}
+        // _SHRUB_TREELEAF (tree leaves; outside UnityPerMaterial; the shape uniforms come from ShrubLook.SetTree)
+        _NeedleCard ("Needle card (RGBA: grey detail, a coverage; v 0 at the twig; clamp)", 2D) = "white" {}
     }
 
     SubShader
@@ -118,6 +132,9 @@ Shader "MarchingCubes/Shrub"
         #endif
         #if defined(_SHRUB_DRYWOOD) || defined(_SHRUB_TUBE)
         #define SHRUB_DRY 1        // dry wood: textured on the tree mesh bark, the tint alone on tube strands
+        #endif
+        #if defined(_SHRUB_TREELEAF) && !defined(_SHRUB_LEAF)
+        #define _SHRUB_LEAF        // tree leaves (lobed, needle card) are the leaf path with a second shape
         #endif
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Compute/WindCommon.hlsl"
@@ -177,7 +194,7 @@ Shader "MarchingCubes/Shrub"
         half4 _DryTintGold;     // orange-gold (younger exposure)
         half4 _DryTintRed;      // reddish (freshly stripped)
         float4 _ShrubDryWood;   // x tile (m), y callus crease darken, z dry normal scale, w 0
-        float4 _ShrubDryLook;   // x per-tree tint jitter, y grain contrast, z per-tree value jitter, w 0
+        float4 _ShrubDryLook;   // x per-tree tint jitter, y grain contrast, z per-tree value jitter, w 1 dry wood on (unset 0: off)
         float _ShrubDryHue;     // ShrubRenderer: this tree's hue 0..1 (ShrubSystem: the instance hash)
 
         // The deadwood colour: s = 0 silver (dryTint) .. 0.6 orange-gold .. 1 reddish; the tree's hue x jitter + a local shift.
@@ -187,6 +204,13 @@ Shader "MarchingCubes/Shrub"
             half3 c = lerp(lerp(_DryTint.rgb, _DryTintGold.rgb, (half)saturate(s * (1.0 / 0.6))), _DryTintRed.rgb, (half)saturate((s - 0.6) * (1.0 / 0.4)));
             return c * (half)(1.0 + _ShrubDryLook.z * (frac(hue * 7.31 + 0.37) * 2.0 - 1.0));
         }
+    #endif
+
+    #if defined(_SHRUB_TREELEAF)
+        // Tree leaves (GPU trees plan Task 7; ShrubLook.SetTree per renderer / system, outside UnityPerMaterial).
+        float4 _ShrubTreeLeaf;   // x kind 0 lobed / 1 needle card, y lobes per side, z lobe depth, w card aspect (width / length)
+        TEXTURE2D(_NeedleCard); SAMPLER(sampler_NeedleCard);   // read in every pass (the alpha clip), so the sampler always has its texture
+        #define SHRUB_CARD_LUMA 0.225   // the card's mean rgb (linear) under its alpha: / this brings it to the leaf tint
     #endif
 
     #if defined(_SHRUB_INSTANCED)
@@ -525,6 +549,32 @@ Shader "MarchingCubes/Shrub"
             return xy;
         }
 
+    #if defined(_SHRUB_TREELEAF)
+        // A needle card on the leaf strip's ids: near rows at y 0, .25, .5, .75, 1 (vid 2 + 3 row + column), far rows at
+        // 0, .5, 1 (32 + 3 row + column), columns x = (c - 1) aspect / 2; the petiole pair (0, 1) collapses onto row 0's
+        // middle (the card starts on the twig) and the tips (17, 41) onto the top row's middle: the extra triangles of the
+        // leaf index buffer are degenerate. Farthest corner sqrt(1 + aspect^2 / 4) blade lengths (ShrubLeafShapes.CardReach).
+        float2 ShrubCardVertexXY(uint vid, float aspect)
+        {
+            float2 xy = float2(0.0, 1.0);
+            if (vid < 32u)
+            {
+                if (vid < 2u) xy = float2(0.0, 0.0);
+                else if (vid < 17u)
+                {
+                    uint k = vid - 2u, r = k / 3u, c = k - 3u * r;
+                    xy = float2(((float)c - 1.0) * (0.5 * aspect), (float)r * 0.25);
+                }
+            }
+            else if (vid < 41u)
+            {
+                uint kf = vid - 32u, rf = kf / 3u, cf = kf - 3u * rf;
+                xy = float2(((float)cf - 1.0) * (0.5 * aspect), (float)rf * 0.5);
+            }
+            return xy;
+        }
+    #endif
+
         ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
         {
         #if defined(_SHRUB_INSTANCED)
@@ -617,7 +667,11 @@ Shader "MarchingCubes/Shrub"
             // --- the vertex
             float fold = lerp(0.08, 0.2, hs1), cup = lerp(0.05, 0.16, hs2), arch = lerp(0.04, 0.15, hs3);
             float petFrac = pet / max(L, 1e-4);
+        #if defined(_SHRUB_TREELEAF)
+            float2 xy = _ShrubTreeLeaf.x > 0.5 ? ShrubCardVertexXY(v.vid, _ShrubTreeLeaf.w) : ShrubLeafVertexXY(v.vid, petFrac, _WidthRatio);
+        #else
             float2 xy = ShrubLeafVertexXY(v.vid, petFrac, _WidthRatio);
+        #endif
             precise float z = ShrubLeafShape(float2(xy.x, xy.y), fold, cup, arch).x;
             precise float3 p = base + T * (pet + xy.y * L) + X * (xy.x * L) + N * (z * L);
 
@@ -1179,8 +1233,121 @@ Shader "MarchingCubes/Shrub"
             float3 dz;      // x height, y dz/dx, z dz/dy (blade lengths)
             float vein;     // 0..1 lateral veins
             float midrib;   // 0..1
+        #if defined(_SHRUB_TREELEAF)
+            half3 card;     // needle card: the texture's grey detail / SHRUB_CARD_LUMA (1 on a lobed leaf)
+        #endif
         };
 
+    #if defined(_SHRUB_TREELEAF)
+        // The sinus profile between oak lobes along the blade: 0 on a lobe, 1 at a sinus' bottom (rounded lobes and
+        // rounded sinuses, cos^2); lobe centres at q = k + 0.5, sinuses at q = 1 .. lobes (the last one under the terminal lobe).
+        // q runs over y 0.04 .. 0.97; per leaf (hash) the sides are offset a little and the depth varies.
+        float ShrubLobeQ(float y, float lobes) { return (y - 0.04) * (lobes + 0.5) / 0.93; }
+
+        float ShrubLobeSinus(float q, float lobes)
+        {
+            float c = 0.5 + 0.5 * cos(6.2831853 * q);
+            return c * c * step(0.5, q) * step(q, lobes + 0.5);
+        }
+
+        // Signed coverage of the lobed leaf: the hazel blade (ShrubLeafCoverage) with its half-width cut by the sinuses
+        // (inward only: the hazel envelope holds it), its petiole and base lobes and damage as the hazel's. precise: fxc
+        // reassociated the damage holes differently per pass (shader_parity), a clip mismatch under depth priming.
+        float ShrubLobedCoverage(float2 p, float widthRatio, float petiole, float teeth, float toothFade, float damage, uint hash,
+                                 float lobes, float depth)
+        {
+            precise float ax = abs(p.x);
+            precise float R = widthRatio;
+            precise float pet = (p.y < 0.02 && p.y > -petiole) ? 0.014 - ax : -1.0;
+            float yl = min(0.045, 0.45 * petiole);
+            precise float lobe = -1.0;
+            if (p.y < 0.0 && p.y > -yl)
+            {
+                float u = -p.y / yl;
+                float g0 = R * 0.2104;
+                lobe = min(g0 * (1.0 - 0.4 * u * u) - ax, ax - g0 * 0.6 * sqrt(u));
+            }
+            precise float blade = -1.0;
+            if (p.y >= 0.0 && p.y <= 1.0)
+            {
+                float yy = p.y;
+                float hl = ShrubHash01(hash * 0x2545u + 19u);
+                float q = ShrubLobeQ(yy, lobes) + (p.x >= 0.0 ? 0.18 : -0.18) * (hl - 0.5);   // the two sides a little out of step
+                float d = depth * lerp(0.8, 1.15, ShrubHash01(hash * 0x6A09u + 23u));
+                float dent = 0.018 * smoothstep(0.03, 0.12, yy) * (1.0 - smoothstep(0.82, 0.97, yy)) * toothFade;
+                float tq = yy * teeth / 0.94;
+                float t1 = pow(1.0 - frac(tq), 1.6);
+                float t2 = pow(1.0 - frac(2.0 * tq + 0.37), 1.6);
+                precise float hw = R * ShrubBladeHalfWidth(yy) * (1.0 - saturate(d) * ShrubLobeSinus(q, lobes)) - dent * (0.75 * t1 + 0.35 * t2) * step(0.5, teeth);
+                blade = hw - ax;
+            }
+            precise float cov = max(pet, max(lobe, blade));
+            float h1 = ShrubHash01(hash * 3u + 11u), h2 = ShrubHash01(hash * 7u + 5u), h3 = ShrubHash01(hash * 13u + 1u);
+            if (h1 < damage)
+            {
+                precise float2 c1 = float2((h2 - 0.5) * 0.45 * R, 0.25 + 0.5 * h3);
+                precise float r1 = 0.025 + 0.04 * h2;
+                cov = min(cov, length(p - c1) - r1);
+                if (h2 > 0.6)
+                {
+                    precise float2 c2 = float2((h3 - 0.5) * 0.35 * R, 0.55 + 0.3 * h1 / max(damage, 1e-3));
+                    cov = min(cov, length(p - c2) - 0.6 * r1);
+                }
+            }
+            return cov;
+        }
+    #endif
+
+    #if defined(_SHRUB_TREELEAF)
+        // Tree leaves: 1 needle card (the texture's alpha at 0.5, u across the card, v along it; its mip from the footprint,
+        // no derivatives in the branch, isotropic at the larger texel scale), else lobed (oak: the sinuses cut in, the
+        // veins run out to the lobes, one pair per lobe). The same function in every pass (the clip).
+        ShrubLeafSurf ShrubLeafSurface(float2 p, float petFrac, uint hash, float footprint)
+        {
+            ShrubLeafSurf o;
+            o.card = 1.0h;
+            float hs1 = ShrubHash01(hash * 0x9E37u + 1u), hs2 = ShrubHash01(hash * 0x85EBu + 7u), hs3 = ShrubHash01(hash * 0xC2B2u + 3u);
+            float3 sh = ShrubLeafShape(p, lerp(0.08, 0.2, hs1), lerp(0.05, 0.16, hs2), lerp(0.04, 0.15, hs3));
+            [branch] if (_ShrubTreeLeaf.x > 0.5)
+            {
+                float aspect = max(_ShrubTreeLeaf.w, 0.05);
+                float2 uvC = float2(p.x / aspect + 0.5, p.y);
+                float lod = log2(max(footprint * max(1024.0, 512.0 / aspect), 1.0));
+                half4 tc = SAMPLE_TEXTURE2D_LOD(_NeedleCard, sampler_NeedleCard, uvC, lod);
+                o.cov = (float)tc.a - 0.5;
+                o.dz = sh;
+                o.vein = 0.0;
+                o.midrib = 0.0;
+                o.card = tc.rgb * (half)(1.0 / SHRUB_CARD_LUMA);
+            }
+            else
+            {
+                float toothFade = MC_AADetailFade(footprint, 2.0 * _Teeth);
+                float lobes = max(_ShrubTreeLeaf.y, 1.0);
+                o.cov = ShrubLobedCoverage(p, _WidthRatio, petFrac, _Teeth, toothFade, _DamageFrac, hash, lobes, _ShrubTreeLeaf.z);
+                // pinnate veins as the hazel's (sunken on top), spaced as the lobes: a vein meets the edge (|x| ~ 0.3 R)
+                // at a lobe centre
+                float vf = (lobes + 0.5) / 0.93;
+                const float vs = 0.55;
+                float vq0 = 0.5 - (0.04 - vs * 0.3 * _WidthRatio) * vf;
+                float ax = abs(p.x);
+                float sx = p.x >= 0.0 ? 1.0 : -1.0;
+                float veinFade = MC_AADetailFade(footprint, vf) * smoothstep(0.03, 0.07, ax) * step(0.0, p.y) * (1.0 - smoothstep(0.85, 0.97, p.y));
+                float q = (p.y - vs * ax) * vf + vq0;
+                float c = saturate(0.5 + 0.5 * cos(6.2831853 * q));
+                float c9 = pow(c, 9.0);
+                o.vein = c9 * c * veinFade;
+                float dVdq = -10.0 * c9 * 0.5 * 6.2831853 * sin(6.2831853 * q) * veinFade;
+                float mr = exp(-(p.x * p.x) / (0.012 * 0.012)) * step(0.0, p.y) * (1.0 - smoothstep(0.8, 0.98, p.y));
+                o.midrib = mr * MC_AADetailFade(footprint, 25.0);
+                const float veinDepth = 0.004, ribDepth = 0.006;
+                float dzdx = sh.y - veinDepth * dVdq * (-vs * sx * vf) + ribDepth * (2.0 * p.x / (0.012 * 0.012)) * o.midrib;
+                float dzdy = sh.z - veinDepth * dVdq * vf;
+                o.dz = float3(sh.x, dzdx, dzdy);
+            }
+            return o;
+        }
+    #else
         ShrubLeafSurf ShrubLeafSurface(float2 p, float petFrac, uint hash, float footprint)
         {
             ShrubLeafSurf o;
@@ -1205,6 +1372,7 @@ Shader "MarchingCubes/Shrub"
             o.dz = float3(sh.x, dzdx, dzdy);
             return o;
         }
+    #endif
 
         float ShrubLeafFootprint(float2 p)
         {
@@ -1232,7 +1400,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex Vert
             #pragma fragment Frag
@@ -1454,9 +1622,10 @@ Shader "MarchingCubes/Shrub"
                 // with the same seam blend, sampled only where some dry wood shows (explicit gradients)
                 float dE = i.dry.x + 0.3 * ((float)mask.b - 0.5);
                 float dAa = clamp(fwidth(dE), 0.02, 0.25);
-                float wDry = smoothstep(0.5 - dAa, 0.5 + dAa, dE);
-                float lip = smoothstep(0.12, 0.3, i.dry.x) * (1.0 - wDry);   // the rolled lip's crown
-                float crease = smoothstep(0.36, 0.5, dE) * (1.0 - wDry);     // where it rolls into the dry wood
+                float dryOn = _ShrubDryLook.w;   // 0 without a dry set (SetTree): no dry wood, no lip
+                float wDry = smoothstep(0.5 - dAa, 0.5 + dAa, dE) * dryOn;
+                float lip = smoothstep(0.12, 0.3, i.dry.x) * (1.0 - wDry) * dryOn;   // the rolled lip's crown
+                float crease = smoothstep(0.36, 0.5, dE) * (1.0 - wDry) * dryOn;     // where it rolls into the dry wood
                 float dTile = max(_ShrubDryWood.x, 1e-3);
                 float2 dA = i.uv.xy / dTile;
                 float2 dB = dA - float2(girth / dTile, 0.0);
@@ -1498,14 +1667,14 @@ Shader "MarchingCubes/Shrub"
                 // dry wood: the tree's deadwood tint x the scan's grain (its luminance around the mean, contrast x
                 // _ShrubDryLook.y) x the cracks (mask height); the dark cracks shift toward the warmer tints
                 half gDry = dot(dAlb, half3(0.2126h, 0.7152h, 0.0722h)) / max(dMean, 0.001h);
-                half gc = max(1.0h + (gDry - 1.0h) * (half)_ShrubDryLook.y, 0.05h);
+                half gc = max(1.0h + (gDry - 1.0h) * (half)_ShrubDryLook.y, 0.35h);   // soft floor: satiny fibre streaks, not black pepper
                 half cav = lerp(0.55h, 1.0h, saturate((dMask.b - 0.4h) * 2.0h));
                 half3 dryAlb = ShrubDryColour(i.dry.y, 0.25 * _ShrubDryLook.x * saturate(1.0 - (float)gc)) * (gc * cav);
                 albedo = lerp(albedo, dryAlb, (half)wDry);
             #elif defined(_SHRUB_TUBE)
                 // far wood: a dead strand segment (a jin, a dead apex) in the tree's deadwood tint (no dry textures; the
                 // area-mean of the mesh bark's dry wood), its dry share blended
-                albedo = lerp(albedo, ShrubDryColour(i.dry.y, 0.0) * (half)lerp(0.85, 1.05, (float)mask.b), (half)saturate(i.dry.x));
+                albedo = lerp(albedo, ShrubDryColour(i.dry.y, 0.0) * (half)lerp(0.85, 1.05, (float)mask.b), (half)(saturate(i.dry.x) * _ShrubDryLook.w));
             #endif
                 SkyWet rain = SkyWetness(posWS, nG);
                 SkyWetAlbedo(rain, 0.9, albedo);
@@ -1536,6 +1705,10 @@ Shader "MarchingCubes/Shrub"
                 float3 nFace = top ? nTop : -nTop;
                 float3 nGeoV = top ? N : -N;                // the geometric normal on the side we see
                 float vb = lerp((float)_VolumeNormalNear, (float)_VolumeNormalFar, far);
+            #if defined(_SHRUB_TREELEAF)
+                bool card = _ShrubTreeLeaf.x > 0.5;
+                if (card) vb = max(vb, 0.6);   // a needle spray is lit as a tuft, mostly by the pad's (volume's) normal
+            #endif
                 float3 n = normalize(lerp(nFace, normalize(i.volNAo.xyz), vb));
                 float specVar = MC_NormalVariance(n);
 
@@ -1545,6 +1718,16 @@ Shader "MarchingCubes/Shrub"
                 half3 albedo = (top ? _LeafTop.rgb : _LeafUnder.rgb) * tintL;
                 albedo *= (half)(1.0 + (top ? 0.16 : 0.3) * sf.vein + (top ? 0.3 : 0.4) * sf.midrib);
                 half yellowAmt = 0.0h;
+            #if defined(_SHRUB_TREELEAF)
+                // needles: the same colour both sides (a little of the underside's), the card's needle detail and twig AO;
+                // no edge yellowing or bites (the card's edges are needle tips): an old card browns whole by hash
+                if (card)
+                {
+                    albedo = lerp(_LeafTop.rgb, _LeafUnder.rgb, top ? 0.0h : 0.3h) * tintL * sf.card;
+                    albedo = lerp(albedo, _LeafAutumn.rgb * tintL * sf.card, (half)(h2 < _YellowFrac ? 0.35 + 0.4 * h1 : 0.0));
+                }
+                else
+            #endif
                 if (h2 < _YellowFrac)
                 {
                     float edge = 1.0 - smoothstep(0.0, 0.07 + 0.1 * h1, sf.cov);
@@ -1552,9 +1735,15 @@ Shader "MarchingCubes/Shrub"
                     yellowAmt = (half)saturate((edge + 0.5 * blotch) * lerp(0.55, 1.0, h1));
                 }
                 albedo = lerp(albedo, _LeafAutumn.rgb * tintL, yellowAmt);
+            #if defined(_SHRUB_TREELEAF)
+                if (!card)
+            #endif
                 if (ShrubHash01((uint)i.hash * 3u + 11u) < _DamageFrac)
                     albedo = lerp(albedo, _LeafAutumn.rgb * 0.45h, (half)(0.7 * (1.0 - smoothstep(0.0, 0.015, sf.cov))));
                 // far: the vein / tint contrast flattens to the mean
+            #if defined(_SHRUB_TREELEAF)
+                if (!card)
+            #endif
                 albedo = lerp(albedo, (top ? _LeafTop.rgb : _LeafUnder.rgb) * 1.05h, (half)(far * 0.5));
 
                 SkyWet rain = SkyWetEven(posWS, nGeoV);
@@ -1595,7 +1784,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
@@ -1777,7 +1966,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
@@ -1846,7 +2035,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
@@ -1929,8 +2118,8 @@ Shader "MarchingCubes/Shrub"
                 // the dry wood and the callus lip as Forward (the same edge from the bark height at uvA)
                 float dE = i.dry + 0.3 * ((float)SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkNormal, uvA).b - 0.5);
                 float dAa = clamp(fwidth(dE), 0.02, 0.25);
-                float wDry = smoothstep(0.5 - dAa, 0.5 + dAa, dE);
-                float lip = smoothstep(0.12, 0.3, i.dry) * (1.0 - wDry);
+                float wDry = smoothstep(0.5 - dAa, 0.5 + dAa, dE) * _ShrubDryLook.w;
+                float lip = smoothstep(0.12, 0.3, i.dry) * (1.0 - wDry) * _ShrubDryLook.w;
                 tn = normalize(lerp(tn, half3(0.0h, 0.0h, 1.0h), (half)(0.5 * lip)));
                 float2 dA = i.uv.xy / max(_ShrubDryWood.x, 1e-3);
                 float2 dGx = ddx(dA), dGy = ddy(dA);
@@ -1948,6 +2137,9 @@ Shader "MarchingCubes/Shrub"
                 float3 nTop = normalize(nG - X * sf.dz.y - T * sf.dz.z);
                 bool top = dot(nG, _WorldSpaceCameraPos - i.posWS) >= 0.0;
                 float vb = lerp((float)_VolumeNormalNear, (float)_VolumeNormalFar, i.uv.w);
+            #if defined(_SHRUB_TREELEAF)
+                if (_ShrubTreeLeaf.x > 0.5) vb = max(vb, 0.6);   // as Forward
+            #endif
                 return MC_DepthNormalsOut(normalize(lerp(top ? nTop : -nTop, normalize(i.volN), vb)));
             #endif
             }
@@ -1968,7 +2160,7 @@ Shader "MarchingCubes/Shrub"
 
             HLSLPROGRAM
             #pragma target 4.5
-            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD
+            #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
             #pragma vertex MotionVert
             #pragma fragment MotionFrag

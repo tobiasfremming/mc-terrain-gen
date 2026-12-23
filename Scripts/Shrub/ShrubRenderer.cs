@@ -222,6 +222,19 @@ public class ShrubRenderer : MonoBehaviour
         if (isActiveAndEnabled) Build();
     }
 
+    // Copies a system's wind, leaf-distance, bark-LOD and occlusion knobs (e.g. ShrubSystemSettings.TreeScale(), GPU trees
+    // plan Task 10) so the F3 per-renderer baseline draws a tree like its system. Call before OnEnable builds; the fields
+    // are read per frame, so a later call takes effect on the next frame too. Pool, capacities, shadows, layer: system only.
+    public void ApplySettings(ShrubSystemSettings s)
+    {
+        if (s == null) return;
+        windScale = s.windScale; trampleScale = s.trampleScale; trampleHeight = s.trampleHeight;
+        thinStart = s.thinStart; thinEnd = s.thinEnd; keepFar = s.keepFar; lodDistance = s.lodDistance;
+        farShading = s.farShading; billboard = s.billboard;
+        barkLodDistances = s.barkLodDistances; barkLodFade = s.barkLodFade;
+        occlusionDepthMargin = s.occlusionDepthMargin;
+    }
+
     void OnEnable()
     {
         Build();
@@ -249,8 +262,10 @@ public class ShrubRenderer : MonoBehaviour
             Debug.LogWarning($"ShrubRenderer {name}: assign windCompute, barkMaterial and leafMaterial", this);
             return;
         }
-        if (!leafMaterial.IsKeywordEnabled("_SHRUB_LEAF"))
+        if (!leafMaterial.IsKeywordEnabled("_SHRUB_LEAF") && !leafMaterial.IsKeywordEnabled("_SHRUB_TREELEAF"))
             Debug.LogWarning($"ShrubRenderer {name}: leafMaterial has no _SHRUB_LEAF keyword (its leaves draw as bark)", this);
+        if (species.UsesTreeLeaf != leafMaterial.IsKeywordEnabled("_SHRUB_TREELEAF"))
+            Debug.LogWarning($"ShrubRenderer {name}: species leafShape {species.leafShape} wants " + (species.UsesTreeLeaf ? "Materials/TreeLeaf.mat (_SHRUB_TREELEAF)" : "Materials/ShrubLeaf.mat (_SHRUB_LEAF)"), this);
         float clearance = species.build != null && species.build.rootCaneTips ? species.build.tipClearance : 0f;
         System.Func<float, float, float> groundObj = null;
         if (clearance > 0f)
@@ -903,6 +918,8 @@ public class ShrubRenderer : MonoBehaviour
         int N = _data.Leaves.Length;
         SetCommon(_mpbNear, eye, o2w, w2o);
         SetCommon(_mpbFar, eye, o2w, w2o);
+        ShrubLook.SetTree(_mpbNear, species);   // tree leaves (lobed / needle card; nothing for a Blade species)
+        ShrubLook.SetTree(_mpbFar, species);
         _mpbFar.SetInteger(kLeafRegion, N);
         var lp = rp;
         lp.material = leafMaterial;
@@ -914,6 +931,7 @@ public class ShrubRenderer : MonoBehaviour
         if (shadows != ShadowCastingMode.Off && leafShadows)   // key 3
         {
             SetCommon(_mpbShadow, eye, o2w, w2o);
+            ShrubLook.SetTree(_mpbShadow, species);
             _mpbShadow.SetInteger(kLeafRegion, 2 * N);
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbShadow;

@@ -1,0 +1,257 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2e27993a11194c29b3db0e6c5a2c76a0, type: 3}
+  m_Name: PineLiteratiGrammar
+  m_EditorClassIdentifier: TerrainGen.LSystem::LSystems.LSystemGrammarAsset
+  source: '// Pine (stylized, proud; Scots / black pine habit in five bonsai styles), for ShrubBuild. ONE template: the #define
+
+    // block below is rewritten per style by Tools~/TreeAssets/gen_tree_assets.py (the style table there is the single source
+
+    // of the constants) into Config/Shrub/Pine<Style>Grammar.asset. Edit this file and regenerate; never the assets'' text.
+
+    //
+
+    // Architecture (crooked-branches workflow; real pine behaviour): a monopodial trunk of TN0..TN1 roughly equal internodes
+
+    // (one per year: 16-20 so the trunk spline - S-curve, lean, literati kink - bends it smoothly) tapering x TT a node.
+
+    // Every WE-th annual node from the crown base CB up carries a WHORL (WE 2: every other year, the stylized choice -
+
+    // tiers with sky between, and half the bark; a real pine whorls yearly) of WMIN..WMAX limbs (every WE nodes), spaced evenly round
+
+    // the trunk from a phase that steps by the golden angle each node, so whorls never stack. Below the crown base the bole
+
+    // is bare but for short dead-looking stubs (the self-pruned lower branches, chance STUB a node). Limbs leave at LA0
+
+    // (crown base, near horizontal or drooping) .. LA1 (top, rising) off the trunk and are as long as BL .. BLT trunk lengths
+
+    // x (1 - c)^CONE (c = 0 at the crown base, 1 at the top): a cone of tiers, longest low down, shortening to the apex.
+
+    // Every limb is the crooked-branches walk (lumpy width, uneven segments, +-BK kinks, one segment in four a BBD sideways
+
+    // bend) with a pine''s rise: each segment pitches toward the sky by -SAG at the limb''s base growing to +UPT at its tip
+
+    // (x 0.4..1.6 uneven), so a limb droops out of the whorl and upturns at the end - the tier shape of a pine. Along the
+
+    // limb, side shoots (level 2, chance LP a segment, alternate sides, kept near horizontal) fan into flat sprays: 2-3
+
+    // crooked segments, a side pad on the way, a pad at the end. Every limb tip ends in the biggest pad: foliage only at the
+
+    // living ends, dense separate pads with sky between (the bonsai / old-pine look), never along the bole.
+
+    // Apical dominance: the leader runs straight through every whorl to a pointed top pad (young / formal). Old styles lose
+
+    // it: APX bends the leader''s last internodes over into a flat top (and the species'' deadApexChance kills it: a dead top).
+
+    // Styles aim their whorls: R0 0 keeps the turtle''s start frame (no random roll, no $ on the trunk), so the roll azimuth
+
+    // of a limb is a fixed OBJECT direction: AZC = the centre, AZS = the spread (360 all round; windswept 200 = the lee half,
+
+    // where ShrubSpline''s windBias then sweeps them), AZH = above this height share the centre turns 180 deg (informal
+
+    // upright: pads on the outside of each curve of the S), BAL = one long low balance limb at AZB (slanting: opposite the
+
+    // lean). R0 1 = a random start roll and a trunk pulled upright by $ (formal, literati: no aimed side).
+
+    //
+
+    // Per-seed variation: age a (AGE0..AGE1) -> size s = S0 + S1 a (height, limb length, pad size) and a stouter trunk when
+
+    // old; internode count and lengths, whorl phase, limb count / launch / length / every kink, side shoot and pad.
+
+    //
+
+    // Leaves are NOT placed here: V(r, e) = a pad of radius r across (m), elongation e along its twig; ShrubBuild runs volume
+
+    // twigs into it and fills it with needle cards. Bark plates, twist, gnarl, shari / lifelines, jins, broken limbs, the
+
+    // dead top and the trunk spline / wind bias are species knobs (gen_tree_assets.py), not grammar.
+
+    //
+
+    // Iteration arithmetic: X 1, A 1, trunk T <= TN1 + 1 = 21 (its last whorl W appears at pass 22), W 1, Q <= WMAX = 6
+
+    // limbs one per pass, limb B <= 9 segments + tip = 10, hook S 1, side shoot C <= 3 + tip = 4: 2 + 21 + 1 + 6 + 10 + 1
+
+    // + 4 = 45, + Y 1 + H 1 = 47. #iterations 52 (every rule is guarded; extra passes change nothing).
+
+    #iterations: 52
+
+
+    #axiom: X
+
+
+    #define R0 1
+
+    #define AGE0 0.4
+
+    #define AGE1 1
+
+    #define S0 0.75
+
+    #define S1 0.6
+
+    #define HT 14
+
+    #define TN0 16
+
+    #define TN1 19
+
+    #define TW 0.4
+
+    #define TT 0.94
+
+    #define TK 5
+
+    #define TUP 3
+
+    #define CB 0.8
+
+    #define WE 2
+
+    #define WMIN 2
+
+    #define WMAX 3
+
+    #define AZC 0
+
+    #define AZS 360
+
+    #define AZH 2
+
+    #define STUB 0.4
+
+    #define BW 0.5
+
+    #define BL 0.24
+
+    #define BLT 0.12
+
+    #define CONE 0.5
+
+    #define LA0 78
+
+    #define LA1 65
+
+    #define BK 18
+
+    #define BBD 40
+
+    #define SAG 3
+
+    #define UPT 10
+
+    #define LP 0.2
+
+    #define PR 1.4
+
+    #define APX 45
+
+    #define APD 0
+
+    #define BAL 0
+
+    #define AZB 180
+
+    #define LTP 0.9
+
+    #define LSEG 0.85
+
+    #define TR 0.4
+
+
+    X -> /(R0*rand(360)) A(rand(AGE0,AGE1))
+
+
+    // A(a): T(k, n, l, w, s, p) = internodes left, internodes in all, internode length, width (diameter, m), size, whorl phase.
+
+    A(a) -> T(floor(rand(TN0,TN1+0.99)), 0, HT*(S0+S1*a), TW*(S0+S1*a)*(0.8+0.4*a), S0+S1*a, rand(360))
+
+    T(k,n,l,w,s,p) : n == 0 -> T(k, k, l/k, w, s, p)
+
+
+    // The trunk. R0 1: kinks pulled upright ($ ^). R0 0: the start frame kept (small kinks only), so azimuths stay aimed.
+
+    // The last two internodes bend over by APX (old styles'' flat top). Each node then runs the whorl hook. The first (root)
+
+    // internode is TR x as long: the flare sits low and the first whorl / stub is not lifted a whole year up.
+
+    T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 > 0.5 -> !(w*rand(0.95,1.05)) F(l*rand(0.9,1.1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(rand(-30,30)) $ ^(TUP*rand(0,1)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
+
+    T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 < 0.5 -> !(w*rand(0.95,1.05)) F(l*rand(0.9,1.1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
+
+    // the leader''s top: a pointed pad (apical dominance), or with APX a broad flat one on the bent-over top
+
+    T(k,n,l,w,s,p) : n > 0 && k <= 0 -> !(w*0.9) F(l*0.6) $ ^(APX*0.2) V(PR*s*(0.75+0.004*APX)*rand(0.9,1.1), 1.6-0.008*APX)
+
+
+    // W(i, n, w, s, p, r): the hook at trunk node i (1..n); its no-op is /(0), never $ (a $ on the near-vertical trunk
+
+    // rolls it to a random azimuth and the aimed styles lose their frame). Below the crown base: a dead stub (chance STUB) or nothing.
+
+    // From it: a whorl every WE nodes (the top node too), Q(j, m, i, n, w, s, p): limb j of the m in this whorl. BAL: the
+
+    // crown base whorl''s first limb is the long balance limb at AZB.
+
+    W(i,n,w,s,p,r) : i < floor(CB*n) && r < STUB -> [ /(AZC+180+AZS*(rand(1)-0.5)) &(rand(65,100)) !(w*rand(0.14,0.2)) F(rand(0.4,1.0)*s) &(rand(-15,15)) !(w*0.08) F(rand(0.25,0.5)*s) ]
+
+    W(i,n,w,s,p,r) : i < floor(CB*n) && r >= STUB -> /(0)
+
+    W(i,n,w,s,p,r) : i >= floor(CB*n) && (i-floor(CB*n)) % WE >= 0.5 -> /(0)
+
+    W(i,n,w,s,p,r) : i >= floor(CB*n) && (i-floor(CB*n)) % WE < 0.5 && (BAL < 0.5 || i != floor(CB*n)) -> Q(floor(rand(WMIN,WMAX+0.99)), 0, i, n, w, s, p)
+
+    W(i,n,w,s,p,r) : i >= floor(CB*n) && (i-floor(CB*n)) % WE < 0.5 && BAL > 0.5 && i == floor(CB*n) -> /(AZB) [ /(rand(-15,15)) &(LA0+rand(-5,8)) B(8, 8, HT*s*BL*1.3/8, w*BW*1.15, 0, 1, s) ] /(-AZB) Q(floor(rand(WMIN,WMAX+0.99)) - 1, 0, i, n, w, s, p)
+
+    Q(j,m,i,n,w,s,p) : m == 0 -> Q(j, max(j, 1), i, n, w, s, p)
+
+    Q(j,m,i,n,w,s,p) : m > 0 && j > 0 -> Y(p+(m-j)*360/m+rand(-18,18), i, n, w, s) Q(j-1, m, i, n, w, s, p)
+
+    Q(j,m,i,n,w,s,p) : m > 0 && j <= 0 -> /(0)
+
+    // Y(b, i, n, w, s): one limb at phase b: rolled to its azimuth (b squeezed into AZS round AZC, turned 180 above AZH n),
+
+    // launched at the crown share c (0 base .. 1 top), the roll undone. Its length L, width, segment count draw K.
+
+    Y(b,i,n,w,s) -> /(AZC+180*(i>AZH*n)+AZS*((b/360-floor(b/360))-0.5)) [ &(LA0+(LA1-LA0)*((i-floor(CB*n))/max(1,n-floor(CB*n)))+rand(-8,8)) H(HT*s*(BLT+(BL-BLT)*pow(max(0,1-(i-floor(CB*n))/max(1,n-floor(CB*n))),CONE))*rand(0.8,1.2), w*BW*rand(0.85,1.1)*(1.1-0.3*((i-floor(CB*n))/max(1,n-floor(CB*n)))), s, rand(1)) ] /(-(AZC+180*(i>AZH*n)+AZS*((b/360-floor(b/360))-0.5)))
+
+    // H(L, w, s, u): k = 3..9 segments of ~LSEG m x s (formal: fewer, longer, smoother segments)
+
+    H(L,w,s,u) -> B(max(3,min(9,floor(L/(LSEG*s)+u))), max(3,min(9,floor(L/(LSEG*s)+u))), L/max(3,min(9,floor(L/(LSEG*s)+u))), w, 0, 1, s)
+
+
+    // B(k, kb, l, w, j, d, s): a limb. k segments left of kb, l segment length, w width, j segments grown, d the side of the
+
+    // next side shoot. Rise at segment j: -SAG at the base .. +UPT at the tip (quadratic), uneven. Width x LTP a segment.
+
+    B(k,kb,l,w,j,d,s) : k > 0 : 0.75 -> !(w*rand(0.85,1.2)) F(l*rand(0.7,1.3)) &(rand(-BK,BK)) +(rand(-BK,BK)) /(rand(-40,40)) $ ^((-SAG+(SAG+UPT)*pow((j+1)/kb,2))*rand(0.4,1.6)) S(j, kb, w, d, s, rand(1)) B(k-1, kb, l*0.97, w*LTP, j+1, -d, s)
+
+    B(k,kb,l,w,j,d,s) : k > 0 : 0.25 -> !(w*rand(0.9,1.25)) F(l*rand(0.5,0.9)) /(rand(360)) $ +(d*BBD*rand(0.6,1.2)) &(rand(-8,8)) ^((-SAG+(SAG+UPT)*pow((j+1)/kb,2))*rand(0.5,1.5)) S(j, kb, w, d, s, rand(1)) B(k-1, kb, l*0.97, w*LTP, j+1, -d, s)
+
+    B(k,kb,l,w,j,d,s) : k <= 0 -> !(w*0.8) F(l*0.5) $ ^(8) V(PR*s*rand(0.9,1.2), rand(1.1,1.4))
+
+
+    // S(j, kb, w, d, s, r): per limb segment from the second, a side shoot on side d (chance LP), kept near horizontal.
+
+    S(j,kb,w,d,s,r) : j >= 1 && r < LP -> [ +(d*rand(45,75)) $ ^(rand(-6,8)) C(floor(rand(2,3.99)), 0.7*s*rand(0.8,1.2), w*rand(0.45,0.6), s) ]
+
+    S(j,kb,w,d,s,r) : j < 1 || r >= LP -> $
+
+
+    // C(k, l, w, s): a side shoot: crooked flat segments, a side pad two segments from its end, then a pad.
+
+    C(k,l,w,s) : k > 0 && k != 2 -> !(w*rand(0.85,1.15)) F(l*rand(0.7,1.3)) &(rand(-10,10)) +(rand(-16,16)) /(rand(-40,40)) $ ^(rand(-4,10)) C(k-1, l*0.88, w*0.82, s)
+
+    C(k,l,w,s) : k == 2 -> !(w*rand(0.85,1.15)) F(l*rand(0.7,1.3)) [ +(rand(40,70)) $ ^(rand(0,15)) V(PR*s*rand(0.5,0.7), rand(1.0,1.3)) ] -(rand(8,16)) $ ^(rand(-4,10)) C(k-1, l*0.88, w*0.82, s)
+
+    C(k,l,w,s) : k <= 0 -> $ ^(6) V(PR*s*rand(0.65,0.85), rand(1.0,1.3))'
+  iterations: 20

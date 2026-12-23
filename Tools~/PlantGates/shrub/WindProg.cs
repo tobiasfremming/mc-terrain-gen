@@ -9,7 +9,7 @@ public static class WindProg {
     foreach (uint seed in seeds) {
       var rw = new LSystemRewriter(); var word = rw.Rewrite(g, Species.Iterations(g), seed, 0u);
       var skel = TurtleInterpreter.Build(word, ShrubBuild.Turtle);
-      var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false);
+      var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape);
       int t0 = d.BarkGeometry.Indices.Length/3, t1 = d.BarkLodGeometry[0].Indices.Length/3, t2 = d.BarkLodGeometry[1].Indices.Length/3;
       int v0 = d.BarkGeometry.Positions.Length, v1 = d.BarkLodGeometry[0].Positions.Length, v2 = d.BarkLodGeometry[1].Positions.Length;
       bool idsOk = d.BarkLodGeometry.All(G => G.Uv1.All(u => u.x >= 0 && u.x < d.Segments.Length && Math.Abs(u.x - Math.Round(u.x)) < 1e-4));
@@ -132,7 +132,7 @@ public static class WindProg {
     ShrubGround.FitPlane(world, cx, cz, 1.3f, 8, out float y0, out Vector3 nrm);
     var pos = new Vector3(cx, y0, cz); Quaternion rot = ShrubGround.TiltTo(nrm);
     var gObj = ShrubGround.ObjectGround(world, pos, rot, 1f);
-    var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, gObj);
+    var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, gObj, Species.LeafShape);
     ShrubGround.TipGaps(d, world, pos, rot, 1f, out float lo, out float hi);
     var grid = ShrubGround.InstanceGrid(d, world, pos, rot, 1f);
     ShrubGround.Footprint(d, 0.5f, out Vector2 fmin, out Vector2 fmax);
@@ -170,7 +170,7 @@ public static class WindProg {
       Console.WriteLine($"   LABGROUND stand-in (Perlin 45 m / 2.5 m + 0.35 x 2.7x), {spots} spots with slope <= 0.22, reach <= 1.5 m: plane-fit error {worstPlane * 100f:F2} cm, 4x4 grid error {worstGrid * 100f:F2} cm (lift {lift * 100f:F1} cm, clearance {c * 100f:F1} cm)");
       // the bramble built and clamped on the least planar of those spots
       ShrubGround.FitPlane(LabGround, worstX, worstZ, 1.3f, 8, out float wy0, out Vector3 wn); var wp = new Vector3(worstX, wy0, worstZ); var wq = ShrubGround.TiltTo(wn);
-      var wd = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, ShrubGround.ObjectGround(LabGround, wp, wq, 1f));
+      var wd = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, ShrubGround.ObjectGround(LabGround, wp, wq, 1f), Species.LeafShape);
       ShrubGround.TipGaps(wd, LabGround, wp, wq, 1f, out float wlo, out float whi); var wg = ShrubGround.InstanceGrid(wd, LabGround, wp, wq, 1f);
       var r30 = RunWind(wd, LabGround, wp, wq, wg, lift, 30f, 1f / 60f, 360); var r20 = RunWind(wd, LabGround, wp, wq, wg, lift, 20f, 1f / 60f, 360);
       var l240 = RunWind(wd, LabGround, wp, wq, wg, lift, 20f, 1f / 240f, 1440); var l960 = RunWind(wd, LabGround, wp, wq, wg, lift, 20f, 1f / 960f, 5760);

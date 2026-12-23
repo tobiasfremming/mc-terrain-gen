@@ -26,6 +26,15 @@ public static class GpuFloraLayout
         new[] { "plantain", "dandelion rosette", "fern", "sorrel", "white clover" },
     };
 
+    // The tree grove (GPU trees plan 2026-12-23, Tasks 9-11): species i = Config/Shrub/OakTree.asset, then
+    // Pine{FormalUpright,InformalUpright,Slanting,Windswept,Literati}.asset; TreeCounts[i] trees of it, tree k using the
+    // species' variantSeeds[k % n]. Windswept pines (windBias > 0) take instance yaw = world wind azimuth - windDirDeg (no
+    // random yaw), so a stand faces one real wind; the others random yaw.
+    public const int TreeSpeciesCount = 6;
+    public static readonly int[] TreeCounts = { 4, 2, 2, 1, 1, 2 };
+    public static readonly string[] TreeNames =
+        { "Oak", "Pine formal upright", "Pine informal upright", "Pine slanting", "Pine windswept", "Pine literati" };
+
     public struct Bed
     {
         public int index, group;

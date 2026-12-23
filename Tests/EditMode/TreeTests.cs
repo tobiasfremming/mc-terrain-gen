@@ -416,6 +416,254 @@ namespace TerrainGen.Tests
         [Test]
         public void Tubes_DeadWoodIsDry() { BreakCheck.Hazel = Build; Assert.That(BreakCheck.TubesDry(out _), Is.Null); }
 
+        // Task 6 review minor (fixed in Task 7): a damaged species WITHOUT dry wood must not shade its dead wood black. The
+        // shader multiplies every dry blend (mesh wDry / lip / crease, tube dry share) by _ShrubDryLook.w, which only
+        // SetTree writes (1) for a species with dry wood; unset it reads 0.
+        [Test]
+        public void DryLook_EnableOnlyWithDryWood()
+        {
+            var sp = ScriptableObject.CreateInstance<ShrubSpecies>();
+            try
+            {
+                Assert.That(ShrubLook.DryLookVector(sp).w, Is.EqualTo(0f), "no dry wood: the dry blends are off");
+                var m = new MaterialPropertyBlock();
+                ShrubLook.SetTree(m, sp);
+                Assert.That(m.GetVector("_ShrubDryLook").w, Is.EqualTo(0f), "SetTree leaves the block alone without dry wood");
+                sp.dryAlbedo = Texture2D.grayTexture;
+                Assert.That(ShrubLook.DryLookVector(sp).w, Is.EqualTo(1f), "dry wood: enabled");
+                ShrubLook.SetTree(m, sp);
+                Assert.That(m.GetVector("_ShrubDryLook").w, Is.EqualTo(1f));
+            }
+            finally { Object.DestroyImmediate(sp); }
+        }
+
+        // Task 7: a needle card (aspect a = width / length, blade L, no petiole) reaches its farthest corner at
+        // sqrt(1 + a^2 / 4) L from the twig; the leaf cull sphere (CSLeafCull) is petiole + blade + 0.02 m.
+        [Test]
+        public void NeedleCard_FitsCullSphere()
+        {
+            Assert.That(ShrubLeafShapes.CardReach(0.22f, 0.45f), Is.LessThanOrEqualTo(0.22f + 0.02f), "a 0.45 card fits");
+            Assert.That(ShrubLeafShapes.CardReach(0.22f, 0.45f), Is.EqualTo(Mathf.Sqrt(1f + 0.45f * 0.45f / 4f) * 0.22f).Within(1e-6f));
+            Assert.That(ShrubLeafShapes.CardReach(0.3f, 1.2f), Is.GreaterThan(0.3f + 0.02f), "a 1.2 card pokes out of the sphere");
+            Assert.That(ShrubLeafShapes.CardFitsCull(0.22f, 0.45f), Is.True);
+            Assert.That(ShrubLeafShapes.CardFitsCull(0.3f, 1.2f), Is.False);
+        }
+
+        // Task 7: a NeedleCard build starts every card on its twig (no petiole) on the same twig points as the blade build
+        // (same count; leafSpread is the card angle off the twig; the keep-inside-the-volume fit may turn / shrink less).
+        [Test]
+        public void NeedleCard_BuildHasNoPetiole()
+        {
+            var s = new ShrubBuildSettings();
+            ShrubData blade = ShrubBuild.BuildFromSkeleton(HazelSkeleton(), s, Seed, false);
+            ShrubData card = ShrubBuild.BuildFromSkeleton(HazelSkeleton(), s, Seed, false, null, ShrubLeafShape.NeedleCard);
+            Assert.That(card.Leaves.Length, Is.EqualTo(blade.Leaves.Length));
+            for (int i = 0; i < card.Leaves.Length; i++)
+            {
+                Assert.That(card.Leaves[i].sizePetiole >> 16, Is.EqualTo(0u), "card " + i + " has no petiole");
+                Assert.That(card.Leaves[i].segmentT, Is.EqualTo(blade.Leaves[i].segmentT), "card " + i + " on the same twig point");
+            }
+        }
+
+        // ---- Task 8: the oak species (Config/Shrub/OakTree.asset, grammar OakTreeGrammar.asset from
+        // Tools~/TreeAssets/oak.lsys). Seed = the oak's first variant seed. The check bodies are OakCheck (plain C#, mirrored
+        // offline against the grammar text and the asset's build settings).
+        const string OakPath = "Assets/TerrainGen/Config/Shrub/OakTree.asset";
+
+        static ShrubSpecies Oak()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(OakPath);
+            Assert.That(sp, Is.Not.Null, OakPath);
+            Assert.That(sp.grammar != null && sp.grammar.IsValid, Is.True, "oak grammar parses");
+            Assert.That(sp.variantSeeds != null && sp.variantSeeds.Length > 0, Is.True, "oak variant seeds");
+            Assert.That(sp.variantSeeds[0], Is.EqualTo(OakCheck.Seed), "OakCheck.Seed is the oak's first variant seed");
+            return sp;
+        }
+
+        static void ReleaseMeshes(ShrubData d)
+        {
+            if (d == null) return;
+            if (d.Bark != null) Object.DestroyImmediate(d.Bark);
+            if (d.BarkLods != null) foreach (var m in d.BarkLods) if (m != null) Object.DestroyImmediate(m);
+        }
+
+        [Test]
+        public void Oak_IsATree()
+        {
+            ShrubSpecies sp = Oak();
+            ShrubData d = ShrubBuild.Build(sp, OakCheck.Seed);
+            try { Assert.That(OakCheck.IsATree(d, sp.build, out string stats), Is.Null, stats); }
+            finally { ReleaseMeshes(d); }
+        }
+
+        [Test]
+        public void Oak_TrunkStifferThanLimbs()
+        {
+            ShrubData d = ShrubBuild.Build(Oak(), OakCheck.Seed);
+            try { Assert.That(OakCheck.TrunkStifferThanLimbs(d, out string stats), Is.Null, stats); }
+            finally { ReleaseMeshes(d); }
+        }
+
+        [Test]
+        public void Oak_InstanceBoundsHoldWindPose()
+        {
+            ShrubData d = ShrubBuild.Build(Oak(), OakCheck.Seed);
+            try { Assert.That(OakCheck.InstanceBoundsHoldWindPose(d), Is.Null); }
+            finally { ReleaseMeshes(d); }
+        }
+
+        // ---- Task 9: the pine styles (Config/Shrub/Pine<Style>.asset, grammars Pine<Style>Grammar.asset, all from the
+        // template Tools~/TreeAssets/pine.lsys + the style table in gen_tree_assets.py). One seed per test: the style's
+        // first variant seed. Bodies in PineCheck (plain C#, mirrored offline).
+        // Grove order = GpuFloraLayout.TreeNames: the oak, then the five pine styles.
+        static readonly string[] GrovePaths =
+        {
+            OakPath,
+            "Assets/TerrainGen/Config/Shrub/PineFormalUpright.asset",
+            "Assets/TerrainGen/Config/Shrub/PineInformalUpright.asset",
+            "Assets/TerrainGen/Config/Shrub/PineSlanting.asset",
+            "Assets/TerrainGen/Config/Shrub/PineWindswept.asset",
+            "Assets/TerrainGen/Config/Shrub/PineLiterati.asset",
+        };
+
+        static ShrubSpecies Species(int i)
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(GrovePaths[i]);
+            Assert.That(sp, Is.Not.Null, GrovePaths[i]);
+            Assert.That(sp.grammar != null && sp.grammar.IsValid, Is.True, GrovePaths[i] + " grammar parses");
+            Assert.That(sp.variantSeeds != null && sp.variantSeeds.Length > 0, Is.True, GrovePaths[i] + " variant seeds");
+            return sp;
+        }
+
+        static string OnPine(int i, System.Func<ShrubData, ShrubSpecies, string> check)
+        {
+            ShrubSpecies sp = Species(i);
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+            try { return check(d, sp); }
+            finally { ReleaseMeshes(d); }
+        }
+
+        [Test]
+        public void Pine_FormalUprightIsStraight() => Assert.That(OnPine(1, (d, sp) => PineCheck.FormalStraight(d)), Is.Null);
+
+        [Test]
+        public void Pine_SlantingAndWindsweptLean()
+        {
+            Assert.That(OnPine(3, (d, sp) => PineCheck.Leans(d, 12f)), Is.Null, "slanting");
+            Assert.That(OnPine(4, (d, sp) => PineCheck.Leans(d, 20f)), Is.Null, "windswept");
+        }
+
+        [Test]
+        public void Pine_WindsweptBranchesOneSide() => Assert.That(OnPine(4, (d, sp) => PineCheck.BranchesOneSide(d)), Is.Null);
+
+        [Test]
+        public void Pine_LiteratiBareBelow() => Assert.That(OnPine(5, (d, sp) => PineCheck.LiteratiBareBelow(d)), Is.Null);
+
+        [Test]
+        public void Pine_InformalUprightApexOverBase() => Assert.That(OnPine(2, (d, sp) => PineCheck.ApexOverBase(d)), Is.Null);
+
+        // every pine style's first variant seed: segments and leaves inside ShrubSystemCpu.InstanceBounds at rest and at 30 m/s
+        [Test]
+        public void Pine_InstanceBoundsHoldWindPose()
+        {
+            for (int i = 1; i < GrovePaths.Length; i++)
+                Assert.That(OnPine(i, (d, sp) => OakCheck.InstanceBoundsHoldWindPose(d)), Is.Null, GrovePaths[i]);
+        }
+
+        // every tree the grove places: species i, tree k of TreeCounts[i], seed variantSeeds[k % n]
+        [Test]
+        public void Grove_ShowsEveryDamageKind()
+        {
+            Assert.That(GpuFloraLayout.TreeSpeciesCount, Is.EqualTo(GrovePaths.Length));
+            Assert.That(GpuFloraLayout.TreeCounts.Length, Is.EqualTo(GpuFloraLayout.TreeSpeciesCount));
+            Assert.That(GpuFloraLayout.TreeNames.Length, Is.EqualTo(GpuFloraLayout.TreeSpeciesCount));
+            var trees = new List<PineCheck.Damage>();
+            for (int i = 0; i < GpuFloraLayout.TreeSpeciesCount; i++)
+            {
+                ShrubSpecies sp = Species(i);
+                for (int k = 0; k < GpuFloraLayout.TreeCounts[i]; k++)
+                {
+                    uint seed = sp.variantSeeds[k % sp.variantSeeds.Length];
+                    ShrubData d = ShrubBuild.Build(sp, seed);
+                    try { trees.Add(PineCheck.DamageOf(d, GpuFloraLayout.TreeNames[i] + " seed " + seed)); }
+                    finally { ReleaseMeshes(d); }
+                }
+            }
+            Assert.That(PineCheck.EveryDamageKind(trees), Is.Null);
+        }
+
+        // ---- Task 10: tree-scale system settings + ShrubRenderer.ApplySettings ----
+        // each species has its own system, so one leaf list must hold every leaf of that species' grove trees (first seed's
+        // leaf count x its TreeCounts entry, the worst species)
+        [Test]
+        public void TreeScale_ListsHoldTheGrove()
+        {
+            ShrubSystemSettings s = ShrubSystemSettings.TreeScale();
+            int worst = 0; string at = "";
+            for (int i = 0; i < GpuFloraLayout.TreeSpeciesCount; i++)
+            {
+                ShrubSpecies sp = Species(i);
+                ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                try
+                {
+                    int need = d.Leaves.Length * GpuFloraLayout.TreeCounts[i];
+                    if (need > worst) { worst = need; at = $"{GpuFloraLayout.TreeNames[i]}: {d.Leaves.Length} x {GpuFloraLayout.TreeCounts[i]}"; }
+                }
+                finally { ReleaseMeshes(d); }
+            }
+            Assert.That(s.leafListCapacity, Is.GreaterThanOrEqualTo(worst), at);
+            int maxTrees = 0;
+            foreach (int n in GpuFloraLayout.TreeCounts) maxTrees = Mathf.Max(maxTrees, n);
+            Assert.That(s.barkListCapacity, Is.GreaterThanOrEqualTo(maxTrees), "bark list holds a species' grove trees");
+        }
+
+        // kept leaves grow by min(rsqrt(keep), GrowCap) (CSLeafCull), so the far crown's cover keep x grow^2 stays whole
+        // only while keepFar >= 1 / GrowCap^2 (~0.346)
+        [Test]
+        public void TreeScale_KeepFarHoldsCover()
+        {
+            ShrubSystemSettings s = ShrubSystemSettings.TreeScale();
+            float grow = Mathf.Min(1f / Mathf.Sqrt(Mathf.Max(s.keepFar, 0.05f)), ShrubTreeScale.GrowCap);
+            Assert.That(s.keepFar, Is.GreaterThanOrEqualTo(ShrubTreeScale.MinCoverKeep - 1e-4f), $"cover {s.keepFar * grow * grow:F3}");
+        }
+
+        [Test]
+        public void TreeScale_DistancesOrdered()
+        {
+            ShrubSystemSettings s = ShrubSystemSettings.TreeScale();
+            Assert.That(s.thinStart, Is.LessThan(s.thinEnd), "thinStart < thinEnd");
+            Assert.That(s.barkLodDistances.x, Is.LessThan(s.barkLodDistances.y), "bark LOD distances ordered");
+            Assert.That(s.lodDistance, Is.LessThanOrEqualTo(s.thinEnd), "leaf LOD inside the thinning range");
+            Assert.That(s.windDistance, Is.GreaterThanOrEqualTo(s.barkLodDistances.y), "wind reaches past bark LOD 2");
+        }
+
+        [Test]
+        public void ApplySettings_CopiesDistances()
+        {
+            var go = new GameObject("ApplySettings test");
+            go.SetActive(false);   // no OnEnable: nothing is built
+            try
+            {
+                ShrubRenderer r = go.AddComponent<ShrubRenderer>();
+                ShrubSystemSettings s = ShrubSystemSettings.TreeScale();
+                s.windScale = 1.7f; s.trampleScale = 0.4f; s.trampleHeight = 3.2f;   // off the renderer's defaults
+                r.ApplySettings(s);
+                Assert.That(r.windScale, Is.EqualTo(s.windScale), "windScale");
+                Assert.That(r.trampleScale, Is.EqualTo(s.trampleScale), "trampleScale");
+                Assert.That(r.trampleHeight, Is.EqualTo(s.trampleHeight), "trampleHeight");
+                Assert.That(r.thinStart, Is.EqualTo(s.thinStart), "thinStart");
+                Assert.That(r.thinEnd, Is.EqualTo(s.thinEnd), "thinEnd");
+                Assert.That(r.keepFar, Is.EqualTo(s.keepFar), "keepFar");
+                Assert.That(r.lodDistance, Is.EqualTo(s.lodDistance), "lodDistance");
+                Assert.That(r.farShading, Is.EqualTo(s.farShading), "farShading");
+                Assert.That(r.billboard, Is.EqualTo(s.billboard), "billboard");
+                Assert.That(r.barkLodDistances, Is.EqualTo(s.barkLodDistances), "barkLodDistances");
+                Assert.That(r.barkLodFade, Is.EqualTo(s.barkLodFade), "barkLodFade");
+                Assert.That(r.occlusionDepthMargin, Is.EqualTo(s.occlusionDepthMargin), "occlusionDepthMargin");
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
         static ShrubData BuildGnarlOff(ShrubBuildSettings s)
         {
             bool was = ShrubBuild.GnarlEnabled;
@@ -2423,4 +2671,258 @@ namespace TerrainGen.Tests
         }
     }
     // ---- end break checks ----
+
+    // ---- oak checks (Task 8; mirrored offline) ----
+    // The Oak_* test bodies: plain C# over ShrubData (no NUnit, no Editor, no Unity natives: Bounds.Contains is done by
+    // hand), so the same text runs offline on the oak grammar + build settings. Each returns null or the failure.
+    static class OakCheck
+    {
+        public const uint Seed = 13u;   // OakTree.asset variantSeeds[0]
+
+        // Height within heightRange; grammar segments at levels 0-2 only (volume twigs 3-4); MaxLevel <= 4; not truncated;
+        // the trunk's LOD0 ring nearest 1.3 m up (first stem, as the harness "trunk:" line) is not round (max/min > 1.15).
+        public static string IsATree(ShrubData d, ShrubBuildSettings s, out string stats)
+        {
+            stats = $"H {d.Height:F2} m (range {s.heightRange.x}-{s.heightRange.y}), MaxLevel {d.MaxLevel}, grammar segments {d.GrammarSegmentCount} of {d.Segments.Length}";
+            if (d.Truncated) return "rewriter truncated";
+            if (!(d.Height >= s.heightRange.x - 1e-3f && d.Height <= s.heightRange.y + 1e-3f)) return "height out of range: " + stats;
+            if (d.MaxLevel > 4) return "MaxLevel above 4: " + stats;
+            // segments are ordered parents first, grammar and volume twigs interleaved; volume twigs are level >= 3 by
+            // construction, so "every grammar segment at level <= 2" = exactly GrammarSegmentCount segments at level <= 2
+            int low = 0;
+            foreach (var x in d.Segments) if (x.level <= 2) low++;
+            if (low != d.GrammarSegmentCount) return $"{d.GrammarSegmentCount - low} grammar segment(s) above level 2: " + stats;
+            ShrubBarkGeometry g = d.BarkGeometry;
+            float y0 = d.Segments[0].Pivot.y, best = float.MaxValue, ratio = 0f;
+            int n = g.Positions.Length;
+            for (int i = 0; i < n;)
+            {
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }
+                int j = i + 1;
+                while (j < n && (Vector3)g.Uv1[j] == (Vector3)g.Uv1[i] && g.Uv0[j].y == g.Uv0[i].y && ShrubBarkGeometry.IsRingVertex(g.Uv0[j])) j++;
+                int sides = j - i - 1, sg = (int)(g.Uv1[i].x + 0.5f);
+                if (sides >= 3 && g.Uv1[i].z == 0f && d.Segments[sg].axisStart == 0)
+                {
+                    Vector3 c = Vector3.zero;
+                    for (int k = 0; k < sides; k++) c += g.Positions[i + k];
+                    c /= sides;
+                    float mx = 0f, mn = float.MaxValue;
+                    for (int k = 0; k < sides; k++) { float r = (g.Positions[i + k] - c).magnitude; mx = Mathf.Max(mx, r); mn = Mathf.Min(mn, r); }
+                    float e = Mathf.Abs(c.y - (y0 + 1.3f));
+                    if (e < best) { best = e; ratio = mx / Mathf.Max(1e-9f, mn); }
+                }
+                i = j;
+            }
+            stats += $", trunk ring max/min at 1.3 m {ratio:F2}";
+            if (best == float.MaxValue) return "no trunk rings: " + stats;
+            if (!(ratio > 1.15f)) return "trunk round at 1.3 m: " + stats;
+            return null;
+        }
+
+        // ShrubWindModel at 4-9 m/s gusts (as ShrubWindTests.Wind_HierarchyAmplitudeRises): rms tip angle of the axis tips
+        // (segments with no same-level continuation), level 0 < level 1 < level 3+ (volume twigs).
+        public static string TrunkStifferThanLimbs(ShrubData d, out string stats)
+        {
+            var st = ShrubWindModel.CreateState(d);
+            const float dt = 1f / 60f;
+            ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true);
+            int n = d.Segments.Length;
+            var tip = new bool[n];
+            for (int i = 0; i < n; i++) tip[i] = true;
+            foreach (var x in d.Segments)
+                if (x.parent >= 0 && x.wind.w >= 1f && d.Segments[x.parent].level == x.level) tip[x.parent] = false;
+            var sum = new double[3];
+            var cnt = new int[3];
+            for (int k = 0; k < 720; k++)
+            {
+                float t = k * dt, gust = 0.5f + 0.5f * Mathf.Sin(1.7f * t);
+                ShrubWindModel.Step(d, st, p => new Vector4(4f + 5f * gust, 0f, 1.5f * Mathf.Sin(0.9f * t), gust), dt, t, false);
+                if (k < 120) continue;
+                for (int i = 0; i < n; i++)
+                {
+                    if (!tip[i]) continue;
+                    int lv = d.Segments[i].level;
+                    int c = lv == 0 ? 0 : lv == 1 ? 1 : lv >= 3 ? 2 : -1;
+                    if (c < 0) continue;
+                    float a = ShrubWindModel.QAngle(st.frames[i].q1);
+                    sum[c] += a * a;
+                    cnt[c]++;
+                }
+            }
+            stats = "no tips";
+            if (!(cnt[0] > 0 && cnt[1] > 0 && cnt[2] > 0)) return "level 0, 1 and 3+ tips present: " + string.Join("/", cnt);
+            double l0 = System.Math.Sqrt(sum[0] / cnt[0]), l1 = System.Math.Sqrt(sum[1] / cnt[1]), l3 = System.Math.Sqrt(sum[2] / cnt[2]);
+            stats = $"rms tip angle level 0 {l0:F3} rad, level 1 {l1:F3}, level 3+ {l3:F3}";
+            if (!(l0 < l1)) return "trunk tips move as much as limb tips: " + stats;
+            if (!(l1 < l3)) return "limb tips move as much as the volume twigs: " + stats;
+            return null;
+        }
+
+        // As ShrubBuildTests.Bramble_InstanceBoundsHoldWindPose on the oak (no ground clamp: trees have no tipClearance):
+        // every segment's start, middle and end, and every leaf (moved petiole base + petiole + blade), stays inside
+        // ShrubSystemCpu.InstanceBounds at rest and after 3 s of 30 m/s.
+        public static string InstanceBoundsHoldWindPose(ShrubData d)
+        {
+            var p = ShrubSystemCpu.Pack(new[] { d });
+            var pos = new Vector3(2f, 0.5f, 1f);
+            Quaternion rot = ShrubGround.TiltTo(new Vector3(-0.2f, 1f, 0.1f).normalized);
+            Bounds b = ShrubSystemCpu.InstanceBounds(p.variants[0], pos, rot, 1f);
+            Vector3 lo = b.center - b.extents, hi = b.center + b.extents;
+            var st = ShrubWindModel.CreateState(d);
+            const float dt = 1f / 60f;
+            ShrubWindModel.Step(d, st, x => Vector4.zero, dt, 0f, true);
+            for (int pass = 0; pass < 2; pass++)
+            {
+                if (pass == 1)
+                    for (int k = 0; k < 180; k++)
+                        ShrubWindModel.Step(d, st, x => new Vector4(30f, 0f, 0f, 1f), dt, k * dt, false);
+                for (int i = 0; i < d.Segments.Length; i++)
+                    foreach (float t in new[] { 0f, 0.5f, 1f })
+                    {
+                        Vector3 w = pos + ShrubGround.Rotate(rot, ShrubWindModel.LinePoint(d, st, i, t));
+                        if (w.x < lo.x - 1e-4f || w.y < lo.y - 1e-4f || w.z < lo.z - 1e-4f || w.x > hi.x + 1e-4f || w.y > hi.y + 1e-4f || w.z > hi.z + 1e-4f)
+                            return (pass == 1 ? "30 m/s: " : "rest: ") + "segment " + i + " t " + t + " at " + w + " outside " + lo + " .. " + hi;
+                    }
+                // every leaf: its moved petiole base + its reach (petiole + blade) on every axis
+                for (int li = 0; li < d.Leaves.Length; li++)
+                {
+                    ShrubLeaf l = d.Leaves[li];
+                    Vector3 w = pos + ShrubGround.Rotate(rot, ShrubWindModel.LeafBase(d, st, l));
+                    float r = l.PetioleLength + l.BladeLength;
+                    if (w.x - r < lo.x - 1e-4f || w.y - r < lo.y - 1e-4f || w.z - r < lo.z - 1e-4f || w.x + r > hi.x + 1e-4f || w.y + r > hi.y + 1e-4f || w.z + r > hi.z + 1e-4f)
+                        return (pass == 1 ? "30 m/s: " : "rest: ") + "leaf " + li + " at " + w + " (reach " + r + ") outside " + lo + " .. " + hi;
+                }
+            }
+            return null;
+        }
+    }
+    // ---- end oak checks ----
+
+    // ---- pine checks (Task 9; mirrored offline) ----
+    // The Pine_* / Grove_* test bodies: plain C# over ShrubData (no NUnit, no Editor, no Unity natives). Each returns null
+    // or the failure. H = d.Height (top of the bark or of a volume); the trunk = the root segment, then at every node the
+    // level-0 child with the deepest level-0 descendant chain (so split strands or a level-0 fork never make the "top" a
+    // side strand's end); its base the root segment's pivot, its top the end of the chain's last segment.
+    static class PineCheck
+    {
+        static List<int> Trunk(ShrubData d)
+        {
+            var t = new List<int>();
+            int n = d.Segments.Length, root = -1;
+            for (int i = 0; i < n && root < 0; i++) if (d.Segments[i].level == 0 && d.Segments[i].parent < 0) root = i;
+            if (root < 0) return t;
+            var depth = new int[n];       // longest level-0 chain below and including i (segments are parents first)
+            var best = new int[n];        // its next segment, -1 at a tip
+            for (int i = 0; i < n; i++) best[i] = -1;
+            for (int i = n - 1; i >= 0; i--)
+            {
+                if (d.Segments[i].level != 0) continue;
+                depth[i] += 1;
+                int q = d.Segments[i].parent;
+                if (q >= 0 && d.Segments[q].level == 0 && depth[i] > depth[q]) { depth[q] = depth[i]; best[q] = i; }
+            }
+            for (int i = root; i >= 0; i = best[i]) t.Add(i);
+            return t;
+        }
+
+        static float Horiz(Vector3 a, Vector3 b) => new Vector2(a.x - b.x, a.z - b.z).magnitude;
+
+        // every level-0 segment axis within 4 deg of +Y; the trunk top within 0.03 H of the base x/z
+        public static string FormalStraight(ShrubData d)
+        {
+            List<int> t = Trunk(d);
+            if (t.Count == 0) return "no trunk";
+            float worst = 0f;
+            foreach (int i in t) worst = Mathf.Max(worst, Mathf.Acos(Mathf.Clamp(d.Segments[i].Axis.normalized.y, -1f, 1f)) * Mathf.Rad2Deg);
+            Vector3 b = d.Segments[t[0]].Pivot, top = d.Segments[t[t.Count - 1]].End;
+            float off = Horiz(top, b), H = d.Height;
+            string st = $"worst level-0 axis {worst:F2} deg off +Y, top offset {off:F3} m = {off / H:F3} H (H {H:F2})";
+            if (!(worst <= 4f)) return "trunk not straight: " + st;
+            if (!(off <= 0.03f * H)) return "trunk top off the base: " + st;
+            return null;
+        }
+
+        // the trunk top offset from the base >= tan(minDeg) x H
+        public static string Leans(ShrubData d, float minDeg)
+        {
+            List<int> t = Trunk(d);
+            if (t.Count == 0) return "no trunk";
+            float off = Horiz(d.Segments[t[t.Count - 1]].End, d.Segments[t[0]].Pivot), H = d.Height;
+            float need = Mathf.Tan(minDeg * Mathf.Deg2Rad) * H;
+            return off >= need ? null : $"top offset {off:F2} m < tan({minDeg}) H = {need:F2} m (H {H:F2})";
+        }
+
+        // >= 75 % of the level-1 axis directions (axis start -> axis end, x z) within 70 deg of their mean
+        public static string BranchesOneSide(ShrubData d)
+        {
+            var dirs = new List<Vector2>();
+            for (int s = 0; s < d.Segments.Length; s++)
+            {
+                if (d.Segments[s].level != 1 || d.Segments[s].axisStart != s) continue;
+                int last = s;
+                for (int j = s + 1; j < d.Segments.Length; j++) if (d.Segments[j].axisStart == s) last = j;
+                Vector3 c = d.Segments[last].End - d.Segments[s].Pivot;
+                var h = new Vector2(c.x, c.z);
+                if (h.magnitude > 1e-4f) dirs.Add(h.normalized);
+            }
+            if (dirs.Count < 4) return "fewer than 4 level-1 axes: " + dirs.Count;
+            Vector2 mean = Vector2.zero;
+            foreach (Vector2 v in dirs) mean += v;
+            if (mean.magnitude < 1e-4f) return "level-1 directions cancel out";
+            mean.Normalize();
+            int within = 0;
+            float cos70 = Mathf.Cos(70f * Mathf.Deg2Rad);
+            foreach (Vector2 v in dirs) if (Vector2.Dot(v, mean) >= cos70) within++;
+            float share = within / (float)dirs.Count;
+            return share >= 0.75f ? null : $"only {within} of {dirs.Count} level-1 axes ({share:P0}) within 70 deg of their mean";
+        }
+
+        // no volume centre below 0.6 H; 2..20 volumes (fix round 1: a real living crown of pads, deliberately up from 12)
+        public static string LiteratiBareBelow(ShrubData d)
+        {
+            float H = d.Height, low = float.MaxValue;
+            foreach (ShrubLeafVolume v in d.Volumes) low = Mathf.Min(low, v.Centre.y);
+            string st = $"volumes {d.Volumes.Length}, lowest centre {low:F2} m = {low / H:F2} H (H {H:F2})";
+            if (d.Volumes.Length < 2 || d.Volumes.Length > 20) return "volume count out of 2..20: " + st;
+            if (!(low >= 0.6f * H)) return "foliage below 0.6 H: " + st;
+            return null;
+        }
+
+        // the trunk top within 0.15 H of the base x/z, some trunk node >= 0.08 H off it
+        public static string ApexOverBase(ShrubData d)
+        {
+            List<int> t = Trunk(d);
+            if (t.Count == 0) return "no trunk";
+            Vector3 b = d.Segments[t[0]].Pivot;
+            float H = d.Height, top = Horiz(d.Segments[t[t.Count - 1]].End, b), far = 0f;
+            foreach (int i in t) far = Mathf.Max(far, Horiz(d.Segments[i].End, b));
+            string st = $"top offset {top / H:F3} H, farthest trunk node {far / H:F3} H (H {H:F2})";
+            if (!(top <= 0.15f * H)) return "apex not over the base: " + st;
+            if (!(far >= 0.08f * H)) return "trunk not curved: " + st;
+            return null;
+        }
+
+        public struct Damage { public string name; public int shari, broken, jin; public bool deadApex; }
+
+        public static Damage DamageOf(ShrubData d, string name) => new Damage
+        {
+            name = name, shari = d.ShariStrips, broken = d.BrokenBranches, jin = d.JinBranches, deadApex = d.DeadApex >= 0,
+        };
+
+        // at least one tree with shari, one broken, one jin and one with none (no dead apex either)
+        public static string EveryDamageKind(List<Damage> trees)
+        {
+            bool shari = false, broken = false, jin = false, none = false;
+            var sb = new System.Text.StringBuilder();
+            foreach (Damage t in trees)
+            {
+                shari |= t.shari > 0; broken |= t.broken > 0; jin |= t.jin > 0;
+                none |= t.shari == 0 && t.broken == 0 && t.jin == 0 && !t.deadApex;
+                sb.Append($"{t.name}: shari {t.shari} broken {t.broken} jin {t.jin} apex {(t.deadApex ? 1 : 0)}; ");
+            }
+            if (shari && broken && jin && none) return null;
+            return $"missing{(shari ? "" : " shari")}{(broken ? "" : " broken")}{(jin ? "" : " jin")}{(none ? "" : " undamaged")}: {sb}";
+        }
+    }
+    // ---- end pine checks ----
 }

@@ -61,6 +61,22 @@ public class ShrubSystemSettings
     public float tubeDropPixels = ShrubTubeCpu.DropPixels;
     [Tooltip("Radius in pixels from which a strand takes bin 0 (8 sides, 4 rings a segment; x) and bin 1 (5 sides, 2 rings; y); below: bin 3 sides, 1 ring. Never more sides than the level allows (ShrubTubeCpu.MinBin). Defaults = ShrubTubeCpu.Bin0Pixels / Bin1Pixels.")]
     public Vector2 tubeBinPixels = new Vector2(ShrubTubeCpu.Bin0Pixels, ShrubTubeCpu.Bin1Pixels);
+
+    // Tree-scale starting values (GPU trees plan 2026-12-23, Task 10; the user tunes): trees are 10-25 m, so the
+    // distances stretch past the shrub's, and one species' grove (oak 4 x ~13000 leaves) fits one leaf list. Everything
+    // not set here keeps the shrub default. Values live in ShrubTreeScale (ShrubTubeCpu.cs), shared with the harness's
+    // TREECOST row. For tree renderers only (never the hazel / bramble).
+    public static ShrubSystemSettings TreeScale() => new ShrubSystemSettings
+    {
+        windDistance = ShrubTreeScale.WindDistance, windPool = ShrubTreeScale.WindPool,
+        thinStart = ShrubTreeScale.ThinStart, thinEnd = ShrubTreeScale.ThinEnd, keepFar = ShrubTreeScale.KeepFar,
+        lodDistance = ShrubTreeScale.LodDistance,
+        farShading = new Vector2(ShrubTreeScale.FarShadingStart, ShrubTreeScale.FarShadingEnd),
+        billboard = new Vector2(ShrubTreeScale.BillboardStart, ShrubTreeScale.BillboardEnd),
+        barkLodDistances = new Vector2(ShrubTreeScale.BarkLod1, ShrubTreeScale.BarkLod2), barkLodFade = ShrubTreeScale.BarkLodFade,
+        occlusionDepthMargin = ShrubTreeScale.OcclusionDepthMargin,
+        leafListCapacity = ShrubTreeScale.LeafListCapacity, barkListCapacity = ShrubTreeScale.BarkListCapacity,
+    };
 }
 
 // Last stats read back (twice a second) from the stats camera's cull.
@@ -285,8 +301,10 @@ public sealed class ShrubSystem : IDisposable
         if (_cs == null || _barkMat == null || _leafMat == null) Debug.LogWarning("ShrubSystem: assign the compute and both instanced materials");
         if (_barkMat != null && !_barkMat.IsKeywordEnabled("_SHRUB_INSTANCED"))
             Debug.LogWarning("ShrubSystem: the bark material has no _SHRUB_INSTANCED (Materials/ShrubBarkInstanced.mat)");
-        if (_leafMat != null && !(_leafMat.IsKeywordEnabled("_SHRUB_INSTANCED") && _leafMat.IsKeywordEnabled("_SHRUB_LEAF")))
+        if (_leafMat != null && !(_leafMat.IsKeywordEnabled("_SHRUB_INSTANCED") && (_leafMat.IsKeywordEnabled("_SHRUB_LEAF") || _leafMat.IsKeywordEnabled("_SHRUB_TREELEAF"))))
             Debug.LogWarning("ShrubSystem: the leaf material needs _SHRUB_LEAF and _SHRUB_INSTANCED (Materials/ShrubLeafInstanced.mat)");
+        if (_leafMat != null && _species != null && _species.UsesTreeLeaf != _leafMat.IsKeywordEnabled("_SHRUB_TREELEAF"))
+            Debug.LogWarning($"ShrubSystem: species leafShape {_species.leafShape} wants " + (_species.UsesTreeLeaf ? "Materials/TreeLeafInstanced.mat (_SHRUB_TREELEAF)" : "Materials/ShrubLeafInstanced.mat (_SHRUB_LEAF)"));
         if (_tubeMat != null && !_tubeMat.IsKeywordEnabled("_SHRUB_TUBE"))
             Debug.LogWarning("ShrubSystem: the tube material has no _SHRUB_TUBE (Materials/ShrubTube.mat)");
         if (_cs != null)
@@ -1143,6 +1161,8 @@ public sealed class ShrubSystem : IDisposable
         if (!drawLeaves || _packed.maxLeaves == 0) return;
         SetCommon(_mpbNear, eye); _mpbNear.SetInteger(kShListOffset, _offNear);
         SetCommon(_mpbFar, eye); _mpbFar.SetInteger(kShListOffset, _offFar);
+        ShrubLook.SetTree(_mpbNear, _species);   // tree leaves (lobed / needle card; nothing for a Blade species)
+        ShrubLook.SetTree(_mpbFar, _species);
         var lp = rp;
         lp.material = _leafMat;
         lp.shadowCastingMode = ShadowCastingMode.Off;
@@ -1153,6 +1173,7 @@ public sealed class ShrubSystem : IDisposable
         if (casts && leafShadows)
         {
             SetCommon(_mpbShadow, eye); _mpbShadow.SetInteger(kShListOffset, _offShadow);
+            ShrubLook.SetTree(_mpbShadow, _species);
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbShadow;
             Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafShadow);

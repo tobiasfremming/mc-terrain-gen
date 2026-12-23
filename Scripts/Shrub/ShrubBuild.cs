@@ -84,7 +84,7 @@ public static class ShrubBuild
         var rw = new LSystemRewriter();
         LModuleString word = rw.Rewrite(g, n, seed, 0u);
         LSkeleton skel = TurtleInterpreter.Build(word, Turtle);
-        ShrubData d = BuildFromSkeleton(skel, species.build ?? new ShrubBuildSettings(), seed, true, groundAt);
+        ShrubData d = BuildFromSkeleton(skel, species.build ?? new ShrubBuildSettings(), seed, true, groundAt, species.leafShape);
         d.Truncated = rw.Truncated;
         if (d.Bark != null) d.Bark.name = "ShrubBark " + species.name + " #" + seed;
         return d;
@@ -164,8 +164,10 @@ public static class ShrubBuild
         public float length;
     }
 
+    // leafShape (GPU trees plan Task 7; the species' look): NeedleCard records start on their twig (petiole 0), every other
+    // shape builds as before (Blade and Lobed share the hazel's placement, bit for bit).
     public static ShrubData BuildFromSkeleton(LSkeleton skel, ShrubBuildSettings s, uint seed, bool createMesh,
-                                              Func<float, float, float> groundAt = null)
+                                              Func<float, float, float> groundAt = null, ShrubLeafShape leafShape = ShrubLeafShape.Blade)
     {
         if (skel == null) throw new ArgumentNullException(nameof(skel));
         if (s == null) s = new ShrubBuildSettings();
@@ -559,7 +561,7 @@ public static class ShrubBuild
                 hash = wv.hash,
             };
             var rng = new LRandom(seed, 0x1EAF0000u + (uint)v);
-            PlaceLeaves(wv, v, leafCount[v], ref rng, s, P, W, tw, newIdx, seed, leaves, li);
+            PlaceLeaves(wv, v, leafCount[v], ref rng, s, P, W, tw, newIdx, seed, leaves, li, leafShape == ShrubLeafShape.NeedleCard);
             li += leafCount[v];
         }
 
@@ -925,7 +927,7 @@ public static class ShrubBuild
 
     static void PlaceLeaves(in WVolume vol, int volIndex, int count, ref LRandom rng, ShrubBuildSettings s,
                             List<Vector3> P, List<WSeg> W, List<WTwig> tw, int[] newIdx, uint seed,
-                            ShrubLeaf[] leaves, int first)
+                            ShrubLeaf[] leaves, int first, bool cards = false)
     {
         if (count <= 0) return;
         if (Mathf.Max(s.leafletsPerLeaf.x, s.leafletsPerLeaf.y) > 1)
@@ -981,18 +983,25 @@ public static class ShrubBuild
                 Vector3 side = Vector3.Cross(up, tdir);
                 side = side.sqrMagnitude > 1e-8f ? side.normalized : vol.rot * Vector3.right;
 
+                // a needle card (GPU trees plan Task 9: a pine tuft) turns UP from its twig where a blade droops; the same
+                // draws either way, so the stream (and every other number of the seed) is the blade's
+                float upSign = cards ? 1f : -1f;
                 Vector3 tip;
                 if (terminal)
-                    tip = (tdir - up * rng.Range(0.05f, 0.25f) + side * rng.Range(-0.15f, 0.15f)).normalized;
+                    tip = (tdir + up * (upSign * rng.Range(0.05f, 0.25f)) + side * rng.Range(-0.15f, 0.15f)).normalized;
                 else
                 {
                     float ang = rng.Range(s.leafSpread.x, s.leafSpread.y) * Mathf.Deg2Rad;
-                    tip = (tdir * Mathf.Cos(ang) + side * (sign * Mathf.Sin(ang)) - up * rng.Range(0f, 0.3f)).normalized;
+                    float drop = rng.Range(0f, 0.3f);
+                    tip = (tdir * Mathf.Cos(ang) + side * (sign * Mathf.Sin(ang)) + up * (cards ? 0.1f + drop : -drop)).normalized;
                     sign = -sign; // alternate
                 }
                 if (vol.core) tip = ShellTip(tip, basePos, vol, s);
 
                 float pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
+                // a needle card starts on its twig (its own twig runs up the card's middle): no petiole, the stream
+                // unchanged (the draw is still taken), so cards and blades of one seed share every other number
+                if (cards) pet = 0f;
                 float len = Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, Mathf.Clamp01(0.35f * vol.sizeT + 0.65f * rng.NextFloat()));
 
                 // Keep the blade inside its volume: turn it toward the centre,
@@ -1363,6 +1372,7 @@ public static class ShrubBuild
         public int[] sides;             // per level; null = the settings' ringSidesByLevel
         public float ringScale;         // x the ring spacing
         public int maxRings;            // per segment; 0 = the settings'
+        public int twistMaxRings;       // the cap ShrubGnarl.TwistRings works to (it may add up to 2 x this); 0 = maxRings
         public bool collars;            // the extra collar rings at a fork
         public bool writeSides;         // record segs[].sideRadius1 (LOD0 only)
         public bool dropSideVolumeTwigs; // the side twigs off a volume's leader (level >= 4 volume twigs)
@@ -1374,11 +1384,16 @@ public static class ShrubBuild
         public bool smooth;             // smoothCentreline applies (LOD0, LOD1; Far hands over to tubes and keeps its 1 ring)
 
         public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true, splitSidesPerStrand = 8, smooth = true };
+        // LOD1's per-segment ring cap on a twisted species (see Mid).
+        public const int MidTwistRings = 6;
         // ~1/3 of LOD0's triangles (ShrubBuildTests.Build_BarkLodsShrink: < 1/2)
         // the species' ringSidesLod1 / ringSidesLod2 when set (trees: more sides on the trunk so its section reads)
         public static BarkLod Mid(ShrubBuildSettings s) => new BarkLod
         {
-            sides = s != null && s.ringSidesLod1 != null && s.ringSidesLod1.Length > 0 ? s.ringSidesLod1 : new[] { 6, 5, 3, 3, 3 }, ringScale = 2.5f, maxRings = 2, dropSideVolumeTwigs = true, straightBelowRadius = 0.006f,
+            sides = s != null && s.ringSidesLod1 != null && s.ringSidesLod1.Length > 0 ? s.ringSidesLod1 : new[] { 6, 5, 3, 3, 3 }, ringScale = 2.5f, maxRings = 2,
+            // GPU trees Task 8 fix round 1: only the twist's extra rings get the higher cap (TwistRings, lobed twisted
+            // sections), so LOD1's turn per ring stays under half a lobe period on a tree; no twist / round: unchanged
+            twistMaxRings = MidTwistRings, dropSideVolumeTwigs = true, straightBelowRadius = 0.006f,
             smooth = true,
             splitSidesPerStrand = 4,   // a split stem keeps its strands as a full flute at mid distance
         };
@@ -1659,7 +1674,8 @@ public static class ShrubBuild
             float spacing = Mathf.Max(s.ringSpacingMin, s.ringSpacingRadii * rAvg) * Mathf.Max(1f, lod.ringScale);
             int m = straight ? 1 : Mathf.Clamp(Mathf.CeilToInt(len / spacing), 1, maxRings);
             if (!straight && GnarlEnabled && gnarlTwist)   // twist on: rings dense enough that lobes spiral, not alias
-                m = ShrubGnarl.TwistRings(s, level, isRoot, w.r0, sides, len, m, maxRings,
+                m = ShrubGnarl.TwistRings(s, level, isRoot, w.r0, sides, len, m,
+                                          lod.twistMaxRings > 0 ? Mathf.Max(maxRings, Mathf.Min(lod.twistMaxRings, Mathf.Max(1, s.maxRingsPerSegment))) : maxRings,
                                           sec.splitStrands > 0 && along[si] + len - axisAlong0 > sec.splitA0 && along[si] - axisAlong0 < sec.splitA1,
                                           // irregular twist: this segment's own fastest stretch (the sunk start ring too)
                                           s.gnarlTwistVariation > 0f ? ShrubGnarl.AxisRateMax(s, seed, s0, along[si] - (k == 0 ? sink : 0f), along[si] + len) : -1f);

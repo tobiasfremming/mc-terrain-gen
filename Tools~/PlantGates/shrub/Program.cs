@@ -15,7 +15,7 @@ public static class Program {
       var skel = TurtleInterpreter.Build(word, ShrubBuild.Turtle);
       int stray = skel.Markers.Count(m => m.Symbol != 'V');
       float rawH = skel.Nodes.Max(n => n.Position.y);
-      var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false);
+      var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape);
       int stems = d.Segments.Count(x => x.parent < 0);
       var bg = d.BarkGeometry;
       Vector3 vc = Vector3.zero; foreach (var v in d.Volumes) vc += v.Centre; vc /= Math.Max(1, d.Volumes.Length);
@@ -25,11 +25,12 @@ public static class Program {
       Console.WriteLine($"{seed,4} {rawH,5:F2} {d.FitScale,4:F2} {d.Height,4:F2} {d.Width,4:F2} {stems,5} {d.GrammarSegmentCount,4} {d.Segments.Length,4} {d.Volumes.Length,4} {d.Leaves.Length,6} {bg.Positions.Length,6} {bg.Indices.Length/3,5} {d.MaxLevel,6} {d.DepthStart.Length-2,8} {stray,5} {lean,4:F0}/{leanM:F2} {minY,5:F2} {rw.Truncated} {lmin}/{lmax}  iters {rw.CompletedIterations}");
       Check(d, s, skel, seed);
       { var rw2 = new LSystemRewriter(); var sk2 = TurtleInterpreter.Build(rw2.Rewrite(g, Species.Iterations(g), seed, 0u), ShrubBuild.Turtle);
-        var d2 = ShrubBuild.BuildFromSkeleton(sk2, s, seed, false);
+        var d2 = ShrubBuild.BuildFromSkeleton(sk2, s, seed, false, null, Species.LeafShape);
         bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Parts.SequenceEqual(d2.Parts) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
         Console.WriteLine("     deterministic " + same + "  bytes seg " + d.Segments.Length*80 + " leaves " + d.Leaves.Length*32 + " vols " + d.Volumes.Length*80 + " leafSize " + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeaf>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegment>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeafVolume>()); }
       Console.WriteLine("     digest " + Digest(d).ToString("X16"));
       TubeVerts(d);
+      TreeCost(d);
       Habit(d);
       Trunk(d, s);
       Gnarl(d, s, skel, seed);
@@ -41,6 +42,47 @@ public static class Program {
     }
     return 0;
   }
+  // Task 10 (GPU trees plan 2026-12-23): vertices one tree submits to the camera at 15 / 50 / 100 m with
+  // ShrubSystemSettings.TreeScale()'s distances (ShrubTreeScale, the shared consts in ShrubTubeCpu.cs). Eye 1.7 m up at
+  // that horizontal distance; whole tree in the frustum, no Hi-Z, no shadow pass. Bark: the LOD mesh(es) the instance cull
+  // lists by the distance to the rest-box centre (both in a cross-fade band: both draw). Leaves: CSLeafCull per leaf
+  // (distance to its volume centre, kept if rank < ShrubKeepFraction, near 18 / far 10 vertices past lodDistance; the
+  // +-1.5 m dither taken as its expected share). Memory: the variant's packed records + 3 bark meshes (72 B a vertex).
+  const float TsThinStart = ShrubTreeScale.ThinStart, TsThinEnd = ShrubTreeScale.ThinEnd, TsKeepFar = ShrubTreeScale.KeepFar,
+    TsLod = ShrubTreeScale.LodDistance, TsBark1 = ShrubTreeScale.BarkLod1, TsBark2 = ShrubTreeScale.BarkLod2, TsBarkFade = ShrubTreeScale.BarkLodFade;
+  const float OldOakLod0 = 27000f;
+  static void TreeCost(ShrubData d) {
+    Vector3 mn = Vector3.one * 1e9f, mx = -mn;
+    foreach (var p in d.BarkGeometry.Positions) { mn = Vector3.Min(mn, p); mx = Vector3.Max(mx, p); }
+    foreach (var v in d.Volumes) { mn = Vector3.Min(mn, v.Centre); mx = Vector3.Max(mx, v.Centre); }
+    Vector3 c = 0.5f * (mn + mx);
+    ShrubBarkGeometry[] lods = { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] };
+    var total = new float[3]; var detail = new System.Text.StringBuilder("     TREECOST detail");
+    float[] Ds = { 15f, 50f, 100f };
+    for (int k = 0; k < 3; k++) {
+      Vector3 eye = new Vector3(Ds[k], 1.7f, 0f);
+      float db = Vector3.Distance(eye, c), half = 0.5f * TsBarkFade;
+      int a = db < TsBark1 ? 0 : db < TsBark2 ? 1 : 2, b = -1;
+      if (Math.Abs(db - TsBark1) < half) { a = 0; b = 1; } else if (Math.Abs(db - TsBark2) < half) { a = 1; b = 2; }
+      float bark = lods[a].Positions.Length + (b >= 0 ? lods[b].Positions.Length : 0);
+      float near = 0f, far = 0f;
+      foreach (var l in d.Leaves) {
+        float dl = Vector3.Distance(eye, d.Volumes[l.Volume].Centre);
+        float keep = Mathf.Lerp(1f, TsKeepFar, Smooth(TsThinStart, Math.Max(TsThinEnd, TsThinStart + 1e-3f), dl));
+        if (l.Rank >= keep) continue;
+        float fFar = Mathf.Clamp01((dl - (TsLod - 1.5f)) / 3f);
+        near += 1f - fFar; far += fFar;
+      }
+      total[k] = bark + 18f * near + 10f * far;
+      detail.Append($" | {Ds[k]:F0} m bark LOD{a}{(b >= 0 ? "+" + b : "")} {bark:F0} leaves near {near:F0} far {far:F0} of {d.Leaves.Length}");
+    }
+    long mem = d.Segments.Length * 80L + d.Leaves.Length * 32L + d.Volumes.Length * 80L + d.Parts.Length * 32L;
+    long barkMem = 0; foreach (var g in lods) barkMem += g.Positions.Length * 72L + g.Indices.Length * (g.Positions.Length > 65000 ? 4L : 2L);
+    detail.Append($" | memory records {mem / 1024f:F0} KiB + bark meshes {barkMem / 1024f:F0} KiB");
+    Console.WriteLine($"     TREECOST verts at 15 / 50 / 100 m: {total[0]:F0} / {total[1]:F0} / {total[2]:F0} (bark LOD + near/far leaves x keep), old oak LOD0 27000 -> x{total[1] / OldOakLod0:F2} / x{total[2] / OldOakLod0:F2}");
+    Console.WriteLine(detail.ToString());
+  }
+
   // Task 6: modelled bark vertices per pass, tubes (ShrubTubeCpu.PickBin at a 1080p, 60 deg camera, drops excluded; the
   // whole template counted, as the GPU runs it) vs the LOD mesh ShrubSystem would draw at that distance (10 / 24 m bands).
   static void TubeVerts(ShrubData d) {
@@ -160,7 +202,7 @@ public static class Program {
     float d1 = Share(d.BarkLodGeometry[0], 0.5f, 2f, ref bad), d2 = Share(d.BarkLodGeometry[1], 0.5f, 2f, ref bad);
     string line = $"     damage: shari {d.ShariStrips} dry verts {dry:F1} % | lip {lip:F1} % | LOD1 dry {d1:F1} % LOD2 dry {d2:F1} % | bad {bad}";
     if (breaks) {
-      ShrubBuild.DamageEnabled = false; var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false); ShrubBuild.DamageEnabled = true;
+      ShrubBuild.DamageEnabled = false; var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape); ShrubBuild.DamageEnabled = true;
       int n = d.Segments.Length; var past = new bool[n]; var dead = new bool[n];
       for (int i = 0; i < n; i++) { int p = d.Segments[i].parent;
         past[i] = Array.IndexOf(d.BrokenTips, i) >= 0 || (p >= 0 && past[p]);
@@ -181,7 +223,7 @@ public static class Program {
   // id / (girth / 2 pi), the gnarl build's worst (and the rest build's worst: thin curved twigs miss by ~0.15 r anyway).
   static void Gnarl(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {
     if (!ShrubGnarl.Active(s)) { Console.WriteLine("     gnarl: off"); return; }
-    ShrubBuild.GnarlEnabled = false; var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false); ShrubBuild.GnarlEnabled = true;
+    ShrubBuild.GnarlEnabled = false; var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape); ShrubBuild.GnarlEnabled = true;
     int n = off.Segments.Length; var cont = new int[n]; for (int i = 0; i < n; i++) cont[i] = -1;
     for (int i = 0; i < n; i++) { int p = off.Segments[i].parent; if (p >= 0 && off.Segments[i].axisStart == off.Segments[p].axisStart) cont[p] = i; }
     var f = ShrubGnarl.Prepare(off.Segments, cont, s, seed); var rb = off.BarkGeometry; float mx = 0f, sum = 0f; int cnt = 0;
@@ -288,7 +330,7 @@ public static class Program {
   static readonly float[] ModelD = { 5f, 20f, 60f, 80f };
   static void CoreModel(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {
     ShrubBuild.ShellCoreEnabled = false;
-    var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false);
+    var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape);
     ShrubBuild.ShellCoreEnabled = true;
     Console.WriteLine("     digest(off) " + Digest(off).ToString("X16") + $"  (key 7 off: leaves {off.Leaves.Length}, cores {off.Cores.Length})");
     // checks: one core per shell volume, the leaves' blade middles in the band, the core inside it, the reach holds the
