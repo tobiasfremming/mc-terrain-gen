@@ -57,6 +57,12 @@ public sealed class GemsWaterLab : MonoBehaviour
     public void ToPool() => Stand(GemsLabGround.Pool + new Vector2(10f, 5f), 242f, 19f);
     public void ToFall() => Stand(new Vector2(0.7f, 40f), 341f, -7f);
     public void ToBrook() => Stand(new Vector2(44f, 22f), 330f, 12f);
+    int _kulp;
+    public void ToKulp()   // the next rock pool, seen from beside the stream
+    {
+        var all = new List<GemsLabGround.Kulp>(); foreach (var c in GemsLabGround.Courses) all.AddRange(c.kulper); if (all.Count == 0) return;
+        var k = all[_kulp++ % all.Count]; Vector2 off = new Vector2(-0.6f, -0.8f) * (k.r + 3f); Stand(k.at + off, Mathf.Atan2(-off.x, -off.y) * Mathf.Rad2Deg, 22f);
+    }
     void Stand(Vector2 at, float yaw, float pitch)
     {
         _dive = 0f; _cam.transform.SetPositionAndRotation(new Vector3(at.x, Floor(at.x, at.y) + 1.6f, at.y), Quaternion.Euler(pitch, yaw, 0f));
@@ -369,6 +375,7 @@ public sealed class GemsWaterLab : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.G)) ToPool();
         if (Input.GetKeyDown(KeyCode.V)) ToFall();
         if (Input.GetKeyDown(KeyCode.T)) ToBrook();
+        if (Input.GetKeyDown(KeyCode.K)) ToKulp();
         if (Input.GetKeyDown(KeyCode.N)) _water.Restart();
         if (Input.GetKeyDown(KeyCode.C)) _water.Capture();
         if (Input.GetKeyDown(KeyCode.M)) _water.correctMirror = !_water.correctMirror;
@@ -403,7 +410,7 @@ public sealed class GemsWaterLab : MonoBehaviour
         _panel = new Rect(10, 10, 450, 796);
         GUI.Box(_panel, GUIContent.none);
         GUI.Label(new Rect(18, 14, 434, 152), $"{_view}   {1f / Mathf.Max(1e-4f, Time.smoothDeltaTime):F0} fps   mirror correction {(_water.correctMirror ? "on" : "off")}   water {(_water.InSight ? "in sight" : _water.LightInSight ? "out of sight, its light is not" : "out of sight")}\n" +
-            "Click to look around, Esc frees the mouse. WASD walk, Shift run, Space jump\nF fly (E up, Q down)     Go to: V waterfall  G pool  T brook  B bay\n" +
+            "Click to look around, Esc frees the mouse. WASD walk, Shift run, Space jump\nF fly (E up, Q down)     Go to: V waterfall  G pool  T brook  K rock pools  B bay\n" +
             "R dig (into a wall too), X fill in: water runs in and cuts a bed     Click again: throw a ball\nIn deep water Q dives, E rises, W swims where you look     L lens effects\n" +
             "1 water  2 big waves  3 small waves  4 normals  5 depth  6 reflection  7 foam\nP pause   N new waves now   M mirror correction   C recapture   H hide this\nThe sliders change all the water; waves and wind only the sea.");
         int k = 0; var w = _water.waves;

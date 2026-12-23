@@ -47,19 +47,25 @@ public sealed class GemsSight
     }
 
     // Is any water in view, or anything within `side` metres beside it and `up` metres over it? planes: xyz inwards, w. depths: null = nothing hides anything.
-    public bool Any(Vector4[] planes, float side, float up, Depths depths)
+    // view: a box round all that the camera can see. Without it the planes let through long boxes that lie beside or behind the camera, as the open sea does.
+    public bool Any(Vector4[] planes, float side, float up, Depths depths, Bounds? view = null)
     {
         int m = _low.Length;
         for (int o = 0; o < m; o++)   // the one that was seen last is most likely seen again
         {
             int k = _last + o; if (k >= m) k -= m; if (!Wet(k)) continue;
             float s = Block * _cell, x = _x + k % blocks * s, z = _z + k / blocks * s; Vector3 min = new Vector3(x - side, _low[k], z - side), max = new Vector3(x + s + side, _high[k] + up, z + s + side);
-            if (Inside(planes, min, max) && (depths == null || !depths.Hides(min, max))) { _last = k; return true; }
+            if (Meets(view, min, max) && Inside(planes, min, max) && (depths == null || !depths.Hides(min, max))) { _last = k; return true; }
         }
         if (!_beyond) return false;
         float e = _n * _cell, y0 = _sea - 5f, y1 = _sea + up;
         return Out(_x - Reach, _z - Reach, _x, _z + e + Reach) || Out(_x + e, _z - Reach, _x + e + Reach, _z + e + Reach) || Out(_x, _z - Reach, _x + e, _z) || Out(_x, _z + e, _x + e, _z + e + Reach);
-        bool Out(float x0, float z0, float x1, float z1) { Vector3 min = new Vector3(x0, y0, z0), max = new Vector3(x1, y1, z1); return Inside(planes, min, max) && (depths == null || !depths.Hides(min, max)); }
+        bool Out(float x0, float z0, float x1, float z1) { Vector3 min = new Vector3(x0, y0, z0), max = new Vector3(x1, y1, z1); return Meets(view, min, max) && Inside(planes, min, max) && (depths == null || !depths.Hides(min, max)); }
+    }
+    static bool Meets(Bounds? view, Vector3 min, Vector3 max)
+    {
+        if (view == null) return true; Vector3 a = view.Value.min, b = view.Value.max;
+        return a.x <= max.x && b.x >= min.x && a.y <= max.y && b.y >= min.y && a.z <= max.z && b.z >= min.z;
     }
     static bool Inside(Vector4[] planes, Vector3 min, Vector3 max)
     {

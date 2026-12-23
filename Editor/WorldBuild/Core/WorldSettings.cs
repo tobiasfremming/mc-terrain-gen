@@ -20,10 +20,26 @@ namespace WorldBuild
         public float ice = 1f;                          // how hard the ice age's glaciers dug: 0 not at all, 2 extreme
         public float iceCold = 0.35f;                   // temperature (0..1) below which snow became ice
         public float fjordDepth = 1300f;                // m the largest glaciers dug
+
+        public WorldSettings Copy() { var c = (WorldSettings)MemberwiseClone(); c.steps = (int[])steps?.Clone(); return c; }
+
+        // What cannot be built, in words; null when all is well
+        public string Problem()
+        {
+            bool In(float v, float a, float b) => v >= a && v <= b;
+            if (!In(cell, 50f, 600f)) return "The cell must be 50 to 600 m.";
+            if (steps == null || steps.Length < 1 || steps.Length > 6 || Array.Exists(steps, k => k < 0 || k > 500)) return "There must be 1 to 6 levels of erosion with 0 to 500 steps each.";
+            if (!In(calmSlope, 0f, 5f) || !In(ruggedSlope, 0f, 5f) || !(ruggedSlope > calmSlope)) return "The rugged slope must be steeper than the calm one.";
+            if (!In(plainSlope, 0.001f, 10f) || !In(hillSlope, 0.001f, 10f) || !In(mountainSlope, 0.001f, 10f)) return "The slopes must lie between 0.001 and 10 m per m.";
+            if (!In(smallStreams, 1f, 1e9f) || !In(pitArea, 0f, 1e6f) || !In(lakeDepth, 0.01f, 1000f)) return "Small streams, pit area or lake depth is out of range.";
+            if (!In(canyonHardness, 0f, 1f) || !In(dolomiteHardness, 0f, 1f) || !In(dolomiteHeight, 0f, 10000f)) return "The hardness of rock lies between 0 and 1.";
+            if (deltas < 0 || deltas > 1000 || !In(deltaSize, 0f, 5f) || lakes < 0 || lakes > 1000) return "There can be 0 to 1000 deltas and lakes.";
+            return In(ice, 0f, 3f) && In(iceCold, 0f, 1f) && In(fjordDepth, 0f, 4000f) ? null : "The ice must lie between 0 and 3, its cold between 0 and 1, the fjords' depth between 0 and 4000 m.";
+        }
     }
 
     // What the plates and the climate hand to the erosion: a coarse map of the whole world.
-    public sealed class Land { public Size size; public float cell; public float[] height, rain, temperature, volcanism, noiseHeat, noiseRain, noisePressure; }
+    public sealed class Land { public Size size; public float cell; public float[] height, rain, temperature, volcanism, noiseHeat, noiseRain, noisePressure; public float[] plate; }   // plate: which one, for the map; null for the saved land
 
     // The eroded world, one value per cell.
     public sealed class World

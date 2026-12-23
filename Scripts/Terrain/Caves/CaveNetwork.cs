@@ -4330,25 +4330,18 @@ public sealed partial class CaveNetwork
     // octave o samples the value noise at lattice base + (fraction + x k).
     static float FbmSplit(KeyFrame F, int ch0, int octaves, Vector3 x, uint seed, float fw, float gain = 0.5f, int ridgeOctave = -1)
     {
-        float s = 0f, amp = 0.5f, norm = 0f;
-        for (int o = 0; o < octaves; o++)
-        {
-            norm += amp;
-            var c = F.ch[ch0 + o];
-            float w = TerrainNoise.DetailFade(fw * c.k, 1f);
-            if (w > 0f)
-            {
-                float n = 2f * CaveSdf.VNoise3Split(c.ix, c.iy, c.iz, c.fx + x.x * c.k, c.fy + x.y * c.k, c.fz + x.z * c.k,
-                                                    seed + (uint)(o * 131)) - 1f;
-                // Task 5d: a ridged octave: cupped hollows with sharp rims (dissolution scallops)
-                // (a soft |n|: a hard crest made rims thinner than a voxel that
-                // broke off as specks; stays in [-1, 1])
-                if (o == ridgeOctave) n = 1.6f - 2f * Mathf.Sqrt(n * n + 0.09f);
-                s += amp * w * n;
-            }
-            amp *= gain;
-        }
-        return s / norm;
+        // Task 5d: a ridged octave: cupped hollows with sharp rims (dissolution scallops)
+        // (a soft |n|: a hard crest made rims thinner than a voxel that
+        // broke off as specks; stays in [-1, 1])
+        return CaveNoiseFast.Sum(F.ch, ch0, Octaves(F, ch0, octaves, fw, gain), octaves, x, seed, ridgeOctave);
+    }
+
+    // What each octave counts for: its fade included, all of them unfaded = 1.
+    static Vector4 Octaves(KeyFrame F, int ch0, int octaves, float fw, float gain)
+    {
+        var w = default(Vector4); float amp = 0.5f, norm = 0f;
+        for (int o = 0; o < octaves; o++) { norm += amp; w[o] = amp * TerrainNoise.DetailFade(fw * F.ch[ch0 + o].k, 1f); amp *= gain; }
+        return w / norm;
     }
 
     // Domain warp of the key-relative point pr: 2-octave fBm per axis,
@@ -4357,10 +4350,8 @@ public sealed partial class CaveNetwork
     Vector3 Warp(Vector3 pr, Vector3 up, float fw, KeyFrame F)
     {
         if (warpAmp <= 0f) return pr;
-        var w = new Vector3(
-            FbmSplit(F, 0, 2, pr, warpSeed, fw, warpGain),
-            FbmSplit(F, 2, 2, pr, warpSeed + 17u, fw, warpGain),
-            FbmSplit(F, 4, 2, pr, warpSeed + 34u, fw, warpGain)) * warpAmp;
+        Vector4 a = Octaves(F, 0, 2, fw, warpGain), b = Octaves(F, 2, 2, fw, warpGain), c = Octaves(F, 4, 2, fw, warpGain);
+        Vector3 w = CaveNoiseFast.Warp(F.ch, 0, a.x, a.y, b.x, b.y, c.x, c.y, pr, warpSeed) * warpAmp;
         return pr + w - up * Vector3.Dot(w, up);
     }
 
@@ -4389,22 +4380,6 @@ public sealed partial class CaveNetwork
         return wallDetailAmp * n;
     }
 
-    const float kRockJitter = 0.7f;
-
-    static Vector3 RockUnit(uint h)
-        => new Vector3((h & 1023u) * (1f / 1023f), ((h >> 10) & 1023u) * (1f / 1023f), ((h >> 20) & 1023u) * (1f / 1023f));
-
-    // Feature point of rock cell (k + c), relative to the point (cell units;
-    // f = the point's fraction in cell k).
-    Vector3 RockFeature(int kx, int ky, int kz, int cx, int cy, int cz, float fx, float fy, float fz)
-    {
-        uint h = TerrainNoise.Hash(unchecked((uint)(kx + cx)), unchecked((uint)(ky + cy + (kz + cz) * 157)), rockSeed);
-        Vector3 j = RockUnit(h);
-        return new Vector3(cx + 0.5f + kRockJitter * (j.x - 0.5f) - fx,
-                           cy + 0.5f + kRockJitter * (j.y - 0.5f) - fy,
-                           cz + 0.5f + kRockJitter * (j.z - 0.5f) - fz);
-    }
-
     // Rock blocks in [-1, 1] (2026-12-18): Voronoi cells of rockCell metres,
     // anchored to the world through the key (cell = key * rockN + local), so
     // neighbouring keys agree. The distance to the cell's nearest border
@@ -4419,35 +4394,7 @@ public sealed partial class CaveNetwork
         float flx = Mathf.Floor(lx), fly = Mathf.Floor(ly), flz = Mathf.Floor(lz);
         float fx = lx - flx, fy = ly - fly, fz = lz - flz;
         int kx = key.x * rockN + (int)flx, ky = key.y * rockN + (int)fly, kz = key.z * rockN + (int)flz;
-
-        float best = 1e9f;
-        int nx = 0, ny = 0, nz = 0;
-        Vector3 mr = default;
-        for (int i = 0; i < 27; i++)
-        {
-            int cx = i % 3 - 1, cy = (i / 3) % 3 - 1, cz = i / 9 - 1;
-            Vector3 r = RockFeature(kx, ky, kz, cx, cy, cz, fx, fy, fz);
-            float d2 = r.x * r.x + r.y * r.y + r.z * r.z;
-            if (d2 < best) { best = d2; nx = cx; ny = cy; nz = cz; mr = r; }
-        }
-        float e = 1e9f;
-        for (int i = 0; i < 27; i++)
-        {
-            if (i == 13) continue;
-            int cx = nx + i % 3 - 1, cy = ny + (i / 3) % 3 - 1, cz = nz + i / 9 - 1;
-            Vector3 r = RockFeature(kx, ky, kz, cx, cy, cz, fx, fy, fz);
-            float dx = r.x - mr.x, dy = r.y - mr.y, dz = r.z - mr.z;
-            float l2 = dx * dx + dy * dy + dz * dz;
-            if (l2 > 1e-6f)
-                e = Mathf.Min(e, (0.5f * (mr.x + r.x) * dx + 0.5f * (mr.y + r.y) * dy + 0.5f * (mr.z + r.z) * dz) / Mathf.Sqrt(l2));
-        }
-        float c = Mathf.Clamp01(e * rockCell / rockBevel);
-        uint h2 = TerrainNoise.Hash(unchecked((uint)(kx + nx)), unchecked((uint)(ky + ny + (kz + nz) * 157)), rockSeed + 1u);
-        Vector3 g = RockUnit(h2);
-        float tilt = Mathf.Clamp(-(mr.x * (2f * g.x - 1f) + mr.y * (2f * g.y - 1f) + mr.z * (2f * g.z - 1f)), -1f, 1f);
-        float hv = (h2 >> 30) * (1f / 3f);
-        float u = c * (0.6f + 0.4f * hv + 0.3f * tilt);
-        return Mathf.Clamp(u * 1.5384616f - 1f, -1f, 1f);
+        return CaveNoiseFast.Rock(kx, ky, kz, fx, fy, fz, rockSeed, rockCell / rockBevel);
     }
 
     // ---- public entry points ----

@@ -18,7 +18,11 @@ public static class GemsLabGround
         public float along => (at.Length - 1) * kStep;
         public bool endsAtLip; public float deep;
         public Rect box;
+        public Kulp[] kulper = new Kulp[0];
     }
+    // Rock pools (Norwegian: kulper): deep, calm basins the stream has scoured in its rocky bed, in the bends and below the steps. Their water is level; the
+    // stream drops into each of them over a small step, and leaves it over the lip on the other side.
+    public struct Kulp { public Vector2 at; public float r, level, deep; public int from, to; }   // from..to: the stretch of the course that is level with it
     const float kStep = 0.4f, kBank = 2.8f;
 
     struct Spot { public float r, level, half, steep; public Vector2 flow; public bool beyond; }   // the nearest bit of a course
@@ -35,6 +39,7 @@ public static class GemsLabGround
     {
         float h = Base(p);
         foreach (var c in Courses) h = Carve(c, p, h);
+        foreach (var c in Courses) foreach (var k in c.kulper) h = Scour(c, k, p, h);
         return Sill(p, h);
     }
 
@@ -54,7 +59,10 @@ public static class GemsLabGround
         // Where two waters are near, the higher one has most of the say, without a jump: the stream above the fall wets the rock below it too.
         void Near(float d, float at) { float s = 1f - Smooth(d / 1.8f), w = s * s * Mathf.Exp(0.6f * at); sum += w * at; of += w; stone = Mathf.Max(stone, s); }
         Near((p - Pool).magnitude - PoolRadius, PoolLevel); Near((p - Plunge).magnitude - PlungeRadius, PlungeLevel);
-        foreach (var c in Courses) if (Inside(c, p, 2.5f) && Nearest(c, p, out Spot s)) Near(s.r - s.half + 3.5f * Smooth((0.35f - s.level) / 0.5f), s.level);   // sand again where it runs out into the bay
+        foreach (var c in Courses) {
+            foreach (var k in c.kulper) Near((p - k.at).magnitude - k.r, k.level);
+            if (Inside(c, p, 2.5f) && Nearest(c, p, out Spot s)) Near(s.r - s.half + 3.5f * Smooth((0.35f - s.level) / 0.5f), s.level);   // sand again where it runs out into the bay
+        }
         level = of > 1e-6f ? sum / of : -100f; return stone;
     }
 
@@ -73,6 +81,7 @@ public static class GemsLabGround
         foreach (var c in Courses)
         {
             if (!Inside(c, p, 1f)) continue;
+            foreach (var k in c.kulper) if ((p - k.at).sqrMagnitude < (k.r + 1f) * (k.r + 1f)) return 0.03f;   // scoured smooth: the water leaves over the lip without rising
             for (int i = 0; i < c.at.Length; i++)
             {
                 if ((p - c.at[i]).sqrMagnitude > (c.half[i] + 0.6f) * (c.half[i] + 0.6f)) continue;
@@ -121,6 +130,16 @@ public static class GemsLabGround
         return r > 0f ? Mathf.Max(cut, hold) : cut;
     }
 
+    // A basin with steep, uneven sides and a round floor; beside the stream a low rim of rock holds it in.
+    static float Scour(Course c, Kulp k, Vector2 p, float h)
+    {
+        float d = (p - k.at).magnitude - k.r; if (d > 4f) return h;
+        float uneven = 0.35f * (Noise(p * 1.3f + new Vector2(5f, 17f)) - 0.5f);
+        if (d < 0f) return Mathf.Min(h, k.level - k.deep * Smooth((uneven - d) / (0.6f * k.r)));
+        Nearest(c, p, out Spot s); float past = Mathf.Max(0f, d - 1f), rim = k.level + Mathf.Min(d * 0.5f, 0.35f) - past * (0.4f + 0.3f * past);
+        return Mathf.Max(h, Mathf.Lerp(h, rim, Smooth((s.r - s.half) / 0.5f)));   // open where the stream comes in and goes out
+    }
+
     // The still water over p: its height, and the current. Outside the pools and streams the surface dives into the ground; the sea lies under all the land.
     public static GemsStill Water(Vector2 p)
     {
@@ -140,7 +159,16 @@ public static class GemsLabGround
             float at = s.level - Dive(s.r - s.half);
             if (c.endsAtLip) w.upper = Mathf.Max(w.upper, at); else w.level = Mathf.Max(w.level, at);
             float weight = 1f - Smooth((s.r - s.half - 0.3f) / 1.6f), x = Mathf.Min(s.r / s.half, 1f);
-            Add(s.flow * (1f - 0.55f * x * x), 2f * weight); w.steep = Mathf.Max(w.steep, s.steep * weight);
+            float calm = 0f;
+            foreach (var k in c.kulper)   // slow water, turning a little on the side away from the stream
+            {
+                Vector2 o = p - k.at; float d = o.magnitude; if (d > k.r + 3f) continue;
+                w.level = Mathf.Max(w.level, k.level - Dive(d - k.r)); w.pond |= d < k.r;
+                float inside = 1f - Smooth((d - 0.55f * k.r) / (0.6f * k.r)); calm = Mathf.Max(calm, inside);
+                Vector2 way = c.at[k.to] - c.at[k.from]; float turn = Mathf.Sign(way.x * (k.at.y - c.at[(k.from + k.to) / 2].y) - way.y * (k.at.x - c.at[(k.from + k.to) / 2].x));
+                Add(new Vector2(o.y, -o.x) * (-turn * 0.22f / Mathf.Max(k.r, 0.5f)), inside);
+            }
+            Add(s.flow * (1f - 0.55f * x * x), 2f * weight * (1f - 0.75f * calm)); w.steep = Mathf.Max(w.steep, s.steep * weight * (1f - calm));
         }
         w.flow = flow / Mathf.Max(sum, 1f);
         return w;
@@ -202,6 +230,7 @@ public static class GemsLabGround
                 var was = (float[])level.Clone();
                 for (int i = 1; i < n - 1; i++) level[i] = (was[i - 1] + 2f * was[i] + was[i + 1]) * 0.25f;
             }
+        var kulper = lip ? new Kulp[0] : Kulper(at, level, wide, deep);
         if (lip) for (int i = 0; i < n; i++) wide[i] = Mathf.Lerp(wide[i], LipHalf, Smooth(1f - (n - 1 - i) * kStep / 3f));
         var flow = new Vector2[n]; var steep = new float[n];
         for (int i = 0; i < n; i++)
@@ -212,10 +241,40 @@ public static class GemsLabGround
             else speed *= Smooth((level[i] + 0.55f) / 0.5f);   // and lost in the bay
             flow[i] = (at[b] - at[a]).normalized * speed; steep[i] = Mathf.Clamp01(fall * 3.2f - 0.25f);
         }
-        var c0 = new Course { flow = flow, steep = steep, name = name, at = at.ToArray(), level = level, half = wide, deep = deep, endsAtLip = lip };
+        var c0 = new Course { flow = flow, steep = steep, name = name, at = at.ToArray(), level = level, half = wide, deep = deep, endsAtLip = lip, kulper = kulper };
         Vector2 lo = at[0], hi = at[0]; foreach (var q in at) { lo = Vector2.Min(lo, q); hi = Vector2.Max(hi, q); }
         c0.box = Rect.MinMaxRect(lo.x - 2f, lo.y - 2f, hi.x + 2f, hi.y + 2f);
         return c0;
+    }
+
+    // Where a stream over rock digs deep: where it turns hardest and falls most. Makes the course level through each pool, so that what it falls there is
+    // gathered in a step at the upper end.
+    static Kulp[] Kulper(List<Vector2> at, float[] level, float[] wide, float deep)
+    {
+        const int turnOver = 5; int n = at.Count; var made = new List<Kulp>(); var score = new float[n]; var bend = new float[n];
+        for (int i = turnOver; i < n - turnOver; i++)
+        {
+            Vector2 a = (at[i] - at[i - turnOver]).normalized, b = (at[i + turnOver] - at[i]).normalized;
+            bend[i] = a.x * b.y - a.y * b.x; score[i] = Mathf.Abs(bend[i]) + 1.2f * (level[i - turnOver] - level[i + turnOver]);
+        }
+        while (made.Count < 4)
+        {
+            int best = -1; float r = 0f;
+            for (int i = 12; i < n - 12; i++)
+            {
+                float r0 = 1.25f * wide[i] + 0.45f; int far = Mathf.CeilToInt((r0 + 1f) / kStep);
+                if (score[i] < 0.25f || best >= 0 && score[i] <= score[best] || i - far < 0 || i + far >= n || level[i + far] < 0.35f || (at[i] - Plunge).magnitude < PlungeRadius + r0 + 2.2f) continue;
+                bool free = true; foreach (var k in made) free &= i + far + 4 < k.from || i - far - 4 > k.to;   // a bit of running stream between two pools
+                if (free) { best = i; r = r0; }
+            }
+            if (best < 0) break;
+            int reach = Mathf.CeilToInt((r + 1f) / kStep), from = best - Mathf.CeilToInt(r / kStep), to = best + reach;
+            Vector2 along = (at[best + 2] - at[best - 2]).normalized, outside = new Vector2(along.y, -along.x) * Mathf.Sign(bend[best]);   // the water is thrown to the outside of a bend
+            float held = level[from - 1] - Mathf.Min(0.45f * (level[from - 1] - level[to]), 0.6f);   // half the fall comes in over a step, the rest leaves over the lip
+            made.Add(new Kulp { at = at[best] + outside * (0.3f * r), r = r, level = held, deep = Mathf.Clamp(0.75f * r, 0.8f, 1.6f) + deep, from = from, to = to });
+            for (int i = from; i < to; i++) level[i] = held;
+        }
+        return made.ToArray();
     }
 
     static float SmoothMax(float a, float b, float k) { float h = Mathf.Clamp01(0.5f + 0.5f * (a - b) / k); return Mathf.Lerp(b, a, h) + k * h * (1f - h); }

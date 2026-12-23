@@ -13,6 +13,7 @@ namespace WorldBuild
         public float continentShare = 0.67f;    // of the plates carry land
         public int steps = 30, hotSpots = 6;
         public int tries = 40;                  // worlds tried coarsely; the best one is made
+        public PlateSettings Copy() => (PlateSettings)MemberwiseClone();
     }
 
     // Per cell, km; collision 0..1; plate: which one; distance: km from the last collision front, negative on the side that went under
@@ -28,7 +29,7 @@ namespace WorldBuild
         public readonly Size size; readonly int W, H, N, n, steps, seed; readonly float D;      // D: km per cell
         public readonly double[] vz, vx, turn; public readonly List<HotSpot> hot = new List<HotSpot>();
         readonly double[] cz, cx, th, tz, tx, land; readonly float[] crust, spot, vary; readonly float[][] own, up, melt, age;
-        float[] flux, dist;
+        float[] flux, dist; readonly int[] top, under, near; readonly float[] ctop, cunder, lift, rise; readonly bool[] gap, two;     // Step's own, made once
 
         public PlateSim(int[] plate, int plates, float[] ground, Size s, float km, int steps, int seed, double x0, double z0)
         {
@@ -38,6 +39,7 @@ namespace WorldBuild
             var cells = new int[n]; for (int i = 0; i < N; i++) { int b = plate[i]; cells[b]++; cz[b] += i / W; cx[b] += i % W; land[b] += crust[i]; }
             for (int b = 0; b < n; b++) { int c = Math.Max(cells[b], 1); cz[b] *= (double)D / c; cx[b] *= (double)D / c; land[b] = land[b] / c + 1e-3 * b; own[b] = new float[N]; up[b] = new float[N]; melt[b] = new float[N]; age[b] = new float[N]; for (int i = 0; i < N; i++) { own[b][i] = plate[i] == b ? 1f : 0f; age[b][i] = -1f; } }
             spot = WorldNoise.Fbm(s, x0, z0, D, 9f, 3, 77 + seed); vary = WorldNoise.Fbm(s, x0, z0, D, 30f, 2, 78 + seed); for (int i = 0; i < N; i++) { spot[i] = Grid.Smooth(0.12f, 0.62f, spot[i]); vary[i] = Math.Min(Math.Max(1f + 0.7f * vary[i], 0.45f), 1.6f); }
+            top = new int[N]; under = new int[N]; near = new int[N]; ctop = new float[N]; cunder = new float[N]; lift = new float[N]; rise = new float[N]; gap = new bool[N]; two = new bool[N];
             flux = new float[N]; dist = new float[N]; for (int i = 0; i < N; i++) dist[i] = 99f;
         }
 
@@ -86,7 +88,6 @@ namespace WorldBuild
 
             // who lies on top at each place, and who under it
             var frames = new Frame[n]; for (int b = 0; b < n; b++) frames[b] = new Frame(own[b], size, D);
-            var top = new int[N]; var under = new int[N]; var ctop = new float[N]; var cunder = new float[N]; var gap = new bool[N]; var two = new bool[N];
             Rows.Run(H, (r0, r1) =>
             {
                 for (int i = r0 * W; i < r1 * W; i++)
@@ -100,11 +101,11 @@ namespace WorldBuild
                     top[i] = a; under[i] = u; ctop[i] = ca; cunder[i] = cu; gap[i] = a >= 0; two[i] = u >= 0;     // gap: for now, where there is no gap
                 }
             });
-            var near = new int[N]; Grid.Distance(gap, size, near); for (int i = 0; i < N; i++) if (!gap[i] && near[i] >= 0) { int b = top[near[i]]; Home(b, i, out double z, out double x); under[i] = b; ctop[i] = Edge(crust, z, x); }
+            Grid.Distance(gap, size, near); for (int i = 0; i < N; i++) if (!gap[i] && near[i] >= 0) { int b = top[near[i]]; Home(b, i, out double z, out double x); under[i] = b; ctop[i] = Edge(crust, z, x); }
             for (int i = 0; i < N; i++) if (!gap[i]) { top[i] = Math.Max(under[i], 0); under[i] = -1; }
 
             // the land that is pushed up and the melt that rises, by the distance from the nearest overlap
-            var lift = new float[N]; var rise = new float[N]; var act = new float[N]; dist = new float[N]; for (int i = 0; i < N; i++) dist[i] = 99f; var pairs = new List<(int a, int b)>(); var hit = new Dictionary<(int, int), double>();
+            Array.Clear(lift, 0, N); Array.Clear(rise, 0, N); var act = new float[N]; for (int i = 0; i < N; i++) dist[i] = 99f; var pairs = new List<(int a, int b)>(); var hit = new Dictionary<(int, int), double>();
             if (Array.IndexOf(two, true) >= 0)
             {
                 var d = Grid.Distance(two, size, near); int k = Math.Max(3, (int)(4 / D) | 1); var wide = new float[N]; for (int i = 0; i < N; i++) wide[i] = two[i] ? 1f : 0f; wide = Box(wide, size, k); var oc = new float[N]; var uc = new float[N];

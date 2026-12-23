@@ -4,6 +4,7 @@
     "references": [
         "TerrainGen.Runtime",
         "TerrainGen.LSystem",
+        "TerrainGen.WorldBuild",
         "TerrainGen.Editor",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner",

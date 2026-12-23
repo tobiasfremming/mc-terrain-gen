@@ -273,6 +273,23 @@ Shader "MarchingCubes/GemsWater"
             #pragma multi_compile_fog
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
 
+            #pragma multi_compile _ _ADDITIONAL_LIGHTS
+            #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
+
+            // Lamps: what they put into the water (from all sides, it scatters), and their own glint on it.
+            void Lamps(float3 at, float3 N, float3 N0, float3 V, float2 suv, float sharp2, inout float3 into, inout float3 shine)
+            {
+            #if defined(_ADDITIONAL_LIGHTS) || defined(_CLUSTER_LIGHT_LOOP)
+                InputData inputData = (InputData)0; inputData.positionWS = at; inputData.normalizedScreenSpaceUV = suv; uint count = GetAdditionalLightsCount();
+                LIGHT_LOOP_BEGIN(count)
+                    Light l = GetAdditionalLight(lightIndex, at); float3 c = l.color * (l.distanceAttenuation * l.shadowAttenuation), H = normalize(l.direction + V);
+                    float NoH = saturate(dot(N, H)), g = NoH * NoH * (sharp2 - 1.0) + 1.0;
+                    into += c * (0.5 + 0.5 * dot(N0, l.direction));
+                    shine += c * (min(sharp2 / (PI * g * g), 60.0) * 0.6 * (0.02 + 0.98 * pow(1.0 - saturate(dot(H, V)), 5.0)) * saturate(dot(N, l.direction)));
+                LIGHT_LOOP_END
+            #endif
+            }
+
             // How much of the sun gets to the water here, 0..1: asked at four places, further apart where it is rough, so that the waves smear the edge of a shadow.
             float Sunny(float3 at, float3 N)
             {
@@ -309,7 +326,7 @@ Shader "MarchingCubes/GemsWater"
                 }
                 float cover = seen / lerp(_GemsFreshCover, _GemsDepths.z, open); cover = lerp(smoothstep(0.0, 1.0, saturate(cover)), 1.0 - exp(-3.0 * cover), 0.7 * open);   // at sea it takes colour from the first decimetres on
                 float3 behind = SampleSceneColor(bent) * pow(max(1.0 - cover, 1e-3), _GemsAbsorb);
-                if (past > 0.0) behind = lerp(behind, float3(0.075, 0.07, 0.065) * (SampleSH(N0) + GetMainLight().color * 0.6 * sunny), past);   // the rock of the edge, not the valley beyond it
+                if (past > 0.0) behind = lerp(behind, float3(0.075, 0.07, 0.065) * (GemsSkyLight(N0) + GemsSun().color * 0.6 * sunny), past);   // the rock of the edge, not the valley beyond it
                 float edge = smoothstep(0.0, 0.06, depth);
                 float torn = 0.0, thread = 0.0;
                 [branch] if (over)
@@ -332,8 +349,8 @@ Shader "MarchingCubes/GemsWater"
 
                 float3 env = Surroundings(i.positionWS, -V, N, rough);
 
-                Light sun = GetMainLight(); float3 full_ = sun.color; sun.color *= sunny;
-                float3 light = SampleSH(N) + lerp(full_, sun.color, 0.7)   // clear water is lit from the side too: its own colour is never quite in the shade
+                Light sun = GemsSun(); float3 full_ = sun.color; sun.color *= sunny;
+                float3 light = GemsSkyLight(N) + lerp(full_, sun.color, 0.7)   // clear water is lit from the side too: its own colour is never quite in the shade
                               * saturate(dot(N, sun.direction));
                 float3 H = normalize(sun.direction + V);
                 float NoH = saturate(dot(N, H));
@@ -341,16 +358,18 @@ Shader "MarchingCubes/GemsWater"
                 // the sun in the water: a hard core that blinds, and a softer glow round it
                 float glint = (min(sharp2 / (PI * gs * gs), 1200.0) + 1.2 * wide2 / (PI * gw * gw)) * 0.6 * sunF * saturate(dot(N, sun.direction)) * _GemsGlare;
 
+                float3 lamps = 0.0, shine = 0.0; Lamps(i.positionWS, N, N0, V, suv, sharp2, lamps, shine); light += lamps;
+
                 // Raised water is thin: the sun shines through it, most when looking towards the sun.
                 float through = _GemsCrest * open * saturate(lift * 1.4) * (0.35 + 0.65 * pow(saturate(dot(-V, sun.direction) * 0.5 + 0.5), 3.0));
                 float3 body = lerp(_GemsFreshColour, _GemsWaterColour, open) * (light + sun.color * through * float3(0.9, 1.5, 1.3));
 
-                float3 col = (body * cover + behind) * (1.0 - mirror) + env * mirror + sun.color * min(glint * (1.0 + 9.0 * saturate(glint * 1.5)), 90.0) * saturate(depth / _GemsDepths.w) * (over ? 0.4 : 1.0);
+                float3 col = (body * cover + behind) * (1.0 - mirror) + env * mirror + shine * saturate(depth / _GemsDepths.w) + sun.color * min(glint * (1.0 + 9.0 * saturate(glint * 1.5)), 90.0) * saturate(depth / _GemsDepths.w) * (over ? 0.4 : 1.0);
 
                 float froth = max(Froth(foam, web), Froth(fresh, webFresh));
                 foam = max(foam, fresh); web = max(web, webFresh * fresh);
                 froth = lerp(froth, foam * (2.0 - foam) * 0.6, saturate(far / 220.0 - 0.3));   // far away the web is finer than a pixel
-                float3 white = 0.82 * (SampleSH(N0) + sun.color * (0.25 + 0.75 * saturate(dot(normalize(N0 + 0.5 * (N - N0)), sun.direction)))) * (0.78 + 0.22 * web);
+                float3 white = 0.82 * (lamps + GemsSkyLight(N0) + sun.color * (0.25 + 0.75 * saturate(dot(normalize(N0 + 0.5 * (N - N0)), sun.direction)))) * (0.78 + 0.22 * web);
                 if (_GemsView != 1.0 && _GemsView != 2.0) col = lerp(col, white, froth * 0.93);
                 if (over) col = lerp(col, white * (0.8 + 0.4 * thread), torn);
 
@@ -401,7 +420,7 @@ Shader "MarchingCubes/GemsWater"
                     float3 p = ComputeWorldSpacePosition(uv, SampleSceneDepth(uv), UNITY_MATRIX_I_VP);
                     float shown = Inside(uv) * step(0.0, z) * step(-TransformWorldToView(at).z, there) * smoothstep(0.0, 0.3, p.y - f.level) * step(there, 300.0);
                     sky = lerp(sky, SampleSceneColor(uv), shown);
-                    Light sun = GetMainLight(); float s = saturate(dot(out_, sun.direction));
+                    Light sun = GemsSun(); float s = saturate(dot(out_, sun.direction));
                     sky += sun.color * (12.0 * pow(s, 1500.0) + 1.2 * pow(s, 90.0) + 0.25 * pow(s, 12.0)) * (1.0 - shown);
                 }
                 // the mirror: the bed below if it is on the screen, else endless water
@@ -412,7 +431,7 @@ Shader "MarchingCubes/GemsWater"
 
                 float3 col = lerp(sky, below, mirror);
                 float froth = max(Froth(f.foam, f.web), Froth(f.fresh, f.webFresh));
-                float3 light = SampleSH(float3(0, 1, 0)) + GetMainLight().color;
+                float3 light = GemsSkyLight(float3(0, 1, 0)) + GemsSun().color;
                 col = lerp(col, light * (0.16 + 0.5 * _GemsDeep), froth * 0.8);   // foam from below: the light comes through it, dimmed
                 float3 T = GemsThrough(f.far);
                 return half4(col * T + GemsDeepColour(at.y - eye.y * min(f.far, 6.0) * 0.5, eye) * (1.0 - T) + GemsShafts(_WorldSpaceCameraPos, eye, f.far, InterleavedGradientNoise(i.positionCS.xy, 0), f.far, 0.4 * smoothstep(0.72, 0.5, eye.y)), 1);

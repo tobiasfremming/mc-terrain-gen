@@ -83,8 +83,8 @@ Shader "MarchingCubes/GemsUnder"
                 float2 suv = GetNormalizedScreenSpaceUV(positionCS); float3 from, dir; bool covered; float path = Path(suv, from, dir, covered);
                 if (path <= 0.0) return 0;
                 float3 glow = GemsDeepColour(from.y + dir.y * min(path, 6.0) * 0.5, dir) * (1.0 - GemsThrough(path));
-                Light sun = GetMainLight(); [branch] if (!covered) glow += GemsShafts(from, dir, path, InterleavedGradientNoise(positionCS.xy, 0));
-                glow += Specks(dir, _GemsCausticLook.w) * step(2.3, path) * 0.10 * (SampleSH(float3(0, 1, 0)) + sun.color * 0.4) * GemsThrough(max(_GemsDim.w - from.y, 0.0));
+                Light sun = GemsSun(); [branch] if (!covered) glow += GemsShafts(from, dir, path, InterleavedGradientNoise(positionCS.xy, 0));
+                glow += Specks(dir, _GemsCausticLook.w) * step(2.3, path) * 0.10 * (GemsSkyLight(float3(0, 1, 0)) + sun.color * 0.4) * GemsThrough(max(_GemsDim.w - from.y, 0.0));
                 return half4(glow, 0);
             }
             ENDHLSL
@@ -152,7 +152,7 @@ Shader "MarchingCubes/GemsUnder"
                     }
                 }
                 else col = SAMPLE_TEXTURE2D_X_LOD(_BlitTexture, sampler_LinearClamp, from, 0).rgb;
-                float3 light = SampleSH(float3(0, 1, 0)) + GetMainLight().color * 0.5;
+                float3 light = GemsSkyLight(float3(0, 1, 0)) + GemsSun().color * 0.5;
                 col *= 1.0 - 0.45 * lip * smoothstep(0.0, 0.03, below); col += light * 0.30 * smoothstep(0.022, 0.0, abs(below + 0.012)) * (may ? 1.0 : 0.0);   // dark below the line, a thread of light on it
                 [branch] if (left > 0.0) { col *= 1.0 + clamp(lean.y, -1.2, 1.2) * 0.16; col += light * 0.22 * pow(saturate(dot(normalize(float3(-lean, 1.1)), normalize(float3(-0.45, 0.7, 0.62)))), 24.0) * saturate(wet * 90.0); }
                 [branch] if (plunge > 0.0)

@@ -5,13 +5,14 @@ using UnityEngine;
 // cells has its own flow, pushed by the difference in water level and held back by the bed's roughness). Plain maths, no Unity objects.
 // The sea is a SOURCE: its level never changes, whatever runs out of it or into it. Streams are water like any other, fed by springs: they can be led away.
 // A pond HOLDS its level: what runs out of it comes back in, so it can feed a channel but never runs empty. It can still rise.
+// The three loops over the cells are in GemsFlowFast.cs, compiled by Burst.
 // Water that runs evenly needs no working out: a block sleeps, still running, until the water at its edge or its ground changes. A sleeping block keeps account of what
 // runs into it and out of it (Account); when that no longer evens out it wakes and gets what it is owed. So water is never lost in one, and a large pool fills however slowly.
 public sealed class GemsFlow
 {
     public const int Block = 16;
     public const float Film = 0.002f;     // m: less water than this is damp ground
-    public const float Sand = 0.025f; const float kG = 9.81f, kDrag = 0.25f, kFastest = 6f, kCalm = 0.0008f;   // Manning's n for sand; 1/s: more than real water has, so that it settles instead of sloshing about; m/s; m/s of change that keeps a block awake, and wakes the one next door. One and the same: what goes through the side of a sleeping block is frozen, and would run on for ever beside one that changes slowly
+    public const float Sand = 0.025f;   // Manning's n for sand. The rest of the constants: GemsFlowFast. kCalm there: m/s of change that keeps a block awake, and wakes the one next door. One and the same: what goes through the side of a sleeping block is frozen, and would run on for ever beside one that changes slowly
 
     public readonly int n, blocks; public readonly float cell;
     public readonly float[] ground, source, depth;     // m; source: the level that never changes, NaN = none
@@ -26,7 +27,6 @@ public struct Spring { public int cell; public float gives; }   // m3/s
         set { _springs = value; Array.Clear(_fed, 0, _fed.Length); Array.Clear(_fedTo, 0, _fedTo.Length); foreach (var f in value) { float by = f.gives / (cell * cell); _fed[f.cell] += by; _fedTo[BlockOf(f.cell)] += by; } _known = false; }
     }
     public readonly float[] hold;    // the level (m) a pond never sinks below, NaN = none
-    const float kSlack = 0.03f;      // m a pond may sink before it is topped up: its own small movements are left alone
     int BlockOf(int q) => q / n / Block * blocks + q % n / Block;
     public readonly float[] rough;   // Manning's n of the bed
     public bool Awake(int block) => _awake[block];
@@ -71,10 +71,10 @@ public struct Spring { public int cell; public float gives; }   // m3/s
     {
         if (!Moving) return;
         if (!_known) Know();
-        for (int k = 0; k < _awake.Length; k++) if (_awake[k]) Push(k, dt);
-        for (int k = 0; k < _awake.Length; k++) if (_awake[k]) Afford(k, dt);
+        var on = new GemsFlowFast.Grid { n = n, blocks = blocks, cell = cell, dt = dt };
+        GemsFlowFast.Run(on, ground, source, depth, rough, _qx, _qz, _keep, _awake);
         Array.Clear(_wanted, 0, _wanted.Length); bool drifts = Account(dt);
-        for (int k = 0; k < _awake.Length; k++) if (_awake[k]) Pour(k, dt);
+        GemsFlowFast.Pour(on, ground, source, depth, hold, _fed, _qx, _qz, _keep, _awake, _wanted, _dry, _calm, _held);
         Moving = drifts;
         for (int k = 0; k < _awake.Length; k++)
         {
@@ -146,80 +146,7 @@ public struct Spring { public int cell; public float gives; }   // m3/s
         x0 = k % blocks * Block; z0 = k / blocks * Block; x1 = Mathf.Min(x0 + Block, n - 1); z1 = Mathf.Min(z0 + Block, n - 1);
     }
 
-    void Push(int k, float dt)
-    {
-        Span(k, out int x0, out int z0, out int x1, out int z1);
-        for (int z = z0; z < z1; z++)
-            for (int x = x0; x < x1; x++)
-            {
-                int q = z * n + x; _qx[q] = Through(q, q + 1, Calmed(_qx, q, 1, x), dt); _qz[q] = Through(q, q + n, Calmed(_qz, q, n, z), dt);
-            }
-        // the sides it shares with a sleeping block are worked out too: the other two are its own anyway
-        if (x0 > 0 && !_awake[k - 1]) for (int z = z0; z < z1; z++) { int q = z * n + x0 - 1; _qx[q] = Through(q, q + 1, Calmed(_qx, q, 1, x0 - 1), dt); }
-        if (z0 > 0 && !_awake[k - blocks]) for (int x = x0; x < x1; x++) { int q = (z0 - 1) * n + x; _qz[q] = Through(q, q + n, Calmed(_qz, q, n, z0 - 1), dt); }
-    }
-
-    // A little of the flow before and behind (de Almeida et al. 2012): takes the ringing out from cell to cell.
-    // Thin water that runs fast does so in pulses, and flickers: more there. Not in slow water, which would never come to rest.
-    float Calmed(float[] f, int q, int step, int i)
-    {
-        if (i < 1 || i >= n - 2) return f[q];
-        float d = depth[q], side = 0.05f; if (d < 0.2f && d > Film) side += 0.15f * Mathf.Clamp01(2f - 10f * d) * Mathf.Clamp01(2f * Mathf.Abs(f[q]) / Mathf.Max(d, 0.01f) - 1f);
-        return f[q] + side * (f[q - step] - 2f * f[q] + f[q + step]);
-    }
-
-    float Through(int a, int b, float q, float dt)
-    {
-        float da = depth[a], db = depth[b];
-        if (da <= Film && db <= Film || IsSource(a) && IsSource(b)) return 0f;
-        float la = ground[a] + da, lb = ground[b] + db, h = Mathf.Max(la, lb) - Mathf.Max(ground[a], ground[b]);
-        if (h <= Film) return 0f;
-        float bed = Mathf.Max(rough[a], rough[b]);
-        q = (q + dt * kG * h * (la - lb) / cell) / (1f + dt * kDrag + dt * kG * bed * bed * Mathf.Abs(q) / (h * h * Cube(h)));
-        float most = h * Mathf.Min(kFastest, 0.2f * cell / dt); return Mathf.Clamp(q, -most, most);
-    }
-
-    // The cube root, to 1 in 500: the friction needs no more, and it is worked out a million times a second.
-    static float Cube(float x) { float y = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(x) / 3 + 0x2A514067); return (2f * y + x / (y * y)) * (1f / 3f); }
-
-    // No cell gives more than it has.
-    void Afford(int k, float dt)
-    {
-        Span(k, out int x0, out int z0, out int x1, out int z1);
-        for (int z = z0; z < z1; z++)
-            for (int x = x0; x < x1; x++)
-            {
-                int q = z * n + x; if (IsSource(q)) { _keep[q] = 1f; continue; }
-                float gives = Mathf.Max(_qx[q], 0f) + Mathf.Max(_qz[q], 0f) + (x > 0 ? Mathf.Max(-_qx[q - 1], 0f) : 0f) + (z > 0 ? Mathf.Max(-_qz[q - n], 0f) : 0f);
-                float has = depth[q] * cell / dt; _keep[q] = gives > has ? has / gives : 1f;
-            }
-    }
-
     // What really goes through a side: as much as the cell it comes from can pay for.
     float Real(float q, int from, int to) => q > 0f ? q * Share(from) : q * Share(to);
     float Share(int q) => IsSource(q) ? 1f : _keep[q];
-
-    void Pour(int k, float dt)
-    {
-        Span(k, out int x0, out int z0, out int x1, out int z1); _dry[k] += dt; float most = 0f, held = 0f;
-        for (int z = z0; z < z1; z++)
-            for (int x = x0; x < x1; x++)
-            {
-                int q = z * n + x; if (IsSource(q)) continue;
-                float into = -Real(_qx[q], q, q + 1) - Real(_qz[q], q, q + n);
-                if (x > 0) into += Real(_qx[q - 1], q - 1, q);
-                if (z > 0) into += Real(_qz[q - n], q - n, q);
-                into = into / cell + _fed[q];
-                float lack = hold[q] - kSlack - ground[q] - depth[q]; if (lack > 0f) { lack = Mathf.Min(2f * lack, 0.05f); into += lack; held += lack; }   // (never for NaN)
-                float now = depth[q] + into * dt, by = Mathf.Abs(into); if (by > most) most = by;
-                if (now < 0.012f) now -= 0.0005f * dt;   // the last of it sinks into the ground
-                depth[q] = Mathf.Max(now, 0f);
-                if (now <= Film) continue;
-                _wanted[k] = true; _dry[k] = 0f;
-                if (by < kCalm) continue;
-                if (x == x0) Near(k - 1, x > 0); if (x == x1 - 1) Near(k + 1, x + 1 < n - 1); if (z == z0) Near(k - blocks, z > 0); if (z == z1 - 1) Near(k + blocks, z + 1 < n - 1);
-            }
-        _held[k] = held; _calm[k] = most > kCalm ? 0f : _calm[k] + dt;
-    }
-    void Near(int k, bool there) { if (there) _wanted[k] = true; }
 }

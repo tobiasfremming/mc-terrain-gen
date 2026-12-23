@@ -50,9 +50,9 @@ Shader "MarchingCubes/GemsSplash"
 
             half4 Frag(Varyings i) : SV_Target
             {
-                float kind = i.kind.x, chance = i.kind.y, age = i.uv.z, r = length(i.uv.xy), a; float3 c; Light sun = GetMainLight();
+                float kind = i.kind.x, chance = i.kind.y, age = i.uv.z, r = length(i.uv.xy), a; float3 c; Light sun = GemsSun();
                 float eyeZ = LinearEyeDepth(SampleSceneDepth(GetNormalizedScreenSpaceUV(i.positionCS)), _ZBufferParams), here = -TransformWorldToView(i.positionWS).z;
-                float3 V = normalize(_WorldSpaceCameraPos - i.positionWS), sky = SampleSH(float3(0, 1, 0)); float ahead = pow(saturate(dot(-V, sun.direction)), 6.0);   // against the sun water in the air lights up
+                float3 V = normalize(_WorldSpaceCameraPos - i.positionWS), sky = GemsSkyLight(float3(0, 1, 0)); float ahead = pow(saturate(dot(-V, sun.direction)), 6.0);   // against the sun water in the air lights up
                 if (kind < 0.5)
                 {
                     a = smoothstep(1.0, 0.55, r) * 0.75; float spark = smoothstep(0.55, 0.0, length(i.uv.xy - float2(-0.25, 0.3)));

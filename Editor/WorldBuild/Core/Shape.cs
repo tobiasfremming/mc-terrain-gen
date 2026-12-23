@@ -70,7 +70,7 @@ namespace WorldBuild
 
             foreach (int m in mouths)
             {
-                double flow = w.flow[m]; if (flow < least) break; int mouth = w.receiver[m];
+                Rows.Stop.ThrowIfCancellationRequested(); double flow = w.flow[m]; if (flow < least) break; int mouth = w.receiver[m];
                 int area = (int)(Math.Min(s.deltaSize * flow * Math.Min(Math.Max(w.sediment[m] / flow / usual, 0.5), 2.5), 2.6e7) / dx / dx); var cells = new List<(double c, int i)>();
                 Walk(mouth, size, j => o[j], j => (1 + Math.Max(0f, -z[j]) / 45.0) * Math.Exp(1.3 * shape[j]), null, area, cells); if (cells.Count < 30) continue;
                 double far = cells.Max(c => c.c); var mine = new HashSet<int>(cells.Select(c => c.i)); foreach (var (c, i) in cells) { z[i] = (float)(0.3 + 5 * Math.Pow(1 - c / far, 1.4)); delta[i] = true; sand[i] = 1f; }

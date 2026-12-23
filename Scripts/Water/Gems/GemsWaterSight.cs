@@ -11,7 +11,7 @@ public sealed partial class GemsWater
     public bool restUnseen = true;
     public bool InSight => _seen; public bool LightInSight => _lightSeen;   // the water itself; what it throws light on
 
-    GemsSight _sight; bool _seen = true, _lightSeen = true, _stirRests; float _unseen; readonly Vector4[] _planes = new Vector4[6]; static readonly Plane[] s_planes = new Plane[6];
+    GemsSight _sight; bool _seen = true, _lightSeen = true, _stirRests; float _unseen; readonly Vector4[] _planes = new Vector4[6]; static readonly Plane[] s_planes = new Plane[6]; static readonly Vector3[] s_corners = new Vector3[4];
     GemsSight.Depths _depths; bool _asking; int _depthsAt = -1000; Vector3 _depthsFrom, _depthsWay; MeshRenderer[] _seaTiles; float _tilesDue;
 
     void LookOut(float dt)
@@ -20,13 +20,14 @@ public sealed partial class GemsWater
         AskDepths(c); var from = c.transform; GemsSight.Depths d = _depths;
         if (d != null && (Time.frameCount - _depthsAt > 12 || (from.position - _depthsFrom).sqrMagnitude > 1f || Vector3.Dot(from.forward, _depthsWay) < 0.97f)) d = null;   // too old to go by
         GeometryUtility.CalculateFrustumPlanes(c, s_planes); for (int i = 0; i < 6; i++) { var n = s_planes[i].normal; _planes[i] = new Vector4(n.x, n.y, n.z, s_planes[i].distance); }
-        bool was = _seen || _lightSeen; _seen = _close || _sight.Any(_planes, 0f, 1.5f, d);
+        var view = new Bounds(from.position, Vector3.zero); c.CalculateFrustumCorners(new Rect(0f, 0f, 1f, 1f), c.farClipPlane, Camera.MonoOrStereoscopicEye.Mono, s_corners); foreach (var v in s_corners) view.Encapsulate(from.TransformPoint(v));
+        bool was = _seen || _lightSeen; _seen = _close || _sight.Any(_planes, 0f, 1.5f, d, view);
         if (_seen) _lightSeen = true;
         else
         {
             // the light off it falls on what stands beside it, the further away the lower the sun
             var sun = RenderSettings.sun; float up = sun == null ? 0.5f : Mathf.Max(-sun.transform.forward.y, 0.05f), side = Mathf.Min(7f * Mathf.Sqrt(1f - Mathf.Min(up * up, 1f)) / up, 40f);
-            _lightSeen = bounce > 0f && caustics > 0f && _sight.Any(_planes, side, 7f, d);
+            _lightSeen = bounce > 0f && caustics > 0f && _sight.Any(_planes, side, 7f, d, view);
         }
         _unseen = _seen ? 0f : _unseen + dt; if (!was && (_seen || _lightSeen)) _causticTurn = 2;   // all three depths at once, they are old
     }

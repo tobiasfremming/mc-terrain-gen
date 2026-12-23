@@ -31,24 +31,7 @@ public static class WindFlowSolver
 
         int max = 6 * Math.Max(n, m);
         float worst = 0f, enough = 5e-4f * mean;
-        for (int it = 0; it < max; it++)
-        {
-            worst = 0f;
-            for (int colour = 0; colour < 2; colour++)
-                for (int j = 1; j <= m; j++)
-                    for (int c = j * w + 1 + ((j + colour + 1) & 1), end = j * w + n; c <= end; c += 2)
-                    {
-                        float ke = east[c], kw = east[c - 1], kn = north[c], ks = north[c - w], pa = a[c], pb = b[c], k = inv[c];
-                        float na = ke * (1f + a[c + 1] - pa) - kw * (1f + pa - a[c - 1]) + kn * (a[c + w] - pa) - ks * (pa - a[c - w]);
-                        float nb = ke * (b[c + 1] - pb) - kw * (pb - b[c - 1]) + kn * (1f + b[c + w] - pb) - ks * (1f + pb - b[c - w]);
-                        a[c] = pa + na * k; b[c] = pb + nb * k;
-                        if (na < 0f) na = -na;
-                        if (nb < 0f) nb = -nb;
-                        if (na > worst) worst = na;
-                        if (nb > worst) worst = nb;
-                    }
-            if (worst < enough) break;
-        }
+        worst = WindFlowFast.Sweep(east, north, inv, a, b, n, m, max, enough);
         for (int j = 0; j < m; j++)
             for (int i = 0; i < n; i++)
             {

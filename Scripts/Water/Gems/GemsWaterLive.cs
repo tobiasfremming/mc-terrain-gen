@@ -626,7 +626,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
             m.SetVector(kEye, _eyePlane); m.SetVector(kDim, new Vector4(dim.x, dim.y, dim.z, level)); m.SetVector(kDeepColour, deep); m.SetFloat(kShafts, shafts); m.SetTexture(kShaftMap, _shaftMap); m.SetVector(kShaftRect, rect);
         }
         FillGround(_underMat);
-        if (_splash != null) { var m = _splash.Look; m.SetVector(kEye, _eyePlane); m.SetVector(kDim, new Vector4(dim.x, dim.y, dim.z, level)); m.SetVector(kDeepColour, deep); }
+        if (_splash != null) { var m = _splash.Look; m.SetFloat(kDark, dark); m.SetVector(kEye, _eyePlane); m.SetVector(kDim, new Vector4(dim.x, dim.y, dim.z, level)); m.SetVector(kDeepColour, deep); }
 
         bool under = _under > 0.02f; if (under && !_wasUnder) _bubbles = Mathf.Max(_bubbles, 1f - 0.8f * Mathf.InverseLerp(0.6f, 1f, _wet)); _wasUnder = under;   // bobbing up and down is not diving in
         _wet = under ? 1f : Mathf.MoveTowards(_wet, 0f, dt / 4f); _bubbles = Mathf.MoveTowards(_bubbles, 0f, dt / 1.3f);

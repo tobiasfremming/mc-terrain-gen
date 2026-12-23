@@ -10,9 +10,16 @@ namespace WorldBuild
         static int DX(int d) => d == 0 || d == 1 || d == 7 ? 1 : d == 2 || d == 6 ? 0 : -1;
         static int DZ(int d) => d == 0 || d == 4 ? 0 : d < 4 ? 1 : -1;
 
+        // Compiled versions, set by FlowBurst in Unity; without them the plain ones below run
+        public delegate int FloodCall(float* z, byte* outlet, int W, int H, int step, float* filled, int* receiver, int* order, int* work);
+        public delegate void AccumulateCall(int* receiver, int* order, int count, float* q);
+        public static FloodCall FastFlood; public static AccumulateCall FastAccumulate;
+        public static int Flood(float* z, byte* outlet, int W, int H, int step, float* filled, int* receiver, int* order, int* work) { var f = FastFlood; return f != null ? f(z, outlet, W, H, step, filled, receiver, order, work) : PlainFlood(z, outlet, W, H, step, filled, receiver, order, work); }
+        public static void Accumulate(int* receiver, int* order, int count, float* q) { var f = FastAccumulate; if (f != null) f(receiver, order, count, q); else PlainAccumulate(receiver, order, count, q); }
+
         // Fills every hollow to its lowest rim, from the outlets inwards. receiver: the neighbour a cell drains to, -1 at outlets;
         // order: receivers before the cells that drain to them. work: 4 * W * H. Returns how many cells the order holds.
-        public static int Flood(float* z, byte* outlet, int W, int H, int step, float* filled, int* receiver, int* order, int* work)
+        public static int PlainFlood(float* z, byte* outlet, int W, int H, int step, float* filled, int* receiver, int* order, int* work)
         {
             int n = W * H, k = 0, size = 0; float* key = (float*)work; int* cell = work + n; int* seen = work + 2 * n; int* pos = work + 3 * n;
             for (int i = 0; i < n; i++) { receiver[i] = -1; seen[i] = 0; pos[i] = 0; }
@@ -71,7 +78,7 @@ namespace WorldBuild
         }
 
         // q: each cell's own rain in, everything that runs through it out
-        public static void Accumulate(int* receiver, int* order, int count, float* q)
+        public static void PlainAccumulate(int* receiver, int* order, int count, float* q)
         {
             for (int t = count - 1; t >= 0; t--) { int i = order[t], r = receiver[i]; if (r >= 0) q[r] += q[i]; }
         }

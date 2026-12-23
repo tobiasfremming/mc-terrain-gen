@@ -15,3 +15,12 @@ Config/WindSystem/WorldMap.bytes.meta
 Tools~/PlantSnow/bin/
 Tools~/PlantSnow/obj/
 Tools~/PlantSnow/__pycache__/
+
+# WorldLab: the generated world, made by Marching Cubes / World Build (WORLD_LAB.md)
+Config/WorldLab/*.bytes
+Config/WorldLab/*.bytes.meta
+Config/WorldLab/History~/
+Config/WorldLab/Places.txt
+Config/WorldLab/Places.txt.meta
+Config/WorldLab/Saved.json
+Config/WorldLab/Saved.json.meta

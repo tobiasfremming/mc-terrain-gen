@@ -3,6 +3,7 @@
     "references": [
         "TerrainGen.Runtime",
         "TerrainGen.LSystem",
+        "TerrainGen.WorldBuild",
         "Unity.RenderPipelines.Core.Runtime",
         "Unity.RenderPipelines.Universal.Runtime"
     ],

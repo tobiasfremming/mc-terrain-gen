@@ -2,6 +2,7 @@
     "name": "TerrainGen.Runtime",
     "rootNamespace": "",
     "references": [
+        "TerrainGen.Fast",
         "TerrainGen.LSystem",
         "Unity.AI.Navigation",
         "Unity.RenderPipelines.Core.Runtime",

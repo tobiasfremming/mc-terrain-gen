@@ -192,9 +192,17 @@ Shader "Hidden/MarchingCubes/GemsCaustics"
                     int2 o = int2(k & 1, k >> 1); float2 v = _GemsHalf.Load(int3(min(a + o, int2(_GemsHalfSize.zw) - 1), 0)).rg;
                     if (v.g <= 0.0) v.g = 1e6;   // sky
                     float off = abs(v.g - z) / z, w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) * saturate(1.0 - off * 25.0); sum += v.r * w; of += w;
-                    if (off < best) { best = off; light = v.r; }
                 }
                 if (of > 0.01) light = sum / of;
+                else   // the edge of a thing: none of the four is on it. Look one further out; light from what lies behind it would draw a line round it
+                {
+                    [loop] for (int m = 0; m < 16; m++)
+                    {
+                        float2 v = _GemsHalf.Load(int3(clamp(a + int2(m & 3, m >> 2) - 1, 0, int2(_GemsHalfSize.zw) - 1), 0)).rg; float off = v.g <= 0.0 ? 1.0 : abs(v.g - z) / z;
+                        if (off < best) { best = off; light = v.r; }
+                    }
+                    light *= saturate(2.0 - best * 25.0);
+                }
                 if (light <= 0.0) return 0;
                 float2 suv = (at + 0.5) / _GemsHalfSize.xy; float3 p = ComputeWorldSpacePosition(suv, raw, UNITY_MATRIX_I_VP), N = LoadSceneNormals(at);
                 Light here = GetMainLight(TransformWorldToShadowCoord(p));

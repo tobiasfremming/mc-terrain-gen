@@ -16,13 +16,13 @@ namespace WorldBuild
             float[] F(float wave, int octaves, int k) => WorldNoise.Fbm(size, 0, 0, km, wave, octaves, k + noise);
 
             Tell(0.8f, "Coasts and relief"); var map = WorldNoise.WorldMap(size, cell, seed); float[] rough = Without(map, size, 8f / km), fine = Without(map, size, 2.2f / km);
-            float[] bx = F(26f, 4, 54), bz = F(26f, 4, 53), cx = F(9f, 3, 56), cz = F(9f, 3, 55), z = new float[n], volcanism = new float[n], front = new float[n];
+            float[] bx = F(26f, 4, 54), bz = F(26f, 4, 53), cx = F(9f, 3, 56), cz = F(9f, 3, 55), z = new float[n], volcanism = new float[n], front = new float[n], plate = new float[n];
             Rows.Run(H, (a, b) =>       // nothing stays ruler-straight
             {
                 for (int i = a * W; i < b * W; i++)
                 {
                     float x = i % W + (5.5f * bx[i] + 2.5f * cx[i] - rough[i]) / km, y = i / W + (5.5f * bz[i] + 2.5f * cz[i] + rough[i]) / km; x = Math.Min(Math.Max(x, 0f), W - 1); y = Math.Min(Math.Max(y, 0f), H - 1); int ix = (int)x, iy = (int)y, k = iy * W + ix, r = ix + 1 < W ? 1 : 0, u = iy + 1 < H ? W : 0; float fx = x - ix, fy = y - iy;
-                    float At(float[] g) => (g[k] * (1f - fx) + g[k + r] * fx) * (1f - fy) + (g[k + u] * (1f - fx) + g[k + u + r] * fx) * fy; z[i] = At(p.height); volcanism[i] = At(p.volcanism); front[i] = At(p.distance);
+                    float At(float[] g) => (g[k] * (1f - fx) + g[k + r] * fx) * (1f - fy) + (g[k + u] * (1f - fx) + g[k + u + r] * fx) * fy; z[i] = At(p.height); volcanism[i] = At(p.volcanism); front[i] = At(p.distance); plate[i] = p.plate[(int)(y + 0.5f) * W + (int)(x + 0.5f)];
                 }
             });
             front = Grid.Blur(front, size, 1f); z = Grid.Blur(z, size, 0.8f / km); float[] bend = F(14f, 3, 3), calm = F(38f, 3, 73);
@@ -34,7 +34,7 @@ namespace WorldBuild
             }
             var sorted = (float[])z.Clone(); Array.Sort(sorted); float level = Math.Min(Math.Max(sorted[(int)((1f - s.landShare - 0.01f) * (n - 1))], -110f), 70f); for (int i = 0; i < n; i++) z[i] -= level;
 
-            Tell(0.88f, "The new land's climate"); var land = new Land { size = size, cell = cell, height = z, volcanism = volcanism, noiseHeat = new float[n], noiseRain = new float[n], noisePressure = new float[n] };
+            Tell(0.88f, "The new land's climate"); var land = new Land { size = size, cell = cell, height = z, volcanism = volcanism, plate = plate, noiseHeat = new float[n], noiseRain = new float[n], noisePressure = new float[n] };
             WorldNoise.ClimateNoises(size, cell, seed, land.noiseHeat, land.noiseRain, land.noisePressure); var c = Climate.FromHeight(z, land); land.rain = c.rain; land.temperature = c.temperature; Tell(1f, "The new land"); return land;
         }
 

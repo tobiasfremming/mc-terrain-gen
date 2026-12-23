@@ -6,18 +6,23 @@
     <TargetFramework>net8.0</TargetFramework>
     <LangVersion>9</LangVersion>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Optimize>true</Optimize>
     <InvariantGlobalization>true</InvariantGlobalization>
     <TieredCompilation>false</TieredCompilation>
     <NoWarn>CS0649;CS0436;NU1702;CS8632;MSB3277</NoWarn>
     <UnityData Condition="'$(UnityData)' == ''">C:\Program Files\Unity\Hub\Editor\6000.2.6f2\Editor\Data</UnityData>
     <TG>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..'))</TG>
+    <Packages Condition="'$(Packages)' == ''">$(TG)\..\..\Library\ScriptAssemblies</Packages>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(TG)\Scripts\WindSystem\*.cs" Exclude="$(TG)\Scripts\WindSystem\WindSystem.cs;$(TG)\Scripts\WindSystem\WindSystemSettings.cs;$(TG)\Scripts\WindSystem\WindLab.cs" />
+    <Compile Include="$(TG)\Scripts\Fast\WindFlowFast.cs" />
     <Compile Include="$(TG)\Scripts\WorldDomain\WorldDomainMaps.cs;$(TG)\Scripts\WorldDomain\WorldDomainSettings.cs" />
     <Compile Include="$(TG)\Tests\EditMode\WindModelTests.cs;$(TG)\Tests\EditMode\WeatherTests.cs" />
     <Compile Include="..\CreatureHarness\MiniNUnit.cs;Program.cs;Climate.cs;DomainPort.cs" />
     <Reference Include="UnityEngine.CoreModule"><HintPath>$(UnityData)\Managed\UnityEngine\UnityEngine.CoreModule.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="Unity.Burst"><HintPath>$(Packages)\Unity.Burst.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="Unity.Mathematics"><HintPath>$(Packages)\Unity.Mathematics.dll</HintPath><Private>true</Private></Reference>
   </ItemGroup>
 </Project>

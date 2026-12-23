@@ -50,56 +50,14 @@ public sealed class SnowLand : IDisposable
     }
     public static float Smooth(float a, float b, float x) { x = Mathf.Clamp01((x - a) / (b - a)); return x * x * (3f - 2f * x); }
 
-    static readonly int[] kNear = { 1, 2, 3, 5, 8, 13, 20 }, kFar = { 1, 2, 3, 5 };
-
     // h: heights of n x n cells (m); wind at each place. Pure.
     public static void Lay(float[] h, float cell, Func<int, int, Vector2> wind, float[] share, float[] open, int first)
     {
-        int n = N; var steps = cell > 2f * Cell ? kFar : kNear;
-        float H(float i, float j)
-        {
-            i = Mathf.Clamp(i, 0f, n - 1.001f); j = Mathf.Clamp(j, 0f, n - 1.001f); int a = (int)i, b = (int)j, k = b * n + a; i -= a; j -= b;
-            return Mathf.Lerp(Mathf.Lerp(h[k], h[k + 1], i), Mathf.Lerp(h[k + n], h[k + n + 1], i), j);
-        }
-        for (int j = 0; j < n; j++)
-            for (int i = 0; i < n; i++)
-            {
-                float here = h[j * n + i]; var v = wind(i, j); float speed = v.magnitude, k = Smooth(2.5f, 11f, speed); var d = speed > 1e-3f ? v / speed : Vector2.right;
-                float gx = (H(i + 1, j) - H(i - 1, j)) / (2f * cell), gz = (H(i, j + 1) - H(i, j - 1)) / (2f * cell), steep = Mathf.Sqrt(gx * gx + gz * gz), up = gx * d.x + gz * d.y;
-                float shelter = 0f; int from = 1; foreach (int s in steps) { float a = (H(i - d.x * s, j - d.y * s) - here) / (s * cell); if (a > shelter) { shelter = a; from = s; } }
-                // it is calm in the lee: what brings the snow is the wind over the crest before it
-                float brings = Smooth(2.5f, 11f, Mathf.Max(speed, wind(Mathf.RoundToInt(i - d.x * from), Mathf.RoundToInt(j - d.y * from)).magnitude));
-                float Crest(float x, float z) => (H(x, z) - 0.5f * (H(x - 2f * d.x, z - 2f * d.y) + H(x + 2f * d.x, z + 2f * d.y))) / (2f * cell);
-                float ring = 0f; for (int a = 0; a < 8; a++) ring += H(i + 2f * Mathf.Cos(a * Mathf.PI / 4f), j + 2f * Mathf.Sin(a * Mathf.PI / 4f));
-                float hollow = (0.125f * ring - here) / (2f * cell), crest = Crest(i, j), lee = Smooth(0.10f, 0.55f, shelter);
-                float free = Mathf.Clamp01(0.12f + 1.7f * Mathf.Max(up, 0f) + 3.5f * Mathf.Max(crest, 0f)) * (1f - lee) * k;
-                float behind = up < 0f ? Smooth(0.06f, 0.25f, Crest(i - 1.5f * d.x, j - 1.5f * d.y)) : 0f;     // the edge that grows over the lee side
-                float load = brings * (1.5f * lee + 1.0f * behind) + 0.9f * Smooth(0.03f, 0.22f, hollow);
-                // steep faces keep little: it lies at their foot
-                float foot = 0f;
-                if (steep < 0.9f && steep > 0.03f) for (int s = 1; s <= 3; s++)
-                {
-                    float x = i + gx / steep * s, z = j + gz / steep * s; float ax = (H(x + 1, z) - H(x - 1, z)) / (2f * cell), az = (H(x, z + 1) - H(x, z - 1)) / (2f * cell);
-                    foot = Mathf.Max(foot, Smooth(0.85f, 1.5f, Mathf.Sqrt(ax * ax + az * az)) * (1.2f - 0.3f * s));
-                }
-                share[first + j * n + i] = Mathf.Clamp((1f - 0.95f * free) * (1f + load + 0.8f * foot * (1f - Smooth(0.6f, 0.9f, steep))) * (1f - 0.9f * Smooth(0.85f, 1.6f, steep)), 0.04f, 3f);
-                open[first + j * n + i] = free * (1f - Smooth(1.0f, 1.8f, steep));
-            }
-        // no edge as sharp as a cell: that would be stairs up every crest. As logarithms, so that thin and deep give way alike
-        for (int k = first; k < first + n * n; k++) share[k] = Mathf.Log(share[k]);
-        for (int pass = 0; pass < 2; pass++) { Soften(share, first, 1, n); Soften(share, first, n, n); }
-        for (int k = first; k < first + n * n; k++) share[k] = Mathf.Exp(share[k]);
+        const int m = SnowLayFast.Margin, w = N + 2 * m; var blows = _blows ??= new Vector2[w * w];
+        for (int j = 0; j < w; j++) for (int i = 0; i < w; i++) blows[j * w + i] = wind(i - m, j - m);
+        SnowLayFast.Lay(h, cell, cell > 2f * Cell, blows, share, open, first, N);   // the rules are there
     }
-
-    static void Soften(float[] v, int first, int step, int n)
-    {
-        int across = step == 1 ? n : 1;
-        for (int j = 0; j < n; j++)
-        {
-            int k = first + j * across; float before = v[k];
-            for (int i = 0; i < n; i++, k += step) { float here = v[k], next = i < n - 1 ? v[k + step] : here; v[k] = 0.25f * (before + next) + 0.5f * here; before = here; }
-        }
-    }
+    [ThreadStatic] static Vector2[] _blows;
 
     // ---- the thread ---------------------------------------------------------------------------------------------------
 

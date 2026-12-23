@@ -40,6 +40,13 @@ public class GemsSightTests
         Assert.IsTrue(s.Any(Planes(m), 0f, 1.5f, d));
     }
 
+    [Test] public void Looking_at_the_sky_no_sea_is_in_sight()   // seen in GemsWaterLab: the long boxes of the open sea got past the planes
+    {
+        var eye = new Vector3(-10f, 14f, 75f); var planes = new[] { new Vector4(0.698f, 0.714f, 0.062f, -7.693f), new Vector4(-0.698f, 0.714f, 0.062f, -21.65f), new Vector4(0f, 0.574f, -0.819f, 53.406f), new Vector4(0f, 0.423f, 0.906f, -73.89f), new Vector4(0f, 0.996f, 0.087f, -20.583f), new Vector4(0f, -0.996f, -0.087f, 12087.89f) };
+        var view = new Bounds(eye, Vector3.zero); foreach (float x in new[] { -12300f, 12300f }) { view.Encapsulate(eye + new Vector3(x, 11350f, 7950f)); view.Encapsulate(eye + new Vector3(x, 12550f, -5850f)); }
+        Assert.IsFalse(Land(0f, true).Any(planes, 0f, 1.5f, null, view)); view.Encapsulate(new Vector3(-10f, -5f, 75f)); Assert.IsTrue(Land(0f, true).Any(planes, 0f, 1.5f, null, view));
+    }
+
     [Test] public void The_sea_under_the_land_is_not_seen()
     {
         var inland = Land(0f); Assert.IsFalse(inland.Sea(-50f, -50f, 80f, 80f)); Assert.IsFalse(inland.Near(new Vector2(5f, 5f), 6f)); Assert.IsTrue(inland.Near(new Vector2(14f, 20f), 6f));

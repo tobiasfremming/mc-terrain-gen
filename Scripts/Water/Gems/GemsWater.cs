@@ -25,6 +25,11 @@ public sealed partial class GemsWater : MonoBehaviour
 
     [Tooltip("Height (m, world) of the sea. Water at this height is the sea, with its waves; all other water is fresh. Read when it is built.")]
     public float seaLevel;
+    public const float NoSea = 1e5f;   // as seaLevel: there is no sea here, all the water is fresh
+    [Tooltip("Middle (world x, z) of the square that Build reads. Read when it is built.")]
+    public Vector2 middle;
+    [Tooltip("1 = no daylight comes here, as in a cave: only lamps light the water.")]
+    [Range(0f, 1f)] public float dark;
 
     [Header("Depth (m of still water)")]
     [Tooltip("Where the waves come to rest. Below 0 they still lap a little up the shore.")]
@@ -112,7 +117,7 @@ public sealed partial class GemsWater : MonoBehaviour
     const float kSmallShare = 0.61f;   // sqrt(15 / 40): the small waves' heights are set as for the chapter's 15
 
     // ground: world height (m) at world (x, z). solid: the same with the rocks in it, for the foam (null = no rocks). still: the still water there.
-    // All three are read once, over a square of `size` metres round the origin; past it its edge goes on. They run on several threads: no Unity objects in them.
+    // All three are read once, over a square of `size` metres round `middle`; past it its edge goes on. They run on several threads: no Unity objects in them.
     // The sea has edges of `edge` metres within `fine` metres of the camera, then wider and wider ones out to `reach`. captureFrom: where the mirror looks from.
     public void Build(Func<Vector2, float> ground, Func<Vector2, float> solid, Func<Vector2, GemsStill> still, float size, float edge, float fine, float reach, Vector3 captureFrom)
     {
@@ -142,7 +147,7 @@ public sealed partial class GemsWater : MonoBehaviour
         for (int i = 0; i < 3; i++) _rays[i] = Rays(kRays[i]); _cmd = new CommandBuffer { name = "Gems caustics" };
 
         _sea = new GameObject("Sea") { hideFlags = HideFlags.DontSave }.transform; _sea.SetParent(transform, false);
-        Tiles(edge, fine, reach);
+        if (seaLevel < NoSea) Tiles(edge, fine, reach);
         Patch(heights, stills, n, size);
         Bouncing(size); Near(); StartEye(_meshes.Find(m => m.name == "Whole screen")); StartStir();
 
@@ -150,7 +155,7 @@ public sealed partial class GemsWater : MonoBehaviour
         pg.transform.SetParent(transform, false);
         // A camera, not a ReflectionProbe: the project's quality settings turn realtime probes off.
         _eye = pg.AddComponent<Camera>();
-        _eye.enabled = false; _eye.nearClipPlane = 0.1f; _eye.farClipPlane = 1000f; _eye.allowHDR = true;
+        _eye.enabled = false; if (dark > 0f) { _eye.clearFlags = CameraClearFlags.SolidColor; _eye.backgroundColor = Color.black; } _eye.nearClipPlane = 0.1f; _eye.farClipPlane = 1000f; _eye.allowHDR = true;
         _env = Cube(256); _sky = Cube(64); for (int i = 0; i < Mathf.Min(pools.Length, 2); i++) _poolEnv[i] = Cube(128);
         Capture(); _lit = Lit();
         Restart();
@@ -169,6 +174,7 @@ public sealed partial class GemsWater : MonoBehaviour
     }
 
     // By itself, when the light has turned or somebody has dug: one side of one cube a frame, into a spare that then takes its place, so nobody waits for it.
+    Vector3 _lampAt = Vector3.one * 1e6f;
     const float kRelook = 3f;   // s between two of these
     int _turn = -1; bool _changed; float _relookAt; Vector4 _lit; readonly RenderTexture[] _spare = new RenderTexture[4];
     static Vector4 Lit() { var s = RenderSettings.sun; if (s == null) return Vector4.zero; Vector3 d = s.transform.forward; return new Vector4(d.x, d.y, d.z, s.isActiveAndEnabled ? s.intensity * s.color.linear.grayscale : 0f); }
@@ -177,7 +183,8 @@ public sealed partial class GemsWater : MonoBehaviour
         if (_turn < 0)
         {
             if (Time.unscaledTime < _relookAt) return;
-            Vector4 now = Lit(); if (!_changed && Vector3.Angle(now, _lit) < 2f && Mathf.Abs(now.w - _lit.w) < 0.05f * Mathf.Max(_lit.w, 0.1f)) return;
+            Vector4 now = Lit(); var c = dark > 0f ? Camera.main : null; if (c != null && (c.transform.position - _lampAt).sqrMagnitude > 9f) { _lampAt = c.transform.position; _changed = true; }   // the lamp is carried about
+            if (!_changed && Vector3.Angle(now, _lit) < 2f && Mathf.Abs(now.w - _lit.w) < 0.05f * Mathf.Max(_lit.w, 0.1f)) return;
             _lit = now; _changed = false; _turn = 0;
         }
         int k = _turn / 6, side = _turn % 6; var into = k == 0 ? _env : k == 1 ? _sky : _poolEnv[k - 2];
@@ -299,7 +306,8 @@ public sealed partial class GemsWater : MonoBehaviour
         m.SetVector(kDepths, new Vector4(calmDepth, fullWaveDepth, opaqueDepth, fullReflectionDepth));
     }
 
-    void Place(Material m) { m.SetFloat(kSea, seaLevel); m.SetVector(kRect, _groundRect); m.SetTexture(kLevels, _levels); m.SetTexture(kFlow, _flow); m.SetVector(kLip, lip); m.SetTexture(kStirMap, _stir[0]); m.SetVector(kStirRect, StirRect(_stirAt)); m.SetVector(kNear, _nearAt); }
+    static readonly int kDark = Id("_GemsDark");
+    void Place(Material m) { m.SetFloat(kDark, dark); m.SetFloat(kSea, seaLevel); m.SetVector(kRect, _groundRect); m.SetTexture(kLevels, _levels); m.SetTexture(kFlow, _flow); m.SetVector(kLip, lip); m.SetTexture(kStirMap, _stir[0]); m.SetVector(kStirRect, StirRect(_stirAt)); m.SetVector(kNear, _nearAt); }
 
     // The speed (m/s) of a breaking crest's foam: over half that of the middle wave.
     float CrestSpeed => 0.55f * Mathf.Sqrt(GemsWaves.Gravity * waves.medianLength / GemsWaves.TwoPi);
@@ -364,14 +372,14 @@ public sealed partial class GemsWater : MonoBehaviour
     {
         _bounceMat = Made(causticMap);
         var mesh = new Mesh { name = "Whole screen", hideFlags = HideFlags.HideAndDontSave, vertices = new[] { new Vector3(-1f, -1f), new Vector3(-1f, 3f), new Vector3(3f, -1f) }, triangles = new[] { 0, 1, 2 } };
-        mesh.bounds = new Bounds(Vector3.zero, Vector3.one * size); _meshes.Add(mesh);
+        mesh.bounds = new Bounds(new Vector3(middle.x, 0f, middle.y), new Vector3(size, 4000f, size)); _meshes.Add(mesh);
         _bouncePass = new BouncePass { material = _bounceMat, renderPassEvent = RenderPassEvent.BeforeRenderingTransparents, requiresIntermediateTexture = true };
     }
 
     // Do(0..n-1) on all cores. Threads of our own: long work on the thread pool has crashed Mono here before.
     public static void Rows(int n, Action<int> Do)
     {
-        int next = -1; Exception wrong = null; var t = new System.Threading.Thread[Mathf.Clamp(SystemInfo.processorCount - 1, 1, 16)];
+        int next = -1; Exception wrong = null; var t = new System.Threading.Thread[Mathf.Clamp(Environment.ProcessorCount - 1, 1, 16)];
         for (int i = 0; i < t.Length; i++)
         {
             t[i] = new System.Threading.Thread(() => { try { for (int j; (j = System.Threading.Interlocked.Increment(ref next)) < n;) Do(j); } catch (Exception e) { wrong = e; } });
@@ -383,9 +391,9 @@ public sealed partial class GemsWater : MonoBehaviour
 
     float[] Bake(float size, Func<Vector2, float> solid, out GemsStill[] stills, out int cells)
     {
-        int n = Mathf.Clamp(Mathf.CeilToInt(size / 0.3f), 64, 1024); float x0 = -size * 0.5f, z0 = -size * 0.5f;
+        int n = Mathf.Clamp(Mathf.CeilToInt(size / 0.3f), 64, 1024); float x0 = middle.x - size * 0.5f, z0 = middle.y - size * 0.5f;
         var h = new Vector2[n * n]; var g = new float[n * n]; var s = new GemsStill[n * n];
-        _still(Vector2.zero);   // whatever it works out once, before the threads ask
+        _still(middle);   // whatever it works out once, before the threads ask
         Rows(n, j =>
         {
             for (int i = 0; i < n; i++)
@@ -465,7 +473,7 @@ public sealed partial class GemsWater : MonoBehaviour
                     {
                         if (at.TryGetValue(q, out int k)) return k;
                         at.Add(q, k = v.Count); uv.Add(new Vector2(cell, storey));
-                        v.Add(new Vector3((q % n + 0.5f) * cell - size * 0.5f, Level(q), (q / n + 0.5f) * cell - size * 0.5f)); return k;
+                        v.Add(new Vector3(middle.x + (q % n + 0.5f) * cell - size * 0.5f, Level(q), middle.y + (q / n + 0.5f) * cell - size * 0.5f)); return k;
                     }
                     for (int j = by; j < Mathf.Min(by + block, n - 1); j++)
                         for (int i = bx; i < Mathf.Min(bx + block, n - 1); i++)

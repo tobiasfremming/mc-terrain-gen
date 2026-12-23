@@ -65,6 +65,8 @@ public class CaveLab : MonoBehaviour
              "Its window starts on the search centre and moves to a site outside it when you go there; springs sit at the cave stream heads and fall tops. " +
              "Keys: K spring where you look, J rain, H fast-forward, R digs.")]
     public bool useWaterField = true;
+    [Tooltip("The Gems water (GemsCaveLake) in the lake nearest you, in place of all the other water here. Under trial: the streams and the other lakes stay dry. Read at Start.")]
+    public bool gemsLake;
     public ComputeShader waterFieldSim, waterFieldColumns;
     public Shader waterFieldShader;
     [Tooltip("The water field's surface (null: by name / path).")]
@@ -857,6 +859,7 @@ public class CaveLab : MonoBehaviour
     void RegisterLakes(CaveNetwork net)
     {
         _net = net;
+        if (gemsLake) { StartGemsLake(); return; }
         if (useWaterField) { StartWaterField(new Vector3(searchCentre.x, caves.shellAlt, searchCentre.y)); return; }
         if (caveLake == null) return;
         StartCoroutine(PourLakes(net));
@@ -1069,6 +1072,14 @@ public class CaveLab : MonoBehaviour
     public WaterField Water => _water != null ? _water.Field : null;
     public IReadOnlyList<Vector3> WaterSprings => _springAt;
 
+    GemsCaveLake _gems;
+    void StartGemsLake()
+    {
+        var f = FieldNow(); if (f == null) { Debug.LogError("[CaveLab] No physics field: no Gems lake."); return; }
+        var lakes = new List<GemsCaveLake.Lake>(); foreach (var (q, _) in LakeJobs(_net, _sites, caveLake, searchCentre, searchRadius)) lakes.Add(new GemsCaveLake.Lake { seed = q.seed, level = q.targetLevel, deep = q.depthBelow, size = q.boxSize });
+        var go = new GameObject("Gems cave lake"); go.transform.SetParent(transform, false); _gems = go.AddComponent<GemsCaveLake>(); _gems.Begin(p => f.Sample(p), lakes);
+    }
+
     void StartWaterField(Vector3 centre)
     {
         _water = WaterFieldDebugRenderer.Launch(transform, centre, waterFieldWindow, waterFieldSim, waterFieldColumns, waterFieldShader,
@@ -1160,6 +1171,8 @@ public class CaveLab : MonoBehaviour
 
     void OnDisable()
     {
+        if (_gems != null) Destroy(_gems.gameObject);
+        _gems = null;
         if (_water != null) Destroy(_water.gameObject);
         _water = null;
         _lakeQueue?.Cancel();
