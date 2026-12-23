@@ -10,6 +10,8 @@ the thin places and leaves wet ground. A shader that must stay clear of it sets 
 **Soft snow round the viewer**: `SnowField`, 72 m of 4.7 cm texels in three textures (top, thickness, prints), 18 m of 1.2 cm ones
 close by where a print has its shape, and a mesh of five rings raised to them, 30 m far.
 - Ground: whatever has a collider, drawn from above (`SnowGround`), when the window moves (every 3 m), a chunk's collider changes, or something else stands there (looked at every 2 s).
+  It is made of flat triangles half a metre wide, and even snow on them looked like stairs next to the terrain's smooth normals. So the snow lies over the ground blurred by the width of a cell (`CSSmooth`, `CSRound`,
+  when the ground is drawn): up to 3 cm off it, never under it, and not at stones and edges. The ground reaches 3.75 m further than the window (`Round`), for what counts what lies round a place.
 - Texels belong to places in the world: prints never move.
 - Trails are remembered (`SnowPrints`): not texels but every press, 44 bytes, the newest 100,000, for this run only; of many on one spot the last two. The windows are made
   of tiles (`SnowTiles`). One that comes in is laid and gets all its prints in one frame (one dispatch, a list of prints), the nearest first; until then it does not
@@ -24,6 +26,11 @@ close by where a print has its shape, and a mesh of five rings raised to them, 3
   world's clock, faster in wind and while it snows.
 - A foot goes down over 0.16 s, and the grass round it with it.
 - `FootprintEmitter` is switched off while the snow is deeper than 5 cm (`quietTerrainPrints`).
+
+**Little snow**: the soft surface is there only where the ground under it is as good as white; elsewhere it has holes, in the pattern of the ground's own snow and for the same depth, the weather's or what has drifted there
+(`SnowThin.hlsl`, for SnowSurface and SnowTerrain; the formula of `SkySnowSolid`, **change both**). So its edge is never the line where the two cut. What is packed in a print covers as if nobody had trod on it.
+
+Up to 3.5 cm the surface is lit as the ground with the prints in it (`SnowBody`): its mesh and the ground lie within mm of each other there, and whichever is in front must look the same.
 
 **Further off** nothing is laid on the ground: from 3 cm on the terrain itself is raised by the depth (`SnowRaise`, in `MC_TerrainPositionWS` and GrassLabGround), up to `thickest`. That follows from
 the place alone, so chunks and LODs stay closed. Over the last 7 m the soft surface goes over into it. Drifts are slopes from one small texture, laid down twice (`SkySnowDrift`), near and far. Trails: `SnowTrail`,
@@ -47,7 +54,8 @@ table of 64 texels (`CSMeadow`). Blades and table share `Shaders/Snow/SnowBlade.
 white is in the albedo, so `lit` goes down with it: both would count twice.
 
 **The generated terrain** knows nothing of snow: `SandTerrain` compiles for ten minutes, again for every changed byte in a file it includes. Its snow is a drawing of its own over the same chunks
-(`Shaders/Snow/SnowTerrain.shader`, `SnowOver`, `TerrainDrawList.Over`), three seconds to compile, only while snow lies. What SandTerrain still has is in two files to be left alone: `TerrainGround.hlsl`
+(`Shaders/Snow/SnowTerrain.shader`, `SnowOver`; `TerrainDrawList.Over` for pulled chunks, else `TerrainOver`: a further material on the chunks' own renderers, which costs nothing from frame to frame; MCChunkManager
+sets a chunk's material through it), three seconds to compile, only while snow lies. What SandTerrain still has is in two files to be left alone: `TerrainGround.hlsl`
 (vertices up and down: the snow's height, the same formula as `SnowRaise`, **change both**, `ground_check.py` compares them; and `_GroundMap`, any height C# likes round the viewer, for sand and mud) and `TerrainRain.hlsl` (rain, a copy of
 SkyWet's). The rocks still compile SkyWet.hlsl.
 
@@ -66,8 +74,10 @@ its own) and tiles as in snow. What a foot pushes away stands round it as a wall
 - `SandPrints.shader` draws the chunks once more where there are prints (`TerrainDrawList.Prints`), traces the sand and shades it with SandTerrain's own includes: **what changes in SandTerrain's fragment must change there.**
   Triangles with no print near are dropped in the vertex shader; that counts on cells of at most 1 m within `reach`. Pixels that come out as the ground are dropped before the shading.
 - Depth: walls are written in the prepass up to 12 m off, hollows cannot be (the chunk's own depth is nearer). So a foot stands at the height of the ground, over its print, and what is below the ground in a hollow is hidden.
-  While snow lies no walls are written. Colliders and terrain stay as they are, and `FootprintEmitter` is quiet there (`quietTerrainPrints`).
+  While snow lies no walls are written, and the prints are drawn only onto the ground's own depth, to the bit: soft snow lies a hair over it here and there and must not be taken for it.
+- Under snow (`SandUnderSnow.hlsl`): the snow lies in their shape, deeper in a hollow and thinner on a wall, the less so the deeper it is; `CSCompose` and `SnowTerrain.shader` both ask for it.
+  Colliders and terrain stay as they are, and `FootprintEmitter` is quiet there (`quietTerrainPrints`).
 
-Pictures and times without the Editor: `Tools~/SkyHarness/snow_picture.py`, `snow_far_picture.py` (far out, with grass), `snow_field_picture.py` (`--test`: stayed against remembered, a much trodden place, the slider down and up), `snow_cost.py`,
+Pictures and times without the Editor: `Tools~/SkyHarness/snow_picture.py`, `snow_far_picture.py` (far out, with grass), `snow_field_picture.py` (`--cells 0.5 --view dunes`: on flat triangles; `--sand`: over prints in sand; `--test`: stayed against remembered, a much trodden place, the slider down and up), `snow_cost.py`,
 `snow_land_picture.py` (a range the wind has swept; its input comes from SnowLand, run in a console).
 Sand: `sand_field_picture.py` (how much lies round the prints; `--test`: made against remembered), `sand_pass_picture.py` (the pass itself, with depth priming as URP has it, and its times).

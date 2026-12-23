@@ -301,7 +301,7 @@ Shader "MarchingCubes/Shrub"
         #endif
         #if defined(_SHRUB_DRYWOOD)
             float4 fillet;       // joint fillets: the parent's bark U, V (m), weight, +-girth (UV3); 0 elsewhere
-            float3 filletAxis;   // joint fillets: the parent segment's moved axis (world): its bark's tangent frame
+            float4 filletAxis;   // joint fillets: xyz the parent segment's moved axis (world): its bark's tangent frame; w its level
         #endif
         };
 
@@ -524,7 +524,7 @@ Shader "MarchingCubes/Shrub"
             o.normalWS = ShrubToWorldDir(ShrubQRotate(qN, v.normalOS));
             o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(qN, v.tangentOS.xyz)), v.tangentOS.w);
             o.fillet = v.uv3;
-            o.filletAxis = ShrubToWorldDir(axF);
+            o.filletAxis = float4(ShrubToWorldDir(axF), v.uv2.w);
         #else
             o.normalWS = ShrubToWorldDir(ShrubQRotate(q, v.normalOS));
             o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(q, v.tangentOS.xyz)), v.tangentOS.w);
@@ -1486,7 +1486,7 @@ Shader "MarchingCubes/Shrub"
             #endif
             #if defined(_SHRUB_DRYWOOD)
                 float4 fillet : TEXCOORD9;      // joint fillets: the parent's bark U, V, weight, +-girth
-                float3 filletAxis : TEXCOORD10; // joint fillets: the parent's axis (its bark's tangent frame)
+                float4 filletAxis : TEXCOORD10; // joint fillets: the parent's axis (its bark's tangent frame), w its level
             #endif
             };
 
@@ -1669,19 +1669,21 @@ Shader "MarchingCubes/Shrub"
                 // the weight 1 at the crease .. 0 half a fillet up), a narrow height blend (the parent's plates win where
                 // they stand higher); its normal in the parent's own frame (around its axis; - girth = mirrored U).
                 // A pixel across the parent's U seam (a jump of a girth) keeps its own bark: a thin seam strip, declared.
+                // The derivatives are taken before the per-pixel branch (none inside divergent flow).
                 float fR = 0.0;
                 float3 fN = float3(0.0, 0.0, 1.0);
-                [branch] if (i.fillet.z > 0.0 && abs(i.fillet.w) > 1e-4 && fwidth(i.fillet.x) < 0.25 * abs(i.fillet.w))
+                float2 fA = i.fillet.xy / max(_BarkTile, 1e-3);
+                float2 fGx = ddx(fA), fGy = ddy(fA);
+                bool fOn = i.fillet.z > 0.0 && abs(i.fillet.w) > 1e-4 && fwidth(i.fillet.x) < 0.25 * abs(i.fillet.w);
+                [branch] if (fOn)
                 {
-                    float2 fA = i.fillet.xy / max(_BarkTile, 1e-3);
-                    float2 fGx = ddx(fA), fGy = ddy(fA);
                     half3 fAlb = SAMPLE_TEXTURE2D_GRAD(_BarkAlbedo, sampler_BarkAlbedo, fA, fGx, fGy).rgb;
                     half3 fTn = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_BarkNormal, sampler_BarkNormal, fA, fGx, fGy), _BarkNormalScale);
                     half4 fMask = SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, fA, fGx, fGy);
                     fR = smoothstep(-0.2, 0.2, 2.0 * i.fillet.z - 1.0 + 0.6 * ((float)fMask.b - (float)mask.b)) * saturate(10.0 * i.fillet.z);
                     float fs = i.fillet.w < 0.0 ? -1.0 : 1.0;
                     float3 fn0 = normalize(i.normalWS);
-                    float3 ft = cross(i.filletAxis, fn0);
+                    float3 ft = cross(i.filletAxis.xyz, fn0);
                     ft = dot(ft, ft) > 1e-8 ? normalize(ft) * fs : normalize(i.tangentWS.xyz);
                     float3 fb = cross(fn0, ft) * fs;
                     fN = normalize(ft * fTn.x + fb * fTn.y + fn0 * fTn.z);
@@ -1728,6 +1730,8 @@ Shader "MarchingCubes/Shrub"
                 half lum = dot(alb, half3(0.2126h, 0.7152h, 0.0722h));
             #if defined(_SHRUB_DRYWOOD)
                 half young = (half)saturate((i.dbg.y - 1.0) * 0.6);   // the level (uv.w is the seam coordinate here)
+                // joint fillets: where the parent's bark shows, its level's tint too (no tint seam at the skirt)
+                young = lerp(young, (half)saturate((i.filletAxis.w - 1.0) * 0.6), (half)fR);
             #else
                 half young = (half)saturate((i.uv.w - 1.0) * 0.6);
             #endif
@@ -2155,7 +2159,7 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_DRYWOOD)
                 float dry : TEXCOORD7;          // damage d
                 float4 fillet : TEXCOORD8;      // joint fillets (as Forward)
-                float3 filletAxis : TEXCOORD9;
+                float4 filletAxis : TEXCOORD9;
             #endif
             };
 
@@ -2209,16 +2213,24 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_DRYWOOD)
                 // joint fillets: the parent's bark normal blended in as Forward (the same weight from the two heights)
                 float3 nOut = normalize(tG * tn.x + bG * tn.y + nG * tn.z);
-                [branch] if (i.fillet.z > 0.0 && abs(i.fillet.w) > 1e-4 && fwidth(i.fillet.x) < 0.25 * abs(i.fillet.w))
+                // the own height with Forward's seam blend (the same blend weight), derivatives before the branch
+                float fGirth = i.uv.z;
+                float2 fUvA = i.uv.xy / max(_BarkTile, 1e-3);
+                float2 fUvB = fUvA - float2(fGirth / max(_BarkTile, 1e-3), 0.0);
+                float2 oGx = ddx(fUvA), oGy = ddy(fUvA);
+                float fWs = fGirth > 1e-4 ? smoothstep(fGirth - min(0.25 * fGirth, 0.03), fGirth, i.uv.w) : 0.0;
+                float2 fA = i.fillet.xy / max(_BarkTile, 1e-3);
+                float2 fGx = ddx(fA), fGy = ddy(fA);
+                bool fOn = i.fillet.z > 0.0 && abs(i.fillet.w) > 1e-4 && fwidth(i.fillet.x) < 0.25 * abs(i.fillet.w);
+                [branch] if (fOn)
                 {
-                    float2 fA = i.fillet.xy / max(_BarkTile, 1e-3);
-                    float2 fGx = ddx(fA), fGy = ddy(fA);
                     half3 fTn = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_BarkNormal, sampler_BarkNormal, fA, fGx, fGy), _BarkNormalScale);
                     float hF = (float)SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkNormal, fA, fGx, fGy).b;
-                    float hO = (float)SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkNormal, uvA).b;
+                    float hO = lerp((float)SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkNormal, fUvA, oGx, oGy).b,
+                                    (float)SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkNormal, fUvB, oGx, oGy).b, fWs);
                     float fR = smoothstep(-0.2, 0.2, 2.0 * i.fillet.z - 1.0 + 0.6 * (hF - hO)) * saturate(10.0 * i.fillet.z);
                     float fs = i.fillet.w < 0.0 ? -1.0 : 1.0;
-                    float3 ft = cross(i.filletAxis, nG);
+                    float3 ft = cross(i.filletAxis.xyz, nG);
                     ft = dot(ft, ft) > 1e-8 ? normalize(ft) * fs : tG;
                     float3 fb = cross(nG, ft) * fs;
                     nOut = normalize(lerp(nOut, normalize(ft * fTn.x + fb * fTn.y + nG * fTn.z), fR));

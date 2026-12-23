@@ -1,12 +1,13 @@
-// Pine (stylized, proud; Scots / black pine habit in five bonsai styles), for ShrubBuild. ONE template: the #define
+// Pine (stylized, proud; Scots / black pine habit in six bonsai styles), for ShrubBuild. ONE template: the #define
 // block below is rewritten per style by Tools~/TreeAssets/gen_tree_assets.py (the style table there is the single source
 // of the constants) into Config/Shrub/Pine<Style>Grammar.asset. Edit this file and regenerate; never the assets' text.
 //
-// Architecture (crooked-branches workflow; real pine behaviour): a monopodial trunk of TN0..TN1 roughly equal internodes
+// Architecture (crooked-branches workflow; real pine behaviour): a monopodial trunk of TN0..TN1 internodes (IL0..IL1 x the mean length)
 // (one per year: 16-20 so the trunk spline - S-curve, lean, literati kink - bends it smoothly) tapering x TT a node.
 // Every WE-th annual node from the crown base CB up carries a WHORL (WE 2: every other year, the stylized choice -
-// tiers with sky between, and half the bark; a real pine whorls yearly) of WMIN..WMAX limbs (every WE nodes), spaced evenly round
-// the trunk from a phase that steps by the golden angle each node, so whorls never stack. Below the crown base the bole
+// tiers with sky between, and half the bark; a real pine whorls yearly) of WMIN..WMAX limbs round the trunk from a phase
+// that steps by the golden angle each node, so whorls never stack - made irregular (look round 1, see W below): uneven
+// internodes, skipped whorls, lone branches between them, self-pruned low limbs, limbs spread over a short span. Below the crown base the bole
 // is bare but for short dead-looking stubs (the self-pruned lower branches, chance STUB a node). Limbs leave at LA0
 // (crown base, near horizontal or drooping) .. LA1 (top, rising) off the trunk and are as long as BL .. BLT trunk lengths
 // x (1 - c)^CONE (c = 0 at the crown base, 1 at the top): a cone of tiers, longest low down, shortening to the apex.
@@ -32,8 +33,8 @@
 // dead top and the trunk spline / wind bias are species knobs (gen_tree_assets.py), not grammar.
 //
 // Iteration arithmetic: X 1, A 1, trunk T <= TN1 + 1 = 21 (its last whorl W appears at pass 22), W 1, Q <= WMAX = 6
-// limbs one per pass, limb B <= 9 segments + tip = 10, hook S 1, side shoot C <= 3 + tip = 4: 2 + 21 + 1 + 6 + 10 + 1
-// + 4 = 45, + Y 1 + H 1 = 47. #iterations 52 (every rule is guarded; extra passes change nothing).
+// limbs one per pass, U 1, limb B <= 9 segments + tip = 10, hook S 1, side shoot C <= 3 + tip = 4: 2 + 21 + 1 + 6 + 1 +
+// 10 + 1 + 4 = 46, + Y 1 + H 1 = 48 (a lone branch: W, Z, Y - one pass fewer than Q, U, Y). #iterations 52 (every rule is guarded; extra passes change nothing).
 #iterations: 52
 
 #axiom: X
@@ -77,6 +78,13 @@
 #define LTP 0.9
 #define LSEG 0.85
 #define TR 0.4
+#define IL0 0.9
+#define IL1 1.1
+#define WSK 0
+#define LONE 0
+#define AZJ 0.1
+#define WSP 0.2
+#define SV0 1
 
 X -> /(R0*rand(360)) A(rand(AGE0,AGE1))
 
@@ -87,26 +95,40 @@ T(k,n,l,w,s,p) : n == 0 -> T(k, k, l/k, w, s, p)
 // The trunk. R0 1: kinks pulled upright ($ ^). R0 0: the start frame kept (small kinks only), so azimuths stay aimed.
 // The last two internodes bend over by APX (old styles' flat top). Each node then runs the whorl hook. The first (root)
 // internode is TR x as long: the flare sits low and the first whorl / stub is not lifted a whole year up.
-T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 > 0.5 -> !(w*rand(0.95,1.05)) F(l*rand(0.9,1.1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(rand(-30,30)) $ ^(TUP*rand(0,1)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
-T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 < 0.5 -> !(w*rand(0.95,1.05)) F(l*rand(0.9,1.1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
+T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 > 0.5 -> !(w*rand(0.95,1.05)) F(l*rand(IL0,IL1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(rand(-30,30)) $ ^(TUP*rand(0,1)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
+T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 < 0.5 -> !(w*rand(0.95,1.05)) F(l*rand(IL0,IL1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
 // the leader's top: a pointed pad (apical dominance), or with APX a broad flat one on the bent-over top
 T(k,n,l,w,s,p) : n > 0 && k <= 0 -> !(w*0.9) F(l*0.6) $ ^(APX*0.2) V(PR*s*(0.75+0.004*APX)*rand(0.9,1.1), 1.6-0.008*APX)
 
 // W(i, n, w, s, p, r): the hook at trunk node i (1..n); its no-op is /(0), never $ (a $ on the near-vertical trunk
 // rolls it to a random azimuth and the aimed styles lose their frame). Below the crown base: a dead stub (chance STUB) or nothing.
-// From it: a whorl every WE nodes (the top node too), Q(j, m, i, n, w, s, p): limb j of the m in this whorl. BAL: the
-// crown base whorl's first limb is the long balance limb at AZB.
-W(i,n,w,s,p,r) : i < floor(CB*n) && r < STUB -> [ /(AZC+180+AZS*(rand(1)-0.5)) &(rand(65,100)) !(w*rand(0.14,0.2)) F(rand(0.4,1.0)*s) &(rand(-15,15)) !(w*0.08) F(rand(0.25,0.5)*s) ]
+// From it: a whorl every WE nodes (the top node too) unless skipped (chance WSK), Q(j, m, i, n, w, s, p): limb j of the m
+// in this whorl; between whorls (and at a skipped one) a lone branch (chance LONE). BAL: the crown base whorl's first
+// limb is the long balance limb at AZB.
+// Look round 1: real old pines are irregular - long and short annual shoots (IL0..IL1 internode lengths), whorls of 1-5
+// surviving limbs, lower whorls self-pruned (U: survival SV0 at the crown base .. 1 at the top, a dead stub or nothing
+// otherwise), limbs spread up the trunk over a short span (a short trunk piece of up to WSP trunk diameters between
+// them), uneven azimuth gaps (AZJ x the even gap), skipped whorls and lone interwhorl branches.
+W(i,n,w,s,p,r) : i < floor(CB*n) && r < STUB -> [ /(AZC+180+AZS*(rand(1)-0.5)) &(rand(65,100)) !(w*rand(0.14,0.2)) F(0.8*w+rand(0.4,1.0)*s) &(rand(-15,15)) !(w*0.08) F(rand(0.25,0.5)*s) ]
 W(i,n,w,s,p,r) : i < floor(CB*n) && r >= STUB -> /(0)
-W(i,n,w,s,p,r) : i >= floor(CB*n) && (i-floor(CB*n)) % WE >= 0.5 -> /(0)
-W(i,n,w,s,p,r) : i >= floor(CB*n) && (i-floor(CB*n)) % WE < 0.5 && (BAL < 0.5 || i != floor(CB*n)) -> Q(floor(rand(WMIN,WMAX+0.99)), 0, i, n, w, s, p)
-W(i,n,w,s,p,r) : i >= floor(CB*n) && (i-floor(CB*n)) % WE < 0.5 && BAL > 0.5 && i == floor(CB*n) -> /(AZB) [ /(rand(-15,15)) &(LA0+rand(-5,8)) B(8, 8, HT*s*BL*1.3/8, w*BW*1.15, 0, 1, s) ] /(-AZB) Q(floor(rand(WMIN,WMAX+0.99)) - 1, 0, i, n, w, s, p)
+W(i,n,w,s,p,r) : i >= floor(CB*n) && ((i-floor(CB*n)) % WE >= 0.5 || (r < WSK && i != floor(CB*n))) -> Z(i, n, w, s, p, rand(1))
+W(i,n,w,s,p,r) : i >= floor(CB*n) && (i-floor(CB*n)) % WE < 0.5 && (r >= WSK || i == floor(CB*n)) && (BAL < 0.5 || i != floor(CB*n)) -> Q(floor(rand(WMIN,WMAX+0.99)), 0, i, n, w, s, p)
+W(i,n,w,s,p,r) : i >= floor(CB*n) && (i-floor(CB*n)) % WE < 0.5 && (r >= WSK || i == floor(CB*n)) && BAL > 0.5 && i == floor(CB*n) -> /(AZB) [ /(rand(-15,15)) &(LA0+rand(-5,8)) B(8, 8, HT*s*BL*1.3/8, w*BW*1.15, 0, 1, s) ] /(-AZB) Q(floor(rand(WMIN,WMAX+0.99)) - 1, 0, i, n, w, s, p)
+// Z: a lone interwhorl branch (shorter, thinner) or nothing
+Z(i,n,w,s,p,r) : r < LONE -> Y(p+rand(360), i, n, w*0.75, s, 0.7)
+Z(i,n,w,s,p,r) : r >= LONE -> /(0)
 Q(j,m,i,n,w,s,p) : m == 0 -> Q(j, max(j, 1), i, n, w, s, p)
-Q(j,m,i,n,w,s,p) : m > 0 && j > 0 -> Y(p+(m-j)*360/m+rand(-18,18), i, n, w, s) Q(j-1, m, i, n, w, s, p)
+Q(j,m,i,n,w,s,p) : m > 0 && j > 1 -> U(p+(m-j)*360/m+AZJ*(360/m)*(rand(1)-0.5), i, n, w, s, rand(1)) !(w) F(w*WSP*rand(0.2,1)) Q(j-1, m, i, n, w, s, p)
+Q(j,m,i,n,w,s,p) : m > 0 && j == 1 -> U(p+(m-j)*360/m+AZJ*(360/m)*(rand(1)-0.5), i, n, w, s, rand(1))
 Q(j,m,i,n,w,s,p) : m > 0 && j <= 0 -> /(0)
-// Y(b, i, n, w, s): one limb at phase b: rolled to its azimuth (b squeezed into AZS round AZC, turned 180 above AZH n),
-// launched at the crown share c (0 base .. 1 top), the roll undone. Its length L, width, segment count draw K.
-Y(b,i,n,w,s) -> /(AZC+180*(i>AZH*n)+AZS*((b/360-floor(b/360))-0.5)) [ &(LA0+(LA1-LA0)*((i-floor(CB*n))/max(1,n-floor(CB*n)))+rand(-8,8)) H(HT*s*(BLT+(BL-BLT)*pow(max(0,1-(i-floor(CB*n))/max(1,n-floor(CB*n))),CONE))*rand(0.8,1.2), w*BW*rand(0.85,1.1)*(1.1-0.3*((i-floor(CB*n))/max(1,n-floor(CB*n)))), s, rand(1)) ] /(-(AZC+180*(i>AZH*n)+AZS*((b/360-floor(b/360))-0.5)))
+// U(b, i, n, w, s, r): self-pruning - the limb survives with chance SV0 at the crown base .. 1 at the top; a pruned one
+// leaves a short dead stub (half of them) or nothing.
+U(b,i,n,w,s,r) : r < SV0+(1-SV0)*((i-floor(CB*n))/max(1,n-floor(CB*n))) -> Y(b, i, n, w, s, 1)
+U(b,i,n,w,s,r) : r >= SV0+(1-SV0)*((i-floor(CB*n))/max(1,n-floor(CB*n))) && r < 0.5+0.5*(SV0+(1-SV0)*((i-floor(CB*n))/max(1,n-floor(CB*n)))) -> [ /(AZC+180*(i>AZH*n)+AZS*((b/360-floor(b/360))-0.5)) &(rand(70,100)) !(w*rand(0.12,0.18)) F(0.8*w+rand(0.3,0.8)*s) &(rand(-15,15)) !(w*0.07) F(rand(0.2,0.4)*s) ]
+U(b,i,n,w,s,r) : r >= 0.5+0.5*(SV0+(1-SV0)*((i-floor(CB*n))/max(1,n-floor(CB*n)))) -> /(0)
+// Y(b, i, n, w, s, f): one limb at phase b: rolled to its azimuth (b squeezed into AZS round AZC, turned 180 above AZH n),
+// launched at the crown share c (0 base .. 1 top), the roll undone. Its length L (x f), width, segment count draw K.
+Y(b,i,n,w,s,f) -> /(AZC+180*(i>AZH*n)+AZS*((b/360-floor(b/360))-0.5)) [ &(LA0+(LA1-LA0)*((i-floor(CB*n))/max(1,n-floor(CB*n)))+rand(-8,8)) H(f*HT*s*(BLT+(BL-BLT)*pow(max(0,1-(i-floor(CB*n))/max(1,n-floor(CB*n))),CONE))*rand(0.8,1.2), w*BW*rand(0.85,1.1)*(1.1-0.3*((i-floor(CB*n))/max(1,n-floor(CB*n)))), s, rand(1)) ] /(-(AZC+180*(i>AZH*n)+AZS*((b/360-floor(b/360))-0.5)))
 // H(L, w, s, u): k = 3..9 segments of ~LSEG m x s (formal: fewer, longer, smoother segments)
 H(L,w,s,u) -> B(max(3,min(9,floor(L/(LSEG*s)+u))), max(3,min(9,floor(L/(LSEG*s)+u))), L/max(3,min(9,floor(L/(LSEG*s)+u))), w, 0, 1, s)
 

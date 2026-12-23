@@ -18,7 +18,6 @@ public sealed class SandSystem : MonoBehaviour, ISoftGround
     SandSettings _s; SandField _field; readonly SnowPrints _prints = new SnowPrints(SnowPrints.Most, true); SandShape _shape; readonly SnowTracks _tracks = new SnowTracks(true);
     readonly Queue<Wish> _wishes = new Queue<Wish>(256);
     CommandBuffer _cmd; Material _pulled, _meshed; int _crc; float _lookAt, _wet; double _days; bool _hasDays;
-    readonly TerrainMeshes _meshes = new TerrainMeshes();
     MCChunkManager _world; BiomeDensityField _biomes; int _layer; Vector3 _viewer;
     readonly Stopwatch _watch = new Stopwatch();
 
@@ -41,7 +40,7 @@ public sealed class SandSystem : MonoBehaviour, ISoftGround
     }
     void Off()
     {
-        TerrainDrawList.Prints = null; TerrainDrawList.HasPrints = null; _field?.Dispose(); _field = null; _wishes.Clear();
+        TerrainDrawList.Prints = null; TerrainDrawList.HasPrints = null; TerrainOver.Sand = null; _picked = -1; _field?.Dispose(); _field = null; _wishes.Clear();
         if (_pulled != null) { Destroy(_pulled); Destroy(_meshed); _pulled = _meshed = null; }
     }
 
@@ -166,9 +165,15 @@ public sealed class SandSystem : MonoBehaviour, ISoftGround
             if (crc != _crc) { _crc = crc; foreach (var m in new[] { _pulled, _meshed }) { m.CopyPropertiesFromMaterial(from); m.renderQueue = _s.shader.renderQueue; m.DisableKeyword("MC_TERRAIN_PULLED"); } _pulled.EnableKeyword("MC_TERRAIN_PULLED"); }
         }
         TerrainDrawList.Prints = _pulled; TerrainDrawList.HasPrints = _near ??= b => _field != null && _field.Near(b);
-        if (!_world.UsePulling) _meshes.Draw(_world, _meshed, _near, _viewer, _s.reach);       // chunks with a mesh of their own
+        // chunks with a mesh of their own: asked for again when there are prints where there were none, or the viewer is somewhere else
+        if (_world.UsePulling) { TerrainOver.Sand = null; _picked = -1; return; }
+        TerrainOver.Sand = _meshed;
+        bool all = _picked != _field.Places || Mathf.Abs(_field.FarReach - _pickedReach) > 0.5f * kMore || (_viewer - _pickedAt).sqrMagnitude > 0.25f * kMore * kMore;
+        if (all) { _picked = _field.Places; _pickedReach = _field.FarReach; _pickedAt = _viewer; }
+        TerrainOver.Pick(_nearly ??= b => _field.Near(b, kMore), all);
     }
-    System.Func<Bounds, bool> _near;
+    System.Func<Bounds, bool> _near, _nearly;
+    const float kMore = 6f; int _picked = -1; float _pickedReach; Vector3 _pickedAt;       // m further than needed
 
     // Whether this camera lays the depth first (URP decides it out of sight: PC_Renderer's SSAO asks for it). Only then may a wall in the depth be drawn onto.
     void Seen(ScriptableRenderContext context, Camera cam)

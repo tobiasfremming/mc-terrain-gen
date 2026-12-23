@@ -515,15 +515,18 @@ namespace TerrainGen.Tests
         // ---- Task 9: the pine styles (Config/Shrub/Pine<Style>.asset, grammars Pine<Style>Grammar.asset, all from the
         // template Tools~/TreeAssets/pine.lsys + the style table in gen_tree_assets.py). One seed per test: the style's
         // first variant seed. Bodies in PineCheck (plain C#, mirrored offline).
-        // Grove order = GpuFloraLayout.TreeNames: the oak, then the five pine styles.
+        // Grove order = GpuFloraLayout.TreeNames: the oak, the calm oak (look round 1), then the six pine styles.
+        const int Formal = 2, Informal = 3, Slanting = 4, Windswept = 5, Literati = 6, Ancient = 7;
         static readonly string[] GrovePaths =
         {
             OakPath,
+            "Assets/TerrainGen/Config/Shrub/OakTreeCalm.asset",
             "Assets/TerrainGen/Config/Shrub/PineFormalUpright.asset",
             "Assets/TerrainGen/Config/Shrub/PineInformalUpright.asset",
             "Assets/TerrainGen/Config/Shrub/PineSlanting.asset",
             "Assets/TerrainGen/Config/Shrub/PineWindswept.asset",
             "Assets/TerrainGen/Config/Shrub/PineLiterati.asset",
+            "Assets/TerrainGen/Config/Shrub/PineAncient.asset",
         };
 
         static ShrubSpecies Species(int i)
@@ -544,23 +547,23 @@ namespace TerrainGen.Tests
         }
 
         [Test]
-        public void Pine_FormalUprightIsStraight() => Assert.That(OnPine(1, (d, sp) => PineCheck.FormalStraight(d)), Is.Null);
+        public void Pine_FormalUprightIsStraight() => Assert.That(OnPine(Formal, (d, sp) => PineCheck.FormalStraight(d)), Is.Null);
 
         [Test]
         public void Pine_SlantingAndWindsweptLean()
         {
-            Assert.That(OnPine(3, (d, sp) => PineCheck.Leans(d, 12f)), Is.Null, "slanting");
-            Assert.That(OnPine(4, (d, sp) => PineCheck.Leans(d, 20f)), Is.Null, "windswept");
+            Assert.That(OnPine(Slanting, (d, sp) => PineCheck.Leans(d, 12f)), Is.Null, "slanting");
+            Assert.That(OnPine(Windswept, (d, sp) => PineCheck.Leans(d, 20f)), Is.Null, "windswept");
         }
 
         [Test]
-        public void Pine_WindsweptBranchesOneSide() => Assert.That(OnPine(4, (d, sp) => PineCheck.BranchesOneSide(d)), Is.Null);
+        public void Pine_WindsweptBranchesOneSide() => Assert.That(OnPine(Windswept, (d, sp) => PineCheck.BranchesOneSide(d)), Is.Null);
 
         [Test]
-        public void Pine_LiteratiBareBelow() => Assert.That(OnPine(5, (d, sp) => PineCheck.LiteratiBareBelow(d)), Is.Null);
+        public void Pine_LiteratiBareBelow() => Assert.That(OnPine(Literati, (d, sp) => PineCheck.LiteratiBareBelow(d)), Is.Null);
 
         [Test]
-        public void Pine_InformalUprightApexOverBase() => Assert.That(OnPine(2, (d, sp) => PineCheck.ApexOverBase(d)), Is.Null);
+        public void Pine_InformalUprightApexOverBase() => Assert.That(OnPine(Informal, (d, sp) => PineCheck.ApexOverBase(d)), Is.Null);
 
         // every pine style's first variant seed: segments and leaves inside ShrubSystemCpu.InstanceBounds at rest and at 30 m/s
         [Test]
@@ -568,6 +571,54 @@ namespace TerrainGen.Tests
         {
             for (int i = 1; i < GrovePaths.Length; i++)
                 Assert.That(OnPine(i, (d, sp) => OakCheck.InstanceBoundsHoldWindPose(d)), Is.Null, GrovePaths[i]);
+        }
+
+        // ---- look round 1 (2026-12-23 user notes). One seed each (the species' first variant seed); bodies in OakCheck /
+        // PineCheck / GnarlCheck (mirrored offline).
+
+        // "the oak branches sometimes become thicker further from the trunk": both oaks taper along every limb
+        [Test]
+        public void Oak_LimbsNeverThickenOutward()
+        {
+            foreach (int i in new[] { 0, 1 })
+                Assert.That(OnPine(i, (d, sp) => OakCheck.Taper(d, out string st) is string f ? f + " | " + st : null), Is.Null, GrovePaths[i]);
+        }
+
+        // "the pines have a lump where the branches are": a whorl is a subtle collar (mean <= x1.12, worst <= x1.4; the
+        // summed fork swell made x1.6 / x2.3 on the formal). Formal .. windswept: the literati's (and ancient's) burly gnarl
+        // noise reads as lumps anywhere on its trunk (x1.18 at its whorls, x1.07 with gnarlNoise 0), so it is not measured.
+        [Test]
+        public void Pine_NoLumpsAtWhorls()
+        {
+            for (int i = Formal; i <= Windswept; i++)
+                Assert.That(OnPine(i, (d, sp) => PineCheck.NoWhorlLumps(d, 1.12f, 1.4f, out string st) is string f ? f + " | " + st : null), Is.Null, GrovePaths[i]);
+        }
+
+        // "branches too regular": whorl counts vary, spacing varies, limbs spread up the trunk - the formal (the most
+        // regular style, CV >= 0.1) and the informal upright (CV >= 0.1)
+        [Test]
+        public void Pine_WhorlsIrregular()
+        {
+            foreach (int i in new[] { Formal, Informal })
+                Assert.That(OnPine(i, (d, sp) => PineCheck.WhorlsIrregular(d, 0.1f, out string st) is string f ? f + " | " + st : null), Is.Null, GrovePaths[i]);
+        }
+
+        // "a way thicker pine, very twisted, with dead parts": H / D <= 4.5, shari + jin / broken / dead top, >= 10 pads
+        [Test]
+        public void Pine_AncientIsMassiveAndDead() =>
+            Assert.That(OnPine(Ancient, (d, sp) => PineCheck.Ancient(d, 4.5f, 10, out string st) is string f ? f + " | " + st : null), Is.Null);
+
+        // "the extreme twisting one has horizontal edges": up close (LOD0) the wood turns <= ShrubGnarl.NearTwistTurn of half
+        // a lobe period between rings on every twisted tree (the oak, windswept, literati, ancient)
+        [Test]
+        public void Twist_NoBandsUpClose()
+        {
+            foreach (int i in new[] { 0, Windswept, Literati, Ancient })
+            {
+                ShrubSpecies sp = Species(i);
+                int cap = Mathf.CeilToInt(2 * Mathf.Max(1, sp.build.maxRingsPerSegment) * ShrubGnarl.AliasTurn / ShrubGnarl.NearTwistTurn - 1e-3f);
+                Assert.That(OnPine(i, (d, s2) => GnarlCheck.RingTurnBelowCap(d, s2.build, s2.variantSeeds[0], out _, cap, ShrubGnarl.NearTwistTurn)), Is.Null, GrovePaths[i]);
+            }
         }
 
         // every tree the grove places: species i, tree k of TreeCounts[i], seed variantSeeds[k % n]
@@ -631,9 +682,24 @@ namespace TerrainGen.Tests
             }
         }
 
-        // the push never flips a triangle and stays under the ring spacing (FoldCap 0.45 of it)
+        // the push never flips a triangle, differs between neighbours by <= GradLimit x their distance, and the skirt
+        // triangles are wound with their vertex normals
         [Test]
-        public void Fillet_NoFolds() => OnEveryTree(st => st.folds == 0 && st.maxRatio < 1f);
+        public void Fillet_NoFolds() => OnEveryTree(st => st.folds == 0 && st.skirtFlips == 0 && st.maxGrad <= ShrubJoint.GradLimit + 1e-3f);
+
+        // the child's buried rings land on the parent (the skirt) at some forks of every tree (not at every one: a joint
+        // whose child never leaves its parent, or whose slots all fail, stays the plain pushed fillet, as on PineLiterati)
+        [Test]
+        public void Fillet_SkirtLands() => OnEveryTree(st => st.skirt > 0 && st.skirtJoints > 0);
+
+        // no parent-side vertex carries a bark blend weight (UV3.z > 0 only on child vertices at a crease and on skirts;
+        // a sunk parent vertex is marked UV3.z = SunkMark < 0, so no triangle interpolates a blend onto the parent)
+        [Test]
+        public void Fillet_NoBarkBlendOnParent() => OnEveryTree(st => st.parentBlend == 0);
+
+        // every parent vertex sunk under a skirt has a skirt triangle over it (none under a restored column: no dent)
+        [Test]
+        public void Fillet_SunkOnlyUnderSkirts() => OnEveryTree(st => st.sunkUncovered == 0);
 
         // a pushed vertex moves out of its own tube and ends outside the other one
         [Test]
@@ -643,13 +709,15 @@ namespace TerrainGen.Tests
         [Test]
         public void Fillet_ZeroAwayFromJoints() => OnEveryTree(st => st.notZero == 0);
 
-        // a child keeps at most one ring wholly inside its parent (the closing one), and a sunk ring never pokes out
+        // a child keeps at most ShrubJoint.SkirtRings rings wholly inside its parent (the skirt's), a sunk ring never pokes
+        // out (LOD0 and LOD1), and its first ring never stands out of the parent with the skirts on (no open end)
         [Test]
-        public void Fillet_NoBuriedChildRings() => OnEveryTree(st => st.buried == 0 && st.poke == 0);
+        public void Fillet_NoBuriedChildRings() => OnEveryTree(st => st.buried == 0 && st.poke == 0 && st.openEnd == 0);
 
-        // LOD1's fillet vertices lie on LOD0 as closely as without the offset (+ 0.1 local radius)
+        // LOD1's fillet vertices (outside the other tube) lie on LOD0 as closely as the fillet-off build's LOD1 does in the
+        // same zones (+ LodAgreeTol radii of the surface landed on)
         [Test]
-        public void Fillet_LodsAgree() => OnEveryTree(st => st.lodOn <= st.lodOff + 0.1f);
+        public void Fillet_LodsAgree() => OnEveryTree(st => st.lodOn <= st.lodOff + ShrubJoint.LodAgreeTol);
 
         // the extra rings cost at most +25 % LOD0 / LOD1 triangles (brief estimate +10..20 %)
         [Test]
@@ -1209,7 +1277,7 @@ namespace TerrainGen.Tests
         // consecutive LOD0 rings of a deformed axis (the sunk start ring excluded: its spacing is the sink): the twist
         // between them / (pi / Lobes) <= 0.9 (+ float slack), unless either ring's segment sits at the ring cap
         // (2 x maxRingsPerSegment rings with t > 0; collar rings count, which only skips more)
-        public static string RingTurnBelowCap(ShrubData d, ShrubBuildSettings s, uint seed, out float worst, int capOverride = 0)
+        public static string RingTurnBelowCap(ShrubData d, ShrubBuildSettings s, uint seed, out float worst, int capOverride = 0, float bound = 0.9f)
         {
             worst = 0f;
             ShrubGnarl.Field f = ShrubGnarl.Prepare(d.Segments, Continuations(d), s, seed);
@@ -1232,7 +1300,7 @@ namespace TerrainGen.Tests
                 float ratio = dt / (Mathf.PI / L);
                 worst = Mathf.Max(worst, ratio);
                 tested++;
-                if (ratio > 0.9f + 1e-3f) return $"rings at vertices {i0} / {i1} (segments {s0} / {s1}) turn {ratio:F3} x half a lobe period";
+                if (ratio > bound + 1e-3f) return $"rings at vertices {i0} / {i1} (segments {s0} / {s1}) turn {ratio:F3} x half a lobe period (bound {bound})";
             }
             return tested >= 10 ? null : $"only {tested} ring pairs tested";
         }
@@ -2877,6 +2945,94 @@ namespace TerrainGen.Tests
             }
             return null;
         }
+
+        // Look round 1 ("the oak branches sometimes become thicker further from the trunk"). Skeleton: along every grammar
+        // axis (levels 0-2) no node is more than SkelTaperTol x the thinnest node before it, and a lateral starts no
+        // thicker than its parent where it leaves. Mesh: the LOD0 ring radius (mean distance to the ring centre) along every
+        // grammar axis at least MinAxisRadius thick, from 2.5 start radii on (past the collar), smoothed over +-1 local
+        // radius (lumps and knots are not taper), never exceeds MeshTaperTol x the thinnest point before it.
+        public const float SkelTaperTol = 1.12f, MeshTaperTol = 1.25f, MinAxisRadius = 0.03f;
+        public static string Taper(ShrubData d, out string stats)
+        {
+            ShrubSegment[] sg = d.Segments;
+            int n = Mathf.Min(d.GrammarSegmentCount, sg.Length);
+            float worstSkel = 1f, worstChild = 0f, worstMesh = 1f; int axes = 0, meshAxes = 0; string fail = null;
+            var chains = new Dictionary<int, List<int>>();
+            for (int i = 0; i < n; i++)
+            {
+                if (sg[i].level > 2) continue;
+                if (!chains.TryGetValue(sg[i].axisStart, out var c)) chains[sg[i].axisStart] = c = new List<int>();
+                c.Add(i);
+            }
+            foreach (var kv in chains)
+            {
+                List<int> c = kv.Value; axes++;
+                float m = sg[c[0]].axisRadius0.w, g = 1f;
+                foreach (int i in c) { float r = sg[i].sideRadius1.w; g = Mathf.Max(g, r / Mathf.Max(1e-6f, m)); m = Mathf.Min(m, r); }
+                worstSkel = Mathf.Max(worstSkel, g);
+                if (g > SkelTaperTol && fail == null) fail = $"axis {kv.Key} (level {sg[kv.Key].level}) grows x{g:F2} along its skeleton";
+                int p = sg[kv.Key].parent;
+                if (p >= 0)
+                {
+                    float rp = Mathf.Lerp(sg[p].axisRadius0.w, sg[p].sideRadius1.w, Mathf.Clamp01(sg[kv.Key].wind.w));
+                    float ratio = sg[kv.Key].axisRadius0.w / Mathf.Max(1e-6f, rp);
+                    worstChild = Mathf.Max(worstChild, ratio);
+                    if (ratio > 1f && fail == null) fail = $"axis {kv.Key} starts x{ratio:F2} its parent's radius";
+                }
+            }
+            foreach (var kv in RingProfiles(d.BarkGeometry, sg))
+            {
+                int a = kv.Key;
+                if (!chains.ContainsKey(a) || sg[a].axisRadius0.w < MinAxisRadius) continue;
+                List<Vector2> v = kv.Value;   // (along, radius), sorted
+                if (v.Count < 4) continue;
+                float start = v[0].x + 2.5f * v[0].y;
+                var sm = new List<float>();
+                for (int i = 0; i < v.Count; i++)
+                {
+                    if (v[i].x <= start) continue;
+                    float sum = 0f; int k = 0;
+                    foreach (Vector2 q in v) if (Mathf.Abs(q.x - v[i].x) <= v[i].y) { sum += q.y; k++; }
+                    sm.Add(sum / k);
+                }
+                if (sm.Count < 3) continue;
+                meshAxes++;
+                float mn = sm[0], g = 1f;
+                for (int i = 1; i < sm.Count; i++) { g = Mathf.Max(g, sm[i] / Mathf.Max(1e-6f, mn)); mn = Mathf.Min(mn, sm[i]); }
+                worstMesh = Mathf.Max(worstMesh, g);
+                if (g > MeshTaperTol && fail == null) fail = $"axis {a} (level {sg[a].level}) mesh grows x{g:F2} away from its base";
+            }
+            stats = $"skeleton axes {axes}: worst growth x{worstSkel:F3} (tol {SkelTaperTol}), child / parent at the base {worstChild:F2} | mesh axes {meshAxes}: worst smoothed growth x{worstMesh:F3} (tol {MeshTaperTol})";
+            return fail;
+        }
+
+        // LOD0 ring runs (UV0.y, UV1.x, UV1.y equal; the seam vertex dropped) grouped by axis: (along, mean radius about
+        // the ring centre), sorted along
+        public static Dictionary<int, List<Vector2>> RingProfiles(ShrubBarkGeometry g, ShrubSegment[] sg)
+        {
+            var o = new Dictionary<int, List<Vector2>>();
+            int n = g.Positions.Length;
+            for (int i = 0; i < n;)
+            {
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }
+                int j = i + 1;
+                while (j < n && ShrubBarkGeometry.IsRingVertex(g.Uv0[j]) && g.Uv0[j].y == g.Uv0[i].y && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y) j++;
+                if (j - i >= 4)
+                {
+                    Vector3 c = Vector3.zero;
+                    for (int k = i; k < j - 1; k++) c += g.Positions[k];
+                    c /= j - 1 - i;
+                    float r = 0f;
+                    for (int k = i; k < j - 1; k++) r += (g.Positions[k] - c).magnitude;
+                    int a = sg[(int)(g.Uv1[i].x + 0.5f)].axisStart;
+                    if (!o.TryGetValue(a, out var l)) o[a] = l = new List<Vector2>();
+                    l.Add(new Vector2(g.Uv0[i].y, r / (j - 1 - i)));
+                }
+                i = j;
+            }
+            foreach (var l in o.Values) l.Sort((x, y) => x.x.CompareTo(y.x));
+            return o;
+        }
     }
     // ---- end oak checks ----
 
@@ -2981,6 +3137,100 @@ namespace TerrainGen.Tests
             string st = $"top offset {top / H:F3} H, farthest trunk node {far / H:F3} H (H {H:F2})";
             if (!(top <= 0.15f * H)) return "apex not over the base: " + st;
             if (!(far >= 0.08f * H)) return "trunk not curved: " + st;
+            return null;
+        }
+
+        // Look round 1: whorls. The trunk's limbs (level-1 axes leaving the trunk at >= 0.25 of its radius there; stubs are
+        // thinner) grouped into whorls (starts within WhorlGap m of the previous one). Irregular: the limb counts are not
+        // all equal, the whorl spacing varies (coefficient of variation >= minCv) and at least one whorl spreads its limbs
+        // up the trunk (first to last > 0).
+        public const float WhorlGap = 0.35f;
+        public static List<List<float>> Whorls(ShrubData d)
+        {
+            ShrubSegment[] sg = d.Segments;
+            var trunk = new HashSet<int>(Trunk(d));
+            var al = new List<float>();
+            for (int i = 0; i < sg.Length; i++)
+            {
+                if (sg[i].level != 1 || sg[i].axisStart != i || !trunk.Contains(sg[i].parent)) continue;
+                int p = sg[i].parent;
+                float rp = Mathf.Lerp(sg[p].axisRadius0.w, sg[p].sideRadius1.w, Mathf.Clamp01(sg[i].wind.w));
+                if (sg[i].axisRadius0.w >= 0.25f * rp) al.Add(sg[i].wind.y);
+            }
+            al.Sort();
+            var w = new List<List<float>>();
+            foreach (float a in al)
+                if (w.Count > 0 && a - w[w.Count - 1][w[w.Count - 1].Count - 1] < WhorlGap) w[w.Count - 1].Add(a); else w.Add(new List<float> { a });
+            return w;
+        }
+
+        public static string WhorlsIrregular(ShrubData d, float minCv, out string stats)
+        {
+            List<List<float>> w = Whorls(d);
+            stats = "whorls " + w.Count;
+            if (w.Count < 3) return "fewer than 3 whorls: " + w.Count;
+            bool countsVary = false, spread = false;
+            var gaps = new List<float>();
+            for (int i = 0; i < w.Count; i++)
+            {
+                countsVary |= w[i].Count != w[0].Count;
+                spread |= w[i][w[i].Count - 1] - w[i][0] > 1e-3f;
+                if (i > 0) gaps.Add(w[i][0] - w[i - 1][0]);
+            }
+            float mean = 0f; foreach (float g in gaps) mean += g; mean /= gaps.Count;
+            float var = 0f; foreach (float g in gaps) var += (g - mean) * (g - mean); var /= gaps.Count;
+            float cv = Mathf.Sqrt(var) / Mathf.Max(1e-6f, mean);
+            var cs = new System.Text.StringBuilder(); foreach (var x in w) cs.Append(x.Count).Append(' ');
+            stats = $"whorls {w.Count}, limbs per whorl {cs}| spacing mean {mean:F2} m CV {cv:F2} | spread {(spread ? "yes" : "no")}";
+            if (!countsVary) return "every whorl has the same limb count: " + stats;
+            if (!(cv >= minCv)) return "whorl spacing too even: " + stats;
+            if (!spread) return "no whorl spreads its limbs up the trunk: " + stats;
+            return null;
+        }
+
+        // the trunk's LOD0 ring radius within 0.3 m of each whorl, against the trend fitted 0.6..1.2 m either side: the
+        // mean over whorls <= meanTol and the worst <= maxTol (a subtle branch collar, not a lump)
+        public static string NoWhorlLumps(ShrubData d, float meanTol, float maxTol, out string stats)
+        {
+            List<int> t = Trunk(d);
+            if (t.Count == 0) { stats = ""; return "no trunk"; }
+            var prof = OakCheck.RingProfiles(d.BarkGeometry, d.Segments);
+            if (!prof.TryGetValue(d.Segments[t[0]].axisStart, out var v)) { stats = ""; return "no trunk rings"; }
+            float sum = 0f, worst = 0f; int k = 0;
+            foreach (List<float> wh in Whorls(d))
+            {
+                float a = wh[0];
+                float sx = 0, sy = 0, sxx = 0, sxy = 0; int m = 0;
+                float peak = 0f, peakAt = a;
+                foreach (Vector2 q in v)
+                {
+                    float dd = Mathf.Abs(q.x - a);
+                    if (dd < 0.3f && q.y > peak) { peak = q.y; peakAt = q.x; }
+                    if (dd > 0.6f && dd < 1.2f) { sx += q.x; sy += q.y; sxx += q.x * q.x; sxy += q.x * q.y; m++; }
+                }
+                if (peak <= 0f || m < 2) continue;
+                float den = m * sxx - sx * sx;
+                float slope = Mathf.Abs(den) > 1e-9f ? (m * sxy - sx * sy) / den : 0f, icpt = (sy - slope * sx) / m;
+                float l = peak / Mathf.Max(1e-6f, icpt + slope * peakAt);
+                sum += l; worst = Mathf.Max(worst, l); k++;
+            }
+            if (k == 0) { stats = "no whorl measured"; return stats; }
+            stats = $"whorls {k}: lump mean x{sum / k:F3} worst x{worst:F3} (tol {meanTol} / {maxTol})";
+            if (!(sum / k <= meanTol) || !(worst <= maxTol)) return "lumps at the whorls: " + stats;
+            return null;
+        }
+
+        // the ancient pine: a massive bole (height : base diameter <= maxRatio) with dead wood (shari and a jin, a broken
+        // limb or a dead top) and a living crown (>= minVolumes pads)
+        public static string Ancient(ShrubData d, float maxRatio, int minVolumes, out string stats)
+        {
+            List<int> t = Trunk(d);
+            if (t.Count == 0) { stats = ""; return "no trunk"; }
+            float D = 2f * d.Segments[t[0]].axisRadius0.w, ratio = d.Height / Mathf.Max(1e-6f, D);
+            stats = $"H {d.Height:F2} m, base diameter {D:F2} m, H / D {ratio:F2} | shari {d.ShariStrips} jin {d.JinBranches} broken {d.BrokenBranches} dead top {(d.DeadApex >= 0 ? "yes" : "no")} | pads {d.Volumes.Length}";
+            if (!(ratio <= maxRatio)) return "bole not massive: " + stats;
+            if (d.ShariStrips == 0 || d.JinBranches + d.BrokenBranches + (d.DeadApex >= 0 ? 1 : 0) == 0) return "not enough dead wood: " + stats;
+            if (d.Volumes.Length < minVolumes) return "crown too bare: " + stats;
             return null;
         }
 

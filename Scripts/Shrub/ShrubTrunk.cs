@@ -10,7 +10,8 @@ using UnityEngine;
 //               radii (exp). Where the ring cannot draw the lobes they blend to their angular mean (the flare stays, as
 //               an even one).
 //   fork swell  the parent bulges where a lateral leaves it: a Gaussian along the axis per lateral, width
-//               forkSwellLengthRadii x the child's radius, height forkSwell x child r / r.
+//               forkSwellLengthRadii x the child's radius, height forkSwell x child r / r; laterals at one node
+//               (a whorl) take the largest, never the sum.
 //   split       stems (level 0) only, Task 3b: over [splitStart, splitEnd] of the axis length the section becomes k strands
 //               (splitStrands) - petals of the rose |cos(k a / 2)| cut flat at the bottom into a thin web at the axis -
 //               with depth e = splitDepth x a smoothstep in and out over 30 % of the span at each end:
@@ -268,13 +269,16 @@ internal static class ShrubTrunk
         }
         if (a.forkSwell > 0f)
         {
-            float rr = Mathf.Max(r, 1e-5f);
+            // look round 1 (2026-12-23): the largest lateral's bulge here, not their sum - a pine whorl of 4-6 limbs at one
+            // node summed to a 1.6-2.3 x lump round the trunk ("a limp where the branches are"); one fork reads the same
+            float rr = Mathf.Max(r, 1e-5f), swell = 0f;
             for (int i = 0; i < a.forkAlong.Length; i++)
             {
                 float cr = a.forkRadius[i];
                 float x = (alongFromStart - a.forkAlong[i]) / Mathf.Max(1e-5f, a.forkSwellLengthRadii * cr);
-                if (x * x < 16f) add += a.forkSwell * (cr / rr) * Mathf.Exp(-x * x);
+                if (x * x < 16f) swell = Mathf.Max(swell, (cr / rr) * Mathf.Exp(-x * x));
             }
+            add += a.forkSwell * swell;
         }
         float scale = Mathf.Max(0.55f, sc * (1f + add));
         if (a.splitStrands > 0)

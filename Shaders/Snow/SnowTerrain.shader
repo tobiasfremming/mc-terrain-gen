@@ -29,6 +29,9 @@ Shader "MarchingCubes/Snow On Terrain"
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "../Sky/SkyWet.hlsl"
+            #include "SnowField.hlsl"
+            #include "SnowThin.hlsl"
+            #include "SandUnderSnow.hlsl"
             #include "../TerrainVertexFetch.hlsl"      // after it: they share the snow's globals
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "../CaveLight.hlsl"
@@ -65,7 +68,16 @@ Shader "MarchingCubes/Snow On Terrain"
                 [branch] if (_SnowHere.w > 0.0 && open > 0.0 && n.y > 0.1)
                 {
                     float wet = SkyWetOnly(p, n, open).soak, darker = 1.0 - saturate(0.54 * _SkyWet.y * wet);
-                    SkySnowSolid(w, p, n, open);
+                    // as SkySnowSolid has it, or as deep as it has drifted under the soft surface, which is there only where this is white (SnowKeep)
+                    float cm = SkySnowDepth(p) * open, near = open * SnowFieldNear(p.xz); float3 sand = SandUnderSnow(p.xz, 1.0), ns = n; float shape = SandThrough(0.01 * cm);
+                    [branch] if (sand.x != 0.0) { cm = max(cm - 100.0 * (1.0 - shape) * sand.x, 0.0); ns = normalize(float3(n.x / n.y - shape * sand.y, 1.0, n.z / n.y - shape * sand.z)); }     // lower in a print, thinner on its wall
+                    [branch] if (near > 0.0)
+                    {
+                        float2 at = p.xz * _SnowField.z; float thick = _SnowThick.SampleLevel(sampler_LinearRepeat, at, 0), top = _SnowTop.SampleLevel(sampler_LinearRepeat, at, 0);
+                        near *= smoothstep(0.5, 0.25, abs(top - thick - p.y));      // the ground it lies on is this one
+                        cm = max(cm, 100.0 * near * (thick - min(_SnowPress.SampleLevel(sampler_LinearRepeat, at, 0), 0.0)));
+                    }
+                    SnowOnGround(w, p, n, cm);
                     // where it melts the ground is wet, beyond what the rain has done to it
                     left = min(1.0, (1.0 - saturate(0.54 * _SkyWet.y * w.soak)) / max(darker, 0.05));
                     // beyond the last blades the ground is as white as snowy grass, where grass would grow: as GrassScatter.compute has it
@@ -89,8 +101,8 @@ Shader "MarchingCubes/Snow On Terrain"
                         half3 light = sun.color * sun.shadowAttenuation, lamps = (half3)kSkySnow * MC_CaveLamps(p, (half3)n, i.positionCS);
                         half cover = (half)w.snow, k = (half)(w.snow * w.lit);
                         // white in the albedo, in the ground's own light, for what stands for a meadow; over it the snow in its own
-                        color = cover * ((half3)kSkySnow * (light * saturate(dot((half3)n, sun.direction)) + SampleSH((half3)n) * (MC_CaveAmbient(skyV) * occ)));
-                        SkySnowLight(w, color, p, n, n, sun.direction, light, occ); color += (cover * (1.0h - k) + k) * lamps;
+                        color = cover * ((half3)kSkySnow * (light * saturate(dot((half3)ns, sun.direction)) + SampleSH((half3)ns) * (MC_CaveAmbient(skyV) * occ)));
+                        SkySnowLight(w, color, p, ns, ns, sun.direction, light, occ); color += (cover * (1.0h - k) + k) * lamps;
                         left *= (1.0 - cover) * (1.0 - k);
                         color = MixFogColor(color, unity_FogColor.rgb * (skyV * (1.0h - (half)left)), i.fogCaveAO.x);     // the ground has its haze already: only what is laid over it gets some
                     }

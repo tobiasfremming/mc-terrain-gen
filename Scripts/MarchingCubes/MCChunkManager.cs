@@ -1072,7 +1072,8 @@ public class MCChunkManager : MonoBehaviour
         // Per-chunk materials: the chunk's drawn style mask picks it (the union
         // material in WorldUnion mode, for mask 0 or a stale mask).
         var mat = StyleMaterialFor(chunk.StyleMask, chunk.StyleMaskVersion);
-        if (mat != null && r.sharedMaterial != mat) r.sharedMaterial = mat;
+        // Snow and prints in sand are further materials behind it (Scripts/Snow/SnowOver.cs).
+        if (mat != null) TerrainOver.Ground(r, mat);
     }
 
     void EnsureField()

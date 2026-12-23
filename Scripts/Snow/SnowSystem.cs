@@ -86,7 +86,7 @@ public sealed class SnowSystem : MonoBehaviour
         Shader.SetGlobalVector(kHere, Vector4.zero); Shader.SetGlobalVector(kArea, Vector4.zero); Shader.SetGlobalVector(kFar, Vector4.zero); Shader.SetGlobalVector(kMeadowAt, Vector4.zero); Shader.SetGlobalVector(kLandAt, SnowField.Land = Vector4.zero); _trail?.Dispose(); _trail = null; _land?.Dispose(); _land = null; _blow?.Dispose(); _blow = null; _mapVersion = -1; SnowField.Here = SnowField.Area = SnowField.Far = Vector4.zero;
         Lies = false; _on = false; Release();
     }
-    void Over(bool on) { if (on) (_over ??= new SnowOver(_s.terrainShader)).Tick(); else { _over?.Dispose(); _over = null; } }
+    void Over(bool on) { if (on) _over ??= new SnowOver(_s.terrainShader); else { _over?.Dispose(); _over = null; } }
     SnowOver _over;
     void Release() { Over(false); _field?.Dispose(); _field = null; Quiet(false); }
 

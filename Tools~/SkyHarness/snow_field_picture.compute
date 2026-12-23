@@ -10,14 +10,26 @@ float3 _WorldSpaceCameraPos;
 SamplerState sampler_LinearRepeat;
 #include "../../Shaders/Sky/SkyWet.hlsl"
 #include "../../Shaders/Snow/SnowSurface.hlsl"
+#include "../../Shaders/Snow/SandUnderSnow.hlsl"
 RWTexture2D<float> _LandOut;
 RWTexture2D<float4> _Out;
 Texture2D<float> _GroundTex;
 int2 _GroundAt, _Tile;
 float4 _Sun, _SunCol, _View;
 float Stone(float2 p, float2 c, float r) { float d = length(p - c); return d < r ? sqrt(r * r - d * d) - 0.35 * r : -1.0; }
+float _LandCell;     // m, over 0: dunes of flat triangles so wide, and no stones
+float Dune(float2 p)
+{
+    float2 q = p + 1.4 * float2(SkyWetNoise(float3(p * 0.11, 3)), SkyWetNoise(float3(p * 0.11, 8))); float u = frac((q.x * 0.94 + q.y * 0.34) / 5.0);
+    return 0.15 * (u < 0.7 ? smoothstep(0.0, 0.7, u) : 1.0 - smoothstep(0.7, 1.0, u)) + 1.6 * SkyWetNoise(float3(p.x * 0.07, 1, p.y * 0.07));
+}
 float LandAt(float2 p)
 {
+    [branch] if (_LandCell > 0.0)
+    {
+        float2 c = floor(p / _LandCell), f = p / _LandCell - c; float a = Dune(c * _LandCell), d = Dune((c + 1.0) * _LandCell), s = Dune((c + (f.x > f.y ? float2(1, 0) : float2(0, 1))) * _LandCell);
+        return a + (s - a) * max(f.x, f.y) + (d - s) * min(f.x, f.y);
+    }
     float h = 0.9 * SkyWetNoise(float3(p.x * 0.13, 1, p.y * 0.13)) + 0.22 * SkyWetNoise(float3(p.x * 0.6, 4, p.y * 0.6)) + 0.05 * SkyWetNoise(float3(p.x * 2.3, 9, p.y * 2.3));
     h += 2.6 * smoothstep(5.0, 7.5, p.x + 0.35 * p.y);      // a bank too steep for snow
     float b = h; [unroll] for (int i = 0; i < 9; i++) { float2 c = float2(-3.4 + 1.9 * (i % 3) + 0.7 * i, 2.0 + 1.7 * (i / 3) + 0.37 * (i % 2)); h = max(h, b + Stone(p, c, 0.12 + 0.07 * (i * 5 % 7))); }
@@ -32,7 +44,7 @@ float3 CostAt(uint2 id) { float2 uv = (id + 0.5) / float2(1920, 1080); float t =
 {
     float3 p = CostAt(id.xy * uint2(1, 8)); p.y = SnowTopAt(p.xz); float away = distance(p, _WorldSpaceCameraPos);
     SnowShape s = SnowShapeAt(p, away);
-    _Out[id.xy] = float4(SkySnowColor(p, s.normalWS, _Sun.xyz, _SunCol.rgb * SnowOwnShade(p, _Sun.xyz, away), s.occlusion, s.pressed), SnowKeep(p.xz));
+    _Out[id.xy] = float4(SkySnowColor(p, s.normalWS, _Sun.xyz, _SunCol.rgb * SnowOwnShade(p, _Sun.xyz, away), s.occlusion, s.pressed), SnowKeep(p));
 }
 float Fine(float3 p) { return SkyWetNoise(p * 9) * .6 + SkyWetNoise(p * 23) * .4; }
 [numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
@@ -49,16 +61,21 @@ float Fine(float3 p) { return SkyWetNoise(p * 9) * .6 + SkyWetNoise(p * 23) * .4
         if (!hit) col = SkyWetSky(d) * 0.9;
         else {
             float g = LandAt(p.xz), thick = SnowThickAt(p.xz), away = t; float3 sun = _SunCol.rgb;
-            if (thick > SNOW_THIN && SnowTopAt(p.xz) >= g - 0.002) {
+            if (SnowTopAt(p.xz) >= g && SnowKeep(p) > 0) {
                 SnowShape sh = SnowShapeAt(p, away);
                 col = SkySnowColor(p, sh.normalWS, _Sun.xyz, sun * SnowOwnShade(p, _Sun.xyz, away), sh.occlusion, sh.pressed);
             } else {
                 float e = 0.02; float3 n = normalize(float3(LandAt(p.xz - float2(e, 0)) - LandAt(p.xz + float2(e, 0)), 2 * e, LandAt(p.xz - float2(0, e)) - LandAt(p.xz + float2(0, e))));
-                float f = Fine(p); float3 a = lerp(float3(0.17, 0.11, 0.065), float3(0.07, 0.11, 0.03), smoothstep(0.35, 0.6, SkyWetNoise(p * 1.1))) * (0.6 + 0.8 * f);
+                if (_LandCell > 0.0) { e = 0.25; n = normalize(float3(Dune(p.xz - float2(e, 0)) - Dune(p.xz + float2(e, 0)), 2 * e, Dune(p.xz - float2(0, e)) - Dune(p.xz + float2(0, e)))); }     // as the terrain, whose normals are the field's
+                float3 sand = SandUnderSnow(p.xz, 1.0), ng = n; if (sand.x != 0) n = normalize(float3(n.x / n.y - sand.y, 1, n.z / n.y - sand.z));
+                float f = Fine(p); float3 a = _SandWideAt.z > 0 ? float3(0.32, 0.17, 0.06) * (0.8 + 0.4 * f) : lerp(float3(0.17, 0.11, 0.065), float3(0.07, 0.11, 0.03), smoothstep(0.35, 0.6, SkyWetNoise(p * 1.1))) * (0.6 + 0.8 * f);
                 float3 nb = normalize(n + 0.5 * float3(SkyWetNoise(p * 21) - .5, 0, SkyWetNoise(p * 21 + 7) - .5));
-                SkyWet w = SkyWetness(p, n); SkyWetAlbedo(w, 0.9, a);
+                SkyWet w = SkyWetness(p, n); w.snow = w.lit = w.layer = 0; SkyWetAlbedo(w, 0.9, a);
                 col = a * (sun * saturate(dot(nb, _Sun.xyz)) + SkyWetSky(nb));
                 SkyWetFilm(w, col, p, nb, n, _Sun.xyz, sun, 1.0, 0.0);
+                // its own snow, as SnowTerrain.shader
+                float cm = SkySnowDepth(p), k = SandThrough(0.01 * cm); cm = max(max(cm - 100 * (1 - k) * sand.x, 0), 100 * SnowFreshAt(p.xz)); float3 ns = normalize(float3(ng.x / ng.y - k * sand.y, 1, ng.z / ng.y - k * sand.z)), white = 0;
+                w = (SkyWet)0; SnowOnGround(w, p, ng, cm); if (w.snow > 0) col = lerp(col, SkySnowColor(p, ns, _Sun.xyz, sun, 1.0, 0.0), w.snow);
             }
         }
         col *= _View.w; col = saturate(col * (2.51 * col + 0.03) / (col * (2.43 * col + 0.59) + 0.14));

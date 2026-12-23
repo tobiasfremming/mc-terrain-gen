@@ -1,69 +1,83 @@
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.Rendering;
 
-// The snow on the generated terrain: its chunks drawn once more, right after themselves, with Shaders/Snow/SnowTerrain.shader. Only while snow lies.
+// The snow on the generated terrain: its chunks drawn once more, after themselves, with Shaders/Snow/SnowTerrain.shader. Only while snow lies.
 sealed class SnowOver
 {
     readonly Material _pulled, _meshed;
-    readonly TerrainMeshes _meshes = new TerrainMeshes();
 
     public SnowOver(Shader shader)
     {
         if (shader == null) return;
         _pulled = new Material(shader) { name = "Snow on terrain, pulled", hideFlags = HideFlags.HideAndDontSave }; _pulled.EnableKeyword("MC_TERRAIN_PULLED");
         _meshed = new Material(shader) { name = "Snow on terrain", hideFlags = HideFlags.HideAndDontSave };
-        TerrainDrawList.Over = _pulled;      // chunks from the shared arena: nothing else to do
+        TerrainDrawList.Over = _pulled; TerrainOver.Snow = _meshed;      // chunks from the shared arena; chunks with a mesh of their own
     }
 
     public void Dispose()
     {
         if (_pulled == null) return;
         if (TerrainDrawList.Over == _pulled) TerrainDrawList.Over = null;
+        if (TerrainOver.Snow == _meshed) TerrainOver.Snow = null;
         Object.Destroy(_pulled); Object.Destroy(_meshed);
-    }
-
-    // Chunks with a mesh of their own (vertexPulling off, or a card that cannot)
-    public void Tick()
-    {
-        var world = MCChunkManager.Instance;
-        if (_meshed == null || world == null || world.UsePulling) { _meshes.Clear(); return; }
-        _meshes.Draw(world, _meshed);
     }
 }
 
-// The terrain's chunks that have a mesh of their own, to be drawn once more. There are a thousand: which there are is looked up twice a second, not every frame.
-sealed class TerrainMeshes
+// What is drawn once more over the terrain's chunks that have a mesh of their own: further materials on their renderers, so Unity draws them where it draws the chunk and nothing
+// is done from frame to frame. MCChunkManager sets a chunk's own material through here, so a new chunk has them from its first frame. Snow: on all; sand prints: on those with some.
+static class TerrainOver
 {
-    struct One { public MeshRenderer r; public MeshFilter f; public Transform at; public int layer; }
-    readonly List<MarchingChunk> _found = new List<MarchingChunk>();
-    readonly List<One> _all = new List<One>();
-    float _lookAt;
+    struct One { public MeshRenderer r; public Bounds b; public bool sand; }
+    static readonly List<One> s_all = new List<One>(2048);                  // kept only while there is sand to be drawn
+    static readonly Dictionary<MeshRenderer, int> s_at = new Dictionary<MeshRenderer, int>(2048);
+    static readonly List<int> s_new = new List<int>();
+    static readonly List<Material> s_has = new List<Material>(4), s_want = new List<Material>(4);
+    static Material s_snow, s_sand;
 
-    public void Clear() { _all.Clear(); _lookAt = 0f; }
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void Fresh() { s_snow = s_sand = null; s_all.Clear(); s_at.Clear(); s_new.Clear(); }
 
-    // which: only these, and none further than reach from the viewer
-    public void Draw(MCChunkManager world, Material with, System.Func<Bounds, bool> which = null, Vector3 viewer = default, float reach = 0f)
+    public static Material Snow
     {
-        if (Time.unscaledTime >= _lookAt)
+        get => s_snow;
+        set { if (ReferenceEquals(s_snow, value)) return; s_snow = value; foreach (var c in MarchingChunk.Active) if (c != null && c.TryGetComponent(out MeshRenderer r)) Set(r, null); }
+    }
+    public static Material Sand
+    {
+        get => s_sand;
+        set
         {
-            _lookAt = Time.unscaledTime + 0.5f; _all.Clear(); world.GetComponentsInChildren(_found);
-            foreach (var c in _found)
-            {
-                if (!c.TryGetComponent(out MeshRenderer r) || !c.TryGetComponent(out MeshFilter f)) continue;
-                if (which != null) { var at = r.bounds; float far = reach + 60f; if (Mathf.Abs(at.center.x - viewer.x) > at.extents.x + far || Mathf.Abs(at.center.z - viewer.z) > at.extents.z + far) continue; }     // 60 m: further than anybody gets until the next look
-                _all.Add(new One { r = r, f = f, at = c.transform, layer = c.gameObject.layer });
-            }
-            _found.Clear();
+            if (ReferenceEquals(s_sand, value)) return; s_sand = value;
+            if (value == null) { foreach (var o in s_all) if (o.sand && o.r != null) Set(o.r, null); s_all.Clear(); s_at.Clear(); s_new.Clear(); return; }
+            if (s_all.Count == 0) foreach (var c in MarchingChunk.Active) if (c != null && c.TryGetComponent(out MeshRenderer r)) Know(r);
         }
-        foreach (var o in _all)
-        {
-            if (o.r == null || !o.r.enabled) continue;
-            var b = o.r.bounds; if (which != null && !which(b)) continue;
-            if (!o.r.gameObject.activeInHierarchy) continue;
-            var mesh = o.f.sharedMesh; if (mesh == null) continue;
-            var how = new RenderParams(with) { layer = o.layer, worldBounds = b, shadowCastingMode = ShadowCastingMode.Off, receiveShadows = true }; var to = o.at.localToWorldMatrix;
-            for (int k = 0; k < mesh.subMeshCount; k++) Graphics.RenderMesh(how, mesh, k, to);
-        }
+    }
+
+    // A chunk has been built, or its material is another one
+    public static void Ground(MeshRenderer r, Material ground) { if (s_sand != null) Know(r); Set(r, ground); }
+    static void Know(MeshRenderer r)
+    {
+        if (!s_at.TryGetValue(r, out int i)) { s_at[r] = i = s_all.Count; s_all.Add(new One { r = r }); }
+        var o = s_all[i]; o.b = r.bounds; s_all[i] = o; s_new.Add(i);
+    }
+
+    // Which chunks have prints. all: ask for every one again, else only for those that have been built since
+    public static void Pick(System.Func<Bounds, bool> which, bool all)
+    {
+        if (all) for (int i = s_all.Count - 1; i >= 0; i--) Pick(i, which); else foreach (int i in s_new) Pick(i, which);
+        s_new.Clear();
+    }
+    static void Pick(int i, System.Func<Bounds, bool> which)
+    {
+        var o = s_all[i]; bool sand = which(o.b); if (sand == o.sand) return;
+        o.sand = sand; s_all[i] = o; if (o.r != null) Set(o.r, null);
+    }
+
+    static void Set(MeshRenderer r, Material ground)
+    {
+        r.GetSharedMaterials(s_has); if (ground == null) ground = s_has.Count > 0 ? s_has[0] : null; if (ground == null) return;
+        s_want.Clear(); s_want.Add(ground); if (s_snow != null) s_want.Add(s_snow); if (s_sand != null && s_at.TryGetValue(r, out int i) && s_all[i].sand) s_want.Add(s_sand);
+        bool same = s_has.Count == s_want.Count; for (int k = 0; same && k < s_want.Count; k++) same = ReferenceEquals(s_has[k], s_want[k]);
+        if (!same) r.SetSharedMaterials(s_want);
     }
 }

@@ -110,6 +110,59 @@ def shrubs():
         out.append(("bramble", k, x, z))
     return out
 
+# ---- the grove (GPU trees plan 2026-12-23, Task 11; GpuFloraLayout.AddStand) ----
+TREE_NAMES = ["Oak", "Oak calm", "Pine formal upright", "Pine informal upright", "Pine slanting", "Pine windswept",
+              "Pine literati", "Pine ancient"]
+OAK_SPECIES = 2
+TREE_COUNTS = [3, 2, 2, 2, 1, 1, 2, 2]
+TREE_CROWN = [[9.5, 9.0, 10.5, 15.6], [10.8, 7.3], [6.7, 7.0], [5.0, 5.7], [8.0, 7.0], [5.0, 5.9], [6.0, 4.4], [6.0, 6.3]]
+FIELD_HALF = 64.0
+TREE_SCALE = (0.75, 1.3)
+TREE_SPACING = 0.6
+TREE_CLEAR = 6.0
+
+def crown(sp, v): return TREE_CROWN[sp][v % len(TREE_CROWN[sp])]
+
+def stand(lst, side, salt, z_mid, x_near, x_step):
+    out = []
+    s0 = h01(salt, 9)
+    for k, (sp, v) in enumerate(lst):
+        hi = salt + k
+        f = s0 + k * 0.618034
+        sc = TREE_SCALE[0] + (TREE_SCALE[1] - TREE_SCALE[0]) * (f - math.floor(f))
+        r = crown(sp, v) * sc
+        ax = x_near + (x_step if k & 1 else 0.0) + (h01(hi, 1) - 0.5) * 3.0
+        ax = min(ax, FIELD_HALF - 0.8 * r)
+        x, z = side * ax, 0.0
+        for t in out:
+            need = TREE_SPACING * (crown(t["sp"], t["v"]) * t["sc"] + r) * 1.08
+            dx = x - t["x"]
+            if need > abs(dx): z = max(z, t["z"] + math.sqrt(need * need - dx * dx))
+        if out: z += h01(hi, 2) * 1.5
+        out.append(dict(sp=sp, v=v, x=x, z=z, sc=sc, yaw=h01(hi, 3) * 360.0))
+    lo, hi_ = min(t["z"] for t in out), max(t["z"] for t in out)
+    for t in out: t["z"] += z_mid - 0.5 * (lo + hi_)
+    return out
+
+def trees():
+    oaks = [(sp, k) for sp in range(OAK_SPECIES) for k in range(TREE_COUNTS[sp])]
+    pines = [(sp, k) for sp in range(OAK_SPECIES, len(TREE_NAMES)) for k in range(TREE_COUNTS[sp])]
+    return stand(oaks, -1.0, 300, -6.0, 40.0, 7.0), stand(pines, 1.0, 320, -6.0, 38.0, 9.0)
+
+def check_trees(bs, ts):
+    bad = []
+    allb = bs + [PLOT]
+    for i, t in enumerate(ts):
+        n = f"{TREE_NAMES[t['sp']]} {t['v']}"
+        if any(in_bed(b, t["x"], t["z"], TREE_CLEAR) for b in allb): bad.append(("tree on a bed", n))
+        if on_path(t["x"], t["z"], TREE_CLEAR): bad.append(("tree on a path", n))
+        if max(abs(t["x"]), abs(t["z"])) > FIELD_HALF - 4.0: bad.append(("tree outside", n))
+        if abs(t["x"]) + 0.8 * crown(t["sp"], t["v"]) * t["sc"] > FIELD_HALF + 1e-3: bad.append(("crown off the ground", n))
+        for u in ts[i + 1:]:
+            need = TREE_SPACING * (crown(t["sp"], t["v"]) * t["sc"] + crown(u["sp"], u["v"]) * u["sc"])
+            if math.hypot(t["x"] - u["x"], t["z"] - u["z"]) < need: bad.append(("trees too close", n, f"{TREE_NAMES[u['sp']]} {u['v']}"))
+    return bad
+
 def check(bs):
     bad = []
     allb = bs + [PLOT]
@@ -131,7 +184,13 @@ def main(png):
     bad = check(bs)
     print("beds", len(bs), "problems", len(set(map(str, bad))))
     for p in sorted(set(map(str, bad)))[:20]: print("  ", p)
-    fig, ax = plt.subplots(figsize=(11, 11), dpi=110)
+    oaks, pines = trees()
+    ts = oaks + pines
+    tbad = check_trees(bs, ts)
+    print("trees", len(ts), "problems", len(tbad), "scales", round(min(t["sc"] for t in ts), 2), "-", round(max(t["sc"] for t in ts), 2))
+    for p in tbad: print("  ", p)
+    for t in ts: print(f"   {TREE_NAMES[t['sp']]:22s} v{t['v']}  ({t['x']:6.1f}, {t['z']:6.1f})  scale {t['sc']:.2f}  crown r {crown(t['sp'], t['v']) * t['sc']:4.1f}")
+    fig, ax = plt.subplots(figsize=(13, 13), dpi=100)
     ax.set_facecolor("#7fa255")
     # paths
     zs = [MAIN_Z[0] + k * 0.25 for k in range(int((MAIN_Z[1] - MAIN_Z[0]) / 0.25) + 1)]
@@ -169,9 +228,22 @@ def main(png):
     for k, x, z in views:
         ax.plot([x], [z], marker="o", color="r", ms=5, zorder=7); ax.text(x + 0.6, z - 1.2, str(k), color="r", fontsize=8, zorder=7)
     ax.plot([path_x(-47)], [-47], marker="^", color="r", ms=10, zorder=7); ax.text(path_x(-47) + 1, -47, "start view (0)", fontsize=8, color="r")
-    ax.set_xlim(-48, 48); ax.set_ylim(-48, 48); ax.set_aspect("equal")
-    ax.set_title("GpuFloraLab layout (top-down, x east, z north; 16 m tiles; red = jump-key views)")
-    for t in range(-48, 49, 16): ax.axvline(t, color="k", lw=0.3, alpha=0.3); ax.axhline(t, color="k", lw=0.3, alpha=0.3)
+    # the grove: crown discs (radius x scale) and trunks, the 8 / 9 views
+    tcol = ["#3d6b2a", "#6b8a3a", "#1f4d3a", "#2a5c45", "#356b4f", "#4a7a5a", "#5d6e3a", "#6e5a3a"]
+    for t in ts:
+        r = crown(t["sp"], t["v"]) * t["sc"]
+        ax.add_patch(plt.Circle((t["x"], t["z"]), r, fc=tcol[t["sp"]], ec="k", lw=0.4, alpha=0.35, zorder=4))
+        ax.plot([t["x"]], [t["z"]], marker="o", color="#4a3020", ms=4, zorder=5)
+        ax.text(t["x"], t["z"] - 1.8, f"{TREE_NAMES[t['sp']]} {t['v']}\nx{t['sc']:.2f}", ha="center", fontsize=6, zorder=6)
+    for k, (gname, g) in ((8, ("Oaks", oaks)), (9, ("Pines", pines))):
+        cx = sum(t["x"] for t in g) / len(g); cz = sum(t["z"] for t in g) / len(g)
+        side = -1.0 if gname == "Oaks" else 1.0
+        vx, vz = cx - side * 30.0, cz - 22.0
+        ax.text(cx, max(t["z"] for t in g) + 12, f"{k} {gname}", ha="center", fontsize=10, weight="bold", zorder=6)
+        ax.plot([vx], [vz], marker="o", color="r", ms=5, zorder=7); ax.text(vx + 0.6, vz - 1.2, str(k), color="r", fontsize=8, zorder=7)
+    ax.set_xlim(-64, 64); ax.set_ylim(-64, 64); ax.set_aspect("equal")
+    ax.set_title("GpuFloraLab layout (top-down, x east, z north; 8 x 16 m tiles; red = jump-key views; discs = crown r x scale)")
+    for t in range(-64, 65, 16): ax.axvline(t, color="k", lw=0.3, alpha=0.3); ax.axhline(t, color="k", lw=0.3, alpha=0.3)
     fig.savefig(png, bbox_inches="tight")
 
 if __name__ == "__main__":

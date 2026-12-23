@@ -795,16 +795,29 @@ internal static class ShrubGnarl
     // 2 x maxRings; gnarl off / no twist / round / not deformed: m unchanged.
     // split: the segment overlaps its axis' split span.
     // rateMax >= 0: the segment's own largest |rate| (irregular twist, AxisRateMax) instead of the settings' bound.
+    // turn: the bound as a share of half a lobe period (AliasTurn 0.9 = no alias; LOD0 NearTwistTurn, see there); the cap
+    // grows with 0.9 / turn so the stricter bound is not cut off by it.
     internal static int TwistRings(ShrubBuildSettings s, int level, bool isRoot, float r0, int sides, float len, int m, int maxRings,
-                                   bool split = false, float rateMax = -1f)
+                                   bool split = false, float rateMax = -1f, float turn = AliasTurn)
     {
         float rate = rateMax >= 0f && Active(s) ? rateMax : MaxRate(s);
         if (rate <= 0f || level > Mathf.Clamp(s.gnarlMaxLevel, 0, 2) || r0 < Mathf.Max(0f, s.gnarlMinRadius)) return m;
         int L = Lobes(s, level, isRoot, sides, split);
         if (L <= 0) return m;
-        float spacing = 0.9f / (2f * rate * L);   // turn per ring 2 pi rate d <= 0.9 pi / L
-        return Mathf.Max(m, Mathf.Min(Mathf.CeilToInt(len / spacing), 2 * Mathf.Max(1, maxRings)));
+        turn = Mathf.Clamp(turn, 0.05f, AliasTurn);
+        float spacing = turn / (2f * rate * L);   // turn per ring 2 pi rate d <= turn x pi / L
+        int cap = Mathf.CeilToInt(2 * Mathf.Max(1, maxRings) * AliasTurn / turn - 1e-3f);
+        return Mathf.Max(m, Mathf.Min(Mathf.CeilToInt(len / spacing), cap));
     }
+
+    // The twist resamples each ring (slots keep their direction, the wood turns through them), and the mesh interpolates
+    // linearly between rings: an L-lobed section turned by q x half a lobe period between two rings is, halfway, the mean
+    // of two copies phase-shifted by q pi, so its ridges keep only |cos(q pi / 2)| of their depth there. At AliasTurn 0.9
+    // that is 0.16: on strongly twisted trunks every ring showed as a horizontal band where the ridges came back (look
+    // round 1). LOD0 (seen up close) works to NearTwistTurn 0.35 (ridges keep >= 0.85 of their depth between rings);
+    // LOD1 / Far keep the alias bound.
+    internal const float AliasTurn = 0.9f;
+    internal const float NearTwistTurn = 0.35f;
 
     // ---- per vertex --------------------------------------------------------------------------------------------
 

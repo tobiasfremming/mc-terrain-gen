@@ -101,9 +101,10 @@ next to nothing, else wet plains look like a lake. No keyword, no sampler, a few
 
 ## Brightness: one exposure, one tone curve
 - `exposure = eye x noon scale`. The eye is the prototype's `meter()`; the noon scale makes the sun `noonSun` (1.4) at a clear noon.
-- The curve is Unity's ACES in the scene's own post volume (`Config/Sky/SkyLabPost.asset`), with **post exposure +2.45 EV**. That is the prototype's look:
+- The curve is Unity's ACES with **post exposure +2.45 EV** (`Config/Sky/SkyLabPost.asset`, `SkySettings.post`). That is the prototype's look:
   it undoes the noon scale (0.306) and the factor 0.6 between the prototype's curve and Unity's. No other tone mapping, no colour grading.
-- The camera must have Post Processing on. A scene without this volume gets a dark sky, 5.5 times under.
+- `SkySystem` lays that profile over the scene's own (a hidden global volume, priority 10) while there is a sky, unless the scene has it already, as SkyLab does. The scene's bloom and
+  vignette stay. Without it everything is 5.5 times too dark. The camera must have Post Processing on.
 - The land's share of that light: `dayOnScene` (sun, 0.22), `daySkyOnScene` (sky, 0.65), `nightOnScene` (moon and sky after sunset, 4). Its colours were painted
   for a sun of 1.4 and no tone curve; the curve adds contrast, so a weaker sun and more sky give the soft look of GrassLab (mean ground colour within 7 of 255).
   Between day and night the sky's share changes late and in even steps (`SkySystem.SkyOnScene`), else the land gets brighter while the sun sets.

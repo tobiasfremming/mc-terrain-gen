@@ -234,6 +234,8 @@ public static class Program {
   // bounds growth = the largest per-axis move of a ShrubData.Bounds face against the build with ShrubBuild.GnarlEnabled
   // false; LOD1 worst = every 7th LOD1 ring vertex on a deformed segment, distance to the LOD0 triangles of its segment
   // id / (girth / 2 pi), the gnarl build's worst (and the rest build's worst: thin curved twigs miss by ~0.15 r anyway).
+  // Joint fillets (Task 3e fix round 1): LOD1 vertices inside the other tube of their joint or on a skirt (UV2 weight
+  // > 0.5) are skipped - hidden in the parent, and the clip leaves LOD0 no triangles there to measure against.
   static void Gnarl(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {
     if (!ShrubGnarl.Active(s)) { Console.WriteLine("     gnarl: off"); return; }
     ShrubBuild.GnarlEnabled = false; var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape); ShrubBuild.GnarlEnabled = true;
@@ -249,12 +251,12 @@ public static class Program {
       for (int k = 0; k + 2 < g0.Indices.Length; k += 3) for (int c = 0; c < 3; c++) { int si = (int)(g0.Uv1[g0.Indices[k + c]].x + 0.5f);
         if (!bySeg.TryGetValue(si, out var list)) bySeg[si] = list = new List<int>(); if (list.Count == 0 || list[list.Count - 1] != k) list.Add(k); }
       float worst = 0f; int seen = 0;
-      for (int i = 0; i < g1.Positions.Length; i++) { if (!ShrubBarkGeometry.IsRingVertex(g1.Uv0[i])) continue; int si = (int)(g1.Uv1[i].x + 0.5f); if (!f.on[si] || seen++ % 7 != 0) continue;
+      for (int i = 0; i < g1.Positions.Length; i++) { if (!ShrubBarkGeometry.IsRingVertex(g1.Uv0[i])) continue; int si = (int)(g1.Uv1[i].x + 0.5f); if (!f.on[si] || (g1.Uv2 != null && (g1.Uv2[i].z > 0.5f || ShrubJoint.IsSkirt(g1, i) || ShrubJoint.IsSunk(g1, i))) || seen++ % 7 != 0) continue;
         float best = float.MaxValue; if (bySeg.TryGetValue(si, out var tris)) foreach (int k in tris) best = Math.Min(best, PointTri(g1.Positions[i], g0.Positions[g0.Indices[k]], g0.Positions[g0.Indices[k + 1]], g0.Positions[g0.Indices[k + 2]]));
         worst = Math.Max(worst, best / (g1.Uv0[i].z / (2f * Mathf.PI))); }
       return worst; }
     float tq0 = RingTurn(d, d.BarkGeometry, f, s, out float td0), tq1 = RingTurn(d, d.BarkLodGeometry[0], f, s, out float td1);
-    Console.WriteLine($"     gnarl: max push {mx:F2} r, mean {sum / Math.Max(1, cnt):F3} r | bounds growth {grow:F2} m | LOD1 worst {LodWorst(d):F2} r (rest build {LodWorst(off):F2} r) | {f.feats.Length} knots / cords, max push bound {ShrubGnarl.MaxPush(f, off.Segments):F3} m | turn per ring / half lobe period LOD0 {tq0:F2} ({td0:F0} deg) LOD1 {tq1:F2} ({td1:F0} deg){(tq0 > 1f || tq1 > 1f ? " ALIAS" : "")}");
+    Console.WriteLine($"     gnarl: max push {mx:F2} r, mean {sum / Math.Max(1, cnt):F3} r | bounds growth {grow:F2} m | LOD1 worst {LodWorst(d):F2} r (rest build {LodWorst(off):F2} r) | {f.feats.Length} knots / cords, max push bound {ShrubGnarl.MaxPush(f, off.Segments):F3} m | turn per ring / half lobe period LOD0 {tq0:F2} ({td0:F0} deg) LOD1 {tq1:F2} ({td1:F0} deg){(tq0 > 1f || tq1 > 1f ? " ALIAS" : "")}{(tq0 > ShrubGnarl.NearTwistTurn + 0.02f ? " BAND" : "")}");
   }
   // worst twist turn between consecutive rings of an axis / half its lobe period (Lobes), over one bark LOD; > 1 = the
   // lobes alias (a ridge joins its neighbour on the next ring). Also the worst turn in degrees. Rings inside a stem's

@@ -100,7 +100,7 @@ def view(eye, look, fov, w, h, near=.1, far=1000.):
     y, p = look; f = np.array([math.cos(p) * math.sin(y), math.sin(p), math.cos(p) * math.cos(y)]); r = np.cross([0, 1, 0], f); r /= np.linalg.norm(r); u = np.cross(f, r); V = np.eye(4); V[0, :3], V[1, :3], V[2, :3] = r, u, f; V[:3, 3] = -V[:3, :3] @ np.array(eye)
     g = 1 / math.tan(fov / 2); Pm = np.zeros((4, 4)); Pm[0, 0] = g * h / w; Pm[1, 1] = g; Pm[2, 2] = -near / (far - near); Pm[2, 3] = near * far / (far - near); Pm[3, 2] = 1; return Pm @ V       # z goes from 1 near to 0 far
 def tone(c): c = np.clip(c[..., :3], 0, None) * EXPOSURE * .8; c = np.clip(c * (2.51 * c + .03) / (c * (2.43 * c + .59) + .14), 0, 1); return (c ** (1 / 2.2) * 255).astype('u1')
-SHOTS = {'eye': ((-.75, 1.65, -4.3), (.12, -.46), .9), 'close': ((-.55, .62, -1.75), (.42, -.55), .8), 'low': ((-.9, .32, -2.6), (.45, -.20), .7), 'far': ((-.6, 1.65, -15), (.04, -.10), .35), 'foot': ((-.75, .38, -1.55), (.62, -.36), .55)}
+SHOTS = {'side': ((2.3, 1.15, .4), (-1.57, -.42), .75), 'against': ((1.1, .75, 1.9), (-2.45, -.50), .75), 'eye': ((-.75, 1.65, -4.3), (.12, -.46), .9), 'close': ((-.55, .62, -1.75), (.42, -.55), .8), 'low': ((-.9, .32, -2.6), (.45, -.20), .7), 'far': ((-.6, 1.65, -15), (.04, -.10), .35), 'foot': ((-.75, .38, -1.55), (.62, -.36), .55)}
 def land(x, z): return .10 * np.sin(x * .55 + 1) * np.cos(z * .4) + .06 * np.sin(x * .21 + z * .33)
 def constants(vp, eye, w, h, kind='dusk', low=True, wet=0., walls=1, amount=1.):
     c = light(kind)

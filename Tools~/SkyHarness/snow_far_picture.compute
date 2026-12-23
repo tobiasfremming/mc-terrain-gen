@@ -60,7 +60,7 @@ float3 Haze(float3 col, float3 d, float t) { return lerp(col, SkyWetSky(float3(d
         // the hills' own shade
         float s = 0.4 + 0.004 * t, shade = 1; [loop] for (int j = 0; j < 28; j++) { float3 q = p + _Sun.xyz * s; float h = q.y - RaisedAt(q.xz); shade = min(shade, saturate(0.5 + 14 * h / s)); s *= 1.28; }
         sun *= shade;
-        if (ring > ground && SnowKeep(p.xz) > 0)
+        if (ring > ground && SnowKeep(p) > 0)
         {
             SnowShape sh = SnowShapeAt(p, t); col = SkySnowColor(p, sh.normalWS, _Sun.xyz, sun * SnowOwnShade(p, _Sun.xyz, t), sh.occlusion, sh.pressed);
         }

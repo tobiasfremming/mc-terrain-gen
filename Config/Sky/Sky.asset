@@ -193,6 +193,7 @@ MonoBehaviour:
     dropRadius: 8
     dropSpread: 0.1
     alexanderBand: 0.32
+  post: {fileID: 11400000, guid: 27741e9c3b3a44f4dad2690ee1bf6312, type: 2}
   shaders:
   - {fileID: 7200000, guid: b1f06ef179b879c43a98d44e6ddb0d4a, type: 3}
   - {fileID: 7200000, guid: 633e747a253f41e49da5c39191f6d3ef, type: 3}

@@ -62,7 +62,7 @@ Shader "MarchingCubes/Snow Surface"
             }
             half4 Frag(V i) : SV_Target
             {
-                float3 p = i.positionWS; clip(SnowKeep(p.xz));
+                float3 p = i.positionWS; clip(SnowKeep(p));
                 float3 v = GetWorldSpaceNormalizeViewDir(p); float away = distance(_WorldSpaceCameraPos, p);
                 SnowShape s = SnowShapeAt(p, away);
             #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
@@ -104,7 +104,7 @@ Shader "MarchingCubes/Snow Surface"
             #pragma fragment Frag
             struct V { float4 positionCS : SV_POSITION; float3 positionWS : TEXCOORD0; };
             V Vert(float3 at : POSITION) { V o; SnowVertex(at, o.positionCS, o.positionWS); return o; }
-            half Frag(V i) : SV_Target { clip(SnowKeep(i.positionWS.xz)); return i.positionCS.z; }
+            half Frag(V i) : SV_Target { clip(SnowKeep(i.positionWS)); return i.positionCS.z; }
             ENDHLSL
         }
 
@@ -121,7 +121,7 @@ Shader "MarchingCubes/Snow Surface"
             V Vert(float3 at : POSITION) { V o; SnowVertex(at, o.positionCS, o.positionWS); return o; }
             half4 Frag(V i) : SV_Target
             {
-                float3 p = i.positionWS; clip(SnowKeep(p.xz));
+                float3 p = i.positionWS; clip(SnowKeep(p));
                 float e = max(_SnowField.x, 0.0025 * distance(_WorldSpaceCameraPos, p));
                 return MC_DepthNormalsOut(float3(SnowTopAt(p.xz - float2(e, 0.0)) - SnowTopAt(p.xz + float2(e, 0.0)), 2.0 * e, SnowTopAt(p.xz - float2(0.0, e)) - SnowTopAt(p.xz + float2(0.0, e))));
             }

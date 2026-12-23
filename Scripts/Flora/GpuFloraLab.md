@@ -12,13 +12,14 @@ Open the scene and press Play. The camera starts flying over the garden (the ove
 | Key | |
 |---|---|
 | 0 / Home | overview (start view) |
-| 1-7 | jump to a group: 1 Flowers, 2 Weeds, 3 Straws, 4 Hanging-head straws, 5 Cereal stands, 6 Mixed meadow, 7 Shrubs |
+| 1-9 | jump to a group: 1 Flowers, 2 Weeds, 3 Straws, 4 Hanging-head straws, 5 Cereal stands, 6 Mixed meadow, 7 Shrubs, 8 Oaks (5 trees), 9 Pines (10 trees) |
 | Tab | next view |
 | WASD, Shift, Space, F (E / Q), mouse | GrassLabController: walk / fly; the jump keys leave you flying, F lands |
-| L | bed / group / shrub labels (IMGUI, bed labels within 32 m, group labels within 150 m) |
-| F1 | stats: GPU ms (GrassLabPerf), visible plants and vertices per group, shrubs |
+| L | bed / group / shrub / tree labels (IMGUI, bed labels within 32 m, tree labels within 90 m, group labels within 150 m) |
+| F1 | stats: GPU ms (GrassLabPerf), visible plants and vertices per group, shrubs, one line per tree species |
 | F2 | freeze cull (yellow frustum), H Hi-Z occlusion (grass + shrubs) |
-| J / K / F3 | shrubs on/off, shrub debug view, shrub path (renderers -> system mesh -> system tubes) |
+| J / K / F3 | shrubs and trees on/off, shrub debug view, shrub path (renderers -> system mesh -> system tubes; trees follow) |
+| O / P | oaks / pines on/off (A/B a tree set for GPU ms in F1) |
 | T / M / G | thatch, mixed-meadow plot, gust particles |
 | R | rebuild every bed and the plot from the current assets (inspector edits of a layer asset show up) |
 | N | write a note on the plant in view (also: the "note" button under a label while the cursor is free, Esc) |
@@ -26,7 +27,8 @@ Open the scene and press Play. The camera starts flying over the garden (the ove
 ## Plant notes (N)
 
 Write what a plant needs changing while standing in front of it (`GpuFloraLab.Notes.cs`, file format in `PlantNoteLog.cs`).
-N picks the bed, shrub or mixed plot nearest the middle of the view (within `labelDistance`, 25 degrees); each label also
+N picks the bed, shrub, tree or mixed plot nearest the middle of the view (within `labelDistance`, trees within
+`treeLabelDistance` of their label over the crown, 25 degrees); each label also
 gets a "note" button while the cursor is free. The box opens with your last note on that plant, selected, so typing
 replaces it. **Save** (Ctrl+Enter) appends the note; **Same as last time** sends the previous note again (marked
 "repeat of #N"); **Cancel** (Esc). While the box is open the lab keys and walking are off. Labels show the open notes,
@@ -41,10 +43,21 @@ A trial field along a gently meandering north-south path (thatch only, no tall g
 the path, south to north: **Flowers** (8 beds), **Straws** (5), **Hanging-head straws** (3). East: **Weeds** (5),
 **Cereal stands** (wheat, rye, barley, bearded wheat, wild oat; larger beds), the **Mixed meadow** plot (every GrassLab
 meadow layer with its own asset, as GrassLab draws it, over the main grass + thatch). North past the last cross path: the
-**shrub row**, hazel variantSeeds 0-5 then bramble variantSeeds 0-3. Beds sit in two staggered rows per group; centres,
+**shrub row**, hazel variantSeeds 0-5 then bramble variantSeeds 0-3. Round the garden, the **grove** (GPU trees plan
+2026-12-23, Task 11 + look round 1): key 8: **5 Oaks** west (OakTree variantSeeds 13, 25, 12 and the calmer, straighter
+OakTreeCalm 6, 1) and key 9: **10 Pines** east (formal upright 9, 14, informal upright 13, 15, slanting 4, 12, windswept 15,
+literati 13, 7, ancient 2, 4); oaks x -48..-39 z -31..19, pines x 37..49 z -27..15
+(`GpuFloraLayout.AddStand`). Per-tree scale 0.75-1.3 (golden-ratio spread, so every stand has small and big trees); trunks
+>= 0.6 x (crown radius a + crown radius b) apart (crown radius = half the harness's built width, `TreeCrownRadii`, x
+scale), alternate trees stepped out so a stand is two loose rows; the crown kept on the ground across x; >= 6 m from beds
+and paths. Random yaw, except the windswept pine: its downwind side (baked at object +X, `windDirDeg` 0) is turned onto
+the scene wind (`WindField.GlobalVector`, else the wind settings' `globalDirection`, else `groveWindAzimuthDeg`). Each
+tree species is one ShrubSystem plus one ShrubRenderer per tree, both with `treeSystemSettings` (=
+`ShrubSystemSettings.TreeScale()`, trees only) and the Tree* materials; the F3 path picks which one draws. Beds sit in two staggered rows per group; centres,
 sizes and rotations are jittered by a fixed hash and each outline is a ragged rounded rectangle (superellipse n = 3), so
 the garden is tidy but not a grid. The main grass is left out of beds and paths (whole 0.5 m cells), the thatch out of
-beds. Ground: GrassLab's rolling tiles (6 x 6 of 16 m, hills 1.2 m), its ground material and coverage bake.
+beds. Ground: GrassLab's rolling tiles (8 x 8 of 16 m = +-64 m since the grove, was 6 x 6; hills 1.2 m), its ground material
+and coverage bake.
 
 ## How a single-kind bed works
 Each bed is its own `GrassSystem` over its own raised soil mesh (rendered with a plain lit soil material; the scatter
@@ -56,7 +69,15 @@ the layer's own. No shader or compute change. The source assets are never writte
 
 ## Cost (rough, offline estimate; F1 shows the live numbers)
 - Systems: 1 main grass + 1 thatch + 26 beds + 6 plot layers = 34 GrassSystems (a bed builds on first sight, draws
-  only within its fadeEnd), + 10 ShrubRenderers (or 2 ShrubSystems on F3).
+  only within its fadeEnd), + 10 ShrubRenderers (or 2 ShrubSystems on F3), + 12 tree ShrubRenderers (or 6 tree
+  ShrubSystems on F3). Both paths are built at Start: 12 renderer builds + 12 variant builds = 24 tree builds (a startup wait;
+  the Console and the status line print "grove built 24 trees in X s").
+- Trees (offline TREECOST, Task 10): ~250-270k camera vertices per oak at 15 m (leaves dominate), ~70-80k at 50 m;
+  F1 prints the live "verts per visible tree" per species against the old oak's 27k; O / P give the GPU ms A/B.
+- Main grass since the 8 x 8 field: 64 tiles scattered (was 36; F1 "main grass ... tiles"), so +78 % scatter work at
+  Start, pool records and per-frame slot culls. Ground inside the 70 m fade grows +43-57 % (centre / overview / the
+  8 view), all of it past the 24 m thinStart except at the overview (full-density area 952 -> 1645 m^2: the old field
+  ended 1 m behind the start camera). Expect F1's main-grass blades to rise most at the overview; offline estimate.
 - Bed plants (full LOD, all beds in view): straws ~1.1k stems x 25 v, hanging heads ~0.6k x 125, wheat/rye ~1k x 25,
   awned ~1.4k x 75, flowers ~0.9k x 131, weeds ~0.3k x 131: about **0.4 M vertices** at most, much less with LOD and
   thinning. Pools: < 2 MB in all.
@@ -72,4 +93,7 @@ the layer's own. No shader or compute change. The source assets are never writte
 - Main grass edges along beds and paths follow 0.5 m cells (a slightly stepped edge); `cellsPerTile` 32.
 - Labels: readable, not cluttered (L toggles; `labelDistance`).
 - Tests UNRUN: `GpuFloraLayoutTests` (determinism, one bed per kind, no overlaps, shrub spacing, asset kind table, bed
-  copy).
+  copy; grove: trees clear of beds and paths, spaced by crown, counts and group order, inside the field, windswept yaw).
+- Grove: trees stand on the lawn (trunks seated on the lowest ground under them), sizes vary a lot within each stand,
+  crowns overlap like a stand, not a fence; the windswept pine streams with the wind (gust particles, G); labels over the
+  crowns ("Pine literati seed 13"); O / P A/B in F1.

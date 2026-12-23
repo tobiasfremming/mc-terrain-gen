@@ -88,7 +88,7 @@ SPECIES = {
             ringSpacingRadii=0.6,
             maxRingsPerSegment=8,
             minRadius=0.002,
-            lumpAmplitude=0.1,
+            lumpAmplitude=0.06,             # look round 1: 0.1 (with knots, cords and fork swells stacked at forks: taper inversion)
             lumpLength=0.9,
             ovality=0.08,
             collar=0.45,
@@ -122,7 +122,7 @@ SPECIES = {
             buttressCount=V(3, 4),
             buttressFlare=0.7,
             buttressHeightRadii=2.5,
-            forkSwell=0.5,
+            forkSwell=0.1,                  # look round 1: 0.5 bulged forks out along a limb past its own base (taper inversion)
             forkSwellLengthRadii=2.5,
             ringSidesLod1=[20, 8, 4, 3, 3],      # >= 20: ridges and buttresses survive LOD1
             ringSidesLod2=[12, 4, 3, 3, 3],      # a fluted far trunk, not round
@@ -137,17 +137,17 @@ SPECIES = {
             gnarlWarp=0.6,
             gnarlLowHeightFraction=0.35,
             gnarlTopFactor=0.55,
-            gnarlLimbFactor=1,
+            gnarlLimbFactor=0.6,            # look round 1: 1 - the limbs' burls lifted them past their own base
             gnarlRadiusExponent=0.2,
             gnarlHollows=0.85,
             gnarlMinRadius=0.04,
             gnarlMaxLevel=2,
             knotsPerMetre=0.6,
-            knotBranchBase=0.6,
+            knotBranchBase=0.35,            # look round 1: 0.6
             knotScarsPerMetre=0.3,
             knotHeight=0.35,
             knotSunkenShare=0.5,
-            sinew=0.8,
+            sinew=0.4,                      # look round 1: 0.8 (cords under every fork thickened the limb there)
             # damage (Tasks 4, 5): occasional, per tree
             shariChance=0.2,                # occasional: ~1/3 of oaks damaged in all
             shariStrips=V(1, 1),
@@ -177,6 +177,17 @@ SPECIES = {
         ),
     ),
 }
+
+# OakTreeCalm (look round 1): "some oaks that don't look as deformed" - the same grammar and limb character (crooked,
+# lumpy, kinked: not smooth cones), a straighter bole and milder kinks (defines), little twist, mild gnarl, rare damage.
+_calm = dict(SPECIES['OakTree'], species=dict(SPECIES['OakTree']['species']), build=dict(SPECIES['OakTree']['build']))
+_calm.update(grammar='OakTreeCalmGrammar', defines=dict(KT=3, LN0=0, LN1=4, KP=8, KY=12, BD0=12, BD1=24))
+_calm["species"]["variantSeeds"] = [6, 1]          # 6 mid-size, 1 young: both undamaged (harness damage lines)
+_calm['build'].update(
+    gnarlTwistTurnsPerMetre=0.03, gnarlTwistVariation=0.3, gnarlNoise=0.15, gnarlHollows=0.5, gnarlWarp=0.4,
+    knotsPerMetre=0.3, knotScarsPerMetre=0.15, sinew=0.4, ridgeDepth=0.08, buttressFlare=0.45,
+    shariChance=0.05, brokenChance=0.05, jinChance=0.03)
+SPECIES['OakTreeCalm'] = _calm
 
 
 
@@ -251,7 +262,7 @@ PINE_BUILD = dict(
     buttressCount=V(3, 5),
     buttressFlare=0.25,
     buttressHeightRadii=2.0,
-    forkSwell=0.4,
+    forkSwell=0.1,                             # look round 1: a subtle whorl collar (0.4 + summed laterals read as a lump)
     forkSwellLengthRadii=2.5,
     ringSidesLod1=[20, 8, 4, 3, 3],            # >= 20 with ridges (Task 8 review)
     ringSidesLod2=[12, 4, 3, 3, 3],
@@ -270,7 +281,7 @@ PINE_BUILD = dict(
     gnarlMinRadius=0.04,
     gnarlMaxLevel=2,
     knotsPerMetre=0.4,
-    knotBranchBase=0.5,                        # whorl swellings
+    knotBranchBase=0.3,                        # whorl swellings (look round 1: 0.5 -> 0.3, subtle collars)
     knotScarsPerMetre=0.2,
     knotHeight=0.3,
     knotSunkenShare=0.5,
@@ -316,8 +327,9 @@ for _name, _entry in (
     # apex and drooping a little with upturned tips, a full cone of pads, a pointed leader. Clean young wood.
     pine('FormalUpright',
          dict(R0=1, AGE0=0, AGE1=1, S0=0.8, S1=0.7, HT=19, TN0=16, TN1=19, TW=0.85, TT=0.915, TK=0, TUP=0, CB=0.38, WE=2,
-              WMIN=4, WMAX=6, AZC=0, AZS=360, AZH=2, STUB=0.5, BW=0.55, BL=0.26, BLT=0.05, CONE=1.1, LA0=104, LA1=78,
-              BK=5, BBD=10, SAG=9, UPT=22, LP=0.28, PR=1.3, APX=0, APD=0, BAL=0, AZB=180, LTP=0.86, LSEG=1.2),
+              WMIN=3, WMAX=5, AZC=0, AZS=360, AZH=2, STUB=0.5, BW=0.55, BL=0.26, BLT=0.05, CONE=1.1, LA0=104, LA1=78,
+              BK=5, BBD=10, SAG=9, UPT=22, LP=0.28, PR=1.3, APX=0, APD=0, BAL=0, AZB=180, LTP=0.86, LSEG=1.2,
+              IL0=0.75, IL1=1.3, WSK=0.06, LONE=0.12, AZJ=0.45, WSP=0.2, SV0=0.75),
          [9, 14],
          build=dict(heightRange=V(14, 28), rootFlare=0.7, buttressFlare=0.4, gnarlTwistTurnsPerMetre=0.02, gnarlNoise=0.03, shariChance=0.1,
                     shariWidth=V(0.08, 0.15), shariLength=V(1.0, 3.0), brokenChance=0.15, brokenPerTree=V(1, 1),
@@ -326,8 +338,9 @@ for _name, _entry in (
     # other node, aimed at the outside of each curve (AZH), medium gnarl.
     pine('InformalUpright',
          dict(R0=0, AGE0=0, AGE1=1, S0=0.7, S1=0.7, HT=15, TN0=16, TN1=19, TW=0.55, TT=0.92, TK=1.5, TUP=0, CB=0.35, WE=2,
-              WMIN=2, WMAX=4, AZC=-90, AZS=240, AZH=0.55, STUB=0.55, BW=0.45, BL=0.32, BLT=0.08, CONE=0.9, LA0=90, LA1=65,
-              BK=14, BBD=30, SAG=5, UPT=12, LP=0.3, PR=1.3, APX=0, APD=0, BAL=0, AZB=180),
+              WMIN=2, WMAX=5, AZC=-90, AZS=240, AZH=0.55, STUB=0.55, BW=0.45, BL=0.32, BLT=0.08, CONE=0.9, LA0=90, LA1=65,
+              BK=14, BBD=30, SAG=5, UPT=12, LP=0.3, PR=1.3, APX=0, APD=0, BAL=0, AZB=180,
+              IL0=0.55, IL1=1.5, WSK=0.15, LONE=0.25, AZJ=0.8, WSP=0.35, SV0=0.5),
          [13, 15],
          build=dict(heightRange=V(10, 22), trunkCurveX=[0, 0.065, 0.13, 0.1, 0, -0.055, -0.03, 0], trunkCurveJitter=0.3,
                     gnarlTwistTurnsPerMetre=0.1, gnarlNoise=0.15, shariChance=0.3, brokenChance=0.2, jinChance=0.2,
@@ -336,9 +349,10 @@ for _name, _entry in (
     # on the opposite side, tiers every other node.
     pine('Slanting',
          dict(R0=0, AGE0=0, AGE1=1, S0=0.7, S1=0.7, HT=16, TN0=16, TN1=19, TW=0.55, TT=0.92, TK=1.5, TUP=0, CB=0.35, WE=2,
-              WMIN=2, WMAX=4, AZC=90, AZS=300, AZH=2, STUB=0.55, BW=0.45, BL=0.3, BLT=0.08, CONE=0.9, LA0=90, LA1=65,
-              BK=14, BBD=30, SAG=5, UPT=12, LP=0.3, PR=1.3, APX=0, APD=0, BAL=1, AZB=90),
-         [12, 10],
+              WMIN=2, WMAX=5, AZC=90, AZS=300, AZH=2, STUB=0.55, BW=0.45, BL=0.3, BLT=0.08, CONE=0.9, LA0=90, LA1=65,
+              BK=14, BBD=30, SAG=5, UPT=12, LP=0.3, PR=1.3, APX=0, APD=0, BAL=1, AZB=90,
+              IL0=0.55, IL1=1.5, WSK=0.15, LONE=0.25, AZJ=0.8, WSP=0.35, SV0=0.5),
+         [4, 12],                      # look round 1: 12 misses the LOD fillet bound, 10 the fillet cost bound
          build=dict(heightRange=V(10, 22), trunkLeanDeg=20, trunkCurveX=[0, 0.02, 0.05, 0.07, 0.08], trunkCurveJitter=0.15,
                     gnarlTwistTurnsPerMetre=0.1, gnarlNoise=0.15, shariChance=0.3, brokenChance=0.2, jinChance=0.25,
                     deadApexChance=0.15)),
@@ -346,12 +360,14 @@ for _name, _entry in (
     # windBias (ShrubSpline), a bent-over flat top, high gnarl, split strands, heavy deadwood.
     pine('Windswept',
          dict(R0=0, AGE0=0.3, AGE1=1, S0=0.7, S1=0.6, HT=15, TN0=16, TN1=19, TW=0.75, TT=0.92, TK=3, TUP=0, CB=0.45, WE=2,
-              WMIN=2, WMAX=4, AZC=-90, AZS=200, AZH=2, STUB=0.6, BW=0.42, BL=0.32, BLT=0.12, CONE=0.6, LA0=90, LA1=70,
-              BK=16, BBD=35, SAG=5, UPT=8, LP=0.3, PR=1.3, APX=30, APD=-90, BAL=0, AZB=180),
+              WMIN=2, WMAX=5, AZC=-90, AZS=200, AZH=2, STUB=0.6, BW=0.42, BL=0.32, BLT=0.12, CONE=0.6, LA0=90, LA1=70,
+              BK=16, BBD=35, SAG=5, UPT=8, LP=0.3, PR=1.3, APX=30, APD=-90, BAL=0, AZB=180,
+              IL0=0.55, IL1=1.5, WSK=0.15, LONE=0.25, AZJ=0.8, WSP=0.35, SV0=0.5),
          [15, 8],
          build=dict(heightRange=V(10, 22), trunkLeanDeg=16, trunkCurveX=[0, 0.01, 0.03, 0.07, 0.12, 0.18, 0.25], trunkCurveJitter=0.1,
                     windBias=0.9, windDirDeg=0,
                     gnarlTwistTurnsPerMetre=0.16, gnarlNoise=0.3, sinew=0.8, knotsPerMetre=0.6,
+                    maxRingsPerSegment=7,   # look round 1: internodes up to 1.5x long; 5 left the LOD1 twist cap aliasing
                     splitDepth=0.45, splitStrands=3, splitStart=0.05, splitEnd=0.4, splitStrandVariation=0.7,
                     buttressFlare=0.35,
                     shariChance=0.6, shariStrips=V(1, 2), shariWidth=V(0.25, 0.5), shariLength=V(3.0, 8.0),
@@ -361,14 +377,35 @@ for _name, _entry in (
     pine('Literati',
          dict(R0=1, AGE0=0.4, AGE1=1, S0=0.75, S1=0.6, HT=14, TN0=16, TN1=19, TW=0.4, TT=0.94, TK=5, TUP=3, CB=0.8, WE=2,
               WMIN=2, WMAX=3, AZC=0, AZS=360, AZH=2, STUB=0.4, BW=0.5, BL=0.24, BLT=0.12, CONE=0.5, LA0=78, LA1=65,
-              BK=18, BBD=40, SAG=3, UPT=10, LP=0.2, PR=1.4, APX=45, APD=0, BAL=0, AZB=180),
+              BK=18, BBD=40, SAG=3, UPT=10, LP=0.2, PR=1.4, APX=45, APD=0, BAL=0, AZB=180,
+              IL0=0.6, IL1=1.5, WSK=0.1, LONE=0.1, AZJ=0.7, WSP=0.3, SV0=0.7),
          [13, 7],
          build=dict(heightRange=V(10, 20), trunkCurveX=[0, 0.05, 0.11, 0.16, 0.19, 0.2, 0.15],
                     trunkCurveZ=[0, 0, 0, 0.01, 0.03, 0.05, 0.12], trunkCurveJitter=0.6,
                     gnarlTwistTurnsPerMetre=0.24, gnarlNoise=0.35, sinew=0.8, knotsPerMetre=0.6,
+                    maxRingsPerSegment=7,   # look round 1: internodes up to 1.5x long; 5 left the LOD1 twist cap aliasing
                     shariChance=0.8, shariLifelines=3, lifelineWidth=V(0.15, 0.25), shariLength=V(3.0, 7.0),
                     brokenChance=0.25, jinChance=0.5, jinPerTree=V(1, 2), jinKeep=V(0.3, 0.7), deadApexChance=0.3,
                     deadApexKeep=V(0.92, 0.98))),
+    # Ancient (look round 1, the user: "a way thicker variant of the pine that is very twisted and has dead parts"): a
+    # massive stocky bole (diameter : height ~1:3-1:4, a strong root flare and buttresses), split into separated strands
+    # that twist hard and irregularly (the olive-style twist; on that girth the helix is steep), mostly dead - shari with
+    # living lifelines spiralling up the strands, jins, broken limbs, a dead top - and a living crown of dense pads on
+    # long spreading limbs. Short and wide, lots of size variation (age 0.4..1).
+    pine('Ancient',
+         dict(R0=1, AGE0=0.4, AGE1=1, S0=0.6, S1=0.7, HT=8.5, TN0=12, TN1=15, TW=2.6, TT=0.9, TK=6, TUP=2, CB=0.45, WE=2,
+              WMIN=3, WMAX=5, AZC=0, AZS=360, AZH=2, STUB=0, BW=0.32, BL=0.5, BLT=0.16, CONE=0.6, LA0=86, LA1=66,
+              BK=16, BBD=35, SAG=4, UPT=11, LP=0.4, PR=1.5, APX=35, APD=0, BAL=0, AZB=180,
+              IL0=0.55, IL1=1.5, WSK=0.15, LONE=0.25, AZJ=0.8, WSP=0.3, SV0=0.55),
+         [2, 4],                       # 2: shari, broken x2, jin; 4: shari, jin x2, dead top (harness damage lines)
+         build=dict(heightRange=V(7, 16), rootFlare=0.35, buttressFlare=0.3, buttressCount=V(4, 6), buttressHeightRadii=1.2,
+                    gnarlTwistTurnsPerMetre=0.12, gnarlTwistVariation=0.8, gnarlTwistJitter=0.5, gnarlNoise=0.4, sinew=0.9,
+                    knotsPerMetre=0.6, gnarlLowHeightFraction=0.5, gnarlTopFactor=0.7,
+                    splitDepth=0.6, splitStrands=4, splitStart=0.04, splitEnd=0.4, splitStrandVariation=0.8,
+                    shariChance=1.0, shariStrips=V(2, 3), shariWidth=V(0.3, 0.55), shariLength=V(4.0, 10.0),
+                    shariLifelines=4, lifelineWidth=V(0.12, 0.2),
+                    brokenChance=0.5, brokenPerTree=V(1, 2), jinChance=0.8, jinPerTree=V(1, 3), jinKeep=V(0.3, 0.7),
+                    deadApexChance=0.6, deadApexKeep=V(0.8, 0.93))),
 ):
     SPECIES[_name] = _entry
 

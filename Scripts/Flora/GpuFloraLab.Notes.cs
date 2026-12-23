@@ -15,7 +15,7 @@ public partial class GpuFloraLab
     [Tooltip("Draw a small 'note' button under each label while the cursor is free (Esc).")]
     public bool noteButtons = true;
 
-    struct NoteTarget { public string key, details; public Vector3 anchor; }
+    struct NoteTarget { public string key, details; public Vector3 anchor; public float maxDist; }   // maxDist 0 = labelDistance
 
     const string NoteControl = "PlantNoteText";
     PlantNoteLog _noteLog;
@@ -60,7 +60,7 @@ public partial class GpuFloraLab
         if (!NoteBoxOpen && Input.GetKeyDown(KeyCode.N))
         {
             if (PickNoteTarget(out var t)) OpenNote(t);
-            else NoteStatus("No plant in view: look at a bed or a shrub (within " + labelDistance.ToString("F0") + " m) and press N again");
+            else NoteStatus("No plant in view: look at a bed or a shrub (within " + labelDistance.ToString("F0") + " m) or a tree's label (within " + treeLabelDistance.ToString("F0") + " m) and press N again");
         }
     }
 
@@ -80,6 +80,14 @@ public partial class GpuFloraLab
                 anchor = ShrubLabelPos(s),
             });
         }
+        foreach (var t in _trees)
+            _noteTargets.Add(new NoteTarget
+            {
+                key = TreeNoteKey(t),
+                details = FormattableString.Invariant($"tree, species {t.species.name}, variant {t.tree.variant}, at ({t.tree.pos.x:F1}, {t.tree.pos.y:F1}), scale {t.tree.scale:F2}, {TreeDamage(t)}"),
+                anchor = TreeLabelPos(t),
+                maxDist = treeLabelDistance,
+            });
         for (int g = 0; g < _plan.groups.Count; g++)
             if (_plan.groups[g].name == "Mixed meadow")
                 _noteTargets.Add(new NoteTarget { key = "Mixed meadow", details = "mixed plot, every meadow layer together", anchor = GroupLabelPos(g) });
@@ -90,7 +98,9 @@ public partial class GpuFloraLab
     Vector3 GroupLabelPos(int g)
     {
         var gr = _plan.groups[g];
-        return new Vector3(gr.centre.x, GroundHeight(gr.centre.x, gr.centre.y) + (g == _plan.groups.Count - 1 ? 5f : 3.2f), gr.centre.y);
+        // by name: over the shrub row, among the tree trunks (under the crowns and the per-tree labels), else over the beds
+        float h = gr.name == "Shrubs" ? 5f : gr.name == "Oaks" || gr.name == "Pines" ? 2.5f : 3.2f;
+        return new Vector3(gr.centre.x, GroundHeight(gr.centre.x, gr.centre.y) + h, gr.centre.y);
     }
 
     // The plant nearest the middle of the view, within labelDistance and 25 degrees of the view direction.
@@ -105,7 +115,7 @@ public partial class GpuFloraLab
         {
             Vector3 d = t.anchor - ct.position;
             float dist = d.magnitude;
-            if (dist > labelDistance || dist < 0.01f) continue;
+            if (dist > (t.maxDist > 0f ? t.maxDist : labelDistance) || dist < 0.01f) continue;
             float a = Vector3.Angle(ct.forward, d);
             if (a < bestAngle) { bestAngle = a; best = t; found = true; }
         }
@@ -180,7 +190,7 @@ public partial class GpuFloraLab
         float dist = Vector3.Distance(p, _noteAt.anchor);
         string path = shrubPath == GrassLab.ShrubPath.Renderers ? "renderers" : shrubPath == GrassLab.ShrubPath.SystemMesh ? "system mesh bark" : "system tubes";
         return FormattableString.Invariant(
-            $"camera ({p.x:F1}, {p.y:F1}, {p.z:F1}) yaw {e.y:F0} pitch {pitch:F0}, {dist:F1} m from the label; thatch {(thatchEnabled ? "on" : "off")}, occlusion {(_occlusion ? "on" : "off")}, shrub path {path}, gusts {(_gusts != null && _gusts.enabled ? "on" : "off")}");
+            $"camera ({p.x:F1}, {p.y:F1}, {p.z:F1}) yaw {e.y:F0} pitch {pitch:F0}, {dist:F1} m from the label; thatch {(thatchEnabled ? "on" : "off")}, occlusion {(_occlusion ? "on" : "off")}, shrub path {path}, oaks {(oaksDrawn ? "on" : "off")}, pines {(pinesDrawn ? "on" : "off")}, gusts {(_gusts != null && _gusts.enabled ? "on" : "off")}");
     }
 
     // Label suffix: the plant's open notes.
@@ -200,7 +210,7 @@ public partial class GpuFloraLab
             foreach (var t in _noteTargets)
             {
                 Vector3 sp = _cam.WorldToScreenPoint(t.anchor);
-                if (sp.z <= 0.2f || sp.z > labelDistance) continue;
+                if (sp.z <= 0.2f || sp.z > (t.maxDist > 0f ? t.maxDist : labelDistance)) continue;
                 var r = new Rect(sp.x - 24f, Screen.height - sp.y + 12f, 48f, 18f);
                 if (r.yMax < 0f || r.y > Screen.height || r.xMax < 0f || r.x > Screen.width) continue;
                 if (ev.type == EventType.Layout) _noteButtonRects.Add(r);

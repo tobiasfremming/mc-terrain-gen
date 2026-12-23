@@ -266,19 +266,22 @@ Shader "MarchingCubes/Sand Prints"
                 // Onto the depth that is there: the ground's, or the wall the prepass has written. Something else before it: neither fits, and the test fails
                 float there = LoadSceneDepth((uint2)i.positionCS.xy), wall = SandDepth(i.positionWS, s), eps = 0.002 + 0.0003 * w0.far; bool stands = _SandViewer.w > 0.0 && w0.far < kSandWallFar && s.height > kSandWall && wall > i.positionCS.z;
                 depth = stands ? wall : i.positionCS.z * 1.000002;
-                [branch] if (_SandOrigin.w > 0.0)      // cameras that lay the depth first
+                // While snow lies: only onto the ground itself, to the bit. The soft snow may lie a hair over it, and what is drawn here with its depth would be sand on the snow
+                [branch] if (_SandViewer.w <= 0.0) depth = i.positionCS.z;
+                else [branch] if (_SandOrigin.w > 0.0)      // cameras that lay the depth first
                 {
                     float eye = LinearEyeDepth(there, _ZBufferParams);
                     if (min(abs(eye - LinearEyeDepth(wall, _ZBufferParams)), abs(eye - LinearEyeDepth(i.positionCS.z, _ZBufferParams))) < eps) depth = there; else clip(eye - LinearEyeDepth(depth, _ZBufferParams) + eps);
                 }
 
                 // --- triplanar sampling (mesh has no UVs) ---
-                float3 w = abs(n);
+                // by the way the sand itself faces: seen from above only, the texture was drawn out into stripes down a wall. Where nothing has moved it is the ground's
+                float3 faces = s.normal, w = abs(faces);
                 w /= max(w.x + w.y + w.z, 1e-4);
                 // sharpened weights for every non-sand style (material stack
                 // S2): pow 4 narrows the 45-degree band where two projections
                 // ghost over each other. Sand keeps the linear w (golden-pinned).
-                float3 wS = pow(abs(n), 4.0);
+                float3 wS = pow(abs(faces), 4.0);
                 wS /= max(dot(wS, 1.0), 1e-4);
                 float camDist = distance(_WorldSpaceCameraPos, P);
                 // origin-relative triplanar frame (material stack Task 5): uvs
@@ -309,7 +312,7 @@ Shader "MarchingCubes/Sand Prints"
                 // sand. Shared by every biome module below.
                 half cosStart = cos(radians(_SlopeStart));
                 half cosEnd = cos(radians(_SlopeEnd));
-                half steep = 1.0h - smoothstep(cosEnd, cosStart, (half)saturate(dot(s.normal, up)));
+                half steep = 1.0h - smoothstep(cosEnd, cosStart, (half)saturate(dot(s.normal, up)));      // the walls of a print too: it is much of what makes their shape stand out
 
                 // Biome weights from world position (BiomeSelect.hlsl), sharpened
                 // per biome and renormalised. No vertex data involved: the same
@@ -364,13 +367,13 @@ Shader "MarchingCubes/Sand Prints"
                 rain.soak = max(rain.soak - wetAll, 0.0);
                 SkyWetAlbedo(rain, 0.9, albedo);
 
-                // grains and crumbs where it has been dug over, the wind's ripples where it has not
+                // where it has been dug over the ground's own grain goes on and crumbs come on top; rougher than this it hides the shape of what has been pushed up
                 [branch] if (s.dug > 0.001)
                 {
                     float near = saturate(1.6 - 0.3 * camDist);
                     float2 crumb = float2(SandGrain(P.xz * 130.0, 1), SandGrain(P.xz * 130.0, 2)) + 0.7 * float2(SandGrain(P.xz * 300.0, 3), SandGrain(P.xz * 300.0, 4));
-                    half2 dug = (half2)(near * (0.34 + 0.2 * saturate(rain.soak)) * crumb); half k = (half)s.dug;
-                    tnX.xy = lerp(tnX.xy, 0.45h * tnX.xy + dug, k); tnY.xy = lerp(tnY.xy, 0.45h * tnY.xy + dug, k); tnZ.xy = lerp(tnZ.xy, 0.45h * tnZ.xy + dug, k);
+                    half2 dug = (half2)(near * (0.30 + 0.2 * saturate(rain.soak)) * crumb); half k = (half)s.dug;
+                    half more = 1.0h - 0.2h * k; tnX.xy = tnX.xy * more + dug * k; tnY.xy = tnY.xy * more + dug * k; tnZ.xy = tnZ.xy * more + dug * k;
                 }
                 float3 nR = normalize(lerp(s.normal, n, saturate(rain.puddle)));      // water stands level in it
                 tnX = half3(tnX.xy + (half2)nR.zy, abs(tnX.z) * (half)nR.x);

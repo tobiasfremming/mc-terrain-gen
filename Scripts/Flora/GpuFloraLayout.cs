@@ -26,14 +26,47 @@ public static class GpuFloraLayout
         new[] { "plantain", "dandelion rosette", "fern", "sorrel", "white clover" },
     };
 
-    // The tree grove (GPU trees plan 2026-12-23, Tasks 9-11): species i = Config/Shrub/OakTree.asset, then
-    // Pine{FormalUpright,InformalUpright,Slanting,Windswept,Literati}.asset; TreeCounts[i] trees of it, tree k using the
+    // The tree grove (GPU trees plan 2026-12-23, Tasks 9-11 + look round 1): species i = Config/Shrub/OakTree.asset,
+    // OakTreeCalm.asset (the first OakSpeciesCount: the oaks stand), then
+    // Pine{FormalUpright,InformalUpright,Slanting,Windswept,Literati,Ancient}.asset; TreeCounts[i] trees of it, tree k using the
     // species' variantSeeds[k % n]. Windswept pines (windBias > 0) take instance yaw = world wind azimuth - windDirDeg (no
     // random yaw), so a stand faces one real wind; the others random yaw.
-    public const int TreeSpeciesCount = 6;
-    public static readonly int[] TreeCounts = { 4, 2, 2, 1, 1, 2 };
+    public const int TreeSpeciesCount = 8;
+    public const int OakSpeciesCount = 2;          // species 0 .. OakSpeciesCount - 1 stand with the oaks, the rest with the pines
+    public static readonly int[] TreeCounts = { 3, 2, 2, 2, 1, 1, 2, 2 };
     public static readonly string[] TreeNames =
-        { "Oak", "Pine formal upright", "Pine informal upright", "Pine slanting", "Pine windswept", "Pine literati" };
+        { "Oak", "Oak calm", "Pine formal upright", "Pine informal upright", "Pine slanting", "Pine windswept", "Pine literati", "Pine ancient" };
+
+    // Crown radius (half the built width W, metres, at instance scale 1) of each species' variantSeeds[k] as shipped, from
+    // the offline harness (`run_shrub.py --species <asset> --only build`, column W, 2026-12-23 look round 1): oak 13/25/12/28,
+    // calm oak 6/1, formal 9/14, informal 13/15, slanting 4/12, windswept 15/8, literati 13/7, ancient 2/4. W is the largest horizontal extent, so a leaning
+    // tree's crown reads a little wider than this on its lee side. A changed seed or grammar needs these refreshed.
+    public static readonly float[][] TreeCrownRadii =
+    {
+        new[] { 9.5f, 9.0f, 10.5f, 15.6f },
+        new[] { 10.8f, 7.3f },
+        new[] { 6.7f, 7.0f },
+        new[] { 5.0f, 5.7f },
+        new[] { 8.0f, 7.0f },
+        new[] { 5.0f, 5.9f },
+        new[] { 6.0f, 4.4f },
+        new[] { 6.0f, 6.3f },
+    };
+    public static float TreeCrownRadius(int species, int variant) { var r = TreeCrownRadii[species]; return r[variant % r.Length]; }
+
+    // The ground the grove needs: GpuFloraLab.tilesPerSide 8 x 16 m tiles = +-64 m (the garden itself stays within +-48 m).
+    public const float FieldHalf = 64f;
+    public const float TreeScaleMin = 0.75f, TreeScaleMax = 1.3f;
+    public const float TreeSpacing = 0.6f;       // trunks >= TreeSpacing x (crown radius a + crown radius b) apart (x scale)
+    public const float TreeClearance = 6f;       // metres from every bed, path and cross path
+
+    // A windswept tree's yaw (Task 3d constraint): its downwind side is baked at windDirDeg (object space, degrees from +X
+    // toward +Z); turning it by this puts that side on the world wind azimuth windAzDeg (same convention). Unity's +yaw
+    // turns +X toward -Z, so the turn is windDirDeg - windAzDeg.
+    public static Quaternion WindsweptRotation(float windAzDeg, float windDirDeg) => Quaternion.AngleAxis(windDirDeg - windAzDeg, Vector3.up);
+
+    // Degrees from +X toward +Z of a world xz vector (the wind's "toward" direction).
+    public static float Azimuth(Vector2 v) => Mathf.Atan2(v.y, v.x) * Mathf.Rad2Deg;
 
     public struct Bed
     {
@@ -57,11 +90,16 @@ public static class GpuFloraLayout
 
     public struct Shrub { public bool bramble; public int variant; public Vector2 pos; }
 
+    // A grove tree: species index (TreeNames), variant k (the lab uses variantSeeds[k % n]), trunk position, instance
+    // scale (TreeScaleMin..Max) and yaw (degrees, Unity +Y; random; the lab replaces it for windswept species).
+    public struct Tree { public int species; public int variant; public Vector2 pos; public float scale, yawDeg; }
+
     public sealed class Plan
     {
         public readonly List<Bed> beds = new();
-        public readonly List<Group> groups = new();   // 0..4 bed groups, 5 mixed meadow, 6 shrubs
+        public readonly List<Group> groups = new();   // 0..4 bed groups, 5 mixed meadow, 6 shrubs, 7 oaks, 8 pines
         public readonly List<Shrub> shrubs = new();
+        public readonly List<Tree> trees = new();     // the oaks (group 7), then the pines (group 8) in TreeNames order
         public Bed plot;                              // the mixed-meadow plot (layer / kind unused)
         public Vector2 overviewFrom;                  // the start view (key 0)
         public float overviewHeight;
@@ -180,9 +218,63 @@ public static class GpuFloraLayout
         Vector2 sc = ssum / 10f;
         p.groups.Add(new Group { name = "Shrubs", centre = sc, viewFrom = new Vector2(PathX(15f), 15f), viewHeight = 6f });   // on the main path, over the beds
 
+        // the grove: oaks west, pines east of the garden (GPU trees plan, Task 11)
+        var oaks = new List<(int, int)>();
+        for (int sp = 0; sp < OakSpeciesCount; sp++)
+            for (int k = 0; k < TreeCounts[sp]; k++) oaks.Add((sp, k));
+        var pines = new List<(int, int)>();
+        for (int sp = OakSpeciesCount; sp < TreeSpeciesCount; sp++)
+            for (int k = 0; k < TreeCounts[sp]; k++) pines.Add((sp, k));
+        AddStand(p, "Oaks", oaks, -1f, 300, -6f, 40f, 7f);
+        AddStand(p, "Pines", pines, 1f, 320, -6f, 38f, 9f);
+
         p.overviewFrom = new Vector2(PathX(-47f), -47f);
         p.overviewHeight = 15f;
         return p;
+    }
+
+    // One stand, south to north, in a strip `xNear` .. `xNear + xStep` (+-1.5 m) m from the middle on `side`: scales spread
+    // by the golden ratio over TreeScaleMin..Max (so every stand varies a lot), the crown kept on the ground (|x| <=
+    // FieldHalf - 0.8 r), and each trunk pushed north until it is >= TreeSpacing x (ra + rb) x 1.08 from every earlier
+    // one (alternate trees step out by xStep, so the stand is two loose rows, not an avenue). Then centred on zMid.
+    static void AddStand(Plan p, string name, List<(int species, int variant)> list, float side, int salt, float zMid, float xNear, float xStep)
+    {
+        int first = p.trees.Count;
+        float s0 = H01(salt, 9);
+        for (int k = 0; k < list.Count; k++)
+        {
+            int hi = salt + k;
+            var (sp, v) = list[k];
+            float f = s0 + k * 0.618034f;
+            float scale = TreeScaleMin + (TreeScaleMax - TreeScaleMin) * (f - Mathf.Floor(f));
+            float r = TreeCrownRadius(sp, v) * scale;
+            float ax = xNear + ((k & 1) == 1 ? xStep : 0f) + (H01(hi, 1) - 0.5f) * 3f;
+            ax = Mathf.Min(ax, FieldHalf - 0.8f * r);
+            float x = side * ax, z = 0f;
+            for (int j = first; j < p.trees.Count; j++)
+            {
+                var t = p.trees[j];
+                float need = TreeSpacing * (TreeCrownRadius(t.species, t.variant) * t.scale + r) * 1.08f;
+                float dx = x - t.pos.x;
+                if (need > Mathf.Abs(dx)) z = Mathf.Max(z, t.pos.y + Mathf.Sqrt(need * need - dx * dx));
+            }
+            if (p.trees.Count > first) z += H01(hi, 2) * 1.5f;
+            p.trees.Add(new Tree { species = sp, variant = v, pos = new Vector2(x, z), scale = scale, yawDeg = H01(hi, 3) * 360f });
+        }
+        float zLo = float.MaxValue, zHi = float.MinValue;
+        for (int j = first; j < p.trees.Count; j++) { zLo = Mathf.Min(zLo, p.trees[j].pos.y); zHi = Mathf.Max(zHi, p.trees[j].pos.y); }
+        float shift = zMid - 0.5f * (zLo + zHi);
+        Vector2 sum = Vector2.zero;
+        for (int j = first; j < p.trees.Count; j++)
+        {
+            var t = p.trees[j];
+            t.pos.y += shift;
+            p.trees[j] = t;
+            sum += t.pos;
+        }
+        Vector2 c = sum / (p.trees.Count - first);
+        // the view: from inside the garden, ~37 m from the stand's middle, high enough to see the crowns
+        p.groups.Add(new Group { name = name, centre = c, viewFrom = new Vector2(c.x - side * 30f, c.y - 22f), viewHeight = 7f });
     }
 
     // The bed's edge distance from its centre along local angle th (superellipse x ragged waves).

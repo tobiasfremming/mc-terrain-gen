@@ -183,7 +183,7 @@ public class SkySystem : MonoBehaviour
         if (settings == null || !settings.atmosphere.enabled) { Stop(); return; }
         if (Get<SkyAtmosphere>() == null) BuildModules();
         if (Get<SkyAtmosphere>() == null) { Stop(); return; }   // no compute shader
-        if (!Running) { Running = true; _first = true; Save(); }
+        if (!Running) { Running = true; _first = true; Save(); Grade(); }
         else FollowScene();
 
         PrepareAir();
@@ -384,6 +384,30 @@ public class SkySystem : MonoBehaviour
         _probeOf = now;
     }
 
+    // The sky's brightness is made for one tone curve and one exposure (SKY.md, Brightness). They lie over the scene's own while there is a sky; the scene's bloom stays.
+    Volume _post;
+    void Grade()
+    {
+        bool own = SceneHas(settings.post);
+        if (_post != null && (own || _post.sharedProfile != settings.post)) Ungrade();
+        if (_post == null && !own) _post = MakePost(settings.post);
+    }
+    void Ungrade() { if (_post != null) { _post.enabled = false; CoreUtils.Destroy(_post.gameObject); } _post = null; }      // off at once: it is there until the end of the frame
+    public const float PostPriority = 10f;      // the scenes' volumes have 0, CameraAntialiasing's clamp of the bloom has 1000
+    // Hidden ones, as ours, are not found.
+    public static bool SceneHas(VolumeProfile post)
+    {
+        foreach (var v in FindObjectsByType<Volume>(FindObjectsSortMode.None)) if (v.isGlobal && v.weight > 0f && v.isActiveAndEnabled && v.sharedProfile == post) return true;
+        return false;
+    }
+    public static Volume MakePost(VolumeProfile post)
+    {
+        if (post == null) return null;
+        var v = new GameObject("Sky post") { hideFlags = HideFlags.HideAndDontSave }.AddComponent<Volume>();
+        v.isGlobal = true; v.priority = PostPriority; v.sharedProfile = post;
+        return v;
+    }
+
     // ---- what the scene had -------------------------------------------------------------------------------------------
 
     Light _light;
@@ -404,7 +428,7 @@ public class SkySystem : MonoBehaviour
             UnityEngine.SceneManagement.SceneManager.SetActiveScene(now);
         }
         RestoreLight();
-        Save();
+        Save(); Grade();
         _probeOf.x = float.NaN;   // the new scene gets the reflection too
     }
 
@@ -441,6 +465,7 @@ public class SkySystem : MonoBehaviour
         if (_probesOn) { QualitySettings.realtimeReflectionProbes = false; _probesOn = false; }
         if (_probe != null) CoreUtils.Destroy(_probe.gameObject);
         _probe = null; _probeJob = -1;
+        Ungrade();
     }
 
 #if UNITY_EDITOR
@@ -450,6 +475,7 @@ public class SkySystem : MonoBehaviour
         if (settings == null) return;
         settings.FindShaders();
         var a = settings.atmosphere;
+        if (settings.post == null && (settings.post = UnityEditor.AssetDatabase.LoadAssetAtPath<VolumeProfile>(SkySettings.PostProfile)) != null) UnityEditor.EditorUtility.SetDirty(settings);
         if (a.compute != null && a.background != null) return; const string dir = SkySettings.ShaderFolder;
         if (a.compute == null) a.compute = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(dir + "SkyAtmosphere.compute");
         if (a.background == null) a.background = UnityEditor.AssetDatabase.LoadAssetAtPath<Shader>(dir + "SkyBackground.shader");

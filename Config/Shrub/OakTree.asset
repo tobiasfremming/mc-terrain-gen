@@ -31,7 +31,7 @@ MonoBehaviour:
     ringSpacingRadii: 0.6
     maxRingsPerSegment: 8
     minRadius: 0.002
-    lumpAmplitude: 0.1
+    lumpAmplitude: 0.06
     lumpLength: 0.9
     ovality: 0.08
     collar: 0.45
@@ -64,7 +64,7 @@ MonoBehaviour:
     buttressCount: {x: 3, y: 4}
     buttressFlare: 0.7
     buttressHeightRadii: 2.5
-    forkSwell: 0.5
+    forkSwell: 0.1
     forkSwellLengthRadii: 2.5
     ringSidesLod1:
     - 20
@@ -88,17 +88,17 @@ MonoBehaviour:
     gnarlWarp: 0.6
     gnarlLowHeightFraction: 0.35
     gnarlTopFactor: 0.55
-    gnarlLimbFactor: 1
+    gnarlLimbFactor: 0.6
     gnarlRadiusExponent: 0.2
     gnarlHollows: 0.85
     gnarlMinRadius: 0.04
     gnarlMaxLevel: 2
     knotsPerMetre: 0.6
-    knotBranchBase: 0.6
+    knotBranchBase: 0.35
     knotScarsPerMetre: 0.3
     knotHeight: 0.35
     knotSunkenShare: 0.5
-    sinew: 0.8
+    sinew: 0.4
     shariChance: 0.2
     shariStrips: {x: 1, y: 1}
     shariWidth: {x: 0.08, y: 0.2}

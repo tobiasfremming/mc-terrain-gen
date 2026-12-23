@@ -67,15 +67,19 @@ public sealed class SandField
     public void Add(int number) { if (Room) _new[_newCount++] = number; }
 
     // Does something in there have prints near enough to be seen? For the chunks to be drawn once more.
-    public bool Near(Bounds b)
+    public bool Near(Bounds b) => Near(b, 0f);
+    public bool Near(Bounds b, float more)
     {
-        if (Mathf.Abs(b.center.x - _viewer.x) > b.extents.x + _farReach || Mathf.Abs(b.center.z - _viewer.z) > b.extents.z + _farReach) return false;
+        if (Mathf.Abs(b.center.x - _viewer.x) > b.extents.x + _farReach + more || Mathf.Abs(b.center.z - _viewer.z) > b.extents.z + _farReach + more) return false;
         const float size = Step * WideTexel; int side = _far.Side;
         int x0 = Mathf.Max(_farAt.x / Step, Mathf.FloorToInt((b.min.x - _origin.x) / size)), x1 = Mathf.Min(_farAt.x / Step + side - 1, Mathf.FloorToInt((b.max.x - _origin.x) / size));
         int z0 = Mathf.Max(_farAt.y / Step, Mathf.FloorToInt((b.min.z - _origin.y) / size)), z1 = Mathf.Min(_farAt.y / Step + side - 1, Mathf.FloorToInt((b.max.z - _origin.y) / size));
         for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) if (_has[(z & side - 1) * side + (x & side - 1)]) return true;
         return false;
     }
+
+    public int Places { get; private set; }         // another number whenever Near may say something else of a place
+    public float FarReach => _farReach;
 
     // Once a frame, after the feet. cmd: executed by the caller right after. reach: how far prints are to be seen (m)
     public void Tick(CommandBuffer cmd, Vector3 viewer, float reach, bool walls, float dt)
@@ -120,7 +124,7 @@ public sealed class SandField
         if (_nodesNew) { _nodesNew = false; _wears.SetPixelData(_nodeHalf, 0); _wears.Apply(false); }
 
         const float margin = 0.3f;      // m: at the edge of a window the sand has slid over texels of the other side
-        _farReach = Mathf.Max(0f, Mathf.Min(Mathf.Min(reach, _far.Clear(v) - margin), _farReach + 40f * dt)); _nearReach = Mathf.Max(0f, Mathf.Min(Mathf.Min(7f, _near.Clear(v) - margin), _nearReach + 12f * dt));
+        _farDone = Mathf.Max(0f, _far.Clear(v) - margin); _farReach = Mathf.Max(0f, Mathf.Min(Mathf.Min(reach, _far.Clear(v) - margin), _farReach + 40f * dt)); _nearReach = Mathf.Max(0f, Mathf.Min(Mathf.Min(7f, _near.Clear(v) - margin), _nearReach + 12f * dt));
         Shader.SetGlobalVector(kViewer, new Vector4(v.x, (float)(_prints.Fill - _own), v.y, walls ? 1f : 0f));
         Shader.SetGlobalVector(kNearAt, new Vector4(Texel, N, _nearReach, 2f)); Shader.SetGlobalVector(kWideAt, new Vector4(WideTexel, N, _farReach, Mathf.Max(2f, 0.36f * _farReach)));
         Shader.SetGlobalTexture(kNear, _shown); Shader.SetGlobalTexture(kWide, _wide); Shader.SetGlobalTexture(kRaw, _raw); Shader.SetGlobalTexture(kWears, _wears); Shader.SetGlobalBuffer(kCells, _cellBuffer);
@@ -128,9 +132,21 @@ public sealed class SandField
     // primed: the camera lays the depth first and then draws only onto what fits it
     public void See(bool primed) => Shader.SetGlobalVector(kOrigin, new Vector4(_origin.x, 0f, _origin.y, primed ? 1f : 0f));
 
+    // For the snow that lies on it (SandUnderSnow.hlsl), as of the last frame: the snow comes first
+    public void Under(CommandBuffer cmd, ComputeShader cs, int kernel)
+    {
+        cmd.SetComputeTextureParam(cs, kernel, kWide, _wide); cmd.SetComputeTextureParam(cs, kernel, kWears, _wears); cmd.SetComputeVectorParam(cs, kOrigin, new Vector4(_origin.x, 0f, _origin.y, 0f));
+        cmd.SetComputeVectorParam(cs, kViewer, new Vector4(_viewer.x - _origin.x, (float)(_prints.Fill - _own), _viewer.z - _origin.y, 0f)); cmd.SetComputeVectorParam(cs, kWideAt, new Vector4(WideTexel, N, _hasPlace ? _farDone : 0f, 1f));
+    }
+    public static void Bare(CommandBuffer cmd, ComputeShader cs, int kernel)
+    {
+        cmd.SetComputeTextureParam(cs, kernel, kWide, Texture2D.blackTexture); cmd.SetComputeTextureParam(cs, kernel, kWears, Texture2D.blackTexture); cmd.SetComputeVectorParam(cs, kWideAt, Vector4.zero);
+    }
+    float _farDone;
+
     int Corner(float x, int now, float texel) => _hasPlace && Mathf.Abs(x / texel - (now + N / 2)) < 0.625f * Step ? now : SnowField.Axis(x, texel, Step, N);
     Vector2 Rel(in SnowPrint p) => new Vector2(p.under.x - _origin.x, p.under.z - _origin.y);
-    void Lost() { _near.Lost(); _far.Lost(); _landings = _slides = 0; Array.Clear(_has, 0, _has.Length); Array.Fill(_cells, None, 0, Cells * Cells); _dirtyFrom = 0; _dirtyTo = Cells; _own = _prints.Fill; _nearReach = _farReach = 0f; }
+    void Lost() { _near.Lost(); _far.Lost(); _landings = _slides = 0; Array.Clear(_has, 0, _has.Length); Places++; Array.Fill(_cells, None, 0, Cells * Cells); _dirtyFrom = 0; _dirtyTo = Cells; _own = _prints.Fill; _nearReach = _farReach = 0f; }
 
     static bool Clip(Vector2 from, Vector2 to, Vector2Int at, float texel, out RectInt r)
     {
@@ -227,13 +243,13 @@ public sealed class SandField
         else { x0 = Mathf.Max(x0, wide.xMin / per); x1 = Mathf.Min(x1, wide.xMax / per - 1); z0 = Mathf.Max(z0, wide.yMin / per); z1 = Mathf.Min(z1, wide.yMax / per - 1); }
         for (int z = z0; z <= z1; z++)
         {
-            int row = z & Cells - 1; for (int x = x0; x <= x1; x++) { _cells[row * Cells + (x & Cells - 1)] = p.under.y; _has[(z >> 4 & 15) * 16 + (x >> 4 & 15)] = true; }
+            int row = z & Cells - 1; for (int x = x0; x <= x1; x++) { _cells[row * Cells + (x & Cells - 1)] = p.under.y; int h = (z >> 4 & 15) * 16 + (x >> 4 & 15); if (!_has[h]) { _has[h] = true; Places++; } }
             if (x1 >= x0) { _dirtyFrom = Mathf.Min(_dirtyFrom, row); _dirtyTo = Mathf.Max(_dirtyTo, row + 1); }
         }
     }
     void Wipe(int tile, Vector2Int corner)
     {
-        if (!_has[tile]) return; _has[tile] = false; int x0 = corner.x / 8 & Cells - 1, z0 = corner.y / 8 & Cells - 1;
+        if (!_has[tile]) return; _has[tile] = false; Places++; int x0 = corner.x / 8 & Cells - 1, z0 = corner.y / 8 & Cells - 1;
         for (int z = z0; z < z0 + 16; z++) Array.Fill(_cells, None, z * Cells + x0, 16);
         _dirtyFrom = Mathf.Min(_dirtyFrom, z0); _dirtyTo = Mathf.Max(_dirtyTo, z0 + 16);
     }

@@ -1410,8 +1410,10 @@ public static class ShrubBuild
         public bool thorns;             // the settings' prickles (LOD0 only: sub-pixel past ~10 m)
         public int splitSidesPerStrand; // split stems get at least this many ring sides per strand (ShrubTrunk.SplitSides; 0 = none)
         public bool smooth;             // smoothCentreline applies (LOD0, LOD1; Far hands over to tubes and keeps its 1 ring)
+        public float twistTurn;         // TwistRings' bound per ring (share of half a lobe period); 0 = ShrubGnarl.AliasTurn
 
-        public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true, splitSidesPerStrand = 8, smooth = true };
+        public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true, splitSidesPerStrand = 8, smooth = true,
+                                                                       twistTurn = ShrubGnarl.NearTwistTurn };   // look round 1: no twist bands up close
         // LOD1's per-segment ring cap on a twisted species (see Mid).
         public const int MidTwistRings = 6;
         // ~1/3 of LOD0's triangles (ShrubBuildTests.Build_BarkLodsShrink: < 1/2)
@@ -1710,7 +1712,8 @@ public static class ShrubBuild
                                           lod.twistMaxRings > 0 ? Mathf.Max(maxRings, Mathf.Min(lod.twistMaxRings, Mathf.Max(1, s.maxRingsPerSegment))) : maxRings,
                                           sec.splitStrands > 0 && along[si] + len - axisAlong0 > sec.splitA0 && along[si] - axisAlong0 < sec.splitA1,
                                           // irregular twist: this segment's own fastest stretch (the sunk start ring too)
-                                          s.gnarlTwistVariation > 0f ? ShrubGnarl.AxisRateMax(s, seed, s0, along[si] - (k == 0 ? sink : 0f), along[si] + len) : -1f);
+                                          s.gnarlTwistVariation > 0f ? ShrubGnarl.AxisRateMax(s, seed, s0, along[si] - (k == 0 ? sink : 0f), along[si] + len) : -1f,
+                                          lod.twistTurn > 0f ? lod.twistTurn : ShrubGnarl.AliasTurn);
             B.ts.Clear();
             if (k == 0)
             {
@@ -2142,10 +2145,12 @@ public static class ShrubBuild
     static void RemapCaps(List<BreakCapReq> reqs, int[] remap)
     {
         if (reqs == null || remap == null) return;
-        for (int i = 0; i < reqs.Count; i++)
+        for (int i = reqs.Count - 1; i >= 0; i--)
         {
             BreakCapReq q = reqs[i];
-            q.ring = remap[q.ring];
+            int m = q.ring >= 0 && q.ring < remap.Length ? remap[q.ring] : -1;
+            if (m < 0) { reqs.RemoveAt(i); continue; }   // its ring was clipped (buried in a parent): no cap to draw
+            q.ring = m;
             reqs[i] = q;
         }
     }

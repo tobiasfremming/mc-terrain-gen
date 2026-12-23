@@ -21,6 +21,8 @@ namespace TerrainGen.Tests
                 Assert.AreEqual(a.beds[i].halfX, b.beds[i].halfX);
             }
             for (int i = 0; i < a.shrubs.Count; i++) Assert.AreEqual(a.shrubs[i].pos, b.shrubs[i].pos);
+            Assert.AreEqual(a.trees.Count, b.trees.Count);
+            for (int i = 0; i < a.trees.Count; i++) { Assert.AreEqual(a.trees[i].pos, b.trees[i].pos); Assert.AreEqual(a.trees[i].scale, b.trees[i].scale); }
         }
 
         [Test]
@@ -37,7 +39,7 @@ namespace TerrainGen.Tests
                     Assert.IsTrue(seen.Contains(((GpuFloraLayout.Layer)l, k)), $"no bed for {(GpuFloraLayout.Layer)l} {k}");
             }
             Assert.AreEqual(total, p.beds.Count);
-            Assert.AreEqual(7, p.groups.Count);
+            Assert.AreEqual(9, p.groups.Count);
             int hazels = 0, brambles = 0;
             foreach (var s in p.shrubs) if (s.bramble) brambles++; else hazels++;
             Assert.AreEqual(6, hazels);
@@ -77,6 +79,80 @@ namespace TerrainGen.Tests
                 for (int j = i + 1; j < p.shrubs.Count; j++)
                     Assert.Greater((p.shrubs[j].pos - s.pos).magnitude, 3.5f, $"shrubs {i} and {j} too close");
             }
+        }
+
+        // ---- the grove (GPU trees plan 2026-12-23, Task 11) ----
+
+        [Test]
+        public void Layout_TreesClearOfBedsAndPaths()
+        {
+            var p = GpuFloraLayout.Build();
+            Assert.Greater(p.trees.Count, 0);
+            var all = new List<GpuFloraLayout.Bed>(p.beds) { p.plot };
+            foreach (var t in p.trees)
+            {
+                string n = GpuFloraLayout.TreeNames[t.species] + " " + t.variant;
+                foreach (var b in all) Assert.IsFalse(GpuFloraLayout.InBed(b, t.pos.x, t.pos.y, GpuFloraLayout.TreeClearance), $"{n} within 6 m of {b.name}");
+                Assert.IsFalse(GpuFloraLayout.OnPath(t.pos.x, t.pos.y, GpuFloraLayout.TreeClearance), $"{n} within 6 m of a path");
+            }
+        }
+
+        // Trunks >= 0.6 x (crown radius a + crown radius b) apart, radii x instance scale.
+        [Test]
+        public void Layout_TreesSpaced()
+        {
+            var p = GpuFloraLayout.Build();
+            for (int i = 0; i < p.trees.Count; i++)
+                for (int j = i + 1; j < p.trees.Count; j++)
+                {
+                    var a = p.trees[i]; var b = p.trees[j];
+                    float need = GpuFloraLayout.TreeSpacing * (GpuFloraLayout.TreeCrownRadius(a.species, a.variant) * a.scale + GpuFloraLayout.TreeCrownRadius(b.species, b.variant) * b.scale);
+                    Assert.GreaterOrEqual((a.pos - b.pos).magnitude, need, $"trees {i} and {j} too close");
+                }
+        }
+
+        [Test]
+        public void Layout_TreeCountsMatch()
+        {
+            var p = GpuFloraLayout.Build();
+            var n = new int[GpuFloraLayout.TreeSpeciesCount];
+            foreach (var t in p.trees) n[t.species]++;
+            CollectionAssert.AreEqual(GpuFloraLayout.TreeCounts, n);
+            Assert.AreEqual("Oaks", p.groups[7].name);
+            Assert.AreEqual("Pines", p.groups[8].name);
+            Assert.AreEqual(GpuFloraLayout.TreeSpeciesCount, GpuFloraLayout.TreeCrownRadii.Length);
+        }
+
+        // Trunks inside the grown field (+-64 m) with 4 m to spare, the crown (0.8 r) on the ground across x; scales
+        // within 0.75-1.3 and spread (the user asked for a lot of size variation).
+        [Test]
+        public void Layout_TreesInsideField()
+        {
+            var p = GpuFloraLayout.Build();
+            float lo = float.MaxValue, hi = float.MinValue;
+            foreach (var t in p.trees)
+            {
+                Assert.LessOrEqual(Mathf.Abs(t.pos.x), GpuFloraLayout.FieldHalf - 4f);
+                Assert.LessOrEqual(Mathf.Abs(t.pos.y), GpuFloraLayout.FieldHalf - 4f);
+                Assert.LessOrEqual(Mathf.Abs(t.pos.x) + 0.8f * GpuFloraLayout.TreeCrownRadius(t.species, t.variant) * t.scale, GpuFloraLayout.FieldHalf + 1e-3f);
+                Assert.That(t.scale, Is.InRange(GpuFloraLayout.TreeScaleMin, GpuFloraLayout.TreeScaleMax));
+                lo = Mathf.Min(lo, t.scale); hi = Mathf.Max(hi, t.scale);
+            }
+            Assert.Greater(hi - lo, 0.4f, "scales spread");
+            var lab = new GameObject("lab").AddComponent<GpuFloraLab>();
+            try { Assert.GreaterOrEqual(lab.FieldHalfExtent, GpuFloraLayout.FieldHalf, "the lab's default ground holds the grove"); }
+            finally { Object.DestroyImmediate(lab.gameObject); }
+        }
+
+        // The windswept yaw puts the baked downwind side (windDirDeg, object space) on the world wind azimuth.
+        [Test]
+        public void Windswept_YawFacesTheWind()
+        {
+            const float windDir = 0f, windAz = 73f;
+            Quaternion q = GpuFloraLayout.WindsweptRotation(windAz, windDir);
+            float a = windDir * Mathf.Deg2Rad;
+            Vector3 w = q * new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+            Assert.AreEqual(windAz, GpuFloraLayout.Azimuth(new Vector2(w.x, w.z)), 1e-3f);
         }
 
         static GrassSettings Layer(GrassSettings main, GpuFloraLayout.Layer l) => l switch

@@ -63,7 +63,7 @@ MonoBehaviour:
     buttressCount: {x: 3, y: 5}
     buttressFlare: 0.25
     buttressHeightRadii: 2
-    forkSwell: 0.4
+    forkSwell: 0.1
     forkSwellLengthRadii: 2.5
     ringSidesLod1:
     - 20
@@ -93,7 +93,7 @@ MonoBehaviour:
     gnarlMinRadius: 0.04
     gnarlMaxLevel: 2
     knotsPerMetre: 0.4
-    knotBranchBase: 0.5
+    knotBranchBase: 0.3
     knotScarsPerMetre: 0.2
     knotHeight: 0.3
     knotSunkenShare: 0.5
