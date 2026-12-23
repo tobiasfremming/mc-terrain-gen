@@ -61,6 +61,14 @@ public class WindParams
     [Tooltip("Typical storm wind at mid latitudes, m/s: only used for the long-term wind trees react to.")]
     public float climateStormWind = 8f;
 
+    [Header("Dust storms (only over dry, bare ground)")]
+    [Tooltip("Wind aloft that starts to raise dust, m/s. Lower: wide blows come more often (WEATHER.md has the table).")]
+    [Min(1f)] public float dustWind = 11f;
+    [Tooltip("How much dust the gust of a thunderstorm raises (haboobs). 0: none. Thunder itself stays as it is.")]
+    [Range(0f, 2f)] public float haboobs = 1f;
+    [Tooltip("The most the cold air that runs out from under a thunderstorm adds to the wind near the ground, m/s. Nothing without thunder. 0: off.")]
+    [Range(0f, 15f)] public float stormGust = 7f;
+
     [Header("Live levels (each level's own highs, lows and gusts, drifting with the wind)")]
     [Tooltip("Metres across one high or low: region (32 km map), local (4 km map).")]
     public Vector2 eddySize = new Vector2(3000f, 380f);

@@ -18,6 +18,8 @@ read the same map. A place draws its weather by chance; the climate sets the odd
 | **Humidity, dew point** | the air's moisture against what it can hold (Magnus) | cloud base = 125 m for each degree between temperature and dew point |
 | **Fog** | a calm (full under 5 m/s, none over 12), clear, damp night, more in valleys and on coasts; or mild air over cold sea | from humidity 0.85; 30 to 180 m high; gone in rain or sun |
 | **Snow** | the same rain, below 2 deg C at the ground, all snow below -1 | 1 mm of water = 1 cm; melts 0.1 cm an hour for each degree |
+| **Dust** | wind aloft from `dustWind` (11 m/s, by night 14) over dry, bare ground (P under 0.26, not wet, no snow, not frozen), or the gust of a thunderstorm there | up in 20 minutes, settles in 1.6 hours, washed out by rain in 10 minutes; carried by the wind. 0.1 haze, 1 one sees some 20 m |
+| **Gust** of a thunderstorm | thunder; the cold air under it runs ahead 1.5 x as fast as the wind and to the sides, for 1.6 hours | with dust: a haboob, the wall before the storm. Also up to `stormGust` (7 m/s) more wind near the ground. No thunder, no gust |
 | **Wet ground** | rain and melting | dry again after 5 hours (hot sun) to 30 (cold) |
 
 A crossing is `stormCrossMinutes` = 12 minutes (was 20): the time a 10 m/s wind takes to carry weather over a storm's radius. An hour of the day is one
@@ -41,13 +43,25 @@ Yearly rain over land follows World Domain's precipitation: correlation 0.90. Ho
 thunder falls between 12:00 and 20:00, and a place there has it every second or third day. Near warm coasts thunder thins out over the water: 4 % of the hours on the first 5 km of
 land, 2 % on the first 5 km of sea, 0.7 % at 10 km, 0.4 % at 30 km. Run it again: `python Tools~/WindHarness/wind_harness.py climate 3 48`; maps of a day: `... weather 1 12 3 8`.
 
+## Dust storms: how often (the same year, three seeds)
+
+| land | hours with haze | hours in a storm | wide blows a game year | haboobs a game year | a storm lasts, h | days with thunder a year |
+|---|---|---|---|---|---|---|
+| bare desert | 11 % | 3.9 % | 6.7 | 1.4 | 9 | 0.5 |
+| half bare | 12 % | 2.7 % | 6.6 | 3.7 | 8 | 1.1 |
+| its edge | 10 % | 0.7 % | 2.7 | 4.6 | 6 | 1.5 |
+
+So a wide blow every seven game days or so in a desert, and a haboob one to five times a game year, most at the desert's edge (13 in the 5 % of places with most). There are more haboobs than days with
+thunder because the gust of a storm next door reaches a place too. Dust changes no rain and no thunder. Settings, in the wind's asset under Dust storms: `dustWind` (lower: more wide blows; 13 gives about two fewer a year), `haboobs`
+(0: none), `stormGust`. Anything the asset does not name yet has these defaults.
+
 ## Using it
 
-- `WindSystem.Active.WeatherAt(scenePos, out WeatherPoint p)`: kind, temperature, humidity, cover, rain, snow, thunder, fog, snow depth, wetness, front.
+- `WindSystem.Active.WeatherAt(scenePos, out WeatherPoint p)`: kind, temperature, humidity, cover, rain, snow, thunder, fog, dust, gust, snow depth, wetness, front.
 - `WindSystem.Active.Forecast(scenePos, points)`: every two hours, up to a day ahead. The same simulation run ahead, so it comes true, at 9 km detail. It
   fills up over some minutes after the start. `SkyWeather.RainAt / SnowAt / FogAt / SnowDepthAt / TemperatureAt` say what the sky shows, by hand or not.
 - **Marching Cubes / Wind Maps** has a view for each part, and the day ahead for the place you click.
-- By hand (`SkyWeatherSettings.choice`, SkyLab's row): one choice sets cover, thunder, rain, snow and fog together. A slider adjusts one of them, but rain, snow
+- By hand (`SkyWeatherSettings.choice`, SkyLab's row): one choice sets cover, thunder, rain, snow, fog and dust together. A slider adjusts one of them, but rain, snow
   and storms always keep the cloud they need (`SkyHandWeather`).
 
 ## Maps for the ground (the fog is drawn by `SkyFog`; the wetness by `SkyWet.hlsl`; the snow by `Scripts/Snow`)

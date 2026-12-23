@@ -17,6 +17,9 @@ namespace WorldBuild
         public int deltas = 60;
         public float deltaSize = 0.2f, lakeDepth = 1f;  // m of water from which a hollow counts as a lake
         public int lakes = 0;                           // extra lake basins
+        public float ice = 1f;                          // how hard the ice age's glaciers dug: 0 not at all, 2 extreme
+        public float iceCold = 0.35f;                   // temperature (0..1) below which snow became ice
+        public float fjordDepth = 1300f;                // m the largest glaciers dug
     }
 
     // What the plates and the climate hand to the erosion: a coarse map of the whole world.
@@ -26,7 +29,7 @@ namespace WorldBuild
     public sealed class World
     {
         public Size size; public float cell;
-        public float[] height, flow, sediment, rain, temperature, canyon, dolomite, ruggedness, sand, filled, seaBed;   // seaBed: the land's own height, below 0 in the sea
+        public float[] height, flow, sediment, rain, temperature, canyon, dolomite, ruggedness, sand, filled, seaBed, yield;   // seaBed: the land's own height, below 0 in the sea; yield: the sediment a cell gives
         public int[] receiver, order; public bool[] outlet, delta, channel;
     }
 }

@@ -308,4 +308,17 @@ public static class ShrubTreeScale
     public const int LeafListCapacity = 131072, BarkListCapacity = 64;
     public const float GrowCap = 1.7f;   // = CSLeafCull's grow clamp
     public const float MinCoverKeep = 1f / (GrowCap * GrowCap);
+    // Clump cards (Task 7b; research 2026-12-23-foliage-clumps §4.1.5): the cards carry the crown's cover, so they keep
+    // 1 to CardThinStart and thin to CardKeepFar by CardThinEnd (grow 1 / sqrt(0.5) = 1.41: keep x grow^2 = 1, cover
+    // held); the loose leaves over them thin from LooseThinStart to none at LooseThinEnd and cast shadows only within
+    // LooseShadowDistance (the cards' shadow reads leafy). Read while a variant has cards (ThinParams in both paths).
+    public const float CardThinStart = 70f, CardThinEnd = 150f, CardKeepFar = 0.5f;
+    public const float LooseThinStart = 15f, LooseThinEnd = 50f, LooseKeepFar = 0f, LooseShadowDistance = 20f;
+    // Each list (near / far / shadow) must hold a species' whole grove at its card budget: the most trees of one species
+    // in the grove (GpuFloraLayout.TreeCounts, 3) x the largest maxClumpCards (oak 3000) x the build's overshoot (the
+    // last card of a pad can pass the budget, <= ~2 % in the harness; 1.1 allowed) = 9900, plus headroom: 16384.
+    // TreeTests.TreeScale_ListsHoldTheGrove checks it against the assets' budgets.
+    public const int CardListCapacity = 16384;
+    public const float CardBudgetOvershoot = 1.1f;
+    public static float Grow(float keep) => Math.Min(1f / (float)Math.Sqrt(Math.Max(keep, 0.05f)), GrowCap);
 }

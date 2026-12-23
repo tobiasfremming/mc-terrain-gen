@@ -327,7 +327,7 @@ public class WindMapsWindow : EditorWindow
             if (of.weather != null)
             {
                 var a = WeatherRules.Point(of.weather, q.model.frame.UV(mx, mz), s.ground, q.model.frame.Latitude(mz), s.world.magnitude);
-                sky = $"\n{a.kind}: {a.temperature:F0} deg C (dew point {a.dewPoint:F0}), humidity {a.humidity:P0}, cover {a.cover:P0}, {a.millimetres:F1} mm/h, thunder {a.thunder:P0}, fog {a.fog:P0}, snow {a.snowDepth:F0} cm";
+                sky = $"\n{a.kind}: {a.temperature:F0} deg C (dew point {a.dewPoint:F0}), humidity {a.humidity:P0}, cover {a.cover:P0}, {a.millimetres:F1} mm/h, thunder {a.thunder:P0}, fog {a.fog:P0}, dust {a.dust:P0}, snow {a.snowDepth:F0} cm";
             }
             GUI.Box(new Rect(mapRect.x + 6, mapRect.yMax - 76, 620, 70),
                 $"{mx / 1000:F1}, {mz / 1000:F1} km   ground {s.ground:F0} m   {(s.roughness < -0.5f ? "sea" : "land")}{strong}\n" +

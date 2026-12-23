@@ -12,6 +12,7 @@ public sealed class WeatherClimate
         public float rainfall;                  // 0..1, World Domain's precipitation
         public float season, day;               // deg C, half the swing over the year (north: warmest in its summer) and over the day
         public float warmX, warmY, moistX, moistY, upX, upY;    // change per cell, east and north: deg C, moisture, m
+        public float dusty;                     // 0..1: dry, bare ground the wind can take dust from
         public float fog;                       // -1 hilltop .. 1 valley floor or shore
         // how far above the usual (in spreads) the air's unrest must be: summer and winter
         public float cloudS, cloudW, rainS, rainW, showerS, showerW;
@@ -72,7 +73,7 @@ public sealed class WeatherClimate
                 int c = j * w + i, a = j * w + Math.Max(i - 1, 0), b = j * w + Math.Min(i + 1, w - 1), s = Math.Max(j - 1, 0) * w + i, o = Math.Min(j + 1, h - 1) * w + i;
                 float lat = (j + 0.5f) / h * 2f - 1f, away = Mathf.Abs(lat), polar = Mathf.Sin(lat * 0.5f * Mathf.PI);
                 ref Cell k = ref cells[c];
-                k.warm = warm[c]; k.moist = moist[c]; k.height = up[c]; k.rainfall = odds[c]; k.inland = inner[c]; k.near = WeatherRules.Smooth(0f, 0.7f, near[c]);     // showers born over the land drift out over the water
+                k.warm = warm[c]; k.moist = moist[c]; k.height = up[c]; k.rainfall = odds[c]; k.inland = inner[c]; k.dusty = inner[c] * (1f - WeatherRules.Smooth(0.15f, 0.26f, odds[c])); k.near = WeatherRules.Smooth(0f, 0.7f, near[c]);     // showers born over the land drift out over the water
                 k.warmX = 0.5f * (warm[b] - warm[a]); k.warmY = 0.5f * (warm[o] - warm[s]);
                 k.moistX = 0.5f * (moist[b] - moist[a]); k.moistY = 0.5f * (moist[o] - moist[s]);
                 k.upX = 0.5f * (up[b] - up[a]); k.upY = 0.5f * (up[o] - up[s]);

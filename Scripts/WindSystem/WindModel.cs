@@ -231,10 +231,20 @@ public sealed class WindModel
             if (l.Length > 0 && s.local.on) le = s.local.At(mx, mz, out own);
         }
         var o = WindComposer.Compose(s.Wind(uv), storm, Env(s.time, mz), r, l, heightAboveGround, p, terms, re, le);
+        if (s.weather != null && p.stormGust > 0f && (terms & WindTerms.Weather) != 0) StormGust(ref o, s.weather, s.weather.At(uv), heightAboveGround);
         o.ownPressure = own;
         o.pressure = WindMapData.Bilinear(s.pressure, s.w, s.h, uv);
         o.moisture = s.moisture != null ? WindMapData.Bilinear(s.moisture, s.w, s.h, uv) : map.Bilinear(map.vapour, uv);
         return o;
+    }
+
+    // The cold air of a thunderstorm runs out along the ground, the way the wind blows here already (it was turned by the terrain): at most stormGust, less in
+    // shelter, gone a kilometre up.
+    void StormGust(ref WindSample o, WeatherMap w, in WeatherMap.Spot at, float height)
+    {
+        float gust = w.Read(w.gust, at); if (gust <= 0.01f) return;
+        float speed = o.Speed, k = WeatherRules.Smooth(0.01f, 0.5f, gust) * (1f - 0.6f * o.shelter) * Mathf.Exp(-Mathf.Max(0f, height) / 400f); if (speed < 0.1f) return;
+        float more = p.stormGust * k / speed; o.velocity.x *= 1f + more; o.velocity.z *= 1f + more; o.turbulence = Mathf.Min(1f, o.turbulence + 0.3f * k);
     }
 
     // ---- trees --------------------------------------------------------------------------------------------------------

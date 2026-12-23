@@ -8,25 +8,27 @@ using UnityEngine.Rendering.RenderGraphModule;
 public struct SkyHandWeather
 {
     public float cover, storm, rain, snow, fog;
+    public float dust;       // SkyDust; the other weather goes on as it is
     public bool Any => cover >= 0f || storm >= 0f || rain >= 0f || snow >= 0f || fog >= 0f;
     public float Falls => Mathf.Max(rain, snow);
     // The least cover that goes with the rest. A storm alone needs little: its tower may stand in a clear sky.
     public float LeastCover => Mathf.Max(storm > 0f ? 0.14f * storm : 0f, Falls > 0f ? 0.60f + 0.20f * Falls : 0f);
 
-    static SkyHandWeather H(float cover, float storm, float rain, float snow, float fog) => new SkyHandWeather { cover = cover, storm = storm, rain = rain, snow = snow, fog = fog };
+    static SkyHandWeather H(float cover, float storm, float rain, float snow, float fog, float dust = 0f) => new SkyHandWeather { dust = dust, cover = cover, storm = storm, rain = rain, snow = snow, fog = fog };
     public static SkyHandWeather Of(SkyWeatherSettings s)
     {
         var h = s.choice switch
         {
             SkyWeatherSettings.Choice.Clear => H(0.06f, 0f, 0f, 0f, 0f), SkyWeatherSettings.Choice.Cloudy => H(0.58f, 0f, 0f, 0f, 0f), SkyWeatherSettings.Choice.Rain => H(0.95f, 0f, 0.7f, 0f, 0f),
-            SkyWeatherSettings.Choice.Storm => H(0.72f, 1f, 0.9f, 0f, 0f), SkyWeatherSettings.Choice.Snow => H(0.92f, 0f, 0f, 0.7f, 0f), SkyWeatherSettings.Choice.Fog => H(0.20f, 0f, 0f, 0f, 1f),
-            _ => H(-1f, -1f, -1f, -1f, -1f),
+            SkyWeatherSettings.Choice.Storm => H(0.72f, 1f, 0.9f, 0f, 0f), SkyWeatherSettings.Choice.Snow => H(0.92f, 0f, 0f, 0.7f, 0f), SkyWeatherSettings.Choice.Fog => H(0.20f, 0f, 0f, 0f, 1f), SkyWeatherSettings.Choice.Dust => H(0.25f, 0f, 0f, 0f, 0f, 0.6f),
+            _ => H(-1f, -1f, -1f, -1f, -1f, -1f),
         };
         if (s.overrideCoverage >= 0f) h.cover = s.overrideCoverage;
         if (s.overrideStorm >= 0f) h.storm = s.overrideStorm;
         if (s.overrideRain >= 0f) h.rain = s.overrideRain;
         if (s.overrideSnow >= 0f) h.snow = s.overrideSnow;
         if (s.overrideFog >= 0f) h.fog = s.overrideFog;
+        if (s.overrideDust >= 0f) h.dust = s.overrideDust;
         if (h.cover >= 0f) h.cover = Mathf.Max(h.cover, h.LeastCover);
         return h;
     }
@@ -485,14 +487,15 @@ public sealed class SkyWeather : ISkyModule
     [UnityEngine.Scripting.Preserve]
     public static ISkyModule Create(SkySettings settings)
     {
-        ComputeShader compute = null; Shader drops = null;
+        ComputeShader compute = null; Shader drops = null, strike = null;
         if (settings.shaders != null)
             foreach (var o in settings.shaders)
             {
                 if (o is ComputeShader c && c.name == "SkyPrecip") compute = c;
                 else if (o is Shader s && s.name == "MarchingCubes/SkyPrecip") drops = s;
+                else if (o is Shader b && b.name == "MarchingCubes/SkyStrike") strike = b;
             }
-        return new SkyWeather(compute, drops);
+        return new SkyWeather(compute, drops, strike);
     }
 
     static SkyWeather s_active;
@@ -518,6 +521,8 @@ public sealed class SkyWeather : ISkyModule
     public static Func<float, float, float> GroundHeight { get => SkyPrecip.groundHeight; set => SkyPrecip.groundHeight = value; }
     // One strike now, whatever the weather.
     public static void TriggerLightning() => s_active?._lightning.Trigger();
+    // The same close to the camera, where it finds ground.
+    public static void TriggerNearStrike() => s_active?._lightning.Trigger(true);
 
     // ---- state --------------------------------------------------------------------------------------------------------
 
@@ -553,6 +558,7 @@ public sealed class SkyWeather : ISkyModule
     readonly SkyWeatherGrid _grid = new SkyWeatherGrid();
     readonly SkyPrecip _precip;
     readonly SkyLightning _lightning = new SkyLightning();
+    readonly SkyStrike _close;
     readonly SkyDeck[] _decks = new SkyDeck[SkyClouds.LayerCount];
     readonly bool[] _stands = new bool[SkyClouds.LayerCount];
     readonly Vector2[] _windWanted = new Vector2[SkyClouds.LayerCount];
@@ -569,8 +575,9 @@ public sealed class SkyWeather : ISkyModule
     bool _byPlace;       // towers stand where the weather has them; else, weather by hand, one in every 80 km
     Vector2 _anvils;     // the wind up there
 
-    public SkyWeather(ComputeShader compute, Shader drops)
+    public SkyWeather(ComputeShader compute, Shader drops, Shader strike = null)
     {
+        _close = new SkyStrike(strike);
         _precip = new SkyPrecip(compute, drops);
         s_active = this;
         RenderPipelineManager.beginContextRendering += LightOn;
@@ -582,14 +589,14 @@ public sealed class SkyWeather : ISkyModule
         RenderPipelineManager.beginContextRendering -= LightOn;
         RenderPipelineManager.endContextRendering -= LightOff;
         Off();
-        _precip.Dispose();
+        _precip.Dispose(); _close.Dispose();
         CoreUtils.Destroy(_cloudMaps[0]); CoreUtils.Destroy(_cloudMaps[1]); CoreUtils.Destroy(_airMaps[0]); CoreUtils.Destroy(_airMaps[1]); CoreUtils.Destroy(_groundMap); CoreUtils.Destroy(_kindMap); _groundMap = _kindMap = null; _cloudMaps[0] = _cloudMaps[1] = _airMaps[0] = _airMaps[1] = null;
         if (s_active == this) { s_active = null; Wetness = 0f; }
     }
 
     void Off()
     {
-        SkyLightning.Clear();
+        SkyLightning.Clear(); _close.Off();
         Clouds.Release();
         Shader.SetGlobalVector(kRain, Vector4.zero); Shader.SetGlobalVector(kWet, Vector4.zero); Shader.SetGlobalVector(kWetArea, Vector4.zero);
         _precip.Off();
@@ -663,10 +670,11 @@ public sealed class SkyWeather : ISkyModule
         int towers = _towerCount = FindTowers(f, here);
         var cam = Camera.main;
         float pixel = cam != null ? 1.04f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight) : 0.0006f;
-        if (_lightning.Tick(f, s, _towers, towers, pixel))
+        _lightning.Look(cam);
+        if (_lightning.Tick(f, s, _towers, towers, pixel, _close, Mathf.Max(_precip.Rain, _precip.Snow)))
         {
             var k = _lightning.Now;
-            Struck?.Invoke(new Vector3(k.at.x * 1000f, f.seaLevel + (k.ground ? 8f : k.coreKm * 1000f), k.at.y * 1000f), k.strength);
+            Struck?.Invoke(_lightning.Where(f.seaLevel), k.strength);
         }
         _flash = s.lightScene && !s.reducedFlashes ? _lightning.Ground * f.exposure : Vector3.zero;
 

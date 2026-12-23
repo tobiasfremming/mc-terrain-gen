@@ -1,6 +1,7 @@
 using System;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 
 // All the water of a place, as ONE surface, after GPU Gems 1, chapters 1 and 2: big waves that move the vertices, small waves summed into a tiling map each
 // frame, a mirror of the surroundings, foam that drifts, and caustics for the ground below. Sea, pools and streams are told apart only by the map of still
@@ -95,7 +96,7 @@ public sealed partial class GemsWater : MonoBehaviour
 
     GemsWave[] _big, _small; System.Random _random;
     Material _mat, _normalsMat; Texture2D _ground, _levels, _flow; RenderTexture _slopes, _env, _sky, _web, _caustic; Camera _eye; Transform _sea; float _edge;
-    readonly RenderTexture[] _poolEnv = new RenderTexture[2]; Material _patchMat, _fallMat, _bounceMat; GameObject _bounceTri; readonly System.Collections.Generic.List<Mesh> _meshes = new System.Collections.Generic.List<Mesh>();
+    readonly RenderTexture[] _poolEnv = new RenderTexture[2]; Material _patchMat, _fallMat, _bounceMat; readonly System.Collections.Generic.List<Mesh> _meshes = new System.Collections.Generic.List<Mesh>();
     readonly RenderTexture[] _foam = new RenderTexture[2]; Material _foamMat; readonly Material[] _causticMat = new Material[9]; readonly Mesh[] _rays = new Mesh[3]; float _foamDue, _longest; CommandBuffer _cmd; float _time; double _bunch; int _webAge;
     Func<Vector2, float> _height; Func<Vector2, GemsStill> _still; Vector4 _groundRect, _foamRect; Vector3 _from;
     readonly Vector4[] _a = new Vector4[GemsWaves.BigCount], _b = new Vector4[GemsWaves.BigCount], _d = new Vector4[GemsWaves.BigCount], _s = new Vector4[GemsWaves.SmallCount];
@@ -248,8 +249,8 @@ public sealed partial class GemsWater : MonoBehaviour
     public void Follow(Camera c, float dt = 0f)
     {
         if (c == null || _sea == null) return;
-        Vector3 p = c.transform.position; _sea.position = new Vector3(Mathf.Round(p.x / _edge) * _edge, seaLevel, Mathf.Round(p.z / _edge) * _edge);
-        FollowNear(p); Eye(c, dt);
+        Vector3 p = c.transform.position, had = _sea.position; _sea.position = new Vector3(Mathf.Round(p.x / _edge) * _edge, seaLevel, Mathf.Round(p.z / _edge) * _edge);
+        FollowNear(p); HideTiles(p, _sea.position != had, dt); Eye(c, dt);
     }
 
     public void Advance(float dt)
@@ -276,15 +277,16 @@ public sealed partial class GemsWater : MonoBehaviour
             _s[i] = new Vector4(w.cycles.x, w.cycles.y, w.phase, kSmallShare * waves.rippleSharpness * GemsWaves.TwoPi * waves.rippleAmpOverLen * w.Envelope(waves.fade));
         }
         _normalsMat.SetVectorArray(kSmall, _s); _normalsMat.SetFloat(kSharp, waves.rippleSharpness);
-        Blit(null, _slopes, _normalsMat, 0);
-        if (dt > 0f) StepStir(dt);
+        LookOut(dt); bool any = _seen || _lightSeen;
+        if (any) Blit(null, _slopes, _normalsMat, 0);
+        if (dt > 0f) { if (!restUnseen || _sight.Near(new Vector2(_sea.position.x, _sea.position.z), 0.5f * kStir * kStirCell + 1f)) { _stirRests = false; StepStir(dt); } else RestStir(); }
         // Never changes, but the Editor draws nothing with a shader it is still compiling: once at the start could leave it empty for good.
         if (_webAge++ % 60 == 0) Blit(null, _web, _foamMat, 0);
         _foamDue += dt;
-        if (_foamDue > 0.032f) { StepFoam(Mathf.Min(_foamDue, 0.1f)); _foamDue = 0f; }   // 30 times a second: in that time it moves less than a texel
-        if (caustics > 0f) DrawCaustics();
-        bool bouncing = bounce > 0f && caustics > 0f; if (_bounceTri.activeSelf != bouncing) _bounceTri.SetActive(bouncing);
-        if (bouncing) { FillGround(_bounceMat); _bounceMat.SetTexture(kGround, _ground); _bounceMat.SetFloat(kBounce, bounce); }
+        if (_foamDue > (_seen ? 0.032f : 0.099f) && _unseen < 20f) { StepFoam(Mathf.Min(_foamDue, 0.1f)); _foamDue = 0f; }   // 30 times a second: in that time it moves less than a texel. Out of sight 10 times, so that it is not stale when you look again; after 20 s not at all
+        if (caustics > 0f && any) DrawCaustics();
+        _bouncing = bounce > 0f && caustics > 0f && _lightSeen;
+        if (_bouncing) { FillGround(_bounceMat); _bounceMat.SetTexture(kGround, _ground); _bounceMat.SetFloat(kBounce, bounce); }
         Fill(_mat); Fill(_patchMat); _patchMat.SetFloat(kStill, 1f); Fill(_nearMat); _nearMat.SetFloat(kStill, 2f); Fill(_fallMat); _fallMat.SetFloat(kStill, 1f);
     }
 
@@ -357,15 +359,13 @@ public sealed partial class GemsWater : MonoBehaviour
         ground.SetVector(kCausticLook, new Vector4(1f / Mathf.Max(waves.tileMetres, 0.1f), caustics, secondSample, _time));
     }
 
-    // The light off the water: a triangle over the whole screen, drawn after the solid things (GemsCaustics.shader, pass 1).
+    // The light off the water, laid on the solid things before the water is drawn (GemsWaterSight.cs), and the triangle over the whole screen that the view under water uses.
     void Bouncing(float size)
     {
-        _bounceMat = Made(causticMap); _bounceMat.renderQueue = (int)RenderQueue.Transparent - 30;
+        _bounceMat = Made(causticMap);
         var mesh = new Mesh { name = "Whole screen", hideFlags = HideFlags.HideAndDontSave, vertices = new[] { new Vector3(-1f, -1f), new Vector3(-1f, 3f), new Vector3(3f, -1f) }, triangles = new[] { 0, 1, 2 } };
         mesh.bounds = new Bounds(Vector3.zero, Vector3.one * size); _meshes.Add(mesh);
-        _bounceTri = new GameObject("Light off the water") { layer = WaterLayer, hideFlags = HideFlags.DontSave }; _bounceTri.transform.SetParent(transform, false); _bounceTri.transform.position = Vector3.up * seaLevel;
-        _bounceTri.AddComponent<MeshFilter>().sharedMesh = mesh;
-        var r = _bounceTri.AddComponent<MeshRenderer>(); r.sharedMaterial = _bounceMat; r.shadowCastingMode = ShadowCastingMode.Off;
+        _bouncePass = new BouncePass { material = _bounceMat, renderPassEvent = RenderPassEvent.BeforeRenderingTransparents, requiresIntermediateTexture = true };
     }
 
     // Do(0..n-1) on all cores. Threads of our own: long work on the thread pool has crashed Mono here before.
@@ -487,7 +487,7 @@ public sealed partial class GemsWater : MonoBehaviour
         foreach (var m in _meshes) Kill(m); _meshes.Clear();
         ReleaseLive(); _cmd?.Release(); _cmd = null;
         _slopes = _env = _sky = _web = _caustic = _foam[0] = _foam[1] = _poolEnv[0] = _poolEnv[1] = _spare[0] = _spare[1] = _spare[2] = _spare[3] = null; _turn = -1; _ground = _levels = _flow = null;
-        _mat = _patchMat = _fallMat = _normalsMat = _foamMat = null; _eye = null; _sea = null;
+        _mat = _patchMat = _fallMat = _normalsMat = _foamMat = null; _eye = null; _sea = null; _sight = null; _seaTiles = null; _depths = null; _bouncePass = null; _bouncing = false; _seen = _lightSeen = true; _unseen = _tilesDue = 0f;
     }
     static void Kill(UnityEngine.Object o) { if (o == null) return; if (Application.isPlaying) Destroy(o); else DestroyImmediate(o); }
     void OnDestroy() => Release();

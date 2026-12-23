@@ -45,21 +45,22 @@ Shader "Hidden/MarchingCubes/GemsCaustics"
             ENDHLSL
         }
 
-        // Sunlight off the water. One triangle over the screen, after the solid things and before the water, so it lands on all of them whatever their
+        // Sunlight off the water. Worked out at half resolution, after the solid things and before the water, so it lands on all of them whatever their
         // shader. From each point it goes back down the mirrored sunray to where that left the water. Mirrored light bends 2 x the slope where light going
         // in bends 1/4 of it, so it gathers and blurs 8 times as soon: the deepest slice of the map, larger the further it has come. A mirror does not part
         // the colours, so it is white. Adds what is there (the copy of the solid things)
         // x this light / the light it already has: so the colour of the thing itself comes for free.
         Pass
         {
-            Name "Bounce"
-            Tags { "LightMode" = "UniversalForward" "RenderPipeline" = "UniversalPipeline" }
-            Cull Off ZWrite Off ZTest Always Blend One One ColorMask RGB
+            Name "GemsBounce"
+            Tags { "LightMode" = "GemsBounce" "RenderPipeline" = "UniversalPipeline" }   // drawn by hand only (GemsWaterSight.cs)
+            Cull Off ZWrite Off ZTest Always Blend Off
             HLSLPROGRAM
             #pragma target 3.5
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #define _SURFACE_TYPE_TRANSPARENT 1   // shadows of other places than the pixel's own: from the shadow map
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
@@ -73,7 +74,10 @@ Shader "Hidden/MarchingCubes/GemsCaustics"
             float _GemsBounce;         // share of the sunlight thrown back
             #define GEMS_BOUNCE_UP 7.0 // m over the water it still reaches
 
-            float4 Vert(float4 v : POSITION) : SV_POSITION { return float4(v.xy, UNITY_NEAR_CLIP_VALUE, 1); }
+            float4 _GemsHalfSize;      // the screen, and the half of it (pixels)
+
+            float4 Vert(uint k : SV_VertexID) : SV_POSITION { return float4(k == 2 ? 3.0 : -1.0, k == 1 ? 3.0 : -1.0, UNITY_NEAR_CLIP_VALUE, 1); }
+            float Facing(float3 N, float3 sun) { return saturate(dot(N, float3(sun.x, -sun.y, sun.z)) * 0.85 + 0.15); }
 
             // The pattern at `size` steps of 2.7 in scale.
             float Pattern(float2 uv, float size, float t)
@@ -84,16 +88,17 @@ Shader "Hidden/MarchingCubes/GemsCaustics"
                             dot(SAMPLE_TEXTURE2D_ARRAY_LOD(_GemsCaustics, sampler_GemsCaustics, uv * s / 2.7 + 0.37, slice, blur).rgb, w), f);
             }
 
-            half4 Frag(float4 positionCS : SV_POSITION) : SV_Target
+            float2 Frag(float4 positionCS : SV_POSITION) : SV_Target
             {
-                float2 suv = GetNormalizedScreenSpaceUV(positionCS); float raw = SampleSceneDepth(suv);
-                if (raw == UNITY_RAW_FAR_CLIP_VALUE) return 0;
+                int2 at0 = min(int2(positionCS.xy) * 2, int2(_GemsHalfSize.xy) - 1); float2 suv = (at0 + 0.5) / _GemsHalfSize.xy; float raw = LoadSceneDepth(at0);
+                if (raw == UNITY_RAW_FAR_CLIP_VALUE) return 0; float z = LinearEyeDepth(raw, _ZBufferParams);   // the depth goes along: the full-size pass only takes light from its own surface
                 float3 p = ComputeWorldSpacePosition(suv, raw, UNITY_MATRIX_I_VP);
                 float2 inside = abs(GemsUv(p.xz) - 0.5); float near = 1.0 - smoothstep(60.0, 90.0, distance(p, _WorldSpaceCameraPos));
-                if (near <= 0.0 || max(inside.x, inside.y) > 0.49) return 0;
-                float3 sun = GetMainLight().direction, up = float3(-sun.x, sun.y, -sun.z), N = SampleSceneNormals(suv);
-                float facing = saturate(dot(N, -up) * 0.85 + 0.15);
-                if (facing <= 0.0 || sun.y < 0.05) return 0;
+                if (near <= 0.0 || max(inside.x, inside.y) > 0.49) return float2(0, z);
+                float3 sun = GetMainLight().direction, up = float3(-sun.x, sun.y, -sun.z);
+                // up = towards where the light comes from, mirrored. Any of the four pixels that take their light from here will do
+                float facing = 0.0; [unroll] for (int m = 0; m < 4; m++) facing = max(facing, Facing(LoadSceneNormals(min(at0 + int2(m & 1, m >> 1), int2(_GemsHalfSize.xy) - 1)), sun));
+                if (facing <= 0.0 || sun.y < 0.05) return float2(0, z);
 
                 // Back down the ray: the first water it meets, unless the ground is in the way.
                 float t = 0.0, was = 0.0, reach = GEMS_BOUNCE_UP / up.y, lit = 0.0, level = 0.0, over = 1.0;
@@ -108,11 +113,11 @@ Shader "Hidden/MarchingCubes/GemsCaustics"
                     }
                     was = next; over = above;
                 }
-                if (lit <= 0.0) return 0;
+                if (lit <= 0.0) return float2(0, z);
                 float3 from = p - up * t; float2 q = from.xz;
                 float bed = _GemsGround.SampleLevel(gems_linear_clamp_sampler, GemsUv(q), 0).r;
                 lit = smoothstep(0.0, 0.12, level - bed) * smoothstep(0.02, 0.12, p.y - level) * (1.0 - smoothstep(0.55, 1.0, t / reach)) * exp(-0.22 * t);
-                if (lit <= 0.0) return 0;
+                if (lit <= 0.0) return float2(0, z);
 
                 float open = GemsOpen(level), size = clamp(0.8 * log(max(0.55 * t, 1.0)), 0.0, 1.5);   // chosen by eye: a net that opens up with the distance
                 float c = 0.0;
@@ -124,16 +129,78 @@ Shader "Hidden/MarchingCubes/GemsCaustics"
                 }
                 c = max(c - 0.6, 0.0); c *= 0.8 + 1.6 * c; c /= 1.0 + 0.16 * c;   // the dim water between the lines gives little
 
-                Light here = GetMainLight(TransformWorldToShadowCoord(p)); 
                 float sunny = 0.0;   // is that water in the sun? asked at five places: the waves smear the edge of a shadow
                 [unroll] for (int j = 0; j < 5; j++)
                 {
                     float2 s = q + 0.13 * t * sqrt(j + 0.5) * float2(cos(2.4 * j), sin(2.4 * j));
                     sunny += GetMainLight(TransformWorldToShadowCoord(float3(s.x, level + 0.05, s.y))).shadowAttenuation / 5.0;
                 }
-                float3 bounce = here.color * (sunny * _GemsBounce * _GemsCausticLook.y * c * facing * lit * near);
-                float3 has = SampleSH(N) + here.color * (here.shadowAttenuation * saturate(dot(N, sun)));
-                return half4(SampleSceneColor(suv) * min(bounce / max(has, 0.02), 30.0), 0);
+                return float2(sunny * c * lit * near, z);
+            }
+            ENDHLSL
+        }
+
+        // Laid on at full resolution, with each pixel's own normal and light.
+        Pass
+        {
+            Name "GemsBounceLay"
+            Tags { "LightMode" = "GemsBounceLay" "RenderPipeline" = "UniversalPipeline" }   // drawn by hand only (GemsWaterSight.cs)
+            Cull Off ZWrite Off ZTest Always Blend One One ColorMask RGB
+            HLSLPROGRAM
+            #pragma target 3.5
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #define _SURFACE_TYPE_TRANSPARENT 1   // shadows of other places than the pixel's own: from the shadow map
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareNormalsTexture.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareOpaqueTexture.hlsl"
+            #include "GemsWaves.hlsl"
+            #include "GemsStill.hlsl"
+            TEXTURE2D_ARRAY(_GemsCaustics); SAMPLER(sampler_GemsCaustics);
+            TEXTURE2D(_GemsGround);
+            float4 _GemsCausticLook;   // x 1 / metres per repeat, y strength, z share of the second sample, w seconds
+            float _GemsBounce;         // share of the sunlight thrown back
+            #define GEMS_BOUNCE_UP 7.0 // m over the water it still reaches
+
+            float4 _GemsHalfSize;      // the screen, and the half of it (pixels)
+
+            float4 Vert(uint k : SV_VertexID) : SV_POSITION { return float4(k == 2 ? 3.0 : -1.0, k == 1 ? 3.0 : -1.0, UNITY_NEAR_CLIP_VALUE, 1); }
+            float Facing(float3 N, float3 sun) { return saturate(dot(N, float3(sun.x, -sun.y, sun.z)) * 0.85 + 0.15); }
+
+            // The pattern at `size` steps of 2.7 in scale.
+            float Pattern(float2 uv, float size, float t)
+            {
+                float k = floor(size), f = size - k, s = pow(2.7, -k);
+                float3 w = float3(0.3, 0.5, 0.2); float slice = 2.0, blur = 1.4 + 0.25 * min(t, 4.0); uv *= 1.6;
+                return lerp(dot(SAMPLE_TEXTURE2D_ARRAY_LOD(_GemsCaustics, sampler_GemsCaustics, uv * s, slice, blur).rgb, w),
+                            dot(SAMPLE_TEXTURE2D_ARRAY_LOD(_GemsCaustics, sampler_GemsCaustics, uv * s / 2.7 + 0.37, slice, blur).rgb, w), f);
+            }
+
+            TEXTURE2D(_GemsHalf);
+            float4 _GemsAround[6];   // the light from the sky and all round, towards +x -x +y -y +z -z: what is drawn by hand gets no SampleSH
+            float3 Around(float3 N) { float3 q = N * N; return q.x * _GemsAround[N.x < 0.0 ? 1 : 0].rgb + q.y * _GemsAround[N.y < 0.0 ? 3 : 2].rgb + q.z * _GemsAround[N.z < 0.0 ? 5 : 4].rgb; }
+            half4 Frag(float4 positionCS : SV_POSITION) : SV_Target
+            {
+                // the four half pixels round this one, by how near they are and whether they lie on the same surface
+                int2 at = int2(positionCS.xy); float raw = LoadSceneDepth(at); if (raw == UNITY_RAW_FAR_CLIP_VALUE) return 0;
+                float z = LinearEyeDepth(raw, _ZBufferParams), sum = 0.0, of = 1e-5, best = 1e9, light = 0.0; float2 h = at * 0.5; int2 a = int2(floor(h)); float2 f = h - a;
+                [unroll] for (int k = 0; k < 4; k++)
+                {
+                    int2 o = int2(k & 1, k >> 1); float2 v = _GemsHalf.Load(int3(min(a + o, int2(_GemsHalfSize.zw) - 1), 0)).rg;
+                    if (v.g <= 0.0) v.g = 1e6;   // sky
+                    float off = abs(v.g - z) / z, w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) * saturate(1.0 - off * 25.0); sum += v.r * w; of += w;
+                    if (off < best) { best = off; light = v.r; }
+                }
+                if (of > 0.01) light = sum / of;
+                if (light <= 0.0) return 0;
+                float2 suv = (at + 0.5) / _GemsHalfSize.xy; float3 p = ComputeWorldSpacePosition(suv, raw, UNITY_MATRIX_I_VP), N = LoadSceneNormals(at);
+                Light here = GetMainLight(TransformWorldToShadowCoord(p));
+                float3 bounce = here.color * (light * _GemsBounce * _GemsCausticLook.y * Facing(N, here.direction));
+                float3 has = Around(N) + here.color * (here.shadowAttenuation * saturate(dot(N, here.direction)));
+                return half4(LoadSceneColor(at) * min(bounce / max(has, 0.02), 30.0), 0);
             }
             ENDHLSL
         }

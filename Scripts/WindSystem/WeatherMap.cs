@@ -21,6 +21,8 @@ public struct WeatherPoint
     public float snowDepth;         // cm on the ground
     public float wetness;           // 0..1 of the ground
     public float instability;       // 0..1
+    public float dust;              // 0..1 in the air: 0.1 haze, 1 one sees 20 m
+    public float gust;              // 0..1: the cold air out from under a thunderstorm; with dust, a haboob
     public float front;             // -1 cold front .. 1 warm front
     public Vector3Int cloud;        // kinds (SkyClouds, 1..10) of the low, middle and high clouds; 0: none
     public Vector3 cloudBase;       // km above the sea, the same three
@@ -42,14 +44,16 @@ public sealed class WeatherMap
         snow,           // cm lying on the ground, at the cell's mean height
         wet,            // 0..1 of the ground
         front,          // -1 cold .. 1 warm
-        instability;    // 0..1
+        instability,    // 0..1
+        dust,           // 0..1 blown up from dry ground
+        gust;           // 0..1, the cold air that runs out from under a thunderstorm
     readonly float[][] all;
 
     public WeatherMap(int w, int h)
     {
         this.w = w; this.h = h; int n = w * h;
         all = new[] { temperature = new float[n], humidity = new float[n], moisture = new float[n], cover = new float[n], rain = new float[n], thunder = new float[n],
-            fog = new float[n], snow = new float[n], wet = new float[n], front = new float[n], instability = new float[n] };
+            fog = new float[n], snow = new float[n], wet = new float[n], front = new float[n], instability = new float[n], dust = new float[n], gust = new float[n] };
     }
 
     public void CopyFrom(WeatherMap o)
@@ -75,7 +79,7 @@ public sealed class WeatherMap
         int s = o.w / w; time = o.time;
         for (int k = 0; k < all.Length; k++)
         {
-            float lean = all[k] == rain || all[k] == thunder ? 0.5f : 0f;
+            float lean = all[k] == rain || all[k] == thunder || all[k] == dust || all[k] == gust ? 0.5f : 0f;
             for (int j = 0; j < h; j++)
                 for (int i = 0; i < w; i++)
                 {
@@ -138,7 +142,7 @@ public static class WeatherRules
         var p = new WeatherPoint
         {
             time = m.time, seaLevelTemperature = m.Read(m.temperature, s), humidity = m.Read(m.humidity, s), cover = m.Read(m.cover, s), thunder = m.Read(m.thunder, s),
-            fog = m.Read(m.fog, s), snowDepth = m.Read(m.snow, s), wetness = m.Read(m.wet, s), instability = m.Read(m.instability, s), front = m.Read(m.front, s),
+            fog = m.Read(m.fog, s), snowDepth = m.Read(m.snow, s), wetness = m.Read(m.wet, s), instability = m.Read(m.instability, s), front = m.Read(m.front, s), dust = m.Read(m.dust, s), gust = m.Read(m.gust, s),
         };
         float falls = m.Read(m.rain, s);
         p.temperature = p.seaLevelTemperature - Lapse * 0.001f * Mathf.Max(0f, height);

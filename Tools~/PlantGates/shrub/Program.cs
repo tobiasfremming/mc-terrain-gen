@@ -26,7 +26,7 @@ public static class Program {
       Check(d, s, skel, seed);
       { var rw2 = new LSystemRewriter(); var sk2 = TurtleInterpreter.Build(rw2.Rewrite(g, Species.Iterations(g), seed, 0u), ShrubBuild.Turtle);
         var d2 = ShrubBuild.BuildFromSkeleton(sk2, s, seed, false, null, Species.LeafShape);
-        bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Parts.SequenceEqual(d2.Parts) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
+        bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Parts.SequenceEqual(d2.Parts) && d.Cards.SequenceEqual(d2.Cards) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
         Console.WriteLine("     deterministic " + same + "  bytes seg " + d.Segments.Length*80 + " leaves " + d.Leaves.Length*32 + " vols " + d.Volumes.Length*80 + " leafSize " + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeaf>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegment>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeafVolume>()); }
       Console.WriteLine("     digest " + Digest(d).ToString("X16"));
       TubeVerts(d);
@@ -36,6 +36,7 @@ public static class Program {
       Gnarl(d, s, skel, seed);
       Damage(d, s, skel, seed);
       if (d.Parts.Length > 0) Parts(d, s);
+      if (d.Cards.Length > 0) Clumps(d, s);
       if (s.shellInner > 0f) CoreModel(d, s, skel, seed);
       if (seed == vseeds[0]) TubeChecks(d, s);
       if (seed == vseeds[0]) Fillet(s, skel, seed);
@@ -58,7 +59,7 @@ public static class Program {
     foreach (var v in d.Volumes) { mn = Vector3.Min(mn, v.Centre); mx = Vector3.Max(mx, v.Centre); }
     Vector3 c = 0.5f * (mn + mx);
     ShrubBarkGeometry[] lods = { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] };
-    var total = new float[3]; var detail = new System.Text.StringBuilder("     TREECOST detail");
+    var total = new float[3]; var leafV = new float[3]; var cardV = new float[3]; var detail = new System.Text.StringBuilder("     TREECOST detail");
     float[] Ds = { 15f, 50f, 100f };
     for (int k = 0; k < 3; k++) {
       Vector3 eye = new Vector3(Ds[k], 1.7f, 0f);
@@ -66,22 +67,39 @@ public static class Program {
       int a = db < TsBark1 ? 0 : db < TsBark2 ? 1 : 2, b = -1;
       if (Math.Abs(db - TsBark1) < half) { a = 0; b = 1; } else if (Math.Abs(db - TsBark2) < half) { a = 1; b = 2; }
       float bark = lods[a].Positions.Length + (b >= 0 ? lods[b].Positions.Length : 0);
-      float near = 0f, far = 0f;
-      foreach (var l in d.Leaves) {
-        float dl = Vector3.Distance(eye, d.Volumes[l.Volume].Centre);
-        float keep = Mathf.Lerp(1f, TsKeepFar, Smooth(TsThinStart, Math.Max(TsThinEnd, TsThinStart + 1e-3f), dl));
-        if (l.Rank >= keep) continue;
-        float fFar = Mathf.Clamp01((dl - (TsLod - 1.5f)) / 3f);
-        near += 1f - fFar; far += fFar;
-      }
-      total[k] = bark + 18f * near + 10f * far;
-      detail.Append($" | {Ds[k]:F0} m bark LOD{a}{(b >= 0 ? "+" + b : "")} {bark:F0} leaves near {near:F0} far {far:F0} of {d.Leaves.Length}");
+      // clump cards (Task 7b): the loose leaves on their own curve, the cards on theirs (both 18 / 10 vertices)
+      bool clumps = d.Cards.Length > 0;
+      float t0 = clumps ? ShrubTreeScale.LooseThinStart : TsThinStart, t1 = clumps ? ShrubTreeScale.LooseThinEnd : TsThinEnd, kf = clumps ? ShrubTreeScale.LooseKeepFar : TsKeepFar;
+      void Count(ShrubLeaf[] list, float s0, float s1, float kfar, out float nr, out float fr) {
+        nr = 0f; fr = 0f;
+        foreach (var l in list) {
+          float dl = Vector3.Distance(eye, d.Volumes[l.Volume].Centre);
+          float keep = Mathf.Lerp(1f, kfar, Smooth(s0, Math.Max(s1, s0 + 1e-3f), dl));
+          if (l.Rank >= keep) continue;
+          float fFar = Mathf.Clamp01((dl - (TsLod - 1.5f)) / 3f);
+          nr += 1f - fFar; fr += fFar;
+        } }
+      Count(d.Leaves, t0, t1, kf, out float near, out float far);
+      Count(d.Cards, ShrubTreeScale.CardThinStart, ShrubTreeScale.CardThinEnd, ShrubTreeScale.CardKeepFar, out float cNear, out float cFar);
+      leafV[k] = 18f * near + 10f * far; cardV[k] = 18f * cNear + 10f * cFar;
+      total[k] = bark + leafV[k] + cardV[k];
+      detail.Append($" | {Ds[k]:F0} m bark LOD{a}{(b >= 0 ? "+" + b : "")} {bark:F0} leaves near {near:F0} far {far:F0} of {d.Leaves.Length}" + (clumps ? $" cards near {cNear:F0} far {cFar:F0} of {d.Cards.Length}" : ""));
     }
-    long mem = d.Segments.Length * 80L + d.Leaves.Length * 32L + d.Volumes.Length * 80L + d.Parts.Length * 32L;
+    long mem = d.Segments.Length * 80L + d.Leaves.Length * 32L + d.Volumes.Length * 80L + d.Parts.Length * 32L + d.Cards.Length * 32L;
     long barkMem = 0; foreach (var g in lods) barkMem += g.Positions.Length * 72L + g.Indices.Length * (g.Positions.Length > 65000 ? 4L : 2L);
     detail.Append($" | memory records {mem / 1024f:F0} KiB + bark meshes {barkMem / 1024f:F0} KiB");
     Console.WriteLine($"     TREECOST verts at 15 / 50 / 100 m: {total[0]:F0} / {total[1]:F0} / {total[2]:F0} (bark LOD + near/far leaves x keep), old oak LOD0 27000 -> x{total[1] / OldOakLod0:F2} / x{total[2] / OldOakLod0:F2}");
     Console.WriteLine(detail.ToString());
+    Console.WriteLine($"     TREECOST split at 15 / 50 / 100 m: loose leaves {leafV[0]:F0} / {leafV[1]:F0} / {leafV[2]:F0} | cards {cardV[0]:F0} / {cardV[1]:F0} / {cardV[2]:F0} | leaf geometry {leafV[0] + cardV[0]:F0} / {leafV[1] + cardV[1]:F0} / {leafV[2] + cardV[2]:F0}");
+  }
+
+  // GPU trees Task 7b (2026-12-23): clump cards - ShrubClumps.Check (= TreeTests Clump_*): pad cover, the cull sphere,
+  // on its own volume's twigs, far cover; and the cards' size / bend / count ranges.
+  static void Clumps(ShrubData d, ShrubBuildSettings s) {
+    string fail = ShrubClumps.Check(d, s, out var st);
+    float hMin = 1e9f, hMax = 0f, bMax = 0f, reach = 0f; var cells = new int[8];
+    foreach (var c in d.Cards) { float h = ShrubClumps.HalfSize(d, c); hMin = Math.Min(hMin, h); hMax = Math.Max(hMax, h); bMax = Math.Max(bMax, c.PetioleLength); reach = Math.Max(reach, c.BladeLength); cells[c.Hash16 & 7]++; }
+    Console.WriteLine($"     CLUMPS {(fail == null ? "ok" : "FAIL " + fail)} | {st} | side {2f * hMin:F2}-{2f * hMax:F2} m bend <= {bMax:F3} m reach <= {reach:F2} m | cells {string.Join("/", cells)} | loose leaves {d.Leaves.Length}");
   }
 
   // Task 6: modelled bark vertices per pass, tubes (ShrubTubeCpu.PickBin at a 1080p, 60 deg camera, drops excluded; the
@@ -308,6 +326,7 @@ public static class Program {
     void G(ShrubBarkGeometry g) { Arr(g.Positions); Arr(g.Normals); Arr(g.Tangents); Arr(g.Uv0); Arr(g.Uv1); Arr(g.Indices); Arr(g.Uv2); Arr(g.Uv3); }   // Uv2 / Uv3: joint fillets only (null otherwise: older digests stand)
     Arr(d.Segments); Arr(d.DepthStart); Arr(d.Volumes); Arr(d.Leaves); Arr(d.Tubes); Arr(d.Parts); G(d.BarkGeometry); foreach (var g in d.BarkLodGeometry) G(g);
     if (d.Cores.Length > 0) { Arr(d.Cores); Arr(d.CoreBind); }   // shell + core (2026-12-22): only when built, so older digests stand
+    if (d.Cards.Length > 0) Arr(d.Cards);   // clump cards (GPU trees Task 7b): likewise
     return h;
   }
 
@@ -489,6 +508,9 @@ public static class Program {
       sb.AppendLine(); }
     foreach (var p in d.Parts) { var b0 = ShrubWindModel.PartBase(d, null, p); var c = p.Kind == ShrubPart.KindBerry ? ShrubWindModel.BerryCentre(d, null, p) : ShrubWindModel.PartCalyx(d, null, p);
       sb.AppendLine($"P {b0.x} {b0.y} {b0.z} {c.x} {c.y} {c.z} {p.Radius} {p.Kind} {p.Ripeness}"); }
+    // clump cards: rest centre, up, normal, half-size, bend, hash (atlas cell = hash & 7, mirror bit 3), rank, volume
+    foreach (var c in d.Cards) { var o = ShrubClumps.RestCentre(d, c); var u = c.Tip; var n = c.Normal;
+      sb.AppendLine($"K {o.x} {o.y} {o.z} {u.x} {u.y} {u.z} {n.x} {n.y} {n.z} {ShrubClumps.HalfSize(d, c)} {c.PetioleLength} {c.Hash16} {c.Rank} {c.Volume}"); }
     System.IO.File.WriteAllText(path, sb.ToString());
   }
   static void Check(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {

@@ -96,7 +96,9 @@ public sealed class SandSystem : MonoBehaviour, ISoftGround
     {
         float wind = 3f, rain = 0f; if (WindSystem.Active != null && WindSystem.Active.Sample(_viewer, 2f, out var w)) wind = new Vector2(w.velocity.x, w.velocity.z).magnitude;
         if (weather) rain = SkyWeather.RainAt(_viewer);
-        return _s.wear * WindWear(wind) * (1f - 0.9f * _wet) + _s.rainWear * 0.6f * rain;
+        wind += 8f * SkyDust.Here;       // the sand itself is on the move
+        return _s.wear * (WindWear(wind) + 1.5f * SkyDust.Here) * (1f - 0.9f * _wet)      // a strong storm levels them in a minute or two
+            + _s.rainWear * 0.6f * rain;
     }
     public static float WindWear(float wind) { float runs = Mathf.Max(0f, wind - 4.5f) / 6f; return 0.04f + 0.75f * runs * runs; }
 

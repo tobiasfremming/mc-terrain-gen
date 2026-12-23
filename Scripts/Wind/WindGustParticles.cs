@@ -96,7 +96,8 @@ public class WindGustParticles : MonoBehaviour
     ComputeShader _cs;
     int _kSpawn, _kUpdate;
     GraphicsBuffer _particles, _alive, _argsMirror, _args, _ground;
-    Material _srcMaterial, _leafMat, _ribbonMat;
+    Material _srcMaterial, _leafMat, _ribbonMat; bool _dusty;
+    static readonly int kStreakAlpha = Shader.PropertyToID("_StreakAlpha"), kStreakTint = Shader.PropertyToID("_StreakTint");
     MaterialPropertyBlock _mpb;
     readonly float[] _groundData = new float[kGroundN * kGroundN];
     Vector2Int _groundCell = new Vector2Int(int.MinValue, int.MinValue);
@@ -281,6 +282,9 @@ public class WindGustParticles : MonoBehaviour
     {
         _leafMat.SetColor(kGrassBase, grassBase);
         _leafMat.SetColor(kGrassTip, grassTip);
+        // ribbons are drawn after the dust of a storm: they take its colour and nearly go
+        float dust = SkyDust.Cover;
+        if (dust > 0f || _dusty) { _dusty = dust > 0f; _ribbonMat.SetFloat(kStreakAlpha, _srcMaterial.GetFloat(kStreakAlpha) * (1f - 0.85f * dust)); _ribbonMat.SetColor(kStreakTint, Color.Lerp(_srcMaterial.GetColor(kStreakTint), new Color(0.50f, 0.32f, 0.16f), dust)); }
         _mpb.SetBuffer(kParticles, _particles);
         _mpb.SetBuffer(kAlive, _alive);
         _mpb.SetBuffer(kTrail, _trail);

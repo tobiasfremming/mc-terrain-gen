@@ -21,6 +21,9 @@ float4 _SkyFlashB;              // x power, y whole-sky power, z radius of the g
 float4 _SkyFlashC;              // xy buried source (world km), zw the upper one
 float4 _SkyFlashD;              // x how far the bolt has come 0..1, y its power, z altitude of the upper source, w pixel of the main camera (rad)
 float4 _SkyFlashE;              // gains: cloud glow, air glow, whole sky, bolt
+float4 _SkyFlashF;              // the part of the view the bolt is in, towards its foot: x, y to the side, z, w up, as tangents
+float4 _SkyFlashG;              // x how far the channel has cooled, y 1: F holds, zw the way to its foot
+float4 _SkyFlashH;              // x what is left of the branches, y 1 while the leader comes down, z s since this stroke began, w which one it is
 float4 _SkyBolt[SKY_BOLT_POINTS];   // xyz km from the point at sea level under the camera, w how far along the strike
 // The camera that looks: world x, z and altitude, km. _SkyWorld is the main one, to which the bolt's points belong.
 #ifndef SKY_FLASH_EYE
@@ -101,9 +104,22 @@ float SkyBoltVisibility(float3 d, float depth)
     }
     return tau >= 14.0 ? 0.0 : exp(-tau);
 }
+// Life along the channel: the leader is brightest at its tip; later the light ripples, and breaks up as it cools
+float SkyBoltLife(float w, float come)
+{
+    if (_SkyFlashH.y > 0.5) return 0.30 + 1.9 * exp(-14.0 * max(0.0, come - w));
+    float ripple = sin(w * 41.0 + _SkyFlashH.z * 60.0 + _SkyFlashH.w * 2.0) * sin(w * 17.0 - _SkyFlashH.z * 37.0 + _SkyFlashA.x * 9.0);
+    return 1.0 + ripple * lerp(0.22, 0.75, _SkyFlashG.x);
+}
 float3 SkyBolt(float3 d, float pixel, float limit)
 {
     float3 c = 0.0, ro = float3(SKY_FLASH_EYE.x - _SkyWorld.x, SKY_FLASH_EYE.z, SKY_FLASH_EYE.y - _SkyWorld.y);
+    // the channel glows on for half a second: do not look for it where it is not (another camera than the main one looks everywhere)
+    [branch] if (_SkyFlashG.y > 0.5 && dot(abs(SKY_FLASH_EYE - _SkyWorld.xyz), 1.0) < 1e-4)
+    {
+        float ahead = dot(d.xz, _SkyFlashG.zw); float2 q = float2(d.x * _SkyFlashG.w - d.z * _SkyFlashG.z, d.y);
+        if (ahead <= 0.0 || any(q < _SkyFlashF.xz * ahead) || any(q > _SkyFlashF.yw * ahead)) return 0.0;
+    }
     float2 at = _SkyFlashA.xy - _SkyWorld.xy;
     float base = _SkyFlashA.z;
     float3 center = float3(at.x, base * 0.5 - dot(at, at) / (2.0 * SKY_R), at.y) - ro;
@@ -117,19 +133,19 @@ float3 SkyBolt(float3 d, float pixel, float limit)
         {
             float4 a = _SkyBolt[i], b = _SkyBolt[i + 1];
             if (come <= a.w) break;
-            SkyBoltSegment(ro, d, a.xyz, lerp(a.xyz, b.xyz, saturate((come - a.w) / (b.w - a.w))), pixel, limit, 0.0062 * lerp(1.0, 0.68, a.w), 1.0, peaks);
+            SkyBoltSegment(ro, d, a.xyz, lerp(a.xyz, b.xyz, saturate((come - a.w) / (b.w - a.w))), pixel, limit, 0.0062 * lerp(1.0, 0.68, a.w), SkyBoltLife(a.w, come), peaks);
         }
         [loop] for (i = 0; i < SKY_BOLT_BRANCHES * SKY_BOLT_TWIGS; i++)
         {
             int j = i % SKY_BOLT_TWIGS, n = SKY_BOLT_MAIN + 1 + (i / SKY_BOLT_TWIGS) * (SKY_BOLT_TWIGS + 1) + j;
             float4 a = _SkyBolt[n], b = _SkyBolt[n + 1];
             float t = (j + 1.0) / SKY_BOLT_TWIGS;
-            [branch] if (b.w <= come) SkyBoltSegment(ro, d, a.xyz, b.xyz, pixel, limit, 0.0036 * lerp(1.0, 0.20, t), 0.70 * lerp(1.0, 0.35, t), peaks);
+            [branch] if (b.w <= come && _SkyFlashH.x > 0.01) SkyBoltSegment(ro, d, a.xyz, b.xyz, pixel, limit, 0.0036 * lerp(1.0, 0.20, t), 0.70 * lerp(1.0, 0.35, t) * _SkyFlashH.x * SkyBoltLife(b.w, come), peaks);
         }
         [branch] if (max(peaks.x, peaks.z) >= 0.00002)
         {
             float seen = SkyBoltVisibility(d, peaks.x > 0.00002 ? peaks.y : peaks.w);
-            c = _SkyFlashD.y * _SkyFlashE.w * seen * (peaks.x * float3(15.0, 19.0, 25.0) + peaks.z * float3(0.75, 1.10, 2.0));
+            c = _SkyFlashD.y * _SkyFlashE.w * seen * (peaks.x * lerp(float3(15.0, 19.0, 25.0), float3(24.0, 12.5, 5.5), _SkyFlashG.x) + peaks.z * lerp(float3(0.75, 1.10, 2.0), float3(1.5, 0.75, 0.35), _SkyFlashG.x));
         }
     }
     return c;
@@ -170,8 +186,9 @@ float3 SkyLightningAll(float3 d, float maxKm, float cloudT, float cloudKm, float
     float3 c = 0.0;
     [branch] if (max(_SkyFlashB.x, _SkyFlashD.y) > 0.001)
     {
-        c = SkyBolt(d, pixel, maxKm) + SkyFlashAir(d, maxKm, cloudKm, cloudT) + SkyFlashWide(d, maxKm);
-        [branch] if (cloudT < 0.999)
+        c = SkyBolt(d, pixel, maxKm);
+        [branch] if (_SkyFlashB.x > 0.0001) c += SkyFlashAir(d, maxKm, cloudKm, cloudT) + SkyFlashWide(d, maxKm);
+        [branch] if (cloudT < 0.999 && _SkyFlashB.x > 0.0001)
         {
             // the cloud's own light, at the depth it is seen
             float3 p = float3(0.0, SKY_FLASH_EYE.z, 0.0) + d * cloudKm;

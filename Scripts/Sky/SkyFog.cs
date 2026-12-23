@@ -68,7 +68,7 @@ public sealed class SkyFog : IDisposable
         }
         Vector3 wind = Vector3.ClampMagnitude(weather.Wind(0), kFastest) * s.fogDrift;
         _drift += new Vector4(wind.x, 0.06f * s.fogDrift, wind.z, 0.6f * s.fogDrift) * f.dt;
-        Sunlight(f, sky, night, out _sun, out _sunDir); _sunDir.w = 1f; Skylight(f, night);
+        Sunlight(f, sky, night, out _sun, out _sunDir); _sunDir.w = 1f; _sky = Skylight(f, night);
         _look = new Vector4(kThick, s.fogHeight, 1f, 0.8f); _edge = new Vector4(edge.x, edge.y, 0f, 0f);
 
         cmd.SetComputeVectorParam(_cs, s_area, _area); cmd.SetComputeVectorParam(_cs, s_weatherArea, new Vector4(_corner.x * 1000f, _corner.y * 1000f, _size * 1000f, 0f));
@@ -186,13 +186,13 @@ public sealed class SkyFog : IDisposable
         l *= f.exposure * Mathf.PI * (sun ? 0.6f : 4f);              // like the land: less of the sun than there is, more of the moon
         light = Grey(l, 0.3f * night);
     }
-    void Skylight(in SkyFrame f, float night)
+    internal static Vector4 Skylight(in SkyFrame f, float night)
     {
         var a = f.settings.atmosphere;
         // the mean light of the sky, without the share of it that the land gets
         var p = RenderSettings.ambientProbe; float k = 1.2f * (1f + 1.4f * night);
         if (a.driveAmbient) k /= Mathf.Max(1e-4f, a.ambientStrength * SkySystem.SkyOnScene(a, f.toSun.y));
-        _sky = Grey(new Vector3(p[0, 0], p[1, 0], p[2, 0]) * k, 0.3f * night);
+        return Grey(new Vector3(p[0, 0], p[1, 0], p[2, 0]) * k, 0.3f * night);
     }
     static Vector4 Grey(Vector3 c, float share) { float g = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; return Vector3.Lerp(c, new Vector3(g, g, g), share); }
 

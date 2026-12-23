@@ -16,7 +16,7 @@ namespace WorldBuild
         public static WaterMap Make(World w, WorldSettings s)
         {
             int n = w.size.N, W = w.size.W, H = w.size.H; float[] z = w.height; var m = new WaterMap { kind = new byte[n], level = new float[n], bed = new float[n], flowX = new float[n], flowZ = new float[n], width = new float[n] }; var kind = m.kind;
-            var sea = new bool[n]; for (int i = 0; i < n; i++) sea[i] = z[i] <= 0f && !w.channel[i];
+            var sea = new bool[n]; for (int i = 0; i < n; i++) sea[i] = w.outlet[i] && z[i] <= 0f && !w.channel[i];
             var label = new int[n]; var areas = new List<int>(); Grid.Label(sea, w.size, label, areas); var edge = new bool[areas.Count];
             for (int x = 0; x < W; x++) { edge[label[x]] = true; edge[label[(H - 1) * W + x]] = true; } for (int y = 0; y < H; y++) { edge[label[y * W]] = true; edge[label[y * W + W - 1]] = true; }
             for (int i = 0; i < n; i++)

@@ -113,10 +113,19 @@ namespace WorldBuild
             }
         }
 
+        // After ice or lakes: land dug below the sea and joined to it becomes sea, and the rivers find their way again
+        public static void Reroute(World w)
+        {
+            int n = w.size.N, W = w.size.W, H = w.size.H; var stack = new Stack<int>(); for (int i = 0; i < n; i++) if (w.outlet[i]) stack.Push(i);
+            while (stack.Count > 0) { int i = stack.Pop(), x = i % W, y = i / W; for (int k = 0; k < 8; k += 2) { int a = x + DX[k], b = y + DZ[k]; if (a < 0 || b < 0 || a >= W || b >= H) continue; int j = b * W + a; if (!w.outlet[j] && w.height[j] < -0.5f) { w.outlet[j] = true; w.seaBed[j] = w.height[j]; stack.Push(j); } } }
+            var o = new byte[n]; var up = new float[n]; for (int i = 0; i < n; i++) { bool sea = w.outlet[i]; o[i] = (byte)(sea ? 1 : 0); up[i] = sea ? 0f : w.height[i]; w.flow[i] = (float)(Math.Pow(w.rain[i], 1.3) * w.cell * w.cell); w.sediment[i] = sea ? 0f : w.yield[i]; }
+            var work = new int[4 * n]; fixed (float* pz = up, pf = w.filled, pq = w.flow, ps = w.sediment) fixed (byte* po = o) fixed (int* pr = w.receiver, pd = w.order, pw = work) { int c = Flow.Flood(pz, po, W, H, 99, pf, pr, pd, pw); Flow.Accumulate(pr, pd, c, pq); Flow.Accumulate(pr, pd, c, ps); }
+        }
+
         // The finished ground with every hollow filled: lakes are where it lies above the ground
         public static void Fill(World w)
         {
-            int n = w.size.N; var up = new float[n]; var o = new byte[n]; for (int i = 0; i < n; i++) { up[i] = Math.Max(w.height[i], 0f); o[i] = (byte)(w.height[i] <= 0f ? 1 : 0); }
+            int n = w.size.N; var up = new float[n]; var o = new byte[n]; for (int i = 0; i < n; i++) { bool sea = w.channel[i] || (w.outlet[i] && w.height[i] <= 0f); up[i] = sea ? 0f : w.height[i]; o[i] = (byte)(sea ? 1 : 0); }
             var r = new int[n]; var order = new int[n]; var work = new int[4 * n]; fixed (float* pz = up, pf = w.filled) fixed (byte* po = o) fixed (int* pr = r, pd = order, pw = work) Flow.Flood(pz, po, w.size.W, w.size.H, 0, pf, pr, pd, pw);
         }
     }

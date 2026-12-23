@@ -84,6 +84,18 @@ public sealed class ShrubData
     // Empty without a shell (the hazel / bramble with key 7 off).
     public ShrubLeaf[] Cores = System.Array.Empty<ShrubLeaf>();
     public uint[] CoreBind = System.Array.Empty<uint>();
+    // Clump cards (GPU trees plan Task 7b; ShrubBuildSettings.clumpCards, else empty): square leaf-cluster cards on the
+    // volumes' ellipsoids, one ShrubLeaf record each (its own list, drawn as _ShrubTreeLeaf.x = 2):
+    //   volumeRank  volume | rank (golden ratio per volume: thinned only far out, by the card curve)
+    //   segmentT    the nearest twig point (segment | unorm12 t): the card rides it in the wind
+    //   localPos    the card's rest centre - the volume's attach point (the shader: off = attach + localPos - the twig's
+    //               rest point at t; the moved centre = the moved twig point + off turned by the segment's frame at t)
+    //   sizePetiole f16 reach (|off| + half-size x sqrt 2, rounded up) | f16 bend (the corner's sag, rounded up) << 16
+    //   tipOct      the card's up, in the pad's tangent plane; rollHash: the roll gives the pad normal (EncodeRoll) | hash
+    //               (atlas cell = hash bits 16-18, mirror bit 19)
+    public ShrubLeaf[] Cards = System.Array.Empty<ShrubLeaf>();
+    // The crown box (the volumes' rest AABB, object space): the clump cards' crown normal. Zero without cards.
+    public Bounds Crown;
 }
 
 // The volume core (shrub shell-core plan 2026-12-22; Shrub.shader _SHRUB_CORE is the GPU side, keep them in step).
@@ -625,6 +637,14 @@ public static class ShrubPack
         uint h = sign | ((uint)exp << 10) | (mant >> 13);
         if ((mant & 0x1000u) != 0u) h++;
         return (ushort)h;
+    }
+
+    // A positive size as the nearest binary16 at or above it (a cull reach must never shrink in the packing).
+    public static ushort FloatToHalfUp(float f)
+    {
+        ushort h = FloatToHalf(Math.Max(0f, f));
+        if (HalfToFloat(h) < f && h < 0x7BFF) h++;
+        return h;
     }
 
     public static float HalfToFloat(ushort h)

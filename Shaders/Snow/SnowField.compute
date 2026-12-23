@@ -113,35 +113,44 @@ Texture2D<float> _GroundRound;      // the same, see CSRound
 float SnGroundOr(int2 t, float g) { float h = _GroundRound.Load(int3(clamp(t - _GroundAt, 0, (int)_SnowField.y + 2 * SN_ROUND - 1), 0)); return h < -1e5 ? g : h; }
 
 // The ground is made of flat triangles half a metre wide, and snow laid evenly on them shows every one. It lies over them as the terrain's own light has it, round:
-// the ground, blurred over the width of a cell, first a value for every 4 x 4 texels. Done when the ground is drawn.
-RWTexture2D<float> _SmoothOut, _RoundOut; Texture2D<float> _GroundSmooth;
+// the ground, blurred over the width of a cell, first a value for every 4 x 4 texels. Done when the ground is drawn. y: 1 at a step no slope explains, 0 half a metre from it, as beside a
+// stone: from above one does not see what lies under its side, and the blur mixes two things there. It must not fill or level anything then.
+RWTexture2D<float2> _SmoothOut; RWTexture2D<float> _RoundOut; Texture2D<float2> _GroundSmooth;
+// Is there a step between b and c, four heights 2 texels apart: it rises much more there than on both sides of it. On a slope, however steep, one side rises as much.
+float SnJump(float a, float b, float c, float d) { return min(min(a, b), min(c, d)) < -1e5 ? 0.0 : smoothstep(0.6, 1.8, (abs(c - b) - max(abs(b - a), abs(d - c))) / (2.0 * _SnowField.x)); }
 [numthreads(8, 8, 1)]
 void CSSmooth(uint3 id : SV_DispatchThreadID)
 {
-    int2 m = 4 * (int2)id.xy + 2, last = (int)_SnowField.y + 2 * SN_ROUND - 1; float3 sum = 0.0;      // the texel's middle lies between texels m - 1 and m
-    [loop] for (int j = -11; j <= 10; j += 2) [loop] for (int i = -11; i <= 10; i += 2)
+    int2 m = 4 * (int2)id.xy + 2, last = (int)_SnowField.y + 2 * SN_ROUND - 1; int i, j; float3 sum = 0.0; float h[169];      // the texel's middle lies between texels m - 1 and m
+    [loop] for (i = 0; i < 169; i++) h[i] = _Ground.Load(int3(clamp(m + 2 * int2(i % 13, i / 13) - 13, 0, last), 0));
+    [loop] for (j = 1; j < 12; j++) [loop] for (i = 1; i < 12; i++)
     {
-        float h = _Ground.Load(int3(clamp(m + int2(i, j), 0, last), 0)); float2 w = 1.0 - abs(int2(i, j) + 0.5) / 11.0;      // a tent over 0.52 m to each side
-        [branch] if (h > -1e5) sum += float3(h, 1.0, 0.0) * (w.x * w.y);
+        int at = 13 * j + i; float2 w = 1.0 - abs(2.0 * float2(i, j) - 12.5) / 11.0;      // a tent over 0.52 m to each side
+        [branch] if (h[at] > -1e5) sum += float3(h[at], 1.0, max(SnJump(h[at - 1], h[at], h[at + 1], h[at + (i < 11 ? 2 : 1)]), SnJump(h[at - 13], h[at], h[at + 13], h[at + (j < 11 ? 26 : 13)]))) * (w.x * w.y);
     }
-    _SmoothOut[id.xy] = sum.y > 0.0 ? sum.x / sum.y : -1e6;
+    _SmoothOut[id.xy] = sum.y > 0.0 ? float2(sum.x / sum.y, 9.0 * sum.z / sum.y) : float2(-1e6, 0.0);
 }
-float SnSmooth(int2 t, float g)      // over g
+// t: texel of _Ground. x how much higher than g, yz its slope, w how near a step is
+float4 SnSmooth(int2 t, float g)
 {
-    float2 q = (t + 0.5) * 0.25 - 0.5, c = floor(q + 0.5), f = q - c; float s = 0.0;
-    float2 w[3] = { 0.5 * (0.5 - f) * (0.5 - f), 0.75 - f * f, 0.5 * (0.5 + f) * (0.5 + f) }; int last = ((int)_SnowField.y + 2 * SN_ROUND) / 4 - 1;
+    float2 q = (t + 0.5) * 0.25 - 0.5, c = floor(q + 0.5), f = q - c; float4 s = 0.0;
+    float2 w[3] = { 0.5 * (0.5 - f) * (0.5 - f), 0.75 - f * f, 0.5 * (0.5 + f) * (0.5 + f) }, k[3] = { f - 0.5, -2.0 * f, f + 0.5 }; int last = ((int)_SnowField.y + 2 * SN_ROUND) / 4 - 1;
     [unroll] for (int j = 0; j < 3; j++) [unroll] for (int i = 0; i < 3; i++)
     {
-        float h = _GroundSmooth.Load(int3(clamp((int2)c + int2(i - 1, j - 1), 0, last), 0)); s += w[i].x * w[j].y * (h < -1e5 ? 0.0 : h - g);
+        float2 h = _GroundSmooth.Load(int3(clamp((int2)c + int2(i - 1, j - 1), 0, last), 0));
+        s += float4(float3(w[i].x * w[j].y, k[i].x * w[j].y, w[i].x * k[j].y) * (h.x < -1e5 ? 0.0 : h.x - g), w[i].x * w[j].y * h.y);
     }
-    return s;
+    return float4(s.x, s.yz / (4.0 * _SnowField.x), s.w);
 }
 // No more than half of most, and nothing far from it: a stone or an edge is not to be smoothed away.
 float SnBridge(float over, float most) { float x = over / max(most, 1e-4); return over / (1.0 + x * x * x * x); }
+// Upwards, and away from steps, it goes on up to so much: snow fills the corner at the foot of a bank, and by the triangles it would be a heap in every cell
+float SnFill(float over) { float x = over / 0.22; x *= x; return over / sqrt(sqrt(1.0 + x * x)); }
 [numthreads(8, 8, 1)]
 void CSRound(uint3 id : SV_DispatchThreadID)
 {
-    float g = _Ground.Load(int3(id.xy, 0)); _RoundOut[id.xy] = g < -1e5 ? g : g + SnBridge(SnSmooth((int2)id.xy, g), 0.06);
+    float g = _Ground.Load(int3(id.xy, 0)); _RoundOut[id.xy] = g;
+    [branch] if (g >= -1e5) { float4 s = SnSmooth((int2)id.xy, g); float flat = SnBridge(s.x, 0.06); _RoundOut[id.xy] = g + (s.x > 0.0 ? lerp(SnFill(s.x), flat, saturate(1.5 * s.w)) : flat); }
 }
 
 // 1 in water and on its wet shore (WaterWetness of WaterCaustics.hlsl, for water that lies level)
@@ -168,6 +177,11 @@ float SnWater(float3 p)
     return saturate(wet);
 }
 
+// The blurred ground at a place near a step, over g: across a stone's outline the ground itself jumps from texel to texel, and the snow round it would have teeth
+SamplerState sampler_LinearClamp;
+float2 SnBlur(int2 t) { return _GroundSmooth.SampleLevel(sampler_LinearClamp, (t - _GroundAt + 0.5) / (_SnowField.y + 2.0 * SN_ROUND), 0); }
+float SnBlurred(int2 t, float g) { float h = SnBlur(t).x - g; return h < -50.0 ? 0.0 : h; }
+float SnStep(int2 t) { return saturate(1.5 * SnBlur(t).y); }
 // x, that never gets below -a or above b, without a kink: a kink shows as a line on snow.
 float SnSoft(float x, float a, float b) { float m = max(x < 0.0 ? a : b, 1e-5); return x / (1.0 + abs(x) / m); }
 
@@ -177,17 +191,19 @@ float SnFresh(int2 t, float2 p, float g, float depth)
     static const int2 ring[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
     float cell = _SnowField.x, near = 0.0, wide = 0.0;
     int r = (int)round(0.30 / cell), s = (int)round(0.95 / cell), r7 = (int)((uint)r * 7u / 10u), s7 = (int)((uint)s * 7u / 10u);
-    float4 e;      // the slope over 0.6 m: stones are no slope
+    float4 e, clear = 1.0, round0 = SnSmooth(t - _GroundAt, g); float step0 = saturate(1.5 * round0.w);
     [unroll] for (int i = 0; i < 8; i++)
     {
-        float a = SnGroundOr(t + (i < 4 ? ring[i] * r : ring[i] * r7), g) - g, b = SnGroundOr(t + (i < 4 ? ring[i] * s : ring[i] * s7), g) - g;
+        int2 u = t + (i < 4 ? ring[i] * r : ring[i] * r7), v = t + (i < 4 ? ring[i] * s : ring[i] * s7); float a = SnGroundOr(u, g) - g, b = SnGroundOr(v, g) - g;
         if (i < 4) e[i] = a;
+        [branch] if (step0 > 0.0) { if (i < 4) clear[i] = 1.0 - saturate(3.0 * SnBlur(u).y); a = lerp(a, SnBlurred(u, g), step0); b = lerp(b, SnBlurred(v, g), step0); }
         near += SnSoft(a, 0.7, 0.7); wide += SnSoft(b, 0.9, 0.9);
     }
-    float up = 2.0 * r * cell; up /= sqrt(up * up + (e.x - e.y) * (e.x - e.y) + (e.z - e.w) * (e.z - e.w));
+    // how steep it is, by the blurred ground: by the triangles the foot of a bank is steep and level by turns. Beside a stone, on the side away from it
+    float2 side = (e.xz * clear.xz - e.yw * clear.yw) / ((clear.xz + clear.yw + 0.05) * r * cell), rise = lerp(round0.yz, side, step0); float up = 1.0 / sqrt(1.0 + dot(rise, rise));
     float edge = max(max(abs(e.x), abs(e.y)), max(abs(e.z), abs(e.w)));
     float n = SnNoise(p * 0.21, 0, 11) * 0.6 + SnNoise(p * 0.67, 0, 12) * 0.4;
-    float hold = smoothstep(0.60, 0.86, up + 0.10 * (n - 0.5)) * (1.0 - smoothstep(0.55, 0.9, edge));      // steep ground sheds it, and nothing hangs over an edge
+    float hold = smoothstep(0.60, 0.86, up + 0.10 * (n - 0.5)) * (1.0 - smoothstep(0.55, 0.9, edge) * (1.0 - step0)) * (1.0 - smoothstep(0.1, 0.8, round0.w));      // steep ground sheds it, and nothing hangs over an edge
     float d = depth * clamp(1.0 + (g - _Lies.y) * _Lies.z, 0.0, 2.5);
     [branch] if (_SnowLandAt.w > 0.0)
     {
@@ -199,12 +215,16 @@ float SnFresh(int2 t, float2 p, float g, float depth)
     float2 w = _Drift.xy; float lee = 0.0;
     [branch] if (dot(w, w) > 1e-4)
     {
-        float fall = dot(w, float2(e.x - e.y, e.z - e.w)) / (2.0 * r * cell);      // an even slope is no shelter
-        lee = SnSoft(SnGroundOr(t - (int2)round(w * 1.3 / cell), g) - g + 1.3 * fall, 0.5, 0.8) + 0.6 * SnSoft(SnGroundOr(t - (int2)round(w * 3.0 / cell), g) - g + 3.0 * fall, 0.5, 0.8);
+        float fall = dot(w, rise);      // an even slope is no shelter
+        int2 u = t - (int2)round(w * 1.3 / cell), v = t - (int2)round(w * 3.0 / cell);
+        float2 far = lerp(float2(SnGroundOr(u, g), SnGroundOr(v, g)) - g, float2(SnBlurred(u, g), SnBlurred(v, g)), float2(SnStep(u), SnStep(v)));
+        lee = SnSoft(far.x + 1.3 * fall, 0.5, 0.8) + 0.6 * SnSoft(far.y + 3.0 * fall, 0.5, 0.8);
         float2 a = float2(dot(p, w), dot(p, float2(-w.y, w.x))) / max(length(w), 0.1);
         n += 0.22 * length(w) * (SnNoise(a * float2(2.3, 0.8), 0, 13) - 0.5);       // low ripples across the wind
     }
-    float h = d * (1.0 + _Drift.z * 1.5 * (n - 0.5)) + SnSoft((0.35 * near / 8.0 + 0.65 * wide / 8.0) * _Drift.w + 0.30 * lee, 0.60 * d, 1.5 * d);
+    float more = SnSoft((0.35 * near / 8.0 + 0.65 * wide / 8.0) * _Drift.w + 0.30 * lee, 0.60 * d, 1.5 * d), filled = max(near / 8.0, 0.0) * (1.0 - step0); filled *= filled / (filled + 0.04);
+    if (more > 0.0) more *= more / (more + 3.0 * filled + 1e-4);      // in the corner at a foot the round ground has it already
+    float h = d * (1.0 + _Drift.z * 1.5 * (n - 0.5)) + more;
     h *= hold * (1.0 - SnWater(float3(p.x, g, p.y)));
     return max(0.0, h * smoothstep(0.3 * _Lies.w, _Lies.w, h));
 }
@@ -232,6 +252,13 @@ void CSCompose(uint3 id : SV_DispatchThreadID)
     float sand = SandUnderSnow(p, 0.0).x; [branch] if (sand != 0.0) { fresh = max(fresh - (1.0 - SandThrough(fresh)) * sand, 0.0) * smoothstep(0.0, 0.004, fresh); g += sand; }
     // a share of itself, and nothing from its neighbours: so a print pressed again from memory (SnowPrints.cs) is the same as one that has lain here all the time
     if (_Fill.z < 0.5) press = max(_PressOut[c] * _Fill.x * SnThinner(fresh, _ThickOut[c] - _PressOut[c]), -fresh);
+    // A wall or a stone without snow beside ground that has some: the sheet goes on under it, or it would be drawn up its side in spikes
+    [branch] if (fresh <= 0.0)
+    {
+        static const int2 round8[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) }; float low = g;
+        [unroll] for (int i = 0; i < 8; i++) low = min(low, min(SnGroundOr(t + round8[i] * 2, g), SnGroundOr(t + round8[i] * 4, g)));
+        g = lerp(g, low, smoothstep(0.3, 0.6, g - low));
+    }
     SnWrite(c, g, fresh, press);
 }
 

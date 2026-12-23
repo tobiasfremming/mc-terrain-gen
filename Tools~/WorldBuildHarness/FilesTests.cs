@@ -19,10 +19,20 @@ static class FilesTests
         float lo = BitConverter.ToSingle(b, 16), hi = BitConverter.ToSingle(b, 20); for (int i = 0; i < n; i++) if (m.kind[i] == 0 && w.height[i] > 0 && w.height[i] < hi) Check.True(Math.Abs(lo + BitConverter.ToUInt16(b, 28 + 2 * i) / 65535f * (hi - lo) - w.height[i]) <= (hi - lo) / 65535f, "height at " + i);
         Check.True(Enumerable.Range(0, n).Where(i => m.kind[i] == 5).All(i => b[28 + 6 * n + 4 * i] > 60), "channels are painted as water"); File.Delete(p);
     }
+    public static void PeaksAreNotCutOff()
+    {
+        var c = WorldTests.Chosen(); var w = Erosion.Run(ErosionTests.Crop(), ErosionTests.Coarse(), null, default); int top = Array.IndexOf(w.height, w.height.Max()), low = Array.IndexOf(w.height, w.height.Min()); w.height[top] = 5216f; w.height[low] = -1830f; var m = Water.Make(w, new WorldSettings()); string p = Path.GetTempFileName(), q = Path.GetTempFileName();
+        try
+        {
+            WorldFiles.WriteWorld(p, w, m, ErosionTests.Crop()); WorldFiles.WriteWater(q, w, m); var b = File.ReadAllBytes(p); var d = File.ReadAllBytes(q); float a = BitConverter.ToSingle(b, 16), e = BitConverter.ToSingle(b, 20); float At(int i) => a + (e - a) * BitConverter.ToUInt16(b, 28 + 2 * i) / 65535f;
+            Check.True(Math.Abs(At(top) - 5216f) < 0.1f, "peak saved as " + At(top)); Check.True(Math.Abs(At(low) + 1830f) < 0.1f, "deep saved as " + At(low)); Check.True(BitConverter.ToSingle(d, 16) == a && BitConverter.ToSingle(d, 20) == e, "the two files differ in range");
+        }
+        finally { File.Delete(p); File.Delete(q); }
+    }
     public static void WaterFileReadsBack()
     {
-        var w = ShapeTests.Shaped(); var m = Water.Make(w, ErosionTests.Coarse()); var p = Temp("Water.bytes"); WorldFiles.WriteWater(p, w, m); var b = File.ReadAllBytes(p); int n = w.size.N; Check.Equal(24 + 9 * n, b.Length, "length");
-        for (int i = 0; i < n; i++) { Check.Equal(m.kind[i], b[24 + i], "kind"); if (m.level[i] < 4199f) Check.True(Math.Abs(-1500f + BitConverter.ToUInt16(b, 24 + n + 2 * i) / 65535f * 5700f - m.level[i]) <= 5700f / 65535f, "level"); Check.True(Math.Abs((sbyte)b[24 + 5 * n + i] / 127f - m.flowX[i]) <= 0.005f, "flow"); } File.Delete(p);
+        var w = ShapeTests.Shaped(); var m = Water.Make(w, ErosionTests.Coarse()); var p = Temp("Water.bytes"); WorldFiles.WriteWater(p, w, m); var b = File.ReadAllBytes(p); int n = w.size.N; Check.Equal(24 + 9 * n, b.Length, "length"); float lo = BitConverter.ToSingle(b, 16), hi = BitConverter.ToSingle(b, 20);
+        for (int i = 0; i < n; i++) { Check.Equal(m.kind[i], b[24 + i], "kind"); Check.True(Math.Abs(lo + BitConverter.ToUInt16(b, 24 + n + 2 * i) / 65535f * (hi - lo) - m.level[i]) <= (hi - lo) / 65535f, "level"); Check.True(Math.Abs((sbyte)b[24 + 5 * n + i] / 127f - m.flowX[i]) <= 0.005f, "flow"); } File.Delete(p);
     }
     public static void WeatherFileHasTheRightShape()
     {

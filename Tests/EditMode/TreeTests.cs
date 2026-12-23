@@ -749,7 +749,7 @@ namespace TerrainGen.Tests
         public void TreeScale_ListsHoldTheGrove()
         {
             ShrubSystemSettings s = ShrubSystemSettings.TreeScale();
-            int worst = 0; string at = "";
+            int worst = 0, worstCards = 0; string at = "", atCards = "";
             for (int i = 0; i < GpuFloraLayout.TreeSpeciesCount; i++)
             {
                 ShrubSpecies sp = Species(i);
@@ -758,23 +758,38 @@ namespace TerrainGen.Tests
                 {
                     int need = d.Leaves.Length * GpuFloraLayout.TreeCounts[i];
                     if (need > worst) { worst = need; at = $"{GpuFloraLayout.TreeNames[i]}: {d.Leaves.Length} x {GpuFloraLayout.TreeCounts[i]}"; }
+                    // clump cards (Task 7b): their own lists, sized from the BUDGET (every tree of the species at
+                    // maxClumpCards x the build's overshoot), not from one seed's count; a seed's count must stay inside it
+                    if (sp.build.clumpCards)
+                    {
+                        Assert.That(sp.build.maxClumpCards, Is.GreaterThan(0), GrovePaths[i] + " maxClumpCards (a card budget)");
+                        Assert.That(d.Cards.Length, Is.LessThanOrEqualTo(Mathf.CeilToInt(sp.build.maxClumpCards * ShrubTreeScale.CardBudgetOvershoot)), GrovePaths[i] + " cards within the budget");
+                        int needCards = Mathf.CeilToInt(sp.build.maxClumpCards * ShrubTreeScale.CardBudgetOvershoot) * GpuFloraLayout.TreeCounts[i];
+                        if (needCards > worstCards) { worstCards = needCards; atCards = $"{GpuFloraLayout.TreeNames[i]}: budget {sp.build.maxClumpCards} x {ShrubTreeScale.CardBudgetOvershoot} x {GpuFloraLayout.TreeCounts[i]} trees"; }
+                    }
                 }
                 finally { ReleaseMeshes(d); }
             }
             Assert.That(s.leafListCapacity, Is.GreaterThanOrEqualTo(worst), at);
+            Assert.That(s.cardListCapacity, Is.GreaterThanOrEqualTo(worstCards), atCards);
             int maxTrees = 0;
             foreach (int n in GpuFloraLayout.TreeCounts) maxTrees = Mathf.Max(maxTrees, n);
             Assert.That(s.barkListCapacity, Is.GreaterThanOrEqualTo(maxTrees), "bark list holds a species' grove trees");
         }
 
         // kept leaves grow by min(rsqrt(keep), GrowCap) (CSLeafCull), so the far crown's cover keep x grow^2 stays whole
-        // only while keepFar >= 1 / GrowCap^2 (~0.346)
+        // only while keepFar >= 1 / GrowCap^2 (~0.346). With clump cards (Task 7b) the far cover is the CARDS': the loose
+        // leaves thin to nothing (looseLeafThin.z 0), so the rule moves to the card list's cardThin.z.
         [Test]
         public void TreeScale_KeepFarHoldsCover()
         {
             ShrubSystemSettings s = ShrubSystemSettings.TreeScale();
-            float grow = Mathf.Min(1f / Mathf.Sqrt(Mathf.Max(s.keepFar, 0.05f)), ShrubTreeScale.GrowCap);
-            Assert.That(s.keepFar, Is.GreaterThanOrEqualTo(ShrubTreeScale.MinCoverKeep - 1e-4f), $"cover {s.keepFar * grow * grow:F3}");
+            float keep = s.cardThin.z;
+            float grow = Mathf.Min(1f / Mathf.Sqrt(Mathf.Max(keep, 0.05f)), ShrubTreeScale.GrowCap);
+            Assert.That(keep, Is.GreaterThanOrEqualTo(ShrubTreeScale.MinCoverKeep - 1e-4f), $"card cover {keep * grow * grow:F3}");
+            Assert.That(s.cardThin.x, Is.LessThan(s.cardThin.y), "card thinning ordered");
+            Assert.That(s.looseLeafThin.x, Is.LessThan(s.looseLeafThin.y), "loose-leaf thinning ordered");
+            Assert.That(s.looseLeafThin.y, Is.LessThanOrEqualTo(s.cardThin.x), "loose leaves gone before the cards thin");
         }
 
         [Test]
@@ -810,8 +825,60 @@ namespace TerrainGen.Tests
                 Assert.That(r.barkLodDistances, Is.EqualTo(s.barkLodDistances), "barkLodDistances");
                 Assert.That(r.barkLodFade, Is.EqualTo(s.barkLodFade), "barkLodFade");
                 Assert.That(r.occlusionDepthMargin, Is.EqualTo(s.occlusionDepthMargin), "occlusionDepthMargin");
+                Assert.That(r.cardThin, Is.EqualTo(s.cardThin), "cardThin");
+                Assert.That(r.looseLeafThin, Is.EqualTo(s.looseLeafThin), "looseLeafThin");
+                Assert.That(r.looseLeafShadowDistance, Is.EqualTo(s.looseLeafShadowDistance), "looseLeafShadowDistance");
             }
             finally { Object.DestroyImmediate(go); }
+        }
+
+        // ---- Task 7b: clump cards (research 2026-12-23-foliage-clumps §4). One seed each (the species' first variant
+        // seed). Bodies in ShrubClumps.Check (plain C#, run offline by the PlantGates harness's CLUMPS row): every pad's
+        // opaque card + leaf area >= 1.5 x its card shell, every card inside its cull sphere at rest and in a 30 m/s gust
+        // (near and far grow), every card on its own volume's twigs (it rides the pad in wind), far cover kept.
+        static string OnClumps(int i, out ShrubClumps.Stats st)
+        {
+            ShrubSpecies sp = Species(i);
+            Assert.That(sp.build.clumpCards, Is.True, GrovePaths[i] + " clumpCards");
+            Assert.That(sp.clusterCard, Is.Not.Null, GrovePaths[i] + " clusterCard");
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+            try
+            {
+                Assert.That(d.Cards.Length, Is.GreaterThan(0), "cards built");
+                Assert.That(d.Leaves.Length, Is.LessThanOrEqualTo(sp.build.leavesOverClumps), "loose leaves capped by leavesOverClumps");
+                return ShrubClumps.Check(d, sp.build, out st);
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
+        [Test]
+        public void Clump_OakPadsCovered() => Assert.That(OnClumps(0, out var st), Is.Null, st.ToString());
+
+        [Test]
+        public void Clump_PineCards()
+        {
+            Assert.That(OnClumps(Formal, out var st), Is.Null, st.ToString());
+            Assert.That(st.cards, Is.InRange(300, 2500), "a pine's tuft-cluster cards (research: ~600-900)");
+        }
+
+        // off (the A/B switch) = no cards, the full loose-leaf budget, the same pads (the twigs differ: clump pads push
+        // theirs out to the card shell)
+        [Test]
+        public void Clump_OffBuildsNoCards()
+        {
+            ShrubSpecies sp = Species(0);
+            bool was = ShrubBuild.ClumpCardsEnabled;
+            ShrubData on = null, off = null;
+            try
+            {
+                on = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                ShrubBuild.ClumpCardsEnabled = false;
+                off = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                Assert.That(off.Cards.Length, Is.EqualTo(0), "no cards when off");
+                Assert.That(off.Leaves.Length, Is.GreaterThan(on.Leaves.Length), "the full leaf budget when off");
+                Assert.That(off.Volumes.Length, Is.EqualTo(on.Volumes.Length), "same pads");
+            }
+            finally { ShrubBuild.ClumpCardsEnabled = was; ReleaseMeshes(on); ReleaseMeshes(off); }
         }
 
         static ShrubData BuildGnarlOff(ShrubBuildSettings s)

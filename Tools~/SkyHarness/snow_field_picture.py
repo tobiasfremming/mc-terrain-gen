@@ -8,20 +8,20 @@ from snow_picture import LIGHT, EXPOSURE, light, snow, grain
 
 TEXEL, N, ROUND = 3 / 64, 1024, 80
 HERE = os.path.dirname(os.path.abspath(__file__)); FIELD = 'Shaders/Snow/SnowField.compute:'; PICTURE = os.path.join(HERE, 'snow_field_picture.compute') + ':'
-VIEWS = {'boot': ((-.36, 1.6, -2.05), (.10, -.92, .30)), 'paws': ((1.75, 1.35, -1.9), (-.05, -.80, .34)), 'eye': ((-.4, 2.5, -4.6), (.05, -.42, .52)), 'close': ((-.55, 1.45, -1.6), (.0, -.75, .40)), 'low': ((-1.6, 1.25, -3.2), (.35, -.20, .42)), 'dunes': ((0, 5.5, -13), (.15, -.30, .55)), 'wide': ((-5, 4.2, -8.5), (.45, -.33, .55))}
+VIEWS = {'boot': ((-.36, 1.6, -2.05), (.10, -.92, .30)), 'paws': ((1.75, 1.35, -1.9), (-.05, -.80, .34)), 'eye': ((-.4, 2.5, -4.6), (.05, -.42, .52)), 'close': ((-.55, 1.45, -1.6), (.0, -.75, .40)), 'low': ((-1.6, 1.25, -3.2), (.35, -.20, .42)), 'bank': ((-.5, 3.6, -4.2), (.0, -.35, .55)), 'stones': ((1.3, 2.9, -1.9), (.0, -.50, .5)), 'under': ((.9, 2.3, -.6), (-.9, -.42, .42)), 'foot': ((-.5, 2.2, -2.2), (.0, -.50, .45)), 'dunes': ((0, 5.5, -13), (.15, -.30, .55)), 'wide': ((-5, 4.2, -8.5), (.45, -.33, .55))}
 
-FADE = .04; FINE, NF = 3 / 256, 1536; KINDS = {'round': 0, 'boot': 1, 'drag': 2, 'paw': 3}
+SMOOTH = 'rg32f'; FADE = .04; FINE, NF = 3 / 256, 1536; KINDS = {'round': 0, 'boot': 1, 'drag': 2, 'paw': 3}
 class Snow:
-    def __init__(self, depth_cm, wind=(.45, .2), uneven=.5, hollows=.7, sand=None, cells=0):
-        d = device(); self.c = {'_SnowField': (TEXEL, N, 1 / (TEXEL * N), 1), '_SnowFine': (FINE, NF, 1 / (FINE * NF), 7), '_GroundAt': (-N // 2 - ROUND, -N // 2 - ROUND), '_LandCell': cells, '_Lies': (depth_cm / 100, 0, 0, .035), '_Drift': (*wind, uneven, hollows), '_Fill': (1, 0, 1, 0), '_WaterCount': 0}
-        self.t = [Resource(d, (N, N), 'r32f') for _ in range(3)]; self.f = [Resource(d, (NF, NF), 'r32f') for _ in range(2)]; self.g, self.r, smooth = [Resource(d, (n, n), 'r32f') for n in (N + 2 * ROUND, N + 2 * ROUND, (N + 2 * ROUND) // 4)]; self.ms = {}; self.feet = []; self.left = 1.
-        run(PICTURE + 'Land', self.c, {}, {'_LandOut': self.g}, read=False); run(FIELD + 'CSSmooth', self.c, {'_Ground': self.g}, {'_SmoothOut': smooth}, read=False); run(FIELD + 'CSRound', self.c, {'_Ground': self.g, '_GroundSmooth': smooth}, {'_RoundOut': self.r}, read=False); self.sand = {'_SandWide': np.zeros((4, 4, 1), 'f4'), '_SandWears': np.zeros((32, 32, 1), 'f4')}
+    def __init__(self, depth_cm, wind=(.45, .2), uneven=.5, hollows=.7, sand=None, cells=0, bank=0):
+        d = device(); self.c = {'_SnowField': (TEXEL, N, 1 / (TEXEL * N), 1), '_SnowFine': (FINE, NF, 1 / (FINE * NF), 7), '_GroundAt': (-N // 2 - ROUND, -N // 2 - ROUND), '_LandCell': cells, '_LandBank': bank, '_Rings': 0, '_Lies': (depth_cm / 100, 0, 0, .035), '_Drift': (*wind, uneven, hollows), '_Fill': (1, 0, 1, 0), '_WaterCount': 0}
+        self.t = [Resource(d, (N, N), 'r32f') for _ in range(3)]; self.f = [Resource(d, (NF, NF), 'r32f') for _ in range(2)]; self.g, self.r, self.smooth = [Resource(d, (n, n), f) for n, f in ((N + 2 * ROUND, 'r32f'), (N + 2 * ROUND, 'r32f'), ((N + 2 * ROUND) // 4, SMOOTH))]; self.ms = {}; self.feet = []; self.left = 1.
+        run(PICTURE + 'Land', self.c, {}, {'_LandOut': self.g}, read=False); run(FIELD + 'CSSmooth', self.c, {'_Ground': self.g}, {'_SmoothOut': self.smooth}, read=False); run(FIELD + 'CSRound', self.c, {'_Ground': self.g, '_GroundSmooth': self.smooth}, {'_RoundOut': self.r}, read=False); self.sand = {'_SandWide': np.zeros((4, 4, 1), 'f4'), '_SandWears': np.zeros((32, 32, 1), 'f4')}
         if sand:
             import sand_pass_picture as SP
             m = SP.maps(sand)[0]; self.sand = {k: m[k] for k in self.sand}; self.c.update({'_SandWideAt': (1 / 32, SP.N, 30, 8), '_SandOrigin': (0, 0, 0, 0), '_SandViewer': (0, 0, 0, 0)})
         self.compose()
         self.ground = self.g.read()[ROUND:-ROUND, ROUND:-ROUND, 0]
-    def under(self): return {'_Ground': self.g, '_GroundRound': self.r, **self.sand, '_WaterFieldWet': np.zeros((4, 4, 4), 'f4'), '_WaterFieldFloor': np.zeros((4, 4, 4), 'f4')}
+    def under(self): return {'_Ground': self.g, '_GroundRound': self.r, '_GroundSmooth': self.smooth, **self.sand, '_WaterFieldWet': np.zeros((4, 4, 4), 'f4'), '_WaterFieldFloor': np.zeros((4, 4, 4), 'f4')}
     def out(self): return dict(zip(('_TopOut', '_ThickOut', '_PressOut'), self.t))
     def shown(self): return dict(zip(('_SnowTop', '_SnowThick', '_SnowPress', '_SnowFineTop', '_SnowFinePress'), self.t + self.f))
     def fine(self, kernel, c, groups, repeat=1, feet=None):
@@ -112,7 +112,14 @@ class Snow:
 
 def scene(depth, **more):
     s = Snow(depth, **more)
-    if more.get('cells'): s.walk([(-.35, -4.5), (-.25, -1.2), (.15, 1.2), (-.6, 5)]); return s
+    if more.get('cells'):
+        s.walk([(-.35, -4.5), (-.25, -1.2), (.15, 1.2), (-.6, 5)])
+        if more.get('bank') != 2:      # and three right at the foot, pressed as far down as the ground lets them
+            for x in (.45, 1.0, 1.55):
+                z = -2.5
+                while z < 2 and s.at(x, z + .1) - s.at(x, z) < .07: z += .02
+                s.press(x, z - .12 * (x - .45), .058, (.0, .098), y=s.at(x, z) - .04, kind='boot')
+        return s
     s.walk([(-2.3, -4.5), (-1.6, -1), (-.9, 4.5)], stride=.76); s.age(.4)      # yesterday's, more than half filled
     s.walk([(-.35, -4.5), (-.25, -1.2), (.15, 1.2), (-.6, 5)])
     s.beast([(2.6, -2.5), (1.2, .2), (-2.4, 2.1)])
@@ -156,10 +163,10 @@ def picture(s, view, kind, depth, size=(960, 540), at=None):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(); p.add_argument('--out', required=True); p.add_argument('--view', default='eye,close'); p.add_argument('--light', default='noon,dusk'); p.add_argument('--depth', type=float, default=14); p.add_argument('--name', default='')
-    p.add_argument('--test', action='store_true'); p.add_argument('--filling', action='store_true'); p.add_argument('--size', default='960x540'); p.add_argument('--time', action='store_true'); p.add_argument('--sand', help='prints in the sand under it: a file for sand_pass_picture.py'); p.add_argument('--cells', type=float, default=0, help='dunes made of flat triangles so wide (m), as the chunks are: 0.5'); a = p.parse_args()
+    p.add_argument('--test', action='store_true'); p.add_argument('--filling', action='store_true'); p.add_argument('--size', default='960x540'); p.add_argument('--time', action='store_true'); p.add_argument('--sand', help='prints in the sand under it: a file for sand_pass_picture.py'); p.add_argument('--bank', type=float, default=0, help='with --cells, instead of the dunes: 1 a steep bank, 2 stones on a slope, over 2 as 1 with so steep a wall (m a m)'); p.add_argument('--rings', action='store_true', help='through the triangles of the mesh it is drawn with'); p.add_argument('--cells', type=float, default=0, help='dunes made of flat triangles so wide (m), as the chunks are: 0.5'); a = p.parse_args()
     if a.test: remembered(); raise SystemExit
     if a.filling: filling(tuple(map(int, a.size.split('x'))), a.out); raise SystemExit
-    s = scene(a.depth, sand=a.sand, cells=a.cells)
+    s = scene(a.depth, sand=a.sand, cells=a.cells, bank=a.bank); s.c['_Rings'] = float(a.rings)
     if a.time:
         # short pieces, each done before the Editor takes the GPU back; what counts is how the time grows from one to the next
         s.compose(repeat=9, rows=16); s.stamp(s.feet[20][0], 1., repeat=25)

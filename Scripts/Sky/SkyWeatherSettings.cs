@@ -50,6 +50,10 @@ public class SkyWeatherSettings
     [Range(0f, 2f)] public float dropOpacity = 1f;
     [Tooltip("Half the width of the box they fill, m.")]
     [Range(6f, 30f)] public float reach = 15f;
+    [Tooltip("In a dust storm the same box holds sand: grains that fly past in gusts and hop over the ground (a fifth of the particles are sheets of some twenty fine ones; this many in the worst storm, fewer in a weaker one), and puffs torn off crests and stones.")]
+    [Range(0, 100000)] public int sandGrains = 60000;
+    [Range(0, 600)] public int sandPuffs = 200;
+    [Range(0.5f, 3f)] public float sandSize = 1f;
     [Tooltip("What keeps the rain off: roofs, rock over a cave.")]
     public LayerMask shelter = ~0;
 
@@ -69,6 +73,10 @@ public class SkyWeatherSettings
     [Tooltip("Seconds on the world's clock between strikes when a storm is at its strongest.")]
     [Min(1f)] public float lightningInterval = 9f;
     [Range(0.018f, 0.1f)] public float flashDuration = 0.045f;
+    [Tooltip("Seconds the channel can be seen: it strikes once or twice more, weaker, and glows out. The land and the clouds are lit by the short flashes only.")]
+    [Range(0.2f, 1f)] public float boltSeconds = 0.55f;
+    [Tooltip("Share of the strikes to the ground that come down 15 to 150 m from the camera while the storm is over it. 0 none.")]
+    [Range(0f, 1f)] public float nearStrikes = 0.125f;
     public float cloudGlow = 1.1f, airGlow = 1f, boltBrightness = 1f, wideFlash = 1.25f;
     [Tooltip("For people whom flashes harm: a slow, weak swell of light in the cloud instead of a flash, no light on the scene, no flicker.")]
     public bool reducedFlashes;
@@ -82,9 +90,9 @@ public class SkyWeatherSettings
     [Tooltip("m/s, east and north.")]
     public Vector2 wind = new Vector2(8f, 3f);
 
-    public enum Choice { World, Clear, Cloudy, Rain, Storm, Snow, Fog }
+    public enum Choice { World, Clear, Cloudy, Rain, Storm, Snow, Fog, Dust }
     [Header("By hand (labs)")]
-    [Tooltip("World: the world's own weather. Anything else sets cover, thunder, rain, snow and fog together; the values below only adjust it.")]
+    [Tooltip("World: the world's own weather. Anything else sets cover, thunder, rain, snow, fog and dust together; the values below only adjust it.")]
     public Choice choice = Choice.World;
     [Tooltip("-1: as chosen. 0 clear .. 1 overcast. Rain, snow and storms keep the cloud they need.")]
     [Range(-1f, 1f)] public float overrideCoverage = -1f;
@@ -93,4 +101,6 @@ public class SkyWeatherSettings
     [Range(-1f, 1f)] public float overrideRain = -1f;
     [Range(-1f, 1f)] public float overrideSnow = -1f;
     [Range(-1f, 1f)] public float overrideFog = -1f;
+    [Tooltip("-1: as chosen. A storm of dust or sand; its wall comes from 2.5 km away.")]
+    [Range(-1f, 1f)] public float overrideDust = -1f;
 }

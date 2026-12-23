@@ -43,6 +43,12 @@ public static class ShrubSystemCpu
         public ShrubVariant[] coreVariants;
         public uint[] coreBind;
         public int maxCores;
+        // Clump cards (GPU trees plan Task 7b): the card records concatenated per variant and a variant table whose
+        // firstLeaf / leafCount are the cards' and whose rest box is the variant's crown (ShrubData.Crown: the card
+        // shader's crown normal; the card cull's shadow sweep reads its top, the crown's). Empty when no variant has cards.
+        public ShrubLeaf[] cards;
+        public ShrubVariant[] cardVariants;
+        public int maxCards;
         // per wind slot: segment / volume state entries (>= every variant's count, multiples of 64)
         public int segStride, volStride;
         public int maxLeaves, maxTubes, maxParts;
@@ -55,7 +61,7 @@ public static class ShrubSystemCpu
     {
         if (variants == null) throw new ArgumentNullException(nameof(variants));
         int ns = 0, nd = 0, nv = 0, nl = 0, nt = 0, np = 0, maxSeg = 0, maxVol = 0, maxLeaf = 0, maxTube = 0, maxPart = 0;
-        int nc = 0, maxCore = 0;
+        int nc = 0, maxCore = 0, nk = 0, maxCard = 0;
         for (int k = 0; k < variants.Count; k++)
         {
             var d = variants[k] ?? throw new ArgumentException("variant " + k + " is null");
@@ -67,6 +73,7 @@ public static class ShrubSystemCpu
             maxTube = Math.Max(maxTube, Len(d.Tubes));
             np += Len(d.Parts); maxPart = Math.Max(maxPart, Len(d.Parts));
             nc += Len(d.Cores); maxCore = Math.Max(maxCore, Len(d.Cores));
+            nk += Len(d.Cards); maxCard = Math.Max(maxCard, Len(d.Cards));
             if (Len(d.CoreBind) != Len(d.Cores) * ShrubCore.Vertices) throw new ArgumentException($"variant {k}: {Len(d.CoreBind)} core binding words for {Len(d.Cores)} cores");
         }
         var p = new Packed
@@ -88,8 +95,11 @@ public static class ShrubSystemCpu
             coreVariants = new ShrubVariant[variants.Count],
             coreBind = new uint[nc * ShrubCore.Vertices],
             maxCores = maxCore,
+            cards = new ShrubLeaf[nk],
+            cardVariants = new ShrubVariant[variants.Count],
+            maxCards = maxCard,
         };
-        int os = 0, od = 0, ov = 0, ol = 0, ot = 0, op = 0, oc = 0;
+        int os = 0, od = 0, ov = 0, ol = 0, ot = 0, op = 0, oc = 0, ok = 0;
         for (int k = 0; k < variants.Count; k++)
         {
             var d = variants[k];
@@ -124,7 +134,13 @@ public static class ShrubSystemCpu
             var cv = p.variants[k];
             cv.firstLeaf = oc; cv.leafCount = cc;
             p.coreVariants[k] = cv;
-            os += s; od += ds.Length; ov += v; ol += l; ot += t; op += pc; oc += cc;
+            int kc = Len(d.Cards);
+            if (kc > 0) Array.Copy(d.Cards, 0, p.cards, ok, kc);
+            var kv = p.variants[k];
+            kv.firstLeaf = ok; kv.leafCount = kc;
+            if (kc > 0) { kv.restCentre = d.Crown.center; kv.restExtents = d.Crown.extents; }
+            p.cardVariants[k] = kv;
+            os += s; od += ds.Length; ov += v; ol += l; ot += t; op += pc; oc += cc; ok += kc;
         }
         return p;
     }
@@ -175,6 +191,16 @@ public static class ShrubSystemCpu
                 int si = c.Segment;
                 if (si < 0 || si >= d.Segments.Length) continue;
                 Add(d.Segments[si].PointAt(c.T), (c.PetioleLength + c.BladeLength) * LeafGrowMax + LeafPad);
+            }
+        // clump cards (Task 7b): the card itself (half-diagonal + bend, x the grow about its centre) around its rest centre
+        if (d.Cards != null && d.Segments != null && d.Volumes != null)
+            foreach (var c in d.Cards)
+            {
+                int si = c.Segment, vi = c.Volume;
+                if (si < 0 || si >= d.Segments.Length || vi < 0 || vi >= d.Volumes.Length) continue;
+                Vector3 ctr = d.Volumes[vi].AttachPoint + c.localPos;
+                float half = Math.Max(0f, c.BladeLength - (ctr - d.Segments[si].PointAt(c.T)).magnitude);
+                Add(ctr, (half + c.PetioleLength) * LeafGrowMax + LeafPad);
             }
         centre = 0.5f * (mn + mx);
         extents = 0.5f * (mx - mn);

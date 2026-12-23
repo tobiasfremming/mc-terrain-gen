@@ -19,6 +19,8 @@ public sealed class WeatherSim
         kLow = 2.3f, kHigh = 1.7f, kFront = 1.0f, kLift = 0.8f,
         kRainDries = 1.6f, kWetGives = 0.10f,           // moisture a crossing of full rain takes, of wet warm ground gives
         kSpent = 2.4f, kSpentHours = 10f,               // unrest that hours of full rain use up, and for how long
+        kDustRises = 0.35f, kDustSettles = 1.6f, kDustWashed = 0.2f,    // hours of the day
+        kGustRuns = 1.5f, kGustHours = 1.6f,            // the cold air under a storm runs ahead of it, so much faster than the wind, so long
         kMean = -0.07f, kSpread = 1.22f;                 // of the sum: measured (Tools~/WindHarness climate), so the odds come out right
 
     readonly WindModel m; readonly WeatherClimate clim; readonly WindParams p;
@@ -27,6 +29,7 @@ public sealed class WeatherSim
     readonly float hours;                               // of the day in a step
     readonly WindWorldState air;
     float[] moist, warm, moist2, warm2;                 // wetter, warmer than usual
+    float[] dust, gust, dust2, gust2;
     readonly float[] shade, wet, snow, rainNow, shower, noise, bands, spent, tower;
     readonly float[] table = new float[512];            // Magnus, -80 .. 80 deg C
     long done; int phase; float dayShare, season;
@@ -41,6 +44,7 @@ public sealed class WeatherSim
         cellsPerMs = p.stormRadius * h / 10f / StepsPerCross;    // a 10 m/s wind crosses a storm's radius in stormCrossMinutes, as the storms do
         air = m.NewState();
         moist = new float[n]; warm = new float[n]; moist2 = new float[n]; warm2 = new float[n];
+        dust = new float[n]; gust = new float[n]; dust2 = new float[n]; gust2 = new float[n];
         shade = new float[n]; wet = new float[n]; snow = new float[n]; rainNow = new float[n]; shower = new float[n]; noise = new float[n]; bands = new float[n]; spent = new float[n]; tower = new float[n];
         for (int i = 0; i < table.Length; i++) table[i] = WeatherRules.Vapour(-80f + i * 160f / 511f);
     }
@@ -52,7 +56,7 @@ public sealed class WeatherSim
         done = o.done; phase = 0;
         int n = w * h;
         Array.Copy(o.moist, moist, n); Array.Copy(o.warm, warm, n); Array.Copy(o.shade, shade, n);
-        Array.Copy(o.wet, wet, n); Array.Copy(o.snow, snow, n); Array.Copy(o.rainNow, rainNow, n); Array.Copy(o.spent, spent, n); Array.Copy(o.tower, tower, n);
+        Array.Copy(o.wet, wet, n); Array.Copy(o.snow, snow, n); Array.Copy(o.rainNow, rainNow, n); Array.Copy(o.spent, spent, n); Array.Copy(o.tower, tower, n); Array.Copy(o.dust, dust, n); Array.Copy(o.gust, gust, n);
     }
 
     // The weather up to just before t, from nothing: drawn by chance from the odds, then blown about for one crossing.
@@ -64,7 +68,7 @@ public sealed class WeatherSim
         for (int c = 0; c < moist.Length; c++)
         {
             ref readonly WeatherClimate.Cell k = ref clim.cells[c];
-            moist[c] = noise[c] * kMoistNoise; warm[c] = 0f; shade[c] = 0.3f; rainNow[c] = spent[c] = tower[c] = 0f; wet[c] = 0.5f * k.rainfall;
+            moist[c] = noise[c] * kMoistNoise; warm[c] = 0f; shade[c] = 0.3f; rainNow[c] = spent[c] = tower[c] = dust[c] = gust[c] = 0f; wet[c] = 0.5f * k.rainfall;
             snow[c] = k.land < 0.5f ? 0f : 90f * WeatherRules.Smooth(1f, -14f, k.warm + k.season * late - WeatherRules.Lapse * 0.001f * k.height) * WeatherRules.Smooth(0.05f, 0.5f, k.rainfall);
         }
         for (int i = 0; i < kSpin; i++) while (!Work(into)) { }
@@ -83,7 +87,7 @@ public sealed class WeatherSim
             case 4: m.world.Blow(air, WindTerms.All, h / 2, h); Season(t); break;
             case 5: Noise(t); break;
             case 6: Carry(0, h / 2); break;
-            case 7: Carry(h / 2, h); (moist, moist2) = (moist2, moist); (warm, warm2) = (warm2, warm); break;
+            case 7: Carry(h / 2, h); (moist, moist2) = (moist2, moist); (warm, warm2) = (warm2, warm); (dust, dust2) = (dust2, dust); (gust, gust2) = (gust2, gust); break;
             case 8: Array.Clear(bands, 0, bands.Length); Bands(t, 0); break;
             case 9: case 10: case 11: Bands(t, phase - 8); break;
             case 12: Showers(t); break;
@@ -138,7 +142,7 @@ public sealed class WeatherSim
     {
         const float one = 1f / StepsPerCross;
         Vector2[] usualA = m.SeasonWind(seasonA), usualB = m.SeasonWind(seasonB), wind = air.wind;
-        float forget = 1f - Mathf.Exp(-one / kMoistTau), land = 1f - Mathf.Exp(-one / kWarmTauLand), sea = 1f - Mathf.Exp(-one / kWarmTauSea);
+        float forget = 1f - Mathf.Exp(-one / kMoistTau), land = 1f - Mathf.Exp(-one / kWarmTauLand), sea = 1f - Mathf.Exp(-one / kWarmTauSea), lasts = Mathf.Exp(-hours / kGustHours);
         for (int j = j0; j < j1; j++)
             for (int i = 0; i < w; i++)
             {
@@ -149,6 +153,11 @@ public sealed class WeatherSim
                 float k00 = (1f - x) * (1f - y), k10 = x * (1f - y), k01 = (1f - x) * y, k11 = x * y;
                 float q = moist[o] * k00 + moist[o + 1] * k10 + moist[o + w] * k01 + moist[o + w + 1] * k11;
                 float t = warm[o] * k00 + warm[o + 1] * k10 + warm[o + w] * k01 + warm[o + w + 1] * k11;
+                float d = dust[o] * k00 + dust[o + 1] * k10 + dust[o + w] * k01 + dust[o + w + 1] * k11; dust2[c] = d > 0.002f ? d : 0f;
+                float gx = i - kGustRuns * vx, gy = j - kGustRuns * vy; gx = gx < 0f ? 0f : gx > w - 1.001f ? w - 1.001f : gx; gy = gy < 0f ? 0f : gy > h - 1.001f ? h - 1.001f : gy;
+                int gi = (int)gx, go = (int)gy; gx -= gi; gy -= go; go = go * w + gi;
+                float g = gust[go], g1 = gust[go + 1], g2 = gust[go + w], g3 = gust[go + w + 1]; if (g1 > g) g = g1; if (g2 > g) g = g2; if (g3 > g) g = g3; g *= lasts;      // the strongest near, so it also runs out to the sides
+                gust2[c] = g > 0.01f ? g : 0f;
                 float dx = vx - (usualA[c].x + (usualB[c].x - usualA[c].x) * seasonF) * cellsPerMs, dy = vy - (usualA[c].y + (usualB[c].y - usualA[c].y) * seasonF) * cellsPerMs;
                 q -= dx * k.moistX + dy * k.moistY;
                 t -= dx * k.warmX + dy * (k.warmY + SeasonSlope(j) * k.land);
@@ -219,6 +228,7 @@ public sealed class WeatherSim
     {
         float clock = dayShare * 2f * Mathf.PI, warmest = Mathf.Cos(clock - 15f / 12f * Mathf.PI), noon = Mathf.Cos(clock - 15f / 12f * Mathf.PI), late = Mathf.Cos(clock - 17f / 12f * Mathf.PI), dawn = 0.5f + 0.5f * Mathf.Cos(clock - 5f / 12f * Mathf.PI);
         float tilt = 0.409f * season, grows = 1f - Mathf.Exp(-hours / 0.7f), fades = 1f - Mathf.Exp(-hours / 1.2f), shadeIn = 1f - Mathf.Exp(-hours / 2f), tire = 1f - Mathf.Exp(-hours / kSpentHours), radius = cellsPerMs * 10f * StepsPerCross;      // cells
+        float raise = 1f - Mathf.Exp(-hours / kDustRises), settles = Mathf.Exp(-hours / kDustSettles), washed = Mathf.Exp(-hours / kDustWashed);
         float drying = hours / 7f, settle = Mathf.Exp(-hours / 24f * 0.12f);
         Vector2[] usualA = m.SeasonWind(seasonA), usualB = m.SeasonWind(seasonB), wind = air.wind;
         for (int j = j0; j < j1; j++)
@@ -300,9 +310,22 @@ public sealed class WeatherSim
                 float soaked = wet[c], end = falls * (1f - share) > 0.02f || melt > 0.01f && snow[c] > 0.5f ? Mathf.Min(1f, 0.35f + 1.3f * rain * (1f - share) + 0.3f) : 0f;
                 soaked = soaked < end ? soaked + (end - soaked) * Mathf.Min(1f, 2f * hours) : Mathf.Max(end, soaked - drying * (0.35f + 0.65f * Smooth(0f, 22f, ground)) * (0.6f + 0.8f * sun));
 
+                // --- dust: from dry, bare ground, in a strong wind (more by day, when the air is mixed down to it) or where the cold air of a thunderstorm runs out
+                if (thunder > gust[c]) gust[c] = thunder;
+                float gusts = gust[c], dusts = dust[c];
+                if (k.dusty > 0.01f && soaked < 0.5f && lies < 1f && rain < 0.12f)
+                {
+                    float from = p.dustWind + 3f * (1f - Smooth(0f, 0.35f, sun)), wide = 0.75f * Smooth(from, from + 7f, speed) * k.dusty, wall = p.haboobs * Smooth(0.03f, 0.30f, gusts) * Mathf.Sqrt(k.dusty);
+                    float to = (wide > wall ? wide : wall) * Smooth(-3f, 4f, ground) * (1f - Smooth(0.2f, 0.5f, soaked)) * (1f - lies) * (1f - Smooth(0.03f, 0.12f, rain)); to = to > 1f ? 1f : to;
+                    if (to > dusts) dusts += (to - dusts) * raise; else dusts = to + (dusts - to) * settles;
+                }
+                else dusts *= settles;
+                if (rain > 0.03f) dusts += dusts * (washed - 1f) * Smooth(0.03f, 0.25f, rain);
+                dust[c] = dusts;
+
                 snow[c] = lies; wet[c] = soaked; rainNow[c] += (dries - rainNow[c]) * grows; spent[c] += (rain - spent[c]) * tire; shade[c] += (cover - shade[c]) * shadeIn;
                 o.temperature[c] = temp; o.humidity[c] = humid; o.moisture[c] = moisture; o.cover[c] = cover; o.rain[c] = rain; o.thunder[c] = thunder; o.fog[c] = fog;
-                o.snow[c] = lies; o.wet[c] = soaked; o.front[c] = brings < 0f ? -front : front; o.instability[c] = unstable;
+                o.snow[c] = lies; o.wet[c] = soaked; o.front[c] = brings < 0f ? -front : front; o.instability[c] = unstable; o.dust[c] = dusts; o.gust[c] = gusts;
                 unrest?.Invoke(c, air1);
             }
         }

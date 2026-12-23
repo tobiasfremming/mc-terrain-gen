@@ -252,6 +252,65 @@ public class SkyWeatherTests
     }
 
     [Test]
+    public void Lightning_IsSeenForAWhile_AndNeverStrobes()
+    {
+        const float dt = 1f / 240f, gap = 1.5f;      // SkyLightning.kGap
+        for (int n = 0; n < 200; n++)
+        {
+            float id = 91f + 13f * n, last = 9f, low = 0f, before = 0f, top = 0f, first = 0f, end = 0f, seen = 0f, leader = 0f; int flashes = 0; bool up = false;
+            for (float t = -0.3f; t < 1.4f; t += dt)
+            {
+                var l = SkyLightning.At(t, dt, 0.045f, false, 0.55f, id);
+                if (l.bolt > 0.01f) seen += dt;
+                if (t < 0f && l.bolt > 0f) { Assert.GreaterOrEqual(l.progress, leader, "the leader never goes back"); leader = l.progress; }
+                if (l.power > before) { if (!up) { low = before; up = true; } top = l.power; }
+                else if (up && l.power < before)
+                {
+                    up = false;
+                    if (top - low > 0.1f) { flashes++; Assert.Less(top, last, "each weaker than the one before"); last = top; end = t; if (flashes == 1) first = t; }
+                }
+                before = l.power;
+            }
+            Assert.That(flashes, Is.InRange(2, 3)); Assert.Less(end - first, gap - 1f, "the next strike's first flash is more than a second after this one's last");
+            Assert.That(seen, Is.InRange(0.4f, 0.75f));
+        }
+    }
+
+    [Test]
+    public void NearStrikes_AreTheirIdsAlone_AndKeepTheirDistance()
+    {
+        int near = 0, close = 0, inView = 0; const int all = 4096;
+        for (int i = 0; i < all; i++)
+        {
+            float id = SkyLightning.IdOf(i); if (SkyStrike.IsNear(id, 0.125f)) near++;
+            Vector2 a = SkyStrike.Away(id, 0, 1.1f, 0.7f); Assert.AreEqual(a, SkyStrike.Away(id, 0, 1.1f, 0.7f));
+            Assert.That(a.magnitude, Is.InRange(14.99f, 150.01f)); if (a.magnitude < 30f) close++;
+            if (Mathf.Abs(Mathf.Repeat(Mathf.Atan2(a.x, a.y) - 1.1f + Mathf.PI, 2f * Mathf.PI) - Mathf.PI) < 0.7f) inView++;
+        }
+        Assert.That(near / (float)all, Is.InRange(0.1f, 0.15f)); Assert.Less(close / (float)all, 0.11f); Assert.Greater(inView / (float)all, 0.75f);
+        var path = new Vector4[SkyStrike.Points]; var again = new Vector4[SkyStrike.Points];
+        for (int n = 0; n < 50; n++)
+        {
+            SkyStrike.Path(91f + 7f * n, 900f, path); SkyStrike.Path(91f + 7f * n, 900f, again); CollectionAssert.AreEqual(path, again);
+            Assert.Less(((Vector3)path[SkyStrike.Main]).magnitude, 1e-3f, "at the foot");
+            for (int i = 0; i < path.Length; i++) Assert.IsTrue(path[i].y >= -1e-3f && !float.IsNaN(path[i].x), "never under the ground");
+            for (int i = 1; i <= SkyStrike.Main; i++) if (path[i].y < 20f) Assert.Less(Vector3.Distance(path[i], path[i - 1]), 3f, "fine near the ground");
+        }
+    }
+
+    // It has no buffers, only arrays of constants: they must be as long in the shaders as here, and the two must count the same quads.
+    [Test]
+    public void StrikeShaders_CountAsTheScriptsDo()
+    {
+        string near = System.IO.File.ReadAllText(Application.dataPath + "/TerrainGen/Shaders/Sky/SkyStrike.hlsl"), far = System.IO.File.ReadAllText(Application.dataPath + "/TerrainGen/Shaders/Sky/SkyLightning.hlsl");
+        int Of(string text, string pattern) => int.Parse(System.Text.RegularExpressions.Regex.Match(text, pattern).Groups[1].Value);
+        Assert.AreEqual(SkyStrike.Points, Of(near, @"_StrikePath\[(\d+)\]")); Assert.AreEqual(SkyLightning.Points, Of(far, @"#define SKY_BOLT_POINTS (\d+)"));
+        int main = Of(near, @"#define STRIKE_MAIN (\d+)"), branches = Of(near, @"#define STRIKE_BRANCHES (\d+)"), twigs = Of(near, @"#define STRIKE_TWIGS (\d+)"), glows = Of(near, @"#define STRIKE_GLOWS (\d+)");
+        Assert.AreEqual(SkyStrike.Main, main); Assert.AreEqual(SkyStrike.Branches, branches); Assert.AreEqual(SkyStrike.Twigs, twigs); Assert.AreEqual(main / 4, glows);
+        Assert.AreEqual(main + branches * twigs, Of(near, @"#define STRIKE_LINES (\d+)")); Assert.AreEqual(SkyStrike.Puffs, Of(near, @"#define STRIKE_PUFFS (\d+)"));
+    }
+
+    [Test]
     public void WithoutCloudsOrAMap_ItIsDryAndMild()
     {
         var p = new SkyPrecip(null, null);

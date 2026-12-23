@@ -10,12 +10,22 @@ namespace WorldBuild
 
     public static class WorldBuilder
     {
+        public const float kLandCell = 149333f / 672f;      // m: the world map's own spacing
+
+        // Seed 0: the saved land of the chosen world. Any other seed: new plates, continents and climate, as large as the saved one.
+        public static Land MakeLand(WorldSettings s, Land saved, PlateSettings p, Action<float, string> progress, CancellationToken stop)
+        {
+            if (s.seed == 0) return saved ?? throw new ArgumentException("The saved land of the chosen world is missing (Config/WorldLab/Land.bytes).");
+            return Continents.Make(s.seed, saved?.size ?? new Size(1200, 672), saved?.cell ?? kLandCell, p, progress, stop);
+        }
+
         // Everything from the land on. Runs on the calling thread and its row threads; touches nothing but its arguments.
         public static BuildResult Build(Land land, WorldSettings s, Action<float, string> progress, CancellationToken stop)
         {
             var clock = Stopwatch.StartNew(); void Tell(float f, string t) { stop.ThrowIfCancellationRequested(); progress?.Invoke(f, t); }
             var w = Erosion.Run(land, s, (f, t) => progress?.Invoke(0.8f * f, t), stop);
             Tell(0.80f, "Valley floors"); Shape.Floors(w, s);
+            if (s.ice > 0f || s.lakes > 0) { Tell(0.82f, "Glaciers and lakes"); Ice.Carve(w, s); Lakes.Carve(w, s); }
             Tell(0.86f, "Deltas and sand"); Shape.Deltas(w, s);
             Tell(0.90f, "Water map"); var r = new BuildResult { world = w, water = Water.Make(w, s) }; r.problems = Water.Check(w, r.water);
             Tell(0.94f, "Climate"); r.climate = Climate.Run(land, w);

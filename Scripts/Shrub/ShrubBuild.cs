@@ -44,6 +44,10 @@ public static class ShrubBuild
     // (2026-12-22: the cores read as dark random clumps; their lighting pass waits on the user): true is the comparison.
     public static bool ShellCoreEnabled = false;
 
+    // Clump cards A/B (GPU trees plan 2026-12-23, Task 7b): false builds every species without cards (the loose leaves at
+    // maxLeaves, placed as before) whatever its clumpCards. Read at build time only.
+    public static bool ClumpCardsEnabled = true;
+
     // Trunk sections A/B (GPU trees plan 2026-12-23, Task 2; ShrubTrunk): false sweeps every ring round (the old
     // arithmetic) whatever the species' ridge / buttress / fork-swell knobs. Read at build time only.
     public static bool TrunkSectionsEnabled = true;
@@ -158,6 +162,7 @@ public static class ShrubBuild
         public int wantLeaves;
         public float sizeT;
         public bool core;                 // shell + core volume (ShellCore)
+        public bool clump;                // clump cards (Task 7b): its loose leaves sit in the band over the cards
     }
 
     struct WTwig
@@ -182,6 +187,8 @@ public static class ShrubBuild
         float fit = FitScale(skel, s);
         // leaf shell + volume core (off: shellInner 0, or ShellCoreEnabled false: nothing below changes)
         bool shell = ShellCoreEnabled && s.shellInner > 0f;
+        // clump cards (Task 7b; off: clumpCards false or ClumpCardsEnabled false: nothing below changes)
+        bool clump = ClumpCardsEnabled && s.clumpCards;
 
         // -- grammar segments: parent, continuation, level ---------------------------
         for (int i = 0; i < skel.Nodes.Count; i++) P.Add(skel.Nodes[i].Position * fit);
@@ -355,7 +362,8 @@ public static class ShrubBuild
             vol.twigStart = tw.Count;
             vol.wantLeaves = Mathf.Max(s.minLeavesPerVolume, Mathf.RoundToInt(EllipsoidArea(radii) * s.leavesPerSquareMetre));
             vol.core = shell && vol.wantLeaves >= s.coreMinLeaves;
-            AddVolumeTwigs(ref vol, ref rng, s, P, W, contChild, tw, vol.core ? s.shellTwigReach : 0f);
+            vol.clump = clump && !vol.core;
+            AddVolumeTwigs(ref vol, ref rng, s, P, W, contChild, tw, vol.core ? s.shellTwigReach : vol.clump ? ClumpTwigReach : 0f);
             vol.twigCount = tw.Count - vol.twigStart;
             V.Add(vol);
         }
@@ -389,7 +397,7 @@ public static class ShrubBuild
         }
 
         // -- leaf budget ---------------------------------------------------------------------
-        int[] leafCount = AllocateLeaves(V, s);
+        int[] leafCount = AllocateLeaves(V, s, clump ? s.leavesOverClumps : s.maxLeaves);
         // shell volumes: decided on the plain allocation (fix round 1: a core needs enough leaves around it to hide it).
         // A candidate whose plain count reaches coreMinLeaves keeps shellLeafFraction of it, never fewer than
         // coreShellMinLeaves (nor more than the plain count); one below it is no core volume (plain placement, plain count,
@@ -591,6 +599,15 @@ public static class ShrubBuild
             PlaceLeaves(wv, v, leafCount[v], ref rng, s, P, W, tw, newIdx, seed, leaves, li, leafShape == ShrubLeafShape.NeedleCard);
             li += leafCount[v];
         }
+        // clump cards (Task 7b), each volume on its own random stream (nothing above moves)
+        List<ShrubLeaf> clumpCards = null;
+        if (clump)
+        {
+            clumpCards = new List<ShrubLeaf>(4096);
+            ClumpBudget(V, s, out float sideScale, out float coverScale);
+            for (int v = 0; v < V.Count; v++)
+                if (V[v].clump) PlaceClumpCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, sideScale, coverScale);
+        }
 
         // -- bounds ----------------------------------------------------------------------------
         Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
@@ -632,6 +649,11 @@ public static class ShrubBuild
             ShariStrips = shariCount,
             DeadStubs = deadStubs,
         };
+        if (clumpCards != null)
+        {
+            data.Cards = clumpCards.ToArray();
+            data.Crown = VolumesBox(vols);
+        }
         if (breaks)
         {
             var bt = new List<int>(); var ja = new List<int>();
@@ -931,12 +953,12 @@ public static class ShrubBuild
 
     // ---- leaves -----------------------------------------------------------------------
 
-    static int[] AllocateLeaves(List<WVolume> V, ShrubBuildSettings s)
+    static int[] AllocateLeaves(List<WVolume> V, ShrubBuildSettings s, int maxLeaves)
     {
         var counts = new int[V.Count];
         int want = 0;
         for (int v = 0; v < V.Count; v++) want += V[v].wantLeaves;
-        int cap = Mathf.Max(0, s.maxLeaves);
+        int cap = Mathf.Max(0, maxLeaves);
         int minPer = Mathf.Max(1, s.minLeavesPerVolume);
         float k = want > cap && want > 0 ? cap / (float)want : 1f;
         int total = 0;
@@ -965,7 +987,7 @@ public static class ShrubBuild
         // Share the leaves among the twigs by length (largest remainder); a shell volume by the length of each twig's
         // part in the shell band.
         int nt = vol.twigCount;
-        float[] f0 = vol.core ? ShellStarts(vol, s, P, W, tw) : null;
+        float[] f0 = vol.core ? ShellStarts(vol, s.shellInner, P, W, tw) : vol.clump ? ShellStarts(vol, ClumpShellInner, P, W, tw) : null;
         int twigStart0 = vol.twigStart;   // (a local function cannot capture the in parameter)
         float TwigShare(int j) => Mathf.Max(1e-4f, tw[twigStart0 + j].length * (f0 != null ? 1f - f0[j] : 1f));
         var per = new int[nt];
@@ -1023,7 +1045,7 @@ public static class ShrubBuild
                     tip = (tdir * Mathf.Cos(ang) + side * (sign * Mathf.Sin(ang)) + up * (cards ? 0.1f + drop : -drop)).normalized;
                     sign = -sign; // alternate
                 }
-                if (vol.core) tip = ShellTip(tip, basePos, vol, s);
+                if (vol.core || vol.clump) tip = ShellTip(tip, basePos, vol, s);
 
                 float pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
                 // a needle card starts on its twig (its own twig runs up the card's middle): no petiole, the stream
@@ -1102,7 +1124,7 @@ public static class ShrubBuild
         // leaves among the twigs by length (largest remainder), as the simple path shares leaves (a shell volume: by
         // the length in the shell band)
         int nt = vol.twigCount, ng = groups.Count;
-        float[] f0 = vol.core ? ShellStarts(vol, s, P, W, tw) : null;
+        float[] f0 = vol.core ? ShellStarts(vol, s.shellInner, P, W, tw) : vol.clump ? ShellStarts(vol, ClumpShellInner, P, W, tw) : null;
         int twigStart0 = vol.twigStart;   // (a local function cannot capture the in parameter)
         float TwigShare(int j) => Mathf.Max(1e-4f, tw[twigStart0 + j].length * (f0 != null ? 1f - f0[j] : 1f));
         var per = new int[nt];
@@ -1157,7 +1179,7 @@ public static class ShrubBuild
                     tip = (tdir * Mathf.Cos(ang) + side * (sign * Mathf.Sin(ang)) - up * rng.Range(0f, 0.3f)).normalized;
                     sign = -sign;
                 }
-                if (vol.core) tip = ShellTip(tip, basePos, vol, s);
+                if (vol.core || vol.clump) tip = ShellTip(tip, basePos, vol, s);
                 float pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
                 float len = Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, Mathf.Clamp01(0.35f * vol.sizeT + 0.65f * rng.NextFloat()));
 
@@ -1211,12 +1233,13 @@ public static class ShrubBuild
     // Per twig of a shell volume: the arc fraction where its line first reaches 0.9 x shellInner of the ellipsoid (the
     // petiole bases sit from there out; the blades, turned outward, then lie in the band). A twig that never gets there
     // starts its leaves at its outermost point (at most 0.85 along it).
-    static float[] ShellStarts(in WVolume vol, ShrubBuildSettings s, List<Vector3> P, List<WSeg> W, List<WTwig> tw)
+    // (clump cards, Task 7b: inner = ClumpShellInner, the band over the cards)
+    static float[] ShellStarts(in WVolume vol, float inner, List<Vector3> P, List<WSeg> W, List<WTwig> tw)
     {
         const int Samples = 24;
         var f0 = new float[vol.twigCount];
         Quaternion inv = Conjugate(vol.rot);
-        float thr = 0.9f * s.shellInner;
+        float thr = 0.9f * inner;
         for (int j = 0; j < vol.twigCount; j++)
         {
             WTwig twig = tw[vol.twigStart + j];
@@ -1245,6 +1268,147 @@ public static class ShrubBuild
         if (o.sqrMagnitude < 1e-10f) return tip;
         Vector3 t = Vector3.Lerp(tip, o.normalized, Mathf.Clamp01(s.shellOutward));
         return t.sqrMagnitude > 1e-10f ? t.normalized : tip;
+    }
+
+    // ---- clump cards (GPU trees plan 2026-12-23 Task 7b; research 2026-12-23-foliage-clumps §4.1) ----------------------
+    const float ClumpTwigReach = 1.0f;    // a clump volume's twigs run out to its ellipsoid (their leaves lie over the cards)
+    const float ClumpShellInner = 1.0f;   // its loose leaves' petiole bases from 0.9 r out (ShellStarts: 0.9 x inner)
+    public const float ClumpRadiusMin = 0.75f, ClumpRadiusMax = 0.95f;
+    public const float ClumpShellRadius = 0.5f * (ClumpRadiusMin + ClumpRadiusMax);   // the card shell, in pad radii
+    const float GoldenAngle = 2.39996323f;
+
+    // The cards of one volume (its own random stream: seed + 0xC1A70000 + volume). Sides are drawn from clumpCardSize
+    // until their opaque area (side^2 x clumpCardFill) reaches the card shell's surface (ellipsoid x 0.85) x clumpCoverage. Centres on the
+    // ellipsoid scaled 0.75-0.95, spread by systematic sampling along a Fibonacci sphere weighted by the ellipsoid's area
+    // stretch x the underside factor (clumpUnderside facing straight down .. 1 from the equator up), jittered so the spiral
+    // does not show. Each card is tied to its nearest twig point (t quantised first: the stored offset is from the point the
+    // shader rebuilds), lies in the pad's tangent plane there, rolled at random, and bends back along its normal by the
+    // hull's mean sag at its four corners (at most its half-size).
+    // The card budget (as maxLeaves is the leaves'): the expected card count of the whole crown at clumpCardSize is
+    // compared with maxClumpCards. Over it, every card side grows by up to ClumpMaxSideScale (1.5; a big crown gets bigger
+    // clusters: the same cover from fewer cards), and past that the cover itself drops (count capped) - as a big tree's
+    // leaves thin under maxLeaves. Within the budget both scales are 1.
+    public const float ClumpMaxSideScale = 1.5f;
+
+    static void ClumpBudget(List<WVolume> V, ShrubBuildSettings s, out float sideScale, out float coverScale)
+    {
+        sideScale = 1f; coverScale = 1f;
+        if (s.maxClumpCards <= 0) return;
+        float lo = Mathf.Max(0.05f, Mathf.Min(s.clumpCardSize.x, s.clumpCardSize.y)), hi = Mathf.Max(lo, Mathf.Max(s.clumpCardSize.x, s.clumpCardSize.y));
+        float meanSide2 = (lo * lo + lo * hi + hi * hi) / 3f;
+        float area = 0f;
+        foreach (var vol in V) if (vol.clump) area += EllipsoidArea(vol.radii * ClumpShellRadius);
+        float want = area * Mathf.Max(0f, s.clumpCoverage) / (Mathf.Clamp(s.clumpCardFill, 0.1f, 1f) * meanSide2);
+        if (want <= s.maxClumpCards) return;
+        sideScale = Mathf.Min(Mathf.Sqrt(want / s.maxClumpCards), ClumpMaxSideScale);
+        coverScale = Mathf.Min(1f, s.maxClumpCards * sideScale * sideScale / want);
+    }
+
+    static void PlaceClumpCards(in WVolume vol, int volIndex, ShrubBuildSettings s, List<Vector3> P, List<WSeg> W,
+                                List<WTwig> tw, int[] newIdx, uint seed, List<ShrubLeaf> cards, float sideScale, float coverScale)
+    {
+        var rng = new LRandom(seed, 0xC1A70000u + (uint)volIndex);
+        Vector3 rad = vol.radii;
+        // the surface the cards lie on: the card shell at the mean placement radius (0.72x the hull's area)
+        float target = EllipsoidArea(rad * ClumpShellRadius) * Mathf.Max(0f, s.clumpCoverage) * coverScale;
+        float fill = Mathf.Clamp(s.clumpCardFill, 0.1f, 1f);
+        float lo = sideScale * Mathf.Max(0.05f, Mathf.Min(s.clumpCardSize.x, s.clumpCardSize.y)), hi = Mathf.Max(lo, sideScale * Mathf.Max(s.clumpCardSize.x, s.clumpCardSize.y));
+        var sides = new List<float>();
+        float acc = 0f;
+        while (acc < target && sides.Count < 4096) { float side = rng.Range(lo, hi); sides.Add(side); acc += side * side * fill; }
+        int n = sides.Count;
+        if (n == 0) return;
+
+        int m = Mathf.Max(64, 8 * n);
+        var dirs = new Vector3[m];
+        var cum = new float[m];
+        float total = 0f, spin = rng.NextFloat() * 2f * Mathf.PI, under0 = Mathf.Clamp01(s.clumpUnderside);
+        for (int k = 0; k < m; k++)
+        {
+            float y = 1f - 2f * (k + 0.5f) / m, rr = Mathf.Sqrt(Mathf.Max(0f, 1f - y * y)), a = spin + k * GoldenAngle;
+            var d = new Vector3(Mathf.Cos(a) * rr, y, Mathf.Sin(a) * rr);
+            var g = new Vector3(d.x / rad.x, d.y / rad.y, d.z / rad.z);   // along the ellipsoid normal at d (x) rad
+            float stretch = g.magnitude * rad.x * rad.y * rad.z;          // its area per unit sphere area
+            float ny = (vol.rot * g).normalized.y;
+            float w = stretch * Mathf.Lerp(under0, 1f, Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((ny + 0.7f) / 0.7f)));
+            dirs[k] = d; total += w; cum[k] = total;
+        }
+
+        Quaternion inv = Conjugate(vol.rot);
+        float step = total / n, u = rng.NextFloat() * step, jit = 1f / Mathf.Sqrt(n);
+        float volHash01 = Hash01(vol.hash ^ 0xC1A7C1A7u);
+        int kc = 0;
+        for (int c = 0; c < n; c++, u += step)
+        {
+            while (kc < m - 1 && cum[kc] < u) kc++;
+            Vector3 d = (dirs[kc] + new Vector3(rng.Range(-jit, jit), rng.Range(-jit, jit), rng.Range(-jit, jit))).normalized;
+            float sr = rng.Range(ClumpRadiusMin, ClumpRadiusMax);
+            Vector3 centre = vol.centre + vol.rot * (Vector3.Scale(d, rad) * sr);
+            Vector3 nrm = (vol.rot * new Vector3(d.x / rad.x, d.y / rad.y, d.z / rad.z)).normalized;
+            ShrubPack.RollFrame(nrm, out Vector3 bx, out Vector3 by);
+            float ra = rng.NextFloat() * 2f * Mathf.PI;
+            Vector3 up = (bx * Mathf.Cos(ra) + by * Mathf.Sin(ra)).normalized;
+            Vector3 across = Vector3.Cross(nrm, up);
+            float h = 0.5f * sides[c];
+
+            // the bend: the hull (the ellipsoid scaled sr) below each corner of the tangent plane, radially
+            float sag = 0f;
+            for (int q = 0; q < 4; q++)
+            {
+                Vector3 corner = centre + (((q & 1) == 0 ? up : -up) + ((q & 2) == 0 ? across : -across)) * h;
+                float qn = EllipsoidNorm(corner, vol.centre, inv, rad);
+                Vector3 onHull = vol.centre + (corner - vol.centre) * (sr / Mathf.Max(qn, 1e-4f));
+                sag += Mathf.Max(0f, Vector3.Dot(centre - onHull, nrm));
+            }
+            sag = Mathf.Min(0.25f * sag, h);
+
+            // the nearest twig point (else the attach segment's end)
+            int bestSeg = vol.attachSeg; float bestT = 1f, bestD = float.MaxValue;
+            for (int j = 0; j < vol.twigCount; j++)
+            {
+                WTwig twig = tw[vol.twigStart + j];
+                for (int k = 0; k < twig.segCount; k++)
+                {
+                    int i = twig.segStart + k;
+                    Vector3 a = P[W[i].from], ab = P[W[i].to] - a;
+                    float t = ab.sqrMagnitude > 1e-12f ? Mathf.Clamp01(Vector3.Dot(centre - a, ab) / ab.sqrMagnitude) : 0f;
+                    float dd = (a + ab * t - centre).sqrMagnitude;
+                    if (dd < bestD) { bestD = dd; bestSeg = i; bestT = t; }
+                }
+            }
+            uint tq = ShrubPack.Unorm(bestT, 12);
+            Vector3 basePos = Vector3.LerpUnclamped(P[W[bestSeg].from], P[W[bestSeg].to], tq / 4095f);
+            float off = (centre - basePos).magnitude;
+
+            uint hsh = Hash(seed, 0xC1A70000u + (uint)cards.Count);
+            float rank = (c * 0.61803399f + volHash01) % 1f;
+            cards.Add(new ShrubLeaf
+            {
+                volumeRank = ((uint)volIndex & 0xFFFFu) | (ShrubPack.Unorm(rank, 16) << 16),
+                segmentT = ((uint)newIdx[bestSeg] & 0xFFFFFu) | (tq << 20),
+                localPos = centre - vol.attach,
+                sizePetiole = ShrubPack.FloatToHalfUp(off + h * ShrubLeafShapes.Sqrt2) | ((uint)ShrubPack.FloatToHalfUp(sag) << 16),
+                tipOct = ShrubPack.OctEncode(up),
+                rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(up, nrm) / (2f * Mathf.PI), 16) | (hsh & 0xFFFF0000u),
+            });
+        }
+    }
+
+    // The volumes' rest AABB (each rotated ellipsoid exactly): the clump cards' crown.
+    static Bounds VolumesBox(ShrubLeafVolume[] vols)
+    {
+        if (vols.Length == 0) return new Bounds();
+        Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
+        foreach (ShrubLeafVolume vol in vols)
+        {
+            Quaternion q = vol.Rotation;
+            Vector3 ex = q * new Vector3(vol.radii.x, 0f, 0f), ey = q * new Vector3(0f, vol.radii.y, 0f), ez = q * new Vector3(0f, 0f, vol.radii.z);
+            var ext = new Vector3(Mathf.Sqrt(ex.x * ex.x + ey.x * ey.x + ez.x * ez.x),
+                                  Mathf.Sqrt(ex.y * ex.y + ey.y * ey.y + ez.y * ez.y),
+                                  Mathf.Sqrt(ex.z * ex.z + ey.z * ey.z + ez.z * ez.z));
+            lo = Vector3.Min(lo, vol.Centre - ext); hi = Vector3.Max(hi, vol.Centre + ext);
+        }
+        return new Bounds((lo + hi) * 0.5f, hi - lo);
     }
 
     // One core record per shell volume and its vertex binding (ShrubCore): each core vertex rides on the pin of the

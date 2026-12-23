@@ -402,7 +402,7 @@ public sealed class GemsWaterLab : MonoBehaviour
         if (!_help) return;
         _panel = new Rect(10, 10, 450, 796);
         GUI.Box(_panel, GUIContent.none);
-        GUI.Label(new Rect(18, 14, 434, 152), $"{_view}   {1f / Mathf.Max(1e-4f, Time.smoothDeltaTime):F0} fps   mirror correction {(_water.correctMirror ? "on" : "off")}\n" +
+        GUI.Label(new Rect(18, 14, 434, 152), $"{_view}   {1f / Mathf.Max(1e-4f, Time.smoothDeltaTime):F0} fps   mirror correction {(_water.correctMirror ? "on" : "off")}   water {(_water.InSight ? "in sight" : _water.LightInSight ? "out of sight, its light is not" : "out of sight")}\n" +
             "Click to look around, Esc frees the mouse. WASD walk, Shift run, Space jump\nF fly (E up, Q down)     Go to: V waterfall  G pool  T brook  B bay\n" +
             "R dig (into a wall too), X fill in: water runs in and cuts a bed     Click again: throw a ball\nIn deep water Q dives, E rises, W swims where you look     L lens effects\n" +
             "1 water  2 big waves  3 small waves  4 normals  5 depth  6 reflection  7 foam\nP pause   N new waves now   M mirror correction   C recapture   H hide this\nThe sliders change all the water; waves and wind only the sea.");

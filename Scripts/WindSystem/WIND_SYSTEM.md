@@ -28,6 +28,7 @@ Pressure view of the Region and Local maps shows the level's own highs and lows.
   (clouds, gliders). Main thread, never blocks.
 - `WindSystem.Active.BaseAt(x, z)`: what the grass gets, 2 m up. Squeezed toward `grassSpeed` (4 m/s, what the grass look is tuned for) by
   `grassResponse`: unsqueezed, 1-2 m/s only jitters the grass and 8+ pins it flat. `Sample()` and the maps are the real wind.
+- The gust under a thunderstorm (`WindModel.StormGust`): up to `stormGust` (7 m/s) along the wind that blows, less in shelter, gone a kilometre up; from `WeatherMap.gust`, so nothing without thunder.
 - Gust fronts (`WindSettings.frontScale`, `frontStrength`; `WindFront` in WindField.compute): ~140 m swells and lulls that carry the
   gusts, only with a WindSystem. Fine noise stops speeding up past `globalSpeed` (`WindField.DriftCap`).
 - `Model.LongTermWind(mx, mz)`: x strong, y mean wind over the years, 10 m up. Independent of today's weather and of who asks first. Any thread;

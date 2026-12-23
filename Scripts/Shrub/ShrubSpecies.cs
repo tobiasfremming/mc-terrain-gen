@@ -112,6 +112,16 @@ public class ShrubSpecies : ScriptableObject
     public Texture2D needleCard;
     [Tooltip("NeedleCard: card width / length. Its corner must stay inside the leaf cull sphere: sqrt(1 + a^2 / 4) x bladeLength <= bladeLength + 0.02 m (OnValidate warns).")]
     [Range(0.1f, 1.2f)] public float cardAspect = 0.45f;
+    // GPU trees plan Task 7b: leaf-cluster ("clump") cards, built when build.clumpCards is on (a separate card list drawn
+    // with the tree leaf material as _ShrubTreeLeaf.x = 2; research 2026-12-23-foliage-clumps §4).
+    [Tooltip("Clump cards: the leaf-cluster atlas (4 x 2 cells; RGB grey detail + per-leaf shade, A coverage at 0.5; Tools~/ShrubTextures/gen_cluster_atlas.py). Empty: the TreeLeaf material's.")]
+    public Texture2D clusterCard;
+    [Tooltip("Clump cards: how far a card turns from the pad's tangent plane toward the eye, x near, y far (over the billboard distances). Oak 0.2 / 0.7; pine 0 / 0.3 (the pad's layers kept).")]
+    public Vector2 clumpFacing = new Vector2(0.2f, 0.7f);
+    [Tooltip("Clump cards: ambient occlusion under the pad (x this facing straight down, 1 facing up). Oak 0.5, pine 0.4 (dark undersides part the pads).")]
+    [Range(0f, 1f)] public float clumpUnderAo = 0.5f;
+    [Tooltip("Clump cards: share of the crown's ellipsoid normal mixed into the pad normal (the mass reads as one crown).")]
+    [Range(0f, 1f)] public float clumpCrownBlend = 0.35f;
     public bool UsesTreeLeaf => leafShape != ShrubLeafShape.Blade;
 
     void OnValidate()
@@ -134,6 +144,13 @@ public static class ShrubLeafShapes
 
     // A card has no petiole, so its sphere is blade + CullPad.
     public static bool CardFitsCull(float blade, float aspect) => CardReach(blade, aspect) <= blade + CullPad;
+
+    // Clump cards (Task 7b): a square card of half-size h whose centre is off from its twig point, bent by up to sag
+    // (its corner) back along its normal. Record: blade slot = reach (|off| + h sqrt 2, rounded up in f16), petiole slot =
+    // sag (rounded up); the shader takes h = (reach - |off|) / sqrt 2. The cull sphere (reach + sag) x grow + CullPad holds
+    // every point of the card in every pose and at every grow (it scales about the card centre).
+    public const float Sqrt2 = 1.41421356f;
+    public static float ClumpHalfSize(float reach, float off) => Mathf.Max(0f, reach - off) / Sqrt2;
 }
 
 // The build knobs. A plain serializable class (not on the ScriptableObject
@@ -519,6 +536,22 @@ public class ShrubBuildSettings
     public bool jointFillet = false;
     [Tooltip("Fillet blend radius in the smaller local radius (child base / parent at the sprout): 0.6 a tight natural crotch .. 1.0 a soft one; above ~1.2 the crotch swells.")]
     [Range(0.3f, 1.5f)] public float jointBlend = 0.8f;
+
+    [Header("Clump cards (off: clumpCards false; GPU trees plan 2026-12-23 Task 7b)")]
+    [Tooltip("Leaf-cluster cards: every volume (pad) gets square alpha cards of a baked leaf cluster on its ellipsoid (0.75-0.95 r, fewer underneath), each riding its nearest twig point, drawn as a separate list (ShrubData.Cards); the loose leaves then sit in a 0.9-1.12 r band over them (leavesOverClumps of them). The species' clusterCard is the atlas. Off = the old build, bit for bit.")]
+    public bool clumpCards = false;
+    [Tooltip("Card side range, metres (per card).")]
+    public Vector2 clumpCardSize = new Vector2(0.7f, 1.1f);
+    [Tooltip("Opaque card area per square metre of pad surface (cards are added until the pad has this).")]
+    public float clumpCoverage = 1.6f;
+    [Tooltip("Share of a card square the atlas covers (alpha >= 0.5; the bake prints it): the opaque area of a card is side^2 x this.")]
+    [Range(0.1f, 1f)] public float clumpCardFill = 0.6f;
+    [Tooltip("Card density on the pad's underside relative to its top (x this facing straight down).")]
+    [Range(0f, 1f)] public float clumpUnderside = 0.5f;
+    [Tooltip("Loose leaves over the cards: the leaf cap while clumpCards is on (replaces maxLeaves).")]
+    public int leavesOverClumps = 5000;
+    [Tooltip("Card budget per tree (0: none). A crown that would need more at clumpCardSize gets bigger cards (up to x1.5 a side), then a thinner cover, as maxLeaves caps the leaves.")]
+    public int maxClumpCards = 2500;
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the
@@ -575,7 +608,28 @@ public static class ShrubLook
         m.SetVector(kDryLook, DryLookVector(sp));
     }
 
-    static readonly int kTreeLeaf = Shader.PropertyToID("_ShrubTreeLeaf"), kNeedleCard = Shader.PropertyToID("_NeedleCard");
+    static readonly int kTreeLeaf = Shader.PropertyToID("_ShrubTreeLeaf"), kNeedleCard = Shader.PropertyToID("_NeedleCard"),
+        kClusterCard = Shader.PropertyToID("_ClusterCard"), kClump = Shader.PropertyToID("_ShrubClump"),
+        kCrownCentre = Shader.PropertyToID("_ShrubCrownCentre"), kCrownExtents = Shader.PropertyToID("_ShrubCrownExtents");
+
+    // The clump card draws (Task 7b), after SetTree on their block: _ShrubTreeLeaf.x = 2 (cluster card), the atlas,
+    // _ShrubClump (x facing near, y facing far, z underside AO, w crown blend) and the crown box (object space; ShrubSystem
+    // reads its card variant table's rest box instead, = the crown).
+    public static void SetClump(MaterialPropertyBlock m, ShrubSpecies sp, Bounds crown)
+    {
+        if (sp == null) return;
+        Vector4 tl = TreeLeafVector(sp);
+        tl.x = 2f;
+        m.SetVector(kTreeLeaf, tl);
+        if (sp.clusterCard != null) m.SetTexture(kClusterCard, sp.clusterCard);
+        m.SetVector(kClump, ClumpVector(sp));
+        m.SetVector(kCrownCentre, crown.center);
+        m.SetVector(kCrownExtents, Vector3.Max(crown.extents, new Vector3(0.05f, 0.05f, 0.05f)));
+    }
+
+    // _ShrubClump: x facing near, y facing far (0..1), z underside AO, w crown blend
+    public static Vector4 ClumpVector(ShrubSpecies sp) =>
+        new Vector4(Mathf.Clamp01(sp.clumpFacing.x), Mathf.Clamp01(sp.clumpFacing.y), Mathf.Clamp01(sp.clumpUnderAo), Mathf.Clamp01(sp.clumpCrownBlend));
 
     // _ShrubDryLook: x tint jitter, y grain contrast, z value jitter, w 1 when the species has dry wood (else 0: off)
     public static Vector4 DryLookVector(ShrubSpecies sp) =>

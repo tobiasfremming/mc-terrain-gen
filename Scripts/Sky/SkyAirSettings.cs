@@ -39,6 +39,12 @@ public class SkyAirSettings
     [Tooltip("How fast it drifts and changes shape. 1: with the wind, at most 2.5 m/s. 0 = it stands still.")]
     [Range(0f, 3f)] public float fogDrift = 1f;
 
+    [Header("Dust storms")]
+    [Tooltip("How thick the dust is where the weather has some (WindSettings: Dust storms say how often). 1: sight of some 20 m in the worst. 0 = none, and no cost.")]
+    [Range(0f, 2f)] public float dustAmount = 1f;
+    [Tooltip("Most steps along a ray through the storm. Fewer are cheaper; the heads of the wall get coarser.")]
+    [Range(24, 96)] public int dustSteps = 64;
+
     [Header("Beams between leaves")]
     [Tooltip("Light of the sun or the moon in the air under trees, where their shadow breaks it into beams. 0 = none, and no cost; the fog then has its own coarser shafts.")]
     [Range(0f, 3f)] public float leafRays = 1f;

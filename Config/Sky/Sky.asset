@@ -22,6 +22,8 @@ MonoBehaviour:
     air: 1
     ozone: 1
     groundAlbedo: {x: 0.12, y: 0.13, z: 0.1}
+    sunSize: 3
+    moonSize: 4
     starBrightness: 1
     starDensity: 1
     starTwinkle: 0.48
@@ -30,7 +32,12 @@ MonoBehaviour:
     gain: {x: 0.84, y: 1.6, z: 32}
     adaptSpeed: 3
     dayOnScene: 0.22
+    daySkyOnScene: 0.65
+    dayShadeNeutral: 0.4
+    dayShadeMuted: 0.15
     nightOnScene: 4
+    nightColourLoss: 0.7
+    nightLandDim: 0.35
     driveLight: 1
     moonlight: {x: 0.00065, y: 0.00094, z: 0.00145}
     driveAmbient: 1
@@ -153,6 +160,10 @@ MonoBehaviour:
     shelter:
       serializedVersion: 2
       m_Bits: 4294967295
+    wetness: 1
+    wetDarkening: 0.9
+    wetGloss: 0.6
+    puddles: 0.35
     lightning: 1
     lightningIntensity: 1
     lightningInterval: 9
@@ -166,10 +177,13 @@ MonoBehaviour:
     cloudiness: 0.45
     storminess: 0
     wind: {x: 8, y: 3}
+    choice: 0
     overrideCoverage: -1
     overrideStorm: -1
     overrideRain: -1
     overrideSnow: -1
+    overrideFog: -1
+    overrideDust: -1
   air:
     enabled: 1
     hazeDistanceScale: 10
@@ -183,7 +197,18 @@ MonoBehaviour:
     rayDistanceKm: 90
     moonGain: 1
     raySteps: 12
+    fogAmount: 1
+    fogHeight: 1
+    fogDrift: 1
+    dustAmount: 1
+    dustSteps: 64
+    leafRays: 1
+    leafDamp: 1
+    leafReach: 50
+    sunGlare: 1
     cloudShadows: 0.85
+    coverGrey: 0.75
+    coverStructure: 0.6
     optics: 1
     halo: 1
     sunDogs: 1
@@ -199,13 +224,15 @@ MonoBehaviour:
   - {fileID: 7200000, guid: 633e747a253f41e49da5c39191f6d3ef, type: 3}
   - {fileID: 7200000, guid: 395cbe06e9a24526a896bb674b350979, type: 3}
   - {fileID: 4800000, guid: 5dd8ee9ad4614ff4eb673793adde4ced, type: 3}
+  - {fileID: 4800000, guid: 3f8a6be0d2174b9c95e1d06c4b7a82fd, type: 3}
   - {fileID: 4800000, guid: 4b6cd963773c4ea4a77450a075da7b6e, type: 3}
   - {fileID: 7200000, guid: 762f988208c13f24b889083cb7b31a33, type: 3}
   - {fileID: 7200000, guid: 50d4d5d238bffa741a5c9eea49e073d5, type: 3}
   - {fileID: 7200000, guid: 91a07d80b770fcd4fb7faaa2e4c4be3b, type: 3}
   - {fileID: 4800000, guid: af69b4faa191c89499131c4dfc525c43, type: 3}
+  - {fileID: 7200000, guid: 4fbdce83969447b6853a52620bf6c522, type: 3}
+  - {fileID: 7200000, guid: c167fd0f1c3f4dfa83438df1d57e316f, type: 3}
+  - {fileID: 7200000, guid: 7d1c5e0a94b84f3d8a6f20c3b9e4d571, type: 3}
   - {fileID: 7200000, guid: 81883237f1a941c7954f16d7247e42f5, type: 3}
   - {fileID: 4800000, guid: 876f1d6004a04cc3b4aff7b5ce384093, type: 3}
   - {fileID: 7200000, guid: 2f85d6ce4e014f3083a625a116531c3b, type: 3}
-  - {fileID: 7200000, guid: c167fd0f1c3f4dfa83438df1d57e316f, type: 3}
-  - {fileID: 7200000, guid: 7d1c5e0a94b84f3d8a6f20c3b9e4d571, type: 3}

@@ -1,4 +1,4 @@
-// The one composite pass of the sky (Scripts/Sky/SkyAir.cs): air on the opaque things, clouds, optics, god rays: AirCompose in SkyAir.hlsl. Before and after it: SkyGrade.hlsl. Last the ground fog (SkyFog.hlsl), the beams between leaves (SkyLeafRays.hlsl) and the glare of the sun (SkyGlare.hlsl). Second pass: one pixel, how much of the sun is seen and where the land under it ends.
+// The one composite pass of the sky (Scripts/Sky/SkyAir.cs): air on the opaque things, clouds, optics, god rays: AirCompose in SkyAir.hlsl. Before and after it: SkyGrade.hlsl. Last the ground fog (SkyFog.hlsl), dust storms (SkyDust.hlsl), the beams between leaves (SkyLeafRays.hlsl) and the glare of the sun (SkyGlare.hlsl). Second pass: one pixel, how much of the sun is seen and where the land under it ends.
 Shader "Hidden/Marching Cubes/Sky Composite"
 {
     SubShader
@@ -18,6 +18,7 @@ Shader "Hidden/Marching Cubes/Sky Composite"
             #include "SkyAir.hlsl"
             #include "SkyGrade.hlsl"
             #include "SkyFog.hlsl"
+            #include "SkyDust.hlsl"
             #include "SkyLeafRays.hlsl"
             #include "SkyGlare.hlsl"
 
@@ -67,7 +68,13 @@ Shader "Hidden/Marching Cubes/Sky Composite"
                     [branch] if (_SkyFlashB.x > 0.0001) fog.rgb += (1.0 - fog.a) * 0.65 * SkyLightningGround(float3(_AirEye.y, _AirEye.x, _AirEye.z)) * _SkyExposure.x;
                     x = lerp(x, x * fog.a + fog.rgb, seen);
                 }
-                [branch] if (_SkyLeafOn.x > 0.5) x += SkyLeafRays(uv, depth == _AirDepthParams.w ? 1e9 : 1.0 / max(1e-7, _AirDepthParams.x * depth + _AirDepthParams.y));
+                [branch] if (_SkyDustOn.x > 0.5) x = SkyDustOver(x, uv, depth);
+                [branch] if (_SkyLeafOn.x > 0.5)
+                {
+                    float to = depth == _AirDepthParams.w ? 1e9 : 1.0 / max(1e-7, _AirDepthParams.x * depth + _AirDepthParams.y); float3 beams = SkyLeafRays(uv, to);
+                    [branch] if (_SkyDustOn.x > 0.5) beams *= SkyDustThrough(uv, min(to, 25.0));
+                    x += beams;
+                }
                 [branch] if (i.sun.r + i.more.y > 0.0) { SkyGlareIn g; g.at = i.at; g.sun = i.sun; g.more = i.more; x += SkyGlare(normalize(AirRay(uv)), g); }
                 // the camera's picture has 6 bits a colour (blue 5): the prototype's dither, one step of it
                 float n = frac(52.9829189 * frac(dot(p.xy, float2(0.06711056, 0.00583715)))) - 0.5;
@@ -88,6 +95,7 @@ Shader "Hidden/Marching Cubes/Sky Composite"
             #define SKY_COMPOSE
             #include "SkyAir.hlsl"
             #include "SkyFog.hlsl"
+            #include "SkyDust.hlsl"
             #include "SkyGlare.hlsl"
             float4 Vert(uint id : SV_VertexID) : SV_POSITION { return GetFullScreenTriangleVertexPosition(id); }
             float4 Frag() : SV_Target { return SkyGlareLook(); }

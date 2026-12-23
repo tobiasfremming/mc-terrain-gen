@@ -101,8 +101,8 @@ namespace WorldBuild
                 }
                 before = size; beforeCell = dx; if (level < s.steps.Length - 1) continue;
 
-                Route(99); var sediment = new float[n]; Cells(size, i => sediment[i] = outlet[i] != 0 ? 0f : 0.25f * target[i] * gain[i] * (1f + 2f * (1f - can[i])) * dx * dx); fixed (float* ps = sediment) fixed (int* pr = receiver, pd = order) Flow.Accumulate(pr, pd, count, ps);
-                w = new World { size = size, cell = dx, height = z, flow = q, sediment = sediment, rain = rain, temperature = temp, canyon = can, dolomite = dol, ruggedness = rug, sand = new float[n], filled = filled, seaBed = ground, receiver = receiver, order = order, outlet = new bool[n], delta = new bool[n], channel = new bool[n] };
+                Route(99); var sediment = new float[n]; var yield = new float[n]; Cells(size, i => sediment[i] = yield[i] = outlet[i] != 0 ? 0f : 0.25f * target[i] * gain[i] * (1f + 2f * (1f - can[i])) * dx * dx); fixed (float* ps = sediment) fixed (int* pr = receiver, pd = order) Flow.Accumulate(pr, pd, count, ps);
+                w = new World { size = size, cell = dx, height = z, flow = q, sediment = sediment, rain = rain, temperature = temp, canyon = can, dolomite = dol, ruggedness = rug, sand = new float[n], filled = filled, seaBed = ground, yield = yield, receiver = receiver, order = order, outlet = new bool[n], delta = new bool[n], channel = new bool[n] };
                 for (int i = 0; i < n; i++) w.outlet[i] = outlet[i] != 0;
             }
             return w;

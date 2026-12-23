@@ -1,0 +1,151 @@
+// The dust storms of Scripts/Sky/SkyDust.cs. Line, Shape and Light bake the storm in the frame of its front, a slab a frame, into a set that is shown when it is
+// whole; March (a quarter of the picture's size, from 300 m on) and Air (froxels, the first 300 m) run for every camera. SkyDust.hlsl lays both over the picture.
+#pragma kernel Line
+#pragma kernel Shape
+#pragma kernel Light
+#pragma kernel March
+#pragma kernel Air
+#define SKY_COMPOSE
+#include "SkyAir.hlsl"
+#include "SkyDust.hlsl"
+Texture3D<float> _DustShape; float _DustSlab, _DustSteps;
+float4 _DustLampAt[8], _DustLampLight[8], _DustLampWay[8]; float _DustLamps;     // xyz place, w 1 / range^2; rgb light at 1 m, w spot: offset; xyz where a spot shines, w spot: scale
+RWTexture2D<float2> _LineOut; RWTexture3D<float> _ShapeOut; RWTexture3D<float2> _VolOut; RWTexture2D<float4> _FarOut; RWTexture2D<float> _FarKmOut; RWTexture3D<float4> _AirOut;
+
+// ---- baked ----
+// Its line bulges, but where the camera is it stands where the weather has it
+float LineOff(float l, float t) { return 1500.0 * DustNoise(float3(l / 17000.0, 0.31, t / 9000.0)) + 620.0 * DustNoise(float3(l / 5200.0, 0.77, t / 3000.0)); }
+[numthreads(8, 1, 1)] void Line(uint3 id : SV_DispatchThreadID)
+{
+    float l = _DustBox.x + ((id.x + 0.5) / 512.0 - 0.5) * _DustBox.y, t = _DustLook.y;
+    float off = LineOff(l, t) - LineOff(_DustBox.x, t) - (l - _DustBox.x) * (l - _DustBox.x) / 30000.0;
+    float tall = 0.42 + 1.05 * smoothstep(0.25, 0.75, DustNoise(float3(l / 21000.0, 0.13, t / 12000.0))) + 0.50 * (DustNoise(float3(l / 6500.0, 0.55, t / 5000.0)) - 0.5);
+    _LineOut[uint2(id.x, 0)] = float2(off, max(0.35, tall));
+}
+float3 BoxAt(uint3 id, float3 n) { float3 u = (id + 0.5) / n; return float3(_DustBox.x + (u.x - 0.5) * _DustBox.y, u.y * _DustBox.w, u.z * _DustBox.z - DUST_AHEAD); }     // along, up, behind the front
+[numthreads(4, 4, 4)] void Shape(uint3 id : SV_DispatchThreadID)
+{
+    id.x += (uint)_DustSlab;
+    float3 n; _ShapeOut.GetDimensions(n.x, n.y, n.z); float3 p = BoxAt(id, n); float l = p.x, h = p.y, x = p.z, t = _DustLook.y;
+    float tall = _DustLine.SampleLevel(sky_linear_clamp_sampler, float2((id.x + 0.5) / n.x, 0.5), 0.0).y * _DustFront.w;
+    float top = tall * sqrt(saturate(1.0 - exp(-max(x + 120.0, 0.0) / (0.42 * tall + 60.0))));
+    float e = min(0.75 * x + 30.0 - 45.0 * exp(-h / 35.0), top - h);
+    float3 q = float3(l, h + 0.35 * t * _DustLook.z, -x - 0.25 * t * _DustLook.z); q += 260.0 * (float3(DustNoise(q.yzx / 6100.0), DustNoise(q.zxy / 5300.0 + 0.4), DustNoise(q / 6900.0 + 0.7)) - 0.5);
+    // heads of all sizes: here a few great ones, there many small
+    float a = saturate((h + 60.0) / 260.0), kind = smoothstep(0.30, 0.70, DustNoise(float3(l / 11000.0, h / 6000.0, 0.6))), more = 0.35 + 1.3 * smoothstep(0.3, 0.7, DustNoise(float3(l / 7000.0, h / 3300.0, 0.25)));
+    e += a * (lerp(200.0, 560.0, kind) * DustPuff(q / float3(9000.0, 6500.0, 9000.0)) + lerp(340.0, 230.0, kind) * more * DustPuff(q.zxy / 2900.0 + 0.2) + 190.0 * more * DustPuff(q.yzx / 1150.0 + 0.5));
+    e = max(e, min(0.9 * (x - 420.0), 0.8 * (top - h) - 170.0));      // no way through between the heads
+    _ShapeOut[id] = e;
+}
+[numthreads(4, 4, 4)] void Light(uint3 id : SV_DispatchThreadID)
+{
+    id.x += (uint)_DustSlab;
+    float3 n; _VolOut.GetDimensions(n.x, n.y, n.z); float3 p = BoxAt(id, n); float2 F = _DustFront.xy, S = float2(-F.y, F.x);
+    float3 to = float3(dot(_DustToLight.xz, S), max(_DustToLight.y, 0.03), -dot(_DustToLight.xz, F)), box = float3(_DustBox.y, _DustBox.w, _DustBox.z); float sum = 0.0, a = 0.0;
+    for (int i = 0; i < 6; i++)
+    {
+        float b = 2600.0 * pow((i + 1.0) / 6.0, 2.2); float3 q = p + to * 0.5 * (a + b); float e = _DustShape.SampleLevel(sky_linear_clamp_sampler, float3((q.x - _DustBox.x) / box.x + 0.5, q.y / box.y, (q.z + DUST_AHEAD) / box.z), 0.0);
+        sum += (b - a) * min(0.02, DUST_BAKED * DustSigma(e, q.y)) * (q.y < box.y); a = b;
+    }
+    _VolOut[id] = float2(_DustShape[id], sum);
+}
+// ---- every frame ----
+float3 DustSource(float3 p, float mu, float tau, float deep)      // light that dust there sends to the eye
+{
+    float ahead = 0.10 * DustHG(mu, 0.86) + 0.28 * DustHG(mu, 0.65) + 0.62 * DustHG(mu, 0.15), foot = max(max(_DustHaze.w, exp(-0.55 * tau)), lerp(0.26, 1.0, saturate((p.y + 40.0) / 700.0))), day = smoothstep(0.0, 0.40, _DustToLight.y);
+    float3 s = _DustSun.rgb * foot * (1.45 * DUST_SKIN * ahead * exp(-1.1 * DUST_K * tau) + 0.022 * DUST_BODY * exp(-0.13 * DUST_K * tau));
+    s += DustDark() * _DustSun.rgb * _DustHaze.z * lerp(0.35, 1.0, day) * DUST_BODY * lerp(DUST_BODY, 1.0, 0.10) * exp(-0.015 * tau) * smoothstep(60.0, 700.0, deep);
+    return s + DustDark() * DustSkyIn() * lerp(0.27 * DUST_BODY * DUST_BODY * float3(1.0, 0.95, 0.7), 0.52 * DUST_BODY * lerp(DUST_BODY, 1.0, 0.5), exp(-max(deep, 0.0) / 90.0)) * lerp(max(lerp(0.40, 0.65, DustNear()), _DustHaze.w), 1.0, saturate(p.y / 450.0));
+}
+// The thin haze, in one go: its way from a to b along the ray, and the sun's way down to the middle of it
+void DustHazeOn(float3 eye, float3 d, float a, float b, float mu, float wall, inout float3 L, inout float T)
+{
+    if (_DustHaze.x <= 0.0 || b <= a) return;
+    float H = _DustHaze.y, y0 = max(eye.y + d.y * a, 0.0), k = d.y / H, len = b - a, way = _DustHaze.x * exp(-y0 / H) * (abs(k * len) > 0.01 ? (1.0 - exp(clamp(-k * len, -20.0, 20.0))) / k : len), t = exp(-max(way, 0.0));
+    float mid = max(0.0, y0 + d.y * min(len, 0.7 / max(_DustHaze.x, 1e-6)) * 0.5), tau = _DustHaze.x * H * exp(-mid / H) / max(_DustToLight.y, 0.06);
+    float ahead = 0.02 * DustHG(mu, 0.90) + 0.18 * DustHG(mu, 0.70) + 0.80 * DustHG(mu, 0.20);
+    L += T * (1.0 - t) * (_DustSun.rgb * lerp(0.33 + 0.35 * DustNear(), 1.0, exp(-0.35 * DUST_K * wall)) * (1.25 * DUST_SKIN * ahead * exp(-float3(0.55, 1.45, 2.6) * tau) + 0.022 * DUST_BODY * exp(-0.2 * DUST_K * tau)) + DustSkyIn() * 0.36 * DUST_BODY * lerp(DUST_BODY, 1.0, 0.5)); T *= t;
+}
+[numthreads(8, 8, 1)] void March(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_DustSmall.xy)) return;
+    float3 eye, d; float len; float2 uv = (id.xy + 0.5) / _DustSmall.xy; DustRay(uv * 2.0 - 1.0, eye, d, len); int2 px = int2(uv * _AirSize.xy);
+    float4 zs = float4(_AirDepth[px], _AirDepth[px + int2(-2, 1)], _AirDepth[px + int2(1, -2)], _AirDepth[px + int2(-1, -1)]); float zz = ((id.x + id.y) & 1) ? min(min(zs.x, zs.y), min(zs.z, zs.w)) : max(max(zs.x, zs.y), max(zs.z, zs.w));      // by turns the farthest and the nearest thing
+    float most = DustMetres(zz, len), mu = dot(d, _DustToLight.xyz);
+    float3 L = 0.0; float T = 1.0, t = DUST_AIR * len, far = 0.0;      // far: how far off what is seen lies, by its share. Not the first touch: a thin wisp before the wall would take the air from all behind it
+    [branch] if (_DustLook.w > 0.5 && t < most)
+    {
+        // only where the ray meets the box of the wall
+        float2 F = _DustFront.xy; float s0 = _DustFront.z - dot(eye.xz, F), ds0 = -dot(d.xz, F), lo = -DUST_AHEAD - 900.0, end = most;
+        if (d.y > 0.0) end = min(end, (_DustBox.w - eye.y) / d.y);
+        if (abs(ds0) > 1e-4) { float a = (lo - s0) / ds0, b = (_DustBox.z + 3000.0 - s0) / ds0; if (ds0 > 0.0) t = max(t, a); else end = min(end, a); if (ds0 > 0.0) end = min(end, max(b, t)); }
+        else if (s0 < lo) end = 0.0;
+        float last = 0.0, deep = 0.0, jump = 0.0; float3 at = eye + d * t; int i;
+        [loop] for (i = 0; i < (int)_DustSteps && t < end && T > 0.012; i++)
+        {
+            float3 p = eye + d * t, v = DustVol(p); float e = v.x;
+            if (e > 25.0 && jump > 20.0) { t -= 0.6 * jump; jump *= 0.4; continue; }      // the jump went too deep
+            [branch] if (e < -90.0) { jump = max(-0.62 * (e + 60.0), 24.0 + 0.012 * t); t += jump; at = p; last = v.y; continue; }
+            jump = 0.0; float fade = saturate(1.8 - t / 9000.0);
+            [branch] if (e < 260.0 && fade > 0.0) { float2 q = float2(dot(p.xz, float2(-F.y, F.x)), v.z); float3 r = float3(q.x, p.y + 0.35 * _DustLook.y * _DustLook.z, q.y); e += fade * saturate((p.y + 60.0) / 260.0) * (105.0 * DustPuff(r / 470.0 + 0.7) + 44.0 * DustPuff(r.zxy / 180.0) + (t < 1500.0 ? 26.0 * DustPuff(r.yzx / 84.0) : 0.0)); }
+            float ds = max(15.0, 0.0065 * t) + 0.30 * abs(min(e, 120.0)) * (e < 0.0) + 0.10 * max(e, 0.0); ds = min(ds, end - t);
+            float g = DustNoise(float3((v.z + _DustLook.y * _DustLook.z) / 2600.0, p.y / 700.0, dot(p.xz, float2(-F.y, F.x)) / 800.0));
+            float sigma = _DustLook.x * DustSigma(e, p.y) * saturate(0.35 + 1.5 * (g - 0.15)), tr = exp(-sigma * ds);
+            if (sigma > 1e-5) { L += T * (1.0 - tr) * DustSource(p, mu, v.y, v.x); far += T * (1.0 - tr) * t; T *= tr; }
+            t += ds; last = v.y; at = p; deep = v.x;
+        }
+        // out of steps in the thick of it: the rest is as what was seen last, and as thick as it is there. In thin dust the sky still shows
+        [branch] if (i == (int)_DustSteps && t < end)
+        {
+            float3 p = eye + d * t; float tr = exp(-_DustLook.x * 0.7 * DustSigma(DustVol(p).x, p.y) * (end - t)); L += T * (1.0 - tr) * DustSource(at, mu, last, deep); far += T * (1.0 - tr) * t; T *= tr;
+        }
+        T = saturate((T - 0.013) / 0.987);      // the march ends there: nothing shines through a whole wall, the sun disc least of all
+    }
+    float first = T < 0.999 ? lerp(most, far / (1.0 - T), smoothstep(0.0, 0.6, 1.0 - T)) : most;
+    float3 H = 0.0; float Th = 1.0, mid = 0.5 * min(DUST_AIR * len + first, 4000.0); DustHazeOn(eye, d, DUST_AIR * len, min(first, 40000.0), mu, _DustLook.w > 0.5 ? DustVol(eye + d * mid).y : 0.0, H, Th);      // the wall may stand between it and the sun
+    [branch] if (T < 0.999) { SkyHaze a = SkyHazeTo(_AirEye.x, d, first * 0.00010); L = L * a.T + 0.25 * a.light * _SkyExposure.x * (1.0 - T); }
+    _FarOut[id.xy] = float4(H + Th * L, T * Th); _FarKmOut[id.xy] = min(most, 45000.0) * 0.001;
+}
+// Light of the lamps near the camera in the dust between a and b of the ray: 1 / distance^2 over the way in one go, so no lamp falls between two slices
+float3 DustLamps(float3 at, float3 d, float a, float b, float sigma)
+{
+    float3 sum = 0.0;
+    [loop] for (int i = 0; i < (int)_DustLamps; i++)
+    {
+        float3 to = _DustLampAt[i].xyz - at; float m = dot(to, d), h = sqrt(max(dot(to, to) - m * m, 0.0)); h = max(h, 0.15 + 0.012 * max(m, 0.0)); float n = clamp(m, a, b);
+        float3 back = to - d * n; float r2 = max(dot(back, back), 0.01), f = saturate(1.0 - r2 * r2 * _DustLampAt[i].w * _DustLampAt[i].w), s = saturate(dot(-back, _DustLampWay[i].xyz) / sqrt(r2) * _DustLampWay[i].w + _DustLampLight[i].w);
+        sum += _DustLampLight[i].rgb * (f * f * s * s * exp(-sigma * sqrt(r2)) * (atan((b - m) / h) - atan((a - m) / h)) / (h * (b - a)));
+    }
+    return sum * 0.06 * DUST_BODY;
+}
+[numthreads(8, 8, 1)] void Air(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_DustSmall.zw)) return;
+    float3 eye, d; float len; DustRay((id.xy + 0.5) / _DustSmall.zw * 2.0 - 1.0, eye, d, len); float mu = dot(d, _DustToLight.xyz), T = 1.0, z0 = 0.0; float3 L = 0.0; float2 W = _DustWind.xy, side = float2(-W.y, W.x); float along = dot(d.xz, W) * dot(d.xz, W), dense = DustDense();      // looking along the long bands they would be one dark tunnel: there, and where one sees but 20 m, short ones race by
+    [loop] for (int k = 0; k < (int)DUST_SLICES; k++)
+    {
+        float u = (k + 1.0) / DUST_SLICES, z1 = DUST_AIR * u * u * u, t = 0.5 * (z0 + z1) * len, ds = (z1 - z0) * len; float3 p = eye + d * t;
+        [branch] if (T > 0.003 && p.y > -600.0)
+        {
+            float seen = T, wall = 0.0, thick = _DustHaze.x * exp(-max(p.y, 0.0) / max(_DustHaze.y, 1.0));
+            [branch] if (_DustLook.w > 0.5)
+            {
+                float3 v = DustVol(p); wall = v.y;
+                [branch] if (v.x > 0.0)
+                {
+                    // gusts, long along the wind: bands of thicker and thinner dust that race by
+                    float2 q = float2(dot(p.xz, W) - _DustLook.y * _DustLook.z, dot(p.xz, side)); float h = max(p.y, 0.0);
+                    float g = DustNoise(float3(q.x / 900.0, h / 260.0, q.y / 330.0)), g2 = DustNoise(float3(q.x / 230.0, h / 48.0 + 0.4, q.y / 75.0)), gust = saturate((0.62 * g + 0.38 * g2 - 0.28) * 2.6);
+                    float sigma = _DustLook.x * DustSigma(v.x, h) * lerp(0.85, 0.42 + 1.4 * gust * gust, saturate(1.6 - t / 170.0)) * lerp(0.10, 1.0, smoothstep(7.0, 32.0, t)) * lerp(0.25, 1.0, smoothstep(-30.0, 330.0, v.z)), tr = exp(-sigma * ds);      // the ground at the feet stays in sight
+                    float2 bend = 110.0 * (float2(g2, DustNoise(float3(q.x / 210.0 + 0.6, h / 130.0, q.y / 170.0))) - 0.5);      // or a band is a straight-edged wedge that runs to one point
+                    float band = 0.35 * g2 + 0.65 * DustNoise(float3(q.x / 520.0 + 0.3, (h + bend.y) / 190.0, (q.y + bend.x) / 150.0)), quick = max(along, 0.65 * dense);
+                    [branch] if (quick > 0.05) band = lerp(band, DustNoise(float3(q.x / 150.0, h / 38.0 + 0.7, q.y / 45.0)), quick);
+                    L += T * (1.0 - tr) * DustSource(p, mu, v.y, v.x) * lerp(1.0, lerp(lerp(2.5, 1.5, along), lerp(0.30, 0.60, along), smoothstep(0.33, 0.64, band)), lerp(0.35, 1.0, _DustHaze.w) * saturate(1.6 - t / 170.0)); T *= tr; thick += _DustLook.x * DustSigma(v.x, h);      // for lamps without the thinning near the eye
+                }
+            }
+            DustHazeOn(eye, d, z0 * len, z1 * len, mu, wall, L, T);
+            [branch] if (_DustLamps > 0.5) L += seen * (1.0 - exp(-thick * ds)) * DustLamps(_DustEye.xyz, d, z0 * len, z1 * len, thick);
+        }
+        _AirOut[uint3(id.xy, k)] = float4(L, T); z0 = z1;
+    }
+}

@@ -174,9 +174,24 @@ SPECIES = {
             # joint fillets (Task 3e): forks grown together, not tubes stuck into tubes
             jointFillet=True,
             jointBlend=0.8,
+            # clump cards (Task 7b, research 2026-12-23-foliage-clumps §4.1): leaf-cluster cards on the pad hulls make
+            # the crown full; ~5k loose leaves stay over them for the near edge
+            clumpCards=True,
+            clumpCardSize=V(0.7, 1.1),
+            clumpCoverage=1.6,
+            clumpCardFill=0.38,             # gen_cluster_atlas.py: Cluster_Oak.png alpha >= 0.5 share of a card
+            clumpUnderside=0.5,
+            leavesOverClumps=5000,
+            maxClumpCards=3000,             # the big crowns (seeds 3-5, 28: ~6-7k cards at 0.7-1.1 m) get bigger cards
         ),
     ),
 }
+SPECIES['OakTree']['species'].update(
+    clusterCard=tex('Textures/Shrub/Cluster_Oak.png'),
+    clumpFacing=V(0.2, 0.7),                # tangent-plane near, 70 % camera-facing far
+    clumpUnderAo=0.5,
+    clumpCrownBlend=0.35,
+)
 
 # OakTreeCalm (look round 1): "some oaks that don't look as deformed" - the same grammar and limb character (crooked,
 # lumpy, kinked: not smooth cones), a straighter bole and milder kinks (defines), little twist, mild gnarl, rare damage.
@@ -219,9 +234,20 @@ PINE_SPECIES = dict(
     leafShape=2,                               # ShrubLeafShape.NeedleCard
     needleCard=tex('Textures/Shrub/Needle_Pine_Card.png'),
     cardAspect=0.45,
+    clusterCard=tex('Textures/Shrub/Cluster_Pine.png'),   # clump cards (Task 7b, research §4.2)
+    clumpFacing=V(0.0, 0.3),                   # pads lie flat: never fully camera-facing
+    clumpUnderAo=0.4,                          # strong underside darkening
+    clumpCrownBlend=0.35,
 )
 
 PINE_BUILD = dict(
+    clumpCards=True,                           # clump cards (Task 7b, research §4.2): cards follow the flat pads
+    clumpCardSize=V(0.9, 1.2),                 # our pine pads are ~3x the research's area estimate: bigger cards and
+    clumpCoverage=1.5,                         # 1.5 from the cards alone (the rim needles add the rest) hold ~1-2k
+    clumpCardFill=0.47,                        # gen_cluster_atlas.py: Cluster_Pine.png
+    clumpUnderside=0.5,
+    leavesOverClumps=4500,
+    maxClumpCards=1500,
     ringSidesByLevel=[32, 10, 6, 4, 3],        # 32: lifelines / plates; [1] >= 10 (Task 5)
     ringSpacingMin=0.2,                        # many limbs: thin wood gets few rings (cost, Task 10)
     ringSpacingRadii=0.6,

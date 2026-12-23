@@ -1,5 +1,5 @@
 // The sun as the eye sees it: a soft glow and a few fine uneven rays over everything, as strong as the sun is seen (Scripts/Sky/SkyAir.cs, SKY.md). A faint glow
-// round the moon. SkyGlareLook runs once a camera, into one pixel; SkyGlare in the composite. After SkyAir.hlsl (SKY_COMPOSE) and SkyFog.hlsl.
+// round the moon. SkyGlareLook runs once a camera, into one pixel; SkyGlare in the composite. After SkyAir.hlsl (SKY_COMPOSE), SkyFog.hlsl and SkyDust.hlsl.
 #ifndef MC_SKY_GLARE_INCLUDED
 #define MC_SKY_GLARE_INCLUDED
 
@@ -52,6 +52,7 @@ float SkyGlareShare(float3 c, float radius)
         sum += free * (_AirParts.x > 0.5 ? _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).x : 1.0);
     }
     [branch] if (_SkyFogOn.x > 0.5) sum *= SkyFogAt(saturate(q.xy * 0.5 + 0.5), 1e9).a;
+    [branch] if (_SkyDustOn.x > 0.5) sum *= pow(SkyDustThrough(saturate(q.xy * 0.5 + 0.5), 1e9), 1.75);      // of the sun's own light dust takes more
     return inside * sum / 48.0;
 }
 float4 SkyGlareLook()

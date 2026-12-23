@@ -75,6 +75,7 @@ public sealed partial class GemsWater
             for (int k = from; k < fed.Count; k++) fed[k] = new GemsFlow.Spring { cell = fed[k].cell, gives = f.gives / (fed.Count - from) };
         }
         _run.springs = fed.ToArray(); _lipGave = 0f; _reshaped.Clear(); _hurry = _wearDue = 0f; _show = new int[_run.blocks * _run.blocks]; _patched = new bool[_show.Length];
+        _sight = new GemsSight(n, _cell, new Vector2(_groundRect.x, _groundRect.y), seaLevel); _sight.LookAll(ground, levels);
         _tiles = (n + kPage - 1) / kPage; _dirty = new bool[_tiles * _tiles];
         Texture2D Stage(TextureFormat f) => new Texture2D(kPage, kPage, f, false, true) { hideFlags = HideFlags.HideAndDontSave };
         for (int k = 0; k < kStages; k++) { _stageG[k] = Stage(TextureFormat.RGFloat); _stageL[k] = Stage(TextureFormat.RGFloat); _stageF[k] = Stage(TextureFormat.RGBAHalf); }
@@ -341,6 +342,7 @@ public sealed partial class GemsWater
                 Vector2 run = !wet ? Vector2.zero : 0.5f * (f.Side(q) + new Vector2(f.Side(q - 1).x, f.Side(q - _n).y)) / Mathf.Max(f.depth[q], 0.05f); float speed = run.magnitude;
                 Ease(q * 4, run.x, calm); Ease(q * 4 + 1, run.y, calm); Ease(q * 4 + 2, 0.8f * Mathf.Clamp01((speed - 0.9f) / 1.6f) * full, calm);
             }
+        if (some) _sight.Look(block, _gd, _lv);
         if (some && !_patched[block]) { _patched[block] = true; _bare0.Add(block); }
     }
 
@@ -644,6 +646,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
     void OnDisable() { RenderPipelineManager.beginCameraRendering -= OnCamera; Dismiss(); }
     void OnCamera(ScriptableRenderContext _, Camera c)
     {
+        Bounce(c);
         if (!lens || _lensPass == null || _wet <= 0f && !(_under > -0.3f) || c != Camera.main) return;
         c.GetUniversalAdditionalCameraData().scriptableRenderer.EnqueuePass(_lensPass);
     }

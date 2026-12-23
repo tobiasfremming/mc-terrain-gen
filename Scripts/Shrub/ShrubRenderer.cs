@@ -75,6 +75,12 @@ public class ShrubRenderer : MonoBehaviour
     public Vector2 farShading = new Vector2(4f, 30f);
     [Tooltip("m: leaves turn toward the eye between these (fixed near, so they never swim when walked around).")]
     public Vector2 billboard = new Vector2(8f, 35f);
+    [Tooltip("Clump cards (GPU trees Task 7b; a species built with clumpCards): the cards' thinning (start m, end m, keep fraction at the end); kept cards grow by 1 / sqrt(keep), at most 1.7.")]
+    public Vector3 cardThin = new Vector3(ShrubTreeScale.CardThinStart, ShrubTreeScale.CardThinEnd, ShrubTreeScale.CardKeepFar);
+    [Tooltip("Clump cards: the loose leaves' thinning over them (start, end, keep at the end; replaces thinStart / thinEnd / keepFar).")]
+    public Vector3 looseLeafThin = new Vector3(ShrubTreeScale.LooseThinStart, ShrubTreeScale.LooseThinEnd, ShrubTreeScale.LooseKeepFar);
+    [Tooltip("Clump cards: m from the eye within which the loose leaves cast shadows (the cards cast to the shadow distance).")]
+    public float looseLeafShadowDistance = ShrubTreeScale.LooseShadowDistance;
 
     [Header("Bark LOD")]
     [Tooltip("m from the eye to the shrub's centre: LOD0 -> LOD1 (~1/3 triangles), LOD1 -> LOD2 (~1/10).")]
@@ -153,7 +159,12 @@ public class ShrubRenderer : MonoBehaviour
     // lists (near | far | shadow), 17 counter words + the same-size args, the core index buffer (near 240 | far 144)
     GraphicsBuffer _cores, _coreBind, _coreVisible, _coreCounters, _coreArgs, _coreIndices;
     MaterialPropertyBlock _mpbCoreNear, _mpbCoreFar, _mpbCoreShadow;
-    readonly int[] _i4Core = new int[4];
+    readonly int[] _i4Core = new int[4], _i4Card = new int[4];
+    // clump cards (ShrubData.Cards; GPU trees Task 7b): records, visible lists (near | far | shadow), 17 counter words +
+    // the same-size args; drawn with leafMaterial and the leaf index buffer. _cardBounds: their rest box (object space).
+    GraphicsBuffer _cards, _cardVisible, _cardCounters, _cardArgs;
+    MaterialPropertyBlock _mpbCardNear, _mpbCardFar, _mpbCardShadow;
+    Bounds _cardBounds;
     bool _windFrozen;                // windStep is off and the frozen (dt = 0) step has run
     CommandBuffer _windCmd, _cullCmd;   // reused every frame (Step, Cull)
     MaterialPropertyBlock _mpbNear, _mpbFar, _mpbShadow, _mpbBarkA, _mpbBarkB;
@@ -231,6 +242,7 @@ public class ShrubRenderer : MonoBehaviour
         windScale = s.windScale; trampleScale = s.trampleScale; trampleHeight = s.trampleHeight;
         thinStart = s.thinStart; thinEnd = s.thinEnd; keepFar = s.keepFar; lodDistance = s.lodDistance;
         farShading = s.farShading; billboard = s.billboard;
+        cardThin = s.cardThin; looseLeafThin = s.looseLeafThin; looseLeafShadowDistance = s.looseLeafShadowDistance;
         barkLodDistances = s.barkLodDistances; barkLodFade = s.barkLodFade;
         occlusionDepthMargin = s.occlusionDepthMargin;
     }
@@ -360,6 +372,20 @@ public class ShrubRenderer : MonoBehaviour
             _mpbCoreNear = new MaterialPropertyBlock(); _mpbCoreFar = new MaterialPropertyBlock(); _mpbCoreShadow = new MaterialPropertyBlock();
         }
 
+        if (_data.Cards.Length > 0)
+        {
+            int nk = _data.Cards.Length;
+            _cards = new GraphicsBuffer(GraphicsBuffer.Target.Structured, nk, ShrubLeaf.Stride);
+            _cards.SetData(_data.Cards);
+            _cardVisible = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3 * nk, 4);
+            _cardCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, CounterWords, 4);
+            _cardArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
+            _cardArgs.SetData(new uint[CounterWords]);
+            _mpbCardNear = new MaterialPropertyBlock(); _mpbCardFar = new MaterialPropertyBlock(); _mpbCardShadow = new MaterialPropertyBlock();
+            ShrubSystemCpu.RestBounds(_data, out Vector3 bc, out Vector3 be);
+            _cardBounds = new Bounds(bc, 2f * be);
+        }
+
         _kStep = windCompute.FindKernel("CSStep");
         _kClear = windCompute.FindKernel("CSLeafClear");
         _kCull = windCompute.FindKernel("CSLeafCull");
@@ -379,6 +405,7 @@ public class ShrubRenderer : MonoBehaviour
         R(ref _leaves); R(ref _visible); R(ref _counters); R(ref _args); R(ref _leafIndices); R(ref _statsCounters);
         R(ref _parts); R(ref _partVisible); R(ref _partCounters); R(ref _partArgs); R(ref _partIndices); R(ref _statsPartCounters);
         R(ref _cores); R(ref _coreBind); R(ref _coreVisible); R(ref _coreCounters); R(ref _coreArgs); R(ref _coreIndices);
+        R(ref _cards); R(ref _cardVisible); R(ref _cardCounters); R(ref _cardArgs);
         _partCountsCache = null; _partCountsPending = false;
         BarkVertsSubmitted = 0; BarkShadowCasters = 0; SegmentsStepped = 0;
         _windCmd?.Release(); _windCmd = null;
@@ -434,6 +461,7 @@ public class ShrubRenderer : MonoBehaviour
     // when the core material is missing), and the cores draw when they have a material.
     bool ShellOn => _data != null && _data.Cores.Length > 0;
     bool CoresActive => _cores != null && coreMaterial != null;
+    bool CardsActive => _cards != null;
 
     void LateUpdate()
     {
@@ -448,6 +476,7 @@ public class ShrubRenderer : MonoBehaviour
 
         // the farthest the wind can carry a tip (composed bends up to ~2 rad at the top): Expand grows the size, so this is 1 x reach on every side
         Bounds lb = _data.Bounds;
+        if (CardsActive) lb.Encapsulate(_cardBounds);   // a card's corner can stand past its volume
         float reach = 0.35f * _data.Height + 0.5f;
         lb.Expand(2f * reach);
         _drawBounds = TransformBounds(o2w, lb);
@@ -592,7 +621,8 @@ public class ShrubRenderer : MonoBehaviour
             cmd.SetComputeVectorParam(cs, kThin, ThinParams());
             cmd.SetComputeVectorArrayParam(cs, kFrustum, _planeVec);
             cmd.SetComputeVectorParam(cs, kShadowSweep, new Vector4(sunDir.x, sunDir.y, sunDir.z, shadowVisible ? sweep : 0f));
-            cmd.SetComputeFloatParam(cs, kShadowDist, shadowDist);
+            // clump cards: the loose leaves cast only near (the cards cast to the shadow distance)
+            cmd.SetComputeFloatParam(cs, kShadowDist, CardsActive ? Mathf.Min(shadowDist, Mathf.Max(0f, looseLeafShadowDistance)) : shadowDist);
             cmd.SetComputeVectorParam(cs, kCoreCull, CoreCullParams());
             BindHiZ(cmd, cam, camVisible && hiZ);
             cmd.SetComputeBufferParam(cs, _kCull, kLeaves, _leaves);
@@ -666,6 +696,36 @@ public class ShrubRenderer : MonoBehaviour
             }
             cmd.CopyBuffer(_coreCounters, _coreArgs);
         }
+
+        // clump cards (Task 7b): the same kernels on the card records (read as leaves: the moved twig point, reach +
+        // bend) with the cards' own thinning, into their near / far / shadow lists; cast to the full shadow distance
+        if (CardsActive)
+        {
+            int nk = _data.Cards.Length;
+            cmd.SetComputeIntParam(cs, kLeafCount, nk);
+            _i4Card[0] = NearIndexCount; _i4Card[1] = FarIndexCount; _i4Card[2] = NearIndexCount; _i4Card[3] = 0;
+            cmd.SetComputeIntParams(cs, kIndexCounts, _i4Card);   // cached (params would allocate per call)
+            cmd.SetComputeBufferParam(cs, _kClear, kCounters, _cardCounters);
+            cmd.DispatchCompute(cs, _kClear, 1, 1, 1);
+            if (camVisible || shadowVisible)
+            {
+                cmd.SetComputeVectorParam(cs, kEye, eye);
+                cmd.SetComputeVectorParam(cs, kThin, CardThinParams());
+                cmd.SetComputeVectorArrayParam(cs, kFrustum, _planeVec);
+                cmd.SetComputeVectorParam(cs, kShadowSweep, new Vector4(sunDir.x, sunDir.y, sunDir.z, shadowVisible ? sweep : 0f));
+                cmd.SetComputeFloatParam(cs, kShadowDist, shadowDist);
+                cmd.SetComputeVectorParam(cs, kCoreCull, Vector4.zero);
+                BindHiZ(cmd, cam, camVisible && hiZ);
+                cmd.SetComputeBufferParam(cs, _kCull, kLeaves, _cards);
+                cmd.SetComputeBufferParam(cs, _kCull, kVolumes, _volumes);
+                cmd.SetComputeBufferParam(cs, _kCull, kSegments, _segments);
+                cmd.SetComputeBufferParam(cs, _kCull, kSegFramesRO, _segFrames);
+                cmd.SetComputeBufferParam(cs, _kCull, kVisible, _cardVisible);
+                cmd.SetComputeBufferParam(cs, _kCull, kCounters, _cardCounters);
+                cmd.DispatchCompute(cs, _kCull, (nk + 63) / 64, 1, 1);
+            }
+            cmd.CopyBuffer(_cardCounters, _cardArgs);
+        }
     }
 
     // The compute's _ShrubCoreCull for leaves and parts: the species' takeover band and shadow thinning when the cores
@@ -717,9 +777,12 @@ public class ShrubRenderer : MonoBehaviour
         return sun.transform.forward;
     }
 
-    // With a leaf shell the species' coreThinning (start, end, keep) replaces thinStart / thinEnd / keepFar.
+    // With a leaf shell the species' coreThinning (start, end, keep) replaces thinStart / thinEnd / keepFar; with clump
+    // cards the loose leaves' looseLeafThin does.
     Vector4 ThinParams()
     {
+        if (CardsActive)
+            return new Vector4(looseLeafThin.x, Mathf.Max(looseLeafThin.y, looseLeafThin.x + 0.01f), lodDistance, Mathf.Clamp01(looseLeafThin.z));
         if (ShellOn)
         {
             Vector3 c = species.build.coreThinning;
@@ -727,6 +790,10 @@ public class ShrubRenderer : MonoBehaviour
         }
         return new Vector4(thinStart, Mathf.Max(thinEnd, thinStart + 0.01f), lodDistance, keepFar);
     }
+
+    // the clump cards' own thinning (kept cards grow by 1 / sqrt(keep))
+    Vector4 CardThinParams() =>
+        new Vector4(cardThin.x, Mathf.Max(cardThin.y, cardThin.x + 0.01f), lodDistance, Mathf.Clamp(cardThin.z, 0.05f, 1f));
 
     // Enabled GrassBenders whose push reaches this shrub, in GrassBender.Gather's layout: (foot x, z, radius, push),
     // (trail x, z, drag x, z), plus the foot height. Reads the registry without stepping the benders' velocity
@@ -879,6 +946,41 @@ public class ShrubRenderer : MonoBehaviour
         if (_data.Leaves.Length > 0) DrawLeaves(rp, eye, o2w, w2o);
         if (PartsActive) DrawParts(rp, eye, o2w, w2o);
         if (CoresActive) DrawCores(rp, eye, o2w, w2o);
+        if (CardsActive) DrawCards(rp, eye, o2w, w2o);
+    }
+
+    // Clump cards (Task 7b): near + far camera lists without shadows, then the casters; the leaf material and index
+    // buffer, shape 2 (_ShrubTreeLeaf.x), the cards' thinning and the crown box on the block (keys 2 and 3).
+    void DrawCards(RenderParams rp, Vector3 eye, Matrix4x4 o2w, Matrix4x4 w2o)
+    {
+        int nk = _data.Cards.Length;
+        void Bind(MaterialPropertyBlock m, int region)
+        {
+            SetCommon(m, eye, o2w, w2o);
+            m.SetBuffer(kLeaves, _cards);
+            m.SetBuffer(kVisible, _cardVisible);
+            m.SetInteger(kShrubLeafCount, nk);
+            m.SetInteger(kLeafRegion, region);
+            m.SetVector(kThin, CardThinParams());
+            ShrubLook.SetTree(m, species);
+            ShrubLook.SetClump(m, species, _data.Crown);
+        }
+        var lp = rp;
+        lp.material = leafMaterial;
+        lp.shadowCastingMode = ShadowCastingMode.Off;
+        Bind(_mpbCardNear, 0);
+        lp.matProps = _mpbCardNear;
+        Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, 0);
+        Bind(_mpbCardFar, nk);
+        lp.matProps = _mpbCardFar;
+        Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, 1);
+        if (shadows != ShadowCastingMode.Off && leafShadows)
+        {
+            Bind(_mpbCardShadow, 2 * nk);
+            lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+            lp.matProps = _mpbCardShadow;
+            Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, 2);
+        }
     }
 
     // Volume cores: near (42 vertices) + far (26) camera lists without shadows, then the casters (far mesh); keys 2 and 3.

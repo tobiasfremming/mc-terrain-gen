@@ -11,7 +11,7 @@ the thin places and leaves wet ground. A shader that must stay clear of it sets 
 close by where a print has its shape, and a mesh of five rings raised to them, 30 m far.
 - Ground: whatever has a collider, drawn from above (`SnowGround`), when the window moves (every 3 m), a chunk's collider changes, or something else stands there (looked at every 2 s).
   It is made of flat triangles half a metre wide, and even snow on them looked like stairs next to the terrain's smooth normals. So the snow lies over the ground blurred by the width of a cell (`CSSmooth`, `CSRound`,
-  when the ground is drawn): up to 3 cm off it, never under it, and not at stones and edges. The ground reaches 3.75 m further than the window (`Round`), for what counts what lies round a place.
+  when the ground is drawn): never under it, at most 3 cm lower; higher up to 22 cm, where it fills the corner at the foot of a bank, and how steep it is for the snow counts on that ground too: by the triangles there was a heap in every cell along a foot. Near a step no slope explains (beside a stone, over an overhang; `_GroundSmooth`.y) neither: at most 3 cm. Where a bare stone stands in snow the sheet goes on under it instead of up its side. The ground reaches 3.75 m further than the window (`Round`), for what counts what lies round a place.
 - Texels belong to places in the world: prints never move.
 - Trails are remembered (`SnowPrints`): not texels but every press, 44 bytes, the newest 100,000, for this run only; of many on one spot the last two. The windows are made
   of tiles (`SnowTiles`). One that comes in is laid and gets all its prints in one frame (one dispatch, a list of prints), the nearest first; until then it does not
@@ -78,6 +78,6 @@ its own) and tiles as in snow. What a foot pushes away stands round it as a wall
 - Under snow (`SandUnderSnow.hlsl`): the snow lies in their shape, deeper in a hollow and thinner on a wall, the less so the deeper it is; `CSCompose` and `SnowTerrain.shader` both ask for it.
   Colliders and terrain stay as they are, and `FootprintEmitter` is quiet there (`quietTerrainPrints`).
 
-Pictures and times without the Editor: `Tools~/SkyHarness/snow_picture.py`, `snow_far_picture.py` (far out, with grass), `snow_field_picture.py` (`--cells 0.5 --view dunes`: on flat triangles; `--sand`: over prints in sand; `--test`: stayed against remembered, a much trodden place, the slider down and up), `snow_cost.py`,
+Pictures and times without the Editor: `Tools~/SkyHarness/snow_picture.py`, `snow_far_picture.py` (far out, with grass), `snow_field_picture.py` (`--cells 0.5 --view dunes`: on flat triangles, `--bank 1 --view bank`: the foot of a wall, `--bank 2 --view stones,under`: stones, one over an overhang, `--rings`: through the drawn mesh; `--sand`: over prints in sand; `--test`: stayed against remembered, a much trodden place, the slider down and up), `snow_cost.py`,
 `snow_land_picture.py` (a range the wind has swept; its input comes from SnowLand, run in a console).
 Sand: `sand_field_picture.py` (how much lies round the prints; `--test`: made against remembered), `sand_pass_picture.py` (the pass itself, with depth priming as URP has it, and its times).

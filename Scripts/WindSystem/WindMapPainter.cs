@@ -2,7 +2,7 @@ using System;
 using UnityEngine;
 
 public enum WindMapView { Speed, Pressure, Storms, Moisture, Elevation, Turbulence, Shelter, Valleys, Updraft, Roughness, StrongWind, TreeSuitability,
-    Weather, Temperature, Humidity, Instability, Fronts, Cover, Rain, Thunder, Fog, SnowDepth }
+    Weather, Temperature, Humidity, Instability, Fronts, Cover, Rain, Thunder, Fog, SnowDepth, Dust, StormGust }
 
 // Asks the worker to paint its grid too (Result.pixels). scale 0: no picture.
 public struct WindMapPaint
@@ -26,6 +26,7 @@ public static class WindMapPainter
     static readonly Color[] kWater = { C(0x1C, 0x22, 0x2C), C(0x2A, 0x5C, 0xA8), C(0x6A, 0xC8, 0xF0) };
     static readonly Color[] kThunder = { C(0x1C, 0x1C, 0x24), C(0xA8, 0x30, 0x28), C(0xFF, 0xE0, 0x70) };
     static readonly Color[] kFog = { C(0x1C, 0x1E, 0x26), C(0xC0, 0xA8, 0xDC) };
+    static readonly Color[] kDust = { C(0x1E, 0x1C, 0x1A), C(0x8A, 0x5A, 0x2C), C(0xF0, 0xC0, 0x70) };
     static readonly Color kSea = C(0x27, 0x45, 0x66);
 
     static Color C(int r, int g, int b) => new Color(r / 255f, g / 255f, b / 255f, 1f);
@@ -49,7 +50,7 @@ public static class WindMapPainter
         WindMapView.Temperature => (-30f, 36f, "deg C at sea level"),
         WindMapView.Fronts => (-1f, 1f, "cold front, warm front"),
         WindMapView.SnowDepth => (0f, 100f, "cm"),
-        WindMapView.Weather => (0f, 1f, "white cloud, blue rain, cyan snowfall, red thunder, violet fog, white ground snow"),
+        WindMapView.Weather => (0f, 1f, "white cloud, blue rain, cyan snowfall, red thunder, violet fog, white ground snow, orange dust"),
         _ => (0f, 1f, ""),
     };
 
@@ -61,6 +62,7 @@ public static class WindMapPainter
         WindMapView.Rain or WindMapView.Humidity => Ramp(kWater, t),
         WindMapView.Thunder or WindMapView.Instability => Ramp(kThunder, t),
         WindMapView.Fog => Ramp(kFog, t),
+        WindMapView.Dust => Ramp(kDust, t),
         WindMapView.Elevation => Ramp(kLand, t),
         WindMapView.TreeSuitability => Ramp(kTrees, t),
         _ => Ramp(kGrey, t),
@@ -85,7 +87,7 @@ public static class WindMapPainter
     static float[] Field(WindMapView v, WeatherMap m) => v switch
     {
         WindMapView.Temperature => m.temperature, WindMapView.Humidity => m.humidity, WindMapView.Instability => m.instability, WindMapView.Fronts => m.front, WindMapView.Cover => m.cover,
-        WindMapView.Rain => m.rain, WindMapView.Thunder => m.thunder, WindMapView.Fog => m.fog, WindMapView.SnowDepth => m.snow, _ => null,
+        WindMapView.Rain => m.rain, WindMapView.Thunder => m.thunder, WindMapView.Fog => m.fog, WindMapView.SnowDepth => m.snow, WindMapView.Dust => m.dust, WindMapView.StormGust => m.gust, _ => null,
     };
 
     // What a satellite and a rain radar would show together.
@@ -95,6 +97,7 @@ public static class WindMapPainter
         c = Color.LerpUnclamped(c, new Color(0.92f, 0.95f, 1f), 0.8f * Mathf.Clamp01(m.Read(m.snow, p) / 15f));
         c = Color.LerpUnclamped(c, new Color(0.80f, 0.82f, 0.85f), 0.85f * WeatherRules.Smooth(0.2f, 0.85f, m.Read(m.cover, p)));
         c = Color.LerpUnclamped(c, new Color(0.72f, 0.60f, 0.86f), 0.8f * m.Read(m.fog, p));
+        c = Color.LerpUnclamped(c, new Color(0.86f, 0.52f, 0.20f), 0.9f * WeatherRules.Smooth(0.03f, 0.6f, m.Read(m.dust, p)));
         float share = WeatherRules.SnowShare(m.Read(m.temperature, p) - 0.0065f * Mathf.Max(0f, s.ground));
         c = Color.LerpUnclamped(c, Color.LerpUnclamped(new Color(0.10f, 0.32f, 0.85f), new Color(0.35f, 0.82f, 0.95f), share), Mathf.Clamp01(1.3f * m.Read(m.rain, p)));
         return Color.LerpUnclamped(c, new Color(0.92f, 0.15f, 0.10f), m.Read(m.thunder, p));

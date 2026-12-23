@@ -76,7 +76,7 @@ public sealed class SnowField : ISoftGround
         _prints = prints;
         _landOf = new int[_wide.Count]; _s = s; _cs = s.compute; _kSmooth = _cs.FindKernel("CSSmooth"); _kRound = _cs.FindKernel("CSRound"); _kCompose = _cs.FindKernel("CSCompose"); _kPress = _cs.FindKernel("CSPress"); _kFine = _cs.FindKernel("CSFine"); _kPressFine = _cs.FindKernel("CSPressFine");
         _top = Make("Snow, top", N); _thick = Make("Snow, thickness", N); _press = Make("Snow, prints", N); _fineTop = Make("Snow, top close by", FineN); _finePress = Make("Snow, prints close by", FineN);
-        _ground = new SnowGround(s.groundShader, N + 2 * Round); _smooth = Make("Snow, ground, round", (N + 2 * Round) / 4); _round = Make("Snow, ground under it", N + 2 * Round);
+        _ground = new SnowGround(s.groundShader, N + 2 * Round); _smooth = Make("Snow, ground, round", (N + 2 * Round) / 4, GraphicsFormat.R32G32_SFloat); _round = Make("Snow, ground under it", N + 2 * Round);
         _feetBuffer = new ComputeBuffer(MaxList, 64);
         _material = new Material(s.surfaceShader) { hideFlags = HideFlags.HideAndDontSave };
         _mesh = TheMesh();
@@ -84,9 +84,9 @@ public sealed class SnowField : ISoftGround
         s_active = this;
     }
 
-    static RenderTexture Make(string name, int n)
+    static RenderTexture Make(string name, int n, GraphicsFormat format = GraphicsFormat.R32_SFloat)
     {
-        var t = new RenderTexture(n, n, 0, GraphicsFormat.R32_SFloat) { name = name, enableRandomWrite = true, filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Repeat, hideFlags = HideFlags.HideAndDontSave };
+        var t = new RenderTexture(n, n, 0, format) { name = name, enableRandomWrite = true, filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Repeat, hideFlags = HideFlags.HideAndDontSave };
         t.Create();
         return t;
     }
@@ -353,7 +353,7 @@ public sealed class SnowField : ISoftGround
     }
     void Under(CommandBuffer cmd, int k, Texture wet, Texture floor)
     {
-        cmd.SetComputeTextureParam(_cs, k, kMap, Map != null ? Map : Texture2D.blackTexture); cmd.SetComputeTextureParam(_cs, k, kGround, _ground.Texture); cmd.SetComputeTextureParam(_cs, k, kRound, _round); cmd.SetComputeTextureParam(_cs, k, kWaterWet, wet); cmd.SetComputeTextureParam(_cs, k, kWaterFloor, floor);
+        cmd.SetComputeTextureParam(_cs, k, kMap, Map != null ? Map : Texture2D.blackTexture); cmd.SetComputeTextureParam(_cs, k, kGround, _ground.Texture); cmd.SetComputeTextureParam(_cs, k, kRound, _round); cmd.SetComputeTextureParam(_cs, k, kSmooth, _smooth); cmd.SetComputeTextureParam(_cs, k, kWaterWet, wet); cmd.SetComputeTextureParam(_cs, k, kWaterFloor, floor);
     }
 
     // For GrassScatter.compute's cull, which drops blades that lie under the snow (Shaders/Snow/SnowGrass.hlsl). Without snow: bound all the same, and off.

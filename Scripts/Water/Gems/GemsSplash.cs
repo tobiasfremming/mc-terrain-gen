@@ -11,7 +11,7 @@ public sealed class GemsSplash
     const int kMost = 16384;
     struct Bit { public Vector4 at, go, how; }   // place and birth (s); speed and life (s); size (m), kind, chance 0..1, height of the water it falls back on
 
-    readonly Bit[] _bits = new Bit[kMost]; int _next, _fresh; float _last = -1f, _now; readonly System.Random _r = new System.Random(11);
+    readonly Bit[] _bits = new Bit[kMost]; int _next, _fresh, _live; float _last = -1f, _now; readonly System.Random _r = new System.Random(11);
     readonly GraphicsBuffer _buffer; readonly Material _mat; readonly Mesh _mesh; readonly GameObject _go;
     readonly List<(float when, Vector4 what)> _falling = new List<(float, Vector4)>();
     static readonly int kBits = Shader.PropertyToID("_GemsBits"), kNow = Shader.PropertyToID("_GemsNow");
@@ -31,22 +31,24 @@ public sealed class GemsSplash
             t[k++] = i * 4; t[k++] = i * 4 + 2; t[k++] = i * 4 + 1; t[k++] = i * 4 + 1; t[k++] = i * 4 + 2; t[k++] = i * 4 + 3;
         }
         _mesh = new Mesh { name = "Gems splash", indexFormat = IndexFormat.UInt32, hideFlags = HideFlags.HideAndDontSave, vertices = v, triangles = t, bounds = new Bounds(Vector3.zero, Vector3.one * 1000f) };
-        _mesh.UploadMeshData(true);
+        _mesh.subMeshCount = 2; Range(0, 0, 0); Range(1, 0, 0);
         _go = new GameObject("Splash") { layer = GemsWater.WaterLayer, hideFlags = HideFlags.DontSave }; _go.transform.SetParent(under, false);
-        _go.AddComponent<MeshFilter>().sharedMesh = _mesh; var r = _go.AddComponent<MeshRenderer>(); r.sharedMaterial = _mat; r.shadowCastingMode = ShadowCastingMode.Off; r.lightProbeUsage = LightProbeUsage.Off; _go.SetActive(false);
+        _go.AddComponent<MeshFilter>().sharedMesh = _mesh; var r = _go.AddComponent<MeshRenderer>(); r.sharedMaterials = new[] { _mat, _mat }; r.shadowCastingMode = ShadowCastingMode.Off; r.lightProbeUsage = LightProbeUsage.Off; _go.SetActive(false);
     }
 
     public void Throw(Kind kind, Vector3 at, Vector3 v, float size, float life, float level, float when)
     {
         // what is thrown up comes down again: it lasts until it is back in the water, and never takes the place of one still in the air
         float lands = kind == Kind.Drop || kind == Kind.Clump ? Lands(kind, at.y, v.y, level - 0.5f * size) : 0f; life = Mathf.Max(life, lands * 1.2f);
-        for (int tries = 0; ; tries++) { ref var old = ref _bits[_next]; if (old.at.w + old.go.w < _now) break; if (tries == 12) return; _next = (_next + 1) % kMost; _fresh = Mathf.Min(_fresh + 1, kMost); }
+        for (int tries = 0; ; tries++) { ref var old = ref _bits[_next]; if (old.at.w + old.go.w < _now) break; if (tries == 12) return; Onwards(); }
         _bits[_next] = new Bit { at = new Vector4(at.x, at.y, at.z, when), go = new Vector4(v.x, v.y, v.z, life), how = new Vector4(size, (float)kind, R(0f, 1f), level) };
-        _next = (_next + 1) % kMost; _fresh = Mathf.Min(_fresh + 1, kMost); _last = Mathf.Max(_last, when + life);
+        Onwards(); _last = Mathf.Max(_last, when + life);
         if (kind == Kind.Mist || kind == Kind.Bubble || _falling.Count > 300 || R(0f, 1f) > (kind == Kind.Clump ? 0.35f : 0.12f)) return;
         float t = lands;
         _falling.Add((when + t, new Vector4(at.x + v.x * t * 0.8f, at.z + v.z * t * 0.8f, kind == Kind.Clump ? 0.13f + size * 0.5f : 0.10f, kind == Kind.Clump ? 0.05f : 0.018f)));
     }
+
+    void Onwards() { _next = (_next + 1) % kMost; _fresh = Mathf.Min(_fresh + 1, kMost); _live = Mathf.Min(_live + 1, kMost); }
 
     // Seconds until it is down at `level`, with the air's drag, as GemsSplash.shader flies it.
     static float Lands(Kind kind, float y, float up, float level)
@@ -126,13 +128,23 @@ public sealed class GemsSplash
 
     public void Show(float now)
     {
-        _now = now;
+        _now = now; Trim(now);
         bool any = _last > now; if (_go.activeSelf != any) _go.SetActive(any);
         _mat.SetFloat(kNow, now); if (_fresh == 0) return;
         int from = _next - _fresh;
         if (from >= 0) _buffer.SetData(_bits, from, from, _fresh); else { _buffer.SetData(_bits, from + kMost, from + kMost, -from); if (_next > 0) _buffer.SetData(_bits, 0, 0, _next); }
         _fresh = 0;
     }
+    // Only from the oldest that still flies to the newest is drawn: in two pieces where that goes round the end of the list.
+    void Trim(float now)
+    {
+        for (; _live > 0; _live--) { ref var b = ref _bits[(_next - _live + kMost) % kMost]; if (b.at.w + b.go.w >= now) break; }
+        int from = (_next - _live + kMost) % kMost, one = Mathf.Min(_live, kMost - from); if (from == _from && _live == _drawn) return;
+        _from = from; _drawn = _live; Range(0, from, one); Range(1, 0, _live - one);
+    }
+    int _from, _drawn;
+    void Range(int piece, int from, int count) => _mesh.SetSubMesh(piece, new SubMeshDescriptor(from * 6, count * 6) { bounds = new Bounds(Vector3.zero, Vector3.one * 1000f), vertexCount = kMost * 4 },
+        MeshUpdateFlags.DontRecalculateBounds | MeshUpdateFlags.DontValidateIndices | MeshUpdateFlags.DontNotifyMeshUsers | MeshUpdateFlags.DontResetBoneBounds);
 
     public Material Look => _mat;
     public void Release()

@@ -8,7 +8,7 @@ using UnityEngine.Rendering.Universal;
 
 // Rain and snow (SkyWeather owns it). Far: what falls out of the clouds is a map seen from above (SkyPrecip.compute CSSource, renewed in strips), out of which
 // the curtains of every camera are marched at a quarter of its size and read back for the ground near the camera (RainAt). Near: drops and flakes in a box round
-// the camera, carried by _WindTex. When nothing can fall nothing is dispatched, drawn or kept.
+// the camera, carried by _WindTex; in a dust storm no rain falls and the same box holds sand. When nothing can fall nothing is dispatched, drawn or kept.
 public sealed class SkyPrecip
 {
     public const int MapSize = 1024, Strip = 64, Ground = 32, Cover = 32;
@@ -22,7 +22,7 @@ public sealed class SkyPrecip
         kRight = Id("_PrRight"), kUp = Id("_PrUp"), kForward = Id("_PrForward"), kSize = Id("_PrSize"), kEye = Id("_PrEye"), kDepthParams = Id("_PrDepthParams"), kDepth = Id("_PrDepth"),
         kColorIn = Id("_PrColorIn"), kSunIn = Id("_PrSunIn"), kColorOut = Id("_PrColorOut"), kSunOut = Id("_PrSunOut"), kCloudData = Id("_SkyCloudData"),
         kDrops = Id("_PrDrops"), kCover = Id("_PrCover"), kBoxMin = Id("_PrBoxMin"), kBoxSize = Id("_PrBoxSize"), kMove = Id("_PrMove"), kWind = Id("_PrWind"), kWindTex = Id("_WindTex"),
-        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"), kLightGain = Id("_PrLight"), kSunGain = Id("_PrSunLight"), kUpLight = Id("_PrUpLight"), kSideLight = Id("_PrSideLight"),
+        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"), kLightGain = Id("_PrLight"), kSunGain = Id("_PrSunLight"), kUpLight = Id("_PrUpLight"), kSideLight = Id("_PrSideLight"), kSand = Id("_PrSand"), kSandLight = Id("_PrSandLight"), kSandRun = Id("_PrSandRun"),
         kL = Id("_SkyFallL"), kG = Id("_SkyFallG"), kD = Id("_SkyFallD"), kN = Id("_SkyFallN"), kFall = Id("_SkyRainFall"), kLook = Id("_SkyRainLook"), kArea = Id("_SkyRainArea"), kMap = Id("_SkyRainMap"),
         kOutTex = Id("_SkyPrecipTex"), kOutSun = Id("_SkyPrecipSun"), kOutSize = Id("_SkyPrecipSize");
     static int Id(string s) => Shader.PropertyToID(s);
@@ -57,7 +57,7 @@ public sealed class SkyPrecip
     public void Off()
     {
         FreeMaps(); FreeDrops();
-        Rain = Snow = 0f; Curtains = false;
+        Rain = Snow = _fallsRain = _fallsSnow = 0f; Curtains = false;
         Shader.SetGlobalVector(kOutSize, Vector4.zero);
     }
 
@@ -72,7 +72,7 @@ public sealed class SkyPrecip
     // ---- frame --------------------------------------------------------------------------------------------------------
 
     double _seconds;
-    float _idle, _seaLevel;
+    float _idle, _seaLevel, _fallsRain, _fallsSnow, _sandRun;
 
     internal void Tick(in SkyFrame f, SkyWeatherSettings s, SkyWeather w, CommandBuffer cmd, bool now)
     {
@@ -82,10 +82,11 @@ public sealed class SkyPrecip
         else if (_maps[0] != null) FreeMaps();
         if (!Curtains || !_mapReady) Shader.SetGlobalVector(kOutSize, Vector4.zero);
 
-        Vector2 want = s.precipitation ? At(f.camera, w.Grid) : Vector2.zero;
+        Vector2 want = s.precipitation ? Falling(f.camera, w.Grid) : Vector2.zero;
         if (s.precipitation && SkyWeather.Clouds.On && w.Hand.Falls >= 0f) want = new Vector2(Mathf.Max(0f, w.Hand.rain), Mathf.Max(0f, w.Hand.snow));
         float ease = now ? 1f : 1f - Mathf.Exp(-f.dt / 1.5f);
-        Rain = Settle(Rain, want.x, ease); Snow = Settle(Snow, want.y, ease);
+        _fallsRain = Settle(_fallsRain, want.x, ease); _fallsSnow = Settle(_fallsSnow, want.y, ease);
+        float left = SkyDust.RainLeft(f.camera); Rain = _fallsRain * left; Snow = _fallsSnow * left;      // by hand too: none in thick dust
         Drops(f, s, w, cmd, now);
     }
     static float Settle(float a, float b, float t) { a = Mathf.Lerp(a, b, t); return a < 0.002f && b <= 0f ? 0f : a; }
@@ -246,7 +247,8 @@ public sealed class SkyPrecip
     }
 
     // x rain, y snow, 0..1
-    internal Vector2 At(Vector3 world, SkyWeatherGrid grid)
+    internal Vector2 At(Vector3 world, SkyWeatherGrid grid) => SkyDust.RainLeft(world) * Falling(world, grid);
+    Vector2 Falling(Vector3 world, SkyWeatherGrid grid)      // without the dust that keeps it off
     {
         if (!SkyWeather.Clouds.On || _cs == null) return Vector2.zero;     // no rain out of a clear sky
         var km = new Vector2(world.x, world.z) * 0.001f;
@@ -353,8 +355,10 @@ public sealed class SkyPrecip
     {
         float under = Mathf.Clamp01((_lowest - f.cameraKm) * 10f);     // none above the clouds
         float rain = s.drops * Rain * (_lowest < 50f ? under : 1f), snow = s.flakes * Snow * (_lowest < 50f ? under : 1f);
-        int pool = Mathf.Max(s.drops, s.flakes), count = Mathf.Min(pool, Mathf.CeilToInt(rain + snow));
-        if (count < 8 || _cs == null || _material == null || s.dropOpacity <= 0f)
+        float cover = SkyDust.Cover, sand = cover > 0f ? cover * Mathf.Lerp(0.4f, 1f, SkyDust.Strength) * s.sandGrains + cover * s.sandPuffs : 0f;
+        // the buffer has room for the sand all the time, but without dust only the drops and flakes are moved
+        int falls = Mathf.Max(s.drops, s.flakes), pool = Mathf.Max(falls, s.sandGrains + s.sandPuffs), used = sand > 0f ? pool : falls, count = Mathf.Min(used, Mathf.CeilToInt(rain + snow + sand));
+        if (count < 8 || _cs == null || _material == null || s.dropOpacity <= 0f && sand <= 0f)
         {
             Particles = 0;
             if (_drops != null && (_idle += f.dt) > 10f) FreeDrops();
@@ -365,7 +369,7 @@ public sealed class SkyPrecip
         {
             FreeDrops();
             _pool = pool;
-            _drops = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool, 32);
+            _drops = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool, 32); _drops.SetData(new byte[32 * pool]);      // seed 0: a particle that has not been
             _coverBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Cover * Cover, 4);
             _fresh = true;
         }
@@ -396,14 +400,18 @@ public sealed class SkyPrecip
             Vector4 g = field.GlobalVector; wind = new Vector3(g.x, 0f, g.y);
         }
         wind.y = _lift;
+        // a storm by hand may stand in a light wind: its sand still flies
+        var share = new Vector4(sand / Mathf.Max(1e-3f, rain + snow + sand), Mathf.Clamp(10f * cover / Mathf.Max(1f, new Vector2(wind.x, wind.z).magnitude), 1f, 3f), s.sandPuffs / Mathf.Max(1f, s.sandGrains + s.sandPuffs), s.sandSize);
+        cmd.SetComputeVectorParam(_cs, kSand, share); _material.SetVector(kSand, share); _material.SetVector(kSandLight, SkyDust.GrainLight);
+        float blows = new Vector2(wind.x, wind.z).magnitude; _sandRun = Mathf.Repeat(_sandRun + 0.93f * blows * share.y * Mathf.Min(f.dt, 0.05f), 100000f); _material.SetVector(kSandRun, new Vector4(blows > 0.1f ? wind.x / blows : 1f, blows > 0.1f ? wind.z / blows : 0f, _sandRun, 0f));
         cmd.SetComputeVectorParam(_cs, kBoxMin, min);
         cmd.SetComputeVectorParam(_cs, kBoxSize, new Vector4(2f * s.reach, kHigh, 2f * s.reach, restart ? 1f : 0f));
-        cmd.SetComputeVectorParam(_cs, kMove, new Vector4(Mathf.Min(f.dt, 0.05f), _share, pool, (float)(_seconds % 600.0)));
+        cmd.SetComputeVectorParam(_cs, kMove, new Vector4(Mathf.Min(f.dt, 0.05f), _share, used, (float)(_seconds % 600.0)));
         cmd.SetComputeVectorParam(_cs, kWind, new Vector4(wind.x, wind.y, wind.z, kCoverCell));
         cmd.SetComputeTextureParam(_cs, _particles, kWindTex, tex ? field.WindTexture : Texture2D.blackTexture);
         cmd.SetComputeBufferParam(_cs, _particles, kDrops, _drops);
         cmd.SetComputeBufferParam(_cs, _particles, kCover, _coverBuffer);
-        cmd.DispatchCompute(_cs, _particles, (pool + 63) / 64, 1, 1);
+        cmd.DispatchCompute(_cs, _particles, (used + 63) / 64, 1, 1);
 
         _material.SetBuffer(kDrops, _drops);
         _material.SetVector(kDraw, new Vector4(count, _share, 1f / 32f, (float)(_seconds % 600.0)));

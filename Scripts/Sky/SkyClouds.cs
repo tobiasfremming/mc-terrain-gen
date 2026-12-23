@@ -546,7 +546,7 @@ public sealed class SkyClouds : ISkyModule
         d.right = right / p.m00; d.up = up / p.m11; d.forward = right * (p.m02 / p.m00) + up * (p.m12 / p.m11) - back;
         d.size = new Vector4(w, h, fw, fh);
         d.trace = s.reference ? new Vector4(1f, 1f, 0f, 0f) : new Vector4(2f, 2f, s_x[phase], s_y[phase]);
-        d.tile = new Vector4(0f, 0f, s.reference ? 0f : Mathf.Repeat((v.frame >> 2 & 1023) * Golden, 1f), s.reference ? 100f : Drawn >= 3 ? s.steps * 4 / 3 : s.steps);
+        d.tile = new Vector4(0f, 0f, s.reference ? 0f : Mathf.Repeat((v.frame >> 2 & 1023) * Golden, 1f), s.reference ? 100f : (Drawn >= 3 ? s.steps * 4 / 3 : s.steps) / (SkyDust.Hides > 0.98f ? 2 : 1));      // in a dust storm nobody sees them
         d.eye = new Vector4(Mathf.Max(0.002f, (at.y - f.seaLevel) * 0.001f), 0.52f * 2f / (p.m11 * fh), (at - _camera).sqrMagnitude < 1e4f ? 1f : 0f, 0f);
         d.look = new Vector4(s.lightGain, s.silver, s.glow, s.skyLight);
         d.origin = new Vector4((at.x - f.camera.x) * 0.001f, (at.z - f.camera.z) * 0.001f, 0f, 0f);

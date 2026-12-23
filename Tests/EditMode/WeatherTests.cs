@@ -63,7 +63,7 @@ namespace TerrainGen.Tests
                 for (int c = 0; c < a.cover.Length; c++)
                 {
                     Assert.AreEqual(b.cover[c], a.cover[c], "the same whatever was before"); Assert.AreEqual(b.temperature[c], a.temperature[c]);
-                    foreach (var f in new[] { a.cover, a.rain, a.thunder, a.fog, a.wet, a.humidity, a.instability }) Assert.IsTrue(f[c] >= 0f && f[c] <= 1f, "0..1: " + f[c]);
+                    foreach (var f in new[] { a.cover, a.rain, a.thunder, a.fog, a.wet, a.humidity, a.instability, a.dust, a.gust }) Assert.IsTrue(f[c] >= 0f && f[c] <= 1f, "0..1: " + f[c]);
                     Assert.IsTrue(a.temperature[c] > -80f && a.temperature[c] < 60f); Assert.IsTrue(a.snow[c] >= 0f);
                     clear = Mathf.Min(clear, a.cover[c]); thick = Mathf.Max(thick, a.cover[c]);
                 }
@@ -88,6 +88,48 @@ namespace TerrainGen.Tests
                 off = Mathf.Max(off, Mathf.Abs(p.cover - ahead[next].cover)); Assert.AreEqual(p.temperature, ahead[next].temperature, 2.5f); next++;
             }
             Assert.Less(off, 0.25f, "cover foretold and come"); Assert.Less(worst, 0.12f, "largest change of cover in two seconds");
+        }
+
+        [Test]
+        public void Dust_OnlyFromDryLand_AndSwitchesOff_AndLeavesTheRestAsItWas()
+        {
+            WindModel With(float wind, float haboobs) { var from = Model(); var p = from.p.Clone(); p.dustWind = wind; p.haboobs = haboobs; return new WindModel(from.map, p); }
+            var m = With(5f, 1f); var sim = new WeatherSim(m); var o = new WeatherMap(m.world.w, m.world.h); var none = new WeatherSim(With(500f, 0f)); var q = new WeatherMap(o.w, o.h);
+            sim.Start(20 * m.p.DaySeconds, o); none.Start(20 * m.p.DaySeconds, q); float dry = 0f, off = 0f, wet = 0f; bool same = true;
+            for (int s = 0; s < 150; s++)
+            {
+                while (!sim.Work(o)) { } while (!none.Work(q)) { }
+                for (int c = 0; c < o.dust.Length; c++)
+                {
+                    if (m.weather.cells[c].dusty > 0.9f) dry = Mathf.Max(dry, o.dust[c]); if (c % o.w > 0.9f * o.w) wet = Mathf.Max(wet, o.dust[c]);
+                    off = Mathf.Max(off, q.dust[c]); same &= o.thunder[c] == q.thunder[c] && o.rain[c] == q.rain[c] && o.cover[c] == q.cover[c] && o.gust[c] == q.gust[c];
+                }
+            }
+            Assert.Greater(dry, 0.4f, "a storm over the desert"); Assert.Less(wet, 0.05f, "none over the wet land"); Assert.AreEqual(0f, off, "switched off"); Assert.IsTrue(same, "dust changes no rain and no thunder");
+        }
+
+        [Test]
+        public void Dust_AHaboobNeedsThunder()
+        {
+            var from = Model(); var p = from.p.Clone(); p.dustWind = 500f; var m = new WindModel(from.map, p); var sim = new WeatherSim(m); var o = new WeatherMap(m.world.w, m.world.h);
+            sim.Start(100 * m.p.DaySeconds, o); float dust = 0f, gust = 0f; bool before = true;
+            for (int s = 0; s < 500; s++)
+            {
+                while (!sim.Work(o)) { }
+                float now = 0f, storm = 0f; for (int c = 0; c < o.dust.Length; c++) { now = Mathf.Max(now, o.dust[c]); storm = Mathf.Max(storm, o.gust[c]); }
+                gust = Mathf.Max(gust, storm); before &= now <= dust || gust > 0f; dust = Mathf.Max(dust, now);
+            }
+            Assert.IsTrue(before, "no dust before the first gust"); Assert.Greater(gust, 0.3f); Assert.Greater(dust, 0.05f, "a storm at the desert's edge raises some");
+        }
+
+        [Test]
+        public void StormGust_BoundedAndGoneWithoutThunder()
+        {
+            var m = Model(); var s = m.NewState(); for (int i = 0; i < s.wind.Length; i++) s.wind[i] = new Vector2(8f, 3f); double x = 0.5 * m.frame.WidthM, z = 0.5 * m.frame.HeightM;
+            float Speed(float height) => m.Sample(s, x, z, height).Speed;
+            float bare = Speed(2f), high = Speed(3000f); s.weather = s.NewWeather(); Assert.AreEqual(bare, Speed(2f), "no thunder: the wind as it was");
+            for (int i = 0; i < s.weather.gust.Length; i++) s.weather.gust[i] = 1f;
+            float gusty = Speed(2f); Assert.Greater(gusty, bare + 0.5f * m.p.stormGust); Assert.LessOrEqual(gusty, bare + m.p.stormGust + 0.01f); Assert.AreEqual(high, Speed(3000f), 0.05f, "nothing high up");
         }
 
         [Test]

@@ -18,17 +18,26 @@ int2 _GroundAt, _Tile;
 float4 _Sun, _SunCol, _View;
 float Stone(float2 p, float2 c, float r) { float d = length(p - c); return d < r ? sqrt(r * r - d * d) - 0.35 * r : -1.0; }
 float _LandCell;     // m, over 0: dunes of flat triangles so wide, and no stones
+float _LandBank;     // instead of the dunes: 1 a ledge at the foot of a steep bank, 2 stones on a slope, the first hangs over it, over 2 as 1 with so steep a wall (m a m)
+static const float4 kStones[3] = { float4(-0.6, 0.75, 0.6, 0.80), float4(1.5, 0.10, 0.2, 0.50), float4(2.9, 0.05, 1.6, 0.22) };     // x, middle over the ground, z, radius
 float Dune(float2 p)
 {
+    [branch] if (_LandBank > 0.0)
+    {
+        float q = p.y * 0.94 + p.x * 0.34 + 0.8 * SkyWetNoise(float3(p * 0.13, 5)), wall = max(q, 0.0) - max(q - 3.0, 0.0);
+        return _LandBank == 2.0 ? 0.35 * p.y - 0.18 * p.x + 0.25 * SkyWetNoise(float3(p * 0.4, 1)) : 0.12 * p.y + 0.25 * SkyWetNoise(float3(p * 0.2, 1)) + (_LandBank > 2.0 ? _LandBank : 1.35) * wall + 0.35 * max(q - 3.0, 0.0);
+    }
     float2 q = p + 1.4 * float2(SkyWetNoise(float3(p * 0.11, 3)), SkyWetNoise(float3(p * 0.11, 8))); float u = frac((q.x * 0.94 + q.y * 0.34) / 5.0);
     return 0.15 * (u < 0.7 ? smoothstep(0.0, 0.7, u) : 1.0 - smoothstep(0.7, 1.0, u)) + 1.6 * SkyWetNoise(float3(p.x * 0.07, 1, p.y * 0.07));
 }
-float LandAt(float2 p)
+float LandAt(float2 p, bool stones = true)
 {
     [branch] if (_LandCell > 0.0)
     {
         float2 c = floor(p / _LandCell), f = p / _LandCell - c; float a = Dune(c * _LandCell), d = Dune((c + 1.0) * _LandCell), s = Dune((c + (f.x > f.y ? float2(1, 0) : float2(0, 1))) * _LandCell);
-        return a + (s - a) * max(f.x, f.y) + (d - s) * min(f.x, f.y);
+        float h = a + (s - a) * max(f.x, f.y) + (d - s) * min(f.x, f.y);
+        [branch] if (_LandBank == 2.0 && stones) { [loop] for (int i = 0; i < 3; i++) { float4 k = kStones[i]; float2 o = p - k.xz; float r2 = k.w * k.w - dot(o, o); if (r2 > 0.0) h = max(h, Dune(k.xz) + k.y + sqrt(r2)); } }
+        return h;
     }
     float h = 0.9 * SkyWetNoise(float3(p.x * 0.13, 1, p.y * 0.13)) + 0.22 * SkyWetNoise(float3(p.x * 0.6, 4, p.y * 0.6)) + 0.05 * SkyWetNoise(float3(p.x * 2.3, 9, p.y * 2.3));
     h += 2.6 * smoothstep(5.0, 7.5, p.x + 0.35 * p.y);      // a bank too steep for snow
@@ -46,6 +55,16 @@ float3 CostAt(uint2 id) { float2 uv = (id + 0.5) / float2(1920, 1080); float t =
     SnowShape s = SnowShapeAt(p, away);
     _Out[id.xy] = float4(SkySnowColor(p, s.normalWS, _Sun.xyz, _SunCol.rgb * SnowOwnShade(p, _Sun.xyz, away), s.occlusion, s.pressed), SnowKeep(p));
 }
+// The surface as the mesh has it: rings whose cells double, 96 of them from the middle to the edge, flat triangles between
+float _Rings;
+float TopSeen(float2 p)
+{
+    [branch] if (_Rings < 0.5) return SnowTopAt(p);
+    float2 q = abs(p - _WorldSpaceCameraPos.xz); float cell = 0.0234375 * exp2(clamp(ceil(log2(max(max(q.x, q.y), 0.01) / 2.25)), 0.0, 4.0));
+    float2 c = floor(p / cell), f = p / cell - c; bool fine = cell < 0.03; float2 b = c * cell, d = b + cell, m = b + (f.x > f.y ? float2(cell, 0) : float2(0, cell));
+    float A = fine ? SnowTopAt(b) : SnowTopFar(b), D = fine ? SnowTopAt(d) : SnowTopFar(d), E = fine ? SnowTopAt(m) : SnowTopFar(m);
+    return A + (E - A) * max(f.x, f.y) + (D - E) * min(f.x, f.y);
+}
 float Fine(float3 p) { return SkyWetNoise(p * 9) * .6 + SkyWetNoise(p * 23) * .4; }
 [numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
 {
@@ -56,12 +75,23 @@ float Fine(float3 p) { return SkyWetNoise(p * 9) * .6 + SkyWetNoise(p * 23) * .4
         float cp = cos(_View.y), sp = sin(_View.y), cy = cos(_View.x), sy = sin(_View.x);
         float3 d = float3(uv.x * _View.z, sp + uv.y * _View.z * cp, cp - uv.y * _View.z * sp); d = normalize(float3(d.x * cy + d.z * sy, d.y, d.z * cy - d.x * sy));
         float3 o = _WorldSpaceCameraPos, p = o; float t = 0.2; bool hit = false;
-        [loop] for (int k = 0; k < 170; k++) { p = o + d * t; float h = p.y - max(LandAt(p.xz), SnowTopAt(p.xz)); if (h < 0.0008 * t) { hit = true; break; } t += max(h * 0.42, 0.0012 * t); if (t > 28) break; }
+        int rock = -1, steps = _LandBank == 2.0 ? 600 : 170; float stop = 28;
+        [branch] if (_LandBank == 2.0) { [loop] for (int i = 0; i < 3; i++) { float4 z = kStones[i]; float3 m = o - float3(z.x, Dune(z.xz) + z.y, z.z); float b = dot(m, d), D = b * b - dot(m, m) + z.w * z.w; if (D > 0) { float s0 = -b - sqrt(D); if (s0 > 0 && s0 < stop) { stop = s0; rock = i; } } } }
+        [loop] for (int k = 0; k < steps; k++)
+        {
+            p = o + d * t; float top = TopSeen(p.xz), land = LandAt(p.xz, false);
+            if (_Rings > 0.5 && top > land && p.y < top + 0.01 && SnowKeep(float3(p.x, top, p.z)) <= 0) top = -1e3;
+            float h = p.y - max(land, top); if (h < 0.0008 * t) { hit = true; break; }
+            t += _LandBank == 2.0 ? clamp(h * 0.3, 0.001 * t, 0.05) : max(h * 0.42, 0.0012 * t); if (t > stop) break;
+        }
+        if (!hit && rock >= 0) { hit = true; t = stop; p = o + d * t; } else rock = -1;
         float3 col;
         if (!hit) col = SkyWetSky(d) * 0.9;
         else {
-            float g = LandAt(p.xz), thick = SnowThickAt(p.xz), away = t; float3 sun = _SunCol.rgb;
-            if (SnowTopAt(p.xz) >= g && SnowKeep(p) > 0) {
+            float3 middle = 0; [branch] if (rock >= 0) middle = float3(kStones[rock].x, Dune(kStones[rock].xz) + kStones[rock].y, kStones[rock].z);
+            [branch] if (rock >= 0 && (SnowKeep(p) <= 0 || SnowTopAt(p.xz) < p.y - 0.02)) { float3 n = normalize(p - middle); col = float3(0.09, 0.10, 0.05) * (0.7 + 0.6 * Fine(p)) * (_SunCol.rgb * saturate(dot(n, _Sun.xyz)) + SkyWetSky(n)); } else {
+            float g = LandAt(p.xz, rock >= 0), thick = SnowThickAt(p.xz), away = t; float3 sun = _SunCol.rgb;
+            if (TopSeen(p.xz) >= g - (_LandBank > 0.0 ? 0.002 : 0.0) && SnowKeep(p) > 0) {
                 SnowShape sh = SnowShapeAt(p, away);
                 col = SkySnowColor(p, sh.normalWS, _Sun.xyz, sun * SnowOwnShade(p, _Sun.xyz, away), sh.occlusion, sh.pressed);
             } else {
@@ -77,6 +107,7 @@ float Fine(float3 p) { return SkyWetNoise(p * 9) * .6 + SkyWetNoise(p * 23) * .4
                 float cm = SkySnowDepth(p), k = SandThrough(0.01 * cm); cm = max(max(cm - 100 * (1 - k) * sand.x, 0), 100 * SnowFreshAt(p.xz)); float3 ns = normalize(float3(ng.x / ng.y - k * sand.y, 1, ng.z / ng.y - k * sand.z)), white = 0;
                 w = (SkyWet)0; SnowOnGround(w, p, ng, cm); if (w.snow > 0) col = lerp(col, SkySnowColor(p, ns, _Sun.xyz, sun, 1.0, 0.0), w.snow);
             }
+        }
         }
         col *= _View.w; col = saturate(col * (2.51 * col + 0.03) / (col * (2.43 * col + 0.59) + 0.14));
         sum += pow(col, 1 / 2.2);

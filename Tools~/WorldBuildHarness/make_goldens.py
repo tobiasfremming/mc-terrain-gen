@@ -33,5 +33,16 @@ def climate():
     L=np.load(PROTO+'/data/BD_lookup.npz');k=6;e=np.ascontiguousarray(L['height'][::k,::k]);nz=np.load(PROTO+'/data/big_n.npy')[::k,::k];src=open(PROTO+'/fclimate.py').read().split("if __name__")[0].replace('import wdgpu\n','').replace('_S=wdgpu.SRC','').replace('N=450/1.75','N=450/1.75/%d'%k);g={};exec(src,g);c=g['climate'](e,nz)
     H,W=e.shape;h=e*314/1e6;sea=e<0;lat=np.abs(np.linspace(-1,1,H))[:,None];T=np.clip(1-.8*lat**1.2-np.where(sea,.12+np.clip(-h/.3,0,1)**2*.6,0)+.45*nz[...,0]-np.where(sea,0,np.clip(e/3000,0,1)**1.3*.85)-.34*ss(.74,.96,lat),0,1)
     for n,v in dict(height=e,heat=nz[...,0],wet=nz[...,1],press=nz[...,2],pressure=c['pres'],rain=c['rain'],vapour=c['vap'],temperature=T,wind_x=c['u'],coast=c['coast']).items(): save('c_'+n,v)
+def detail():
+    """how rough the world map's detail is: spread and likeness at 4, 9 and 22 cells, coarse and fine; and the climate noises' spread"""
+    E=np.load(PROTO+'/data/big_E.npy') if os.path.exists(PROTO+'/data/big_E.npy') else np.load('big_E.npy');nz=np.load(PROTO+'/data/big_n.npy');o=[]
+    for s in(8,2.2): d=E-ndi.gaussian_filter(E,s*4.5);o.append([d.std()]+[(d[:,:-k]*d[:,k:]).mean()/d.var() for k in(4,9,22)])
+    save('m_detail',np.array(o));save('m_climate',np.array([nz[...,k].std() for k in range(3)])[None])
+def plates():
+    """psim.py: two plates with a continent each, head on, one hot spot; 96 x 96 cells of 1 km, 6 steps"""
+    import psim;psim.D=1.;y,x=np.mgrid[0:96,0:96].astype(np.float32);L=(x+.12*y>54).astype(int);w=np.maximum(np.clip((20-np.hypot(y-50,x-30))/9,-1,1),np.clip((17-np.hypot(y-42,x-74))/9,-1,1));e=np.where(w>0,170*w,680*w).astype(np.float32)
+    s=psim.Sim(1,5,6,28,dict(L=L,pin=L,e=e));s.v=np.array([[.4,2.4],[-.3,-2.1]]);s.om=np.array([.01,-.015]);s.hot=[(14.,22.,1500.,.1,3)]
+    for i in range(6): s.step(i)
+    h,own,Q=s.height();save('p_plate',L);save('p_land',e);save('p_height',h);save('p_own',own);save('p_volcanism',s.volcanism(own,Q));save('p_collision',s.flux/s.flux.max());save('p_distance',s.dist);print('plates: highest %.0f, lowest %.0f, crushed %.0f km2'%(h.max(),h.min(),s.crush))
 if __name__=='__main__':
-    print('crop: land %.0f%%, highest %.0f, lowest %.0f'%(100*(E>0).mean(),E.max(),E.min()));grid();flow();erosion();climate()
+    print('crop: land %.0f%%, highest %.0f, lowest %.0f'%(100*(E>0).mean(),E.max(),E.min()));only=sys.argv[1:] or ['grid','flow','erosion','climate','plates','detail'];[globals()[k]() for k in only]

@@ -260,6 +260,10 @@ class Device:
                         v = Resource(self, shape, fmt, stride=stride, array=b['Dimension'] == 5); own.append(v)
                     res[n] = v; uavs[slot] = v.view(True)
                 else: raise RuntimeError('%s: this kind of resource (%d) is not supported' % (n, t))
+            # a buffer of other elements than the shader's struct reads and writes past its end: the driver resets the card
+            for b in k.binds:
+                v = textures.get(b['Name']) if b['Type'] == 5 else outputs.get(b['Name']) if b['Type'] in (6, 9, 10, 11) else None
+                if isinstance(v, Resource) and v.stride != b['NumSamples']: raise RuntimeError('%s: elements of %d bytes, the shader has %d' % (b['Name'], v.stride, b['NumSamples']))
             unknown = [n for n in list(textures) + list(outputs) if n not in [b['Name'] for b in k.binds]]
             if groups is None:
                 if not res: raise RuntimeError('the kernel writes nothing that was given in outputs (it writes: %s)' % [b['Name'] for b in k.binds if b['Type'] in (4, 6, 8)])

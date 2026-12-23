@@ -35,7 +35,7 @@ public static class Climate
         Directory.CreateDirectory(dir); var map = Map(root);
         var rows = new List<double[]>[zones.Length]; for (int z = 0; z < rows.Length; z++) rows[z] = new List<double[]>();
         double[] rainBy = null, target = null; bool[] landBy = null; int W = 0, H = 0; double sumU = 0, sumU2 = 0; long nU = 0; var hourly = new double[24]; var gate = new object();
-        double[] wetHours = null, thunderHours = null, clearHours = null; float[] coastBy = null; bool[] warmBy = null;
+        var dustT = new List<double[]>[4]; for (int z = 0; z < 4; z++) dustT[z] = new List<double[]>(); double[] wetHours = null, thunderHours = null, clearHours = null; float[] coastBy = null; bool[] warmBy = null;
         System.Threading.Tasks.Parallel.For(1, seeds + 1, seed =>
         {
             var p = new WindParams { seed = seed }; var m = new WindModel(map, p); var sim = new WeatherSim(m); int w = m.world.w, h = m.world.h, n = w * h;
@@ -50,7 +50,7 @@ public static class Climate
                 }
                 Console.WriteLine("land right after a start (32 starts), clear cloudy rain thunder snow fog: " + string.Join(" ", first.Select(x => x.ToString("P1"))));
             }
-            sim.Start(p.DaySeconds * 100, o);
+            sim.Start(p.DaySeconds * 100, o); var du = new double[n, 6]; var inDust = new bool[n]; var speeds = new List<float>(); var st0 = m.NewState();
             sim.unrest = (c, u) => { uc[c] += u; us[c] += u * u; if (clim.cells[c].land > 0.5f) { su += u; su2 += u * u; nu++; } };
             int steps = (int)(days * p.DaySeconds / sim.step); double hours = sim.step / p.DaySeconds * 24.0;
             var kinds = new int[n, 6]; var mm = new double[n]; var spell = new int[n]; var dry = new int[n]; var wetMost = new int[n]; var dryMost = new int[n]; var wetN = new int[n]; var wetSum = new int[n];
@@ -63,6 +63,12 @@ public static class Climate
                 if (day != today) { today = day; Array.Clear(thunderToday, 0, n); }
                 for (int c = 0; c < n; c++)
                 {
+                    if (clim.cells[c].dusty > 0.3f)
+                    {
+                        float d = o.dust[c]; if (d > 0.1f) du[c, 0]++; if (d > 0.5f) du[c, 1]++;
+                        if (!inDust[c] && d > 0.3f) { inDust[c] = true; if (o.gust[c] > 0.15f) du[c, 3]++; else du[c, 2]++; } else if (d < 0.15f) inDust[c] = false;
+                        if (inDust[c]) du[c, 4]++; du[c, 5] = Math.Max(du[c, 5], d);
+                    }
                     float share = WeatherRules.SnowShare(o.temperature[c] - 0.0065f * clim.cells[c].height), r = o.rain[c];
                     int k = (int)WeatherRules.Kind(o.cover[c], r, share, o.thunder[c], o.fog[c]);
                     kinds[c, k]++; mm[c] += WeatherRules.Millimetres(r) * hours; if (r > 0.08f) rainy[c]++;
@@ -79,6 +85,11 @@ public static class Climate
             var quarter = lc.Select(c => us[c] / steps - uc[c] / steps * uc[c] / steps).ToArray();
             lock (gate)
             {
+                for (int c = 0; c < n; c++)
+                {
+                    float q = clim.cells[c].dusty; if (q <= 0.3f) continue; bool frozen = clim.cells[c].warm - 0.0065f * clim.cells[c].height < 0f; double years = days / 48.0, ev = du[c, 2] + du[c, 3];
+                    dustT[frozen ? 3 : q > 0.95f ? 0 : q > 0.6f ? 1 : 2].Add(new[] { du[c, 0] / steps, du[c, 1] / steps, du[c, 2] / years, du[c, 3] / years, ev > 0 ? du[c, 4] / ev * hours : 0, du[c, 5], thunderDays[c] / years });
+                }
                 Console.WriteLine($"seed {seed}: unrest per place: mean spreads {Math.Sqrt(means.Average(x => x * x) - Math.Pow(means.Average(), 2)):F2} from place to place, {Math.Sqrt(quarter.Average()):F2} in time");
                 W = w; H = h; rainBy ??= new double[n]; target ??= new double[n]; landBy ??= new bool[n]; wetHours ??= new double[n]; thunderHours ??= new double[n]; clearHours ??= new double[n]; coastBy ??= new float[n]; warmBy ??= new bool[n];
                 sumU += su; sumU2 += su2; nU += nu; for (int i = 0; i < 24; i++) hourly[i] += hr[i] / Math.Max(1, inHour[i]);     // some hours have three steps, some two
@@ -115,6 +126,8 @@ public static class Climate
         var km = Enumerable.Range(0, W * H).Select(c => coastBy[c]).ToArray();
         Console.WriteLine("thunder, share of hours, by km from the coast (sea < 0), warm places only: " + string.Join("  ", new[] { (-99, -40), (-40, -20), (-20, -10), (-10, -5), (-5, 0), (0, 5), (5, 10), (10, 20), (20, 40), (40, 99) }.Select(b =>
         { var q = Enumerable.Range(0, W * H).Where(c => warmBy[c] && km[c] >= b.Item1 && km[c] < b.Item2).ToArray(); return $"{b.Item1}..{b.Item2}: {(q.Length == 0 ? 0 : q.Average(c => thunderHours[c])):P1}"; })));
+        Console.WriteLine("| dust | places | hours with haze | hours in a storm | wide blows a game year | haboobs a game year | a storm lasts, h | worst | days with thunder a year |");
+        for (int z = 0; z < 4; z++) if (dustT[z].Count > 0) Console.WriteLine($"| {new[] { "bare", "half bare", "its edge", "frozen" }[z]} | {dustT[z].Count / seeds} | " + string.Join(" | ", Enumerable.Range(0, 7).Select(i => dustT[z].Average(q => q[i]).ToString(i < 2 ? "P1" : "F2"))) + $" | haboobs in the places with most (5 %): {dustT[z].Select(q => q[3]).OrderBy(q => q).ElementAt((int)(0.95 * (dustT[z].Count - 1))):F1}");
         double ht = hourly.Sum(); Console.WriteLine("thunder over land by hour, %: " + string.Join(" ", hourly.Select(x => (100 * x / ht).ToString("F0"))));
         using var f = new BinaryWriter(File.Create(Path.Combine(dir, "climate.bin"))); f.Write(W); f.Write(H); f.Write(5);
         foreach (var a in new[] { target, rainBy, wetHours, clearHours, thunderHours }) foreach (double v in a) f.Write((float)v);
