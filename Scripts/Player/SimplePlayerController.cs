@@ -94,6 +94,7 @@ public class SimplePlayerController : MonoBehaviour
 
     void HandleMove()
     {
+        if (!_cc.enabled) return;   // a lab holds the player until its ground is there
         Vector2 input = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
         if (input.sqrMagnitude > 1f) input.Normalize();
 

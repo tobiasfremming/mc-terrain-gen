@@ -117,6 +117,9 @@ public class ChunkMeshJob
     internal readonly bool[] hasGpuRawFace = new bool[6];
     internal bool hasGpuRawCollision;
 
+    // What the rock gave at the shading probes of this chunk's last build (null: nothing is remembered). See ProbeMemory.
+    internal ProbeMemory probes; internal ProbeMemory.Store seen;
+
     static void EnsureRaw(ref float[] a, int n)
     {
         if (a == null || a.Length < n) a = new float[n];
@@ -222,6 +225,19 @@ public class ChunkMeshJob
     }
 }
 
+// Every vertex looks at the density a little way off for its shading, and in a cave one such look costs about 20 us: two
+// thirds of a rebuild. An edit moves few of a chunk's vertices, and never the rock under the edits, so what the rock gave at
+// a probe is kept for the chunk's next build; the edits are always sampled afresh. Same result, bit for bit.
+// One build has it at a time: a second one that runs beside it finds it gone and samples everything.
+internal sealed class ProbeMemory
+{
+    internal struct Seen { public float rock, darkness, ridge; }
+    internal sealed class Store { public Dictionary<(Vector3, float), Seen> last = new(), now = new(); }
+    Store _store = new Store();
+    internal Store Take() => System.Threading.Interlocked.Exchange(ref _store, null) ?? new Store();
+    internal void Put(Store s) { (s.last, s.now) = (s.now, s.last); s.now.Clear(); System.Threading.Interlocked.Exchange(ref _store, s); }
+}
+
 // Builds chunk mesh data from a density field: modified Marching Cubes for the
 // regular cells plus Transvoxel transition sheets on faces bordering finer
 // neighbors (see MarchingChunk/TransVoxelTables for the conventions). Pure
@@ -234,9 +250,11 @@ public static class ChunkMesher
 
     public static void Build(ChunkMeshJob job)
     {
+        ProbeMemory.Store seen = null;
         try
         {
             job.ResetOutputs();
+            seen = job.seen = job.probes != null && job.renderField is ModifiedDensityField known && known.source != null ? job.probes.Take() : null;
 
             GetEffectiveGrid(job, out int nx, out int ny, out int nz, out float step);
 
@@ -300,6 +318,7 @@ public static class ChunkMesher
         {
             job.error = e;
         }
+        finally { job.seen = null; if (seen != null) job.probes.Put(seen); job.probes = null; }
     }
 
     // Power-of-two growth, not exact-fit: these live on POOLED jobs, and a
@@ -566,7 +585,7 @@ public static class ChunkMesher
             vi = verts.Count;
             verts.Add(pL);
             norms.Add(n);
-            job.colors.Add(VertexColorWithAO(field, origin + pPrimary, n, step, step));
+            job.colors.Add(VertexColorWithAO(field, origin + pPrimary, n, step, step, job.seen));
             cache.Add(key, vi);
             return vi;
         }
@@ -613,10 +632,20 @@ public static class ChunkMesher
     // the probe's 2.5-step offset is immaterial, and the GPU mesher gets it
     // from the same single evaluation (TerrainMesh.compute MC_VertexColor).
     // G: cave darkness 1 - sky visibility (caves track, CaveLight). A: baked AO.
-    static Color VertexColorWithAO(DensityField field, Vector3 worldPos, Vector3 n, float step, float fw)
+    static Color VertexColorWithAO(DensityField field, Vector3 worldPos, Vector3 n, float step, float fw, ProbeMemory.Store seen = null)
     {
         float d = 2.5f * step;
         Vector3 probe = worldPos + n * d;
+        if (seen != null)
+        {
+            var edited = (ModifiedDensityField)field; var key = (probe, fw);
+            if (!seen.last.TryGetValue(key, out var s) && !seen.now.TryGetValue(key, out s))
+            {
+                CaveLight.Begin(); s.rock = edited.source.Sample(probe, fw); s.darkness = 1f - CaveLight.Visibility(); s.ridge = Mathf.Clamp(edited.source.SurfaceRidge(probe, fw), -1f, 1f);
+            }
+            seen.now[key] = s; float sum = s.rock; if (edited.caches != null) for (int i = 0; i < edited.caches.Length; i++) sum += edited.caches[i].SampleDelta(probe);
+            return new Color(s.ridge, s.darkness, 0f, 0.25f + 0.75f * Mathf.Clamp01(-sum / d));
+        }
         CaveLight.Begin();
         float above = field.Sample(probe, fw);
         // G: darkness 1 - sky visibility (caves Task 7A, CaveLight), from the same probe; 0 = lit (no data).
@@ -1111,7 +1140,7 @@ public static class ChunkMesher
                         vi = verts.Count;
                         verts.Add(p);
                         norms.Add(n);
-                        job.colors.Add(VertexColorWithAO(field, origin + pPrimary, n, step, vfw));
+                        job.colors.Add(VertexColorWithAO(field, origin + pPrimary, n, step, vfw, job.seen));
                         cache.Add(key, vi);
                     }
                     cellVerts[v] = vi;

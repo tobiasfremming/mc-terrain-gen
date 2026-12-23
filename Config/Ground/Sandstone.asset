@@ -14,7 +14,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: TerrainGen.Runtime::GroundType
   displayName: Sandstone
   hardness: 0.85
-  footprint: -1
+  footprint: 0
   liveWater: -1
   slowErosion: -1
   steepest: 90

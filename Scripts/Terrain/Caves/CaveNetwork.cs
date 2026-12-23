@@ -3520,6 +3520,48 @@ public sealed partial class CaveNetwork
                 }
     }
 
+    // A stream of StreamPaths with a point at least every `every` metres. Its own points are the ends of straight
+    // pieces, up to 90 m long; in the world the channel between them bends with the warp, so a straight line leaves
+    // it for the rock or the air. Same ends, same direction. Streams that no edge or great fall is known for
+    // (a terrace's flows) come back as they are. Not cached; as slow as building the stream: off the main thread.
+    public CaveStream FineCourse(in CaveStream s, float every = 2f)
+    {
+        if (s.points == null || s.points.Length < 2) return s;
+        var prims = new List<Prim>(); int start = 0;
+        if (s.a != s.b)
+        {
+            var edges = new List<CaveEdge>(); var to = s.b; EdgesOf(s.a, edges); int k = edges.FindIndex(e => e.b.cell == to);
+            if (k < 0) return s;
+            AddEdgePrims(edges[k], prims, null);
+        }
+        else
+        {
+            var greats = new List<GreatCavern>(); GreatCavernsNear(new Vector2(s.points[0].x, s.points[0].z), 400f, greats); bool found = false;
+            foreach (var g in greats)
+            {
+                if (!GreatFall(g, out var gs) || gs.points[0] != s.points[0]) continue;
+                prims.AddRange(GreatEntries(g.region)); lock (_greatEntries) start = _greatFallStart[g.region]; found = true; break;
+            }
+            if (!found) return s;
+        }
+        var pts = new List<Vector3>(); var surf = new List<float>(); Prim last = default; bool any = false;
+        for (int i = start; i < prims.Count; i++)
+        {
+            var P = prims[i]; if (P.kind != kTunnel || !P.groove) continue;
+            if (any && (P.a - last.b).sqrMagnitude > 1e-4f) break;
+            int n = Mathf.Max(1, Mathf.CeilToInt(P.len / Mathf.Max(every, 0.25f)));
+            for (int k = any ? 1 : 0; k <= n; k++)
+            {
+                float t = k / (float)n, rad = TunnelRadiusAt(P.r, P.lake.y, P.lake.z, P.n1, P.n2, P.floorY, P.s0 + t * P.len);
+                Vector3 w = Unwarped(P.a + (P.b - P.a) * t + P.up * (P.lake.x * rad - 0.1f), 1f); UpAlt(w, out _, out float alt); pts.Add(w); surf.Add(alt);
+            }
+            last = P; any = true;
+        }
+        if (pts.Count < 2) return s;
+        if ((pts[0] - s.points[0]).sqrMagnitude > (pts[pts.Count - 1] - s.points[0]).sqrMagnitude) { pts.Reverse(); surf.Reverse(); }
+        var fine = s; fine.points = pts.ToArray(); fine.surface = surf.ToArray(); fine.width = new float[pts.Count]; Array.Fill(fine.width, s.width[0]); return fine;
+    }
+
     static long EdgeKey(Vector3Int a, Vector3Int b)
     {
         bool aFirst = a.x != b.x ? a.x < b.x : (a.y != b.y ? a.y < b.y : a.z < b.z);

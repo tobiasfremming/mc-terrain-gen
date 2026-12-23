@@ -51,12 +51,12 @@ namespace TerrainGen.Tests
             Assert.AreEqual("Mountains", Best("Scree", out _).name, "the Dolomites have next to none"); Assert.AreEqual("Dolomites", Best("Turf", out _).name);
         }
 
-        class Sample : ScriptableObject { [UnityEngine.Range(2f, 5f)] public float ranged = 3f; public float free = 10f, none = 0f, below = -4f; public int count = 6; public bool on = true; public Inner inner; [System.Serializable] public struct Inner { [UnityEngine.Range(0f, 1f)] public float deep; } }
+        class Sample : ScriptableObject { [UnityEngine.Range(2f, 5f)] public float ranged = 3f; public float free = 10f, wideScale = 800f, megaWavelength = 10f, canyonSpacing = 10f, none = 0f, below = -4f; public int count = 6; public bool on = true; public Inner inner; [System.Serializable] public struct Inner { [UnityEngine.Range(0f, 1f)] public float deep; } }
 
         [Test] public void KeySettingsBecomeSliders()
         {
             var o = ScriptableObject.CreateInstance<Sample>(); void Is(string f, LandSlider.Kind k, float lo, float hi) { Assert.IsTrue(LandSlider.For(o, f, out var s), f); Assert.AreEqual(k, s.kind, f); Assert.AreEqual(lo, s.min, 1e-5f, f); Assert.AreEqual(hi, s.max, 1e-5f, f); }
-            Is("ranged", LandSlider.Kind.Number, 2f, 5f); Is("free", LandSlider.Kind.Number, 0f, 40f); Is("none", LandSlider.Kind.Number, 0f, 1f); Is("below", LandSlider.Kind.Number, -16f, 0f); Is("count", LandSlider.Kind.Whole, 0f, 24f); Is("on", LandSlider.Kind.Switch, 0f, 1f); Is("inner.deep", LandSlider.Kind.Number, 0f, 1f);
+            Is("ranged", LandSlider.Kind.Number, 2f, 5f); Is("free", LandSlider.Kind.Number, 0f, 40f); Is("wideScale", LandSlider.Kind.Number, 80f, 3200f); Is("megaWavelength", LandSlider.Kind.Number, 1f, 40f); Is("canyonSpacing", LandSlider.Kind.Number, 1f, 40f); Is("none", LandSlider.Kind.Number, 0f, 1f); Is("below", LandSlider.Kind.Number, -16f, 0f); Is("count", LandSlider.Kind.Whole, 0f, 24f); Is("on", LandSlider.Kind.Switch, 0f, 1f); Is("inner.deep", LandSlider.Kind.Number, 0f, 1f);
             Assert.IsFalse(LandSlider.For(o, "nothing", out _)); foreach (var l in Lands()) foreach (var k in l.keySettings) Assert.IsTrue(LandSlider.For(l.Generator, k, out _), l.name + "." + k);
         }
 
@@ -76,6 +76,16 @@ namespace TerrainGen.Tests
         {
             var l = Lands().First(x => x.name == "Dolomites"); LandMap.Heights(l, out float lo, out float hi); Assert.Less(lo, hi); var px = LandMap.Pixels(l, LandMap.Kind.Ground, lo, hi); Assert.AreEqual(LandMap.W * LandMap.H, px.Length);
             foreach (var (i, j) in new[] { (0, 0), (LandMap.W - 1, 3), (LandMap.W * 9 / 10, LandMap.H - 1) }) { var want = LandMap.Colour(l, -1f + 2f * (i + 0.5f) / LandMap.W, lo + (hi - lo) * (j + 0.5f) / LandMap.H, LandMap.Kind.Ground); Assert.AreEqual(want.r, px[j * LandMap.W + i].r, 1e-4f); Assert.AreEqual(want.g, px[j * LandMap.W + i].g, 1e-4f); }
+        }
+
+        [Test] public void WithoutPlantsNoneOfTheWorldsStand()
+        {
+            var w = ScriptableObject.CreateInstance<PlantWorld>(); var own = w.species = new[] { new PlantSpecies() }; Assert.AreEqual(0, GroundLab.WorldPlants(own, false).Length); Assert.AreSame(own, GroundLab.WorldPlants(own, true)); Assert.AreEqual(0, GroundLab.WorldPlants(null, true).Length); Assert.AreEqual(1, w.species.Length, "the file's own list stays");
+        }
+
+        [Test] public void NextStepsOverALandThatIsNotWhole()
+        {
+            var l = Lands(); var bad = ScriptableObject.CreateInstance<LandType>(); var all = new[] { l[0], bad, null, l[1] }; Assert.AreSame(l[1], GroundLab.Next(all, l[0], 1)); Assert.AreSame(l[0], GroundLab.Next(all, l[1], -1)); Assert.AreSame(l[0], GroundLab.Next(all, l[1], 1)); Assert.IsNull(GroundLab.Next(new[] { bad }, bad, 1));
         }
 
         [Test] public void EveryLandWithRocksHasItsCounts() { foreach (var l in Lands()) { var g = GroundLab.RockGround(l, null); bool rocks = l.name != "Sulfur"; Assert.AreEqual(rocks, g != null && g.rocks != null, l.name); if (rocks) Assert.AreEqual(g.rocks.name, GroundLab.RocksOf(l, g).style, l.name); } }

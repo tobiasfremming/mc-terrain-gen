@@ -35,6 +35,22 @@
 //                 the tube shadow list.
 // CSFinalize      clamps every count to its list's capacity (entries past it were never written).
 //
+// Tree leaves (GPU trees plan 2026-12-23, Task 7d; ShrubSystem.cs runs these instead of CSLeafCull for a _SHRUB_TREELEAF
+// species; the hazel, bramble, parts and cores keep CSLeafCull unchanged):
+// CSPadArgs       one thread: the pad cull's dispatch words 6-8 = (pad groups, listed instances, 1).
+// CSPadCull       DispatchIndirect (words 6-8), one thread per (listed instance, leaf volume = pad): the pad's sphere (the
+//                 moved attach point, radius = ShrubSystemCpu.PadBounds x + y x the largest grow + 0.02, x scale: it holds
+//                 every wind pose) against the frustum and Hi-Z, its distance thinning (keep 0 = nothing) and the
+//                 sun-swept shadow test; writes _ShrubPadFlags (1 camera, 2 shadow) for CSLeafCullTree.
+// CSLeafCullTree  as CSLeafCull per leaf / card (the same thinning, sphere, frustum, Hi-Z, shadow sweep), after the pad's
+//                 flags (a culled pad's leaves exit after one load). A kept leaf's per-leaf work is done here once
+//                 (ShrubPrep*: the old Shrub.shader per-vertex chain, this frame and last) and written as a ShrubDrawnLeaf
+//                 record (ShrubLeafPrep.hlsl) into the pool _ShrubDrawn; the list entry is (record, local leaf).
+//                 LOD by on-screen size (_ShrubLeafLod): the blade's pixels L x grow x F / distance, dithered per leaf
+//                 +-20 %, pick near (18 vertices) / mid (6, the folded blade: draw 9) / far (4, the quad); 0 = the old
+//                 near / far by distance. Shadow casters (_ShrubShadowLeaf): rank < keep x shadow keep, grown by
+//                 1 / sqrt(that) (coverage kept), their own record (drawn with the quad).
+//
 // D3D11: counters are Structured | CopySource buffers, CopyBuffer'd into IndirectArguments | CopyDestination buffers of
 // the same size; an args buffer is never bound here.
 #pragma kernel CSStep
@@ -43,15 +59,20 @@
 #pragma kernel CSLeafCull
 #pragma kernel CSFinalize
 #pragma kernel CSTubeCull
+#pragma kernel CSPadArgs
+#pragma kernel CSPadCull
+#pragma kernel CSLeafCullTree
 
 #define MC_AA_NO_DERIVATIVES
 #define WIND_NO_BASE   // its textures are bound by hand
 #include "WindCommon.hlsl"
 #include "ShrubCommon.hlsl"
+#include "ShrubLeafPrep.hlsl"
 
 #define SHRUB_GROUP 256
 #define SHRUB_MAX_BENDERS 8
-// Counter layout (= ShrubSystem.cs consts): 7 draws x 5 IndirectDrawIndexedArgs words, then 8 stats words.
+// Counter layout (= ShrubSystem.cs consts): 7 draws x 5 IndirectDrawIndexedArgs words, then 8 stats words, 2 tree-leaf
+// stats words (Task 7d) and draw 9 (the tree leaves' mid LOD) at words 45-49.
 #define SHRUB_DRAW_TUBE0 0          // tube bins 0, 1, 2
 #define SHRUB_DRAW_TUBE_SHADOW 3
 #define SHRUB_DRAW_LEAF_NEAR 4
@@ -66,9 +87,12 @@
 #define SHRUB_C_LEAF_OCCLUDED 40
 #define SHRUB_C_TUBE_FRUSTUM 41
 #define SHRUB_C_TUBE_OCCLUDED 42
-#define SHRUB_COUNTER_WORDS 43
-// Dispatch counters: leaf cull x, y, 1; tube cull x, y, 1
-#define SHRUB_DISPATCH_WORDS 6
+#define SHRUB_C_DRAWN 43            // drawn-leaf records asked for (> the pool capacity: some were dropped)
+#define SHRUB_C_PAD_CULLED 44       // pads with no flag (CSPadCull): their leaves' threads exit after one load
+#define SHRUB_DRAW_LEAF_MID 9       // words 45-49
+#define SHRUB_COUNTER_WORDS 50
+// Dispatch counters: leaf cull x, y, 1; tube cull x, y, 1; pad cull x, y, 1 (CSPadArgs)
+#define SHRUB_DISPATCH_WORDS 9
 #define SHRUB_BARK_LODS 3
 #define SHRUB_VIS_CAMERA 1u
 #define SHRUB_VIS_SHADOW 2u
@@ -128,6 +152,7 @@ float4 _ShrubWindHz;       // spring Hz and buffeting Hz x (1 + this), the same 
 float4 _ShrubWindTurb;     // buffeting amplitude x (1 + this), the same levels
 float4 _ShrubWindResp;     // x damping, y leaf volume deformation: x (1 + this); z, w unused
 
+
 ShrubGroundGrid ShrubInstanceGround(uint instance)
 {
     uint b = instance * 5u;
@@ -145,6 +170,22 @@ float4 _ShrubHiZSize;
 float4 _ShrubHiZMips[SHRUB_HIZ_MAX_MIPS];
 float4 _ShrubHiZParams;     // x reversed-Z, y depth margin (m), z flip y
 float4 _ShrubHiZCamFwd;
+// Tree leaves (Task 7d). Every dispatcher of CSShrubClear sets _LeafIndexCounts2 (0 = no mid draw, shadow = far strip:
+// the hazel); the rest only CSPadCull / CSLeafCullTree read.
+uint4 _LeafIndexCounts2;   // x mid LOD indices, y mid start index, z shadow indices (0: the far draw's), w shadow start
+uint4 _ShrubDrawnCaps;     // x first record of this cull's pool range, y its capacity, z the mid list's offset in _ShrubPartList
+float4 _ShrubPrep;         // x kind (= _ShrubTreeLeaf.x: 0 lobed, 1 needle card, 2 clump card, 3 frond), y 1 = leaves ride
+                           // rest offsets (= _ShrubCrown.x), z 1 = merged-crown cards (= _ShrubCrown.y), w unused
+float4 _ShrubPrepLook;     // x _BillboardMax, y _InnerShade (the leaf material's)
+float4 _ShrubClump;        // = Shrub.shader's: x facing near, y facing far, z underside AO, w crown blend
+float4 _ShrubShade;        // = Shrub.shader's: x far-shading start (m), y end, z billboard start, w end
+float4 _ShrubLeafLod;      // x focal length (px; 0 = LOD off: near / far by distance as CSLeafCull), y near px, z mid px
+float4 _ShrubShadowLeaf;   // x shadow keep factor (1 = every camera-kept leaf casts), y shadow grow cap, z 1 = pad flags on
+StructuredBuffer<ShrubVolState> _VolStateRO;   // the cull's read-only view of the volume state
+StructuredBuffer<float2> _PadBounds;           // per packed volume (ShrubSystemCpu.PadBounds): x reach of the twig points
+                                               // from the attach point (object m), y the largest leaf reach (L + petiole)
+RWStructuredBuffer<uint> _ShrubPadFlags;       // per (listed instance x _VolStride + local volume): 1 camera, 2 shadow
+RWStructuredBuffer<ShrubDrawnLeaf> _ShrubDrawn; // the record pool
 
 float ShrubHiZFarther(float a, float b, bool rev) { return rev ? min(a, b) : max(a, b); }
 
@@ -425,6 +466,7 @@ void CSShrubClear(uint3 id : SV_DispatchThreadID)
             uint ic = 0u, si = 0u;
             if (k < 4u) ic = _TubeIndexCounts[k];
             else if (k == SHRUB_DRAW_LEAF_NEAR) ic = _LeafIndexCounts.x;
+            else if (k == SHRUB_DRAW_LEAF_SHADOW && _LeafIndexCounts2.z > 0u) { ic = _LeafIndexCounts2.z; si = _LeafIndexCounts2.w; }   // tree leaves: the quad
             else { ic = _LeafIndexCounts.y; si = _LeafIndexCounts.z; }   // far + shadow: the far strip
             _ShrubCounters[k * 5u + 0u] = ic;
             _ShrubCounters[k * 5u + 1u] = 0u;
@@ -432,7 +474,13 @@ void CSShrubClear(uint3 id : SV_DispatchThreadID)
             _ShrubCounters[k * 5u + 3u] = 0u;
             _ShrubCounters[k * 5u + 4u] = 0u;
         }
-        [unroll] for (uint c = SHRUB_DRAWS * 5u; c < SHRUB_COUNTER_WORDS; c++) _ShrubCounters[c] = 0u;
+        [unroll] for (uint c = SHRUB_DRAWS * 5u; c < SHRUB_DRAW_LEAF_MID * 5u; c++) _ShrubCounters[c] = 0u;
+        // draw 9: the tree leaves' mid LOD (0 indices for everything else: never drawn)
+        _ShrubCounters[SHRUB_DRAW_LEAF_MID * 5u + 0u] = _LeafIndexCounts2.x;
+        _ShrubCounters[SHRUB_DRAW_LEAF_MID * 5u + 1u] = 0u;
+        _ShrubCounters[SHRUB_DRAW_LEAF_MID * 5u + 2u] = _LeafIndexCounts2.y;
+        _ShrubCounters[SHRUB_DRAW_LEAF_MID * 5u + 3u] = 0u;
+        _ShrubCounters[SHRUB_DRAW_LEAF_MID * 5u + 4u] = 0u;
         _ShrubDispatch[0] = _ShrubDispatchInit.x; _ShrubDispatch[1] = 0u; _ShrubDispatch[2] = 1u;
         _ShrubDispatch[3] = _ShrubDispatchInit.y; _ShrubDispatch[4] = 0u; _ShrubDispatch[5] = 1u;
     }
@@ -633,10 +681,408 @@ void CSTubeCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 void CSFinalize(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
-    if (i < SHRUB_DRAWS)
+    if (i < SHRUB_DRAWS || i == SHRUB_DRAW_LEAF_MID)
     {
         uint cap = i < 4u ? _ShrubCaps.y : _ShrubCaps.x;
         _ShrubCounters[i * 5u + 1u] = min(_ShrubCounters[i * 5u + 1u], cap);
     }
     if (i * 5u < _MeshWords) _ShrubMeshCounters[i * 5u + 1u] = min(_ShrubMeshCounters[i * 5u + 1u], _ShrubCaps.z);
+}
+
+// ---- tree leaves (GPU trees plan 2026-12-23, Task 7d) ------------------------------------------------------------------
+#define SHRUB_PREP_LEAF_STREAM 0.55        // = Shrub.shader SHRUB_LEAF_STREAM
+#define SHRUB_PREP_LEAF_PRESS 0.45         // = SHRUB_LEAF_PRESS
+#define SHRUB_PREP_FROND_REACH 1.0307764   // = SHRUB_FROND_REACH (ShrubLeafShapes.FrondReach)
+
+ShrubVolState ShrubSlotVolStateRO(uint slot, uint localVolume)
+{
+    ShrubVolState vs = (ShrubVolState)0;
+    if (slot != SHRUB_REST_POSE) vs = _VolStateRO[slot * _VolStride + localVolume];
+    return vs;
+}
+
+// One leaf's / card's per-leaf work, as the old Shrub.shader per-vertex chain did it (ShrubBuildVertex, ShrubClumpVertex,
+// ShrubFrondVertex, now only in the non-instanced path): object space, BEFORE the thinning grow (the grow only scales the
+// lengths, so the camera and the shadow record share one prep). prev: last frame's frames, wind and sway clock.
+struct ShrubPrepOut
+{
+    float3 base;   // leaf petiole base / clump-card centre / frond base
+    float3 T;      // leaf tip / card up / frond spine (unit)
+    float3 N;      // the face normal after the billboard turn (unit)
+    float L0;      // leaf blade length / card half-size h / frond length
+    float s0;      // leaf: petiole length (after the merged-crown offset); card: bend
+    float3 volN;   // the volume / mass normal (unit; this frame only)
+    float ao;
+    float debug;
+    float droop;   // frond sag (hash bits 4-9)
+};
+
+// The volume's ellipsoid now (Shrub.shader's leaf path): it rides on its attach segment + half its own deformation.
+void ShrubPrepVolume(ShrubInstance inst, ShrubVariant v, ShrubLeafVolume vol, ShrubVolState vs, out float4 qa, out float4 dq,
+                     out float3 attachNow)
+{
+    uint as = (uint)vol.attachSegment;
+    ShrubSegment asg = _Segments[(uint)v.firstSegment + as];
+    ShrubSegFrame fa = ShrubSlotFrameRO(inst.windSlot, as, asg);
+    qa = ShrubFrameAt(fa.q0, fa.q1, vol.radii.w);
+    attachNow = fa.pivot.xyz + ShrubQRotate(qa, vol.attachPoint.xyz - asg.pivotLength.xyz);
+    dq = ShrubQFromRotVec(0.5 * vs.rot.xyz);
+}
+
+ShrubPrepOut ShrubPrepLeaf(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, ShrubSegment s, ShrubSegFrame f, ShrubLeafVolume vol,
+                           ShrubVolState vs, float dist, bool prev)
+{
+    ShrubPrepOut o = (ShrubPrepOut)0;
+    float t = (l.segmentT >> 20) * (1.0 / 4095.0);
+    float pet = f16tof32(l.sizePetiole >> 16);
+    float3 tip0 = ShrubOctDecode(l.tipOct);
+    float roll = (l.rollHash & 0xFFFFu) * (6.2831853 / 65535.0);
+    uint hash = l.rollHash >> 16;
+    float3 n0 = ShrubLeafNormal(tip0, roll);
+    float4 q0 = prev ? f.q0Prev : f.q0, q1 = prev ? f.q1Prev : f.q1;
+    float3 pivot = prev ? f.pivotPrev.xyz : f.pivot.xyz;
+    float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
+    float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
+    float4 qt = ShrubFrameAt(q0, q1, t);
+    // the merged crown's leaves ride their rest offset from the twig point
+    if (_ShrubPrep.y > 0.5)
+    {
+        float3 offL = vol.attachPoint.xyz + l.localPos - restBase;
+        base += ShrubQRotate(qt, offL);
+        pet = max(pet - length(offL), 0.0);
+    }
+    float3 T = ShrubQRotate(qt, tip0);
+    float3 N = ShrubQRotate(qt, n0);
+
+    // the body about the petiole base: stream / press / flutter (the volume's wind, this or last frame)
+    float4 wv = prev ? vs.windPrev : vs.wind;
+    float U = length(wv.xyz);
+    float3 dir = U > 1e-4 ? wv.xyz / U : float3(0.0, 0.0, 0.0);
+    float gust = saturate(wv.w);
+    float lean = ShrubLean(U) * (1.0 + SHRUB_GUST_GAIN * gust);
+    float sLeaf = saturate(length(l.localPos) / max(vol.centreRadius.w, 1e-3));
+    float3 rel = ShrubQRotate(qt, l.localPos);
+    float side = dot(rel, dir) / max(length(rel), 1e-4);
+    float hs1 = ShrubHash01(hash * 0x9E37u + 1u), hs2 = ShrubHash01(hash * 0x85EBu + 7u), hs3 = ShrubHash01(hash * 0xC2B2u + 3u);
+    float aS = SHRUB_PREP_LEAF_STREAM * lean * (0.3 + 0.7 * sLeaf) * (0.35 + 0.65 * saturate(side + 0.3));
+    float4 qb = ShrubQFromRotVec(cross(T, dir) * aS);
+    float aP = SHRUB_PREP_LEAF_PRESS * lean * saturate(-side) * (0.4 + 0.6 * sLeaf);
+    qb = ShrubQMul(ShrubQFromRotVec(cross(N, -dir) * (aP * clamp(-4.0 * dot(N, dir), -1.0, 1.0))), qb);
+    float tau = prev ? _WindSwayTime.y : _WindSwayTime.x;
+    float f1 = ShrubSnapHz(lerp(2.8, 4.6, hs1)), f2 = ShrubSnapHz(lerp(5.0, 7.5, hs2));
+    float ph = 6.2831853 * hs3;
+    float osc = lerp(sin(6.2831853 * f1 * tau + ph), sin(6.2831853 * f2 * tau + 2.0 * ph), gust);
+    float flap = sin(6.2831853 * ShrubSnapHz(f1 * 1.31) * tau + 3.0 * ph);
+    float amp = min((0.03 * saturate(U) + 0.26 * ShrubLean(U) + 0.3 * gust * sqrt(ShrubLean(U))) * (0.35 + 0.65 * sLeaf), 0.6);
+    float3 Tb = ShrubQRotate(qb, T), Nb = ShrubQRotate(qb, N);
+    float3 Xb = normalize(cross(Nb, Tb));
+    float4 qf = ShrubQMul(ShrubQFromRotVec(Tb * (amp * osc)), ShrubQFromRotVec(Xb * (0.55 * amp * flap)));
+    T = ShrubQRotate(qf, Tb);
+    N = ShrubQRotate(qf, Nb);
+
+    // the billboard blend: far leaves turn toward the eye (continuous: an edge-on leaf turns by its sign)
+    float bb = _ShrubPrepLook.x * smoothstep(_ShrubShade.z, _ShrubShade.w, dist);
+    float3 Vo = normalize(ShrubInstanceToObject(inst, _ShrubEye.xyz) - base);
+    float nv = dot(N, Vo);
+    N = normalize(N + Vo * (2.0 * bb * clamp(nv * 4.0, -1.0, 1.0)));
+    T = normalize(T - N * dot(T, N));
+
+    o.base = base; o.T = T; o.N = N;
+    o.L0 = f16tof32(l.sizePetiole & 0xFFFFu);
+    o.s0 = pet;
+    o.debug = length(vs.rot.xyz) * sLeaf + amp * 0.5;
+    if (!prev)
+    {
+        float4 qa, dq; float3 attachNow;
+        ShrubPrepVolume(inst, v, vol, vs, qa, dq, attachNow);
+        float4 qv = ShrubQMul(dq, ShrubQMul(qa, vol.rotation));
+        float3 centreNow = attachNow + ShrubQRotate(dq, ShrubQRotate(qa, vol.centreRadius.xyz - vol.attachPoint.xyz));
+        float3 loc = ShrubQRotate(float4(-qv.xyz, qv.w), base - centreNow) / max(vol.radii.xyz, 1e-3);
+        o.volN = ShrubQRotate(qv, normalize(loc / max(vol.radii.xyz, 1e-3) + 1e-6));
+        o.ao = lerp(1.0 - _ShrubPrepLook.y, 1.0, smoothstep(0.15, 1.0, length(loc)));
+    }
+    return o;
+}
+
+// The pad and crown mass normal of a card (rest frame, turned by the pad's wind rotation) and its AO factors.
+void ShrubPrepMass(ShrubInstance inst, ShrubVariant v, ShrubLeafVolume vol, ShrubVolState vs, float3 restP, out float4 qm,
+                   out float3 volN, out float3 crownN, out float lenLoc, out float lenCl)
+{
+    float4 qa, dq; float3 attachNow;
+    ShrubPrepVolume(inst, v, vol, vs, qa, dq, attachNow);
+    qm = ShrubQMul(dq, qa);
+    float4 qr = vol.rotation;
+    float3 loc = ShrubQRotate(float4(-qr.xyz, qr.w), restP - vol.centreRadius.xyz) / max(vol.radii.xyz, 1e-3);
+    volN = ShrubQRotate(qr, normalize(loc / max(vol.radii.xyz, 1e-3) + 1e-6));
+    float3 cc = v.restCentre, ce = max(v.restExtents, 0.05);
+    float3 cl = (restP - cc) / ce;
+    crownN = normalize(cl / ce + 1e-6);
+    lenLoc = length(loc); lenCl = length(cl);
+}
+
+// shape 2 (= ShrubClumpVertex): the centre = the moved twig point + the rest offset turned by the frame at t
+ShrubPrepOut ShrubPrepClump(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, ShrubSegment s, ShrubSegFrame f, ShrubLeafVolume vol,
+                            ShrubVolState vs, float dist, bool prev)
+{
+    ShrubPrepOut o = (ShrubPrepOut)0;
+    float t = (l.segmentT >> 20) * (1.0 / 4095.0);
+    float3 up0 = ShrubOctDecode(l.tipOct);
+    float roll = (l.rollHash & 0xFFFFu) * (6.2831853 / 65535.0);
+    uint hash = l.rollHash >> 16;
+    float3 n0 = ShrubLeafNormal(up0, roll);
+    float4 q0 = prev ? f.q0Prev : f.q0, q1 = prev ? f.q1Prev : f.q1;
+    float3 pivot = prev ? f.pivotPrev.xyz : f.pivot.xyz;
+    float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
+    float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
+    float4 qt = ShrubFrameAt(q0, q1, t);
+    float reach = f16tof32(l.sizePetiole & 0xFFFFu);
+    float3 restC = vol.attachPoint.xyz + l.localPos;
+    float3 off = restC - restBase;
+    float3 centre = base + ShrubQRotate(qt, off);
+    float3 Y = ShrubQRotate(qt, up0);
+    float3 N = ShrubQRotate(qt, n0);
+    float bb = lerp(_ShrubClump.x, _ShrubClump.y, smoothstep(_ShrubShade.z, _ShrubShade.w, dist));
+    float3 Vo = normalize(ShrubInstanceToObject(inst, _ShrubEye.xyz) - centre);
+    float nv = dot(N, Vo);
+    N = normalize(N + Vo * (2.0 * bb * clamp(nv * 4.0, -1.0, 1.0)));
+    Y = normalize(Y - N * dot(Y, N));
+    o.base = centre; o.T = Y; o.N = N;
+    o.L0 = max(reach - length(off), 0.0) * 0.70710678;
+    o.s0 = f16tof32(l.sizePetiole >> 16);
+    o.debug = length(vs.rot.xyz);
+    if (!prev)
+    {
+        float4 qm; float3 volN, crownN; float lenLoc, lenCl;
+        ShrubPrepMass(inst, v, vol, vs, restC, qm, volN, crownN, lenLoc, lenCl);
+        bool merged = _ShrubPrep.z > 0.5;
+        float3 nRest = merged ? n0 : normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6);
+        float3 nMass = ShrubQRotate(qm, nRest);
+        float aoMass = merged ? (float)((hash >> 4) & 63u) * (1.0 / 63.0)
+                              : lerp(1.0 - _ShrubPrepLook.y, 1.0, smoothstep(0.15, 1.0, lenLoc)) * lerp(0.6, 1.0, smoothstep(0.35, 1.0, lenCl));
+        o.volN = nMass;
+        o.ao = aoMass * lerp(_ShrubClump.z, 1.0, saturate(0.5 + 0.5 * nMass.y));
+    }
+    return o;
+}
+
+// shape 3 (= ShrubFrondVertex): from its base along its spine, turned toward the eye about the spine only
+ShrubPrepOut ShrubPrepFrond(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, ShrubSegment s, ShrubSegFrame f, ShrubLeafVolume vol,
+                            ShrubVolState vs, float dist, bool prev)
+{
+    ShrubPrepOut o = (ShrubPrepOut)0;
+    float t = (l.segmentT >> 20) * (1.0 / 4095.0);
+    float3 a0r = ShrubOctDecode(l.tipOct);
+    float roll = (l.rollHash & 0xFFFFu) * (6.2831853 / 65535.0);
+    uint hash = l.rollHash >> 16;
+    float3 n0 = ShrubLeafNormal(a0r, roll);
+    float4 q0 = prev ? f.q0Prev : f.q0, q1 = prev ? f.q1Prev : f.q1;
+    float3 pivot = prev ? f.pivotPrev.xyz : f.pivot.xyz;
+    float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
+    float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
+    float4 qt = ShrubFrameAt(q0, q1, t);
+    float reach = f16tof32(l.sizePetiole & 0xFFFFu);
+    float3 restB = vol.attachPoint.xyz + l.localPos;
+    float3 off = restB - restBase;
+    float L = max(reach - length(off), 0.0) * (1.0 / SHRUB_PREP_FROND_REACH);
+    float3 b = base + ShrubQRotate(qt, off);
+    float3 A = ShrubQRotate(qt, a0r);
+    float3 N = ShrubQRotate(qt, n0);
+    float bb = lerp(_ShrubClump.x, _ShrubClump.y, smoothstep(_ShrubShade.z, _ShrubShade.w, dist));
+    float3 Vo = normalize(ShrubInstanceToObject(inst, _ShrubEye.xyz) - b);
+    float nv = dot(N, Vo);
+    N = N + Vo * (2.0 * bb * clamp(nv * 4.0, -1.0, 1.0));
+    N = N - A * dot(N, A);
+    N = dot(N, N) > 1e-10 ? normalize(N) : ShrubQRotate(qt, n0);
+    o.base = b; o.T = A; o.N = N;
+    o.L0 = L;
+    o.droop = (float)((hash >> 4) & 63u) * (0.6 / 63.0) - 0.3;
+    o.debug = length(vs.rot.xyz);
+    if (!prev)
+    {
+        float4 qm; float3 volN, crownN; float lenLoc, lenCl;
+        ShrubPrepMass(inst, v, vol, vs, restB + a0r * (0.5 * L), qm, volN, crownN, lenLoc, lenCl);
+        float3 nMass = ShrubQRotate(qm, normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6));
+        o.volN = nMass;
+        o.ao = lerp(1.0 - _ShrubPrepLook.y, 1.0, smoothstep(0.15, 1.0, lenLoc)) * lerp(0.6, 1.0, smoothstep(0.35, 1.0, lenCl))
+             * lerp(_ShrubClump.z, 1.0, saturate(0.5 + 0.5 * nMass.y));
+    }
+    return o;
+}
+
+ShrubPrepOut ShrubPrep(uint kind, ShrubInstance inst, ShrubVariant v, ShrubLeaf l, ShrubSegment s, ShrubSegFrame f,
+                       ShrubLeafVolume vol, ShrubVolState vs, float dist, bool prev)
+{
+    ShrubPrepOut o;
+    [branch] if (kind == 3u) o = ShrubPrepFrond(inst, v, l, s, f, vol, vs, dist, prev);
+    else [branch] if (kind == 2u) o = ShrubPrepClump(inst, v, l, s, f, vol, vs, dist, prev);
+    else o = ShrubPrepLeaf(inst, v, l, s, f, vol, vs, dist, prev);
+    return o;
+}
+
+// The record (ShrubLeafPrep.hlsl) of one list entry: world space, the lengths x grow g x the instance scale.
+void ShrubWriteDrawn(uint ri, uint kind, ShrubInstance inst, ShrubPrepOut c, ShrubPrepOut p, float g, uint hash, float far)
+{
+    float sc = inst.posScale.w;
+    float3 base = ShrubInstancePoint(inst, c.base);
+    float Lw = c.L0 * g * sc, s0w = 0.0;
+    if (kind <= 1u) s0w = c.s0 * lerp(1.0, g, 0.5) * sc;                 // leaf: L x grow, petiole x lerp(1, grow, 0.5)
+    else if (kind == 2u) { Lw *= 2.0; s0w = 2.0 * c.s0 * g * sc; }        // clump card: side 2 h x grow, sag 2 bend x grow
+    float3 droop = ShrubInstanceDir(inst, float3(0.0, 1.0, 0.0)) * c.droop;
+    float3 db = ShrubInstancePoint(inst, p.base) - base;
+    uint fca = ShrubUnorm8(ShrubHash01(hash * 0x9E37u + 1u)) | (ShrubUnorm8(ShrubHash01(hash * 0x85EBu + 7u)) << 8)
+             | (ShrubUnorm8(ShrubHash01(hash * 0xC2B2u + 3u)) << 16);
+    ShrubDrawnLeaf r;
+    r.a = uint4(asuint(base), asuint(Lw));
+    r.b = uint4(ShrubOctEncode(ShrubInstanceDir(inst, c.T)), ShrubOctEncode(ShrubInstanceDir(inst, c.N)),
+                ShrubOctEncode(ShrubInstanceDir(inst, c.volN)), (hash & 0xFFFFu) | (ShrubUnorm8(c.ao) << 16) | (ShrubUnorm8(far) << 24));
+    r.c = uint4(ShrubPackHalf2(s0w, c.debug), fca, ShrubPackHalf2(droop.x, droop.y), ShrubPackHalf2(droop.z, 0.0));
+    r.d = uint4(ShrubPackHalf2(db.x, db.y), ShrubPackHalf2(db.z, 0.0), ShrubOctEncode(ShrubInstanceDir(inst, p.T)),
+                ShrubOctEncode(ShrubInstanceDir(inst, p.N)));
+    _ShrubDrawn[ri] = r;
+}
+
+// The list entry, then a record from this cull's pool range for it (fix 3: a full list takes no record). A full pool
+// leaves the entry pointing at SHRUB_NO_RECORD (the vertex shader drops it as NaN); CSFinalize's clamp keeps the count.
+#define SHRUB_NO_RECORD 0xFFFFFFFFu
+void ShrubEmitDrawn(uint draw, uint listOffset, uint li, uint kind, ShrubInstance inst, ShrubPrepOut c, ShrubPrepOut p, float g,
+                    uint hash, float far)
+{
+    uint ri, slot;
+    InterlockedAdd(_ShrubCounters[draw * 5u + 1u], 1u, slot);
+    if (slot >= _ShrubCaps.x) return;
+    InterlockedAdd(_ShrubCounters[SHRUB_C_DRAWN], 1u, ri);
+    if (ri < _ShrubDrawnCaps.y)
+    {
+        ri += _ShrubDrawnCaps.x;
+        ShrubWriteDrawn(ri, kind, inst, c, p, g, hash, far);
+    }
+    else ri = SHRUB_NO_RECORD;
+    _ShrubPartList[listOffset + slot] = uint2(ri, li);
+}
+
+[numthreads(1, 1, 1)]
+void CSPadArgs(uint3 id : SV_DispatchThreadID)
+{
+    _ShrubDispatch[6] = _ShrubDispatchInit.z;
+    _ShrubDispatch[7] = min(_ShrubDispatch[1], _ShrubCaps.w);
+    _ShrubDispatch[8] = 1u;
+}
+
+// The leaves' (or cards') largest grow for a keep: the camera's, or the shadow casters' (rank < keep x shadow keep)
+float ShrubShadowGrow(float keep) { return min(rsqrt(max(keep * _ShrubShadowLeaf.x, 0.05)), _ShrubShadowLeaf.y); }
+
+[numthreads(64, 1, 1)]
+void CSPadCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint2 listed = _ShrubListedInstances[gid.y];
+    ShrubInstance inst = _Instances[listed.x];
+    ShrubVariant v = _Variants[inst.variant];
+    uint vi = gid.x * 64u + gtid.x;
+    if (vi >= (uint)v.volumeCount) return;
+    ShrubLeafVolume vol = _Volumes[(uint)v.firstVolume + vi];
+    float2 pb = _PadBounds[(uint)v.firstVolume + vi];
+    float sc = inst.posScale.w;
+    float dist = distance(ShrubInstancePoint(inst, vol.centreRadius.xyz), _ShrubEye.xyz);
+    float keep = ShrubKeepFraction(dist, _ShrubThin);
+    uint flags = 0u;
+    if (keep > 0.0)
+    {
+        // the moved attach point: every twig point of the pad stays within pb.x of it in any pose (ShrubSystemCpu.PadBounds)
+        uint as = (uint)vol.attachSegment;
+        ShrubSegment asg = _Segments[(uint)v.firstSegment + as];
+        float3 a = ShrubInstancePoint(inst, FramePoint(ShrubSlotFrameRO(inst.windSlot, as, asg), asg, vol.radii.w));
+        float grow = min(rsqrt(max(keep, 0.05)), 1.7);
+        float r = (pb.x + pb.y * grow + 0.02) * sc;
+        if ((listed.y & SHRUB_VIS_CAMERA) != 0u && ShrubInFrustum(a, r) && !ShrubHiZOccludedBox(a, float3(r, r, r))) flags |= 1u;
+        if ((listed.y & SHRUB_VIS_SHADOW) != 0u && _ShrubShadow.y > 0.5 && dist < _ShrubShadow.x)
+        {
+            float rs = (pb.x + pb.y * ShrubShadowGrow(keep) + 0.02) * sc;
+            float hs = 0.5 * ShrubShadowSweep(inst, v);
+            if (ShrubInFrustum(a + _ShrubSun.xyz * hs, rs + hs)) flags |= 2u;
+        }
+    }
+    uint tmp;
+    if (flags == 0u) InterlockedAdd(_ShrubCounters[SHRUB_C_PAD_CULLED], 1u, tmp);
+    _ShrubPadFlags[gid.y * _VolStride + vi] = flags;
+}
+
+[numthreads(64, 1, 1)]
+void CSLeafCullTree(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint2 listed = _ShrubListedInstances[gid.y];
+    ShrubInstance inst = _Instances[listed.x];
+    ShrubVariant v = _Variants[inst.variant];
+    uint li = gid.x * 64u + gtid.x;
+    if (li >= (uint)v.leafCount) return;
+    ShrubLeaf l = _Leaves[(uint)v.firstLeaf + li];
+    uint vi = l.volumeRank & 0xFFFFu;
+    // the pad pre-cull: a pad off screen, behind the Hi-Z, thinned away and out of the shadow costs one load per leaf
+    uint pad = _ShrubShadowLeaf.z > 0.5 ? _ShrubPadFlags[gid.y * _VolStride + vi] : 3u;
+    if (pad == 0u) return;
+    float rank = (l.volumeRank >> 16) * (1.0 / 65535.0);
+    ShrubLeafVolume vol = _Volumes[(uint)v.firstVolume + vi];
+    float dist = distance(ShrubInstancePoint(inst, vol.centreRadius.xyz), _ShrubEye.xyz);
+    float keep = ShrubKeepFraction(dist, _ShrubThin);
+    if (rank >= keep) return;
+    bool coreCull = _ShrubCoreCull.y > 0.0 && vol.attachPoint.w >= 0.0;   // shell + core, as CSLeafCull
+    if (coreCull && rank >= keep * (1.0 - smoothstep(_ShrubCoreCull.x, _ShrubCoreCull.y, dist))) return;
+
+    // the leaf's sphere now: its moved twig point and everything the blade can reach from it (as CSLeafCull)
+    uint seg = l.segmentT & 0xFFFFFu;
+    float t = (l.segmentT >> 20) * (1.0 / 4095.0);
+    ShrubSegment s = _Segments[(uint)v.firstSegment + seg];
+    ShrubSegFrame f = ShrubSlotFrameRO(inst.windSlot, seg, s);
+    float3 baseObj = ShrubMovePoint(f.q0, f.q1, f.pivot.xyz, s, t, s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t));
+    float grow = min(rsqrt(max(keep, 0.05)), 1.7);
+    float reach = f16tof32(l.sizePetiole >> 16) + f16tof32(l.sizePetiole & 0xFFFFu);
+    float sc = inst.posScale.w;
+    float r = (reach * grow + 0.02) * sc;
+    float3 c = ShrubInstancePoint(inst, baseObj);
+
+    // shadow casters: the leaves of rank < keep x shadow keep, grown to keep the cover (1 = every camera-kept leaf)
+    bool cast = false;
+    float growS = grow;
+    if ((listed.y & SHRUB_VIS_SHADOW) != 0u && (pad & 2u) != 0u && _ShrubShadow.y > 0.5 && dist < _ShrubShadow.x
+        && rank < keep * _ShrubShadowLeaf.x && (_ShrubCoreCull.z <= 0.0 || !coreCull || rank < keep * (1.0 - _ShrubCoreCull.z)))
+    {
+        growS = ShrubShadowGrow(keep);
+        float hs = 0.5 * ShrubShadowSweep(inst, v);
+        cast = ShrubInFrustum(c + _ShrubSun.xyz * hs, (reach * growS + 0.02) * sc + hs);
+    }
+    // camera: frustum, Hi-Z, then the LOD
+    int lod = -1;   // 0 near (18 vertices), 1 far (the quad, or the old far strip with the LOD off), 2 mid (6)
+    uint slot;
+    if ((listed.y & SHRUB_VIS_CAMERA) != 0u && (pad & 1u) != 0u)
+    {
+        if (!ShrubInFrustum(c, r)) InterlockedAdd(_ShrubCounters[SHRUB_C_LEAF_FRUSTUM], 1u, slot);
+        else if (ShrubHiZOccludedBox(c, float3(r, r, r))) InterlockedAdd(_ShrubCounters[SHRUB_C_LEAF_OCCLUDED], 1u, slot);
+        else
+        {
+            float hd = ShrubHash01(li * 0x2C1B3C6Du + 0x297A2D39u + inst.hash);
+            if (_ShrubLeafLod.x > 0.0)
+            {
+                // the blade's (card's) pixels at the volume's distance (stable in the wind), the switch dithered +-20 %
+                float px = f16tof32(l.sizePetiole & 0xFFFFu) * grow * sc * _ShrubLeafLod.x / max(dist, 1e-3);
+                float j = 0.8 + 0.4 * hd;
+                lod = px >= _ShrubLeafLod.y * j ? 0 : px >= _ShrubLeafLod.z * j ? 2 : 1;
+            }
+            else lod = dist >= _ShrubThin.z + 3.0 * (hd - 0.5) ? 1 : 0;
+        }
+    }
+    if (!cast && lod < 0) return;
+
+    // the per-leaf work, once for every pass (this frame and last)
+    uint kind = (uint)(_ShrubPrep.x + 0.5);
+    ShrubVolState vs = ShrubSlotVolStateRO(inst.windSlot, vi);
+    ShrubPrepOut pc = ShrubPrep(kind, inst, v, l, s, f, vol, vs, dist, false);
+    ShrubPrepOut pp = ShrubPrep(kind, inst, v, l, s, f, vol, vs, dist, true);
+    uint hash = l.rollHash >> 16;
+    float far = smoothstep(_ShrubShade.x, _ShrubShade.y, dist);
+    if (lod >= 0)
+    {
+        uint draw = lod == 0 ? SHRUB_DRAW_LEAF_NEAR : lod == 1 ? SHRUB_DRAW_LEAF_FAR : SHRUB_DRAW_LEAF_MID;
+        uint off = lod == 0 ? _ShrubListOffsets.x : lod == 1 ? _ShrubListOffsets.y : _ShrubDrawnCaps.z;
+        ShrubEmitDrawn(draw, off, li, kind, inst, pc, pp, grow, hash, far);
+    }
+    if (cast) ShrubEmitDrawn(SHRUB_DRAW_LEAF_SHADOW, _ShrubListOffsets.z, li, kind, inst, pc, pp, growS, hash, far);
 }

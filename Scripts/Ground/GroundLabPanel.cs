@@ -24,12 +24,13 @@ public sealed class GroundLabPanel : MonoBehaviour
     // The next ground that has a land; from above, the next land
     void Step(int by)
     {
-        if (_lab.FromAbove) { int k = System.Array.IndexOf(_lab.lands, _lab.Land), n = _lab.lands.Length; GroundLab.OpenLand(_lab.lands[((k + by) % n + n) % n]); return; }
-        int i = System.Array.IndexOf(_lab.grounds, _lab.Ground), c = _lab.grounds.Length; for (int s = 1; s <= c; s++) { var g = _lab.grounds[((i + s * by) % c + c) % c]; if (GroundLab.LandsOf(g).Count > 0) { GroundLab.Open(g); return; } }
+        if (_lab.FromAbove) { GroundLab.OpenLand(GroundLab.Next(_lab.lands, _lab.Land, by)); return; }
+        int i = System.Array.IndexOf(_lab.grounds, _lab.Ground), c = _lab.grounds.Length; for (int s = 1; s <= c; s++) { var g = _lab.grounds[((i + s * by) % c + c) % c]; if (g != null && GroundLab.LandsOf(g).Count > 0) { GroundLab.Open(g); return; } }
     }
 
     void OnGUI()
     {
+        if (_lab == null || _lab.Land == null || _lab.Ground == null) return;       // the scene is about to load again
         if (s_hidden) { GUI.Label(new Rect(12f, 8f, 200f, 22f), "H: panel"); return; }
         GUILayout.BeginArea(Box, GUI.skin.box); _scroll = GUILayout.BeginScrollView(_scroll);
         if (_lab.FromAbove) LandPart(); else GroundPart();
@@ -43,7 +44,7 @@ public sealed class GroundLabPanel : MonoBehaviour
         GUILayout.BeginHorizontal(); if (GUILayout.Button("< B")) Step(-1); if (GUILayout.Button("another place")) GroundLab.OtherPlace(); if (GUILayout.Button("N >")) Step(1); GUILayout.EndHorizontal();
         for (int i = 0; i < _lab.grounds.Length; i++)
         {
-            if (i % 3 == 0) GUILayout.BeginHorizontal(); var o = _lab.grounds[i]; bool has = GroundLab.LandsOf(o).Count > 0; GUI.enabled = has && o != g; if (GUILayout.Button(has ? o.displayName : o.displayName + " (no land)", GUILayout.Width(kW / 3f - 14f))) GroundLab.Open(o); GUI.enabled = true;
+            if (i % 3 == 0) GUILayout.BeginHorizontal(); var o = _lab.grounds[i]; if (o == null) { GUILayout.Label("(missing)", GUILayout.Width(kW / 3f - 14f)); if (i % 3 == 2 || i == _lab.grounds.Length - 1) GUILayout.EndHorizontal(); continue; } bool has = GroundLab.LandsOf(o).Count > 0; GUI.enabled = has && o != g; if (GUILayout.Button(has ? o.displayName : o.displayName + " (no land)", GUILayout.Width(kW / 3f - 14f))) GroundLab.Open(o); GUI.enabled = true;
             if (i % 3 == 2 || i == _lab.grounds.Length - 1) GUILayout.EndHorizontal();
         }
         GUILayout.Space(6f); Drag(g, "hardness", "hardness"); Own(g, "footprint", "footprints", g.Print); Own(g, "liveWater", "washed away by water", g.Wash); Own(g, "slowErosion", "holds against erosion", g.Resist); Drag(g, "steepest", "steepest it lies");
@@ -56,7 +57,7 @@ public sealed class GroundLabPanel : MonoBehaviour
     {
         var l = _lab.Land; GUILayout.Label($"<b>{l.displayName}</b> from above. Q up, E down, Shift fast", Rich);
         GUILayout.BeginHorizontal(); if (GUILayout.Button("< B")) Step(-1); if (GUILayout.Button("another place")) GroundLab.OtherPlace(); if (GUILayout.Button("N >")) Step(1); GUILayout.EndHorizontal();
-        foreach (var (g, where) in new[] { (l.steep, "steep"), (l.middle, "between"), (l.flat, "level") }) if (GUILayout.Button($"{where}: {g.displayName}")) GroundLab.Open(g, l);
+        foreach (var (g, where) in new[] { (l.steep, "steep"), (l.middle, "between"), (l.flat, "level") }) if (g == null) GUILayout.Label(where + ": no ground set"); else if (GUILayout.Button($"{where}: {g.displayName}")) GroundLab.Open(g, l);
         GUILayout.BeginHorizontal(); GUILayout.Label("map (M)", GUILayout.Width(60f)); for (int i = 0; i < 3; i++) { bool on = (int)_lab.Map == i; if (GUILayout.Toggle(on, ((LandMap.Kind)i).ToString().ToLowerInvariant(), GUI.skin.button) && !on) _lab.Map = (LandMap.Kind)i; } GUILayout.EndHorizontal();
         GUILayout.Space(6f); GUILayout.Label("The land is built again when you let go:"); foreach (var k in l.keySettings) Drag(l.Generator, k, LandSlider.Words(k), true); Rocks();
     }

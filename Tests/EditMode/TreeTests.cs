@@ -504,6 +504,32 @@ namespace TerrainGen.Tests
             finally { ReleaseMeshes(d); }
         }
 
+        // Task 7d: the pad pre-cull's sphere (ShrubLeafLod.PadBounds: x + y) holds every rest leaf's cull sphere, and the
+        // leaf LOD steps down with distance (one seed; the harness's PADWIND checks the wind poses)
+        [Test]
+        public void Oak_PadsHoldTheirLeavesAndLodStepsDown()
+        {
+            ShrubData d = ShrubBuild.Build(Oak(), OakCheck.Seed);
+            try
+            {
+                Vector2[] pb = ShrubLeafLod.PadBounds(d, false);
+                Assert.That(pb.Length, Is.EqualTo(d.Volumes.Length));
+                foreach (ShrubLeaf l in d.Leaves)
+                {
+                    ShrubLeafVolume v = d.Volumes[l.Volume];
+                    float need = (d.Segments[l.Segment].PointAt(l.T) - d.Segments[v.attachSegment].PointAt(v.radii.w)).magnitude + l.BladeLength + l.PetioleLength;
+                    Assert.That(need, Is.LessThanOrEqualTo(pb[l.Volume].x + pb[l.Volume].y + 1e-4f), "a leaf outside its pad");
+                }
+                float f = ShrubLeafLod.FocalPixels(60f, 1080);
+                var px = new Vector2(ShrubLeafLod.NearPixels, ShrubLeafLod.MidPixels);
+                Assert.That(ShrubLeafLod.Pick(0.1f, 1f, 1f, 1f, f, 0.5f, px), Is.EqualTo(0), "near up close");
+                Assert.That(ShrubLeafLod.Pick(0.1f, 1f, 1f, 5f, f, 0.5f, px), Is.EqualTo(2), "mid");
+                Assert.That(ShrubLeafLod.Pick(0.1f, 1f, 1f, 40f, f, 0.5f, px), Is.EqualTo(1), "quad far");
+                Assert.That(ShrubLeafLod.MidQuadIndices().Length, Is.EqualTo(ShrubLeafLod.MidIndexCount + ShrubLeafLod.QuadIndexCount));
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
         // Task 7e: the grove's threaded build (ShrubBuild.BuildMany on worker threads + CreateMeshes on this thread) is the
         // synchronous ShrubBuild.Build, bit for bit (one seed, two jobs on two threads).
         [Test]

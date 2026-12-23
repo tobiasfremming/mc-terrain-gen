@@ -14,7 +14,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: TerrainGen.Runtime::GroundType
   displayName: Sulfur
   hardness: 0.4
-  footprint: -1
+  footprint: 0
   liveWater: -1
   slowErosion: -1
   steepest: 45

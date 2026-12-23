@@ -17,10 +17,10 @@ public static class GroundAssetBuilder
     // First guesses, the user tunes the files
     public static readonly Ground[] Grounds =
     {
-        G("Sand", "Sand", 0.05f, "WindRounded", 34f, 0xF7D27C), G("Sandstone", "Sandstone", 0.85f, "Slab", 90f, 0xE07A2E), G("Dolomite", "Dolomite", 0.9f, "Blocky", 90f, 0xF4EBDD),
-        G("Granite", "Granite", 1f, "Granite", 90f, 0x6C55A8), G("DesertRock", "Desert rock", 0.9f, "Varnished", 90f, 0xA01818), G("Scree", "Scree", 0.6f, "Breakdown", 38f, 0xB8B39A, 0.15f, 0.5f),
+        G("Sand", "Sand", 0.05f, "WindRounded", 34f, 0xF7D27C), G("Sandstone", "Sandstone", 0.85f, "Slab", 90f, 0xE07A2E, 0f), G("Dolomite", "Dolomite", 0.9f, "Blocky", 90f, 0xF4EBDD, 0f),
+        G("Granite", "Granite", 1f, "Granite", 90f, 0x6C55A8), G("DesertRock", "Desert rock", 0.9f, "Varnished", 90f, 0xA01818, 0f), G("Scree", "Scree", 0.6f, "Breakdown", 38f, 0xB8B39A, 0.15f, 0.5f),
         G("Soil", "Soil", 0.3f, "Mossy", 40f, 0x4A3520), G("Turf", "Turf", 0.5f, "Mossy", 50f, 0x4FA83A, 0.15f, 0.5f), G("Ice", "Ice", 1f, "Frost", 90f, 0x6FC8F2),
-        G("PebbleRock", "Pebble rock", 0.9f, "Slab", 90f, 0xE0567A), G("Sulfur", "Sulfur", 0.4f, null, 45f, 0xE9F02A),
+        G("PebbleRock", "Pebble rock", 0.9f, "Slab", 90f, 0xE0567A, 0f), G("Sulfur", "Sulfur", 0.4f, null, 45f, 0xE9F02A, 0f),
     };
 
     static readonly Vector2 kAll = new Vector2(-2f, -1f), kTint = new Vector2(0.839f, 0.934f);    // flat ground on every slope; the shader's _SlopeEnd and _SlopeStart (33 and 21 degrees)

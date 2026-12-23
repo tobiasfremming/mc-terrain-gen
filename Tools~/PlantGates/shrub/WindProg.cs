@@ -17,9 +17,33 @@ public static class WindProg {
       bool sub = d.BarkLodGeometry.All(G => G.Uv1.All(u => ids0.Contains((int)Math.Round(u.x))));
       bool stems = d.BarkLodGeometry.All(G => { var ids = new HashSet<int>(G.Uv1.Select(u => (int)Math.Round(u.x))); return d.Segments.Select((x,i)=> (x,i)).Where(p=>p.x.level==0).All(p=>ids.Contains(p.i)); });
       Console.WriteLine($"seed {seed}: tris {t0} / {t1} ({t1*1f/t0:F2}) / {t2} ({t2*1f/t0:F2})  verts {v0}/{v1}/{v2} ids {idsOk} subset {sub} stems {stems}  segs {d.Segments.Length} leaves {d.Leaves.Length}");
-      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); if (s.tipClearance > 0f) Console.WriteLine("   TIPLIFT: tips end tipClearance above the ground (not buried): see TIPREST / TIPGROUND"); else TipLift(d); if (s.rootCaneTips && s.tipClearance > 0f) GroundTips(skel, s, seed); WindEq(d); WindResp(d, s); if (d.Parts.Length > 0) PartRun(d, s); if (d.Cores.Length > 0) CoreRun(d, s); }
+      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); if (s.tipClearance > 0f) Console.WriteLine("   TIPLIFT: tips end tipClearance above the ground (not buried): see TIPREST / TIPGROUND"); else TipLift(d); if (s.rootCaneTips && s.tipClearance > 0f) GroundTips(skel, s, seed); WindEq(d); WindResp(d, s); if (d.Parts.Length > 0) PartRun(d, s); if (d.Cores.Length > 0) CoreRun(d, s); PadRun(d); }
     }
     return 0;
+  }
+  // Task 7d: the pad pre-cull's spheres hold the leaves in the wind - after 3 s of a gusting 30 m/s, every leaf's (and
+  // card's) moved twig point stays within PadBounds.x of its pad's moved attach point (CSPadCull's sphere centre)
+  static void PadRun(ShrubData d) {
+    var st = ShrubWindModel.CreateState(d); float dt = 1f / 60f;
+    ShrubWindModel.Step(d, st, p => Vector4.zero, dt, 0f, true);
+    var pl = ShrubLeafLod.PadBounds(d, false); var pc = ShrubLeafLod.PadBounds(d, true);
+    float worst = -1e9f, slack = 1e9f; bool nan = false;
+    for (int k = 0; k < 180; k++) {
+      float tt = k * dt;
+      ShrubWindModel.Step(d, st, p => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(tt * 3f + p.x)), 0, 9f * Mathf.Cos(tt * 2.3f), 1f), dt, tt, false);
+      if (k % 20 != 19) continue;
+      void Check(ShrubLeaf[] list, Vector2[] pb) {
+        foreach (var l in list) {
+          var vol = d.Volumes[l.Volume]; int a = vol.attachSegment;
+          Vector3 at = ShrubWindModel.MovePoint(st.frames[a], d.Segments[a], vol.radii.w, d.Segments[a].PointAt(vol.radii.w));
+          Vector3 tw = ShrubWindModel.MovePoint(st.frames[l.Segment], d.Segments[l.Segment], l.T, d.Segments[l.Segment].PointAt(l.T));
+          float over = (tw - at).magnitude - pb[l.Volume].x;
+          if (float.IsNaN(over)) nan = true;
+          worst = Math.Max(worst, over); slack = Math.Min(slack, -over);
+        } }
+      Check(d.Leaves, pl); Check(d.Cards, pc);
+    }
+    Console.WriteLine($"   PADWIND: twig points past their pad's reach in a 30 m/s gust: worst {worst:F3} m (<= 0 holds), bad {worst > 0f}, nan {nan}");
   }
   public static void LeafRun(ShrubData d){ var st=ShrubWindModel.CreateState(d); float dt=1f/50; ShrubWindModel.Step(d,st,p=>Vector4.zero,dt,0f,true);
     for(int k=0;k<250;k++){float t=k*dt, g=0.5f+0.5f*Mathf.Sin(2.1f*t); ShrubWindModel.Step(d,st,p=>new Vector4(12f+8f*g,0,4f*Mathf.Sin(0.7f*t+p.x),g),dt,t,false);}

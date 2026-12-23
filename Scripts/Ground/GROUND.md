@@ -26,7 +26,7 @@ One ground fills the scene, on a real land with its rocks, or the land is seen f
 | H | hide the panel |
 
 What you change is there at once. It is in the file only after **save**, and every save first puts the version before in `Config/Ground/History~/<date time>/` (the newest 50 stay; a folder you
-rename stays for good). Undo and redo, "back" for one value, "as it was at Play" for the ground or land you look at. If you leave Play without saving you are asked. The number of rocks is for looking only.
+rename stays for good). Undo and redo, "back" for one value, "as it was at Play" for the ground or land you look at. If you leave Play without saving you are asked; going back puts a copy of your changes in the history too. The number of rocks is for looking only.
 
 Rocks lie by `RockLabSetup`'s table for the land's biome, in the ground's rock style, on a copy of the biome.
 

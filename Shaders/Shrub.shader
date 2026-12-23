@@ -259,6 +259,15 @@ Shader "MarchingCubes/Shrub"
             return vs;
         }
     #endif
+    #if defined(_SHRUB_TREELEAF) && defined(_SHRUB_INSTANCED)
+        // Task 7d: ShrubSystem's tree leaves come as drawn-leaf records (ShrubLeafPrep.hlsl; ShrubSystem.compute
+        // CSLeafCullTree did the per-leaf work once): the list entry is (record, leaf), every pass only places corners
+        // (ShrubDrawnVertex). _ShrubLeafPrep 0 = the old per-vertex path (A/B: GpuFloraLab F5; the list then holds
+        // (instance, leaf) from CSLeafCull). SHRUB_PREP_FORCE drops the old path (instruction counts only).
+        #include "Compute/ShrubLeafPrep.hlsl"
+        StructuredBuffer<ShrubDrawnLeaf> _ShrubDrawn;
+        float _ShrubLeafPrep;
+    #endif
     #if defined(_SHRUB_TUBE)
         StructuredBuffer<ShrubTube> _ShrubTubes;   // ShrubSystemCpu.Packed.tubes (variant-local ids, + the variant's firstTube)
         uint _ShrubTubeBin;                        // this draw's template: 0 (8 sides, 4 rings a segment), 1 (5, 2), 2 (3, 1)
@@ -799,7 +808,95 @@ Shader "MarchingCubes/Shrub"
     #endif
 
 
+    #if defined(_SHRUB_TREELEAF) && defined(_SHRUB_INSTANCED)
+        // The leaf LODs' corners (Task 7d), in the near shape's parametric xy (so ShrubLeafSurface cuts the same outline
+        // at every LOD): mid (vid 48..53) 2 rows x 3 columns (left edge, midrib, right edge: the fold), far / shadow
+        // quad (vid 56..59) 2 x 2. Rows at the shape's ends: leaf -petFrac .. 1 (the widest fitted row + the stalk
+        // margin), cards 0 .. 1 x +-aspect / 2 (clump cards then shift by -0.5 like ShrubClumpVertex).
+        float2 ShrubLodVertexXY(uint vid, bool card, float petFrac, float R, float aspect)
+        {
+            uint q = vid >= 56u ? vid - 56u : vid - 48u;
+            uint cols = vid >= 56u ? 2u : 3u;
+            uint r = q / cols, c = q - cols * r;
+            float hw = card ? 0.5 * aspect : 0.5201 * R + 0.003;
+            float x = cols == 2u ? (c == 0u ? -hw : hw) : ((float)c - 1.0) * hw;
+            return float2(x, r == 0u ? (card ? 0.0 : -petFrac) : 1.0);
+        }
+
+        // One corner of a drawn-leaf record (= the old ShrubBuildVertex / ShrubClumpVertex / ShrubFrondVertex placement,
+        // their per-leaf part read from the record; world space).
+        ShrubV ShrubDrawnVertex(ShrubVIn v, bool prev)
+        {
+            uint2 entry = _ShrubPartList[_ShrubListOffset + v.iid];
+            ShrubDrawnLeaf r = _ShrubDrawn[entry.x];
+            precise float3 base = asfloat(r.a.xyz);
+            precise float L = asfloat(r.a.w);
+            precise float s0 = f16tof32(r.c.x & 0xFFFFu);
+            uint hash = r.b.w & 0xFFFFu;
+            precise float3 T = normalize(ShrubOctDecode(r.b.x));
+            precise float3 N = normalize(ShrubOctDecode(r.b.y));
+            if (prev)
+            {
+                base += float3(f16tof32(r.d.x & 0xFFFFu), f16tof32(r.d.x >> 16), f16tof32(r.d.y & 0xFFFFu));
+                T = normalize(ShrubOctDecode(r.d.z));
+                N = normalize(ShrubOctDecode(r.d.w));
+            }
+            precise float3 X = cross(N, T);
+            uint kind = (uint)(_ShrubTreeLeaf.x + 0.5);
+            bool card = kind >= 1u;
+            float aspect = kind == 3u ? SHRUB_FROND_ASPECT : kind == 2u ? 1.0 : _ShrubTreeLeaf.w;
+            float petFrac = kind <= 1u ? s0 / max(L, 1e-4) : 0.0;   // the needle card keeps the leaf's (its uv.z)
+            float2 xy = v.vid >= 48u ? ShrubLodVertexXY(v.vid, card, petFrac, _WidthRatio, aspect)
+                      : card ? ShrubCardVertexXY(v.vid, aspect) : ShrubLeafVertexXY(v.vid, petFrac, _WidthRatio);
+            float far = (float)(r.b.w >> 24) * (1.0 / 255.0);
+            // one placement for every shape, selected (no branches: the passes' position code stays one expression)
+            float2 q = kind == 2u ? xy - float2(0.0, 0.5) : xy;   // clump cards: centred (ShrubClumpVertex)
+            float fold = lerp(0.08, 0.2, (r.c.y & 0xFFu) * (1.0 / 255.0));
+            float cup = lerp(0.05, 0.16, ((r.c.y >> 8) & 0xFFu) * (1.0 / 255.0));
+            float arch = lerp(0.04, 0.15, ((r.c.y >> 16) & 0xFFu) * (1.0 / 255.0));
+            precise float z = ShrubLeafShape(q, fold, cup, arch).x;
+            // leaf / needle: petiole + blade along T, the fold / cup / arch along N; clump card: sagged back by 2 bend x
+            // r^2; frond: the V fold (_ShrubCrown.z frond widths) and the droop (world down x sag x y^2)
+            precise float aT = (kind <= 1u ? s0 : 0.0) + q.y * L;
+            precise float aN = kind == 2u ? -s0 * dot(q, q) : kind == 3u ? -(_ShrubCrown.z * 2.0 * L * abs(q.x)) : z * L;
+            float3 droop = kind == 3u ? float3(f16tof32(r.c.z & 0xFFFFu), f16tof32(r.c.z >> 16), f16tof32(r.c.w & 0xFFFFu)) : float3(0.0, 0.0, 0.0);
+            precise float3 p = base + T * aT + X * (q.x * L) + N * aN - droop * (L * q.y * q.y);
+            // an entry whose record the full pool could not hold (CSLeafCullTree): NaN, the rasteriser drops it
+            p = entry.x == 0xFFFFFFFFu ? asfloat(0x7FC00000u).xxx : p;
+            float4 uv = kind == 3u ? float4(q.x * (1.0 / SHRUB_FROND_ASPECT), q.y - 0.5, 0.0, far) : float4(q, petFrac, far);
+            ShrubV o = (ShrubV)0;
+            o.posWS = p;
+            o.normalWS = N;
+            o.tangentWS = float4(T, 1.0);
+            o.uv = uv;
+            o.volN = normalize(ShrubOctDecode(r.b.z));
+            o.ao = (float)((r.b.w >> 16) & 0xFFu) * (1.0 / 255.0);
+            o.hash = hash;
+            o.debug = f16tof32(r.c.x >> 16);
+            o.level = 5.0;
+            o.lodFade = 0.0;
+            return o;
+        }
+    #endif
+
+    #if defined(_SHRUB_TREELEAF) && defined(_SHRUB_INSTANCED)
+        ShrubV ShrubBuildVertexPerVertex(ShrubVIn v, bool prev);
         ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
+        {
+        #if defined(SHRUB_PREP_FORCE)
+            return ShrubDrawnVertex(v, prev);
+        #else
+            // the records, or the old per-vertex path (A/B); both arms whole, one return (the passes' flow stays alike)
+            ShrubV o;
+            [branch] if (_ShrubLeafPrep > 0.5) o = ShrubDrawnVertex(v, prev);
+            else o = ShrubBuildVertexPerVertex(v, prev);
+            return o;
+        #endif
+        }
+        ShrubV ShrubBuildVertexPerVertex(ShrubVIn v, bool prev)
+    #else
+        ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
+    #endif
         {
         #if defined(_SHRUB_INSTANCED)
             uint2 entry = _ShrubPartList[_ShrubListOffset + v.iid];

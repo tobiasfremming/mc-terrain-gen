@@ -45,7 +45,7 @@ public sealed class GemsCaveMap
     {
         run = default; if (course == null || !course.Near(p)) return false; run = course.Still(p); return lake == null || run.level > course.Height(p) && run.level > still.level + 0.03f;
     }
-    public float Height(Vector2 p) { var lake = Lake_(p, out var still); return Runs(p, lake, still, out _) ? course.Height(p) : lake != null ? lake.Height(p) : _dry; }
-    public GemsStill Still(Vector2 p) { var lake = Lake_(p, out var still); return Runs(p, lake, still, out var run) ? run : lake != null ? still : new GemsStill { level = middle.y - 1000f, upper = middle.y - 1000f }; }
-    public bool Leaves(Vector2 p) { foreach (var d in _drains) if ((p - d.at).sqrMagnitude < d.radius * d.radius) return true; return false; }
+    public float Height(Vector2 p) { var lake = Lake_(p, out var still); return Runs(p, lake, still, out _) ? course.Height(p) : lake != null ? lake.Height(p) : course != null ? course.Height(p) : _dry; }   // (beside a stream the floor has been read on where it is dry)
+    public GemsStill Still(Vector2 p) { var lake = Lake_(p, out var still); return Runs(p, lake, still, out var run) ? run : lake != null ? still : new GemsStill { level = course != null ? Mathf.Max(course.Beside(p), middle.y - 1000f) : middle.y - 1000f, upper = middle.y - 1000f }; }
+    public bool Leaves(Vector2 p) { if (course != null && course.Open(p) && Lake_(p, out _) == null) return true; foreach (var d in _drains) if ((p - d.at).sqrMagnitude < d.radius * d.radius) return true; return false; }
 }

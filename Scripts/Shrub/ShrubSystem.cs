@@ -35,6 +35,16 @@ public class ShrubSystemSettings
     [Tooltip("Clump cards: m from the eye within which the loose leaves cast shadows (the cards cast to the shadow distance).")]
     public float looseLeafShadowDistance = ShrubTreeScale.LooseShadowDistance;
 
+    [Header("Tree leaves drawn fast (GPU trees Task 7d; _SHRUB_TREELEAF species, ShrubLeafLod)")]
+    [Tooltip("Blade pixels from which a kept leaf / card draws near (18 vertices; x) and mid (6, the folded blade; y); below: a 4-vertex quad. Dithered per leaf x 0.8 .. 1.2. The outline is the pixel shader's at every LOD.")]
+    public Vector2 leafLodPixels = new Vector2(ShrubLeafLod.NearPixels, ShrubLeafLod.MidPixels);
+    [Tooltip("Cheap leaf shadows: the loose leaves' casters are the camera-kept ones of rank < keep x this, grown by 1 / sqrt(keep x this) (same cover), drawn as quads; cards cast all, as quads.")]
+    [Range(0.1f, 1f)] public float shadowLeafKeep = ShrubLeafLod.ShadowKeep;
+    [Tooltip("Cheap leaf shadows: the casters' largest grow.")]
+    public float shadowLeafGrowCap = ShrubLeafLod.ShadowGrowCap;
+    [Tooltip("The drawn-leaf record pool (64 B a record) = alive instances x (leaves x (1 + shadow keep) + cards x 2) x this, at most the lists' room; a cull's records past it are not drawn (HUD FULL, one warning).")]
+    [Range(1f, 4f)] public float drawnPoolScale = 1.25f;
+
     [Header("Bark LOD (as ShrubRenderer)")]
     public Vector2 barkLodDistances = new Vector2(10f, 24f);
     public float barkLodFade = 2f;
@@ -100,6 +110,10 @@ public struct ShrubSystemStats
     // berries + flowers (bramble plan 2026-12-22 Task 3; 0 without parts)
     public int partsNear, partsFar, partsShadow, partsFrustum, partsOccluded;
     public int cardsNear, cardsFar, cardsShadow;   // clump cards (Task 7b)
+    // tree leaves drawn fast (Task 7d; 0 for the old path): the mid LOD lists, records written (leaves + cards; > the pool
+    // = dropped), pads skipped whole, the leaf + card shadow vertices this cull submits
+    public int leavesMid, cardsMid, drawnRecords, drawnPool, padsCulled, leafShadowVerts;
+    public bool leafPrep;
     // 0..1: the fullest list of each kind (1 = at capacity, entries may be dropped)
     public float leafListFull, barkListFull, tubeListFull, partListFull, cardListFull;
 }
@@ -129,7 +143,8 @@ public sealed class ShrubSystem : IDisposable
     public const int DrawTube0 = 0, DrawTubeShadow = 3, DrawLeafNear = 4, DrawLeafFar = 5, DrawLeafShadow = 6;
     public const int CInstVisible = 35, CInstOccluded = 36, CInstFrustum = 37, CInstShadow = 38;
     public const int CLeafFrustum = 39, CLeafOccluded = 40, CTubeFrustum = 41, CTubeOccluded = 42;
-    public const int CounterWords = 43, DispatchWords = 6, BarkLods = 3;
+    public const int CDrawn = 43, CPadCulled = 44, DrawLeafMid = 9;   // Task 7d: tree-leaf stats, the mid LOD draw (words 45-49)
+    public const int CounterWords = 50, DispatchWords = 9, BarkLods = 3;
     const int NearIndexCount = 63, FarIndexCount = 30, MaxBenders = 8;
     const int SegStateStride = 48, SegFrameStride = 96, VolStateStride = 96;
 
@@ -140,6 +155,9 @@ public sealed class ShrubSystem : IDisposable
     public BarkMode barkMode = BarkMode.Mesh;
     public bool drawEnabled = true, drawBark = true, drawLeaves = true, leafShadows = true, barkShadows = true, windStep = true;
     public bool occlusionCulling = true;
+    // Tree leaves (Task 7d; GpuFloraLab F5-F8): the per-leaf work once in the cull (records; off = the old CSLeafCull +
+    // per-vertex path), the LOD by on-screen size (off: near / far strip by distance), the pad pre-cull, cheap shadows.
+    public bool leafPrep = true, leafLod = true, padCull = true, cheapLeafShadows = true;
     [Tooltip("0 off, 1 colour by branch level, 2 the wind response as heat.")]
     public int debugView;
     [Tooltip("The camera whose cull the stats come from, and whose eye picks the wind slots. Empty: stats from whichever camera culled last, slots from Camera.main.")]
@@ -176,6 +194,7 @@ public sealed class ShrubSystem : IDisposable
     readonly Material _barkMat, _leafMat, _tubeMat;
     readonly ShrubSystemSettings _settings;
     readonly int _kStep, _kClear, _kInstCull, _kLeafCull, _kFinalize, _kTubeCull;
+    readonly int _kPadArgs = -1, _kPadCull = -1, _kLeafCullTree = -1;   // Task 7d (-1: an old compute without them)
 
     // variants (CPU)
     readonly List<ShrubData> _variants = new List<ShrubData>();
@@ -229,6 +248,13 @@ public sealed class ShrubSystem : IDisposable
     readonly int[] _i4CardIdx = new int[4], _i4CardOff = new int[4], _i4CardCaps = new int[4];
     bool _cardsCulled, _statsHadCards;
     GraphicsBuffer _statsCardCounters;
+    // tree leaves drawn fast (Task 7d): the drawn-leaf record pool (leaves, then cards), per (listed instance, volume) pad
+    // flags, the pads' bounds (leaves, cards: ShrubLeafLod.PackPadBounds); the mid LOD list's offset in _partList
+    GraphicsBuffer _drawn, _padFlags, _padBoundsLeaf, _padBoundsCard;
+    int _offMid, _drawnLeafCap, _drawnCardCap, _drawnFor;
+    bool _cullLod, _cullQuadShadow, _statsQuadShadow, _poolWarned;   // the toggles the last cull used (draws, stats)
+    bool _prepCulled, _statsHadPrep;   // this camera's cull wrote records; the stats camera's last one did
+    MaterialPropertyBlock _mpbMid, _mpbCardMid;
     uint[] _statsK;
     uint[] _statsP;
     bool _partsCulled, _statsHadParts;   // this camera's cull ran the parts; the stats camera's last one did
@@ -239,6 +265,7 @@ public sealed class ShrubSystem : IDisposable
     readonly MaterialPropertyBlock[] _mpbTube = new MaterialPropertyBlock[4];   // bins 0-2, shadow
     readonly ShrubInstance[] _one = new ShrubInstance[1];   // UploadDirty's sub-range scratch
     bool[] _listUsed, _listUsedStats;   // this camera's draw estimate; the stats camera's copy (FillStats)
+    readonly int[] _i4LeafIdx2 = new int[4], _i4Drawn = new int[4], _i4CardIdx2 = new int[4], _i4CardDrawn = new int[4];
     readonly int[] _i4LeafIdx = new int[4], _i4TubeIdx = new int[4], _i4Offsets = new int[4], _i4TubeOff = new int[4], _i4Caps = new int[4], _i4Dispatch = new int[4];
     readonly Plane[] _planes = new Plane[6];
     readonly Vector4[] _planeVec = new Vector4[6];
@@ -301,7 +328,15 @@ public sealed class ShrubSystem : IDisposable
         kShTubeBark0 = Shader.PropertyToID("_ShrubTubeBark0"), kShTubeBark1 = Shader.PropertyToID("_ShrubTubeBark1"),
         kShParts = Shader.PropertyToID("_ShrubParts"),
         kCoreCull = Shader.PropertyToID("_ShrubCoreCull"), kShCores = Shader.PropertyToID("_ShrubCores"),
-        kShCoreBind = Shader.PropertyToID("_ShrubCoreBind");
+        kShCoreBind = Shader.PropertyToID("_ShrubCoreBind"),
+        // tree leaves drawn fast (Task 7d)
+        kLeafIndexCounts2 = Shader.PropertyToID("_LeafIndexCounts2"), kDrawnCaps = Shader.PropertyToID("_ShrubDrawnCaps"),
+        kPrep = Shader.PropertyToID("_ShrubPrep"), kPrepLook = Shader.PropertyToID("_ShrubPrepLook"),
+        kClumpC = Shader.PropertyToID("_ShrubClump"), kLeafLod = Shader.PropertyToID("_ShrubLeafLod"),
+        kShadowLeaf = Shader.PropertyToID("_ShrubShadowLeaf"), kVolStateRO = Shader.PropertyToID("_VolStateRO"),
+        kPadBounds = Shader.PropertyToID("_PadBounds"), kPadFlags = Shader.PropertyToID("_ShrubPadFlags"),
+        kDrawn = Shader.PropertyToID("_ShrubDrawn"), kLeafPrepOn = Shader.PropertyToID("_ShrubLeafPrep"),
+        kBillboardMax = Shader.PropertyToID("_BillboardMax"), kInnerShade = Shader.PropertyToID("_InnerShade");
 
     // tube: Materials/ShrubTube.mat (_SHRUB_TUBE); may be null (barkMode Tubes then draws the mesh bark).
     public ShrubSystem(ShrubSpecies species, ComputeShader compute, Material barkInstanced, Material leafInstanced, Material tube,
@@ -333,6 +368,12 @@ public sealed class ShrubSystem : IDisposable
             _kLeafCull = _cs.FindKernel("CSLeafCull");
             _kFinalize = _cs.FindKernel("CSFinalize");
             _kTubeCull = _cs.FindKernel("CSTubeCull");
+            if (_cs.HasKernel("CSLeafCullTree"))
+            {
+                _kPadArgs = _cs.FindKernel("CSPadArgs");
+                _kPadCull = _cs.FindKernel("CSPadCull");
+                _kLeafCullTree = _cs.FindKernel("CSLeafCullTree");
+            }
         }
         int cap = Mathf.Clamp(_settings.instanceCapacity, 1, 65535);
         _slotOf = new int[cap];
@@ -487,8 +528,11 @@ public sealed class ShrubSystem : IDisposable
             _dispatch = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, DispatchWords, 4);
             _dispatchArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, DispatchWords, 4);
             _dispatchArgs.SetData(new uint[DispatchWords]);
-            _leafIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, NearIndexCount + FarIndexCount, 2);
-            _leafIndices.SetData(ShrubRenderer.LeafIndices());
+            // the leaf strip (near 63, far 30) + the tree leaves' mid (12) and quad (6) LODs (Task 7d; unused by the hazel)
+            _leafIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, ShrubLeafLod.IndexCount, 2);
+            var li = new List<ushort>(ShrubRenderer.LeafIndices());
+            li.AddRange(ShrubLeafLod.MidQuadIndices());
+            _leafIndices.SetData(li.ToArray());
             for (int b = 0; b < ShrubTubeCpu.Bins; b++)
             {
                 _tubeIdx[b] = new GraphicsBuffer(GraphicsBuffer.Target.Index, ShrubTubeCpu.IndexCount(b), 2);
@@ -499,6 +543,7 @@ public sealed class ShrubSystem : IDisposable
         if (_variantsDirty) RebuildVariantBuffers();
         if (_boundsDirty) RecomputeBounds();
         UploadDirty();
+        EnsureDrawnPool();
         return _segments != null;
     }
 
@@ -513,6 +558,7 @@ public sealed class ShrubSystem : IDisposable
         R(ref _partIndices); R(ref _statsPartCounters);
         R(ref _cores); R(ref _coreBind); R(ref _coreVariantBuf); R(ref _coreList); R(ref _coreCounters); R(ref _coreArgs); R(ref _coreIndices);
         R(ref _cards); R(ref _cardVariantBuf); R(ref _cardList); R(ref _cardCounters); R(ref _cardArgs); R(ref _statsCardCounters);
+        R(ref _drawn); R(ref _padFlags); R(ref _padBoundsLeaf); R(ref _padBoundsCard);
         _statsGen++; _statsPending = false;
 
         _packed = ShrubSystemCpu.Pack(_variants);
@@ -586,7 +632,7 @@ public sealed class ShrubSystem : IDisposable
             _cards.SetData(p.cards);
             _cardVariantBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, p.cardVariants.Length, ShrubVariant.Stride);
             _cardVariantBuf.SetData(p.cardVariants);
-            _cardList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3 * _settings.cardListCapacity, 8);
+            _cardList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4 * _settings.cardListCapacity, 8);   // near | far | shadow | mid (Task 7d)
             _cardCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, CounterWords, 4);
             _cardArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, CounterWords, 4);
             _cardArgs.SetData(new uint[CounterWords]);
@@ -608,7 +654,21 @@ public sealed class ShrubSystem : IDisposable
         int barkCap = Mathf.Max(1, _settings.barkListCapacity);
         _meshLists = _variants.Count * BarkLods * 2;
         _offNear = 0; _offFar = leafCap; _offShadow = 2 * leafCap; _offTube = 3 * leafCap; _offBark = _offTube + 4 * tubeCap;
-        _partList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _offBark + _meshLists * barkCap, 8);
+        // tree leaves (Task 7d): + the mid LOD list after the mesh-bark lists, the record pool, pad flags and bounds
+        bool prep = TreeLeafSpecies && _kLeafCullTree >= 0;
+        _offMid = _offBark + _meshLists * barkCap;
+        _partList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _offMid + (prep ? leafCap : 0), 8);
+        if (prep)
+        {
+            _drawnFor = -1;   // the pool: EnsureDrawnPool, sized from the instances
+            _padFlags = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, _slotOf.Length * p.volStride), 4);
+            _padBoundsLeaf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.volumes.Length), 8);
+            _padBoundsLeaf.SetData(ShrubLeafLod.PackPadBounds(_variants, false));
+            _padBoundsCard = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.volumes.Length), 8);
+            _padBoundsCard.SetData(ShrubLeafLod.PackPadBounds(_variants, true));
+            _mpbMid ??= new MaterialPropertyBlock(); _mpbCardMid ??= new MaterialPropertyBlock();
+        }
+        else { _drawnLeafCap = 0; _drawnCardCap = 0; _drawnFor = 0; }
 
         // mesh-bark args: per list (index count, 0, start index, base vertex, 0) of its LOD mesh's submesh 0
         int words = _meshLists * DrawWords;
@@ -869,6 +929,8 @@ public sealed class ShrubSystem : IDisposable
             // the stats readback includes the parts only when this cull ran them (key 2 off: no part stats, not stale ones)
             _statsHadParts = _partsCulled;
             if (_partsCulled) cmd.CopyBuffer(_partCounters, _statsPartCounters);
+            _statsHadPrep = _prepCulled;
+            _statsQuadShadow = _cullQuadShadow;
             _statsHadCards = _cardsCulled;
             if (_cardsCulled && _statsCardCounters != null) cmd.CopyBuffer(_cardCounters, _statsCardCounters);
         }
@@ -912,6 +974,108 @@ public sealed class ShrubSystem : IDisposable
     }
 
     bool CardsActive => _cards != null && _packed.maxCards > 0;
+
+    // ---- tree leaves drawn fast (Task 7d) ----------------------------------------------------------------------------
+    // Task 7d fix 2: the record pool from what can be drawn, not the list capacities: every alive instance's leaves (and
+    // cards) once in a camera list + the shadow casters' share, x drawnPoolScale; never more than the lists hold. Grows
+    // or shrinks (below half) with the instance count; the draws bind the buffer each frame.
+    public static int DrawnPoolRecords(int instances, int leavesPerInstance, float shadowShare, float scale, int listCap) =>
+        instances <= 0 || leavesPerInstance <= 0 ? 0
+        : Mathf.Min(Mathf.CeilToInt(instances * (float)leavesPerInstance * (1f + Mathf.Clamp01(shadowShare)) * Mathf.Max(1f, scale)), 4 * listCap);
+
+    void EnsureDrawnPool()
+    {
+        if (_packed.variants == null || _padFlags == null || _drawnFor == _aliveCount) return;
+        int leafCap = Mathf.Max(1, _settings.leafListCapacity), cardCap = Mathf.Max(1, _settings.cardListCapacity);
+        float share = cheapLeafShadows ? Mathf.Clamp(_settings.shadowLeafKeep, 0.1f, 1f) : 1f;
+        int nl = DrawnPoolRecords(_aliveCount, _packed.maxLeaves, share, _settings.drawnPoolScale, leafCap);
+        int nc = _cards != null ? DrawnPoolRecords(_aliveCount, _packed.maxCards, 1f, _settings.drawnPoolScale, cardCap) : 0;
+        int need = Mathf.Max(1, nl + nc);
+        bool fits = _drawn != null && _drawn.count >= need && _drawn.count <= 2 * need;
+        _drawnFor = _aliveCount;
+        if (fits) { _drawnLeafCap = nl; _drawnCardCap = _drawn.count - nl; return; }
+        _drawn?.Release();
+        _drawn = new GraphicsBuffer(GraphicsBuffer.Target.Structured, need, ShrubLeafLod.DrawnLeafStride);
+        _drawnLeafCap = nl; _drawnCardCap = nc;
+        _poolWarned = false;
+    }
+
+    bool TreeLeafSpecies => _species != null && _species.UsesTreeLeaf && _leafMat != null && _leafMat.IsKeywordEnabled("_SHRUB_TREELEAF");
+    bool PrepActive => leafPrep && _drawn != null && _kLeafCullTree >= 0;
+
+    // _LeafIndexCounts (near, far, far start) and _LeafIndexCounts2 (mid, mid start, shadow, shadow start) for a leaf /
+    // card clear: the hazel / old path keeps the strip (no mid, the far strip casts); records: far = the quad with the LOD
+    // on (else the old far strip), mid, the casters as quads when cheap (else as the far draw)
+    void SetLeafIndexCounts(CommandBuffer cmd, bool prep, int[] a, int[] b)
+    {
+        bool lod = prep && leafLod;
+        cmd.SetComputeIntParams(_cs, kLeafIndexCounts, Set4(a, NearIndexCount, lod ? ShrubLeafLod.QuadIndexCount : FarIndexCount,
+                                                                lod ? ShrubLeafLod.QuadIndexStart : NearIndexCount, 0));
+        bool quadShadow = prep && cheapLeafShadows;
+        cmd.SetComputeIntParams(_cs, kLeafIndexCounts2, Set4(b, lod ? ShrubLeafLod.MidIndexCount : 0, ShrubLeafLod.MidIndexStart,
+                                                                 quadShadow ? ShrubLeafLod.QuadIndexCount : 0, ShrubLeafLod.QuadIndexStart));
+    }
+
+    // CSPadCull (pad flags) then CSLeafCullTree (records + lists) on the leaves or the cards; the prep's uniforms here
+    // (the compute's are shared by every system: all of them set). drawnCaps: first record, capacity, mid list offset.
+    void CullTreeLeaves(CommandBuffer cmd, Camera cam, bool hiZ, bool cards, GraphicsBuffer records, GraphicsBuffer variants,
+                        GraphicsBuffer counters, GraphicsBuffer list, GraphicsBuffer padBounds, int[] drawnCaps)
+    {
+        var cs = _cs;
+        BuiltKinds(out bool leafOffsets, out ShrubCardKind cardKind);
+        Vector4 tl = ShrubLook.TreeLeafVector(_species);
+        // = the card blocks' _ShrubTreeLeaf.x: SetBuilt's kind, or SetClump's when the builds report none (fix 6)
+        float kind = cards ? (cardKind == ShrubCardKind.Frond || (cardKind == ShrubCardKind.None && ShrubLook.UsesFronds(_species)) ? 3f : 2f) : tl.x;
+        cmd.SetComputeVectorParam(cs, kPrep, new Vector4(kind, !cards && leafOffsets ? 1f : 0f, cards && cardKind == ShrubCardKind.Crown ? 1f : 0f, 0f));
+        cmd.SetComputeVectorParam(cs, kPrepLook, new Vector4(_leafMat.HasProperty(kBillboardMax) ? _leafMat.GetFloat(kBillboardMax) : 0.75f,
+                                                             _leafMat.HasProperty(kInnerShade) ? _leafMat.GetFloat(kInnerShade) : 0.5f, 0f, 0f));
+        cmd.SetComputeVectorParam(cs, kClumpC, ShrubLook.ClumpVector(_species));
+        cmd.SetComputeVectorParam(cs, kShade, ShadeParams());
+        cmd.SetComputeVectorParam(cs, kWindSwayTime, Shader.GetGlobalVector(kWindSwayTime));
+        float focal = ShrubLeafLod.FocalPixels(cam != null && !cam.orthographic ? cam.fieldOfView : 60f, cam != null ? cam.pixelHeight : 1080);
+        Vector2 px = _settings.leafLodPixels;
+        cmd.SetComputeVectorParam(cs, kLeafLod, leafLod ? new Vector4(focal, px.x, Mathf.Min(px.y, px.x), 0f) : Vector4.zero);
+        bool cheap = cheapLeafShadows && !cards;
+        cmd.SetComputeVectorParam(cs, kShadowLeaf, new Vector4(cheap ? Mathf.Clamp(_settings.shadowLeafKeep, 0.1f, 1f) : 1f,
+                                                               cheap ? Mathf.Max(ShrubLeafLod.GrowMax, _settings.shadowLeafGrowCap) : ShrubLeafLod.GrowMax,
+                                                               padCull ? 1f : 0f, 0f));
+        cmd.SetComputeIntParams(cs, kDrawnCaps, drawnCaps);
+        if (padCull)
+        {
+            BindHiZ(cmd, cam, _kPadCull, hiZ);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kVariants, variants);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kInstances, _instanceBuf);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kSegments, _segments);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kVolumes, _volumes);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kSegFramesRO, _segFrames);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kCounters, counters);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kListed, _listed);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kPadBounds, padBounds);
+            cmd.SetComputeBufferParam(cs, _kPadCull, kPadFlags, _padFlags);
+            cmd.DispatchCompute(cs, _kPadCull, _dispatchArgs, 6 * 4);   // byte offset of word 6
+        }
+        int k = _kLeafCullTree;
+        BindHiZ(cmd, cam, k, hiZ);
+        cmd.SetComputeBufferParam(cs, k, kVariants, variants);
+        cmd.SetComputeBufferParam(cs, k, kInstances, _instanceBuf);
+        cmd.SetComputeBufferParam(cs, k, kSegments, _segments);
+        cmd.SetComputeBufferParam(cs, k, kVolumes, _volumes);
+        cmd.SetComputeBufferParam(cs, k, kLeaves, records);
+        cmd.SetComputeBufferParam(cs, k, kSegFramesRO, _segFrames);
+        cmd.SetComputeBufferParam(cs, k, kVolStateRO, _volState);
+        cmd.SetComputeBufferParam(cs, k, kCounters, counters);
+        cmd.SetComputeBufferParam(cs, k, kPartList, list);
+        cmd.SetComputeBufferParam(cs, k, kListed, _listed);
+        cmd.SetComputeBufferParam(cs, k, kPadFlags, _padFlags);
+        cmd.SetComputeBufferParam(cs, k, kDrawn, _drawn);
+        cmd.DispatchCompute(cs, k, _dispatchArgs, 0);
+    }
+
+    Vector4 ShadeParams()
+    {
+        var s = _settings;
+        return new Vector4(s.farShading.x, Mathf.Max(s.farShading.y, s.farShading.x + 0.01f), s.billboard.x, Mathf.Max(s.billboard.y, s.billboard.x + 0.01f));
+    }
 
     // only while the cores draw (a shell without its core material keeps every leaf, as the old cull)
     Vector4 CoreCullParams()
@@ -957,7 +1121,11 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeIntParam(cs, kVolStride, p.volStride);
         cmd.SetComputeIntParam(cs, kMeshWords, _meshLists * DrawWords);
         // cached int[4]s (SetComputeIntParams' params array would allocate every call)
-        cmd.SetComputeIntParams(cs, kLeafIndexCounts, Set4(_i4LeafIdx, NearIndexCount, FarIndexCount, NearIndexCount, 0));
+        bool prep = PrepActive;
+        _prepCulled = prep;
+        _cullLod = prep && leafLod;
+        _cullQuadShadow = prep && (cheapLeafShadows || leafLod);
+        SetLeafIndexCounts(cmd, prep, _i4LeafIdx, _i4LeafIdx2);
         if (tubes)
             cmd.SetComputeIntParams(cs, kTubeIndexCounts, Set4(_i4TubeIdx, ShrubTubeCpu.IndexCount(0), ShrubTubeCpu.IndexCount(1),
                                                               ShrubTubeCpu.IndexCount(2), ShrubTubeCpu.IndexCount(shadowBin)));
@@ -967,7 +1135,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeIntParams(cs, kCaps, Set4(_i4Caps, leafCap, tubeCap, barkCap, _slotOf.Length));
         // the leaf dispatch's x also covers the parts' second CSLeafCull (threads past a variant's count exit)
         int leafGroups = leaves || cardsOn ? (Mathf.Max(Mathf.Max(leaves ? p.maxLeaves : 0, parts ? p.maxParts : 0), Mathf.Max(coresOn ? p.maxCores : 0, cardsOn ? p.maxCards : 0)) + 63) / 64 : 0;
-        cmd.SetComputeIntParams(cs, kDispatchInit, Set4(_i4Dispatch, leafGroups, tubes ? (p.maxTubes + 63) / 64 : 0, 0, 0));
+        cmd.SetComputeIntParams(cs, kDispatchInit, Set4(_i4Dispatch, leafGroups, tubes ? (p.maxTubes + 63) / 64 : 0, (p.volStride + 63) / 64, 0));
         cmd.SetComputeVectorParam(cs, kBarkLod, BarkLodParams());
         cmd.SetComputeVectorParam(cs, kEye, eye);
         cmd.SetComputeVectorParam(cs, kThin, ThinParams());
@@ -1000,10 +1168,24 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, _kInstCull, kPartList, _partList);
         cmd.SetComputeBufferParam(cs, _kInstCull, kListed, _listed);
         cmd.DispatchCompute(cs, _kInstCull, (_instances.Count + 63) / 64, 1, 1);
+        if (prep && (leaves || cardsOn))
+        {
+            // the pad cull's dispatch words 6-8 (Task 7d)
+            cmd.SetComputeBufferParam(cs, _kPadArgs, kDispatch, _dispatch);
+            cmd.DispatchCompute(cs, _kPadArgs, 1, 1, 1);
+        }
         cmd.CopyBuffer(_dispatch, _dispatchArgs);   // D3D11: the args buffer has no structured view
 
         // leaves of the listed instances
-        if (leaves)
+        if (leaves && prep)
+        {
+            // tree leaves (Task 7d): the pads, then the leaves' records (the loose leaves cast only near when there are cards)
+            if (cardsOn) cmd.SetComputeVectorParam(cs, kShadow, new Vector4(Mathf.Min(shadowDist, Mathf.Max(0f, _settings.looseLeafShadowDistance)), shadowVec.y, shadowVec.z, 0f));
+            CullTreeLeaves(cmd, cam, hiZ, false, _leaves, _variantBuf, _counters, _partList, _padBoundsLeaf,
+                           Set4(_i4Drawn, 0, _drawnLeafCap, _offMid, 0));
+            if (cardsOn) cmd.SetComputeVectorParam(cs, kShadow, shadowVec);
+        }
+        else if (leaves)
         {
             BindHiZ(cmd, cam, _kLeafCull, hiZ);
             cmd.SetComputeBufferParam(cs, _kLeafCull, kVariants, _variantBuf);
@@ -1057,7 +1239,8 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeIntParam(cs, kMeshWords, 0);
         cmd.SetComputeVectorParam(cs, kCoreCull, Vector4.zero);
         cmd.SetComputeVectorParam(cs, kThin, CardThinParams());
-        cmd.SetComputeIntParams(cs, kLeafIndexCounts, Set4(_i4CardIdx, NearIndexCount, FarIndexCount, NearIndexCount, 0));
+        bool prep = _prepCulled;
+        SetLeafIndexCounts(cmd, prep, _i4CardIdx, _i4CardIdx2);
         cmd.SetComputeIntParams(cs, kListOffsets, Set4(_i4CardOff, 0, cap, 2 * cap, 0));
         cmd.SetComputeIntParams(cs, kCaps, Set4(_i4CardCaps, cap, tubeCap, barkCap, _slotOf.Length));
         cmd.SetComputeBufferParam(cs, _kClear, kCounters, _cardCounters);
@@ -1066,6 +1249,11 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, _kClear, kMeshInit, _meshInit);
         cmd.DispatchCompute(cs, _kClear, 1, 1, 1);
 
+        if (prep)
+            CullTreeLeaves(cmd, cam, hiZ, true, _cards, _cardVariantBuf, _cardCounters, _cardList, _padBoundsCard,
+                           Set4(_i4CardDrawn, _drawnLeafCap, _drawnCardCap, 3 * cap, 0));
+        else
+        {
         BindHiZ(cmd, cam, _kLeafCull, hiZ);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kVariants, _cardVariantBuf);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kInstances, _instanceBuf);
@@ -1077,6 +1265,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, _kLeafCull, kPartList, _cardList);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kListed, _listed);
         cmd.DispatchCompute(cs, _kLeafCull, _dispatchArgs, 0);
+        }
 
         cmd.SetComputeBufferParam(cs, _kFinalize, kCounters, _cardCounters);
         cmd.SetComputeBufferParam(cs, _kFinalize, kMeshCounters, _meshCounters);
@@ -1094,6 +1283,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeIntParam(cs, kMeshWords, 0);
         cmd.SetComputeVectorParam(cs, kCoreCull, Vector4.zero);
         cmd.SetComputeIntParams(cs, kLeafIndexCounts, Set4(_i4CoreIdx, ShrubCore.NearIndexCount, ShrubCore.FarIndexCount, ShrubCore.NearIndexCount, 0));
+        cmd.SetComputeIntParams(cs, kLeafIndexCounts2, Set4(_i4LeafIdx2, 0, 0, 0, 0));   // no mid draw, the far strip casts (Task 7d)
         cmd.SetComputeIntParams(cs, kListOffsets, Set4(_i4CoreOff, 0, coreCap, 2 * coreCap, 0));
         cmd.SetComputeIntParams(cs, kCaps, Set4(_i4CoreCaps, coreCap, tubeCap, barkCap, _slotOf.Length));
         cmd.SetComputeBufferParam(cs, _kClear, kCounters, _coreCounters);
@@ -1135,6 +1325,7 @@ public sealed class ShrubSystem : IDisposable
         int partCap = Mathf.Max(1, _settings.partListCapacity);
         cmd.SetComputeIntParam(cs, kMeshWords, 0);
         cmd.SetComputeIntParams(cs, kLeafIndexCounts, Set4(_i4PartIdx, ShrubRenderer.PartIndexCount, ShrubRenderer.PartIndexCount, 0, 0));
+        cmd.SetComputeIntParams(cs, kLeafIndexCounts2, Set4(_i4LeafIdx2, 0, 0, 0, 0));   // no mid draw, the far strip casts (Task 7d)
         cmd.SetComputeIntParams(cs, kListOffsets, Set4(_i4PartOff, 0, partCap, 2 * partCap, 0));
         cmd.SetComputeIntParams(cs, kCaps, Set4(_i4PartCaps, partCap, tubeCap, barkCap, _slotOf.Length));
         cmd.SetComputeBufferParam(cs, _kClear, kCounters, _partCounters);
@@ -1234,8 +1425,7 @@ public sealed class ShrubSystem : IDisposable
         m.SetInteger(kShVolStride, _packed.volStride);
         m.SetVector(kEye, eye);
         m.SetVector(kThin, ThinParams());
-        var s = _settings;
-        m.SetVector(kShade, new Vector4(s.farShading.x, Mathf.Max(s.farShading.y, s.farShading.x + 0.01f), s.billboard.x, Mathf.Max(s.billboard.y, s.billboard.x + 0.01f)));
+        m.SetVector(kShade, ShadeParams());
         m.SetFloat(kDebug, debugView);
         m.SetFloat(kBarkTile, Mathf.Max(0.01f, _species.barkTileMetres));
         m.SetColor(kBarkTint, _species.barkTint);
@@ -1281,15 +1471,29 @@ public sealed class ShrubSystem : IDisposable
         var lp = rp;
         lp.material = _leafMat;
         lp.shadowCastingMode = ShadowCastingMode.Off;
+        // Task 7d fix 1: the block is copied at the draw call, so the records go on it first
+        bool prep = _prepCulled && _drawn != null;
+        SetPrep(_mpbNear, prep); SetPrep(_mpbFar, prep);
         lp.matProps = _mpbNear;
         Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafNear);
         lp.matProps = _mpbFar;
         Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafFar);
+        if (prep && _cullLod)
+        {
+            // Task 7d: the mid LOD (6 vertices)
+            SetCommon(_mpbMid, eye); _mpbMid.SetInteger(kShListOffset, _offMid);
+            ShrubLook.SetTree(_mpbMid, _species);
+            ShrubLook.SetBuilt(_mpbMid, _species, leafOffsets, cardKind, false);
+            SetPrep(_mpbMid, true);
+            lp.matProps = _mpbMid;
+            Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafMid);
+        }
         if (casts && leafShadows)
         {
             SetCommon(_mpbShadow, eye); _mpbShadow.SetInteger(kShListOffset, _offShadow);
             ShrubLook.SetTree(_mpbShadow, _species);
             ShrubLook.SetBuilt(_mpbShadow, _species, leafOffsets, cardKind, false);
+            SetPrep(_mpbShadow, prep);
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbShadow;
             Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafShadow);
@@ -1297,6 +1501,14 @@ public sealed class ShrubSystem : IDisposable
         if (PartsActive) DrawParts(rp, eye, casts && leafShadows);
         if (CoresActive && _coresCulled) DrawCores(rp, eye, casts && leafShadows);
         if (CardsActive && _cardsCulled) DrawCards(rp, eye, casts && leafShadows);
+    }
+
+    // Task 7d: the drawn-leaf records on a tree leaf / card block (_ShrubLeafPrep 0 = the old per-vertex path)
+    void SetPrep(MaterialPropertyBlock m, bool prep)
+    {
+        if (_drawn == null) return;   // the hazel / bramble: their blocks stay as they were
+        m.SetBuffer(kDrawn, _drawn);
+        m.SetFloat(kLeafPrepOn, prep ? 1f : 0f);
     }
 
     // Task 7c fix 6: the leaf / card kind the variants' builds chose (one draw holds every variant: a variant that fell
@@ -1330,6 +1542,7 @@ public sealed class ShrubSystem : IDisposable
             ShrubLook.SetClump(m, _species, default);   // (the instanced shader reads the crown from the variant table)
             BuiltKinds(out bool lo, out ShrubCardKind ck);
             ShrubLook.SetBuilt(m, _species, lo, ck, true);   // Task 7c fix 6
+            SetPrep(m, _prepCulled);
         }
         var lp = rp;
         lp.material = _leafMat;
@@ -1340,6 +1553,12 @@ public sealed class ShrubSystem : IDisposable
         Bind(_mpbCardFar, cap);
         lp.matProps = _mpbCardFar;
         Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, DrawLeafFar);
+        if (_prepCulled && _drawn != null && _cullLod)
+        {
+            Bind(_mpbCardMid, 3 * cap);   // Task 7d: the cards' mid LOD
+            lp.matProps = _mpbCardMid;
+            Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, DrawLeafMid);
+        }
         if (cast)
         {
             Bind(_mpbCardShadow, 2 * cap);
@@ -1557,7 +1776,16 @@ public sealed class ShrubSystem : IDisposable
             tubesBin0 = Cnt(DrawTube0), tubesBin1 = Cnt(DrawTube0 + 1), tubesBin2 = Cnt(DrawTube0 + 2), tubesShadow = Cnt(DrawTubeShadow),
             tubesFrustum = (int)c[CTubeFrustum], tubesOccluded = (int)c[CTubeOccluded],
         };
-        s.leafListFull = Mathf.Max(s.leavesNear, Mathf.Max(s.leavesFar, s.leavesShadow)) / (float)leafCap;
+        s.leafPrep = _statsHadPrep;
+        if (_statsHadPrep)
+        {
+            s.leavesMid = Cnt(DrawLeafMid);
+            s.drawnRecords = (int)c[CDrawn]; s.padsCulled = (int)c[CPadCulled];
+            s.drawnPool = _drawnLeafCap + _drawnCardCap;
+        }
+        s.leafListFull = Mathf.Max(Mathf.Max(s.leavesNear, s.leavesMid), Mathf.Max(s.leavesFar, s.leavesShadow)) / (float)leafCap;
+        // the casters' vertices: quads when cheap (records), else the far strip's 10 (or the quad with the LOD on)
+        int shadowV = _statsQuadShadow ? ShrubLeafLod.QuadVertices : ShrubLeafLod.OldFarVertices;   // the reported cull's toggles
         if (_statsP != null && _statsP.Length >= CounterWords)
         {
             uint[] q = _statsP;
@@ -1571,7 +1799,14 @@ public sealed class ShrubSystem : IDisposable
             uint[] q = _statsK;
             s.cardsNear = (int)q[DrawLeafNear * DrawWords + 1]; s.cardsFar = (int)q[DrawLeafFar * DrawWords + 1];
             s.cardsShadow = (int)q[DrawLeafShadow * DrawWords + 1];
-            s.cardListFull = Mathf.Max(s.cardsNear, Mathf.Max(s.cardsFar, s.cardsShadow)) / (float)Mathf.Max(1, _settings.cardListCapacity);
+            if (_statsHadPrep) { s.cardsMid = (int)q[DrawLeafMid * DrawWords + 1]; s.drawnRecords += (int)q[CDrawn]; s.padsCulled += (int)q[CPadCulled]; }
+            s.cardListFull = Mathf.Max(Mathf.Max(s.cardsNear, s.cardsMid), Mathf.Max(s.cardsFar, s.cardsShadow)) / (float)Mathf.Max(1, _settings.cardListCapacity);
+        }
+        s.leafShadowVerts = (s.leavesShadow + s.cardsShadow) * shadowV;
+        if (s.drawnRecords > s.drawnPool && s.drawnPool > 0 && !_poolWarned)
+        {
+            _poolWarned = true;   // once per pool (the HUD keeps showing FULL)
+            Debug.LogWarning($"ShrubSystem {(_species != null ? _species.name : "?")}: {s.drawnRecords} drawn-leaf records wanted, the pool holds {s.drawnPool} (drawnPoolScale {_settings.drawnPoolScale}); the rest are not drawn");
         }
         s.tubeListFull = tubeCap > 0 ? Mathf.Max(Mathf.Max(s.tubesBin0, s.tubesBin1), Mathf.Max(s.tubesBin2, s.tubesShadow)) / (float)tubeCap : 0f;
         int maxList = 0;
@@ -1616,6 +1851,7 @@ public sealed class ShrubSystem : IDisposable
         R(ref _partIndices); R(ref _statsPartCounters);
         R(ref _cores); R(ref _coreBind); R(ref _coreVariantBuf); R(ref _coreList); R(ref _coreCounters); R(ref _coreArgs); R(ref _coreIndices);
         R(ref _cards); R(ref _cardVariantBuf); R(ref _cardList); R(ref _cardCounters); R(ref _cardArgs); R(ref _statsCardCounters);
+        R(ref _drawn); R(ref _padFlags); R(ref _padBoundsLeaf); R(ref _padBoundsCard);
         _windCmd?.Release(); _windCmd = null;
         _cullCmd?.Release(); _cullCmd = null;
         foreach (var d in _variants)

@@ -1088,8 +1088,8 @@ public class CaveLab : MonoBehaviour
     // The streams of the network as the Gems water wants them. On another thread.
     static void GemsStreams(CaveNetwork net, DensityField field, Vector3 middle, float radius, List<GemsCourse.Run> runs, List<GemsCourse.Pool> pools)
     {
-        var streams = new List<CaveStream>(); var falls = new List<CaveFall>(); net.StreamPaths(middle, radius, streams, falls); WaterCaveStreams.TrimInRock(field, streams);
-        foreach (var s in streams) if (s.points != null && s.points.Length > 1 && s.surface != null && s.width != null) runs.Add(new GemsCourse.Run { at = s.points, surface = s.surface, width = s.width });
+        var streams = new List<CaveStream>(); var falls = new List<CaveFall>(); net.StreamPaths(middle, radius, streams, falls); for (int k = 0; k < streams.Count; k++) streams[k] = net.FineCourse(streams[k]); WaterCaveStreams.TrimInRock(field, streams);
+        foreach (var s in streams) if (s.points != null && s.points.Length > 1 && s.surface != null && s.width != null) GemsCourse.Downhill(new GemsCourse.Run { at = s.points, surface = s.surface, width = s.width }, runs);
         foreach (var f in falls) if (f.width > 0f && f.poolRadius > 0f) pools.Add(new GemsCourse.Pool { at = new Vector3(f.pool.x, Mathf.Max(f.pool.y - 0.1f, WaterCaveStreams.OutletLevel(streams, f)), f.pool.z), radius = f.poolRadius });
     }
     void GoToGemsStream()

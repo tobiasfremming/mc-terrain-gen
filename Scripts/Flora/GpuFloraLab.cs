@@ -77,6 +77,8 @@ public partial class GpuFloraLab : MonoBehaviour
     [Tooltip("The tree systems' settings (and, via ShrubRenderer.ApplySettings, the tree renderers'). Trees only: never the hazel / bramble.")]
     public ShrubSystemSettings treeSystemSettings = ShrubSystemSettings.TreeScale();
     public bool oaksDrawn = true, pinesDrawn = true;
+    [Tooltip("Tree leaves drawn fast (GPU trees Task 7d), the tree systems only: F5 per-leaf work once in the cull (off = the old per-vertex path), F6 leaf LOD by pixels, F7 pad pre-cull, F8 cheap leaf shadows.")]
+    public bool treeLeafPrep = true, treeLeafLod = true, treePadCull = true, treeCheapShadows = true;
     [Tooltip("Degrees from +X toward +Z the windswept pines face when the scene has no wind to read (WindField global vector, then the wind settings' globalDirection come first).")]
     public float groveWindAzimuthDeg = 0f;
     [Tooltip("Metres: tree labels (and tree notes) within this distance of the camera.")]
@@ -1170,6 +1172,13 @@ public partial class GpuFloraLab : MonoBehaviour
         if (KeyDown(KeyCode.F3)) { shrubPath = (GrassLab.ShrubPath)(((int)shrubPath + 1) % 3); ApplyShrubPath(); }
         if (KeyDown(KeyCode.O)) { oaksDrawn = !oaksDrawn; ApplyShrubPath(); }
         if (KeyDown(KeyCode.P)) { pinesDrawn = !pinesDrawn; ApplyShrubPath(); }
+        // Task 7d A/B (F4 sweep rows: one toggle at a time, the HUD's verts and the GPU ms)
+        if (KeyDown(KeyCode.F5)) treeLeafPrep = !treeLeafPrep;
+        if (KeyDown(KeyCode.F6)) treeLeafLod = !treeLeafLod;
+        if (KeyDown(KeyCode.F7)) treePadCull = !treePadCull;
+        if (KeyDown(KeyCode.F8)) treeCheapShadows = !treeCheapShadows;
+        foreach (var t in _treeSystems)
+            if (t != null) { t.leafPrep = treeLeafPrep; t.leafLod = treeLeafLod; t.padCull = treePadCull; t.cheapLeafShadows = treeCheapShadows; }
         if (KeyDown(KeyCode.K))
         {
             _shrubDebug = (_shrubDebug + 1) % 3;
@@ -1280,7 +1289,7 @@ public partial class GpuFloraLab : MonoBehaviour
                 Label(TreeLabelPos(t), TreeName(t) + NoteSuffix(TreeNoteKey(t)), treeLabelDistance, _labelStyle, _shadowStyle);
         }
         DrawNotes();
-        string keys = "0 overview  1-9 groups  Tab next  L labels  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
+        string keys = "0 overview  1-9 groups  Tab next  L labels  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
         if (!showStats)
         {
             GUI.Label(new Rect(10, Screen.height - 26, Screen.width - 20, 22), keys, _shadowStyle);
@@ -1385,6 +1394,7 @@ public partial class GpuFloraLab : MonoBehaviour
     {
         if (_trees.Count == 0) { sb.Append("\n8 Oaks / 9 Pines: no trees (species or tree materials missing)"); return; }
         sb.Append($"\n8 Oaks {(oaksDrawn ? "on" : "off")} (O), 9 Pines {(pinesDrawn ? "on" : "off")} (P), path as the shrubs (F3, J)");
+        sb.Append($"\ntree leaves: prep {(treeLeafPrep ? "on" : "off")} (F5), LOD {(treeLeafLod ? "on" : "off")} (F6), pads {(treePadCull ? "on" : "off")} (F7), cheap shadows {(treeCheapShadows ? "on" : "off")} (F8)");
         if (!shrubsEnabled) return;
         for (int i = 0; i < GpuFloraLayout.TreeSpeciesCount; i++)
         {
@@ -1394,6 +1404,7 @@ public partial class GpuFloraLab : MonoBehaviour
             string name = GpuFloraLayout.TreeNames[i].ToLowerInvariant();
             if (!TreeDrawn(i)) { sb.Append($"\n{name}: off"); continue; }
             int vis; long near, far, shadow, bark;
+            string extra = "";
             if (SystemPath)
             {
                 var sys = _treeSystems[i];
@@ -1401,10 +1412,21 @@ public partial class GpuFloraLab : MonoBehaviour
                 if (!sys.Stats.valid) { sb.Append($"\n{name}: {sys.InstanceCount} instances, waiting for stats"); continue; }
                 vis = sys.Stats.instancesVisible; placed = sys.Stats.instances;
                 near = sys.Stats.leavesNear; far = sys.Stats.leavesFar; shadow = sys.Stats.leavesShadow; bark = sys.Stats.barkVertsSubmitted;
+                var st = sys.Stats;
+                if (st.leafPrep)
+                {
+                    // Task 7d: near 18 / mid 6 / far 4 (quad; 10 with the LOD off), leaves + cards; shadow casters' vertices
+                    int farV = treeLeafLod ? ShrubLeafLod.QuadVertices : ShrubLeafLod.OldFarVertices;
+                    long leafV = 18L * (near + st.cardsNear) + 6L * (st.leavesMid + st.cardsMid) + farV * (far + st.cardsFar);
+                    float perP = vis > 0 ? (bark + leafV) / (float)vis / 1000f : 0f;
+                    extra = $"\n   records {st.drawnRecords:N0}/{st.drawnPool:N0}{(st.drawnRecords > st.drawnPool ? " FULL" : "")}, mid {st.leavesMid:N0}, cards near/mid/far/shadow {st.cardsNear:N0}/{st.cardsMid:N0}/{st.cardsFar:N0}/{st.cardsShadow:N0}, pads culled {st.padsCulled:N0}, shadow verts {st.leafShadowVerts:N0}, verts per visible tree {perP:F0}k (leaves + cards)";
+                }
+                else extra = $"\n   old path: cards near/far/shadow {st.cardsNear:N0}/{st.cardsFar:N0}/{st.cardsShadow:N0}, shadow verts {(shadow + st.cardsShadow) * FarLeafVerts:N0}";
             }
             else { vis = _treeVisible[i]; near = _treeLeafNear[i]; far = _treeLeafFar[i]; shadow = _treeLeafShadow[i]; bark = _treeBark[i]; }
             float per = vis > 0 ? (bark + NearLeafVerts * near + FarLeafVerts * far) / (float)vis / 1000f : 0f;
             sb.Append($"\n{name}: {vis}/{placed} visible, leaves near/far/shadow {near:N0}/{far:N0}/{shadow:N0}, bark verts {bark:N0}, verts per visible tree {per:F0}k (old oak {OldOakVerts / 1000}k)");
+            sb.Append(extra);
         }
     }
 }

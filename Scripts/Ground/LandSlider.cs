@@ -13,8 +13,11 @@ public struct LandSlider
         s = new LandSlider { max = 1f }; if (o == null) return false; Type t = o.GetType(); FieldInfo f = null; foreach (var part in field.Split('.')) { f = t.GetField(part); if (f == null) return false; t = f.FieldType; }
         if (t == typeof(bool)) { s.kind = Kind.Switch; return true; } if (t != typeof(float) && t != typeof(int)) return false; s.kind = t == typeof(int) ? Kind.Whole : Kind.Number;
         if (f.GetCustomAttribute<RangeAttribute>() is RangeAttribute r) { s.min = r.min; s.max = r.max; return true; }
-        float now = Convert.ToSingle(GroundEditing.Get(o, field)); if (now > 0f) s.max = 4f * now; else if (now < 0f) { s.min = 4f * now; s.max = 0f; } return true;
+        float now = Convert.ToSingle(GroundEditing.Get(o, field)); if (now > 0f) { s.max = 4f * now; if (Divides(field)) s.min = 0.1f * now; } else if (now < 0f) { s.min = 4f * now; s.max = 0f; } return true;
     }
+
+    // The generators divide by these: at 0 there is no land
+    static bool Divides(string field) { foreach (var end in new[] { "scale", "wavelength", "spacing" }) if (field.EndsWith(end, StringComparison.OrdinalIgnoreCase)) return true; return false; }
 
     // "erosion.gullyWeight" as "erosion: gully weight"
     public static string Words(string field) { var b = new System.Text.StringBuilder(); foreach (char c in field) if (c == '.') b.Append(": "); else if (char.IsUpper(c)) b.Append(' ').Append(char.ToLowerInvariant(c)); else b.Append(c); return b.ToString(); }

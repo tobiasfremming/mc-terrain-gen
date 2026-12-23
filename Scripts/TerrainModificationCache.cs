@@ -35,6 +35,21 @@ public class TerrainModificationCache
     const int RegionShift = 4; // 16 voxels per region axis
 
     readonly object _sync = new object();
+
+    // The rock under the voxels that have been dug lately: digging asks for the same ones ten times a second, and in a cave
+    // each costs about 20 us. It is asked for before _sync is taken, so that digging and meshing do not wait for each other.
+    readonly object _rockSync = new object(); readonly Dictionary<Vector3Int, float> _rock = new(); DensityField _rockOf; int _rockVersion; float[] _brush = new float[0];
+    const int kRock = 100000;
+    void RockIn(DensityField of, int x0, int x1, int y0, int y1, int z0, int z1, Vector3 center, float reach)   // caller holds _rockSync
+    {
+        if (of != _rockOf || TerrainTuning.Version != _rockVersion || _rock.Count > kRock) { _rock.Clear(); _rockOf = of; _rockVersion = TerrainTuning.Version; }
+        int n = Mathf.Max(x1 - x0 + 1, 0) * Mathf.Max(y1 - y0 + 1, 0) * Mathf.Max(z1 - z0 + 1, 0), k = 0; if (_brush.Length < n) _brush = new float[n];
+        for (int z = z0; z <= z1; z++) for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++, k++)
+        {
+            var v = new Vector3Int(x, y, z); Vector3 p = (Vector3)v * voxelSize; if ((p - center).sqrMagnitude > reach * reach * 1.0001f) continue;
+            if (!_rock.TryGetValue(v, out float d)) _rock[v] = d = of.Sample(p); _brush[k] = d;
+        }
+    }
     volatile int _regionCountFast;       // lock-free emptiness check
     float _minDelta, _maxDelta;          // conservative bounds of all deltas
 
@@ -128,11 +143,12 @@ public class TerrainModificationCache
         int y0 = Mathf.FloorToInt((center.y - radius - pad) / voxelSize), y1 = Mathf.CeilToInt((center.y + radius + pad) / voxelSize);
         int z0 = Mathf.FloorToInt((center.z - radius - pad) / voxelSize), z1 = Mathf.CeilToInt((center.z + radius + pad) / voxelSize);
 
+        lock (_rockSync) { RockIn(baseField, x0, x1, y0, y1, z0, z1, center, radius + pad); int at = 0;
         lock (_sync)
         {
             for (int z = z0; z <= z1; z++)
                 for (int y = y0; y <= y1; y++)
-                    for (int x = x0; x <= x1; x++)
+                    for (int x = x0; x <= x1; x++, at++)
                     {
                         var v = new Vector3Int(x, y, z);
                         Vector3 p = (Vector3)v * voxelSize;
@@ -141,7 +157,7 @@ public class TerrainModificationCache
 
                         // Desired TOTAL delta so that base + delta == sphere SDF
                         // (negative inside the sphere -> air).
-                        float target = (dist - radius) - baseField.Sample(p);
+                        float target = (dist - radius) - _brush[at];
 
                         _shortTerm.TryGetValue(v, out var e);
                         float persist = _persistent.TryGetValue(v, out var pv) ? pv : 0f;
@@ -155,7 +171,7 @@ public class TerrainModificationCache
                         if (target < _minDelta) _minDelta = target;
                     }
             _regionCountFast = _regions.Count;
-        }
+        } }
     }
 
     // Soft shaping: take `amount` metres off whatever surface lies in the sphere, most in the middle and nothing at the rim
@@ -169,11 +185,12 @@ public class TerrainModificationCache
         int z0 = Mathf.CeilToInt((center.z - radius) / voxelSize), z1 = Mathf.FloorToInt((center.z + radius) / voxelSize);
         float iso = baseField.isoLevel;
 
+        lock (_rockSync) { RockIn(baseField, x0, x1, y0, y1, z0, z1, center, radius); int at = 0;
         lock (_sync)
         {
             for (int z = z0; z <= z1; z++)
                 for (int y = y0; y <= y1; y++)
-                    for (int x = x0; x <= x1; x++)
+                    for (int x = x0; x <= x1; x++, at++)
                     {
                         var v = new Vector3Int(x, y, z);
                         Vector3 p = (Vector3)v * voxelSize;
@@ -183,7 +200,7 @@ public class TerrainModificationCache
 
                         _shortTerm.TryGetValue(v, out var e);
                         float persist = _persistent.TryGetValue(v, out var pv) ? pv : 0f;
-                        float raw = baseField.Sample(p) - iso, was = raw + e.delta + persist;
+                        float raw = _brush[at] - iso, was = raw + e.delta + persist;
                         float near = Mathf.Lerp(was, Mathf.Clamp(was, -radius, radius), f);
                         float total = near - amount * f;
                         // no further than a radius past the surface: what is far inside or outside stays as it is
@@ -198,7 +215,7 @@ public class TerrainModificationCache
                         if (total > _maxDelta) _maxDelta = total;
                     }
             _regionCountFast = _regions.Count;
-        }
+        } }
     }
 
     // Consolidate short-term entries that haven't been touched recently into

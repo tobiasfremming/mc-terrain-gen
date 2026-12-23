@@ -24,6 +24,8 @@ namespace TerrainGen.Tests
 
         [Test] public void EveryGroundIsThere() { foreach (var g in GroundAssetBuilder.Grounds) { var o = GroundAssetBuilder.LoadGround(g.name); Assert.IsNotNull(o, g.name); Assert.AreEqual(g.rocks != null, o.rocks != null, g.name + "'s rocks"); } }
 
+        [Test] public void RockAndSulfurTakeNoPrints() { foreach (var n in new[] { "Sandstone", "Dolomite", "Granite", "DesertRock", "PebbleRock", "Ice", "Sulfur" }) Assert.AreEqual(0f, GroundAssetBuilder.LoadGround(n).Print, 1e-5f, n); }
+
         [Test] public void BuildingAgainChangesNothing()
         {
             var before = new Dictionary<string, string>(); void Each(System.Action<string> a) { foreach (var g in GroundAssetBuilder.Grounds) a(GroundAssetBuilder.kGround + "/" + g.name + ".asset"); foreach (var l in GroundAssetBuilder.Lands) { a(GroundAssetBuilder.kLand + "/" + l.name + ".asset"); a(GroundAssetBuilder.BiomePath(l)); } }

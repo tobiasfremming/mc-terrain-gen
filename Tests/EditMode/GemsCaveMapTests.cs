@@ -27,6 +27,12 @@ public class GemsCaveMapTests
         Assert.Less(m.Still(new Vector2(3f, 10f)).level, m.Height(new Vector2(3f, 10f)));
     }
 
+    [Test] public void Beside_the_stream_the_floor_is_the_real_one_and_no_wall()
+    {
+        var m = Read(); foreach (float x in new[] { 1.6f, 2.6f, 3.4f, -1.6f, -3.4f }) { var p = new Vector2(x, 12f); Assert.AreEqual(Surface(12f) + 0.15f, m.Height(p), 0.06f, "x = " + x); }
+        for (float x = -3.6f; x < 3.6f; x += 0.1f) { var p = new Vector2(x, 12f); float level = m.Still(p).level; Assert.AreEqual(Surface(12f), level, 0.1f, "the surface goes on under the bank, x = " + x); if (Mathf.Abs(x) > 1.6f) Assert.Less(level, m.Height(p)); }
+    }
+
     // 40 s of running water: what the spring gives leaves again.
     static float Run(bool drains, out float atMouth)
     {

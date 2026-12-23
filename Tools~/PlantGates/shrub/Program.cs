@@ -32,6 +32,7 @@ public static class Program {
       Console.WriteLine("     digest " + Digest(d).ToString("X16"));
       TubeVerts(d);
       TreeCost(d);
+      TreeCost7d(d);
       Habit(d);
       Trunk(d, s);
       Gnarl(d, s, skel, seed);
@@ -106,6 +107,110 @@ public static class Program {
     Console.WriteLine($"     TREECOST verts at 15 / 50 / 100 m: {total[0]:F0} / {total[1]:F0} / {total[2]:F0} (bark LOD + near/far leaves x keep), old oak LOD0 27000 -> x{total[1] / OldOakLod0:F2} / x{total[2] / OldOakLod0:F2}");
     Console.WriteLine(detail.ToString());
     Console.WriteLine($"     TREECOST split at 15 / 50 / 100 m: loose leaves {leafV[0]:F0} / {leafV[1]:F0} / {leafV[2]:F0} | cards {cardV[0]:F0} / {cardV[1]:F0} / {cardV[2]:F0} | leaf geometry {leafV[0] + cardV[0]:F0} / {leafV[1] + cardV[1]:F0} / {leafV[2] + cardV[2]:F0}");
+  }
+
+  // Task 7d (GPU trees plan 2026-12-23): the same views drawn the fast way (ShrubLeafLod, = CSLeafCullTree): a kept leaf /
+  // card draws near 18 / mid 6 / far 4 vertices by its blade's pixels (1080p, 60 deg; L x grow / distance x focal, the
+  // per-leaf dither with instance hash 0), so TREECOST7D's leaf verts replace TREECOST's 18 / 10 by distance. SHADOWCOST:
+  // the leaf shadow casters' vertices within the URP shadow distance (50 m; loose leaves only within 20 m when there are
+  // cards): old = every camera-kept caster x 10 (the far strip), new = loose leaves of rank < keep x ShadowKeep x 4 and the
+  // cards x 4. Pads: the volumes' pre-cull spheres (PadBounds x + y x grow) against the leaves' own (the cull's work).
+  const float UrpShadowDistance = 50f;
+  static void TreeCost7d(ShrubData d) {
+    float focal = ShrubLeafLod.FocalPixels(60f, 1080);
+    var px = new Vector2(ShrubLeafLod.NearPixels, ShrubLeafLod.MidPixels);
+    float[] Ds = { 15f, 50f, 100f };
+    bool clumps = d.Cards.Length > 0;
+    var tot = new float[3]; var oldS = new float[3]; var newS = new float[3];
+    var det = new System.Text.StringBuilder("     TREECOST7D detail");
+    Vector3 mn = Vector3.one * 1e9f, mx = -mn;
+    foreach (var p in d.BarkGeometry.Positions) { mn = Vector3.Min(mn, p); mx = Vector3.Max(mx, p); }
+    foreach (var v in d.Volumes) { mn = Vector3.Min(mn, v.Centre); mx = Vector3.Max(mx, v.Centre); }
+    Vector3 c = 0.5f * (mn + mx);
+    ShrubBarkGeometry[] lods = { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] };
+    for (int k = 0; k < 3; k++) {
+      Vector3 eye = new Vector3(Ds[k], 1.7f, 0f);
+      float db = Vector3.Distance(eye, c), half = 0.5f * TsBarkFade;
+      int a = db < TsBark1 ? 0 : db < TsBark2 ? 1 : 2, b = -1;
+      if (Math.Abs(db - TsBark1) < half) { a = 0; b = 1; } else if (Math.Abs(db - TsBark2) < half) { a = 1; b = 2; }
+      float bark = lods[a].Positions.Length + (b >= 0 ? lods[b].Positions.Length : 0);
+      var n = new int[3];   // near, far, mid
+      float verts = 0f;
+      void Count(ShrubLeaf[] list, float s0, float s1, float kfar, bool cards) {
+        for (int i = 0; i < list.Length; i++) {
+          var l = list[i];
+          float dl = Vector3.Distance(eye, d.Volumes[l.Volume].Centre);
+          float keep = Mathf.Lerp(1f, kfar, Smooth(s0, Math.Max(s1, s0 + 1e-3f), dl));
+          if (l.Rank >= keep) continue;
+          float g = ShrubLeafLod.Grow(keep);
+          int lod = ShrubLeafLod.Pick(l.BladeLength, g, 1f, dl, focal, ShrubLook.DryHue((uint)i * 0x2C1B3C6Du + 0x297A2D39u), px);
+          n[lod]++; verts += ShrubLeafLod.Vertices(lod);
+          // shadows (all in the sun's frustum)
+          bool casts = dl < UrpShadowDistance && (cards || !clumps || dl < ShrubTreeScale.LooseShadowDistance);
+          if (!casts) continue;
+          oldS[k] += ShrubLeafLod.OldFarVertices;
+          if (cards || l.Rank < keep * ShrubLeafLod.ShadowKeep) newS[k] += ShrubLeafLod.QuadVertices;
+        } }
+      float t0 = clumps ? ShrubTreeScale.LooseThinStart : TsThinStart, t1 = clumps ? ShrubTreeScale.LooseThinEnd : TsThinEnd, kf = clumps ? ShrubTreeScale.LooseKeepFar : TsKeepFar;
+      Count(d.Leaves, t0, t1, kf, false);
+      int ln = n[0], lf = n[1], lm = n[2]; n[0] = n[1] = n[2] = 0;
+      Count(d.Cards, ShrubTreeScale.CardThinStart, ShrubTreeScale.CardThinEnd, ShrubTreeScale.CardKeepFar, true);
+      tot[k] = bark + verts;
+      det.Append($" | {Ds[k]:F0} m leaves near/mid/far {ln}/{lm}/{lf} cards {n[0]}/{n[2]}/{n[1]}");
+    }
+    Console.WriteLine($"     TREECOST7D verts at 15 / 50 / 100 m: {tot[0]:F0} / {tot[1]:F0} / {tot[2]:F0} (bark LOD + leaf LOD 18 / 6 / 4 by pixels), old oak LOD0 27000 -> x{tot[1] / OldOakLod0:F2} / x{tot[2] / OldOakLod0:F2}");
+    Console.WriteLine(det.ToString());
+    Console.WriteLine($"     SHADOWCOST leaf caster verts at 15 / 50 / 100 m: old {oldS[0]:F0} / {oldS[1]:F0} / {oldS[2]:F0} -> new {newS[0]:F0} / {newS[1]:F0} / {newS[2]:F0}");
+    // the pads: every leaf's sphere centre (its twig point at rest) inside its pad's sphere, radius included
+    var pb = ShrubLeafLod.PadBounds(d, false);
+    float worst = 0f, meanR = 0f; int bad = 0;
+    for (int i = 0; i < d.Leaves.Length; i++) {
+      var l = d.Leaves[i]; var vol = d.Volumes[l.Volume];
+      Vector3 at = d.Segments[vol.attachSegment].PointAt(vol.radii.w), tw = d.Segments[l.Segment].PointAt(l.T);
+      float need = (tw - at).magnitude + l.BladeLength + l.PetioleLength, have = pb[l.Volume].x + pb[l.Volume].y;
+      worst = Math.Max(worst, need - have); if (need > have + 1e-4f) bad++;
+    }
+    foreach (var v in pb) meanR += v.x + v.y;
+    Console.WriteLine($"     PADS {d.Volumes.Length} pads, mean radius {meanR / Math.Max(1, pb.Length):F2} m, rest leaves outside {bad} (worst {worst:F3} m)");
+    // the pad pre-cull's saving (fix round 1, item 8): a 1080p 16:9 60 deg camera at the eye looking level at the
+    // tree's box centre height (so the crown top leaves the frame up close); camera test only (frustum + the thinning's
+    // keep 0; no Hi-Z; the shadow casters' sweep can keep a pad alive within the shadow distance)
+    var pk = ShrubLeafLod.PadBounds(d, true);
+    var padSb = new System.Text.StringBuilder("     PADCOST camera");
+    foreach (float D in new[] { 15f, 50f }) {
+      Vector3 eye = new Vector3(D, c.y, 0f), fwd = (new Vector3(c.x, c.y, c.z) - eye).normalized;
+      float tv = Mathf.Tan(30f * Mathf.Deg2Rad), th = tv * 16f / 9f;
+      Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized, up = Vector3.Cross(fwd, right);
+      bool InFrustum(Vector3 p, float r) {
+        Vector3 v = p - eye; float z = Vector3.Dot(v, fwd), x = Vector3.Dot(v, right), y = Vector3.Dot(v, up);
+        if (z < -r) return false;
+        float nx = 1f / Mathf.Sqrt(1f + th * th), ny = 1f / Mathf.Sqrt(1f + tv * tv);
+        return (Mathf.Abs(x) - th * z) * nx <= r && (Mathf.Abs(y) - tv * z) * ny <= r;
+      }
+      void Run(ShrubLeaf[] list, Vector2[] bounds, float s0, float s1, float kfar, string name) {
+        var culled = new bool[d.Volumes.Length]; int pads = 0;
+        for (int v = 0; v < d.Volumes.Length; v++) {
+          var vol = d.Volumes[v];
+          float dv = Vector3.Distance(eye, vol.Centre);
+          float keep = Mathf.Lerp(1f, kfar, Smooth(s0, Math.Max(s1, s0 + 1e-3f), dv));
+          Vector3 at = d.Segments[vol.attachSegment].PointAt(vol.radii.w);
+          culled[v] = keep <= 0f || !InFrustum(at, bounds[v].x + bounds[v].y * ShrubLeafLod.Grow(keep) + 0.02f);
+          if (culled[v]) pads++;
+        }
+        int skipped = 0, keptSkipped = 0;
+        foreach (var l in list) {
+          if (!culled[l.Volume]) continue;
+          skipped++;
+          float dv = Vector3.Distance(eye, d.Volumes[l.Volume].Centre);
+          if (l.Rank < Mathf.Lerp(1f, kfar, Smooth(s0, Math.Max(s1, s0 + 1e-3f), dv))) keptSkipped++;
+        }
+        padSb.Append($" | {D:F0} m {name}: pads culled {pads}/{d.Volumes.Length}, threads exit at the flag {skipped}/{list.Length} (of them past the rank test, whose sphere + frustum work the pad saves: {keptSkipped})");
+      }
+      bool cl = d.Cards.Length > 0;
+      Run(d.Leaves, pb, cl ? ShrubTreeScale.LooseThinStart : TsThinStart, cl ? ShrubTreeScale.LooseThinEnd : TsThinEnd, cl ? ShrubTreeScale.LooseKeepFar : TsKeepFar, "leaves");
+      if (cl) Run(d.Cards, pk, ShrubTreeScale.CardThinStart, ShrubTreeScale.CardThinEnd, ShrubTreeScale.CardKeepFar, "cards");
+    }
+    Console.WriteLine(padSb.ToString());
   }
 
   // GPU trees Task 7b (2026-12-23): clump cards - ShrubClumps.Check (= TreeTests Clump_*): pad cover, the cull sphere,

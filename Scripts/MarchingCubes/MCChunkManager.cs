@@ -192,6 +192,7 @@ public class MCChunkManager : MonoBehaviour
         public int regularCount;
         public readonly float[][] faces = new float[6][];
         public readonly int[] faceCounts = new int[6];
+        public readonly ProbeMemory probes = new ProbeMemory();
     }
     readonly Dictionary<ChunkKey, DensityCacheEntry> _densityCache = new();
 
@@ -1962,16 +1963,12 @@ public class MCChunkManager : MonoBehaviour
             {
                 FinishEmptyBuild(inflight);
             }
-            else if (!inflight.structural && !inflight.job.refreshCollider &&
+            else if (!inflight.structural && KnowsItsRock(inflight.job) &&
                      _densityCache.TryGetValue(key, out var cached) && cached.needsMask == inflight.needsMask)
             {
                 // Edit-only rebuild (footprint/dig) with a matching cached
                 // base density already in hand -- skip the GPU dispatch
-                // entirely. (refreshCollider excluded deliberately: a
-                // physics-affecting edit needs a fresh collider grid we
-                // haven't cached, so those still go through GPU as normal --
-                // they're already exempt from the visual-edit throttle and
-                // rarer than the footprint stream this exists for.)
+                // entirely. (Digging too: see KnowsItsRock.)
                 ApplyDensityCache(inflight.job, cached);
                 _readyForMeshing.Add(inflight);
             }
@@ -2002,6 +1999,10 @@ public class MCChunkManager : MonoBehaviour
         }
     }
 
+    // A collider needs a grid of its own, which is not kept, only where edits that are just for the eye lie near (footprints);
+    // after digging it is the mesh that is drawn.
+    static bool KnowsItsRock(ChunkMeshJob job) => !job.refreshCollider || !job.physicsDiffersNearby;
+
     // Copies the cache's density INTO the job's own buffers. It used to hand
     // out Clone()s of the cached arrays, which allocated a fresh ~171 KB
     // regular grid (plus face grids) on every edit-driven rebuild -- i.e. on
@@ -2011,7 +2012,7 @@ public class MCChunkManager : MonoBehaviour
     // reused and the cached ones must stay pristine for the next rebuild.
     static void ApplyDensityCache(ChunkMeshJob job, DensityCacheEntry cached)
     {
-        job.ClearGpuRawFlags();
+        job.ClearGpuRawFlags(); job.probes = cached.probes;
 
         // Guard against a cache entry from a different grid shape (someone
         // edited cellsPerChunk, say). needsMask matching does not cover size,
@@ -2051,7 +2052,7 @@ public class MCChunkManager : MonoBehaviour
         // stopped paying.
         if (!_densityCache.TryGetValue(inflight.key, out var entry))
             _densityCache[inflight.key] = entry = new DensityCacheEntry();
-        entry.needsMask = inflight.needsMask;
+        entry.needsMask = inflight.needsMask; job.probes = entry.probes;
 
         CopyIntoCache(ref entry.regular, job.gpuRawRegular, regularCount);
         entry.regularCount = regularCount;
@@ -2673,7 +2674,7 @@ public class MCChunkManager : MonoBehaviour
                 FinishEmptyBuild(f);
                 continue;
             }
-            if (!f.structural && !f.job.refreshCollider &&
+            if (!f.structural && KnowsItsRock(f.job) &&
                 _densityCache.TryGetValue(key, out var cached) && cached.needsMask == f.needsMask)
             {
                 ApplyDensityCache(f.job, cached);
