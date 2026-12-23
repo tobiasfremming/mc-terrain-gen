@@ -132,6 +132,7 @@ public static class GemsLabGround
         w.upper = Mathf.Max(w.upper, PoolLevel - Dive(q - PoolRadius));
         Add(to.normalized * (1.1f / (1f + 0.35f * to.magnitude)), 1f - Smooth((q - PoolRadius) / 1.5f));
         q = (p - Plunge).magnitude; w.level = Mathf.Max(w.level, PlungeLevel - Dive(q - PlungeRadius));
+        w.pond = q < PlungeRadius || (p - Pool).magnitude < PoolRadius;
         Vector2 off = p - Foot; Add(off / Mathf.Max(off.magnitude, 0.3f) * (1.3f / (1f + 0.5f * off.magnitude)), 1f - Smooth((q - PlungeRadius + 0.6f) / 1.8f));
         foreach (var c in Courses)
         {

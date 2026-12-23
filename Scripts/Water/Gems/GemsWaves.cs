@@ -59,7 +59,8 @@ public struct GemsWave
 
 // The still water over a place: how high it stands on the lower storey (the sea where nothing else is) and on the upper one above a fall (far below the
 // ground = none), how fast it runs along world x and z (m/s), and how white it runs (0..1). Where there is no water, a level below the ground.
-public struct GemsStill { public float level, upper, steep; public Vector2 flow; }
+// pond: it holds its level, whatever is led out of it.
+public struct GemsStill { public float level, upper, steep; public Vector2 flow; public bool pond; }
 
 public static class GemsWaves
 {
@@ -75,7 +76,8 @@ public static class GemsWaves
     public static float EdgeFilter(float length, float edge) => Mathf.Clamp01((length / Mathf.Max(edge, 1e-4f) - 2f) * 0.5f);
 
     // 1 on the open sea, 0 inland. As GemsOpen in GemsStill.hlsl.
-    public static float Open(float level) { float x = Mathf.Clamp01((0.45f - level) / 0.45f); return x * x * (3f - 2f * x); }
+    // 1 = the open sea, 0 = inland water, above the sea or below it. over: m above the level of the sea. As GemsOpen in GemsStill.hlsl.
+    public static float Open(float over) { float x = Mathf.Clamp01((0.45f - over) / 0.45f), y = Mathf.Clamp01(over + 2f); return x * x * (3f - 2f * x) * (y * y * (3f - 2f * y)); }
 
     public static float DepthFade(float depth, float still, float full) => Mathf.Clamp01((depth - still) / Mathf.Max(full - still, 1e-4f));
 

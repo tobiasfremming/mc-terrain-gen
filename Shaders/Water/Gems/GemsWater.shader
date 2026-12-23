@@ -19,6 +19,7 @@ Shader "MarchingCubes/GemsWater"
 
         HLSLINCLUDE
         #pragma target 3.5
+        #define _SURFACE_TYPE_TRANSPARENT 1   // its shadows come from the shadow map: the screen's only know what is behind the water
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
@@ -95,7 +96,7 @@ Shader "MarchingCubes/GemsWater"
         {
             if (i.more.z > 1.5) return;
             if (i.more.z > 0.5) clip(dot(i.rest.xy - _GemsLip.xy, _GemsLip.zw));
-            else if (_GemsStill < 1.5) clip(_GemsStill > 0.5 ? i.more.w - 0.01 : 0.06 - i.more.w);
+            else if (_GemsStill < 1.5) { float over_ = i.more.w - _GemsSea; clip(_GemsStill > 0.5 ? max(over_ - 0.01, -0.02 - over_) : 0.06 - abs(over_)); }
             float2 rim = abs(i.rest.xy - _GemsNear.xy); float out_ = max(rim.x, rim.y) - _GemsNear.z;
             clip(_GemsStill > 1.5 ? -out_ : out_ + 0.1);
         }
@@ -272,6 +273,18 @@ Shader "MarchingCubes/GemsWater"
             #pragma multi_compile_fog
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
 
+            // How much of the sun gets to the water here, 0..1: asked at four places, further apart where it is rough, so that the waves smear the edge of a shadow.
+            float Sunny(float3 at, float3 N)
+            {
+                float sum = 0.0;
+                [unroll] for (int j = 0; j < 4; j++)
+                {
+                    float2 o = 0.16 * sqrt(j + 0.5) * float2(cos(2.4 * j), sin(2.4 * j)) + N.xz * 0.5;
+                    sum += MainLightRealtimeShadow(TransformWorldToShadowCoord(at + float3(o.x, 0.03, o.y)));
+                }
+                return lerp(sum * 0.25, 1.0, GetMainLightShadowFade(at));
+            }
+
             half4 Frag(Varyings i) : SV_Target
             {
                 Face f = Surface(i); float3 toEye = f.toEye, V = f.V, N0 = f.N0, N = f.N, slope = f.slope; float far = f.far, level = f.level, open = f.open, lift = f.lift, web = f.web, webFresh = f.webFresh, foam = f.foam, fresh = f.fresh, NoV = f.NoV; bool over = f.over;
@@ -288,7 +301,7 @@ Shader "MarchingCubes/GemsWater"
                 if (bentZ < here || ComputeWorldSpacePosition(bent, SampleSceneDepth(bent), UNITY_MATRIX_I_VP).y > i.positionWS.y + 0.03) { bent = suv; bentZ = eyeZ; }
                 depth = max(depth, f.thick);
                 float seen = (over ? 0.3 : max(bentZ / here - 1.0, 0.0) * lerp(drop, max(drop, far), 0.3 * open)) * (1.0 + 0.8 * (1.0 - NoV)); seen = max(seen, f.thick);
-                float past = 0.0;
+                float past = 0.0, sunny = Sunny(i.positionWS, N);
                 if (i.more.z > 0.5 && !over)
                 {
                     float sill = lerp(0.3, 6.0, smoothstep(0.0, 1.6, dot(i.rest.xy - _GemsLip.xy, _GemsLip.zw)));
@@ -296,7 +309,7 @@ Shader "MarchingCubes/GemsWater"
                 }
                 float cover = seen / lerp(_GemsFreshCover, _GemsDepths.z, open); cover = lerp(smoothstep(0.0, 1.0, saturate(cover)), 1.0 - exp(-3.0 * cover), 0.7 * open);   // at sea it takes colour from the first decimetres on
                 float3 behind = SampleSceneColor(bent) * pow(max(1.0 - cover, 1e-3), _GemsAbsorb);
-                if (past > 0.0) behind = lerp(behind, float3(0.075, 0.07, 0.065) * (SampleSH(N0) + GetMainLight().color * 0.6), past);   // the rock of the edge, not the valley beyond it
+                if (past > 0.0) behind = lerp(behind, float3(0.075, 0.07, 0.065) * (SampleSH(N0) + GetMainLight().color * 0.6 * sunny), past);   // the rock of the edge, not the valley beyond it
                 float edge = smoothstep(0.0, 0.06, depth);
                 float torn = 0.0, thread = 0.0;
                 [branch] if (over)
@@ -319,8 +332,9 @@ Shader "MarchingCubes/GemsWater"
 
                 float3 env = Surroundings(i.positionWS, -V, N, rough);
 
-                Light sun = GetMainLight();
-                float3 light = SampleSH(N) + sun.color * saturate(dot(N, sun.direction));
+                Light sun = GetMainLight(); float3 full_ = sun.color; sun.color *= sunny;
+                float3 light = SampleSH(N) + lerp(full_, sun.color, 0.7)   // clear water is lit from the side too: its own colour is never quite in the shade
+                              * saturate(dot(N, sun.direction));
                 float3 H = normalize(sun.direction + V);
                 float NoH = saturate(dot(N, H));
                 float sunF = 0.02 + 0.98 * pow(1.0 - saturate(dot(H, V)), 5.0), sharp2 = alpha2 * 1.6, gs = NoH * NoH * (sharp2 - 1.0) + 1.0, wide2 = alpha2 * 10.0, gw = NoH * NoH * (wide2 - 1.0) + 1.0;

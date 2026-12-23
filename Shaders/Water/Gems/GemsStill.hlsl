@@ -35,7 +35,9 @@ float4 GemsFlow(float2 p) { return _GemsFlow.SampleLevel(gems_linear_clamp_sampl
 // How deep the water counts for the waves: a dug hole is no open sea, the waves stay as they were before it.
 float GemsWaveDepth(float2 p, float level, float ground) { return level - ground - GemsFlow(p).w; }
 // 1 = the open sea with its waves and wind, 0 = inland water; streams change from one into the other as they come down to the sea.
-float GemsOpen(float level) { return smoothstep(0.45, 0.0, level); }
+// Water well below the sea's level is inland water too: a lake in a hollow, a cave.
+float _GemsSea;   // height of the sea (m, world)
+float GemsOpen(float level) { float over = level - _GemsSea; return smoothstep(0.45, 0.0, over) * smoothstep(-2.0, -1.0, over); }
 
 // Patterns that ride a current: two takes, each carried along for GEMS_CARRY seconds and then set back while the other one shows.
 #define GEMS_CARRY 2.0

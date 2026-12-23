@@ -11,7 +11,7 @@ public sealed class GemsSplash
     const int kMost = 16384;
     struct Bit { public Vector4 at, go, how; }   // place and birth (s); speed and life (s); size (m), kind, chance 0..1, height of the water it falls back on
 
-    readonly Bit[] _bits = new Bit[kMost]; int _next, _fresh; float _last = -1f; readonly System.Random _r = new System.Random(11);
+    readonly Bit[] _bits = new Bit[kMost]; int _next, _fresh; float _last = -1f, _now; readonly System.Random _r = new System.Random(11);
     readonly GraphicsBuffer _buffer; readonly Material _mat; readonly Mesh _mesh; readonly GameObject _go;
     readonly List<(float when, Vector4 what)> _falling = new List<(float, Vector4)>();
     static readonly int kBits = Shader.PropertyToID("_GemsBits"), kNow = Shader.PropertyToID("_GemsNow");
@@ -40,7 +40,7 @@ public sealed class GemsSplash
     {
         // what is thrown up comes down again: it lasts until it is back in the water, and never takes the place of one still in the air
         float lands = kind == Kind.Drop || kind == Kind.Clump ? Lands(kind, at.y, v.y, level - 0.5f * size) : 0f; life = Mathf.Max(life, lands * 1.2f);
-        for (int tries = 0; ; tries++) { ref var old = ref _bits[_next]; if (old.at.w + old.go.w < when) break; if (tries == 12) return; _next = (_next + 1) % kMost; _fresh = Mathf.Min(_fresh + 1, kMost); }
+        for (int tries = 0; ; tries++) { ref var old = ref _bits[_next]; if (old.at.w + old.go.w < _now) break; if (tries == 12) return; _next = (_next + 1) % kMost; _fresh = Mathf.Min(_fresh + 1, kMost); }
         _bits[_next] = new Bit { at = new Vector4(at.x, at.y, at.z, when), go = new Vector4(v.x, v.y, v.z, life), how = new Vector4(size, (float)kind, R(0f, 1f), level) };
         _next = (_next + 1) % kMost; _fresh = Mathf.Min(_fresh + 1, kMost); _last = Mathf.Max(_last, when + life);
         if (kind == Kind.Mist || kind == Kind.Bubble || _falling.Count > 300 || R(0f, 1f) > (kind == Kind.Clump ? 0.35f : 0.12f)) return;
@@ -126,6 +126,7 @@ public sealed class GemsSplash
 
     public void Show(float now)
     {
+        _now = now;
         bool any = _last > now; if (_go.activeSelf != any) _go.SetActive(any);
         _mat.SetFloat(kNow, now); if (_fresh == 0) return;
         int from = _next - _fresh;

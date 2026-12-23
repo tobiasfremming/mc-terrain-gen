@@ -70,7 +70,7 @@ Shader "Hidden/MarchingCubes/GemsWaterNormals"
                 float2 near = AT(1, 0) + AT(-1, 0) + AT(0, 1) + AT(0, -1), wide = AT(1, 1) + AT(-1, 1) + AT(1, -1) + AT(-1, -1), curve = (4.0 * near + wide - 20.0 * s) / 6.0;
                 float dt = _GemsStirStep.w;
                 // A wall takes no water: what the sea's waves would push into it piles up in front and runs back out. (On the wall's side the slope of both together is 0.)
-                [branch] if (level < 0.45 && deep > 0.0)
+                [branch] if (GemsOpen(level) > 0.0 && deep > 0.0)
                 {
                     float metres = e / _GemsStirRect.z; float4 top = float4(TOP(1, 0), TOP(-1, 0), TOP(0, 1), TOP(0, -1)), solid = step(level + 0.12, top) * _GemsWalls;
                     [branch] if (dot(solid, 1.0) > 0.0)

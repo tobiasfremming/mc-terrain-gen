@@ -53,8 +53,14 @@ float SnDrift(float2 u)
 [numthreads(8, 8, 1)]
 void CSDrifts(uint3 id : SV_DispatchThreadID)
 {
-    const float e = 1.0 / 256.0; float2 u = id.xy * e;
-    _DriftsOut[id.xy] = float2(SnDrift(u + float2(e, 0)) - SnDrift(u - float2(e, 0)), SnDrift(u + float2(0, e)) - SnDrift(u - float2(0, e))) * (0.045 / (2.0 * e));
+    // Softened, and no steeper than so much: where the bends squeeze the ridges together the slope ended from one texel to the next, a straight line on the snow
+    const float e = 1.0 / 256.0; const float2 soft = 0.5 / float2(0.75 * 0.75, 1.5 * 1.5); float2 g = 0.0; float all = 0.0;
+    [loop] for (int j = -5; j <= 5; j++) [loop] for (int i = -3; i <= 3; i++)
+    {
+        float h = SnDrift((id.xy + float2(i, j)) * e); float4 x = float4(i - 1, i, i + 1, 0), z = float4(j - 1, j, j + 1, 0); x = exp(-x * x * soft.x); z = exp(-z * z * soft.y);
+        g += h * float2((x.x - x.z) * z.y, (z.x - z.z) * x.y); all += x.y * z.y;
+    }
+    g *= 0.045 / (2.0 * e * all); _DriftsOut[id.xy] = g / sqrt(1.0 + dot(g, g) / (0.35 * 0.35));
 }
 
 // The snow the wind has laid (SnowLand.cs), on its way from what it was to what it will be: under the weather's 64 rows of _SnowMap

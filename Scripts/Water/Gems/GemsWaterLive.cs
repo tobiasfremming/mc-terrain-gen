@@ -61,8 +61,8 @@ public sealed partial class GemsWater
             for (int i = 0; i < n; i++, q++)
             {
                 g[q] = bare[q]; _rock[q] = ground[q].y; bool above = Above(Middle(i, j)) && levels[q].y > bare[q];
-                float level = above ? levels[q].y : levels[q].x; bool wet = level > bare[q]; source[q] = wet && level <= 0.02f ? 0f : float.NaN;   // only the sea never runs dry
-                _up[q] = above; bed[q] = wet && level > 0.02f; _live[q] = above || levels[q].x > 0.02f;
+                float level = above ? levels[q].y : levels[q].x; bool wet = level > bare[q]; source[q] = wet && Sea(level) ? seaLevel : float.NaN;   // only the sea never runs dry
+                _up[q] = above; bed[q] = wet && !Sea(level); _live[q] = above || !Sea(levels[q].x);
             }
         var give = new float[n * n]; if (soft == null) Array.Fill(give, 1f); else Rows(n, j => { for (int i = 0; i < n; i++) give[j * n + i] = soft(Middle(i, j)); });
         _run = new GemsFlow(n, _cell, g, source); _wear = new GemsErosion(_run, bare, _dug, give, bed); _edge0 = new GemsFalls(_run, new Vector2(_groundRect.x, _groundRect.y));
@@ -79,6 +79,9 @@ public sealed partial class GemsWater
         Texture2D Stage(TextureFormat f) => new Texture2D(kPage, kPage, f, false, true) { hideFlags = HideFlags.HideAndDontSave };
         for (int k = 0; k < kStages; k++) { _stageG[k] = Stage(TextureFormat.RGFloat); _stageL[k] = Stage(TextureFormat.RGFloat); _stageF[k] = Stage(TextureFormat.RGBAHalf); }
     }
+    bool Sea(float level) => Mathf.Abs(level - seaLevel) <= 0.02f;
+    // The level of the inland water that stands over a cell, NaN = none.
+    float Bed(int q) { float d = _run.depth[q]; return d > 0f && !_run.IsSource(q) ? _base[q] + d : float.NaN; }
     Vector2 Middle(int i, int j) => new Vector2(_groundRect.x + (i + 0.5f) * _cell, _groundRect.y + (j + 0.5f) * _cell);
     bool Above(Vector2 p) => (p.x - lip.x) * lip.z + (p.y - lip.y) * lip.w > 0f;
     void CellOf(Vector2 p, out float x, out float z) { x = (p.x - _groundRect.x) / _cell - 0.5f; z = (p.y - _groundRect.y) / _cell - 0.5f; }
@@ -131,7 +134,7 @@ public sealed partial class GemsWater
     // The ground within r cells of a place has changed: the maps, and the water on it.
     void Dugout(int i0, int j0, int r)
     {
-        _hurry = 3f;
+        _hurry = 3f; _changed = true;
         for (int j = j0 - r; j <= j0 + r; j++)
             for (int i = i0 - r; i <= i0 + r; i++)
             {
@@ -345,7 +348,7 @@ public sealed partial class GemsWater
     void Cover(int block)
     {
         const int s = GemsFlow.Block, w = s + 1; int x0 = block % _run.blocks * s, z0 = block / _run.blocks * s; if (x0 + s >= _n || z0 + s >= _n) return;
-        var v = new Vector3[w * w]; var uv = new Vector2[w * w]; var t = new int[s * s * 6]; float high = -100f;
+        var v = new Vector3[w * w]; var uv = new Vector2[w * w]; var t = new int[s * s * 6]; float high = float.MinValue;
         for (int j = 0, k = 0; j < w; j++)
             for (int i = 0; i < w; i++)
             {
@@ -394,8 +397,8 @@ public sealed partial class GemsWater
         level = live ? l.x : _still(p).level; height = Waved(p, level); return level > ground;
     }
 
-    float Waved(Vector2 p, float level) => _big == null || level > 0.45f ? level
-        : level + GemsWaves.HeightAt(_big, waves, p, o => GemsWaves.DepthFade(level - _height(o), calmDepth, fullWaveDepth) * GemsWaves.Open(level));
+    float Waved(Vector2 p, float level) => _big == null || GemsWaves.Open(level - seaLevel) <= 0f ? level
+        : level + GemsWaves.HeightAt(_big, waves, p, o => GemsWaves.DepthFade(level - _height(o), calmDepth, fullWaveDepth) * GemsWaves.Open(level - seaLevel));
 
     // ---- bodies in the water
     sealed class Body { public Vector3 was, now, last; public float radius, tall, gone, spray; public int seen; public bool fresh = true; }
@@ -426,7 +429,7 @@ public sealed partial class GemsWater
         for (int j = 2; j < _n - 2; j++)
             for (int i = 2; i < _n - 2; i++)
             {
-                int q = j * _n + i; float level = _lv[q].x; if (level > 0.05f || _rock[q] > level - 0.25f) continue;
+                int q = j * _n + i; float level = _lv[q].x; if (Mathf.Abs(level - seaLevel) > 0.05f || _rock[q] > level - 0.25f) continue;
                 float a = _rock[q + 1], b = _rock[q - 1], c = _rock[q + _n], d = _rock[q - _n]; if (Mathf.Max(Mathf.Max(a, b), Mathf.Max(c, d)) < level + 0.4f) continue;
 if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
                 // the way out from the rock over a metre or so, not from one cell to the next; and from the cell on to where the rock comes out of the water: so these places lie on a smooth line
@@ -445,7 +448,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
         for (int tries = Mathf.Min(_walls.Length, 900); tries > 0 && looks < 45; tries--)
         {
             ref var w = ref _walls[_wallAt = (_wallAt + 1) % _walls.Length]; float far = (w.at - eye).sqrMagnitude; if (far > 38f * 38f) continue;
-            looks++; float calm = GemsWaves.DepthFade(-_height(w.at), calmDepth, fullWaveDepth), high = GemsWaves.Displace(_big, waves, w.at, calm, 0f, out Vector3 up).y, gone = _time - w.seen, rise = (high - w.was) / Mathf.Max(gone, 1e-3f);
+            looks++; float calm = GemsWaves.DepthFade(seaLevel - _height(w.at), calmDepth, fullWaveDepth), high = GemsWaves.Displace(_big, waves, w.at, calm, 0f, out Vector3 up).y, gone = _time - w.seen, rise = (high - w.was) / Mathf.Max(gone, 1e-3f);
             bool fair = gone < 0.6f && gone > 0f; w.was = high; w.seen = _time; if (!fair || _time < w.rests || high < 0f) continue;
             // the wave runs down its own slope: it hits where that faces the wall
             float hits = Mathf.Max(up.x * -w.off.x + up.z * -w.off.y, 0f), hard = slop * (Mathf.Max(rise, 0f) * 1.1f + hits * 4.0f) * 1.25f * Mathf.Clamp01(0.3f + high * 1.6f); if (hard < 0.13f) continue;
@@ -457,7 +460,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
                     if (!_wallIn.TryGetValue(at + v * _n + u, out int o)) continue;
                     ref var b = ref _walls[o]; float away = (b.at - from).magnitude; if (away > reach || _time < b.rests || Vector2.Dot(b.off, off) < -0.2f) continue;
                     float less = 1f - away / reach, late = away / 4.5f; less = less * (2f - less); b.rests = _time + late + 1.1f;
-                    _splash.Wash(new Vector3(b.at.x, Mathf.Lerp(0.4f * high, high, less), b.at.y), new Vector3(b.off.x, 0f, b.off.y), fast * Mathf.Lerp(0.3f, 1f, less), _cell, Mathf.Min(high, 0f) - 0.15f, splashes * (far > 900f ? 0.5f : 1f), 0.6f + 0.5f * strong, _time + late);
+                    _splash.Wash(new Vector3(b.at.x, seaLevel + Mathf.Lerp(0.4f * high, high, less), b.at.y), new Vector3(b.off.x, 0f, b.off.y), fast * Mathf.Lerp(0.3f, 1f, less), _cell, seaLevel + Mathf.Min(high, 0f) - 0.15f, splashes * (far > 900f ? 0.5f : 1f), 0.6f + 0.5f * strong, _time + late);
                 }
             Knock(new Vector4(from.x + off.x * 0.3f, from.y + off.y * 0.3f, 0.45f, 0.16f * Mathf.Min(hard, 1.5f)));
         }
@@ -474,7 +477,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
             {
                 int q = j * _n + i; float d = _run.depth[q]; if (d < 0.06f || _run.IsSource(q)) continue;
                 Vector2 run = _run.Current(q); float fast = run.magnitude; if (fast < 0.9f || (Middle(i, j) - new Vector2(landing.x, landing.y)).sqrMagnitude < 9f || Behind(q) > 0.3f) continue;   // under the fall GemsFall splashes
-                run /= fast; int on = q + Mathf.RoundToInt(run.y * 1.6f) * _n + Mathf.RoundToInt(run.x * 1.6f); float top = _run.Level(q), wall = Mathf.Max(_run.ground[on], _rock[on] > _base[on] + 0.02f ? _rock[on] : -100f); if (wall < top + 0.12f) continue;
+                run /= fast; int on = q + Mathf.RoundToInt(run.y * 1.6f) * _n + Mathf.RoundToInt(run.x * 1.6f); float top = _run.Level(q), wall = Mathf.Max(_run.ground[on], _rock[on] > _base[on] + 0.02f ? _rock[on] : float.MinValue); if (wall < top + 0.12f) continue;
                 if (list == null) _hits[block] = list = new List<Hit>(); list.Add(new Hit { at = Middle(i, j), off = -run, fast = fast * Mathf.Clamp01(d / 0.25f + 0.3f) });
             }
         if (list != null && list.Count == 0) _hits.Remove(block);
@@ -588,7 +591,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
 
     void FollowNear(Vector3 eye)
     {
-        var p = new Vector3(Mathf.Round(eye.x / _edge) * _edge, 0f, Mathf.Round(eye.z / _edge) * _edge); _near.position = p; _nearAt = new Vector4(p.x, p.z, kNearHalf, 0f);
+        var p = new Vector3(Mathf.Round(eye.x / _edge) * _edge, eye.y, Mathf.Round(eye.z / _edge) * _edge); _near.position = p; _nearAt = new Vector4(p.x, p.z, kNearHalf, 0f);
         bool up = false;   // is there any of the upper storey here?
         for (int j = -4; j <= 4 && !up; j++) for (int i = -4; i <= 4 && !up; i++) { var o = new Vector2(p.x + 2f * i, p.z + 2f * j); up = Above(o) && LevelsAt(o, out _).y > _height(o) - 0.3f; }
         if (_nearUpper.activeSelf != up) _nearUpper.SetActive(up);
@@ -611,7 +614,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
         if (close && _under < 0.6f && WaterAt(at + Vector3.right * d, out float x1, out _, out _) && WaterAt(at - Vector3.right * d, out float x0, out _, out _) && WaterAt(at + Vector3.forward * d, out float z1, out _, out _) && WaterAt(at - Vector3.forward * d, out float z0, out _, out _))
             up = new Vector3((x0 - x1) / (2f * d), 1f, (z0 - z1) / (2f * d)).normalized;
         _eyePlane = new Vector4(up.x, up.y, up.z, Vector3.Dot(up, new Vector3(at.x, h, at.z)));
-        float open = GemsWaves.Open(level), see = Mathf.Lerp(freshSight, sight, open); Vector3 dim = Vector3.Lerp(new Vector3(1.5f, 0.85f, 1.05f), new Vector3(2.6f, 0.85f, 0.75f), open) * (2.2f / see);
+        float open = GemsWaves.Open(level - seaLevel), see = Mathf.Lerp(freshSight, sight, open); Vector3 dim = Vector3.Lerp(new Vector3(1.5f, 0.85f, 1.05f), new Vector3(2.6f, 0.85f, 0.75f), open) * (2.2f / see);
         Color deep = Color.Lerp(freshColour.linear, waterColour.linear, open) * 3.2f;
         const float cell = kShaftReach / kShaftSize; var rect = new Vector4(Mathf.Round(at.x / cell) * cell - 0.5f * kShaftReach, Mathf.Round(at.z / cell) * cell - 0.5f * kShaftReach, 1f / kShaftReach, _time);
         if (_shaftMap == null) { _shaftMap = Map(kShaftSize, RenderTextureFormat.RHalf, false); _shaftMap.wrapMode = TextureWrapMode.Clamp; }

@@ -22,6 +22,9 @@ public sealed partial class GemsWater : MonoBehaviour
     public GemsWaveSettings waves = new GemsWaveSettings();
     public int seed = 4;
 
+    [Tooltip("Height (m, world) of the sea. Water at this height is the sea, with its waves; all other water is fresh. Read when it is built.")]
+    public float seaLevel;
+
     [Header("Depth (m of still water)")]
     [Tooltip("Where the waves come to rest. Below 0 they still lap a little up the shore.")]
     [Range(-1f, 0f)] public float calmDepth = -0.5f;
@@ -98,7 +101,7 @@ public sealed partial class GemsWater : MonoBehaviour
     readonly Vector4[] _a = new Vector4[GemsWaves.BigCount], _b = new Vector4[GemsWaves.BigCount], _d = new Vector4[GemsWaves.BigCount], _s = new Vector4[GemsWaves.SmallCount];
 
     static int Id(string n) => Shader.PropertyToID(n);
-    static readonly int kA = Id("_GemsWaveA"), kB = Id("_GemsWaveB"), kD = Id("_GemsWaveD"), kSmall = Id("_GemsSmall"), kSharp = Id("_GemsSharpness"), kLevels = Id("_GemsLevels"), kFlow = Id("_GemsFlow"), kLip = Id("_GemsLip"), kFoamRect = Id("_GemsFoamRect"), kStay = Id("_GemsFoamStay"), kStill = Id("_GemsStill"), kFresh = Id("_GemsFreshColour"), kFreshCover = Id("_GemsFreshCover"), kLocal = Id("_GemsLocal"),
+    static readonly int kA = Id("_GemsWaveA"), kB = Id("_GemsWaveB"), kD = Id("_GemsWaveD"), kSmall = Id("_GemsSmall"), kSharp = Id("_GemsSharpness"), kLevels = Id("_GemsLevels"), kFlow = Id("_GemsFlow"), kLip = Id("_GemsLip"), kFoamRect = Id("_GemsFoamRect"), kStay = Id("_GemsFoamStay"), kStill = Id("_GemsStill"), kSea = Id("_GemsSea"), kFresh = Id("_GemsFreshColour"), kFreshCover = Id("_GemsFreshCover"), kLocal = Id("_GemsLocal"),
         kEnv1 = Id("_GemsEnv1"), kEnv2 = Id("_GemsEnv2"), kSpread = Id("_GemsSpread"), kCaustics = Id("_GemsCaustics"), kCausticLook = Id("_GemsCausticLook"), kTint = Id("_GemsCausticTint"), kBounce = Id("_GemsBounce"), kLongest = Id("_GemsLongest"),
         kRect = Id("_GemsGroundRect"), kDepths = Id("_GemsDepths"), kTile = Id("_GemsTile"), kProbe = Id("_GemsProbe"), kProbeInfo = Id("_GemsProbeInfo"),
         kColour = Id("_GemsWaterColour"), kReflect = Id("_GemsReflect"), kView = Id("_GemsView"), kGround = Id("_GemsGround"), kSlopes = Id("_GemsSlopes"), kEnv = Id("_GemsEnv"), kSky = Id("_GemsSky"), kWind = Id("_GemsWind"), kFoam = Id("_GemsFoam"), kWeb = Id("_GemsWeb"), kFoamLook = Id("_GemsFoamLook"), kAbsorb = Id("_GemsAbsorb"),
@@ -148,7 +151,7 @@ public sealed partial class GemsWater : MonoBehaviour
         _eye = pg.AddComponent<Camera>();
         _eye.enabled = false; _eye.nearClipPlane = 0.1f; _eye.farClipPlane = 1000f; _eye.allowHDR = true;
         _env = Cube(256); _sky = Cube(64); for (int i = 0; i < Mathf.Min(pools.Length, 2); i++) _poolEnv[i] = Cube(128);
-        Capture();
+        Capture(); _lit = Lit();
         Restart();
     }
     static Material Made(Shader s) => new Material(s) { hideFlags = HideFlags.HideAndDontSave };
@@ -158,9 +161,31 @@ public sealed partial class GemsWater : MonoBehaviour
     public void Capture()
     {
         if (_eye == null) return;
+        _turn = -1; _changed = false;
         void Look(Vector3 at, int layers, RenderTexture into) { _eye.transform.position = at; _eye.cullingMask = layers; if (_eye.RenderToCubemap(into)) into.GenerateMips(); }
         Look(_from, ~(1 << WaterLayer), _env); Look(_from, 0, _sky);
         for (int i = 0; i < 2; i++) if (_poolEnv[i] != null) Look(pools[i], ~(1 << WaterLayer), _poolEnv[i]);
+    }
+
+    // By itself, when the light has turned or somebody has dug: one side of one cube a frame, into a spare that then takes its place, so nobody waits for it.
+    const float kRelook = 3f;   // s between two of these
+    int _turn = -1; bool _changed; float _relookAt; Vector4 _lit; readonly RenderTexture[] _spare = new RenderTexture[4];
+    static Vector4 Lit() { var s = RenderSettings.sun; if (s == null) return Vector4.zero; Vector3 d = s.transform.forward; return new Vector4(d.x, d.y, d.z, s.isActiveAndEnabled ? s.intensity * s.color.linear.grayscale : 0f); }
+    void Relook()
+    {
+        if (_turn < 0)
+        {
+            if (Time.unscaledTime < _relookAt) return;
+            Vector4 now = Lit(); if (!_changed && Vector3.Angle(now, _lit) < 2f && Mathf.Abs(now.w - _lit.w) < 0.05f * Mathf.Max(_lit.w, 0.1f)) return;
+            _lit = now; _changed = false; _turn = 0;
+        }
+        int k = _turn / 6, side = _turn % 6; var into = k == 0 ? _env : k == 1 ? _sky : _poolEnv[k - 2];
+        if (into == null) { _turn = k >= 3 ? -1 : (k + 1) * 6; if (_turn < 0) _relookAt = Time.unscaledTime + kRelook; return; }
+        if (_spare[k] == null) _spare[k] = Cube(into.width);
+        _eye.transform.position = k < 2 ? _from : (Vector3)pools[k - 2]; _eye.cullingMask = k == 1 ? 0 : ~(1 << WaterLayer);
+        if (!_eye.RenderToCubemap(_spare[k], 1 << side)) { _turn = -1; _relookAt = Time.unscaledTime + kRelook; return; }
+        if (side == 5) { _spare[k].GenerateMips(); Graphics.CopyTexture(_spare[k], into); }
+        if (++_turn == 24) { _turn = -1; _relookAt = Time.unscaledTime + kRelook; }
     }
 
     static RenderTexture Map(int size, RenderTextureFormat format, bool mips, bool byItself = true)
@@ -208,7 +233,7 @@ public sealed partial class GemsWater : MonoBehaviour
     void Update()
     {
         if (_mat == null) return;
-        Tick(paused ? 0f : Mathf.Min(Time.deltaTime, 0.1f));
+        Tick(paused ? 0f : Mathf.Min(Time.deltaTime, 0.1f)); if (!paused) Relook();
     }
     public void Tick(float dt)
     {
@@ -223,7 +248,7 @@ public sealed partial class GemsWater : MonoBehaviour
     public void Follow(Camera c, float dt = 0f)
     {
         if (c == null || _sea == null) return;
-        Vector3 p = c.transform.position; _sea.position = new Vector3(Mathf.Round(p.x / _edge) * _edge, 0f, Mathf.Round(p.z / _edge) * _edge);
+        Vector3 p = c.transform.position; _sea.position = new Vector3(Mathf.Round(p.x / _edge) * _edge, seaLevel, Mathf.Round(p.z / _edge) * _edge);
         FollowNear(p); Eye(c, dt);
     }
 
@@ -272,7 +297,7 @@ public sealed partial class GemsWater : MonoBehaviour
         m.SetVector(kDepths, new Vector4(calmDepth, fullWaveDepth, opaqueDepth, fullReflectionDepth));
     }
 
-    void Place(Material m) { m.SetVector(kRect, _groundRect); m.SetTexture(kLevels, _levels); m.SetTexture(kFlow, _flow); m.SetVector(kLip, lip); m.SetTexture(kStirMap, _stir[0]); m.SetVector(kStirRect, StirRect(_stirAt)); m.SetVector(kNear, _nearAt); }
+    void Place(Material m) { m.SetFloat(kSea, seaLevel); m.SetVector(kRect, _groundRect); m.SetTexture(kLevels, _levels); m.SetTexture(kFlow, _flow); m.SetVector(kLip, lip); m.SetTexture(kStirMap, _stir[0]); m.SetVector(kStirRect, StirRect(_stirAt)); m.SetVector(kNear, _nearAt); }
 
     // The speed (m/s) of a breaking crest's foam: over half that of the middle wave.
     float CrestSpeed => 0.55f * Mathf.Sqrt(GemsWaves.Gravity * waves.medianLength / GemsWaves.TwoPi);
@@ -338,7 +363,7 @@ public sealed partial class GemsWater : MonoBehaviour
         _bounceMat = Made(causticMap); _bounceMat.renderQueue = (int)RenderQueue.Transparent - 30;
         var mesh = new Mesh { name = "Whole screen", hideFlags = HideFlags.HideAndDontSave, vertices = new[] { new Vector3(-1f, -1f), new Vector3(-1f, 3f), new Vector3(3f, -1f) }, triangles = new[] { 0, 1, 2 } };
         mesh.bounds = new Bounds(Vector3.zero, Vector3.one * size); _meshes.Add(mesh);
-        _bounceTri = new GameObject("Light off the water") { layer = WaterLayer, hideFlags = HideFlags.DontSave }; _bounceTri.transform.SetParent(transform, false);
+        _bounceTri = new GameObject("Light off the water") { layer = WaterLayer, hideFlags = HideFlags.DontSave }; _bounceTri.transform.SetParent(transform, false); _bounceTri.transform.position = Vector3.up * seaLevel;
         _bounceTri.AddComponent<MeshFilter>().sharedMesh = mesh;
         var r = _bounceTri.AddComponent<MeshRenderer>(); r.sharedMaterial = _bounceMat; r.shadowCastingMode = ShadowCastingMode.Off;
     }
@@ -378,7 +403,7 @@ public sealed partial class GemsWater : MonoBehaviour
         }
         _ground = Texture(n, TextureFormat.RGFloat, h); _levels = Texture(n, TextureFormat.RGFloat, level); _flow = Texture(n, TextureFormat.RGBAHalf, flow);
         _groundRect = new Vector4(x0, z0, 1f / size, 0f);
-        Keep(n, size, h, level, flow, g); stills = s; cells = n; return g;
+        Keep(n, size, h, level, flow, g); for (int q = 0; q < s.Length; q++) if (s[q].pond && !float.IsNaN(Bed(q))) _run.hold[q] = Bed(q); stills = s; cells = n; return g;
     }
 
     static Texture2D Texture<T>(int n, TextureFormat format, T[] data) where T : struct
@@ -394,7 +419,7 @@ public sealed partial class GemsWater : MonoBehaviour
         mesh.UploadMeshData(true); _meshes.Add(mesh);
         var go = new GameObject(name) { layer = WaterLayer, hideFlags = HideFlags.DontSave }; go.transform.SetParent(under, false);
         go.AddComponent<MeshFilter>().sharedMesh = mesh;
-        var r = go.AddComponent<MeshRenderer>(); r.sharedMaterial = mat; r.shadowCastingMode = ShadowCastingMode.Off; r.receiveShadows = false; r.lightProbeUsage = LightProbeUsage.Off;
+        var r = go.AddComponent<MeshRenderer>(); r.sharedMaterial = mat; r.shadowCastingMode = ShadowCastingMode.Off; r.lightProbeUsage = LightProbeUsage.Off;
     }
 
     // The sea: a square grid of lines that are `edge` apart round the camera and spread out beyond `fine`, cut into tiles the camera culls one by one.
@@ -435,7 +460,7 @@ public sealed partial class GemsWater : MonoBehaviour
                     var v = new System.Collections.Generic.List<Vector3>(); var uv = new System.Collections.Generic.List<Vector2>(); var t = new System.Collections.Generic.List<int>();
                     var at = new System.Collections.Generic.Dictionary<int, int>();
                     float Level(int q) => storey == 0 ? s[q].level : s[q].upper;
-                    bool Wet(int q) => (storey == 1 || Level(q) > 0.005f) && Level(q) > ground[q] - 0.05f;
+                    bool Wet(int q) => (storey == 1 || Level(q) - seaLevel > 0.005f || Level(q) - seaLevel < -0.02f) && Level(q) > ground[q] - 0.05f;
                     int Vertex(int q)
                     {
                         if (at.TryGetValue(q, out int k)) return k;
@@ -457,11 +482,11 @@ public sealed partial class GemsWater : MonoBehaviour
     {
         Dismiss(); _worn.Clear(); _hits.Clear(); _bare0.Clear(); _showing = false;
         for (int i = transform.childCount - 1; i >= 0; i--) Kill(transform.GetChild(i).gameObject);
-        foreach (var m in new[] { _slopes, _env, _sky, _web, _caustic, _foam[0], _foam[1], _poolEnv[0], _poolEnv[1] }) if (m != null) { m.Release(); Kill(m); }
+        foreach (var m in new[] { _slopes, _env, _sky, _web, _caustic, _foam[0], _foam[1], _poolEnv[0], _poolEnv[1], _spare[0], _spare[1], _spare[2], _spare[3] }) if (m != null) { m.Release(); Kill(m); }
         Kill(_ground); Kill(_levels); Kill(_flow); foreach (var m in _rays) Kill(m); Kill(_mat); Kill(_patchMat); Kill(_fallMat); Kill(_bounceMat); Kill(_normalsMat); Kill(_foamMat); foreach (var m in _causticMat) Kill(m);
         foreach (var m in _meshes) Kill(m); _meshes.Clear();
         ReleaseLive(); _cmd?.Release(); _cmd = null;
-        _slopes = _env = _sky = _web = _caustic = _foam[0] = _foam[1] = _poolEnv[0] = _poolEnv[1] = null; _ground = _levels = _flow = null;
+        _slopes = _env = _sky = _web = _caustic = _foam[0] = _foam[1] = _poolEnv[0] = _poolEnv[1] = _spare[0] = _spare[1] = _spare[2] = _spare[3] = null; _turn = -1; _ground = _levels = _flow = null;
         _mat = _patchMat = _fallMat = _normalsMat = _foamMat = null; _eye = null; _sea = null;
     }
     static void Kill(UnityEngine.Object o) { if (o == null) return; if (Application.isPlaying) Destroy(o); else DestroyImmediate(o); }
