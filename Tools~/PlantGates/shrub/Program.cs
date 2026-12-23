@@ -32,6 +32,7 @@ public static class Program {
       TubeVerts(d);
       Habit(d);
       Trunk(d, s);
+      Gnarl(d, s, skel, seed);
       if (d.Parts.Length > 0) Parts(d, s);
       if (s.shellInner > 0f) CoreModel(d, s, skel, seed);
       if (seed == vseeds[0]) TubeChecks(d, s);
@@ -144,6 +145,59 @@ public static class Program {
     var low = up; bool have = false; foreach (var x in rings[0]) if (x.c.y > y0 + 1e-4f && (!have || x.c.y < low.c.y)) { low = x; have = true; }
     Console.WriteLine($"     trunk: sides L0 {rings[0][0].sides} L1 {rings[1][0].sides} L2 {rings[2][0].sides} | ring max/min at 1.3 m {at13.mx / Math.Max(1e-9f, at13.mn):F2} | buttress ratio {low.mx / Math.Max(1e-9f, up.mx):F2}");
   }
+
+  // GPU trees Task 3 (2026-12-23): gnarl deformers (ShrubGnarl). Off species: "gnarl: off". On: the push (after the clamp)
+  // over LOD0 rest ring vertices of deformed segments, in local radii (segment base radius at t): max |push| and mean |push|;
+  // bounds growth = the largest per-axis move of a ShrubData.Bounds face against the build with ShrubBuild.GnarlEnabled
+  // false; LOD1 worst = every 7th LOD1 ring vertex on a deformed segment, distance to the LOD0 triangles of its segment
+  // id / (girth / 2 pi), the gnarl build's worst (and the rest build's worst: thin curved twigs miss by ~0.15 r anyway).
+  static void Gnarl(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {
+    if (!ShrubGnarl.Active(s)) { Console.WriteLine("     gnarl: off"); return; }
+    ShrubBuild.GnarlEnabled = false; var off = ShrubBuild.BuildFromSkeleton(skel, s, seed, false); ShrubBuild.GnarlEnabled = true;
+    int n = off.Segments.Length; var cont = new int[n]; for (int i = 0; i < n; i++) cont[i] = -1;
+    for (int i = 0; i < n; i++) { int p = off.Segments[i].parent; if (p >= 0 && off.Segments[i].axisStart == off.Segments[p].axisStart) cont[p] = i; }
+    var f = ShrubGnarl.Prepare(off.Segments, cont, s, seed); var rb = off.BarkGeometry; float mx = 0f, sum = 0f; int cnt = 0;
+    for (int i = 0; i < rb.Positions.Length; i++) { int si = (int)(rb.Uv1[i].x + 0.5f); if (!f.on[si] || rb.Uv0[i].z == 0f) continue; var sg = off.Segments[si];
+      float r = Mathf.Lerp(sg.axisRadius0.w, sg.sideRadius1.w, Mathf.Clamp01(rb.Uv1[i].y)); float pu = Math.Abs(ShrubGnarl.PushAt(f, off.Segments, si, rb.Uv1[i].y, rb.Positions[i])) / Math.Max(1e-6f, r);
+      mx = Math.Max(mx, pu); sum += pu; cnt++; }
+    Vector3 dMin = d.Bounds.min - off.Bounds.min, dMax = d.Bounds.max - off.Bounds.max;
+    float grow = Math.Max(Math.Max(Math.Max(-dMin.x, -dMin.y), -dMin.z), Math.Max(Math.Max(dMax.x, dMax.y), dMax.z));
+    float LodWorst(ShrubData x) { var g0 = x.BarkGeometry; var g1 = x.BarkLodGeometry[0]; var bySeg = new Dictionary<int, List<int>>();
+      for (int k = 0; k + 2 < g0.Indices.Length; k += 3) for (int c = 0; c < 3; c++) { int si = (int)(g0.Uv1[g0.Indices[k + c]].x + 0.5f);
+        if (!bySeg.TryGetValue(si, out var list)) bySeg[si] = list = new List<int>(); if (list.Count == 0 || list[list.Count - 1] != k) list.Add(k); }
+      float worst = 0f; int seen = 0;
+      for (int i = 0; i < g1.Positions.Length; i++) { if (g1.Uv0[i].z == 0f) continue; int si = (int)(g1.Uv1[i].x + 0.5f); if (!f.on[si] || seen++ % 7 != 0) continue;
+        float best = float.MaxValue; if (bySeg.TryGetValue(si, out var tris)) foreach (int k in tris) best = Math.Min(best, PointTri(g1.Positions[i], g0.Positions[g0.Indices[k]], g0.Positions[g0.Indices[k + 1]], g0.Positions[g0.Indices[k + 2]]));
+        worst = Math.Max(worst, best / (g1.Uv0[i].z / (2f * Mathf.PI))); }
+      return worst; }
+    float tq0 = RingTurn(d, d.BarkGeometry, f, s, out float td0), tq1 = RingTurn(d, d.BarkLodGeometry[0], f, s, out float td1);
+    Console.WriteLine($"     gnarl: max push {mx:F2} r, mean {sum / Math.Max(1, cnt):F3} r | bounds growth {grow:F2} m | LOD1 worst {LodWorst(d):F2} r (rest build {LodWorst(off):F2} r) | {f.feats.Length} knots / cords, max push bound {ShrubGnarl.MaxPush(f, off.Segments):F3} m | turn per ring / half lobe period LOD0 {tq0:F2} ({td0:F0} deg) LOD1 {tq1:F2} ({td1:F0} deg){(tq0 > 1f || tq1 > 1f ? " ALIAS" : "")}");
+  }
+  // worst twist turn between consecutive rings of an axis / half its lobe period (Lobes), over one bark LOD; > 1 = the
+  // lobes alias (a ridge joins its neighbour on the next ring). Also the worst turn in degrees. Rings inside a stem's
+  // split span (Task 3b) count the strands twice (ShrubGnarl.Lobes split).
+  static float RingTurn(ShrubData d, ShrubBarkGeometry g, ShrubGnarl.Field f, ShrubBuildSettings s, out float worstDeg) {
+    worstDeg = 0f; float worst = 0f; int n = g.Positions.Length; int pi = -1, pAx = -1, pSides = 0; float pTh = 0f;
+    var axLen = new Dictionary<int, float>(); foreach (var x in d.Segments) axLen[x.axisStart] = (axLen.TryGetValue(x.axisStart, out float l0) ? l0 : 0f) + x.Length;
+    bool InSplit(int ax, float y) { if (s.splitDepth <= 0f || d.Segments[ax].level != 0) return false; float L = axLen[ax], o = y - d.Segments[ax].wind.y;
+      return o > Math.Min(s.splitStart, s.splitEnd) * L && o < Math.Max(s.splitStart, s.splitEnd) * L; }
+    for (int i = 0; i < n;) { if (g.Uv0[i].z == 0f) { i++; continue; } int j = i + 1;
+      while (j < n && g.Uv0[j].z != 0f && g.Uv0[j].y == g.Uv0[i].y && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y) j++;
+      int sd = j - i - 1, si = (int)(g.Uv1[i].x + 0.5f); var sg = d.Segments[si];
+      if (sd >= 3 && f.on[si]) { float th = ShrubGnarl.TwistAt(f, d.Segments, si, g.Uv1[i].y, 0f); int ax = sg.axisStart;
+        if (ax == pAx && sd == pSides && pi + pSides + 1 == i) { int L = ShrubGnarl.Lobes(s, sg.level, d.Segments[ax].parent < 0, sd, InSplit(ax, g.Uv0[i].y));
+          float dt = Math.Abs(th - pTh); worstDeg = Math.Max(worstDeg, dt * Mathf.Rad2Deg); if (L > 0) worst = Math.Max(worst, dt / (Mathf.PI / L)); }
+        pi = i; pAx = ax; pSides = sd; pTh = th; } else pAx = -1;
+      i = j; }
+    return worst; }
+  static float PointTri(Vector3 p, Vector3 a, Vector3 b, Vector3 c) {
+    Vector3 ab = b - a, ac = c - a, ap = p - a; float d1 = Vector3.Dot(ab, ap), d2 = Vector3.Dot(ac, ap); if (d1 <= 0f && d2 <= 0f) return (p - a).magnitude;
+    Vector3 bp = p - b; float d3 = Vector3.Dot(ab, bp), d4 = Vector3.Dot(ac, bp); if (d3 >= 0f && d4 <= d3) return (p - b).magnitude;
+    float vc = d1 * d4 - d3 * d2; if (vc <= 0f && d1 >= 0f && d3 <= 0f) return (p - (a + ab * (d1 / (d1 - d3)))).magnitude;
+    Vector3 cp = p - c; float d5 = Vector3.Dot(ab, cp), d6 = Vector3.Dot(ac, cp); if (d6 >= 0f && d5 <= d6) return (p - c).magnitude;
+    float vb = d5 * d2 - d1 * d6; if (vb <= 0f && d2 >= 0f && d6 <= 0f) return (p - (a + ac * (d2 / (d2 - d6)))).magnitude;
+    float va = d3 * d6 - d5 * d4; if (va <= 0f && d4 - d3 >= 0f && d5 - d6 >= 0f) return (p - (b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6))))).magnitude;
+    float den = 1f / (va + vb + vc); return (p - (a + ab * (vb * den) + ac * (vc * den))).magnitude; }
 
   // Bramble (2026-12-22) habit stats, printed for every species: canes and rooted tips (tip end height: the species'
   // -tipBuryDepth, or +tipClearance with ground-aware tips, Task 2; the harness build has flat ground y = 0), the lowest point of everything that is NOT a rooted cane (side shoots, volume twigs, leaf

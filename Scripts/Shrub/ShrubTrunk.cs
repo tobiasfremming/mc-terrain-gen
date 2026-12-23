@@ -11,6 +11,15 @@ using UnityEngine;
 //               an even one).
 //   fork swell  the parent bulges where a lateral leaves it: a Gaussian along the axis per lateral, width
 //               forkSwellLengthRadii x the child's radius, height forkSwell x child r / r.
+//   split       stems (level 0) only, Task 3b: over [splitStart, splitEnd] of the axis length the section becomes k strands
+//               (splitStrands) - petals of the rose |cos(k a / 2)| cut flat at the bottom into a thin web at the axis -
+//               with depth e = splitDepth x a smoothstep in and out over 30 % of the span at each end:
+//               scale = (1 + 0.35 e) x ((1 - e) + e (web + (1 - web) P)), P the petal profile (0 in the cleft, 1 on a
+//               strand's crest). Applied after the 0.55 floor (the clefts go to the web); outside the span (e = 0) the
+//               section is the no-split one bit for bit. Rings with fewer than 8 sides per strand blend the petals to
+//               their own low-pass (mean + first harmonic: a plain k-flute, LobeFade), so LOD1 / LOD2 keep the mean
+//               radius and never alias the clefts; stems get >= 8 sides per strand at LOD0 and 4 at LOD1 (SplitSides, up
+//               to 48), LOD2 keeps its own (a round trunk at the mean radius).
 // Everything defaults OFF (ShrubBuildSettings "Trunk sections"): an inactive section leaves EmitRing on its old
 // arithmetic, so the hazel and the bramble build bit for bit as before (identity_digest.py).
 internal static class ShrubTrunk
@@ -29,17 +38,46 @@ internal static class ShrubTrunk
         public float forkSwell, forkSwellLengthRadii;
         public float[] forkAlong;       // metres from the axis start, one per lateral leaving the axis
         public float[] forkRadius;      // the lateral's start radius
+        public int splitStrands;        // split strands (Task 3b): 0 = none (not a stem, or off)
+        public float splitDepth;        // 0..1
+        public float splitPhase;        // radians: a strand's crest
+        public float splitA0, splitA1;  // metres from the axis start: the span
     }
+
+    // the split's petal shape (stems, Task 3b): the cleft is cut flat at SplitCleft of the rose (about one LOD0 ring step
+    // wide at 8 sides per strand, so a vertex always lies on the web), the web is SplitWeb x the scaled radius, and the
+    // section swells by SplitSwell at full depth (the strands spread)
+    const float SplitCleft = 0.2f, SplitWeb = 0.1f, SplitSwell = 0.35f, SplitBlend = 0.3f;
+    internal const int SplitMaxSides = 48;
+    // mean and first harmonic (cos k a) of the petal profile P(|cos(k a / 2)|): its low-pass, the plain flute
+    static readonly float SplitMean, SplitHarm1;
+
+    static ShrubTrunk()
+    {
+        const int N = 4096;
+        double m = 0, h = 0;
+        for (int i = 0; i < N; i++)
+        {
+            double x = (i + 0.5) * System.Math.PI / N;   // x = k a / 2 over one strand period
+            double p = Petal((float)System.Math.Abs(System.Math.Cos(x)));
+            m += p; h += p * System.Math.Cos(2.0 * x);
+        }
+        SplitMean = (float)(m / N);
+        SplitHarm1 = (float)(2.0 * h / N);
+    }
+
+    static float Petal(float S) => Mathf.Max(0f, (S - SplitCleft) / (1f - SplitCleft));
 
     // The settings ask for any trunk section at all (and the A/B switch ShrubBuild.TrunkSectionsEnabled is on).
     internal static bool Active(ShrubBuildSettings s) =>
         ShrubBuild.TrunkSectionsEnabled && s != null
         && ((s.ridgeDepth > 0f && Mathf.Max(s.ridgeCount.x, s.ridgeCount.y) > 0)
             || (s.buttressFlare > 0f && Mathf.Max(s.buttressCount.x, s.buttressCount.y) > 0)
-            || s.forkSwell > 0f);
+            || s.forkSwell > 0f || s.splitDepth > 0f);
 
+    // axisLength: metres, the whole axis (the split span is a share of it)
     internal static AxisSection For(ShrubBuildSettings s, int level, bool isRoot, float axisHash, float r0,
-                                    float[] forkAlong, float[] forkRadius)
+                                    float[] forkAlong, float[] forkRadius, float axisLength)
     {
         var a = new AxisSection();
         if (!Active(s)) return a;
@@ -66,8 +104,62 @@ internal static class ShrubTrunk
             a.forkAlong = forkAlong;
             a.forkRadius = forkRadius;
         }
-        a.active = a.ridgeDepth > 0f || a.buttressFlare > 0f || a.forkSwell > 0f;
+        if (s.splitDepth > 0f && level == 0)
+        {
+            float a0 = Mathf.Clamp01(Mathf.Min(s.splitStart, s.splitEnd)) * axisLength;
+            float a1 = Mathf.Clamp01(Mathf.Max(s.splitStart, s.splitEnd)) * axisLength;
+            if (a1 - a0 > 1e-4f)
+            {
+                a.splitStrands = Mathf.Clamp(s.splitStrands, 2, 5);
+                a.splitDepth = Mathf.Clamp01(s.splitDepth);
+                a.splitPhase = Hash01(Hash(h, 0x5A17u)) * 2f * Mathf.PI;
+                a.splitA0 = a0; a.splitA1 = a1;
+            }
+        }
+        a.active = a.ridgeDepth > 0f || a.buttressFlare > 0f || a.forkSwell > 0f || a.splitStrands > 0;
         return a;
+    }
+
+    // ring sides of a split axis: at least perStrand per strand (LOD0 8: the petals; LOD1 4: the full flute; capped at
+    // SplitMaxSides); others, and perStrand 0, unchanged
+    internal static int SplitSides(in AxisSection a, int sides, int perStrand) =>
+        a.splitStrands > 0 && perStrand > 0 ? Mathf.Max(sides, Mathf.Min(SplitMaxSides, perStrand * a.splitStrands)) : sides;
+
+    // the split depth e at alongFromStart metres: splitDepth inside the span, smoothstep in / out over SplitBlend of it
+    // at each end, 0 outside
+    internal static float SplitWeight(in AxisSection a, float alongFromStart)
+    {
+        if (a.splitStrands <= 0 || alongFromStart <= a.splitA0 || alongFromStart >= a.splitA1) return 0f;
+        float bl = SplitBlend * (a.splitA1 - a.splitA0);
+        float w = Smooth((alongFromStart - a.splitA0) / bl) * Smooth((a.splitA1 - alongFromStart) / bl);
+        return a.splitDepth * w;
+    }
+
+    // How cleft the wood at angle ang is, 0 (a strand's crest, or no split) .. 1 (the web at the bottom of a cleft at full
+    // depth): e x (1 - P). The hook for the dry-wood / callus look in the clefts (Task 4 may read it for damage).
+    internal static float SplitCleftAt(in AxisSection a, float ang, float alongFromStart)
+    {
+        float e = SplitWeight(in a, alongFromStart);
+        if (e <= 0f) return 0f;
+        return e * (1f - Petal(Mathf.Abs(Mathf.Cos(0.5f * a.splitStrands * (ang - a.splitPhase)))));
+    }
+
+    // the split's radius multiplier (1 at e = 0)
+    static float SplitScale(in AxisSection a, float e, float ang, int sides)
+    {
+        int k = a.splitStrands;
+        float psi = ang - a.splitPhase;
+        float P = Petal(Mathf.Abs(Mathf.Cos(0.5f * k * psi)));
+        float full = Mathf.Clamp01((sides / (float)k - 4f) / 4f);
+        if (full < 1f)
+            P = Mathf.Lerp(SplitMean + SplitHarm1 * LobeFade(k, sides) * Mathf.Cos(k * psi), P, full);
+        return (1f + SplitSwell * e) * ((1f - e) + e * (SplitWeb + (1f - SplitWeb) * P));
+    }
+
+    static float Smooth(float x)
+    {
+        x = Mathf.Clamp01(x);
+        return x * x * (3f - 2f * x);
     }
 
     // How much of an n-lobed pattern a ring of `sides` vertices can draw: 0 at sides <= 2n (Nyquist), 1 from 4n.
@@ -75,7 +167,7 @@ internal static class ShrubTrunk
         lobes <= 0 ? 0f : Mathf.Clamp01((sides - 2f * lobes) / (2f * lobes));
 
     // The radius multiplier at angle ang (radians from the ring's seam direction u) and alongFromStart metres from the
-    // axis start; r = the ring's own radius (fork swell is relative to it). Never below 0.55.
+    // axis start; r = the ring's own radius (fork swell is relative to it). Never below 0.55, except in a split's clefts.
     internal static float RadiusScale(in AxisSection a, float ang, float alongFromStart, float r, int sides)
     {
         float sc = 1f;
@@ -109,7 +201,13 @@ internal static class ShrubTrunk
                 if (x * x < 16f) add += a.forkSwell * (cr / rr) * Mathf.Exp(-x * x);
             }
         }
-        return Mathf.Max(0.55f, sc * (1f + add));
+        float scale = Mathf.Max(0.55f, sc * (1f + add));
+        if (a.splitStrands > 0)
+        {
+            float e = SplitWeight(in a, alongFromStart);
+            if (e > 0f) scale *= SplitScale(in a, e, ang, sides);   // after the floor: the clefts reach the web
+        }
+        return scale;
     }
 
     static int Pick(Vector2Int range, uint h)

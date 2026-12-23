@@ -17,7 +17,7 @@ public sealed class SkyFog : IDisposable
 
     static readonly int s_on = Id("_SkyFogOn"), s_volume = Id("_SkyFogVolume"), s_noiseOut = Id("_FogNoiseOut"), s_noise = Id("_FogNoise"), s_ground = Id("_FogGround"), s_lowIn = Id("_FogLowIn"), s_lowOut = Id("_FogLowOut"),
         s_low = Id("_FogLow"), s_weather = Id("_FogWeather"), s_mapOut = Id("_FogMapOut"), s_shadeOut = Id("_FogShadeOut"), s_area = Id("_FogArea"), s_weatherArea = Id("_FogWeatherArea"), s_look = Id("_FogLook"),
-        s_drift = Id("_FogDrift"), s_sunDir = Id("_FogSunDir"), s_map = Id("_FogMap"), s_shade = Id("_FogShade"), s_volumeOut = Id("_FogVolumeOut"), s_right = Id("_FogRight"), s_up = Id("_FogUp"), s_forward = Id("_FogForward"),
+        s_drift = Id("_FogDrift"), s_sunDir = Id("_FogSunDir"), s_map = Id("_FogMap"), s_shade = Id("_FogShade"), s_volumeOut = Id("_FogVolumeOut"), s_sunOut = Id("_FogSunOut"), s_right = Id("_FogRight"), s_up = Id("_FogUp"), s_forward = Id("_FogForward"),
         s_eye = Id("_FogEye"), s_size = Id("_FogSize"), s_edge = Id("_FogEdge"), s_sun = Id("_FogSun"), s_sky = Id("_FogSky"), s_trees = Id("_FogShadow"), s_treesOn = Id("_FogShadowOn"), s_cloudShadow = Id("_SkyShadowMap");
     static int Id(string s) => Shader.PropertyToID(s);
 
@@ -68,7 +68,7 @@ public sealed class SkyFog : IDisposable
         }
         Vector3 wind = Vector3.ClampMagnitude(weather.Wind(0), kFastest) * s.fogDrift;
         _drift += new Vector4(wind.x, 0.06f * s.fogDrift, wind.z, 0.6f * s.fogDrift) * f.dt;
-        Light(f, sky, night);
+        Sunlight(f, sky, night, out _sun, out _sunDir); _sunDir.w = 1f; Skylight(f, night);
         _look = new Vector4(kThick, s.fogHeight, 1f, 0.8f); _edge = new Vector4(edge.x, edge.y, 0f, 0f);
 
         cmd.SetComputeVectorParam(_cs, s_area, _area); cmd.SetComputeVectorParam(_cs, s_weatherArea, new Vector4(_corner.x * 1000f, _corner.y * 1000f, _size * 1000f, 0f));
@@ -175,49 +175,57 @@ public sealed class SkyFog : IDisposable
 
     // ---- its light ----------------------------------------------------------------------------------------------------
 
-    void Light(in SkyFrame f, SkySystem sky, float night)
+    // The sun's or the moon's on the air near the ground, scene brightness, and the way to it, w 1 = the sun; SkyLeafRays has the same.
+    internal static void Sunlight(in SkyFrame f, SkySystem sky, float night, out Vector4 light, out Vector4 dir)
     {
-        var a = f.settings.atmosphere;
         float dip = SkyAirTable.Horizon(Mathf.Min(f.cameraKm, 4f)) - SkyAirTable.Horizon(0.002f);
         bool sun = SkyCelestial.PickLight(sky.SunIrradiance, sky.MoonIrradiance, f.toSun.y - dip, out Vector3 l);
         Vector3 to = f.toMoon;
         if (sun) { to = f.toSun; to.y = SkyCelestial.Apparent(to.y, dip); to.Normalize(); }
-        _sunDir = new Vector4(to.x, to.y, to.z, 1f);
+        dir = new Vector4(to.x, to.y, to.z, sun ? 1f : 0f);
         l *= f.exposure * Mathf.PI * (sun ? 0.6f : 4f);              // like the land: less of the sun than there is, more of the moon
+        light = Grey(l, 0.3f * night);
+    }
+    void Skylight(in SkyFrame f, float night)
+    {
+        var a = f.settings.atmosphere;
         // the mean light of the sky, without the share of it that the land gets
         var p = RenderSettings.ambientProbe; float k = 1.2f * (1f + 1.4f * night);
         if (a.driveAmbient) k /= Mathf.Max(1e-4f, a.ambientStrength * SkySystem.SkyOnScene(a, f.toSun.y));
-        _sun = Grey(l, 0.3f * night); _sky = Grey(new Vector3(p[0, 0], p[1, 0], p[2, 0]) * k, 0.3f * night);
+        _sky = Grey(new Vector3(p[0, 0], p[1, 0], p[2, 0]) * k, 0.3f * night);
     }
     static Vector4 Grey(Vector3 c, float share) { float g = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; return Vector3.Lerp(c, new Vector3(g, g, g), share); }
 
     // ---- a camera -----------------------------------------------------------------------------------------------------
 
-    sealed class Data { public SkyFog fog; public ComputeShader cs; public int kernel, x, y; public Vector4 right, up, forward, eye, size, edge, sun, sky, trees, on; public TextureHandle volume, shadow; }
+    sealed class Data { public SkyFog fog; public ComputeShader cs; public int kernel, x, y; public Vector4 right, up, forward, eye, size, edge, sun, sky, trees, on; public TextureHandle volume, sunVolume, shadow; }
 
-    // The view's rays as SkyAir has them. on: what the composite gets as _SkyFogOn.
-    public TextureHandle Record(RenderGraph graph, ContextContainer frameData, Vector4 right, Vector4 up, Vector4 forward, out Vector4 on)
+    // The view's rays as SkyAir has them. beams: SkyLeafRays puts the trees' shadow in, from sunVolume. on: what the composite gets as _SkyFogOn.
+    public TextureHandle Record(RenderGraph graph, ContextContainer frameData, Vector4 right, Vector4 up, Vector4 forward, bool beams, out Vector4 on, out TextureHandle sunVolume)
     {
-        on = Vector4.zero;
+        on = Vector4.zero; sunVolume = TextureHandle.nullHandle;
         if (!On || _map == null || !_map.IsCreated()) return TextureHandle.nullHandle;
         var cd = frameData.Get<UniversalCameraData>(); var res = frameData.Get<UniversalResourceData>(); var shadows = frameData.Get<UniversalShadowData>();
         int w = (cd.cameraTargetDescriptor.width + Pixels - 1) / Pixels, h = (cd.cameraTargetDescriptor.height + Pixels - 1) / Pixels;
         // to the world's end on its diagonal
         float far = Mathf.Min(cd.camera.farClipPlane, _edge.y > 0f ? Mathf.Min(1.25f * _edge.y, 4000f) : 4000f);
         using var b = graph.AddComputePass<Data>("Sky fog", out var d);
-        var volume = graph.CreateTexture(new TextureDesc(w, h)
+        var desc = new TextureDesc(w, h)
         {
             name = "Sky fog", dimension = TextureDimension.Tex3D, slices = Slices, format = GraphicsFormat.R16G16B16A16_SFloat, enableRandomWrite = true, filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp,
-        });
+        };
+        var volume = graph.CreateTexture(desc);
+        desc.name = "Sky fog, sun"; desc.format = GraphicsFormat.R16G16_SFloat;
+        d.sunVolume = sunVolume = graph.CreateTexture(desc);
         Vector3 at = cd.camera.transform.position;
         d.fog = this; d.cs = _cs; d.kernel = _kVolume; d.x = (w + 7) / 8; d.y = (h + 7) / 8; d.volume = volume;
         d.right = right; d.up = up; d.forward = forward; d.eye = new Vector4(at.x, at.y, at.z, far); d.size = new Vector4(w, h, Slices, 0f); d.edge = _edge; d.sun = _sun; d.sky = _sky;
         d.on = on = new Vector4(1f, 1f / far, Slices, 1f / Slices);
         // the scene's shadow map, where there is one: trees throw their shadow into the fog
-        bool trees = shadows.supportsMainLightShadows && res.mainShadowsTexture.IsValid() && cd.maxShadowDistance > 0f;
+        bool trees = !beams && shadows.supportsMainLightShadows && res.mainShadowsTexture.IsValid() && cd.maxShadowDistance > 0f;
         d.shadow = trees ? res.mainShadowsTexture : graph.defaultResources.blackTexture;
         d.trees = trees ? new Vector4(1f, cd.maxShadowDistance, shadows.mainLightShadowmapWidth, shadows.mainLightShadowmapHeight) : Vector4.zero;
-        b.UseTexture(d.shadow); b.UseTexture(volume, AccessFlags.WriteAll);
+        b.UseTexture(d.shadow); b.UseTexture(volume, AccessFlags.WriteAll); b.UseTexture(sunVolume, AccessFlags.WriteAll);
         b.AllowGlobalStateModification(true); b.SetGlobalTextureAfterPass(volume, s_volume);
         b.SetRenderFunc(static (Data r, ComputeGraphContext ctx) =>
         {
@@ -225,7 +233,7 @@ public sealed class SkyFog : IDisposable
             cmd.SetComputeVectorParam(cs, s_area, g._area); cmd.SetComputeVectorParam(cs, s_look, g._look); cmd.SetComputeVectorParam(cs, s_drift, g._drift); cmd.SetComputeVectorParam(cs, s_sunDir, g._sunDir);
             cmd.SetComputeVectorParam(cs, s_right, r.right); cmd.SetComputeVectorParam(cs, s_up, r.up); cmd.SetComputeVectorParam(cs, s_forward, r.forward); cmd.SetComputeVectorParam(cs, s_eye, r.eye); cmd.SetComputeVectorParam(cs, s_size, r.size);
             cmd.SetComputeVectorParam(cs, s_edge, r.edge); cmd.SetComputeVectorParam(cs, s_sun, r.sun); cmd.SetComputeVectorParam(cs, s_sky, r.sky); cmd.SetComputeVectorParam(cs, s_treesOn, r.trees);
-            cmd.SetComputeTextureParam(cs, k, s_trees, r.shadow); cmd.SetComputeTextureParam(cs, k, s_volumeOut, r.volume);
+            cmd.SetComputeTextureParam(cs, k, s_trees, r.shadow); cmd.SetComputeTextureParam(cs, k, s_volumeOut, r.volume); cmd.SetComputeTextureParam(cs, k, s_sunOut, r.sunVolume);
             cmd.DispatchCompute(cs, k, r.x, r.y, 1);
             cmd.SetGlobalVector(s_on, r.on);                 // for this camera's transparent things
         });

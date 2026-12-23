@@ -275,6 +275,74 @@ public class ShrubBuildSettings
     public int[] ringSidesLod1 = new int[0];
     [Tooltip("Bark LOD2 ring sides per level (empty = { 4, 3, 3, 3, 3 }).")]
     public int[] ringSidesLod2 = new int[0];
+
+    // GPU trees plan (2026-12-23, Task 3b): split strands, step 1 - a deep-fluted split of every stem (level 0) over a
+    // span of its length: the grooves between splitStrands strands deepen until the section is that many near-separate
+    // lobes joined by a thin web at the axis, blending back to one trunk at both ends. Same ring layout (wind, LODs and
+    // damage keep working); stem rings get >= 8 sides per strand at LOD0 (up to 48) and 4 at LOD1 (a plain flute there);
+    // LOD2 keeps its sides (round at the mean radius).
+    // The gnarl twist spirals the strands round each other (olive). Off: splitDepth 0.
+    [Header("Split strands (off: splitDepth 0)")]
+    [Tooltip("How far the stem splits over the span, 0..1: 0 = off, 1 = near-separate strands joined by a thin web at the axis.")]
+    [Range(0f, 1f)] public float splitDepth = 0f;
+    [Tooltip("Number of strands the stem splits into.")]
+    [Range(2, 5)] public int splitStrands = 3;
+    [Tooltip("Start of the split span, a fraction of the stem's length (it blends in over the first 30 % of the span).")]
+    [Range(0f, 1f)] public float splitStart = 0.15f;
+    [Tooltip("End of the split span, a fraction of the stem's length (it blends back to one trunk over the last 30 % of the span).")]
+    [Range(0f, 1f)] public float splitEnd = 0.6f;
+
+    // GPU trees plan (2026-12-23, Task 3): ShrubGnarl deforms the swept bark mesh (all three LODs alike). Every knob
+    // below defaults to OFF (twist 0, noise 0, knots 0, sinew 0): the pass is skipped, hazel and bramble bit-identical.
+    // Mesh bark only (the tube path stays round). Features narrower than 2 LOD0 ring steps are widened to 2 steps, so
+    // fine gnarl wants more ring sides / rings (ringSidesByLevel, ringSpacingRadii, maxRingsPerSegment).
+    [Header("Gnarl deformers (off: twist 0, gnarlNoise 0, knots 0, sinew 0)")]
+    [Tooltip("Spiral grain: the wood's shape (ridges, split strands, burls, knots, cords) spirals about each axis by this many turns per metre, fading on thin wood and 0 where the deformed wood ends. Sane at any rate (rings are resampled, never sheared; verified to 3 turns / m), dense rings keep lobes reading; one float, so an age mapping can scale it. 0 = off.")]
+    public float gnarlTwistTurnsPerMetre = 0f;
+    [Tooltip("How much the bark texture follows the twist (UV0.x shifted with the wood): 1 = the grain spirals with the shape, 0 = the texture stays straight. Either twist direction (counter-twisted axes run U the other way). Today's Shrub.shader seam blend is seamless while each ring's grain shift stays under its girth minus the blend band: below about 0.9 turn per run on an even stem, further on a tapering one (the hazel test stem holds to 1.6 turns); past it the seam shows a texture line. Task 6 removes the limit by blending on the seam coordinate UV0.x - UV0.w.")]
+    [Range(0f, 1f)] public float gnarlTwistBark = 0f;
+    [Tooltip("Per-axis share of twist variation: rate x (1 + this x (hash - 0.5)). 2 lets some axes twist the other way.")]
+    public float gnarlTwistJitter = 0f;
+    [Tooltip("Gnarl noise: push in and out by up to this fraction of the local radius (bulges proud, hollows shallower). 0 = off.")]
+    [Range(0f, 1f)] public float gnarlNoise = 0f;
+    [Tooltip("Gnarl noise wavelength around the axis, in local radii (twice this along the grain: lumps run like cords).")]
+    public float gnarlNoiseRadii = 2.5f;
+    [Tooltip("Domain warp of the gnarl noise by a second noise, 0..1 (0 = plain fBm, 1 = swirling, wood-like).")]
+    [Range(0f, 1f)] public float gnarlWarp = 0f;
+    [Tooltip("Share of the plant's height over which the gnarl strength falls from 1 (at the ground) to gnarlTopFactor (old wood low down). 1 = the whole plant.")]
+    [Range(0.05f, 1f)] public float gnarlLowHeightFraction = 0.6f;
+    [Tooltip("Gnarl strength above gnarlLowHeightFraction of the height, a fraction of the ground strength. 1 = as strong up top.")]
+    [Range(0f, 1f)] public float gnarlTopFactor = 0.35f;
+    [Tooltip("Gnarl strength on limbs (level 1+) relative to stems.")]
+    [Range(0f, 1.5f)] public float gnarlLimbFactor = 1f;
+    [Tooltip("Gnarl strength x (radius / thickest radius)^this: 0 = thin limbs as gnarled as the trunk, 0.5 = old wood more, 1 = by thickness.")]
+    [Range(0f, 1f)] public float gnarlRadiusExponent = 0.5f;
+    [Tooltip("Gnarl noise hollows relative to its bulges: 0.55 = proud burls over shallow dips, 1 = as deep as the bulges (fluting between cords).")]
+    [Range(0f, 1f)] public float gnarlHollows = 0.55f;
+    [Tooltip("Segments thinner than this at their base, and every volume twig, are left exactly as swept; gnarl fades in from this to twice it.")]
+    public float gnarlMinRadius = 0.02f;
+    [Tooltip("Highest branch level that gets gnarled (0 stems only, 1 + main limbs, 2 + branches).")]
+    [Range(0, 2)] public int gnarlMaxLevel = 1;
+    [Tooltip("Random knots per metre of axis (rounded bumps; knotSunkenShare of them old branch stubs with a sunken centre). 0 = off.")]
+    public float knotsPerMetre = 0f;
+    [Tooltip("Swelling at each lateral's base on its parent, height x the lateral's radius (longer below the branch). 0 = off.")]
+    [Range(0f, 1.5f)] public float knotBranchBase = 0f;
+    [Tooltip("Scars per metre of axis: sunken, long along the grain (healed wounds, shed branches). 0 = off.")]
+    public float knotScarsPerMetre = 0f;
+    [Tooltip("Knot / scar half-size range, in local radii.")]
+    public Vector2 knotSize = new Vector2(0.3f, 0.7f);
+    [Tooltip("Knot / scar height, in local radii.")]
+    [Range(0f, 1f)] public float knotHeight = 0.25f;
+    [Tooltip("Share of the random knots with a sunken centre inside a raised rim.")]
+    [Range(0f, 1f)] public float knotSunkenShare = 0.4f;
+    [Tooltip("Sinew: a cord runs down the parent from under each big lateral, this many child radii high. 0 = off.")]
+    [Range(0f, 1.5f)] public float sinew = 0f;
+    [Tooltip("Only laterals at least this thick (child radius / parent radius) raise a cord.")]
+    [Range(0f, 1f)] public float sinewMinChildRatio = 0.35f;
+    [Tooltip("Cord length down the parent, in parent radii (on a stem it always reaches the root flare).")]
+    public float sinewLengthRadii = 6f;
+    [Tooltip("Cord half-width, in child radii.")]
+    public float sinewWidthRadii = 0.6f;
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the

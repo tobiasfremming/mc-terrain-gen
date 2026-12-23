@@ -39,6 +39,14 @@ public class SkyAirSettings
     [Tooltip("How fast it drifts and changes shape. 1: with the wind, at most 2.5 m/s. 0 = it stands still.")]
     [Range(0f, 3f)] public float fogDrift = 1f;
 
+    [Header("Beams between leaves")]
+    [Tooltip("Light of the sun or the moon in the air under trees, where their shadow breaks it into beams. 0 = none, and no cost; the fog then has its own coarser shafts.")]
+    [Range(0f, 3f)] public float leafRays = 1f;
+    [Tooltip("How much more there is in damp air: high humidity, after rain, near fog. 0 = the same faint haze always.")]
+    [Range(0f, 3f)] public float leafDamp = 1f;
+    [Tooltip("How far from the camera, m. Never farther than the scene's shadows (50).")]
+    [Range(10f, 150f)] public float leafReach = 50f;
+
     [Header("Shadow of the clouds")]
     [Tooltip("TERRAIN_CLOUD_SHADOWS: how much of the sunlight or moonlight a cloud takes from the ground; 0 = no shadows and no cost.")]
     [Range(0f, 1f)] public float cloudShadows = 0.85f;

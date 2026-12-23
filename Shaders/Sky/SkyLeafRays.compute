@@ -1,0 +1,214 @@
+// Beams of the sun or the moon between leaves (Scripts/Sky/SkyLeafRays.cs): the air near the camera, as the main light's shadow map shades it.
+//   CSAny     is there anything with air under it in the map at all? Open land ends here: every later pass and the composite only read its one number
+//   CSLight   the shadow map as a small volume along the light: how much of the light comes through a column a quarter of a metre wide, 60 m of
+//             them before the camera. The gaps between single leaves melt together here, the big ones stay. Its cells stand still in the world
+//   CSWide    the same over 4 m: whether a place lies in the shade of a crown
+//   CSMarch   a ray for each 4 x 4 pixels. A beam is a gap (contrast makes its core even) with shade round it and above it: so open land has none, and
+//             neither has the air in and in front of a crown
+//   CSMean     the light round each place of the picture: what is even all round is taken off, or looking along the light would only show a glow
+//   CSFilter  takes the pattern of the rays' steps out again, exactly: there is no grain and nothing that needs a TAA
+// Each ray carries two values, up to the nearest and to the farthest thing in its 4 x 4 pixels: the composite blends between them by each pixel's own depth
+// (SkyLeafRays.hlsl), so that no edge of a leaf shows the coarse grid.
+//   _LeafOut      r, g  light of the thin haze that is there without any fog, up to the near and the far one    b, a  those two depths, m along the camera's axis
+//   _LeafLostOut  what the shadow takes from the sunlight of the ground fog, near and far
+#pragma kernel CSAny
+#pragma kernel CSLight
+#pragma kernel CSWide
+#pragma kernel CSMarch
+#pragma kernel CSMean
+#pragma kernel CSFilter
+#include "SkyShadow.hlsl"
+
+SamplerState leaf_linear_clamp_sampler;
+Texture2D<float> _LeafDepth, _LeafShadow, _LeafAny, _LeafMean;
+Texture2D<float4> _LeafIn;
+Texture2D<float2> _LeafLostIn;
+Texture3D<float> _LeafLight, _LeafWide;
+RWTexture2D<float4> _LeafOut;
+RWTexture2D<float2> _LeafLostOut;
+RWTexture2D<float> _LeafAnyOut, _LeafMeanOut;
+RWTexture3D<unorm float> _LeafLightOut;
+float4 _LeafSize;        // xy ours, zw the picture's
+float4 _LeafDepthParams; // SkyAir.DepthParams
+float4 _LeafRight, _LeafUp, _LeafForward, _LeafEye;      // the view ray of (x, y) in -1..1, one long along the camera's axis; world m, w steps
+float4 _LeafToLight;     // w 1: the clouds' shadow is known
+float4 _LeafAir;         // x 1 / m of the haze, y how far (m), z where it begins to end, w how fast it thins upwards (1 / m)
+float4 _LeafAim;         // x, y the share of light where a gap begins and where it is whole, z how far up the light there must be shade (m), w what the thickest cloud lets through to the ground: no beam there
+float4 _LeafAim2;        // x, y the share of shade round about where a beam begins to show and where it is whole, z how much of the even light is taken off
+float4 _LeafMap;         // xy size of the shadow map, z of one cascade, w how many there are
+float4x4 _MainLightWorldToShadow[5];
+
+Texture3D<float2> _SkyFogSun;    // SkyFog.compute: x sunlight scattered to the camera up to here, y what is left of the light behind
+float4 _LeafFog;         // x 1 = there is ground fog, y 1 / its reach, z slices, w 1 / z
+
+// ---- the volume, from the last cascade: that has the whole of the shadow distance. Slices from the light's far side to its near one.
+static const int kSlices = 16, kColumns = 256;
+struct LeafBox { float2 tile, start; float texels, low, thick, z0, z1; int k; };       // tile, start: texels; low, thick: m along the light; z0 + z1 * m along it = shadow z
+LeafBox LeafBoxOf()
+{
+    LeafBox b; b.k = max(0, (int)_LeafMap.w - 1); float4x4 m = _MainLightWorldToShadow[b.k];
+    b.tile = _LeafMap.z * float2(b.k & 1, b.k >> 1); b.texels = 2.0 * max(1.0, round(0.115 * length(m[0].xyz) * _LeafMap.x));
+    // the columns begin at whole numbers of the world: the cascade moves by texels, they by none (0.25: their share of a texel is 0 or a half)
+    float3 mid = _LeafEye.xyz + _LeafForward.xyz * (0.45 * _LeafAir.y); float block = b.texels * 16.0;
+    float2 o = floor(mul(m, float4(0.0, 0.0, 0.0, 1.0)).xy * _LeafMap.xy + 0.25), c = mul(m, float4(mid, 1.0)).xy * _LeafMap.xy - 0.5 * kColumns * b.texels;
+    b.start = o + block * round((c - o) / block) - b.tile;
+    b.thick = ceil(_LeafAir.y * 8.0 / kSlices) * 0.25; b.low = (round(dot(mid, _LeafToLight.xyz) / b.thick) - 0.5 * kSlices) * b.thick;
+    b.z0 = mul(m, float4(0.0, 0.0, 0.0, 1.0)).z; b.z1 = dot(m[2].xyz, _LeafToLight.xyz);
+    return b;
+}
+// Where p lies in the box, in columns and slices.
+float3 LeafIn(LeafBox b, float3 p) { return float3((mul(_MainLightWorldToShadow[b.k], float4(p, 1.0)).xy * _LeafMap.xy - b.tile - b.start) / b.texels, (dot(p, _LeafToLight.xyz) - b.low) / b.thick); }
+
+groupshared uint g_some;
+
+[numthreads(32, 32, 1)]
+void CSAny(uint3 id : SV_DispatchThreadID, uint inGroup : SV_GroupIndex)
+{
+    if (inGroup == 0) g_some = 0;
+    GroupMemoryBarrierWithGroupSync();
+    LeafBox b = LeafBoxOf(); uint some = 0;
+    [unroll] for (int i = 0; i < 4; i++)
+    {
+        // four texels of a slope lie in a plane, those at the edge of a leaf or a branch do not
+        float2 at = b.start + floor((id.xy + 0.5 * float2(i & 1, i >> 1) + 0.25) / 32.0 * kColumns * b.texels);
+        float4 z = _LeafShadow.GatherRed(leaf_linear_clamp_sampler, (b.tile + clamp(at, 1.0, _LeafMap.z - 1.0)) / _LeafMap.xy);
+        some += abs(z.x - z.y + z.z - z.w) * max(0.08, _LeafToLight.y) > 0.6 * abs(b.z1) ? 1 : 0;      // 0.6 m high: not the bumps of the ground
+    }
+    if (some > 0) InterlockedAdd(g_some, some);
+    GroupMemoryBarrierWithGroupSync();
+    if (inGroup == 0) _LeafAnyOut[uint2(0, 0)] = saturate((g_some - 4.0) / 12.0);       // a few are chance; it comes slowly when the first tree does
+}
+
+[numthreads(8, 8, 1)]
+void CSLight(uint3 id : SV_DispatchThreadID)
+{
+    if (_LeafAny[uint2(0, 0)] <= 0.0) return;
+    LeafBox b = LeafBoxOf(); float2 first = b.start + id.xy * b.texels; int n = (int)(b.texels * 0.5); int s, i;
+    if (any(first < 0.0) || any(first + b.texels > _LeafMap.z)) { for (s = 0; s < kSlices; s++) _LeafLightOut[uint3(id.xy, s)] = 1.0; return; }
+    float through[kSlices]; for (s = 0; s < kSlices; s++) through[s] = 0.0;
+    [loop] for (i = 0; i < n * n; i++)
+    {
+        float4 z = (_LeafShadow.GatherRed(leaf_linear_clamp_sampler, (b.tile + first + 2.0 * float2(i % n, i / n) + 1.0) / _LeafMap.xy) - b.z0) / b.z1;       // m along the light
+        [loop] for (s = 0; s < kSlices; s++) through[s] += dot(saturate((b.low + (s + 0.5) * b.thick - z) / b.thick + 0.5), 0.25);
+    }
+    for (s = 0; s < kSlices; s++) _LeafLightOut[uint3(id.xy, s)] = through[s] / (n * n);
+}
+
+[numthreads(4, 4, 4)]
+void CSWide(uint3 id : SV_DispatchThreadID)
+{
+    if (_LeafAny[uint2(0, 0)] <= 0.0) return;
+    float sum = 0.0;
+    [loop] for (int i = 0; i < 16; i++) sum += _LeafLight.SampleLevel(leaf_linear_clamp_sampler, float3((id.xy * 16.0 + 4.0 * float2(i & 3, i >> 2) + 2.0) / kColumns, (id.z + 0.5) / kSlices), 0.0);
+    _LeafLightOut[id] = sum / 16.0;
+}
+
+// x how much light comes through here, y how much shade there is round about, further up the light.
+float2 LeafAt(LeafBox b, float3 p)
+{
+    float3 w = LeafIn(b, p), size = float3(kColumns, kColumns, kSlices);
+    float2 e = min(w.xy, kColumns - w.xy); float edge = saturate(min(e.x, e.y) / 32.0 - 0.05); if (edge <= 0.0) return float2(1.0, 0.0);
+    float s = _LeafLight.SampleLevel(leaf_linear_clamp_sampler, w / size, 0.0);
+    w.z += _LeafAim.z / b.thick;
+    return float2(smoothstep(_LeafAim.x, _LeafAim.y, s), (1.0 - _LeafWide.SampleLevel(leaf_linear_clamp_sampler, w / size, 0.0)) * edge);
+}
+float2 LeafFog(float2 uv, float z)
+{
+    float s = pow(saturate(z * _LeafFog.y), 1.0 / 3.0) * _LeafFog.z;
+    return lerp(float2(0.0, 1.0), _SkyFogSun.SampleLevel(leaf_linear_clamp_sampler, float3(uv, (s - 0.5) * _LeafFog.w), 0.0), saturate(s));
+}
+
+// Every so many steps from the first one on. True: there was some shade.
+bool LeafSteps(LeafBox b, int first, int every, int n, float d, float at, float near, float2 uv, float3 ray, inout float2 light, inout float2 lost)
+{
+    float shade = 0.0;
+    [loop] for (int k = first; k < n; k += every)
+    {
+        float z = (k + at) * d; float3 p = _LeafEye.xyz + ray * z;
+        float2 share = float2(saturate((near - k * d) / d), 1.0);         // of this step, what lies before the nearest thing
+        float2 s = LeafAt(b, p); shade += s.y;
+        // no beam flashes over the eye when a leaf's shadow passes it
+        float w = saturate(z * 0.35 - 0.1) * (1.0 - smoothstep(_LeafAir.z, _LeafAir.y, z)) * exp(-_LeafAir.w * max(0.0, p.y - _LeafEye.y)) * smoothstep(_LeafAim2.x, _LeafAim2.y, s.y);
+        [branch] if (_LeafFog.x > 0.5)
+        {
+            float2 f0 = LeafFog(uv, k * d), f1 = LeafFog(uv, (k + 1) * d);
+            lost += share * (1.0 - s.x) * saturate(4.0 * s.y) * max(0.0, f1.x - f0.x) * saturate(4.0 - 4.0 * z / _LeafAir.y); w *= 0.5 * (f0.y + f1.y);
+        }
+        light += share * s.x * w;
+    }
+    return shade > 0.05;
+}
+
+[numthreads(8, 8, 1)]
+void CSMarch(uint3 id : SV_DispatchThreadID, uint inGroup : SV_GroupIndex)
+{
+    float some = _LeafAny[uint2(0, 0)];
+    if (inGroup == 0) g_some = 0;
+    GroupMemoryBarrierWithGroupSync();
+    bool go = some > 0.0, any_ = false; float2 light = 0.0, lost = 0.0, uv = (id.xy + 0.5) / _LeafSize.xy; float near = 1e9, far = 0.0, cloud = 0.0, at = 0.0, d = 0.0; int n = 0; float3 ray = 0.0;
+    LeafBox b = LeafBoxOf();
+    [branch] if (go)
+    {
+        // the nearest and the farthest of the pixels under this ray
+        int2 full = (int2)_LeafSize.zw, cell = max(1, (int2)round(_LeafSize.zw / _LeafSize.xy));
+        [loop] for (int j = 0; j < cell.y; j += 2)
+            [loop] for (int i = 0; i < cell.x; i += 2)
+            {
+                float4 e = _LeafDepth.GatherRed(leaf_linear_clamp_sampler, (min((int2)id.xy * cell + int2(i, j), full - 2) + 1.0) / full);
+                float4 z = 1.0 / max(1e-7, _LeafDepthParams.x * e + _LeafDepthParams.y);
+                near = min(near, min(min(z.x, z.y), min(z.z, z.w))); far = max(far, max(max(z.x, z.y), max(z.z, z.w)));
+            }
+        near = min(near, _LeafAir.y); far = min(far, _LeafAir.y);
+        float2 v = uv * 2.0 - 1.0; ray = v.x * _LeafRight.xyz + v.y * _LeafUp.xyz + _LeafForward.xyz;
+        cloud = _LeafToLight.w > 0.5 ? saturate((SkySunShadow(_LeafEye.xyz + ray * min(far, 15.0)) - _LeafAim.w) / (1.0 - _LeafAim.w)) : 1.0;
+        // 16 rays share 16 offsets: each 4 x 4 of them, wherever it begins, has them all
+        uint2 q = id.xy & 3u; uint o = ((q.x ^ q.y) & 1u) * 8u + (q.y & 1u) * 4u + (((q.x ^ q.y) >> 1u) & 1u) * 2u + (q.y >> 1u); at = (o + 0.5) / 16.0;
+        // a short ray needs fewer steps. A third of them first: where none of the 64 rays of a group meets any shade, that was all
+        n = 3 * (int)ceil(_LeafEye.w / 3.0 * clamp(sqrt(far / _LeafAir.y), 0.4, 1.0)); d = far / n;
+        [branch] if (cloud > 0.01) any_ = LeafSteps(b, 0, 3, n, d, at, near, uv, ray, light, lost);
+    }
+    if (any_) InterlockedOr(g_some, 1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (!go) return;
+    [branch] if (cloud > 0.01 && g_some > 0) { LeafSteps(b, 1, 3, n, d, at, near, uv, ray, light, lost); LeafSteps(b, 2, 3, n, d, at, near, uv, ray, light, lost); }
+    else light = lost = 0.0;
+    _LeafOut[id.xy] = float4(light * (_LeafAir.x * d * length(ray) * cloud * some), near, far);
+    _LeafLostOut[id.xy] = lost * some;
+}
+
+[numthreads(8, 8, 1)]
+void CSMean(uint3 id : SV_DispatchThreadID)
+{
+    if (_LeafAny[uint2(0, 0)] <= 0.0) return;
+    float sum = 0.0;
+    [loop] for (int i = 0; i < 16; i++) sum += _LeafIn.SampleLevel(leaf_linear_clamp_sampler, (id.xy * 8.0 + 2.0 * float2(i & 3, i >> 2) + 1.0) / _LeafSize.xy, 0.0).y;
+    _LeafMeanOut[id.xy] = sum / 16.0;
+}
+
+// 4 x 4 rays, each read at our own two depths.
+[numthreads(8, 8, 1)]
+void CSFilter(uint3 id : SV_DispatchThreadID)
+{
+    if (_LeafAny[uint2(0, 0)] <= 0.0 || any(id.xy >= (uint2)_LeafSize.xy)) return;
+    float2 z = _LeafIn[id.xy].zw, uv = (id.xy + 0.5) / _LeafSize.xy, e = 1.0 / _LeafSize.xy; int i, j;
+    float4 most = 0.0; [unroll] for (i = 0; i < 4; i++) most = max(most, _LeafIn.GatherGreen(leaf_linear_clamp_sampler, uv + e * (2.0 * float2(i & 1, i >> 1) - 1.5)));
+    [branch] if (_LeafFog.x < 0.5 && !any(most > 0.0)) { _LeafOut[id.xy] = float4(0.0, 0.0, z); _LeafLostOut[id.xy] = 0.0; return; }
+    float2 sum = 0.0, less = 0.0, all = 0.0;
+    [loop] for (j = -2; j < 2; j++)
+        [loop] for (i = -2; i < 2; i++)
+        {
+            int2 q = clamp((int2)id.xy + int2(i, j), 0, (int2)_LeafSize.xy - 1);
+            float4 v = _LeafIn[q]; float2 t = saturate((z - v.z) / max(0.01, v.w - v.z));
+            // what another ray knows of a place far from its own two is little
+            float2 off = max(0.0, max(v.z - z, z - v.w)), w = 1.0 / (1.0 + 400.0 * off * off / (z * z + 0.01)) + 1e-4;
+            sum += w * lerp(v.xx, v.yy, t); all += w;
+            [branch] if (_LeafFog.x > 0.5) { float2 l = _LeafLostIn[q]; less += w * lerp(l.xx, l.yy, t); }
+        }
+    // r^2 / (r + mean) keeps what is brighter than what lies round it
+    sum /= all; float m = 0.0; [unroll] for (i = 0; i < 4; i++) m += 0.25 * _LeafMean.SampleLevel(leaf_linear_clamp_sampler, uv + e * 6.0 * (2.0 * float2(i & 1, i >> 1) - 1.0), 0.0);
+    sum *= sum / max(1e-7, sum + _LeafAim2.z * m) * (0.5 + 0.5 * saturate(z / 30.0));      // less on a trunk or a crown close by, more in the open shade behind
+    // small drops and dust throw light forward: beams are seen towards the light, away from it hardly at all
+    uv = uv * 2.0 - 1.0; float mu = dot(normalize(uv.x * _LeafRight.xyz + uv.y * _LeafUp.xyz + _LeafForward.xyz), _LeafToLight.xyz), g = 1.49 - 1.4 * mu;
+    _LeafOut[id.xy] = float4(sum * (0.0345 / (g * sqrt(g)) + 0.012), z);
+    _LeafLostOut[id.xy] = less / all;
+}

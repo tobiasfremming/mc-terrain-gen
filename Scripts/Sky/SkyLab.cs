@@ -68,7 +68,7 @@ public class SkyLab : MonoBehaviour
     SkySettings _asset;    // the scene's own Sky.asset: this Play runs on a copy, so nothing here writes to it but "save as default"
 
     // GPU ms of the parts, by their passes' names; 0 when a part does nothing. Median-like: eased.
-    static readonly string[] kPasses = { "Sky maps and volumes", "Sky clouds", "Sky rain", "Sky god rays", "Sky composite", "Sky aurora", "Sky fog" }, kShort = { "maps", "clouds", "curtains", "rays", "air", "aurora", "fog" };
+    static readonly string[] kPasses = { "Sky maps and volumes", "Sky clouds", "Sky rain", "Sky god rays", "Sky composite", "Sky aurora", "Sky fog", "Sky leaf rays" }, kShort = { "maps", "clouds", "curtains", "rays", "air", "aurora", "fog", "leaves" };
     readonly UnityEngine.Profiling.Recorder[] _parts = new UnityEngine.Profiling.Recorder[kPasses.Length];
     readonly float[] _partMs = new float[kPasses.Length];
     string _partText = "";
@@ -154,7 +154,7 @@ public class SkyLab : MonoBehaviour
 
     // Where the panel is. In a narrow Game view the weather goes under WindLab's box, and away while WindLab's map is open.
     static bool Narrow => Screen.width < 1300;
-    const float kPanel = 420f, kWeatherHigh = 404f;
+    const float kPanel = 420f, kWeatherHigh = 430f;
     Rect WeatherBox => Narrow && _wind != null && _wind.MapShown ? Rect.zero : new Rect(440f, Narrow ? 110f : 10f, kPanel, kWeatherHigh);
     Rect LeftBox => new Rect(10f, 10f, kPanel, 322f + (presets.Length + 2) / 3 * 26f);
     bool OnPanel(Vector2 p) => showPanel && (LeftBox.Contains(p) || WeatherBox.Contains(p));
@@ -282,14 +282,15 @@ public class SkyLab : MonoBehaviour
         Slider(x, y + 156f, "cloud life", ref c.lifeAmount, 0f, 1f, c.lifeAmount.ToString("0.##"));
         float minutes = c.lifePeriod / 60f;
         if (Slider(x, y + 182f, "life, minutes", ref minutes, 0.5f, 30f, minutes.ToString("0.#"))) c.lifePeriod = 60f * minutes;
-        Switch(x + 8f, y + 210f, "clouds", ref c.enabled); Switch(x + 144f, y + 210f, "weather", ref s.enabled); Switch(x + 280f, y + 210f, "god rays", ref a.rays);
-        Switch(x + 8f, y + 236f, "reduced flashes", ref s.reducedFlashes);
-        if (GUI.Button(new Rect(x + 144f, y + 236f, 130f, 24f), "lightning")) SkyWeather.TriggerLightning();
-        if (GUI.Button(new Rect(x + 280f, y + 236f, 130f, 24f), SkyWeather.Wetness < 0.5f ? "soak the land" : "dry the land")) SkyWeather.Soak(SkyWeather.Wetness < 0.5f ? 1f : 0f);
-        GUI.Label(new Rect(x + 8f, y + 264f, w - 16f, 36f), s.choice == SkyWeatherSettings.Choice.Fog ? "Fog lies in the hollows. Here it comes at once, in the world over some minutes." : "The weather changes when you let go of a slider. Speed and life show over some minutes.");
+        Slider(x, y + 208f, "leaf beams", ref a.leafRays, 0f, 3f, a.leafRays.ToString("0.##"));
+        Switch(x + 8f, y + 236f, "clouds", ref c.enabled); Switch(x + 144f, y + 236f, "weather", ref s.enabled); Switch(x + 280f, y + 236f, "god rays", ref a.rays);
+        Switch(x + 8f, y + 262f, "reduced flashes", ref s.reducedFlashes);
+        if (GUI.Button(new Rect(x + 144f, y + 262f, 130f, 24f), "lightning")) SkyWeather.TriggerLightning();
+        if (GUI.Button(new Rect(x + 280f, y + 262f, 130f, 24f), SkyWeather.Wetness < 0.5f ? "soak the land" : "dry the land")) SkyWeather.Soak(SkyWeather.Wetness < 0.5f ? 1f : 0f);
+        GUI.Label(new Rect(x + 8f, y + 290f, w - 16f, 36f), s.choice == SkyWeatherSettings.Choice.Fog ? "Fog lies in the hollows. Here it comes at once, in the world over some minutes." : "The weather changes when you let go of a slider. Speed and life show over some minutes.");
 #if UNITY_EDITOR
-        if (_asset != null && GUI.Button(new Rect(x + 8f, y + 300f, 130f, 24f), "save as default")) SaveAsDefault();
-        GUI.Label(new Rect(x + 144f, y + 302f, w - 150f, 22f), "All else here lasts for this Play only.");
+        if (_asset != null && GUI.Button(new Rect(x + 8f, y + 326f, 130f, 24f), "save as default")) SaveAsDefault();
+        GUI.Label(new Rect(x + 144f, y + 328f, w - 150f, 22f), "All else here lasts for this Play only.");
 #endif
     }
     static bool Switch(float x, float y, string name, ref bool on)

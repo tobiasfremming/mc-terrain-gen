@@ -270,4 +270,23 @@ public class SkyWeatherTests
         Vector2 n = SkyWeather.Aloft(v, 8f, 60f, s), o = SkyWeather.Aloft(v, 8f, -60f, s);
         Assert.Greater(n.magnitude, 14f); Assert.Greater(n.x, 1f); Assert.Less(o.x, -1f);
     }
+
+    [Test]
+    public void AFarStormDoesNotLightTheWholeSky()
+    {
+        Assert.AreEqual(1f, SkyLightning.Around(12f)); Assert.AreEqual(0f, SkyLightning.Around(60f));
+        Assert.That(SkyLightning.Around(32f), Is.InRange(0.3f, 0.7f));
+    }
+
+    [Test]
+    public void TheCoversDrift_NeverJumps([Values(0.1f, 3f, 7f, 30f, -5f)] float wind, [Values(0.0, 4095.9999, -4096.0)] double start)
+    {
+        double at = start; float last = (float)start;
+        for (int i = 0; i < 2000; i++)
+        {
+            at = SkyAir.Carried(at, wind, 1f / 60f);
+            Assert.Less(Mathf.Abs((float)at - last), 0.002f, "frame " + i); last = (float)at;
+        }
+        Assert.AreEqual(-wind * 0.001 * 2000 / 60.0, at - start, 1e-4, "carried as far as the wind blew");
+    }
 }

@@ -29,7 +29,7 @@ srcs = [os.path.join(t, f) for f in sys.argv[1:]]
 out = os.path.join(root, "Library", "ClaudeCompileCheck")
 rsp = os.path.join(out, "tests.rsp")
 lines = [f'/r:"{r}"' for r in refs] + [f'"{s}"' for s in srcs]
-lines.append(f'/nologo /target:library /out:"{os.path.join(out, "tests.dll")}" /nowarn:CS0618,CS0649,CS0414,CS0168,CS0219,CS0108,CS0162 /langversion:9 /define:UNITY_6000_0_OR_NEWER;UNITY_2022_1_OR_NEWER;UNITY_EDITOR')
+lines.append(f'/nologo /target:library /out:"{os.path.join(out, "TerrainGen.Tests.dll")}" /nowarn:CS0618,CS0649,CS0414,CS0168,CS0219,CS0108,CS0162 /langversion:9 /define:UNITY_6000_0_OR_NEWER;UNITY_2022_1_OR_NEWER;UNITY_EDITOR')
 open(rsp, "w").write("\n".join(lines))
 csc = sorted(glob.glob(r"C:\Program Files\dotnet\sdk\*\Roslyn\bincore\csc.dll"))[-1]
 p = subprocess.run(["dotnet", "exec", csc, "@" + rsp], capture_output=True, text=True)

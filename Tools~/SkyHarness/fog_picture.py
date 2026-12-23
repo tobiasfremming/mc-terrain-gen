@@ -63,7 +63,7 @@ class Picture:
         # SkyAir: what the composite gets
         self.k = {**c, '_SkyHaze': (o['haze'], .7, .65 * o['end'], o['end']), '_AirRight': (*c['_Right'][:3], 4000), '_AirUp': (*c['_Up'][:3], 4950), '_AirForward': c['_Forward'], '_AirSize': (self.w, self.h, self.w // 4, self.h // 4),
                   '_AirDepthParams': self.depth, '_AirEye': (km, self.eye[0] * .001, self.eye[2] * .001, c['_Eye'][3]), '_AirParts': (0, 0, 0, 1), '_AirRays': (0,) * 4, '_AirRaysB': (0,) * 4,
-                  '_SkyNightEye': (night * .85, night * .5, .004, .3 * smooth(.05, .35, sy)), '_SkyCover': (0,) * 4, '_SkyDeckL': np.zeros((32, 4)), '_SkyFogOn': (0,) * 4, '_SkyPrecipSize': (0,) * 4, '_SkyFlashB': (o['flash'], o['flash'], 3, 0), '_SkyFlashA': (self.eye[0] * .001 + 2, self.eye[2] * .001 + 1, 1.2, 4), '_SkyFlashE': (1, 1, 1, 1), '_SkyFlashD': (0,) * 4}
+                  '_SkyNightEye': (night * .85, night * .5, .004, .3 * smooth(.05, .35, sy)), '_SkyCover': (0,) * 4, '_SkyDeckL': np.zeros((32, 4)), '_SkyFogOn': (0,) * 4, '_SkyLeafOn': (0,) * 4, '_SkyPrecipSize': (0,) * 4, '_SkyFlashB': (o['flash'], o['flash'], 3, 0), '_SkyFlashA': (self.eye[0] * .001 + 2, self.eye[2] * .001 + 1, 1.2, 4), '_SkyFlashE': (1, 1, 1, 1), '_SkyFlashD': (0,) * 4}
         # SkyFog.cs: the light of the fog
         # sun and moon as they fall on it; the sky's own light; by night it is as much brighter as the land is (nightOnScene)
         self.fogsun = light * math.pi * (.6 if day else o['night'] * 4); self.fogsky = L[1] * e * (1.2 * (1 + o['night'] * 1.4 * night))
@@ -83,13 +83,13 @@ class Picture:
         a, b, m, s = keep('rg32f'), keep('rg32f'), keep('rgba32f'), keep('rg16f'); w, h = size or (self.w, self.h); w, h, d = -(-w // volume[0]), -(-h // volume[0]), volume[1]; far = float(o['end'])
         run(FOG + ':CSLow', {}, {'_FogGround': self.ground}, {'_FogLowOut': a}, read=False); run(FOG + ':CSLowBlur', {}, {'_FogLowIn': a}, {'_FogLowOut': b}, read=False)
         self.weather = np.zeros((64, 64, 2), 'f4'); self.weather[..., 0] = o['fog']; self.weather[..., 1] = 30 + 150 * o['fog']
-        sm = self.shadow() if o['shadows'] else np.zeros((1, 1), 'f4'); M = np.zeros((5, 4, 4)); M[0] = self.world if o['shadows'] else 0; sigma, high, wisp, torn = o['look_of']
+        own = getattr(self, 'sm2', None); sm = np.zeros((1, 1), 'f4') if not o['shadows'] else own or self.shadow(); M = np.zeros((5, 4, 4)); M[0] = self.world if o['shadows'] and not own else 0; sigma, high, wisp, torn = o['look_of']
         k = {'_FogArea': self.area, '_FogWeatherArea': (-1e5, -1e5, 2e5, 0), '_FogLook': (sigma, high * o['height'], wisp, torn), '_FogDrift': (o['drift'][0], o['drift'][1] * .1, 0, o['drift'][1]), '_FogSunDir': (*self.to, 0),
              '_FogRight': self.c['_Right'], '_FogUp': self.c['_Up'], '_FogForward': self.c['_Forward'], '_FogEye': (*self.eye, far), '_FogSize': (w, h, d, 0), '_FogEdge': (.65 * o['end'], o['end'], 0, 0), '_FogSun': (*self.fogsun, 0), '_FogSky': (*self.fogsky, 0),
-             '_FogShadowOn': (o['shadows'], 50, 1024, 1024), '_MainLightWorldToShadow': M, '_CascadeShadowSplitSphereRadii': (0,) * 4, '_SkyShadowOn': (0,) * 4}
-        v = Resource(device(), (w, h, d), 'rgba16f')
+             '_FogShadowOn': (o['shadows'], 50, 1024, 1024), '_MainLightWorldToShadow': M, '_CascadeShadowSplitSphereRadii': (0,) * 4, '_SkyShadowOn': (0,) * 4, **({**self.shadowk, '_FogShadowOn': (o['shadows'], 50, 2048, 1024)} if own else {})}
+        v = Resource(device(), (w, h, d), 'rgba16f'); self.fogsunvol = Resource(device(), (w, h, d), 'rg16f')
         t0 = run(FOG + ':CSMap', k, {'_FogLow': b, '_FogWeather': self.weather, '_FogNoise': n, '_FogGround': self.ground}, {'_FogMapOut': m, '_FogShadeOut': s}, repeat=repeat, read=False)['_ms_all']
-        t1 = run(FOG + ':CSVolume', k, {'_FogMap': m, '_FogShade': s, '_FogNoise': n, '_FogShadow': sm}, {'_FogVolumeOut': v}, groups=((w + 7) // 8, (h + 7) // 8, 1), repeat=repeat, read=False)['_ms_all']
+        t1 = run(FOG + ':CSVolume', k, {'_FogMap': m, '_FogShade': s, '_FogNoise': n, '_FogShadow': sm}, {'_FogVolumeOut': v, '_FogSunOut': self.fogsunvol}, groups=((w + 7) // 8, (h + 7) // 8, 1), repeat=repeat, read=False)['_ms_all']
         self.map = m
         return v, {'_SkyFogOn': (1, 1 / far, d, 1 / d)}, (t0, t1)
 

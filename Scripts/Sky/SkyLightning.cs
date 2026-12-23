@@ -53,6 +53,7 @@ public sealed class SkyLightning
     // ---- one strike ----
 
     // The number of the interval the clock is in, small enough for the dice.
+    public static float Around(float km) => 1f - SkyCelestial.Smooth(20f, 45f, km);      // a storm far off lights its own clouds, not the whole sky
     public static float IdOf(long interval) => (float)(((interval % 4096) + 4096) % 4096) + 91f;    // LIGHTNING_SEED 7 x 13
     // Seconds into its interval at which strike id comes.
     public static float Onset(float id, float interval) => interval * (0.19f + 0.28f * Hash(id, 1f));
@@ -208,6 +209,7 @@ public sealed class SkyLightning
         float gain = s.lightningIntensity * Mathf.Lerp(0.35f, 1f, k.strength), power = l.power * gain, wide = l.wide * gain;
         double cx = f.camera.x * 0.001, cz = f.camera.z * 0.001;
         var off = new Vector2((float)(k.at.x - cx), (float)(k.at.y - cz));
+        wide *= Around(off.magnitude);
         bool bolt = k.ground && !s.reducedFlashes;
         if (bolt)
             for (int i = 0; i < Points; i++)

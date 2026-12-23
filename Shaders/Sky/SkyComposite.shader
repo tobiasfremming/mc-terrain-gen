@@ -1,4 +1,4 @@
-// The one composite pass of the sky (Scripts/Sky/SkyAir.cs): air on the opaque things, clouds, optics, god rays: AirCompose in SkyAir.hlsl. Before and after it: SkyGrade.hlsl. Last the ground fog: SkyFog.hlsl.
+// The one composite pass of the sky (Scripts/Sky/SkyAir.cs): air on the opaque things, clouds, optics, god rays: AirCompose in SkyAir.hlsl. Before and after it: SkyGrade.hlsl. Last the ground fog (SkyFog.hlsl) and the beams between leaves (SkyLeafRays.hlsl).
 Shader "Hidden/Marching Cubes/Sky Composite"
 {
     SubShader
@@ -18,6 +18,7 @@ Shader "Hidden/Marching Cubes/Sky Composite"
             #include "SkyAir.hlsl"
             #include "SkyGrade.hlsl"
             #include "SkyFog.hlsl"
+            #include "SkyLeafRays.hlsl"
 
             Texture2D<float4> _AirScene;
 
@@ -55,6 +56,7 @@ Shader "Hidden/Marching Cubes/Sky Composite"
                     [branch] if (_SkyFlashB.x > 0.0001) fog.rgb += (1.0 - fog.a) * 0.65 * SkyLightningGround(float3(_AirEye.y, _AirEye.x, _AirEye.z)) * _SkyExposure.x;
                     x = lerp(x, x * fog.a + fog.rgb, seen);
                 }
+                [branch] if (_SkyLeafOn.x > 0.5) x += SkyLeafRays(uv, depth == _AirDepthParams.w ? 1e9 : 1.0 / max(1e-7, _AirDepthParams.x * depth + _AirDepthParams.y));
                 // the camera's picture has 6 bits a colour (blue 5): the prototype's dither, one step of it
                 float n = frac(52.9829189 * frac(dot(p.xy, float2(0.06711056, 0.00583715)))) - 0.5;
                 return float4(max(0.0, x * (1.0 + _AirParts.w * n * float3(1.0, 1.0, 2.0) / 96.0)), 1.0);

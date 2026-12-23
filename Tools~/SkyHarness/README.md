@@ -50,3 +50,8 @@ Relative to the larger of the two values, with a floor of 2 % of b's mean, so ne
 ## Ground fog: fog_picture.py
 A made-up land with trees through `SkyFog.compute` and the composite's own fragment function: `python Tools~/SkyHarness/fog_picture.py --out C:/scratch --view valley,in,hill,night,wisps`,
 `--time` for ms, `--same HEAD` to see that the picture without fog is that revision's, `--set fog=0.5` and so on (BASE in the script).
+
+## Beams between leaves: leaf_picture.py
+The project's own oaks (`leaf_wood.py` reads the prototypes and draws them with OpenGL, package moderngl) on a made-up land, with a shadow map as URP's (2 cascades of 1024), through `SkyLeafRays.compute`, `SkyFog.compute` and the composite's own fragment function:
+`python Tools~/SkyHarness/leaf_picture.py --out C:/scratch --view edge,noon,damp,lone,fog,away,open,moon` writes each with and `_without`, in fog also `_old` (the fog's own coarse shafts);
+`--set damp=0.5` and so on (W in the script), `--time` for ms.

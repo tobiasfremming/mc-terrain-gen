@@ -80,6 +80,13 @@ next to nothing, else wet plains look like a lake. No keyword, no sampler, a few
   of it. The land's shape is the `WindSystem`'s own 4 km grid; without a WindSystem the fog is level. A volume of an eighth of the picture's size and 64 slices is filled per camera
   and put on last in the composite; hills, clouds and (within the shadow distance) trees shade it. No fog within about 2 km: no passes, no textures.
   Settings `fogAmount`, `fogHeight`, `fogDrift`. A transparent shader calls `SkyApplyFog` of `Shaders/Sky/SkyFog.hlsl`; none does yet. Pictures and ms without the Editor: `Tools~/SkyHarness/fog_picture.py`.
+- Beams between leaves (`SkyLeafRays`, `SkyLeafRays.compute`): the main light's shadow map becomes a small volume along the light (how much comes through a
+  column a quarter of a metre wide, 60 m of them before the camera), so that the gaps between single leaves melt together and the big ones stay; a march of 12 steps for each 4 x 4 pixels goes through it, in a thin haze that is always there: weak in dry air
+  under a high sun, more with a low sun, humidity, wet ground and fog, strongest towards the light. A beam is a gap with shade round it and 3 m
+  further up the light: none in open land (there the first pass ends it), little in and before the crowns. Fewer or narrower beams: `kGap`, `kWhole`; less haze round a tree: `kShade`, `kDeep`, `kEven`. Its 4 x 4 pattern is filtered out
+  exactly: it needs no TAA. In ground fog it takes the trees' shadow out of the fog's own sunlight (`_FogSunOut`), and the fog's coarser tree shadow stays off. Settings `leafRays`, `leafDamp`,
+  `leafReach`. Only what casts into the shadow map makes beams: real leaves do, far cards do not, and nothing does past the shadow distance (50 m). No shadow map, no caster or a closed
+  cover: no passes. Pictures: `Tools~/SkyHarness/leaf_picture.py`.
 
 ## Brightness: one exposure, one tone curve
 - `exposure = eye x noon scale`. The eye is the prototype's `meter()`; the noon scale makes the sun `noonSun` (1.4) at a clear noon.

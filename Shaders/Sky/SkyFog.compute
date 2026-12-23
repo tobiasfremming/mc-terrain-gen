@@ -129,6 +129,7 @@ void CSMap(uint3 id : SV_DispatchThreadID)
 Texture2D<float4> _FogMap;
 Texture2D<float2> _FogShade;
 RWTexture3D<float4> _FogVolumeOut;
+RWTexture3D<float2> _FogSunOut;          // x how much of _FogSun straight from the sun has come to the camera, y the rest of the light behind: SkyLeafRays.compute puts the leaves' shadow in
 float4 _FogRight, _FogUp, _FogForward;   // the view ray of (x, y) in -1..1, one long along the camera's axis
 float4 _FogEye;          // world, m; w how far the volume reaches along the camera's axis
 float4 _FogSize;         // x y pixels, z slices
@@ -171,7 +172,7 @@ void CSVolume(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= (uint2)_FogSize.xy)) return;
     float2 at = (id.xy + 0.5) / _FogSize.xy * 2.0 - 1.0;
     float3 ray = at.x * _FogRight.xyz + at.y * _FogUp.xyz + _FogForward.xyz, eye = _FogEye.xyz, light = 0.0;
-    float len = length(ray), mu = dot(ray, _FogSunDir.xyz) / len, T = 1.0, z0 = 0.0, inv = 1.0 / _FogArea.z;
+    float direct = 0.0, len = length(ray), mu = dot(ray, _FogSunDir.xyz) / len, T = 1.0, z0 = 0.0, inv = 1.0 / _FogArea.z;
     // small drops throw light forward: a glow round the sun; what is scattered again and again comes from everywhere
     float ahead = 0.55 * FogHG(mu, 0.86) + 0.45 * FogHG(mu, 0.45);
     float pixel = 2.0 * length(_FogUp.xyz) / _FogSize.y;
@@ -218,12 +219,13 @@ void CSVolume(uint3 id : SV_DispatchThreadID)
                 // light: the hills', the clouds' and the trees' shadow, and the fog's own
                 float2 shade = _FogShade.SampleLevel(fog_linear_clamp_sampler, (p.xz - _FogArea.xy) * inv, 0.0);
                 float lit = shade.x * smoothstep(c.z - shade.y, c.z + shade.y, p.y), through = over / max(_FogSunDir.y, 0.10);
-                float3 source = _FogSun.rgb * (lit * open * ahead * exp(-0.6 * through) + (0.12 + 0.88 * lit) * 0.10 / (1.0 + 0.35 * through)) + _FogSky.rgb / (1.0 + 0.22 * over);
-                light += T * (1.0 - t) * source;
+                float straight = lit * open * ahead * exp(-0.6 * through);
+                float3 source = _FogSun.rgb * (straight + (0.12 + 0.88 * lit) * 0.10 / (1.0 + 0.35 * through)) + _FogSky.rgb / (1.0 + 0.22 * over);
+                light += T * (1.0 - t) * source; direct += T * (1.0 - t) * straight;
                 T *= t;
             }
         }
-        _FogVolumeOut[uint3(id.xy, k)] = float4(light, T);
+        _FogVolumeOut[uint3(id.xy, k)] = float4(light, T); _FogSunOut[uint3(id.xy, k)] = float2(direct, T);
         z0 = z1; u0 = u1; a = b;
     }
 }

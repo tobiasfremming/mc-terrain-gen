@@ -48,6 +48,10 @@ public static class ShrubBuild
     // arithmetic) whatever the species' ridge / buttress / fork-swell knobs. Read at build time only.
     public static bool TrunkSectionsEnabled = true;
 
+    // Gnarl deformers A/B (GPU trees plan 2026-12-23, Task 3; ShrubGnarl): false leaves the swept bark as it is whatever
+    // the species' twist / noise / knot / sinew knobs. Read at build time only.
+    public static bool GnarlEnabled = true;
+
     public static TurtleSettings Turtle
     {
         get
@@ -377,6 +381,15 @@ public static class ShrubBuild
         // Distance LODs (ShrubRenderer cross-fades them): fewer ring sides and rings, then the thinnest axes and the
         // twigs inside the leaf volumes dropped. Same UV1 (segment id, t) streams, so every LOD sways identically.
         var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(s), seed), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(s), seed) };
+        // Gnarl (twist, gnarl noise, knots, sinew; ShrubGnarl): one field, every bark LOD deformed alike; off = skipped.
+        bool gnarl = ShrubGnarl.Active(s);
+        if (gnarl)
+        {
+            ShrubGnarl.Field gf = ShrubGnarl.Prepare(segs, cont, s, seed);
+            ShrubGnarl.Deform(ref bark, in gf, segs);
+            ShrubGnarl.Deform(ref barkLods[0], in gf, segs);
+            ShrubGnarl.Deform(ref barkLods[1], in gf, segs);
+        }
         // Tube strands (ShrubSystem's _SHRUB_TUBE bark): after the LOD0 sweep, which recorded every seam side.
         ShrubTube[] tubes = BuildTubes(S, cont, segs, along, s);
 
@@ -408,6 +421,10 @@ public static class ShrubBuild
         // -- bounds ----------------------------------------------------------------------------
         Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
         foreach (Vector3 p in bark.Positions) { lo = Vector3.Min(lo, p); hi = Vector3.Max(hi, p); }
+        // a deformed LOD1 / LOD2 vertex can stand where LOD0 sampled the field lower (gnarl only: off = the old bounds)
+        if (gnarl)
+            foreach (ShrubBarkGeometry lg in barkLods)
+                foreach (Vector3 p in lg.Positions) { lo = Vector3.Min(lo, p); hi = Vector3.Max(hi, p); }
         foreach (ShrubLeafVolume vol in vols)
         {
             // Exact axis-aligned extent of the rotated ellipsoid.
@@ -1183,13 +1200,15 @@ public static class ShrubBuild
         public float dropBelowRadius;   // side axes (level >= 1) thinner than this at their base
         public float straightBelowRadius; // swept straight when thinner (max with the settings')
         public bool thorns;             // the settings' prickles (LOD0 only: sub-pixel past ~10 m)
+        public int splitSidesPerStrand; // split stems get at least this many ring sides per strand (ShrubTrunk.SplitSides; 0 = none)
 
-        public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true };
+        public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true, splitSidesPerStrand = 8 };
         // ~1/3 of LOD0's triangles (ShrubBuildTests.Build_BarkLodsShrink: < 1/2)
         // the species' ringSidesLod1 / ringSidesLod2 when set (trees: more sides on the trunk so its section reads)
         public static BarkLod Mid(ShrubBuildSettings s) => new BarkLod
         {
             sides = s != null && s.ringSidesLod1 != null && s.ringSidesLod1.Length > 0 ? s.ringSidesLod1 : new[] { 6, 5, 3, 3, 3 }, ringScale = 2.5f, maxRings = 2, dropSideVolumeTwigs = true, straightBelowRadius = 0.006f,
+            splitSidesPerStrand = 4,   // a split stem keeps its strands as a full flute at mid distance
         };
         // ~1/10 (test: < 1/6)
         public static BarkLod Far(ShrubBuildSettings s) => new BarkLod
@@ -1329,6 +1348,7 @@ public static class ShrubBuild
         bool isRoot = first.parent < 0;
         bool straight = first.volumeTwig || first.r0 < Mathf.Max(s.straightBelowRadius, lod.straightBelowRadius);
         float axisHash = segs[s0].wind.z;
+        bool gnarlTwist = ShrubGnarl.MaxRate(s) > 0f;
 
         // Node tangents: segment direction at the ends, the mean of the two
         // adjacent directions inside (rounds the joint, keeps the kink).
@@ -1387,7 +1407,10 @@ public static class ShrubBuild
                     }
                 forkAlong = fa.ToArray(); forkRadius = fr.ToArray();
             }
-            sec = ShrubTrunk.For(s, level, isRoot, axisHash, first.r0, forkAlong, forkRadius);
+            float axisLen = 0f;
+            foreach (int c in chain) axisLen += segs[c].pivotLength.w;
+            sec = ShrubTrunk.For(s, level, isRoot, axisHash, first.r0, forkAlong, forkRadius, axisLen);
+            sides = ShrubTrunk.SplitSides(in sec, sides, lod.splitSidesPerStrand);   // split stems: >= 8 / 4 sides per strand at LOD0 / LOD1
         }
 
         int prevRing = -1;
@@ -1420,6 +1443,9 @@ public static class ShrubBuild
             int maxRings = lod.maxRings > 0 ? Mathf.Min(lod.maxRings, Mathf.Max(1, s.maxRingsPerSegment)) : Mathf.Max(1, s.maxRingsPerSegment);
             float spacing = Mathf.Max(s.ringSpacingMin, s.ringSpacingRadii * rAvg) * Mathf.Max(1f, lod.ringScale);
             int m = straight ? 1 : Mathf.Clamp(Mathf.CeilToInt(len / spacing), 1, maxRings);
+            if (!straight && GnarlEnabled && gnarlTwist)   // twist on: rings dense enough that lobes spiral, not alias
+                m = ShrubGnarl.TwistRings(s, level, isRoot, w.r0, sides, len, m, maxRings,
+                                          sec.splitStrands > 0 && along[si] + len - axisAlong0 > sec.splitA0 && along[si] - axisAlong0 < sec.splitA1);
             B.ts.Clear();
             if (k == 0)
             {
