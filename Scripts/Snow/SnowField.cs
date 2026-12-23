@@ -24,6 +24,8 @@ public sealed class SnowField : ISoftGround
         public float depth, height, perMetre;   // m of snow, the world y that is meant for, how much more of it a metre higher
         public Vector2 drift;                   // where the wind blows it, length 0..1
         public float fill;                      // m that prints fill in this frame
+        public float sand, sandTop, storm, seconds;     // cm of it about, how much of the top is sand, how hard it blows now, s of the world's clock
+        public Vector2 sandWay; public bool byHand;
         public int land; public bool quickly;   // SnowLandView.Step: how the wind has laid it has changed; and by much
     }
     static SnowField s_active;
@@ -37,12 +39,18 @@ public sealed class SnowField : ISoftGround
         kWaterWet = Shader.PropertyToID("_WaterFieldWet"), kWaterFloor = Shader.PropertyToID("_WaterFieldFloor"),
         kHere = Shader.PropertyToID("_SnowHere"), kLook = Shader.PropertyToID("_SnowLook"), kArea = Shader.PropertyToID("_SnowArea"), kMap = Shader.PropertyToID("_SnowMap"), kFar = Shader.PropertyToID("_SnowFar"), kLandAt = Shader.PropertyToID("_SnowLandAt"),
         kTrailAt = Shader.PropertyToID("_SnowTrailAt"), kTrail = Shader.PropertyToID("_SnowTrail");
+    static readonly int kSandOut = Shader.PropertyToID("_SandOut"), kSandLies = Shader.PropertyToID("_SandLies"), kSandSlow = Shader.PropertyToID("_SandSlow"), kSlowOut = Shader.PropertyToID("_SlowOut"), kSandWay = Shader.PropertyToID("_SandWay"),
+        kSandGoes = Shader.PropertyToID("_SandGoes"), kSandMore = Shader.PropertyToID("_SandMore"), kPosts = Shader.PropertyToID("_Posts"), kPostsHigh = Shader.PropertyToID("_PostsHigh"), kGrassSand = Shader.PropertyToID("_SnowGrassSand"), kPostCount = Shader.PropertyToID("_PostCount"), kWindTex = Shader.PropertyToID("_WindTex"),
+        kWindOrigin = Shader.PropertyToID("_WindOrigin"), kSlowAt = Shader.PropertyToID("_SlowAt"), kSlowHow = Shader.PropertyToID("_SlowHow");
     internal static Vector4 Here, Look, Area, Far, Land; internal static Texture Map;      // the globals of the same names, from SnowSystem, for BindGrass
 
     readonly SnowSettings _s;
     readonly ComputeShader _cs;
     readonly int _kSmooth, _kRound, _kCompose, _kPress, _kFine, _kPressFine;
     readonly RenderTexture _smooth, _round, _top, _thick, _press, _fineTop, _finePress;
+    // Sand from a storm (SandDrift.hlsl): how high it stands, a texel to 2 x 2 of the window's; how slow the air is, averaged. Made with the first of it
+    RenderTexture _deep, _slow; readonly int _kSand, _kSlow; const int SlowN = 128;
+    bool _drifts, _fluid; float _sandMost, _phase; double _sandClock; readonly double[] _sandAt; Vector4 _sandWay; Vector2Int _slowAt; Weather _w;
     readonly SnowGround _ground;
     readonly Material _material;
     readonly Mesh _mesh;
@@ -74,7 +82,7 @@ public sealed class SnowField : ISoftGround
     public SnowField(SnowSettings s, SnowPrints prints)
     {
         _prints = prints;
-        _landOf = new int[_wide.Count]; _s = s; _cs = s.compute; _kSmooth = _cs.FindKernel("CSSmooth"); _kRound = _cs.FindKernel("CSRound"); _kCompose = _cs.FindKernel("CSCompose"); _kPress = _cs.FindKernel("CSPress"); _kFine = _cs.FindKernel("CSFine"); _kPressFine = _cs.FindKernel("CSPressFine");
+        _landOf = new int[_wide.Count]; _sandAt = new double[_wide.Count]; _s = s; _cs = s.compute; _kSand = _cs.FindKernel("CSSand"); _kSlow = _cs.FindKernel("CSSlow"); _kSmooth = _cs.FindKernel("CSSmooth"); _kRound = _cs.FindKernel("CSRound"); _kCompose = _cs.FindKernel("CSCompose"); _kPress = _cs.FindKernel("CSPress"); _kFine = _cs.FindKernel("CSFine"); _kPressFine = _cs.FindKernel("CSPressFine");
         _top = Make("Snow, top", N); _thick = Make("Snow, thickness", N); _press = Make("Snow, prints", N); _fineTop = Make("Snow, top close by", FineN); _finePress = Make("Snow, prints close by", FineN);
         _ground = new SnowGround(s.groundShader, N + 2 * Round); _smooth = Make("Snow, ground, round", (N + 2 * Round) / 4, GraphicsFormat.R32G32_SFloat); _round = Make("Snow, ground under it", N + 2 * Round);
         _feetBuffer = new ComputeBuffer(MaxList, 64);
@@ -99,6 +107,61 @@ public sealed class SnowField : ISoftGround
         _ground.Dispose(); _feetBuffer.Release(); _feetBuffer = null;
         foreach (var t in new[] { _smooth, _round, _top, _thick, _press, _fineTop, _finePress }) { t.Release(); Object.Destroy(t); }
         Object.Destroy(_material);
+        foreach (var t in new[] { _deep, _slow }) if (t != null) { t.Release(); Object.Destroy(t); }
+    }
+
+    // What of the sand is the same for all tiles this frame
+    void Sand(CommandBuffer cmd, in Weather w, Vector2Int at, float dt)
+    {
+        _w = w; _sandClock += w.seconds; bool some = w.sand > 0.05f && _s.sandDrifts > 0f; if (some) _sandGone = 0f; else _sandGone += dt;
+        _drifts = some || _deep != null && _sandGone < 20f;
+        if (_drifts && _deep == null) { _deep = Make("Sand, drifts", N / 2); _slow = Make("Sand, how slow the wind is", SlowN); Empty(cmd, _deep, 0f); Empty(cmd, _slow, 1f); _slowAt = new Vector2Int(int.MinValue / 2, 0); }
+        else if (_drifts && !_deep.IsCreated()) { _deep.Create(); _slow.Create(); Empty(cmd, _deep, 0f); Empty(cmd, _slow, 1f); }
+        else if (!_drifts && _deep != null && !_deepEmpty) { Empty(cmd, _deep, 0f); _deepEmpty = true; }
+        _phase += 0.02f * w.storm * Mathf.Min(w.seconds, 1f); float about = some ? w.sand : 0f; _sandMost = _drifts ? 0.09f * about * _s.sandDrifts : 0f;
+        cmd.SetComputeVectorParam(_cs, kSandMore, new Vector4(4f + 4f * Mathf.Clamp01(0.1f * about), _phase, 0f, w.sandTop));
+        if (!_drifts) return;
+        if (_deepEmpty) for (int i = 0; i < _sandAt.Length; i++) _sandAt[i] = _sandClock;
+        _deepEmpty = false; var way = w.sandWay.sqrMagnitude > 0.5f ? w.sandWay : Vector2.right;
+        _sandWay = new Vector4(way.x, way.y, _sandMost, Mathf.Clamp01(about / 3f)); cmd.SetComputeVectorParam(_cs, kSandWay, _sandWay);
+        cmd.SetComputeVectorArrayParam(_cs, kPosts, _ground.Posts); cmd.SetComputeVectorArrayParam(_cs, kPostsHigh, _ground.PostsHigh); cmd.SetComputeIntParam(_cs, kPostCount, _ground.PostCount);
+        cmd.SetComputeTextureParam(_cs, _kSand, kRound, _round); cmd.SetComputeTextureParam(_cs, _kSand, kSandOut, _deep); cmd.SetComputeTextureParam(_cs, _kSand, kSandSlow, _slow);
+        // the wakes the fluid knows, over half a minute; without the fluid there are none in the wind's texture, and the ground and the trunks have to do
+        var f = WindField.Instance; var tex = f != null && f.Mode == WindMode.Fluid ? Shader.GetGlobalTexture(kWindTex) : null; var on = Shader.GetGlobalVector(kWindOrigin);
+        _fluid = tex != null && on.w > 0f; if (!_fluid || w.storm < 0.05f) return;
+        cmd.SetComputeVectorParam(_cs, kSlowAt, new Vector4(at.x * Texel, at.y * Texel, _slowAt.x * Texel, _slowAt.y * Texel)); cmd.SetComputeVectorParam(_cs, kSlowHow, new Vector4(1f - Mathf.Exp(-dt / 25f), 0f, Side, 0f)); _slowAt = at;
+        cmd.SetComputeVectorParam(_cs, kWindOrigin, on); cmd.SetComputeTextureParam(_cs, _kSlow, kWindTex, tex); cmd.SetComputeTextureParam(_cs, _kSlow, kSlowOut, _slow); cmd.DispatchCompute(_cs, _kSlow, SlowN / 8, SlowN / 8, 1);
+    }
+    float _sandGone = 1e3f; bool _deepEmpty = true;
+    // Where the drifts are deepest now, not under what they lie at: world place, m, and the way the wind blew. It reads the texture back: for a look, not every frame
+    public void FindDrift(Action<Vector3, float, Vector2> found)
+    {
+        if (!_drifts || _deepEmpty) { found(default, 0f, default); return; }
+        var at = _at; var way = new Vector2(_sandWay.x, _sandWay.y); var posts = new Vector4[_ground.PostCount]; Array.Copy(_ground.Posts, posts, posts.Length); float y = _w.viewer.y;
+        AsyncGPUReadback.Request(_deep, 0, r =>
+        {
+            if (r.hasError) return;
+            var d = r.GetData<float>(); int n = N / 2; float cell = 2f * Texel, best = 0f; var p = Vector3.zero;
+            for (int j = 0; j < n; j++) for (int i = 0; i < n; i++)
+            {
+                float x = (at.x / 2 + i + 0.5f) * cell, z = (at.y / 2 + j + 0.5f) * cell, h = d[(at.y / 2 + j & n - 1) * n + (at.x / 2 + i & n - 1)]; if (h <= best) continue;
+                bool under = false; foreach (var o in posts) if ((o.x - x) * (o.x - x) + (o.y - z) * (o.y - z) < 1.1f * o.z * o.z) { under = true; break; }
+                if (!under) { best = h; p = new Vector3(x, y, z); }
+            }
+            found(p, best, way);
+        });
+    }
+    static void Empty(CommandBuffer cmd, RenderTexture t, float to) { cmd.SetRenderTarget(t); cmd.ClearRenderTarget(false, true, new Color(to, 0f, 0f, 0f)); }
+    // A tile a little on its way to what the wind makes of it; one that comes in at once, as if it had been there all along
+    void Sand(CommandBuffer cmd, int i, bool fresh)
+    {
+        if (!_drifts) return;
+        var c = _wide.Corner(i); float s = Mathf.Min((float)(_sandClock - _sandAt[i]), 60f); _sandAt[i] = _sandClock; float blows = Mathf.Clamp01(3f * _w.storm);
+        float more = _w.byHand ? 1f - Mathf.Exp(-s / 1.5f) : blows * (1f - Mathf.Exp(-s / 30f)), less = _w.byHand ? more : 1f - Mathf.Exp(-s / (_w.sand > 0.05f ? Mathf.Lerp(90f, 60f, blows) : 4f)); if (fresh) more = less = 1f;
+        Rect(cmd, c.x, c.y, Step, Step); cmd.SetComputeVectorParam(_cs, kSandGoes, new Vector4(more, less, _fluid ? 1f : 0f, 1f / Side)); cmd.DispatchCompute(_cs, _kSand, Step / 16, Step / 16, 1);
+        if (!fresh) return;
+        cmd.SetComputeVectorParam(_cs, kSandMore, new Vector4(4f, _phase, 1f, _w.sandTop)); for (int k = 0; k < 10; k++) cmd.DispatchCompute(_cs, _kSand, Step / 16, Step / 16, 1);
+        cmd.SetComputeVectorParam(_cs, kSandMore, new Vector4(4f + 4f * Mathf.Clamp01(0.1f * _w.sand), _phase, 0f, _w.sandTop));
     }
 
     void Chunk(MarchingChunk c)
@@ -111,7 +174,7 @@ public sealed class SnowField : ISoftGround
     // the snow it leaves lying 0..1 and how high a rim it pushes up, a share of the depth; its shape close by. Remembered also where no window is.
     public bool Press(Vector3 under, float radius, Vector2 along, float leave, float rim, SnowShape shape = SnowShape.Round, int side = 1, int toes = 0, bool stands = false)
     {
-        if (_depth <= 0.01f || _newCount >= _new.Length) return false;
+        if (_depth <= 0.01f && _sandMost <= 0.01f || _newCount >= _new.Length) return false;
         int n = _prints.Add(new SnowPrint
         {
             under = under, radius = Mathf.Clamp(radius, 0.03f, 3f), along = Vector2.ClampMagnitude(along, 3f), leave = leave, rim = rim, shape = (sbyte)shape, side = (sbyte)(side < 0 ? -1 : 1),
@@ -159,6 +222,7 @@ public sealed class SnowField : ISoftGround
             cmd.SetComputeTextureParam(_cs, _kRound, kGround, _ground.Texture); cmd.SetComputeTextureParam(_cs, _kRound, kSmooth, _smooth); cmd.SetComputeTextureParam(_cs, _kRound, kRoundOut, _round); n = (_round.width + 7) / 8;
             cmd.DispatchCompute(_cs, _kRound, n, n, 1);
         }
+        Sand(cmd, w, at, dt);
         Texture wet = Or(Shader.GetGlobalTexture(kWaterWet)), floor = Or(Shader.GetGlobalTexture(kWaterFloor));
         Under(cmd, _kCompose, wet, floor); Under(cmd, _kPress, wet, floor); Under(cmd, _kPressFine, wet, floor);
         var sand = SandSystem.Active != null ? SandSystem.Active.Field : null; bool sandy = sand != null; if (sandy) sand.Under(cmd, _cs, _kCompose); else SandField.Bare(cmd, _cs, _kCompose);
@@ -187,7 +251,7 @@ public sealed class SnowField : ISoftGround
         {
             ref var l = ref _landing[i]; l.age += dt; bool there = _prints.Get(l.print, out var p);
             if (there && l.age < kSinks) continue;
-            if (there) { var c = new Vector2(p.under.x, p.under.z); var by = Vector2.one * (p.ReachIn(_depth) + 0.13f);      // SnowPrints.Add may have dropped one that near
+            if (there) { var c = new Vector2(p.under.x, p.under.z); var by = Vector2.one * (p.ReachIn(_depth + _sandMost) + 0.13f);      // SnowPrints.Add may have dropped one that near
                 from = Vector2.Min(from, c - by); to = Vector2.Max(to, c + by); Feet++; }
             _landing[i--] = _landing[--_landings];
         }
@@ -227,7 +291,7 @@ public sealed class SnowField : ISoftGround
     }
     int Again(CommandBuffer cmd, SnowTiles t, int i, bool fine)
     {
-        var c = t.Corner(i); t.Done(i, _depth, _fill); if (!fine) _landOf[i] = _land;
+        var c = t.Corner(i); if (!fine) Sand(cmd, i, !t.Ready(i)); t.Done(i, _depth, _fill); if (!fine) _landOf[i] = _land;
         return Again(cmd, c.x, c.y, t.Size, t.Size, t.Texel, fine);
     }
     int Again(CommandBuffer cmd, int x, int z, int w, int h, float texel, bool fine)
@@ -272,7 +336,7 @@ public sealed class SnowField : ISoftGround
         for (int k = 0; k < t.Count && left > 0; k++)
         {
             int i = t.Turn(); if (!t.Ready(i)) continue;
-            float fill = (float)(_fill - t.Fill(i)); bool deeper = !fine && (Mathf.Abs(t.Lay(i) - _depth) > 0.0003f || _landOf[i] != _land);
+            float fill = (float)(_fill - t.Fill(i)); bool deeper = !fine && (_drifts && (_w.storm > 0.01f || _w.byHand || _w.sand <= 0.05f || _sandClock - _sandAt[i] > 10.0) || Mathf.Abs(t.Lay(i) - _depth) > 0.0003f || _landOf[i] != _land);
             if (!deeper && !sandy && (!prints || fill < 0.0001f)) continue;
             left--; Age(cmd, t, i, fine);
         }
@@ -281,7 +345,7 @@ public sealed class SnowField : ISoftGround
     {
         var c = t.Corner(i); int n = t.Size; float stays = Mathf.Exp((float)(t.Fill(i) - _fill) / FadeOver); t.Aged(i, _fill);
         if (fine) { Fine(cmd, c.x, c.y, n, n, stays, false); return; }
-        bool other = Mathf.Abs(t.Lay(i) - _depth) >= 1e-6f || _landOf[i] != _land;
+        bool other = _drifts || Mathf.Abs(t.Lay(i) - _depth) >= 1e-6f || _landOf[i] != _land; Sand(cmd, i, false);
         Compose(cmd, c.x, c.y, n, n, stays, false, other);
         if (!other) return;
         // the fine ones on it, and two more all round, whose curve reaches into it
@@ -308,11 +372,11 @@ public sealed class SnowField : ISoftGround
     bool List(in SnowPrint p, float share, bool goesOn)
     {
         float stays = share * Mathf.Exp((float)(p.fill - _fill) / FadeOver);
-        if (stays * p.depth < 0.002f || _list >= MaxList) return false;
+        if (stays * (p.depth + _sandMost) < 0.002f || _list >= MaxList) return false;
         _feet[_list++] = new Foot
         {
             foot = new Vector4(p.under.x, p.under.y, p.under.z, p.radius), to = new Vector4(p.along.x, p.along.y, p.leave, p.rim), shape = new Vector4(p.shape, p.side, p.toes, p.own),
-            was = new Vector4(p.depth == _depth ? 0f : p.depth, stays, goesOn ? 1f : 0f, p.ReachIn(_depth)),
+            was = new Vector4(p.depth == _depth ? 0f : p.depth, stays, goesOn ? 1f : 0f, p.ReachIn(_depth + _sandMost)),
         };
         return true;
     }
@@ -332,7 +396,7 @@ public sealed class SnowField : ISoftGround
     }
     bool Stamp(CommandBuffer cmd, in SnowPrint p, bool fine, Vector2Int at, int n, float texel)
     {
-        float reach = p.ReachIn(_depth);
+        float reach = p.ReachIn(_depth + _sandMost);
         int x0 = Mathf.Max(at.x, Mathf.FloorToInt((p.under.x - reach) / texel)), x1 = Mathf.Min(at.x + n, Mathf.CeilToInt((p.under.x + reach) / texel) + 1);
         int z0 = Mathf.Max(at.y, Mathf.FloorToInt((p.under.z - reach) / texel)), z1 = Mathf.Min(at.y + n, Mathf.CeilToInt((p.under.z + reach) / texel) + 1);
         if (x1 <= x0 || z1 <= z0) return false;
@@ -353,6 +417,7 @@ public sealed class SnowField : ISoftGround
     }
     void Under(CommandBuffer cmd, int k, Texture wet, Texture floor)
     {
+        cmd.SetComputeTextureParam(_cs, k, kSandLies, _deep != null ? _deep : Texture2D.blackTexture);
         cmd.SetComputeTextureParam(_cs, k, kMap, Map != null ? Map : Texture2D.blackTexture); cmd.SetComputeTextureParam(_cs, k, kGround, _ground.Texture); cmd.SetComputeTextureParam(_cs, k, kRound, _round); cmd.SetComputeTextureParam(_cs, k, kSmooth, _smooth); cmd.SetComputeTextureParam(_cs, k, kWaterWet, wet); cmd.SetComputeTextureParam(_cs, k, kWaterFloor, floor);
     }
 
@@ -361,6 +426,7 @@ public sealed class SnowField : ISoftGround
     {
         var f = s_active; bool on = f != null && f._has;
         cmd.SetComputeVectorParam(cs, kField, on ? new Vector4(Texel, N, 1f / Side, 1f) : Vector4.zero);
+        cmd.SetComputeFloatParam(cs, kGrassSand, on && f._drifts ? f._w.sandTop : 0f);
         cmd.SetComputeVectorParam(cs, kFieldAt, on ? f.FieldAt(f._viewer) : Vector4.zero);
         cmd.SetComputeTextureParam(cs, kernel, kThick, on ? f._thick : Texture2D.blackTexture);
         cmd.SetComputeTextureParam(cs, kernel, kPress, on ? f._press : Texture2D.blackTexture);

@@ -85,16 +85,19 @@ namespace WorldBuild
             Connect(size, o, delta, channel, bend);
 
             // the shallow apron of sand off the deltas, and the sandy plain beside the rivers behind them
-            var d = Grid.Distance(delta, size, null); var big = new bool[n]; for (int i = 0; i < n; i++) big[i] = w.flow[i] > 6e6f && !o[i]; var near = new int[n]; var away = Grid.Distance(big, size, near);
+            var uneven = WorldNoise.Fbm(size, 0, 0, dx, 2600f, 2, 79 + seed); var d = Grid.Distance(delta, size, null); var big = new bool[n]; for (int i = 0; i < n; i++) big[i] = w.flow[i] > 6e6f && !o[i]; var near = new int[n]; var away = Grid.Distance(big, size, near);
             Cells(size, i =>
             {
                 float m = d[i] * dx;
-                if (o[i]) { if (!delta[i] && m < 1500f) z[i] = Math.Max(z[i], -1f - m * 0.012f); sand[i] = Math.Max(sand[i], S(1100f, 0f, m)); }
+                if (o[i]) { if (!delta[i] && m < 9000f) z[i] = Math.Max(z[i], -Apron(m, 700f * (1f + 0.6f * uneven[i]))); sand[i] = Math.Max(sand[i], S(1100f, 0f, m)); }
                 else if (near[i] >= 0) { float wide = 70f * (float)Math.Sqrt(Math.Min(w.flow[near[i]], 3e8f) / 1e6f); sand[i] = Math.Max(sand[i], S(1f, 0.35f, away[i] * dx / wide + 0.35f * bend[i]) * S(45f, 8f, z[i])); }
                 if (channel[i]) z[i] = -1.5f;
             });
             Fill(w);
         }
+
+        // Depth of the sand off a delta: gentle at first, then ever steeper, until it meets the sea's own floor
+        static float Apron(float m, float wide) { float over = Math.Max(m - Math.Max(wide, 150f), 0f); return 1f + 0.012f * m + (over < 800f ? over * over / 8000f : 80f + 0.2f * (over - 800f)); }
 
         // A delta may close off the channels of its neighbour: those are led on to open water
         static void Connect(Size s, bool[] sea, bool[] delta, bool[] channel, float[] bend)

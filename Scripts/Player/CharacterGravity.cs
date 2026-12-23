@@ -44,6 +44,8 @@ public class CharacterGravity : MonoBehaviour
 
     public bool IsGrounded { get; private set; }
     public float VerticalVelocity => _yVelocity;
+    // While something else moves the body (swimming); it goes on from this speed when gravity takes over again.
+    public void SetVertical(float metresPerSecond) { _yVelocity = metresPerSecond; _heldSince = -1f; SuppressMovement = false; IsGrounded = false; }
     // True while holding position because no ground was found nearby --
     // callers should suppress horizontal movement too while this is set,
     // same as the fall-safety net always did.

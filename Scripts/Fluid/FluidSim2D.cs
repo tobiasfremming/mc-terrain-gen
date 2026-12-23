@@ -35,6 +35,8 @@ public sealed class FluidSim2D : IDisposable
         public bool drag = false;
         [Tooltip("Carry the velocity with a sharper filter: small wakes last longer. A little slower.")]
         public bool sharp = false;
+        [Tooltip("m/s: nothing in the fluid gets much faster. 0 = no limit.")]
+        [Min(0f)] public float maxSpeed = 0f;
         [Tooltip("Off: no dye or heat, only velocity (cheaper).")]
         public bool carryDye = true;
     }
@@ -165,16 +167,16 @@ public sealed class FluidSim2D : IDisposable
             _cs.SetInt("_SplatCount", n);
             _cs.SetVectorArray("_SplatAt", _at); _cs.SetVectorArray("_SplatPush", _push); _cs.SetVectorArray("_SplatDye", _dyeV);
             _cs.SetTexture(_splatV, "_Velocity", _vel[0]); Run(_splatV, "_VelocityOut", _vel);
-            _cs.SetTexture(_splatD, "_Dye", _dye[0]); Run(_splatD, "_DyeOut", _dye);
+            if (s.carryDye) { _cs.SetTexture(_splatD, "_Dye", _dye[0]); Run(_splatD, "_DyeOut", _dye); }
         }
         _splats.Clear();
 
         if (s.drag) { _cs.SetTexture(_dragK, "_Velocity", _vel[0]); Run(_dragK, "_VelocityOut", _vel); }
 
-        if (s.vorticity > 0f || s.buoyancy != 0f || s.weight != 0f)
+        if (s.vorticity > 0f || s.buoyancy != 0f || s.weight != 0f || s.maxSpeed > 0f)
         {
             Curl();
-            _cs.SetFloat("_Vorticity", s.vorticity); _cs.SetVector("_Buoyancy", new Vector4(s.buoyancy, s.weight, 0f, 0f));
+            _cs.SetFloat("_Vorticity", s.vorticity); _cs.SetFloat("_MaxSpeed", s.maxSpeed); _cs.SetVector("_Buoyancy", new Vector4(s.buoyancy, s.weight, 0f, 0f));
             _cs.SetTexture(_forces, "_Curl", _curl); _cs.SetTexture(_forces, "_Dye", _dye[0]);
             _cs.SetTexture(_forces, "_Velocity", _vel[0]); Run(_forces, "_VelocityOut", _vel);
         }

@@ -44,6 +44,49 @@ void SkyPrecipAt(float2 uv, float distKm, out float3 radiance, out float transmi
     radiance = a.rgb; transmittance = a.a; sunOnRain = b;
 }
 
+// ---- snowfall round the camera ----
+// Beyond the flakes (some 30 m) snow is a veil: three layers of it blow past, thicker and thinner, and hide the land by distance. Scene brightness.
+float4 _SnowVeil;                   // x what a metre takes (1 / m), 0 = no snow; yz the way the wind goes, w how much it snows, 0..1
+float4 _SnowVeilRun;                // x how far that way it has gone, y how far down (m)
+float4 _SnowVeilLight;              // rgb
+float SnowHash(float3 i) { i = frac(i * 0.1031); i += dot(i, i.zyx + 31.32); return frac((i.x + i.y) * i.z); }
+float SnowNoise(float3 p)
+{
+    float3 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f); float2 o = float2(0.0, 1.0);
+    float4 a = float4(SnowHash(i), SnowHash(i + o.yxx), SnowHash(i + o.xyx), SnowHash(i + o.yyx)), b = float4(SnowHash(i + o.xxy), SnowHash(i + o.yxy), SnowHash(i + o.xyy), SnowHash(i + o.yyy));
+    a = lerp(a, b, f.z); a.xy = lerp(a.xz, a.yw, f.x); return lerp(a.x, a.y, f.y);
+}
+// eye: the camera (m); d: the ray; m: how far one sees along it
+float3 SkySnowOver(float3 x, float3 eye, float3 d, float m)
+{
+    static const float4 ends = float4(15.0, 50.0, 150.0, 1200.0); static const float3 at = float3(28.0, 85.0, 230.0);
+    m = min(m, 500.0 / max(d.y, 1e-3)); float tau = 0.0;       // up to its cloud
+    [unroll] for (int k = 0; k < 3; k++)
+    {
+        float through = clamp(m, ends[k], ends[k + 1]) - ends[k];
+        [branch] if (through > 0.0)
+        {
+            float3 p = eye + d * at[k]; float size = 0.16 * at[k], a = dot(p.xz, _SnowVeil.yz) - _SnowVeilRun.x, b = dot(p.xz, float2(-_SnowVeil.z, _SnowVeil.y)), h = p.y + _SnowVeilRun.y; h += 0.12 * a;
+            float n = 0.65 * SnowNoise(float3(a / (2.5 * size), h / size, b / (1.5 * size)) + 17.0 * k) + 0.35 * SnowNoise(float3(a / size, h / (0.35 * size), b / (0.6 * size)) + 31.0 * k);
+            tau += through * lerp(0.55, 1.45, smoothstep(0.2, 0.8, n));
+        }
+    }
+    x = lerp(_SnowVeilLight.rgb, x, exp(-_SnowVeil.x * tau));
+    // the flakes of the middle distance, too small to be seen one by one: light streaks along the wind, wide enough that temporal anti-aliasing keeps them
+    static const float3 off = float3(70.0, 36.0, 18.0); float much = smoothstep(0.15, 0.9, _SnowVeil.w);
+    [unroll] for (int j = 0; j < 3; j++)
+    {
+        float before = saturate((m - off[j]) / (0.35 * off[j])) * much;
+        [branch] if (before > 0.0)
+        {
+            float3 p = eye + d * off[j]; float size = 0.0085 * off[j], a = dot(p.xz, _SnowVeil.yz) - _SnowVeilRun.x, b = dot(p.xz, float2(-_SnowVeil.z, _SnowVeil.y)), h = p.y + _SnowVeilRun.y + 0.10 * a;
+            float n = SnowNoise(float3(a / (2.4 * size), h / size, b / (2.4 * size)) + 53.0 * j), g = SnowNoise(float3(a / (13.0 * size), h / (8.0 * size), b / (13.0 * size)) + 11.0 * j);
+            x = lerp(x, 1.7 * _SnowVeilLight.rgb, 0.55 * before * smoothstep(0.50, 0.95, n) * smoothstep(0.15, 0.70, g));
+        }
+    }
+    return x;
+}
+
 // ---- the march ----
 float4 _SkyRainArea;                // xy world km of the source map's corner, z its size
 #define CL_RAINS 4                  // what falls out of the low clouds, the high, the middle ones, the storm

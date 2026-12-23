@@ -55,6 +55,28 @@ public class SnowSettings : ScriptableObject
     [Tooltip("The wind over hills and mountains lays it: crests and windward slopes thin, lee sides and hollows deep. Off: as it fell.")]
     public bool windLays = true;
 
+    [Header("Sand from a sandstorm, on everything as snow. cm in a minute of the game's usual day (24 min)")]
+    [Range(0f, 10f), Tooltip("How fast it settles in the middle of the storm. 2.4: closed after about a minute.")]
+    public float sandFalls = 2.4f;
+    [Range(0f, 40f), Tooltip("cm: it does not get deeper on level ground; in the lee it does.")]
+    public float sandMost = 12f;
+    [Range(0.5f, 10f), Tooltip("cm at which it has closed over soil and stone.")]
+    public float sandCloses = 2f;
+    [Range(0f, 10f), Tooltip("How fast a strong wind without dust takes it away again.")]
+    public float sandBlown = 0.5f;
+    [Range(0f, 10f), Tooltip("How fast heavy rain washes it off.")]
+    public float sandWashed = 1f;
+    [Range(0f, 10f), Tooltip("How fast it goes in calm weather.")]
+    public float sandFades = 0.33f;
+    [ColorUsage(false), Tooltip("Its colour. Where the ground is sand it takes that of the biome.")]
+    public Color sandColour = new Color(0.72f, 0.60f, 0.45f);
+    [Range(0f, 0.8f), Tooltip("How much darker it is when wet.")]
+    public float sandWet = 0.45f;
+    [Range(0f, 2f), Tooltip("Ripples across the wind, near the viewer.")]
+    public float sandRipples = 1f;
+    [Range(0f, 2f), Tooltip("How deep it drifts behind stones, trunks and banks, for so much sand about. 0: none, only the film on open ground.")]
+    public float sandDrifts = 1f;
+
     [Header("Prints")]
     [Range(0f, 1f), Tooltip("How far a foot presses it down: 1 to the ground, but for a thin packed layer.")]
     public float printDepth = 1f;

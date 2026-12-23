@@ -16,6 +16,23 @@ sealed class SnowGround
     readonly Material _material;
     Mesh _cube;
     int _hash, _tries;
+    // Posts and trunks: nothing lies on them, but sand drifts behind each. The nearest that stood there at the last look too. xy world x / z, z radius, w height of its foot
+    public const int MaxPosts = 48; public readonly Vector4[] Posts = new Vector4[MaxPosts], PostsHigh = new Vector4[MaxPosts]; public int PostCount { get; private set; }     // the other: x how high sand can lie behind it
+    readonly List<SoftStands.Stand> _drawn = new List<SoftStands.Stand>();      // without colliders
+    readonly System.Collections.Generic.HashSet<Vector3Int> _stood = new System.Collections.Generic.HashSet<Vector3Int>(), _stand = new System.Collections.Generic.HashSet<Vector3Int>();
+    void Post(Bounds b, Vector3 middle, bool stone = false)
+    {
+        var at = Vector3Int.RoundToInt(b.center * 20f); _stand.Add(at); if (!_stood.Contains(at)) return;
+        float r = 0.25f * (b.size.x + b.size.z); Post(new Vector4(b.center.x, b.center.z, stone ? 0.85f * r : r, b.min.y), stone ? 0.5f * b.size.y : SoftStands.TrunkHigh(r, b.size.y), middle);
+    }
+    void Post(Vector4 p, float high, Vector3 middle)
+    {
+        int at = PostCount;
+        if (at < MaxPosts) PostCount++;
+        else { at = 0; for (int i = 1; i < MaxPosts; i++) if (Away(Posts[i], middle) > Away(Posts[at], middle)) at = i; if (Away(p, middle) >= Away(Posts[at], middle)) return; }
+        Posts[at] = p; PostsHigh[at] = new Vector4(high, 0f, 0f, 0f);
+    }
+    static float Away(Vector4 p, Vector3 m) => (p.x - m.x) * (p.x - m.x) + (p.y - m.z) * (p.y - m.z);
 
     public RenderTexture Texture { get; private set; }
     public int Count => _things.Count;
@@ -39,25 +56,27 @@ sealed class SnowGround
     // Looks round; true when something else is there than the last time.
     public bool Scan(Vector3 middle, float half)
     {
-        _things.Clear();
+        _things.Clear(); PostCount = 0; _stood.Clear(); _stood.UnionWith(_stand); _stand.Clear();
         int n = Physics.OverlapBoxNonAlloc(middle, new Vector3(half, 300f, half), _hits, Quaternion.identity, ~0, QueryTriggerInteraction.Ignore), hash = 17;
         for (int i = 0; i < n; i++)
         {
             var c = _hits[i]; _hits[i] = null;
             if (c.attachedRigidbody != null) continue;
             var size = c.bounds.size;
-            if (size.y > 1f && Mathf.Max(size.x, size.z) < 1.2f) continue;     // a post, a trunk
+            if (size.y > 1f && Mathf.Max(size.x, size.z) < 1.2f) { if (!(c is CharacterController)) Post(c.bounds, middle); continue; }     // a post, a trunk
             Thing t;
             if (c is MeshCollider mc)
             {
-                if (mc.sharedMesh == null || !c.TryGetComponent<MarchingChunk>(out _) && !c.TryGetComponent<MeshRenderer>(out _)) continue;   // a creature's climbing proxy of a tree
+                if (mc.sharedMesh == null) continue; if (!c.TryGetComponent<MarchingChunk>(out _) && !c.TryGetComponent<MeshRenderer>(out _)) { if (mc.convex && size.y > 0.25f) Post(c.bounds, middle, true); continue; }   // a stone of RockColliderStreamer: for the sand only. Not a creature's climbing proxy of a tree
                 t = new Thing { mesh = mc.sharedMesh, at = c.transform.localToWorldMatrix };
             }
             else if (c is BoxCollider b) t = new Thing { mesh = Cube(), at = c.transform.localToWorldMatrix * Matrix4x4.TRS(b.center, Quaternion.identity, b.size) };
-            else continue;
+            else { if (c is CapsuleCollider && size.y > 1f) Post(c.bounds, middle); continue; }      // a thick trunk
             _things.Add(t);
             hash += t.mesh.GetInstanceID() * 31 ^ t.at.GetHashCode();      // a sum: the order of the hits does not matter
         }
+        SoftStands.Gather(_drawn, new Vector2(middle.x, middle.z), half);
+        foreach (var s in _drawn) Post(new Vector4(s.at.x, s.at.y, s.radius, s.foot), s.high, middle);
         if (MCChunkManager.Instance == null) Lab(ref hash);
         bool other = hash != _hash; _hash = hash;
         return other;

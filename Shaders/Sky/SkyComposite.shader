@@ -58,6 +58,7 @@ Shader "Hidden/Marching Cubes/Sky Composite"
                     else w = _SkyCover.x * smoothstep(0.1, 1.0, 1000.0 * AirKm(depth, ray) / max(1.0, _SkyHaze.w));
                     [branch] if (w > 0.0) x = SkyCoverBase(x, d, w);
                 }
+                [branch] if (_SnowVeil.x > 0.0) x = SkySnowOver(x, 1000.0 * float3(_AirEye.y, _AirEye.x, _AirEye.z), normalize(AirRay(uv)), 1000.0 * AirKm(depth, AirRay(uv)));
                 // ground fog lies before all of it; from above the clouds they hide it
                 [branch] if (_SkyFogOn.x > 0.5)
                 {

@@ -10,8 +10,8 @@ float SnowTopFar(float2 xz) { return _SnowTop.SampleLevel(sampler_LinearRepeat, 
 // near: SnowFineNear of the place, 0 where only the coarse one counts
 float SnowTopAt(float2 xz, float near)
 {
-    [branch] if (near >= 1.0) return _SnowFineTop.SampleLevel(sampler_LinearRepeat, xz * _SnowFine.z, 0);
-    float y = SnowTopFar(xz);
+    float y = 0.0;
+    [branch] if (near < 1.0) y = SnowTopFar(xz);
     [branch] if (near > 0.0) y = lerp(y, _SnowFineTop.SampleLevel(sampler_LinearRepeat, xz * _SnowFine.z, 0), near);
     return y;
 }
@@ -25,9 +25,9 @@ float SnowFreshAt(float2 xz) { return SnowThickAt(xz) - min(_SnowPress.SampleLev
 #define SNOW_THIN 0.004
 float SnowKeep(float3 p)
 {
-    float keep = SnowThickAt(p.xz) - SNOW_THIN, cm = 100.0 * SnowFreshAt(p.xz), melts = SnowMelts(float3(0.0, 1.0, 0.0));
+    float keep = SnowThickAt(p.xz) - SNOW_THIN, cm = 100.0 * SnowFreshAt(p.xz), melts = SnowMelts(float3(0.0, 1.0, 0.0), _SandOn.w > 0.0 ? _SandOn.x : 0.0);
     [branch] if (cm - melts < 1.25 * _SnowLook.w) cm = max(cm, SkySnowDepth(p)) - melts; else cm = 1e3;
-    [branch] if (cm < 1.25 * _SnowLook.w) keep = min(keep, 0.05 * (SnowCovers(cm, SkySnowGrain(p, distance(_WorldSpaceCameraPos, p)).x) - 0.9));
+    [branch] if (cm < 1.25 * _SnowLook.w) keep = min(keep, 0.05 * (SnowCovers(cm, SnowGrainOf(p, distance(_WorldSpaceCameraPos, p), _SandOn.w > 0.0 ? _SandOn.x : 0.0)) - 0.9));
     return keep;
 }
 

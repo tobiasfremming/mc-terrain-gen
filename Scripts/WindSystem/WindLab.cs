@@ -81,6 +81,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
         PlaceRocks();
         PlaceCreatures();
         WindShapes.Add(this);
+        SoftStands.Ask += Stands;
         var cam = Camera.main;
         if (cam != null) cam.farClipPlane = Mathf.Max(cam.farClipPlane, 5000f);
     }
@@ -218,7 +219,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
     void PlaceRocks()
     {
         foreach (var r in _rocks) Destroy(r.mesh);
-        _rocks.Clear();
+        _rocks.Clear(); _stones.Clear(); var corners = new List<Vector3>();
         if (_rockMat == null)   // Config/Rocks/Rock.mat takes its look from the terrain's biomes: black here
         {
             _rockMat = new Material(Shader.Find("MarchingCubes/Sky Lit") ?? Shader.Find("Universal Render Pipeline/Lit")) { color = rockColor };
@@ -233,8 +234,32 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
             var mesh = RockMeshBuilder.BuildMesh(_rockStyle, (uint)(i + 1), 0, RockSizeClass.Boulder);
             float low = Mathf.Min(Mathf.Min(Height(x - radius, z), Height(x + radius, z)), Mathf.Min(Height(x, z - radius), Height(x, z + radius)));
             var at = new Vector3(x, Mathf.Min(low, Height(x, z)) - (mesh.bounds.min.y + 0.25f * mesh.bounds.size.y) * radius, z);   // a quarter in the ground
-            _rocks.Add((mesh, Matrix4x4.TRS(at, Quaternion.Euler(0f, 360f * R(), 0f), Vector3.one * radius), at, radius));
+            var place = Matrix4x4.TRS(at, Quaternion.Euler(0f, 360f * R(), 0f), Vector3.one * radius);
+            _rocks.Add((mesh, place, at, radius));
+            mesh.GetVertices(corners); for (int k = 0; k < corners.Count; k++) corners[k] = place.MultiplyPoint3x4(corners[k]);
+            SoftStands.Stone(_stones, corners, Height);
         }
+    }
+
+    // Behind these the sand of a storm drifts: they are drawn without a collider (Scripts/Snow/SoftStands.cs)
+    readonly List<SoftStands.Stand> _stones = new List<SoftStands.Stand>(); float[] _trunk;
+    void Stands(List<SoftStands.Stand> to, Vector2 middle, float half)
+    {
+        bool Near(Vector2 p) => Mathf.Abs(p.x - middle.x) < half && Mathf.Abs(p.y - middle.y) < half;
+        foreach (var s in _stones) if (Near(s.at)) to.Add(s);
+        foreach (var r in FindObjectsByType<ShrubRenderer>(FindObjectsSortMode.None))
+        {
+            Vector3 p = r.transform.position; var at = new Vector2(p.x, p.z);
+            if (Near(at)) to.Add(new SoftStands.Stand { at = at, foot = p.y, radius = 0.5f, high = 0.45f });
+        }
+        if (_trees == null) return;
+        if (_trunk == null || _trunk.Length != trees.variants.Length) { _trunk = new float[trees.variants.Length]; for (int v = 0; v < _trunk.Length; v++) { float r = SoftStands.Trunk(trees.variants[v].Lod(0)); _trunk[v] = r > 0f ? r : 0.02f * trees.variants[v].bounds.size.y; } }
+        for (int v = 0; v < _trees.Length; v++)
+            foreach (var m in _trees[v])
+            {
+                var at = new Vector2(m.m03, m.m23); float r = _trunk[v] * m.m11;
+                if (Near(at)) to.Add(new SoftStands.Stand { at = at, foot = Height(at.x, at.y), radius = r, high = SoftStands.TrunkHigh(r, 5f) });
+            }
     }
 
     void PlaceCreatures()
@@ -282,6 +307,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
     void OnDestroy()
     {
         WindShapes.Remove(this);
+        SoftStands.Ask -= Stands;
         GrassLabController.PanelAt -= OnPanel;
         if (_nearMap != null) { _nearMap.Release(); Destroy(_nearMap); }
         foreach (var r in _rocks) Destroy(r.mesh);

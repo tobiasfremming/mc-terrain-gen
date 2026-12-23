@@ -5,7 +5,7 @@ using WorldBuild;
 
 static class IceTests
 {
-    static WorldSettings S() => new WorldSettings { cell = 150f, steps = new[] { 10, 6, 3 } };
+    static WorldSettings S() => new WorldSettings { cell = 150f, steps = new[] { 10, 6, 3 }, ice = 1f };
     static World Range(float temperature) { var l = ErosionTests.Crop(); l.temperature = Enumerable.Repeat(temperature, l.size.N).ToArray(); var w = Erosion.Run(l, S(), null, default); Shape.Floors(w, S()); return w; }
     static World _before, _after; static void Cold() { if (_after != null) return; _before = Range(0.1f); _after = Range(0.1f); Ice.Carve(_after, S()); }
 

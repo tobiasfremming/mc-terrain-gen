@@ -40,6 +40,7 @@ Texture2D<float4> _WindIn;            // CSInteract: this frame's wind texture (
 SamplerState s_windin_linear_clamp_sampler;
 #define WIND_BASE_SAMPLER s_windin_linear_clamp_sampler
 #include "WindBase.hlsl"
+#include "WindDevils.hlsl"
 RWStructuredBuffer<WindVorticle> _Vorticles;
 StructuredBuffer<float4> _Impulses;   // 2 per impulse: (pos.xyz, radius), (push.xyz, 0)
 StructuredBuffer<float4> _Benders;    // 2 per GrassBender (GrassBender.Gather): (foot x, foot z, radius, push),
@@ -67,6 +68,8 @@ float4 _Spring;           // x k = (2 pi responseHz)^2, y damping 2 zeta omega, 
 float4 _Lean;             // x leanMax (rad), y 1 / leanU0^2
 float _Dt;
 int _ImpulseCount;
+float4 _Storm;            // at the viewer (WindStorm.cs): x share 0..1 (0: no storm, all as ever), y the strongest gusts (m/s), z veer (rad), w share of the noise that is kept
+float _StormDevils;       // 1: the dust devils go in here; 0: there are none, or the fluid puts them in at its finer cells
 
 // ---------------------------------------------------------------------------------------------------------------------
 // noise: 3D value noise (quintic), integer-hashed cells so it holds up far from the origin
@@ -189,6 +192,23 @@ float WindFront(float2 xz, float amp)
     return 1.0 + amp * (2.0 * smoothstep(0.25, 0.75, n) - 1.0);
 }
 
+// In a storm squalls come from other sides than the lulls between them: the wind swings, in the same travelling frame as the gusts.
+float2 WindVeer(float2 wind, float2 xz)
+{
+    float2 d = _Gust.xy;
+    float2 g = float2(dot(xz, d) * _Gust.z + _Gust2.x, (xz.y * d.x - xz.x * d.y) * _Gust.w + _Gust3.z) * (_Gust3.w * 1.3);
+    float n = WindValueNoise3(float3(g + float2(13.7, 91.1), _Gust2.y + 23.3)), s, c;
+    sincos(_Storm.x * _Storm.z * (2.0 * smoothstep(0.2, 0.8, n) - 1.0), s, c);
+    return float2(wind.x * c - wind.y * s, wind.x * s + wind.y * c);
+}
+
+// Nothing much over 'most' m/s; well under it as it is.
+float2 WindCeiling(float2 wind, float most)
+{
+    float s2 = dot(wind, wind) / (most * most);
+    return wind * rsqrt(sqrt(1.0 + s2 * s2));
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void CSAdvectVorticles(uint3 id : SV_DispatchThreadID)
@@ -219,7 +239,9 @@ void CSWind(uint3 id : SV_DispatchThreadID)
         steady *= front;
         speed = max(length(b.xy), _WindBaseParams.w * _WindBaseParams.y) * lerp(0.6, 1.4, saturate(b.w)) * front;
     }
+    if (_Storm.x > 0.0) speed *= lerp(1.0, _Storm.w, _Storm.x);
     float2 wind = (steady + WindNoiseVelocity(xz, speed)) * (1.0 + _Gust2.w * gust);
+    [branch] if (_Storm.x > 0.0) wind = WindVeer(wind, xz);
     float2 vort = 0.0;
     for (uint i = 0; i < WIND_MAX_VORTICLES; i++)
     {
@@ -230,6 +252,11 @@ void CSWind(uint3 id : SV_DispatchThreadID)
     wind += vort;
     // b: the gust layer, or a vorticle's push in global speeds where that is larger (blasts, wingbeats flutter too)
     gust = max(gust, saturate(length(vort) / max(_Global.z * _Global.w, 0.1)));
+    [branch] if (_Storm.x > 0.0)
+    {
+        wind = lerp(wind, WindCeiling(wind, _Storm.y), _Storm.x);
+        if (_StormDevils > 0.5) { float2 devil = WindDevilFlat(xz); wind += devil; gust = max(gust, saturate(length(devil) / 8.0)); }
+    }
     _WindOut[id.xy] = float4(wind, gust, 0.0);
 }
 

@@ -38,6 +38,8 @@ Pressure view of the Region and Local maps shows the level's own highs and lows.
   (`Scripts/Wind/WIND.md`). Without one, nothing changes.
 - Map size: `WindSystemSettings.wind.mapHeightKm`, pole to pole (100 km works, also in Play). The scene's place is a share of the map, so it moves along. Winds stay in m/s and storms keep their rhythm.
 
+In a storm the textures, and `BaseAt`, hold a stronger wind than `Sample` (`Scripts/Wind/WIND.md`, Storms). `StormWindAt(pos)` is that one near the ground, `StormHere(x, z)` how stormy it is.
+
 ## Where it runs
 
 The layers run on one CPU thread (`WindWorker`), once a second; the grass texture runs on the GPU every frame, blending the last two grids

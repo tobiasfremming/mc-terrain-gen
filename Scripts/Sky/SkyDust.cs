@@ -27,7 +27,7 @@ public sealed class DustStorm
     public bool Stands => Strength >= 0.01f;
     public bool Any => Strength > 0.01f || Haze > 0.01f;
     // Extinction at the ground, 1 / m: one sees some 20 m at strength 1, 75 at 0.57. A wall seen from before it is thick whatever it holds
-    public float Sigma => Mathf.Max(Thin(0.42f * Mathf.Pow(Strength, 3.2f)), Wall ? 0.11f * Mathf.Clamp01(4f * Strength) * (1f - Mathf.Clamp01((Front - _at) / 600f)) : 0f);
+    public float Sigma => Mathf.Max(Thin(0.42f * Mathf.Pow(Strength, 3.2f)), Wall ? 0.11f * Mathf.Pow(Mathf.Clamp01(4f * Strength), 4f) * (1f - Mathf.Clamp01((Front - _at) / 600f)) : 0f);
     static float Thin(float s) => s * Smooth(kLeast, 0.002f, s);      // to nothing where the storm is switched off, or the sky would clear in one step
     public float Here => Inside * Strength;
     // Dust so thick that no rain falls in it, 0..1, at a place that far along: from a little before the front on. Drops, wet ground and sand among the particles follow it.
@@ -39,7 +39,48 @@ public sealed class DustStorm
 
     float _at, _want, _to; bool _byHand;      // where the camera is along the way, m; the strength it goes to, and the front
 
-    public void Clear() { Strength = Haze = Inside = Clock = 0f; Wall = _byHand = false; }
+    public void Clear() { Strength = Haze = Inside = Clock = 0f; _risen = 1f; Wall = _byHand = Called = false; }
+
+    // ---- called: a storm put here by a button or by the game. Then the weather's own dust and the 2.5 km of a storm by hand do not count.
+    public bool Called { get; private set; }
+    public const float Blend = 3f;      // s it takes to be there
+    float _gap, _left, _place, _much; bool _wait, _rush;
+    // A called wall that is still far off rises out of the ground at the horizon in 10 s and runs fast; nearer it slows to the 30 m/s of all storms. From 4.5 km it takes some 46 s.
+    float _risen = 1f;
+    public float Sink => 1.9f * kTall * (1f - _risen) * (1f - _risen);      // m it has still to rise; all of it is under the ground at first
+    float Runs => Called ? Mathf.Lerp(30f, 220f, Smooth(150f, 3000f, _place - Front)) : 30f;
+
+    // The front stands gap m before the place (m along the wind, from the world's origin) and runs on from there; gap <= 0: the storm is over the place at once. It never jumps: a storm that
+    // stands already hurries there, and one that is past goes first. seconds: how long it stays, 0: until it is called off (amount 0).
+    public void Call(float amount, float gap, Vector2 place, Vector2 camera, Vector2 wind, float seconds = 0f)
+    {
+        if (amount <= 0f) { if (Called) { _want = _much = 0f; _wait = false; } return; }
+        if (!Stands && !Wall) Turn(wind, camera);
+        _much = amount; _gap = gap; _left = seconds; Called = _byHand = true;
+        _place = Vector2.Dot(place, Along); _at = Vector2.Dot(camera, Along); _rush = false;
+        float to = Goal; _wait = Stands && gap > 0f && Front > to + 1f;       // it is past: it has to go before it can come
+        if (_wait) { _want = 0f; return; }
+        _want = amount;
+        if (Stands) { _rush = Wall && Front < to; return; }
+        Begin();
+    }
+    float Goal => _gap > 0f ? _place - _gap : _place + 1100f;
+    void Begin()
+    {
+        _wait = false; _want = _much; Clock = 0f; Tall = kTall; Wall = _gap > 0f || Mathf.Abs(_place - _at) > 500f; _risen = _gap > 1000f ? 0f : 1f; Front = Wall ? Goal : _at + Ahead; if (!Wall) Tall = kLow;
+    }
+    void Go(float dt)
+    {
+        _risen = Mathf.MoveTowards(_risen, 1f, dt / 10f);
+        if (_wait) { Strength = Mathf.MoveTowards(Strength, 0f, dt / 2f); if (Strength <= 0f) { Wall = false; Begin(); } return; }
+        if (_left > 0f && (_left -= dt) <= 0f) { _left = 0f; _want = _much = 0f; }
+        if (_want <= 0f) { Strength = Mathf.MoveTowards(Strength, 0f, dt / 15f * Mathf.Clamp(Strength / 0.4f, 0.25f, 1f)); if (Strength <= 0f) { Called = Wall = false; } }
+        else Strength = Mathf.MoveTowards(Strength, _want, dt * Mathf.Max(0.05f, _want) / Blend);
+        if (_rush) { Front = Mathf.MoveTowards(Front, Goal, dt * Mathf.Max(150f, 1.2f * (Goal - Front))); if (Front >= Goal - 1f) _rush = false; }
+    }
+
+    // In a hurry down to what is wanted (a lab's button for another weather)
+    public void Fade(float by) { if (Strength > _want) Strength = Mathf.MoveTowards(Strength, _want, by); if (_want <= 0f) Haze = Mathf.MoveTowards(Haze, 0f, by); }
 
     // What the weather has: dust and gust at Looks places, the first Ahead before the camera, then Step by Step towards where the storm comes from.
     // camera: world x / z, m; wind: which way it blows. now: no easing.
@@ -72,6 +113,7 @@ public sealed class DustStorm
     // By hand (labs): a wall from 2.5 km away, then the storm, until it is set to 0 or given back to the world.
     public void ByHand(float amount, Vector2 camera, Vector2 wind)
     {
+        if (Called) { _much = Mathf.Max(0f, amount); if (!_wait) _want = _much; _at = Vector2.Dot(camera, Along); return; }
         if (amount > 0f && (!_byHand || Strength < 0.01f)) { Clear(); Turn(wind, camera); Clock = 0f; Wall = true; Front = _at - 2500f; Tall = kTall; Strength = amount; }
         _byHand = true; _at = Vector2.Dot(camera, Along); _want = Mathf.Max(0f, amount);
     }
@@ -79,13 +121,14 @@ public sealed class DustStorm
     // dt: s of the world's clock. camera: world x / z, m
     public void Tick(float dt, Vector2 camera)
     {
-        if (_want <= 0.01f && !Stands) Wall = false;
-        if (_want <= 0.01f && !Any) { Strength = Haze = 0f; return; }
+        if (_want <= 0.01f && !Stands && !Called) Wall = false;
+        if (_want <= 0.01f && !Any && !Called) { Strength = Haze = 0f; return; }
         _at = Vector2.Dot(camera, Along); Clock += dt;
-        Strength = Mathf.MoveTowards(Strength, _want, dt / (_byHand ? 15f : 40f) * (_want < Strength ? Mathf.Clamp(Strength / 0.4f, 0.25f, 1f) : 1f));      // the last of it goes slowly: there the sky comes back
+        if (Called) Go(dt);
+        else Strength = Mathf.MoveTowards(Strength, _want, dt / (_byHand ? 15f : 40f) * (_want < Strength ? Mathf.Clamp(Strength / 0.4f, 0.25f, 1f) : 1f));      // the last of it goes slowly: there the sky comes back
         if (Wall)
         {
-            Front += _byHand ? 30f * dt : Mathf.Clamp(0.12f * (_to - Front), 0f, Mathf.Lerp(kOver, kFastest, (Mathf.Abs(Front - _at) - 300f) / 1200f)) * dt;      // it never runs back
+            Front += _rush ? 0f : _byHand ? Runs * dt : Mathf.Clamp(0.12f * (_to - Front), 0f, Mathf.Lerp(kOver, kFastest, (Mathf.Abs(Front - _at) - 300f) / 1200f)) * dt;      // it never runs back
             Tall = Mathf.MoveTowards(Tall, kTall, 25f * dt);
             if (Front - _at > Ahead) Wall = false;
         }
@@ -109,9 +152,21 @@ public sealed class SkyDust : IDisposable
         s_toLight = Id("_DustToLight"), s_sun = Id("_DustSun"), s_sky = Id("_DustSky"), s_small = Id("_DustSmall"), s_line = Id("_DustLine"), s_vol = Id("_DustVol"), s_air = Id("_DustAir"), s_far = Id("_DustFar"), s_farKm = Id("_DustFarKm"),
         s_noise = Id("_DustNoise"), s_noiseOut = Id("_FogNoiseOut"), s_shape = Id("_DustShape"), s_slab = Id("_DustSlab"), s_steps = Id("_DustSteps"), s_lineOut = Id("_LineOut"), s_shapeOut = Id("_ShapeOut"), s_volOut = Id("_VolOut"),
         s_farOut = Id("_FarOut"), s_farKmOut = Id("_FarKmOut"), s_airOut = Id("_AirOut"), s_airDepth = Id("_AirDepth"), s_right = Id("_AirRight"), s_up = Id("_AirUp"), s_forward = Id("_AirForward"), s_size = Id("_AirSize"), s_depthParams = Id("_AirDepthParams"),
-        s_airEye = Id("_AirEye"), s_lamps = Id("_DustLamps"), s_lampAt = Id("_DustLampAt"), s_lampLight = Id("_DustLampLight"), s_lampWay = Id("_DustLampWay");
+        s_airEye = Id("_AirEye"), s_lamps = Id("_DustLamps"), s_lampAt = Id("_DustLampAt"), s_lampLight = Id("_DustLampLight"), s_lampWay = Id("_DustLampWay"), s_land = Id("_DustGroundMap"), s_landAt = Id("_DustGroundAt");
 
     static SkyDust s_active;
+    // The whirls of the wind (_WindStorm.x, _WindDevils), read by name: without a wind that makes them there are none. Returns how many, in x.
+    static readonly int s_windStorm = Id("_WindStorm"), s_windDevils = Id("_WindDevils"), s_devilsOn = Id("_DustDevilsOn"), s_devils = Id("_DustDevils");
+    static readonly System.Collections.Generic.List<Vector4> s_list = new System.Collections.Generic.List<Vector4>(24);
+    public static Vector4 Devils(Vector4[] to)
+    {
+        var storm = Shader.GetGlobalVector(s_windStorm); int n = Mathf.Clamp((int)storm.x, 0, 8); if (n > 0) Shader.GetGlobalVectorArray(s_windDevils, s_list);
+        if (n == 0 || s_list.Count < 3 * n) return Vector4.zero;
+        for (int i = 0; i < to.Length; i++) to[i] = i < 3 * n ? s_list[i] : Vector4.zero;
+        return new Vector4(n, 0f, 0f, 0f);
+    }
+    readonly Vector4[] _devils = new Vector4[24]; Vector4 _devilsOn;
+    public static bool Streamers = true;       // the sand that runs along the ground (SkyDust.hlsl); off only to look at the rest, in SkyLab
     // Dust in the air where the camera is, 0..1.
     public static float Here => s_active != null && s_active.On ? s_active._storm.Here : 0f;
     // How much of the sky overhead it hides, 0..1: SkyClouds then saves steps.
@@ -122,6 +177,16 @@ public sealed class SkyDust : IDisposable
     // What a grain in the air sends to the eye, scene brightness; w what the dust takes of it, 1 / m.
     public static Vector4 GrainLight { get; private set; }
     public static float Strength => s_active != null && s_active.On ? s_active._storm.Strength : 0f;
+
+    // A sandstorm by order, for the game: its front stands distance m upwind of the place and comes on, fast while it is far, at 30 m/s in the end (4.5 km: some 46 s; 350 m: 12 s); 0: it is over the place in 3 s. It lasts the given seconds, then the weather has the
+    // sky again; 0: until CallOff. False: there is no sky that could show it. The weather's own storms are as they were.
+    public static bool Summon(Vector3 place, float strength, float distance = 0f, float seconds = 240f)
+    {
+        if (s_active == null || s_active._cs == null) return false;
+        s_active._order = (new Vector2(place.x, place.z), Mathf.Clamp01(strength), distance, seconds); s_active._ordered = true; return true;
+    }
+    public static void CallOff() => Summon(Vector3.zero, 0f);
+    (Vector2 place, float strength, float distance, float seconds) _order; bool _ordered;
 
     readonly ComputeShader _cs, _noiseCs;
     readonly int _kLine, _kShape, _kLight, _kMarch, _kAir, _kNoise;
@@ -153,30 +218,40 @@ public sealed class SkyDust : IDisposable
         if (_cs == null || sky == null || s.dustAmount <= 0f) { Off(); return; }
         var weather = sky.Get<SkyWeather>(); var at = new Vector2(f.camera.x, f.camera.z); float clock = Mathf.Clamp(f.worldDt, f.dt, 8f * f.dt);
         float hand = weather != null ? SkyHandWeather.Of(f.settings.weather).dust : -1f;
+        if (f.jumped && hand < 0f && _storm.Called && !_ordered) _storm.Clear();
+        if (_ordered) { _ordered = false; _storm.Call(_order.strength, _order.distance, _order.place, at, WindAt(f, weather), _order.seconds); }
         if (hand >= 0f) _storm.ByHand(hand, at, WindAt(f, weather));
+        else if (_storm.Called) _wait = 0f;
         else if ((_wait -= f.dt) <= 0f || f.jumped) { _wait = 0.25f; Look(f, weather, at); }
-        _storm.Tick(clock, at);
+        if (weather != null && weather.Hurried) { if (hand < 0f && _storm.Called) _storm.Call(0f, 0f, at, at, Vector2.zero); _storm.Fade(f.dt / 1.5f); }
+        _storm.Tick(_storm.Called ? Mathf.Min(f.dt, 0.1f) : clock, at);
         On = _storm.Any;
-        if (!On) { Hides = 0f; _baked = false; _hasGround = false; if ((_clear += f.dt) > 10f) Free(); return; }
-        _clear = 0f; Ground(f); _steps = s.dustSteps;
+        if (!On) { Hides = 0f; _baked = false; _hasGround = false; _land?.Clear(); if ((_clear += f.dt) > 10f) Free(); return; }
+        _clear = 0f; Ground(f); Land(f, at); _steps = s.dustSteps;
 
         float sigma = _storm.Sigma * s.dustAmount, inside = _storm.Inside, strength = _storm.Strength, haze = _storm.Haze;
         bool storm = sigma > DustStorm.kLeast;
         _front = new Vector4(_storm.Along.x, _storm.Along.y, _storm.Front, _storm.Tall); _look = new Vector4(sigma, _storm.Clock, kWind, storm ? 1f : 0f);
         float left = 5e-4f * haze, veil = 6e-4f * _storm.Veil * (1f - haze);
         _haze = new Vector4((left + veil) * s.dustAmount, (left * Mathf.Lerp(600f, 300f, inside * Mathf.Clamp01(3f * strength)) + 150f * veil) / Mathf.Max(1e-9f, left + veil), 0.015f - 0.012f * Mathf.Min(sigma, 0.45f), storm ? inside : 0f);
-        _wind = new Vector4(_front.x, _front.y, Mathf.Clamp01(Mathf.Max(0.35f * haze, Mathf.Clamp01(3f * strength) * Mathf.Lerp(0.25f, 1f, 1f - Mathf.Clamp01((Vector2.Dot(at, _storm.Along) - _storm.Front) / 2000f)))), 0f);
+        _wind = new Vector4(_front.x, _front.y, !Streamers ? 0f : Mathf.Clamp01(Mathf.Max(0.35f * haze, Mathf.Clamp01(3f * strength) * Mathf.Lerp(0.25f, 1f, 1f - Mathf.Clamp01((Vector2.Dot(at, _storm.Along) - _storm.Front) / 2000f)))), 0f);
+        var field = WindField.Instance; Vector4 mean = field != null ? field.GlobalVector : Vector4.zero; _wind.w = Mathf.Max(3f, new Vector2(mean.x, mean.y).magnitude);      // the wind there is, m/s: streamers bend by what the air near the camera does beside it
+        _devilsOn = storm ? Devils(_devils) : Vector4.zero;
         SkyFog.Sunlight(f, sky, night, out _sun, out _toLight); _sky = SkyFog.Skylight(f, night);
         _sun *= 1f - 0.75f * Mathf.Clamp01(sky.Overcast / 0.75f);
         Hides = 1f - Mathf.Exp(-sigma * inside * (34f + 0.3f * _storm.Tall));
 
         // as DustSource of SkyDust.hlsl at the camera, with the storm's usual way of the light: grains are hardly lighter or darker than the dust behind them. They have the sun's own light while it lasts, and in the thickest dust they stay as bright as in a weaker storm, or they are lost before the ground
         float deep = Mathf.Max(0f, _storm.Front - Vector2.Dot(at, _storm.Along)), tau = 10f * Mathf.Min(sigma / 0.11f, 1.5f) * Smooth01(Mathf.Clamp01(deep / 300f));
+        // before the front the wall may stand between them and the sun: they are in its shade as the ground is, but not so deep that they are lost before it
+        float gap = Mathf.Max(0f, Vector2.Dot(at, _storm.Along) - _storm.Front), towards = -(_toLight.x * _storm.Along.x + _toLight.z * _storm.Along.y), shade = 0f;
+        if (storm && towards > 0.01f) { float far = gap / towards, up = Mathf.Max(_toLight.y, 0.03f); shade = Mathf.Min(3.5f, 0.02f * Mathf.Max(0f, Mathf.Min(2600f - far, _storm.Tall / up - far))) * Mathf.Min(sigma / 0.11f, 1.5f); tau = Mathf.Max(tau, shade); }
+        float open = Mathf.Lerp(0.75f, 1f, Mathf.Exp(-0.3f * shade));
         float skin = Mathf.Exp(-deep / 90f), glow = _haze.z * Mathf.Lerp(0.35f, 1f, Smooth01(Mathf.Clamp01(_toLight.y / 0.4f))) * Mathf.Exp(-0.015f * tau) * Smooth01(Mathf.Clamp01((deep - 60f) / 640f)), foot = Mathf.Max(0.3f, inside);
         Vector3 body = new Vector3(1f, 0.655f, 0.335f), takes = new Vector3(0.62f, 1f, 1.75f), g = Vector3.zero; float grey = 0.2126f * _sky.x + 0.7152f * _sky.y + 0.0722f * _sky.z;
         for (int i = 0; i < 3; i++)
         {
-            float b = body[i], inner = 0.27f * b * b * (i == 0 ? 1f : i == 1 ? 0.95f : 0.7f), outer = 0.52f * b * Mathf.Lerp(b, 1f, 0.5f);
+            float b = body[i], inner = 0.27f * b * b * (i == 0 ? 1f : i == 1 ? 0.95f : 0.7f), outer = 0.52f * open * b * Mathf.Lerp(b, 1f, 0.5f);
             g[i] = _sun[i] * (0.05f * b * Mathf.Exp(-0.35f * takes[i] * tau) + 0.022f * b * foot * Mathf.Exp(-0.13f * takes[i] * tau) + glow * b * Mathf.Lerp(b, 1f, 0.1f)) + Mathf.Lerp(grey, _sky[i], 0.25f) * Mathf.Lerp(inner, outer, skin) * Mathf.Max(0.65f, inside);
         }
         GrainLight = new Vector4(g.x, g.y, g.z, 0.15f * sigma);
@@ -222,6 +297,15 @@ public sealed class SkyDust : IDisposable
         y = Mathf.Min(y, f.camera.y); _ground = _hasGround ? Mathf.Lerp(_ground, y, 0.15f) : y; _hasGround = true;
     }
 
+    // The same for every place near it, for the streamers
+    DustGround _land;
+    void Land(in SkyFrame f, Vector2 at)
+    {
+        if (_land == null) { _land = new DustGround(); _land.UseCard(); }
+        var w = WindSystem.Active; bool world = w != null && w.Model != null; var own = WindField.Instance != null ? WindField.Instance.ground : null;
+        _land.Tick(own ?? (world ? w.SceneGround : null), world ? w.Model : null, world ? w.OriginX : 0.0, world ? w.OriginZ : 0.0, world ? w.TerrainRevision : 0, at, f.dt);
+    }
+
     // ---- the storm, baked ---------------------------------------------------------------------------------------------
 
     void Bake(CommandBuffer cmd, Vector2 camera)
@@ -238,7 +322,7 @@ public sealed class SkyDust : IDisposable
         const float cell = kLong / kX; var side = new Vector2(-_storm.Along.y, _storm.Along.x); 
         _bakeFront = _front; _bakeLook = _look; _sets[_shown ^ 1].box = new Vector4(Mathf.Round(Vector2.Dot(camera, side) / cell) * cell, kLong, kDeep, kHigh);
     }
-    static Vector4 Inverse(Vector4 box) => new Vector4(1f / box.y, 1f / box.w, 1f / box.z, 0f);
+    static Vector4 Inverse(Vector4 box, float sink = 0f) => new Vector4(1f / box.y, 1f / box.w, 1f / box.z, sink);
 
     void Slab(CommandBuffer cmd, int i)
     {
@@ -297,9 +381,10 @@ public sealed class SkyDust : IDisposable
         {
             m.SetVector(s_on, new Vector4(on ? 1f : 0f, 0f, 0f, 0f)); if (!on) return;
             var o = own; var box = o._sets[o._shown].box;
-            m.SetVector(s_front, o._front); m.SetVector(s_look, o._look); m.SetVector(s_haze, o._haze); m.SetVector(s_box, box); m.SetVector(s_boxInv, box.y > 0f ? Inverse(box) : Vector4.zero); m.SetVector(s_wind, o._wind);
-            m.SetVector(s_eye, eye); m.SetVector(s_toLight, o._toLight); m.SetVector(s_sun, o._sun); m.SetVector(s_sky, o._sky); m.SetVector(s_small, small);
+            m.SetVector(s_front, o._front); m.SetVector(s_look, o._look); m.SetVector(s_haze, o._haze); m.SetVector(s_box, box); m.SetVector(s_boxInv, box.y > 0f ? Inverse(box, o._storm.Sink) : Vector4.zero); m.SetVector(s_wind, o._wind);
+            m.SetVector(s_devilsOn, o._devilsOn); m.SetVectorArray(s_devils, o._devils); m.SetVector(s_eye, eye); m.SetVector(s_toLight, o._toLight); m.SetVector(s_sun, o._sun); m.SetVector(s_sky, o._sky); m.SetVector(s_small, small);
             m.SetTexture(s_far, (RTHandle)far); m.SetTexture(s_farKm, (RTHandle)farKm); m.SetTexture(s_air, (RTHandle)air);
+            m.SetTexture(s_land, o._land != null ? o._land.Texture : Texture2D.blackTexture); m.SetVector(s_landAt, o._land != null ? o._land.Now : Vector4.zero);
         }
     }
     // The point and spot lights that matter most to the dust round the camera, as the land has them
@@ -337,12 +422,13 @@ public sealed class SkyDust : IDisposable
         {
             var cmd = ctx.cmd; var o = r.own; var cs = o._cs; var box = o._sets[o._shown].box;
             cmd.SetComputeVectorParam(cs, s_front, o._front); cmd.SetComputeVectorParam(cs, s_look, o._look); cmd.SetComputeVectorParam(cs, s_haze, o._haze); cmd.SetComputeVectorParam(cs, s_wind, o._wind);
-            cmd.SetComputeVectorParam(cs, s_box, box); cmd.SetComputeVectorParam(cs, s_boxInv, box.y > 0f ? Inverse(box) : Vector4.zero); cmd.SetComputeVectorParam(cs, s_eye, r.eye); cmd.SetComputeVectorParam(cs, s_small, r.small);
+            cmd.SetComputeVectorParam(cs, s_box, box); cmd.SetComputeVectorParam(cs, s_boxInv, box.y > 0f ? Inverse(box, o._storm.Sink) : Vector4.zero); cmd.SetComputeVectorParam(cs, s_eye, r.eye); cmd.SetComputeVectorParam(cs, s_small, r.small);
             cmd.SetComputeVectorParam(cs, s_toLight, o._toLight); cmd.SetComputeVectorParam(cs, s_sun, o._sun); cmd.SetComputeVectorParam(cs, s_sky, o._sky); cmd.SetComputeFloatParam(cs, s_steps, o._steps);
             cmd.SetComputeVectorParam(cs, s_right, r.right); cmd.SetComputeVectorParam(cs, s_up, r.up); cmd.SetComputeVectorParam(cs, s_forward, r.forward); cmd.SetComputeVectorParam(cs, s_size, r.size);
             cmd.SetComputeVectorParam(cs, s_depthParams, r.depthParams); cmd.SetComputeVectorParam(cs, s_airEye, r.airEye);
             cmd.SetComputeTextureParam(cs, o._kMarch, s_airDepth, r.depth); cmd.SetComputeTextureParam(cs, o._kMarch, s_farOut, r.far); cmd.SetComputeTextureParam(cs, o._kMarch, s_farKmOut, r.farKm);
             cmd.DispatchCompute(cs, o._kMarch, ((int)r.small.x + 7) / 8, ((int)r.small.y + 7) / 8, 1);
+            cmd.SetComputeVectorParam(cs, s_devilsOn, o._devilsOn); cmd.SetComputeVectorArrayParam(cs, s_devils, o._devils);
             cmd.SetComputeFloatParam(cs, s_lamps, r.lamps); cmd.SetComputeVectorArrayParam(cs, s_lampAt, r.lampAt); cmd.SetComputeVectorArrayParam(cs, s_lampLight, r.lampLight); cmd.SetComputeVectorArrayParam(cs, s_lampWay, r.lampWay);
             cmd.SetComputeTextureParam(cs, o._kAir, s_airOut, r.air);
             cmd.DispatchCompute(cs, o._kAir, ((int)r.small.z + 7) / 8, ((int)r.small.w + 7) / 8, 1);
@@ -352,10 +438,10 @@ public sealed class SkyDust : IDisposable
 
     // ---- life ---------------------------------------------------------------------------------------------------------
 
-    public void Off() { On = false; Hides = 0f; _storm.Clear(); _baked = _hasGround = false; Free(); }
+    public void Off() { On = false; Hides = 0f; _storm.Clear(); _baked = _hasGround = _ordered = false; _land?.Dispose(); _land = null; Free(); }
     void Free()
     {
-        if (_noise == null) return;
+        _land?.Dispose(); _land = null; if (_noise == null) return;
         foreach (var t in new[] { _noise, _shape, _sets[0].line, _sets[0].vol, _sets[1].line, _sets[1].vol }) if (t != null) { t.Release(); CoreUtils.Destroy(t); }
         _noise = _shape = null; foreach (var s in _sets) s.line = s.vol = null;
     }

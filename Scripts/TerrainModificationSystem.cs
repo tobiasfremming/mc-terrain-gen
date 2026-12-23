@@ -66,6 +66,15 @@ public class TerrainModificationSystem
         Notify(center, center, radius + layer.voxelSize * 2f, affectsPhysics);
     }
 
+    // Take `amount` metres off the surface round `center`, softly (below 0: build it up). Repeated, it digs as deep as you like.
+    public void Shape(Vector3 center, float radius, float amount, bool affectsPhysics = true)
+    {
+        if (baseField == null) { Debug.LogWarning("[TerrainModificationSystem] Shape needs baseField set."); return; }
+        var layer = Layer(affectsPhysics);
+        layer.Shape(center, radius, amount, baseField, Time.time);
+        Notify(center, center, radius + layer.voxelSize, affectsPhysics);
+    }
+
     void Notify(Vector3 a, Vector3 b, float radius, bool affectsPhysics)
     {
         var bounds = new Bounds((a + b) * 0.5f, Vector3.zero);

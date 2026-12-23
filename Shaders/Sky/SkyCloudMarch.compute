@@ -414,7 +414,8 @@ void CSMarch(uint3 id : SV_DispatchThreadID)
 Texture2D<float4> _ClColor, _ClData, _ClHistColor, _ClHistData;     // this frame's rays, last frame's picture
 float4x4 _ClPrevViewProj;       // last frame's, for places relative to this frame's camera, km; y up
 float4 _ClMove[CL_LAYERS];      // xy km each layer has moved since
-float4 _ClBlend;                // x share of a new ray where there is history, y how far (deviations) history may leave its neighbourhood, z 1 = there is history
+float4 _ClBlend;                // x share of a new ray where there is history, y how far (deviations) history may leave its neighbourhood, z 1 = there is history,
+                                // w > 0: the old picture dissolves into the new one, by this share a frame
 
 // Catmull-Rom in five filtered reads: the picture is read back every frame, and plain filtering would blur it away in a drifting cloud.
 float4 ClHistory(float2 uv)
@@ -441,7 +442,7 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
 
     // what this frame's rays say about the surroundings
     float4 mean = 0.0, square = 0.0, lo = 1e9, hi = 0.0, near = 0.0;
-    float nearWeight = 0.0, dist = 0.0, distWeight = 1e-5, limit = 0.0;
+    float nearWeight = 0.0, dist = 0.0, distWeight = 1e-5, limit = 0.0, first = 1e9, farthest = 0.0;
     [unroll] for (int i = 0; i < 9; i++)
     {
         int2 q = clamp(cell + int2(i % 3, i / 3) - 1, 0, last);
@@ -451,12 +452,16 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
         float w = a.x * a.y + 1e-4, seen = (1.0 - c.a) * (a.x * a.y + 0.05);
         near += w * c; nearWeight += w;
         dist += seen * t.y; distWeight += seen; limit = max(limit, w > 0.2 ? t.z : 0.0);
+        if (c.a < 0.98) { first = min(first, t.y); farthest = max(farthest, t.y); }
     }
     near /= nearWeight; mean /= 9.0;
     float4 spread = sqrt(max(0.0, square / 9.0 - mean * mean)) * _ClBlend.y;
     lo = min(lo, mean - spread); hi = max(hi, mean + spread);
     dist = distWeight > 2e-5 ? dist / (distWeight - 1e-5) : 100.0;
 
+    // How far the cloud is, averaged over the frames like its colour. Of this frame's rays alone it has the pattern of their samples, and a flash, which
+    // lights the cloud by its place (SkyLightningAll), showed that as a comb. What finds the place in the last picture stays this frame's.
+    float shown = dist;
     float4 result = near;
     [branch] if (_ClBlend.z > 0.5)
     {
@@ -478,14 +483,33 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
             float before = _ClHistData[min((uint2)(uv * _ClSize.xy), (uint2)_ClSize.xy - 1)].z;
             [branch] if (before > min(dist, 0.5 * limit))
             {
-                float4 old = clamp(ClHistory(uv), lo, hi);
+                float4 old = ClHistory(uv);
+                if (_ClBlend.w <= 0.0) old = clamp(old, lo, hi);
                 // while the picture moves the pattern of the samples would move with it: a little of the new surroundings smooths it out
                 float moved = saturate(2.0 * length(uv * _ClSize.xy - id.xy - 0.5));
-                result = traced ? lerp(old, _ClColor[clamp(cell, 0, last)], _ClBlend.x) : lerp(old, near, 0.07 * moved);
+                result = _ClBlend.w > 0.0 ? lerp(old, traced ? _ClColor[clamp(cell, 0, last)] : near, _ClBlend.w) : traced ? lerp(old, _ClColor[clamp(cell, 0, last)], _ClBlend.x) : lerp(old, near, 0.07 * moved);
+                // each place by how much cloud there is; not from behind an edge: only as far off as the rays around, and half their range more
+                float2 g = uv * _ClSize.xy - 0.5, f = frac(g);
+                float past = 0.0, there = 0.0;
+                [unroll] for (int j = 0; j < 4; j++)
+                {
+                    int2 o = int2(j & 1, j >> 1);
+                    float2 h = _ClHistData[clamp((int2)floor(g) + o, 0, (int2)_ClSize.xy - 1)].xy, m = o ? f : 1.0 - f;
+                    float v = m.x * m.y * (1.0 - h.x);
+                    past += v * h.y; there += v;
+                }
+                [branch] if (there > 0.001 && farthest > 0.0)
+                {
+                    float more = 0.5 * (farthest - first) + 0.02 * first;
+                    past = clamp(past / there, first - more, farthest + more);
+                    float now = distWeight * lerp(0.05, 0.10, moved);
+                    shown = lerp(past, dist, now / (now + there));
+                }
             }
         }
     }
     if (traced && _ClBlend.z < 0.5) result = _ClColor[clamp(cell, 0, last)];
+    if (_ClBlend.w > 0.0 && _ClBlend.z < 0.5) result = lerp(float4(0.0, 0.0, 0.0, 1.0), result, _ClBlend.w);      // out of a sky without clouds
     _ClColorOut[id.xy] = result;
-    _ClDataOut[id.xy] = float4(result.a, dist, limit, 1.0);
+    _ClDataOut[id.xy] = float4(result.a, shown, limit, 1.0);
 }

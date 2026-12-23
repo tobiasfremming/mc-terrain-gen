@@ -491,6 +491,8 @@ Shader "MarchingCubes/GrassLabGround"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "Sky/SkyShadow.hlsl"
             #include "Sky/SkyWet.hlsl"
+            #include "Snow/SnowField.hlsl"
+            #include "Snow/SnowThin.hlsl"
 
             struct Varyings
             {
@@ -521,6 +523,12 @@ Shader "MarchingCubes/GrassLabGround"
                     albedo = lerp(albedo, GrassFarColor(i.posWS, _GrassFarBase.rgb, _GrassFarTip.rgb) * _FarMul, w);
                 half3 n = (half3)s.normalWS;
                 SkyWet rain = SkyWetness(i.posWS, nGeo);
+                // sand thins out over half a metre round a drift: as SnowTerrain.shader has it for the terrain
+                [branch] if (_SandOn.x > 0.0 && _SnowField.w > 0.0)
+                {
+                    float near = SnowFieldNear(i.posWS.xz); int3 at = int3((int2)floor(i.posWS.xz / _SnowField.x) & ((int)_SnowField.y - 1), 0); float thick = _SnowThick.Load(at) - min(_SnowPress.Load(at), 0.0);
+                    [branch] if (near * thick > 0.001) { rain.snow = 0.0; SnowOnGround(rain, i.posWS, nGeo, max(SkySnowDepth(i.posWS), 100.0 * near * thick)); }
+                }
                 SkyWetPuddles(rain, i.posWS, nGeo);
                 SkySnowMeadow(rain, i.posWS, nGeo, _GrassCoverage);
                 rain.puddle *= 1.0 - w;                          // far off this is the meadow's colour, wet as Grass.shader's blades

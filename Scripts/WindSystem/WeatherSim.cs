@@ -30,6 +30,7 @@ public sealed class WeatherSim
     readonly WindWorldState air;
     float[] moist, warm, moist2, warm2;                 // wetter, warmer than usual
     float[] dust, gust, dust2, gust2;
+    readonly float[] sand, sandTop;                     // what the dust has laid (WeatherSand)
     readonly float[] shade, wet, snow, rainNow, shower, noise, bands, spent, tower;
     readonly float[] table = new float[512];            // Magnus, -80 .. 80 deg C
     long done; int phase; float dayShare, season;
@@ -44,6 +45,7 @@ public sealed class WeatherSim
         cellsPerMs = p.stormRadius * h / 10f / StepsPerCross;    // a 10 m/s wind crosses a storm's radius in stormCrossMinutes, as the storms do
         air = m.NewState();
         moist = new float[n]; warm = new float[n]; moist2 = new float[n]; warm2 = new float[n];
+        sand = new float[n]; sandTop = new float[n];
         dust = new float[n]; gust = new float[n]; dust2 = new float[n]; gust2 = new float[n];
         shade = new float[n]; wet = new float[n]; snow = new float[n]; rainNow = new float[n]; shower = new float[n]; noise = new float[n]; bands = new float[n]; spent = new float[n]; tower = new float[n];
         for (int i = 0; i < table.Length; i++) table[i] = WeatherRules.Vapour(-80f + i * 160f / 511f);
@@ -56,7 +58,7 @@ public sealed class WeatherSim
         done = o.done; phase = 0;
         int n = w * h;
         Array.Copy(o.moist, moist, n); Array.Copy(o.warm, warm, n); Array.Copy(o.shade, shade, n);
-        Array.Copy(o.wet, wet, n); Array.Copy(o.snow, snow, n); Array.Copy(o.rainNow, rainNow, n); Array.Copy(o.spent, spent, n); Array.Copy(o.tower, tower, n); Array.Copy(o.dust, dust, n); Array.Copy(o.gust, gust, n);
+        Array.Copy(o.wet, wet, n); Array.Copy(o.snow, snow, n); Array.Copy(o.sand, sand, n); Array.Copy(o.sandTop, sandTop, n); Array.Copy(o.rainNow, rainNow, n); Array.Copy(o.spent, spent, n); Array.Copy(o.tower, tower, n); Array.Copy(o.dust, dust, n); Array.Copy(o.gust, gust, n);
     }
 
     // The weather up to just before t, from nothing: drawn by chance from the odds, then blown about for one crossing.
@@ -68,7 +70,7 @@ public sealed class WeatherSim
         for (int c = 0; c < moist.Length; c++)
         {
             ref readonly WeatherClimate.Cell k = ref clim.cells[c];
-            moist[c] = noise[c] * kMoistNoise; warm[c] = 0f; shade[c] = 0.3f; rainNow[c] = spent[c] = tower[c] = dust[c] = gust[c] = 0f; wet[c] = 0.5f * k.rainfall;
+            moist[c] = noise[c] * kMoistNoise; warm[c] = 0f; shade[c] = 0.3f; rainNow[c] = spent[c] = tower[c] = dust[c] = gust[c] = sand[c] = sandTop[c] = 0f; wet[c] = 0.5f * k.rainfall;
             snow[c] = k.land < 0.5f ? 0f : 90f * WeatherRules.Smooth(1f, -14f, k.warm + k.season * late - WeatherRules.Lapse * 0.001f * k.height) * WeatherRules.Smooth(0.05f, 0.5f, k.rainfall);
         }
         for (int i = 0; i < kSpin; i++) while (!Work(into)) { }
@@ -322,10 +324,11 @@ public sealed class WeatherSim
                 else dusts *= settles;
                 if (rain > 0.03f) dusts += dusts * (washed - 1f) * Smooth(0.03f, 0.25f, rain);
                 dust[c] = dusts;
+                if (dusts > WeatherSand.Haze && k.land > 0.5f || sand[c] > 0f) WeatherSand.Step(ref sand[c], ref sandTop[c], dusts, speed, rain * (1f - share), lies, lies - snow[c], hours);
 
                 snow[c] = lies; wet[c] = soaked; rainNow[c] += (dries - rainNow[c]) * grows; spent[c] += (rain - spent[c]) * tire; shade[c] += (cover - shade[c]) * shadeIn;
                 o.temperature[c] = temp; o.humidity[c] = humid; o.moisture[c] = moisture; o.cover[c] = cover; o.rain[c] = rain; o.thunder[c] = thunder; o.fog[c] = fog;
-                o.snow[c] = lies; o.wet[c] = soaked; o.front[c] = brings < 0f ? -front : front; o.instability[c] = unstable; o.dust[c] = dusts; o.gust[c] = gusts;
+                o.snow[c] = lies; o.wet[c] = soaked; o.front[c] = brings < 0f ? -front : front; o.instability[c] = unstable; o.dust[c] = dusts; o.gust[c] = gusts; o.sand[c] = sand[c]; o.sandTop[c] = sandTop[c];
                 unrest?.Invoke(c, air1);
             }
         }

@@ -46,14 +46,16 @@ public sealed class WeatherMap
         front,          // -1 cold .. 1 warm
         instability,    // 0..1
         dust,           // 0..1 blown up from dry ground
-        gust;           // 0..1, the cold air that runs out from under a thunderstorm
+        gust,           // 0..1, the cold air that runs out from under a thunderstorm
+        sand,           // cm the dust has brought to the ground (WeatherSand)
+        sandTop;        // 0..1, how much of the top is that and not snow
     readonly float[][] all;
 
     public WeatherMap(int w, int h)
     {
         this.w = w; this.h = h; int n = w * h;
         all = new[] { temperature = new float[n], humidity = new float[n], moisture = new float[n], cover = new float[n], rain = new float[n], thunder = new float[n],
-            fog = new float[n], snow = new float[n], wet = new float[n], front = new float[n], instability = new float[n], dust = new float[n], gust = new float[n] };
+            fog = new float[n], snow = new float[n], wet = new float[n], front = new float[n], instability = new float[n], dust = new float[n], gust = new float[n], sand = new float[n], sandTop = new float[n] };
     }
 
     public void CopyFrom(WeatherMap o)

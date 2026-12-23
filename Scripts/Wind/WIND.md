@@ -178,6 +178,22 @@ GoT tramples grass around every character, not only the hero. Anything that shou
   x/z: on a planet (radial up) a bender far from the pole fades wrongly and its splat skews. Needs the tangent-frame
   version together with the field itself.
 
+## Storms (`WindStorm.cs`, `WindDevils.cs`, `Shaders/Compute/WindDevils.hlsl`)
+
+Only with a `WindSystem` in the scene. `WindStorm.Of` reads thunder, rain, snow and the sandstorm at 9 x 9 points of the 4 km square, or what was set by hand in the sky (eased
+over 5 s). `WindSystem.Amplify` raises the grass's wind toward the storm's mean (`WindSettings.storm`: rain 10, snow 15, thunder 16, sand 22 m/s near the ground), never below what
+blows already. Light rain (to 0.4) and a quiet snowfall (to 0.35) are no storm. `share` is 0 then, and every pixel is what it was without this code.
+
+- **The real wind stays the real wind.** `WindSystem.Sample` is not raised: weather, snow drifts, clouds and dust go by it, so a storm cannot feed itself.
+  `WindSystem.StormWindAt(pos)` gives the raised one, for what is only seen.
+- **Gusts** (`CSWind`, `_Storm`): squalls and lulls lie further apart, the wind swings with them, a soft ceiling holds the peaks. The pattern travels at 12 m/s at most
+  (`WindStorm.Run`), or grass and trees only shake.
+- **Fluid mode** in a sandstorm: more, larger and faster eddies, stronger swirl, whirls let go in turn behind the six nearest trees and stones (`WindFluid.Shed`), and
+  `FluidSettings.maxSpeed`, which also throws out anything broken. Other storms get 40 % of it.
+- **Dust devils**: up to 8, exact numbers in `_WindDevils`, so grass, fluid and sand agree. `_WindTex` has their sideways wind; for the air use `WindSample + WindDevilExtra`.
+- `fluidInSandstorm` (off): a Cheap scene gets the fluid while a sandstorm stands.
+- `WindStorm.Clear` zeroes the globals on every script reload: they outlive scripts.
+
 ## TODO
 - TODO(trees): tree and branch wind from the same field (GoT rigs plants with joints, separate trunk and branch controls,
   layered leaf ripple; HZD bends trunk by height, branch by distance to the trunk, leaf by distance to the branch). Our

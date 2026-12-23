@@ -62,6 +62,8 @@ Shader "MarchingCubes/GemsUnder"
             #pragma vertex VertScreen
             #pragma fragment Frag
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #pragma multi_compile _ _ADDITIONAL_LIGHTS
+            #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
             float4 _GemsCausticLook;   // x 1 / metres per repeat, y strength, z share of the second sample, w seconds
 
             float Specks(float3 dir, float seconds)
@@ -83,6 +85,7 @@ Shader "MarchingCubes/GemsUnder"
                 float2 suv = GetNormalizedScreenSpaceUV(positionCS); float3 from, dir; bool covered; float path = Path(suv, from, dir, covered);
                 if (path <= 0.0) return 0;
                 float3 glow = GemsDeepColour(from.y + dir.y * min(path, 6.0) * 0.5, dir) * (1.0 - GemsThrough(path));
+                glow += GemsLamps(from, dir, path, InterleavedGradientNoise(positionCS.xy, 0), suv);
                 Light sun = GemsSun(); [branch] if (!covered) glow += GemsShafts(from, dir, path, InterleavedGradientNoise(positionCS.xy, 0));
                 glow += Specks(dir, _GemsCausticLook.w) * step(2.3, path) * 0.10 * (GemsSkyLight(float3(0, 1, 0)) + sun.color * 0.4) * GemsThrough(max(_GemsDim.w - from.y, 0.0));
                 return half4(glow, 0);

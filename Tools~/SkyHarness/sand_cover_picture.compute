@@ -1,0 +1,61 @@
+// A stone, a tree, an animal and a low ridge under sand (or snow) the wind has laid, for sand_cover_picture.py. The look is that of Shaders/Sky/SkyWet.hlsl.
+#pragma kernel Main
+float4 unity_SHAr, unity_SHAg, unity_SHAb, unity_SHBr, unity_SHBg, unity_SHBb, unity_SHC;
+float3 _WorldSpaceCameraPos;
+#define half float
+#define half3 float3
+#include "../../Shaders/Sky/SkyWet.hlsl"
+RWTexture2D<float4> _Out; float4 _Sun, _SunCol, _View; int2 _Tile; float4 _Desert;
+float N2(float3 p) { return SkyWetNoise(p) * 0.6 + SkyWetNoise(p * 2.1 + 5) * 0.28 + SkyWetNoise(p * 4.3 + 9) * 0.12; }
+float Ridge(float2 p) { float z = p.y - 5.5 - 0.5 * sin(0.4 * p.x); return 0.95 * exp(-z * z / (z < 0 ? 7.0 : 1.6)); }
+float Bare(float2 p) { return Ridge(p) + 0.10 * SkyWetNoise(float3(p.x * 0.8, 4, p.y * 0.8)) + 0.012 * SkyWetNoise(float3(p.x * 9, 2, p.y * 9)); }
+float Land(float2 p) { float cm = _SnowHere.w > 0 ? SkySnowDepth(float3(p.x, 0, p.y)) : 0; return Bare(p) + SnowLayer(cm); }
+float Cap(float3 p, float3 a, float3 b, float r) { float3 q = p - a, d = b - a; return length(q - d * saturate(dot(q, d) / dot(d, d))) - r; }
+float Join(float a, float b, float k) { float h = saturate(0.5 + 0.5 * (b - a) / k); return lerp(b, a, h) - k * h * (1 - h); }
+float Stone(float3 p) { float3 q = (p - float3(-2.3, 0.35, 0.6)) / float3(1.15, 0.8, 0.9); return (length(q) - 0.75 - 0.22 * (SkyWetNoise(q * 2.2 + 3) - 0.5) - 0.05 * (SkyWetNoise(q * 7) - 0.5)) * 0.65; }
+float Wood(float3 p) { float3 r = float3(0.9, 0, 1.6); float d = Cap(p, r, r + float3(0.12, 1.5, 0), 0.11 + 0.05 * saturate(0.5 - p.y)); d = min(d, Cap(p, r + float3(0.12, 1.4, 0), r + float3(-0.7, 2.3, 0.2), 0.05)); return min(d, Cap(p, r + float3(0.12, 1.45, 0), r + float3(0.8, 2.4, -0.1), 0.05)); }
+float Beast(float3 p)
+{
+    float3 o = float3(3.0, 0.12, 0.3); p -= o; float d = Cap(p, float3(-0.6, 0.52, 0), float3(0.5, 0.56, 0.1), 0.24); d = Join(d, Cap(p, float3(0.55, 0.6, 0.1), float3(0.95, 0.85, 0.05), 0.13), 0.15); d = Join(d, Cap(p, float3(0.95, 0.88, 0.05), float3(1.2, 0.8, 0), 0.10), 0.06);
+    d = Join(d, Cap(p, float3(-0.7, 0.5, 0), float3(-1.5, 0.2, 0.3), 0.07), 0.15);
+    [unroll] for (int i = 0; i < 4; i++) { float x = i < 2 ? -0.5 : 0.42, z = i % 2 ? 0.17 : -0.17; d = Join(d, Cap(p, float3(x, 0.45, z), float3(x + 0.05, 0, z * 1.3), 0.07), 0.08); }
+    return d;
+}
+// a crown of leaves: one disc in every cell; n its normal
+float Leaves(float3 p, out float3 n)
+{
+    n = float3(0, 1, 0); float3 c = float3(1.05, 2.45, 1.6); float crown = length((p - c) / float3(1.25, 0.75, 1.0)) - 1; if (crown > 0.25) return crown * 0.7;
+    const float s = 0.135; float3 i = floor(p / s), q = p - (i + 0.5) * s; float a = SkyWetNoise(i * 1.7 + 11), b = SkyWetNoise(i * 1.3 + 40), k = SkyWetNoise(i * 0.55 + 70);
+    n = normalize(float3(2.4 * (a - 0.5), 0.45 + 0.5 * b, 2.4 * (b - 0.5))); float h = dot(q, n), r = length(q - h * n); float leaf = length(float2(max(r - 0.055, 0), h)) - 0.004;
+    if (k < 0.38 || crown > 0) leaf = 0.07; return max(min(leaf, 0.05) * 0.8, 0.0015);
+}
+float Map(float3 p, out int m)
+{
+    m = 0; float d = (p.y - Land(p.xz)) * 0.7, e = Stone(p); if (e < d) { d = e; m = 1; } e = Wood(p); if (e < d) { d = e; m = 2; } e = Beast(p); if (e < d) { d = e; m = 4; } float3 n; e = Leaves(p, n); if (e < d) { d = e; m = 3; } return d;
+}
+float D(float3 p, int m) { return m == 0 ? p.y - Land(p.xz) : m == 1 ? Stone(p) : m == 2 ? Wood(p) : Beast(p); }
+float3 Nor(float3 p, int m, float e) { return normalize(float3(D(p + float3(e, 0, 0), m) - D(p - float3(e, 0, 0), m), D(p + float3(0, e, 0), m) - D(p - float3(0, e, 0), m), D(p + float3(0, 0, e), m) - D(p - float3(0, 0, e), m))); }
+[numthreads(8, 8, 1)] void Main(uint3 id : SV_DispatchThreadID)
+{
+    id.xy += _Tile; float2 size; _Out.GetDimensions(size.x, size.y); if (any(id.xy >= (uint2)size)) return; float3 sum = 0;
+    for (int s = 0; s < 2; s++)
+    {
+        float2 uv = (id.xy + float2(s * 0.5 + 0.25, s * 0.5 + 0.25)) / size * 2 - 1; uv.y = -uv.y; uv.x *= size.x / size.y; float cy = cos(_View.x), sy = sin(_View.x), cp = cos(_View.y), sp = sin(_View.y);
+        float3 ez = float3(cp * sy, sp, cp * cy), ex = float3(cy, 0, -sy), ey = cross(ez, ex), d = normalize(ez + ex * uv.x * _View.z + ey * uv.y * _View.z), o = _WorldSpaceCameraPos, p = o, col = SkyWetSky(d); float t = 0.5; int m = -1, w0; bool hit = false;
+        [loop] for (int k = 0; k < 260; k++) { p = o + d * t; float h = Map(p, w0); if (h < 0.0009 * t + 0.0008) { hit = true; m = w0; break; } t += h; if (t > 60) break; }
+        [branch] if (hit)
+        {
+            float3 ng, n; [branch] if (m == 3) { Leaves(p, ng); if (dot(ng, d) > 0) ng = -ng; n = ng; } else { ng = Nor(p, m, m == 1 ? 0.05 : 0.02); n = Nor(p, m, 0.004); if (m == 0) n = normalize(lerp(n, ng, 0.3)); }
+            float sh = 1, u = 0.03; int w1; [loop] for (int j = 0; j < 60; j++) { float h = Map(p + ng * 0.02 + _Sun.xyz * u, w1); if (h < 0.002) { sh = 0; break; } u += max(h, 0.012); if (u > 7) break; }
+            float occ = 1; { float h = Map(p + ng * 0.25, w1); occ = m == 3 ? 0.75 : lerp(0.45, 1, saturate(h / 0.17)); }
+            float f = N2(p * 6); float3 a = m == 0 ? lerp(float3(0.13, 0.085, 0.05), float3(0.085, 0.12, 0.035), smoothstep(0.35, 0.6, N2(p * 1.3))) : m == 1 ? float3(0.27, 0.255, 0.235) : m == 2 ? float3(0.14, 0.10, 0.07) : m == 3 ? float3(0.06, 0.14, 0.03) : float3(0.20, 0.13, 0.085); a *= 0.65 + 0.7 * f;
+            if (m == 0 && _Desert.w > 0) a = _Desert.rgb * (0.85 + 0.3 * f);
+            SkyWet w; float por = m == 0 ? 1 : m == 1 ? 0.7 : m == 2 ? 0.9 : m == 3 ? 0.5 : 0.35;
+            if (m == 3) w = SkyWetEven(p, float3(n.x, abs(n.y), n.z)); else if (m == 4) { w = SkyWetEven(p, n); w.snow *= lerp(0.12, 0.8, w.sand); } else w = SkyWetness(p, ng);
+            SkyWetAlbedo(w, por, a); float3 sun = _SunCol.rgb * sh; float nl = saturate(dot(n, _Sun.xyz)); if (m == 3) nl = max(nl, 0.35);
+            col = a * (sun * nl + SkyWetSky(n) * occ); SkyWetFilm(w, col, p, n, ng, _Sun.xyz, sun, occ, 0);
+        }
+        col *= _View.w; col = saturate(col * (2.51 * col + 0.03) / (col * (2.43 * col + 0.59) + 0.14)); sum += pow(col, 1 / 2.2);
+    }
+    _Out[id.xy] = float4(sum / 2, 1);
+}

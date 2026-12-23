@@ -47,6 +47,7 @@ float _Dt, _Dx;
 float2 _Keep;        // share left after this step: velocity, dye
 float _Alpha, _RBeta;
 float _Vorticity;
+float _MaxSpeed;     // m/s, 0: no limit
 float4 _Buoyancy;    // x lift per K, y weight per unit of dye (m/s^2)
 int _SplatCount;
 float4 _SplatAt[MAX_SPLATS];     // xy centre (cells), z 1 / radius^2 (1 / cells^2), w spin (m/s per cell from the centre)
@@ -206,7 +207,14 @@ void CSForces(uint3 tid : SV_DispatchThreadID)
     f *= _Vorticity * _Dx * _Curl[id] * float2(1.0, -1.0);
     float4 d = _Dye[id];
     f.y += _Buoyancy.x * d.a - _Buoyancy.y * dot(d.rgb, 1.0 / 3.0);
-    _VelocityOut[id] = _Velocity[id] + _Dt * f;
+    float2 v = _Velocity[id] + _Dt * f;
+    if (_MaxSpeed > 0.0)
+    {
+        float s2 = dot(v, v) / (_MaxSpeed * _MaxSpeed);
+        // the bits, not isnan: the compiler takes that away. Nothing broken gets into the pressure, which starts from its last values
+        v = (asuint(s2) & 0x7F800000u) == 0x7F800000u ? 0.0 : v * rsqrt(sqrt(1.0 + s2 * s2));
+    }
+    _VelocityOut[id] = v;
 }
 
 // ---- 4. pressure and projection

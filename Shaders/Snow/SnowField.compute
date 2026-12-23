@@ -6,6 +6,8 @@
 #pragma kernel CSSmooth
 #pragma kernel CSRound
 #pragma kernel CSCompose
+#pragma kernel CSSand
+#pragma kernel CSSlow
 #pragma kernel CSPress
 #pragma kernel CSFine
 #pragma kernel CSPressFine
@@ -229,6 +231,8 @@ float SnFresh(int2 t, float2 p, float g, float depth)
     return max(0.0, h * smoothstep(0.3 * _Lies.w, _Lies.w, h));
 }
 
+#include "SandDrift.hlsl"
+
 float SnDive(float thick) { return 0.03 * (1.0 - smoothstep(0.0, 0.02, thick)); }     // where there is none it dives under the ground. SnowSurface.hlsl has the same
 // Snow that gets thinner takes its prints along, each a share of its depth: what is packed under a foot is not gone before the rest. On top of a print it only gets thicker.
 float SnThinner(float fresh, float was) { return _Fill.y > 0.5 && was > 1e-4 ? saturate(fresh / was) : 1.0; }
@@ -246,7 +250,7 @@ void CSCompose(uint3 id : SV_DispatchThreadID)
     int2 t = _Rect.xy + (int2)id.xy, c = SnWrap(t); float2 p = (t + 0.5) * _SnowField.x;
     float g = SnGround(t);
     if (g < -1e5) { _PressOut[c] = 0.0; _ThickOut[c] = 0.0; _TopOut[c] = -1e4; return; }
-    float over = SnGroundOr(t, g) - g, fresh = SnFresh(t, p, g + over, _Lies.x), press = 0.0;
+    float over = SnGroundOr(t, g) - g, fresh = SnFresh(t, p, g + over, _Lies.x) + SandLies(p, g + over), press = 0.0;
     g += over < 0.0 ? SnBridge(over, 1.5 * fresh) : over * smoothstep(0.004, 0.04, fresh);      // never under the ground, and no higher than it where there is no snow
     // on prints in sand it lies in their shape, the less so the deeper it is: more in the hollow, less on the wall
     float sand = SandUnderSnow(p, 0.0).x; [branch] if (sand != 0.0) { fresh = max(fresh - (1.0 - SandThrough(fresh)) * sand, 0.0) * smoothstep(0.0, 0.004, fresh); g += sand; }
@@ -309,7 +313,7 @@ float SnOutline(float2 p, bool fine, out float shallow)
 float SnThen(float2 p, float g)
 {
     float k = 1.0;
-    [branch] if (_FootWas.x > 0.0) { int2 t = (int2)floor(p / _SnowField.x); k = SnFresh(t, p, g, _FootWas.x) / max(SnFresh(t, p, g, _Lies.x), 1e-3); }
+    [branch] if (_FootWas.x > 0.0) { int2 t = (int2)floor(p / _SnowField.x); float sand = SandLies(p, g); k = (SnFresh(t, p, g, _FootWas.x) + sand) / max(SnFresh(t, p, g, _Lies.x) + sand, 1e-3); }
     return k;
 }
 
@@ -340,9 +344,9 @@ float SnPrint(float2 p, float now, float g, float press, bool fine)
     else
     {
         // crisp where the foot stood, then a wall that leans out and crumbles more and more
-        wall = 0.020 + SnWall(deep); float s = saturate(d / wall);
+        wall = 0.020 + SnWall(deep) + _SandMore.w * (0.012 + 0.45 * deep); float s = saturate(d / wall);
         d += 0.004 * (SnNoise(p * 95.0, 0, 25) - 0.5) + (0.022 * (SnNoise(p * 17.0, 0, 26) - 0.5) + 0.006 * (SnNoise(p * 60.0, 0, 27) - 0.5)) * (s * rough);
-        f = 1.0 - saturate((d + 0.004) / wall); f *= sqrt(f);
+        f = 1.0 - saturate((d + 0.004) / wall); f = lerp(f * sqrt(f), f * f * (3.0 - 2.0 * f), _SandMore.w);      // sand runs in from the sides
         want = min(want + 0.007 * smoothstep(0.55, 0.9, SnNoise(p * 48.0 + own, 0, 28)) * step(d, 0.0) * saturate(deep * 20.0), 0.0);      // crumbs that fell in
     }
     // what it pushes aside: a low, broken rim, only on snow nobody has trodden

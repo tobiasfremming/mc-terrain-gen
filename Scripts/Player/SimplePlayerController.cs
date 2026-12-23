@@ -31,6 +31,11 @@ public class SimplePlayerController : MonoBehaviour
     public float mouseSensitivity = 2.5f;
     public float pitchLimit = 85f;
 
+    // Set by whoever has water to swim in: the height of the water over a place, float.NegativeInfinity = none there. Q up, E down, Space out of it.
+    public System.Func<Vector3, float> waterOver;
+    public bool Swimming => _swimmer.Swimming;
+    Swimmer _swimmer;
+
     CharacterController _cc;
     GravityAligner _gravity;
     CharacterGravity _characterGravity;
@@ -103,6 +108,19 @@ public class SimplePlayerController : MonoBehaviour
             Vector3 fly = (transform.right * input.x + transform.forward * input.y) * speed + transform.up * (v * flySpeed * k);
             _cc.Move(fly * Time.deltaTime);
             return;
+        }
+
+        if (waterOver != null)
+        {
+            Vector3 feet = transform.TransformPoint(_cc.center) + Vector3.down * (0.5f * _cc.height); float deep = waterOver(feet) - feet.y;
+            float eye = cameraTransform ? cameraTransform.position.y - feet.y : 1.6f; Vector3 look = cameraTransform ? cameraTransform.forward : transform.forward;
+            float dive = (Input.GetKey(KeyCode.Q) ? 1f : 0f) - (Input.GetKey(KeyCode.E) ? 1f : 0f);   // Q up, E down, as in flyMode
+            if (_swimmer.Step(deep, eye, input, transform.right, transform.forward, look, dive, jumpPressed, Input.GetKey(KeyCode.LeftShift), _characterGravity.VerticalVelocity, Time.deltaTime, out Vector3 swim, out float leap))
+            {
+                _characterGravity.SetVertical(0f); _cc.Move(swim); return;
+            }
+            if (leap > 0f) { _characterGravity.SetVertical(leap); jumpPressed = false; }
+            speed = Mathf.Lerp(speed, Mathf.Min(speed, Input.GetKey(KeyCode.LeftShift) ? Swimmer.Fast : Swimmer.Speed), Swimmer.Wade(deep, eye));
         }
 
         Vector3 verticalDelta = _characterGravity.Tick(jumpPressed);

@@ -134,6 +134,9 @@ public class WindSettings : ScriptableObject
     [Tooltip("Shaders/Compute/Fluid2D.compute")]
     public ComputeShader fluidCompute;
 
+    [Header("Storms (WIND.md, Storms): only while the weather, or a sky set by hand, has one")]
+    public WindStormSettings storm = new WindStormSettings();
+
     [Header("Gust particles (WindGustParticles)")]
     [Tooltip("Shaders/Compute/WindParticles.compute")]
     public ComputeShader particleCompute;

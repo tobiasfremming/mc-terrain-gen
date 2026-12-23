@@ -22,7 +22,7 @@ public sealed class SkyPrecip
         kRight = Id("_PrRight"), kUp = Id("_PrUp"), kForward = Id("_PrForward"), kSize = Id("_PrSize"), kEye = Id("_PrEye"), kDepthParams = Id("_PrDepthParams"), kDepth = Id("_PrDepth"),
         kColorIn = Id("_PrColorIn"), kSunIn = Id("_PrSunIn"), kColorOut = Id("_PrColorOut"), kSunOut = Id("_PrSunOut"), kCloudData = Id("_SkyCloudData"),
         kDrops = Id("_PrDrops"), kCover = Id("_PrCover"), kBoxMin = Id("_PrBoxMin"), kBoxSize = Id("_PrBoxSize"), kMove = Id("_PrMove"), kWind = Id("_PrWind"), kWindTex = Id("_WindTex"),
-        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"), kLightGain = Id("_PrLight"), kSunGain = Id("_PrSunLight"), kUpLight = Id("_PrUpLight"), kSideLight = Id("_PrSideLight"), kSand = Id("_PrSand"), kSandLight = Id("_PrSandLight"), kSandRun = Id("_PrSandRun"),
+        kDraw = Id("_PrDraw"), kCamera = Id("_PrCamera"), kBox = Id("_PrBox"), kLightGain = Id("_PrLight"), kSunGain = Id("_PrSunLight"), kUpLight = Id("_PrUpLight"), kSideLight = Id("_PrSideLight"), kSand = Id("_PrSand"), kSandLight = Id("_PrSandLight"), kSandRun = Id("_PrSandRun"), kNear = Id("_PrNear"), kStorm = Id("_PrStorm"), kDevils = Id("_PrDevils"), kAhead = Id("_PrAhead"), kVeil = Id("_SnowVeil"), kVeilRun = Id("_SnowVeilRun"), kVeilLight = Id("_SnowVeilLight"),
         kL = Id("_SkyFallL"), kG = Id("_SkyFallG"), kD = Id("_SkyFallD"), kN = Id("_SkyFallN"), kFall = Id("_SkyRainFall"), kLook = Id("_SkyRainLook"), kArea = Id("_SkyRainArea"), kMap = Id("_SkyRainMap"),
         kOutTex = Id("_SkyPrecipTex"), kOutSun = Id("_SkyPrecipSun"), kOutSize = Id("_SkyPrecipSize");
     static int Id(string s) => Shader.PropertyToID(s);
@@ -74,7 +74,7 @@ public sealed class SkyPrecip
     double _seconds;
     float _idle, _seaLevel, _fallsRain, _fallsSnow, _sandRun;
 
-    internal void Tick(in SkyFrame f, SkyWeatherSettings s, SkyWeather w, CommandBuffer cmd, bool now)
+    internal void Tick(in SkyFrame f, SkyWeatherSettings s, SkyWeather w, CommandBuffer cmd, bool now, bool cut)
     {
         _seconds += f.dt; _seaLevel = f.seaLevel;
         bool can = s.precipitation && s.strength > 0f && w.Grid.Wettest > 0.02f;
@@ -84,10 +84,10 @@ public sealed class SkyPrecip
 
         Vector2 want = s.precipitation ? Falling(f.camera, w.Grid) : Vector2.zero;
         if (s.precipitation && SkyWeather.Clouds.On && w.Hand.Falls >= 0f) want = new Vector2(Mathf.Max(0f, w.Hand.rain), Mathf.Max(0f, w.Hand.snow));
-        float ease = now ? 1f : 1f - Mathf.Exp(-f.dt / 1.5f);
+        float ease = cut ? 1f : 1f - Mathf.Exp(-f.dt / (w.Hurried ? 0.5f : 1.5f));
         _fallsRain = Settle(_fallsRain, want.x, ease); _fallsSnow = Settle(_fallsSnow, want.y, ease);
         float left = SkyDust.RainLeft(f.camera); Rain = _fallsRain * left; Snow = _fallsSnow * left;      // by hand too: none in thick dust
-        Drops(f, s, w, cmd, now);
+        Drops(f, s, w, cmd, cut);
     }
     static float Settle(float a, float b, float t) { a = Mathf.Lerp(a, b, t); return a < 0.002f && b <= 0f ? 0f : a; }
 
@@ -180,7 +180,7 @@ public sealed class SkyPrecip
         Shader.SetGlobalVector(kFall, new Vector4(Frac(fall / 17.0), Frac(fall / 8.1), Frac(fall / 6.5), s.evaporation));
         // the curtains and the ground near the camera read the temperature where they are
         Shader.SetGlobalTexture(kWeather, w.RainMap); Shader.SetGlobalVector(kWeatherArea, new Vector4(w.Grid.Corner.x, w.Grid.Corner.y, w.Grid.Size, 0f));
-        Shader.SetGlobalVector(kLook, new Vector4(s.strength, s.snowPatchiness, s.snowFlurryScale, s.readiness));
+        Shader.SetGlobalVector(kLook, new Vector4(s.strength * SkyWeather.Through, s.snowPatchiness, s.snowFlurryScale, s.readiness));
     }
 
     void Sweep(in SkyFrame f, SkyWeather w, CommandBuffer cmd, bool now)
@@ -200,9 +200,11 @@ public sealed class SkyPrecip
         }
         // The clouds make their maps later in the frame than this. After a jump the map waits for them: made at once it rained out of the clouds from before, or
         // out of all of the sky, until the strips had been round again.
-        if (now) { _strip = 0; _mapReady = false; _whole = true; return; }
-        now = _whole; _whole = false;
+        if (now) { _strip = 0; _mapReady = false; _whole = true; _wholeFrame = f; _wholeOf = w; return; }
+        now = _whole; _whole = false; _wholeOf = null;
         int strips = MapSize / Strip, n = now ? strips : 1;
+        // Until the answer is there the curtains are drawn even if there should be none: without them a storm was a third as bright for two frames
+        if (now) Curtains = true;
         cmd.SetComputeBufferParam(_cs, _reset, kGround, _groundBuffer);
         cmd.SetComputeBufferParam(_cs, _source, kGround, _groundBuffer);
         cmd.SetComputeBufferParam(_cs, _ground, kGround, _groundBuffer);
@@ -236,6 +238,10 @@ public sealed class SkyPrecip
         // the curtains of this frame read the finished map
         if (_mapReady) cmd.SetComputeVectorParam(_cs, kArea, _areas[_back ^ 1]);
     }
+
+    SkyFrame _wholeFrame; SkyWeather _wholeOf;
+    // The clouds have their maps, later in the frame than Tick: a map that waits for them is made at once.
+    internal void CloudsMade(CommandBuffer cmd) { if (_whole && _wholeOf != null && _maps[0] != null) Sweep(_wholeFrame, _wholeOf, cmd, false); }
 
     void OnRead(AsyncGPUReadbackRequest r)
     {
@@ -347,6 +353,7 @@ public sealed class SkyPrecip
 
     void FreeDrops()
     {
+        Shader.SetGlobalVector(kVeil, Vector4.zero);
         _drops?.Release(); _drops = null; _coverBuffer?.Release(); _coverBuffer = null;
         Particles = 0; _idle = 0f;
     }
@@ -354,13 +361,13 @@ public sealed class SkyPrecip
     void Drops(in SkyFrame f, SkyWeatherSettings s, SkyWeather w, CommandBuffer cmd, bool now)
     {
         float under = Mathf.Clamp01((_lowest - f.cameraKm) * 10f);     // none above the clouds
-        float rain = s.drops * Rain * (_lowest < 50f ? under : 1f), snow = s.flakes * Snow * (_lowest < 50f ? under : 1f);
-        float cover = SkyDust.Cover, sand = cover > 0f ? cover * Mathf.Lerp(0.4f, 1f, SkyDust.Strength) * s.sandGrains + cover * s.sandPuffs : 0f;
+        float rain = s.drops * Rain * (_lowest < 50f ? under : 1f), rest = kSnow * s.flakes * Mathf.Pow(Snow, 1.4f), near = s.nearFlakes * Snow * Mathf.SmoothStep(0f, 1f, (Snow - 0.05f) / 0.28f), snow = (rest + near) * (_lowest < 50f ? under : 1f);      // near: from the lightest snow on
+        int grains = kGrains * s.sandGrains, puffs = s.sandPuffs; float cover = SkyDust.Cover, sand = cover > 0f ? cover * Mathf.Lerp(0.4f, 1f, Mathf.Clamp01(1.3f * SkyDust.Strength)) * grains + cover * puffs : 0f;
         // the buffer has room for the sand all the time, but without dust only the drops and flakes are moved
-        int falls = Mathf.Max(s.drops, s.flakes), pool = Mathf.Max(falls, s.sandGrains + s.sandPuffs), used = sand > 0f ? pool : falls, count = Mathf.Min(used, Mathf.CeilToInt(rain + snow + sand));
+        int falls = Mathf.Max(s.drops, Mathf.CeilToInt(kSnow * s.flakes) + s.nearFlakes), pool = Mathf.Max(falls, grains + puffs), used = sand > 0f ? pool : falls, count = Mathf.Min(used, Mathf.CeilToInt(rain + snow + sand));
         if (count < 8 || _cs == null || _material == null || s.dropOpacity <= 0f && sand <= 0f)
         {
-            Particles = 0;
+            Particles = 0; _open = -1f; Shader.SetGlobalVector(kVeil, Vector4.zero);
             if (_drops != null && (_idle += f.dt) > 10f) FreeDrops();
             return;
         }
@@ -391,6 +398,7 @@ public sealed class SkyPrecip
         var min = new Vector3(mid.x - s.reach, f.camera.y - kBelow, mid.z - s.reach);
         FindCover(f, s, mid, restart ? 256 : kRays);
         cmd.SetBufferData(_coverBuffer, _cover);
+        Open(f);
 
         var field = WindField.Instance;
         Vector3 wind = w.Wind(0) * 0.4f; bool tex = false;
@@ -400,13 +408,16 @@ public sealed class SkyPrecip
             Vector4 g = field.GlobalVector; wind = new Vector3(g.x, 0f, g.y);
         }
         wind.y = _lift;
-        // a storm by hand may stand in a light wind: its sand still flies
-        var share = new Vector4(sand / Mathf.Max(1e-3f, rain + snow + sand), Mathf.Clamp(10f * cover / Mathf.Max(1f, new Vector2(wind.x, wind.z).magnitude), 1f, 3f), s.sandPuffs / Mathf.Max(1f, s.sandGrains + s.sandPuffs), s.sandSize);
+        // a storm may stand in a light wind (by hand, or where nothing makes the wind stronger): its sand still flies at 16 m/s. In a gale it goes as the wind does
+        var share = new Vector4(sand / Mathf.Max(1e-3f, rain + snow + sand), Mathf.Clamp(16f * cover / Mathf.Max(1f, new Vector2(wind.x, wind.z).magnitude), 1f, 3f), puffs / Mathf.Max(1f, grains + puffs), s.sandSize);
+        cmd.SetComputeVectorParam(_cs, kStorm, sand > 0f ? SkyDust.Devils(s_devils) : Vector4.zero); cmd.SetComputeVectorArrayParam(_cs, kDevils, s_devils);
         cmd.SetComputeVectorParam(_cs, kSand, share); _material.SetVector(kSand, share); _material.SetVector(kSandLight, SkyDust.GrainLight);
-        float blows = new Vector2(wind.x, wind.z).magnitude; _sandRun = Mathf.Repeat(_sandRun + 0.93f * blows * share.y * Mathf.Min(f.dt, 0.05f), 100000f); _material.SetVector(kSandRun, new Vector4(blows > 0.1f ? wind.x / blows : 1f, blows > 0.1f ? wind.z / blows : 0f, _sandRun, 0f));
+        float blows = new Vector2(wind.x, wind.z).magnitude; _sandRun = Mathf.Repeat(_sandRun + 0.93f * blows * share.y * Mathf.Min(f.dt, 0.05f), 100000f); _material.SetVector(kSandRun, new Vector4(blows > 0.1f ? wind.x / blows : 1f, blows > 0.1f ? wind.z / blows : 0f, _sandRun, blows * share.y));
         cmd.SetComputeVectorParam(_cs, kBoxMin, min);
         cmd.SetComputeVectorParam(_cs, kBoxSize, new Vector4(2f * s.reach, kHigh, 2f * s.reach, restart ? 1f : 0f));
         cmd.SetComputeVectorParam(_cs, kMove, new Vector4(Mathf.Min(f.dt, 0.05f), _share, used, (float)(_seconds % 600.0)));
+        var eye = new Vector4(f.camera.x, f.camera.y, f.camera.z, _open); var push = new Vector4(0.35f * ahead.x, Mathf.Lerp(1.1f, 2.2f, 2f * Snow - 0.4f), 0.35f * ahead.z, near / Mathf.Max(1e-3f, rest + near));
+        cmd.SetComputeVectorParam(_cs, kNear, eye); cmd.SetComputeVectorParam(_cs, kAhead, push); _material.SetVector(kNear, eye); _material.SetVector(kAhead, push);
         cmd.SetComputeVectorParam(_cs, kWind, new Vector4(wind.x, wind.y, wind.z, kCoverCell));
         cmd.SetComputeTextureParam(_cs, _particles, kWindTex, tex ? field.WindTexture : Texture2D.blackTexture);
         cmd.SetComputeBufferParam(_cs, _particles, kDrops, _drops);
@@ -422,9 +433,49 @@ public sealed class SkyPrecip
         // the ambient light as colours: a strike's flash is in the probe while the cameras draw, and the shader adds it itself
         RenderSettings.ambientProbe.Evaluate(s_dirs, _around);
         _material.SetVector(kUpLight, _around[0]); _material.SetVector(kSideLight, 0.25f * (_around[1] + _around[2] + _around[3] + _around[4]));
+        Veil(Snow * (_lowest < 50f ? under : 1f) * _open, wind, f.dt);
         _material.SetVector(kBox, new Vector4(mid.x, f.camera.y, mid.z, s.reach));
-        var rp = new RenderParams(_material) { worldBounds = new Bounds(mid, new Vector3(2f * s.reach + 4f, 2f * kHigh, 2f * s.reach + 4f)), shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false };
+        var rp = new RenderParams(_material) { worldBounds = new Bounds(snow > 0f ? f.camera : mid, snow > 0f ? new Vector3(112f, 72f, 112f) : new Vector3(2f * s.reach + 4f, 2f * kHigh, 2f * s.reach + 4f)), shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false };
         Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 6, count);
+    }
+
+    // For cameras with temporal anti-aliasing: tells it to keep no history where flakes, grains and drops are seen, or they are as good as gone (FragMark in SkyPrecip.shader).
+    // SkyFeature records it after all that is transparent and before the post-processing; it needs the motion vectors of the camera.
+    sealed class MarkData { public Material mat; public int count; }
+    internal bool Marks => Particles > 0 && _material != null && _drops != null;
+    internal void Mark(RenderGraph graph, ContextContainer frameData)
+    {
+        var res = frameData.Get<UniversalResourceData>();
+        if (!Marks || !res.motionVectorColor.IsValid() || !res.cameraDepthTexture.IsValid()) return;
+        using var b = graph.AddRasterRenderPass<MarkData>("Sky flakes without history", out var d);
+        d.mat = _material; d.count = Particles;
+        b.UseTexture(res.cameraDepthTexture);
+        b.SetRenderAttachment(res.motionVectorColor, 0, AccessFlags.ReadWrite);
+        b.AllowPassCulling(false);
+        b.SetRenderFunc(static (MarkData x, RasterGraphContext ctx) => ctx.cmd.DrawProcedural(Matrix4x4.identity, x.mat, 1, MeshTopology.Triangles, 6, x.count));
+    }
+
+    // How much of the sky over the camera is open, 0..1: the snow of the distance is not seen in a cave.
+    float _open = -1f;
+    const int kGrains = 2;        // grains per grain of the settings
+    static readonly Vector4[] s_devils = new Vector4[24];
+    void Open(in SkyFrame f)
+    {
+        int x0 = Mathf.FloorToInt(f.camera.x / kCoverCell), z0 = Mathf.FloorToInt(f.camera.z / kCoverCell), n = 0;
+        for (int z = -4; z <= 4; z++) for (int x = -4; x <= 4; x++) if (_cover[((z0 + z) & (Cover - 1)) * Cover + ((x0 + x) & (Cover - 1))] < f.camera.y + 2.5f) n++;
+        float to = Mathf.Clamp01(n / 81f / 0.35f); _open = _open < 0f ? to : Mathf.MoveTowards(_open, to, 0.7f * f.dt);
+    }
+    // The veil behind the flakes (SkySnowOver of SkyPrecip.hlsl): at the heaviest one sees some 200 m, at 0.5 two kilometres.
+    const float kSnow = 2.75f;  // particles per flake of the settings: one is seen alone, the others are sheets
+    Vector2 _veilRun;
+    void Veil(float snow, Vector3 wind, float dt)
+    {
+        if (snow <= 0.01f) { Shader.SetGlobalVector(kVeil, Vector4.zero); return; }
+        float blows = new Vector2(wind.x, wind.z).magnitude; _veilRun += dt * new Vector2(blows, 1.1f); _veilRun.x = Mathf.Repeat(_veilRun.x, 20000f); _veilRun.y = Mathf.Repeat(_veilRun.y, 20000f);
+        Shader.SetGlobalVector(kVeil, new Vector4(0.020f * snow * snow * snow, blows > 0.1f ? wind.x / blows : 1f, blows > 0.1f ? wind.z / blows : 0f, snow)); Shader.SetGlobalVector(kVeilRun, _veilRun);
+
+        Vector4 c = _material.GetFloat(kLightGain) * (0.6f * _material.GetVector(kUpLight) + 0.4f * _material.GetVector(kSideLight)); float grey = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+        Shader.SetGlobalVector(kVeilLight, 1.05f * Vector4.Lerp(c, new Vector4(grey, grey, grey, 0f), 0.6f));      // snow is white, not the blue of the sky
     }
 
     // The height of whatever keeps the rain off, for every cell of the box: new cells first, then one after the other again and again.

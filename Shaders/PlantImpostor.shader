@@ -155,6 +155,7 @@ Shader "MarchingCubes/Plant Impostor"
                 float3 frame : TEXCOORD1;
                 half4 light : TEXCOORD2;      // w snow
                 float fog : TEXCOORD3;
+                half sand : TEXCOORD4;        // how much of the snow is sand
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
@@ -184,7 +185,7 @@ Shader "MarchingCubes/Plant Impostor"
                 o.light.rgb = _MainLightColor.rgb * ((lerp(ndl, (half)1.0, (half)_Ambient) + 0.45h * facing) * (half)SkySunShadow(posWS)) + max(sh, (half3)0.0);
                 SkyWet rain = SkyWetEven(posWS, upWS);
                 o.light.rgb *= (half)SkyWetDarken(rain, 0.5);   // as Plant.shader
-                o.light.w = (half)rain.snow;
+                o.light.w = (half)rain.snow; o.sand = (half)rain.sand;
                 o.fog = ComputeFogFactor(o.positionCS.z);
                 return o;
             }
@@ -196,7 +197,7 @@ Shader "MarchingCubes/Plant Impostor"
                 clip(c.a - (half)_Cutoff);
                 float2 dx = ddx(i.uv) * float2(0.5, 1.0 / 3.0), dy = ddy(i.uv) * float2(0.5, 1.0 / 3.0);
                 half3 rgb = c.rgb * _Tint.rgb;
-                [branch] if (i.light.w > 0.0h) rgb = lerp(rgb, (half3)kSkySnow, i.light.w * SampleSnow(i.uv, i.frame, dx, dy));
+                [branch] if (i.light.w > 0.0h) rgb = lerp(rgb, (half3)SkyCover(i.sand), i.light.w * SampleSnow(i.uv, i.frame, dx, dy));
                 rgb *= i.light.rgb;
                 rgb = MixFog(rgb, i.fog);
                 return half4(rgb, 1.0);

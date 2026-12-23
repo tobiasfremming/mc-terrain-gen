@@ -15,6 +15,7 @@ Shader "MarchingCubes/Snow Surface"
         #include "../Sky/SkyWet.hlsl"
         #include "../Sky/SkyShadow.hlsl"
         #include "SnowSurface.hlsl"
+        #include "SandCover.hlsl"
         float4 _SnowMesh;       // xy the world xz its middle stands on
 
         // The same in every pass: the depth passes must meet the lit one exactly.
@@ -79,14 +80,14 @@ Shader "MarchingCubes/Snow Surface"
             #endif
                 float3 light = sun.color * (sun.shadowAttenuation * direct * SkySunShadow(p));
                 [branch] if (dot(light, 1.0) > 1e-4) light *= SnowOwnShade(p, sun.direction, away);
-                float3 c = SkySnowColor(p, s.normalWS, sun.direction, light, ao, s.pressed);
+                float sand = SkySandShare(p); s.normalWS = SandRipples(s.normalWS, p, away, sand * SnowBody(p.xz) * (1.0 - s.pressed)); float3 c = SkySnowColor(p, s.normalWS, sun.direction, light, ao, s.pressed, sand);
             #if defined(_ADDITIONAL_LIGHTS) || USE_CLUSTER_LIGHT_LOOP
                 InputData inputData = (InputData)0;       // the name LIGHT_LOOP_BEGIN reads
                 inputData.positionWS = p; inputData.normalizedScreenSpaceUV = GetNormalizedScreenSpaceUV(i.positionCS);
                 uint count = GetAdditionalLightsCount();
                 LIGHT_LOOP_BEGIN(count)
                     Light l = GetAdditionalLight(lightIndex, p, half4(1.0h, 1.0h, 1.0h, 1.0h));
-                    c += kSkySnow * l.color * (l.distanceAttenuation * l.shadowAttenuation * saturate((dot(s.normalWS, l.direction) + 0.3) / 1.3));
+                    c += SkyCover(sand) * l.color * (l.distanceAttenuation * l.shadowAttenuation * saturate((dot(s.normalWS, l.direction) + 0.3) / 1.3));
                 LIGHT_LOOP_END
             #endif
                 return half4(MixFog((half3)c, i.fog), 1.0h);

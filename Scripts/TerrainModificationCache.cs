@@ -158,6 +158,49 @@ public class TerrainModificationCache
         }
     }
 
+    // Soft shaping: take `amount` metres off whatever surface lies in the sphere, most in the middle and nothing at the rim
+    // (amount < 0 builds up instead). Unlike Stamp there is no limit to how deep it goes: held against a wall it becomes a
+    // tunnel. The density in the brush is first brought within `radius` of the surface, which never moves the surface itself,
+    // so that rock gives way at the same speed whether the field is steep or flat there.
+    public void Shape(Vector3 center, float radius, float amount, DensityField baseField, float now)
+    {
+        int x0 = Mathf.CeilToInt((center.x - radius) / voxelSize), x1 = Mathf.FloorToInt((center.x + radius) / voxelSize);
+        int y0 = Mathf.CeilToInt((center.y - radius) / voxelSize), y1 = Mathf.FloorToInt((center.y + radius) / voxelSize);
+        int z0 = Mathf.CeilToInt((center.z - radius) / voxelSize), z1 = Mathf.FloorToInt((center.z + radius) / voxelSize);
+        float iso = baseField.isoLevel;
+
+        lock (_sync)
+        {
+            for (int z = z0; z <= z1; z++)
+                for (int y = y0; y <= y1; y++)
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        var v = new Vector3Int(x, y, z);
+                        Vector3 p = (Vector3)v * voxelSize;
+                        float f = 1f - (p - center).sqrMagnitude / (radius * radius);
+                        if (f <= 0f) continue;
+                        f *= f;
+
+                        _shortTerm.TryGetValue(v, out var e);
+                        float persist = _persistent.TryGetValue(v, out var pv) ? pv : 0f;
+                        float raw = baseField.Sample(p) - iso, was = raw + e.delta + persist;
+                        float near = Mathf.Lerp(was, Mathf.Clamp(was, -radius, radius), f);
+                        float total = near - amount * f;
+                        // no further than a radius past the surface: what is far inside or outside stays as it is
+                        if (amount > 0f ? total < -radius : total > radius) continue;
+                        total -= raw;
+
+                        e.delta = total - persist;
+                        e.lastTouch = now;
+                        _shortTerm[v] = e;
+                        _regions.Add(RegionOf(v));
+                        if (total < _minDelta) _minDelta = total;
+                        if (total > _maxDelta) _maxDelta = total;
+                    }
+            _regionCountFast = _regions.Count;
+        }
+    }
+
     // Consolidate short-term entries that haven't been touched recently into
     // the persistent store. Call every few seconds.
     public void Flush(float now)

@@ -53,8 +53,11 @@ public sealed class WindFluid : IDisposable
     readonly Texture2D _heights;
     float[] _h = new float[kHeights * kHeights], _hOld = new float[kHeights * kHeights];
     Vector2Int _hCell; bool _hasHeights; Func<float, float, float> _hFrom; int _hRevision;
-    struct Eddy { public Vector2 at; public float radius, speed, left; }
+    struct Eddy { public Vector2 at; public float radius, speed, left, up; }
     const float kSpinUp = 2f;   // s: they are spun up, not switched on
+    const int kMostEddies = 48;   // being spun up at a time: three splat batches
+    double _run; readonly int[] _nearest = new int[12]; readonly float[] _nearestAt = new float[12];
+    StormAt _storm; WindStormSettings _stormSet; float _wild;   // 0 as WindFluidSettings has it .. 1 a full sandstorm
     readonly List<Eddy> _eddies = new List<Eddy>(); readonly System.Random _rng = new System.Random(5); float _eddyDue;
     Vector4 _grid; float _late; RenderTexture _drive;
 
@@ -75,24 +78,28 @@ public sealed class WindFluid : IDisposable
     }
 
     // drive: today's wind over 'grid' (xy min corner, z cell, w extent). shift: cells the square has moved since the last call. Writes the sum.
-    public void Run(RenderTexture drive, Vector4 grid, Vector2Int shift, bool fresh, float dt, WindFluidSettings w, WindField field, RenderTexture target)
+    // storm: at the viewer. share: how much of the fluid is let into the wind, 0..1.
+    public void Run(RenderTexture drive, Vector4 grid, Vector2Int shift, bool fresh, float dt, WindFluidSettings w, WindField field, RenderTexture target, in StormAt storm, WindStormSettings stormSet, float share)
     {
-        _grid = grid; _drive = drive;
+        _grid = grid; _drive = drive; _storm = storm; _stormSet = stormSet; _wild = storm.share * Mathf.Lerp(0.4f, 1f, storm.sand);
         if (fresh) { _eddies.Clear(); _sim.Clear(); _late = kStep; } else _sim.Shift(shift.x, shift.y);
         _late += dt;
         if (_late >= kStep)
         {
             float step = Mathf.Min(_late, 0.1f); _late = 0f;
             _s.velocityLoss = 1f / w.wakeSeconds; _s.vorticity = w.swirl; _s.pressureIterations = w.pressureIterations;
+            _s.maxSpeed = _wild > 0f ? Mathf.Lerp(60f, stormSet.most, Mathf.Clamp01(3f * _wild)) : 0f;
+            if (_wild > 0f) _s.vorticity = Mathf.Lerp(w.swirl, Mathf.Max(w.swirl, stormSet.swirl), _wild);
             Shapes(step, w, field);
             _sim.SetBackground(drive);
             _sim.SolidChanged();
-            Eddies(step, w, field);
+            Eddies(step, w, field); if (_wild > 0.05f) Shed(step, field);
             _sim.Step(step);
         }
         Common();
         _cs.SetTexture(_compose, "_Drive", drive); _cs.SetTexture(_compose, "_Flow", _sim.Velocity); _cs.SetTexture(_compose, "_Shapes2D", _sim.Solid);
         _cs.SetTexture(_compose, "_WindOut", target);
+        _cs.SetVector("_FluidStorm", new Vector4(storm.most, storm.share, share, 0f)); _cs.SetVector("_WindStorm", WindStorm.Now); _cs.SetVectorArray("_WindDevils", WindStorm.Devils);
         Dispatch(_compose, _sim.width);
     }
 
@@ -100,14 +107,15 @@ public sealed class WindFluid : IDisposable
     {
         float R() => (float)_rng.NextDouble();
         Vector2 wind = field.GlobalVector; float speed = Mathf.Max(wind.magnitude, 0.8f);
-        _eddyDue += w.eddies * dt;
+        float many = _wild > 0f ? Mathf.Lerp(w.eddies, Mathf.Max(w.eddies, _stormSet.eddies), _wild) : w.eddies, spin = w.eddySpin * speed; if (_wild > 0f) spin = Mathf.Lerp(spin, _stormSet.eddySpeed, _wild);
+        _eddyDue += many * dt;
         for (; _eddyDue >= 1f; _eddyDue -= 1f)
         {
-            float u = R(), radius = Mathf.Lerp(w.eddyRadius.x, w.eddyRadius.y, u * u);
+            float u = R(), radius = Mathf.Lerp(w.eddyRadius.x, w.eddyRadius.y * (1f + 0.4f * _wild), u * u); if (_wild > 0f && _eddies.Count >= kMostEddies) continue;
             _eddies.Add(new Eddy
             {
-                at = new Vector2(_grid.x + R() * _grid.w, _grid.y + R() * _grid.w), radius = radius, left = kSpinUp,
-                speed = (R() < 0.5f ? -1f : 1f) * w.eddySpin * speed * Mathf.Lerp(0.6f, 1.2f, R()),
+                at = new Vector2(_grid.x + R() * _grid.w, _grid.y + R() * _grid.w), radius = radius, left = kSpinUp, up = kSpinUp,
+                speed = (R() < 0.5f ? -1f : 1f) * spin * Mathf.Lerp(0.6f, 1.2f, R()),
             });
         }
         for (int i = _eddies.Count - 1; i >= 0; i--)
@@ -115,9 +123,32 @@ public sealed class WindFluid : IDisposable
             var e = _eddies[i];
             Vector2 p = e.at - new Vector2(_grid.x, _grid.y);
             float room = Mathf.Min(Mathf.Min(p.x, p.y), _grid.w - Mathf.Max(p.x, p.y));
-            _sim.AddSwirl(p, e.radius, e.speed * Mathf.Min(dt, e.left) / kSpinUp * Mathf.Clamp01(room / 15f));
+            _sim.AddSwirl(p, e.radius, e.speed * Mathf.Min(dt, e.left) / e.up * Mathf.Clamp01(room / 15f));
             e.left -= dt; e.at += wind * dt;
             if (e.left > 0f) _eddies[i] = e; else _eddies.RemoveAt(i);
+        }
+    }
+
+    // Whirls let go behind trees and stones, one side after the other, one per 10 radii of wind that has gone by: the fluid's cells are too coarse to do it for a thin one.
+    void Shed(float dt, WindField field)
+    {
+        int most = Mathf.Min(_stormSet.shedding, _nearest.Length), n = 0; Vector2 wind = field.GlobalVector, middle = new Vector2(_grid.x + 0.5f * _grid.w, _grid.y + 0.5f * _grid.w); float speed = wind.magnitude;
+        double before = _run; _run += speed * dt; if (most == 0 || speed < 5f) return;
+        for (int i = 0; i < _list.Count; i++)
+        {
+            var s = _list[i]; if (s.radius < 0.4f || s.high > 0f || s.velocity != Vector2.zero) continue;
+            float d = (s.at - middle).sqrMagnitude; if (d > 60f * 60f || n == most && d >= _nearestAt[n - 1]) continue;
+            int k = n < most ? n++ : n - 1; for (; k > 0 && _nearestAt[k - 1] > d; k--) { _nearestAt[k] = _nearestAt[k - 1]; _nearest[k] = _nearest[k - 1]; }
+            _nearestAt[k] = d; _nearest[k] = i;
+        }
+        Vector2 way = wind / speed, side = new Vector2(-way.y, way.x);
+        for (int k = 0; k < n && _eddies.Count < kMostEddies; k++)
+        {
+            var s = _list[_nearest[k]]; float r = Mathf.Min(s.radius, 5f); double length = Mathf.Max(14f, 10f * r), own = Mathf.Repeat(s.at.x * 0.137f + s.at.y * 0.311f, 1f);
+            long now = (long)Math.Floor(_run / length + own); if (now == (long)Math.Floor(before / length + own)) continue;
+            float hand = (now & 1) == 0 ? 1f : -1f;
+            // to the left of the way (hand 1) it runs fast outside and stands still behind the thing: that turns it clockwise, seen from above
+            _eddies.Add(new Eddy { at = s.at + way * (0.9f * r + 0.5f) + side * (hand * 0.8f * r), radius = Mathf.Max(1.6f, 1.2f * r), speed = -hand * Mathf.Min(0.55f * speed, _stormSet.eddySpeed) * _wild, left = 0.35f, up = 0.35f });
         }
     }
 

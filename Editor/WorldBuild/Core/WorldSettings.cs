@@ -17,7 +17,8 @@ namespace WorldBuild
         public int deltas = 60;
         public float deltaSize = 0.2f, lakeDepth = 1f;  // m of water from which a hollow counts as a lake
         public int lakes = 0;                           // extra lake basins
-        public float ice = 1f;                          // how hard the ice age's glaciers dug: 0 not at all, 2 extreme
+        public float riverBends = 1f;                   // how much rivers wander on flat land: 0 not at all, as in the first chosen world
+        public float ice = 0f;                          // how hard the ice age's glaciers dug: 0 not at all, 1 as in Norway, 2 extreme
         public float iceCold = 0.35f;                   // temperature (0..1) below which snow became ice
         public float fjordDepth = 1300f;                // m the largest glaciers dug
 
@@ -34,6 +35,7 @@ namespace WorldBuild
             if (!In(smallStreams, 1f, 1e9f) || !In(pitArea, 0f, 1e6f) || !In(lakeDepth, 0.01f, 1000f)) return "Small streams, pit area or lake depth is out of range.";
             if (!In(canyonHardness, 0f, 1f) || !In(dolomiteHardness, 0f, 1f) || !In(dolomiteHeight, 0f, 10000f)) return "The hardness of rock lies between 0 and 1.";
             if (deltas < 0 || deltas > 1000 || !In(deltaSize, 0f, 5f) || lakes < 0 || lakes > 1000) return "There can be 0 to 1000 deltas and lakes.";
+            if (!In(riverBends, 0f, 3f)) return "The river bends must lie between 0 and 3.";
             return In(ice, 0f, 3f) && In(iceCold, 0f, 1f) && In(fjordDepth, 0f, 4000f) ? null : "The ice must lie between 0 and 3, its cold between 0 and 1, the fjords' depth between 0 and 4000 m.";
         }
     }

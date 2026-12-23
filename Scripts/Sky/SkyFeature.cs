@@ -11,6 +11,7 @@ public sealed class SkyFeature : ScriptableRendererFeature
     public Shader auroraAdd;
 
     SkyPass _pass;
+    MarkPass _mark;
     Material _aurora;
 
     public override void Create()
@@ -19,6 +20,7 @@ public sealed class SkyFeature : ScriptableRendererFeature
         if (auroraAdd == null) auroraAdd = UnityEditor.AssetDatabase.LoadAssetAtPath<Shader>("Assets/TerrainGen/Shaders/Sky/SkyAuroraAdd.shader");
 #endif
         _pass = new SkyPass { renderPassEvent = RenderPassEvent.AfterRenderingSkybox, requiresIntermediateTexture = true };
+        _mark = new MarkPass { renderPassEvent = RenderPassEvent.BeforeRenderingPostProcessing };
     }
 
     public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
@@ -31,9 +33,21 @@ public sealed class SkyFeature : ScriptableRendererFeature
         _pass.sky = sky; _pass.aurora = _aurora;
         _pass.ConfigureInput(ScriptableRenderPassInput.Depth);
         renderer.EnqueuePass(_pass);
+        // flakes, grains and drops survive temporal anti-aliasing only if it is told where they are
+        var falls = sky.Get<SkyWeather>()?.Precipitation;
+        if (falls == null || !falls.Marks || cam.cameraType != CameraType.Game || !CameraAntialiasing.IsTemporal(cam.camera)) return;
+        _mark.falls = falls;
+        _mark.ConfigureInput(ScriptableRenderPassInput.Depth | ScriptableRenderPassInput.Motion);
+        renderer.EnqueuePass(_mark);
     }
 
     protected override void Dispose(bool disposing) { CoreUtils.Destroy(_aurora); _aurora = null; }
+
+    sealed class MarkPass : ScriptableRenderPass
+    {
+        public SkyPrecip falls;
+        public override void RecordRenderGraph(RenderGraph graph, ContextContainer frameData) => falls?.Mark(graph, frameData);
+    }
 
     sealed class SkyPass : ScriptableRenderPass
     {

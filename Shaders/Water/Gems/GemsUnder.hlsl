@@ -22,6 +22,24 @@ float3 GemsDeepColour(float y, float3 dir)
 }
 float3 GemsThrough(float metres) { return exp(-_GemsDim.rgb * metres); }
 
+// Lamps: the light that the water along a ray throws back from them. Dimmed on its way from the lamp to the water and from there to the eye.
+float3 GemsLamps(float3 from, float3 dir, float path, float jitter, float2 suv)
+{
+    float3 sum = 0.0;
+#if defined(_ADDITIONAL_LIGHTS) || defined(_CLUSTER_LIGHT_LOOP)
+    const int steps = 8; float reach = min(path, 14.0); InputData inputData = (InputData)0; inputData.normalizedScreenSpaceUV = suv; uint count = GetAdditionalLightsCount();
+    [loop] for (int i = 0; i < steps; i++)
+    {
+        float s = (i + jitter) / steps, t = reach * s * s, dt = reach / steps * 2.0 * s; float3 x = from + dir * t; inputData.positionWS = x;
+        LIGHT_LOOP_BEGIN(count)
+            Light l = GetAdditionalLight(lightIndex, x); float near = l.distanceAttenuation, d = rsqrt(max(near, 1e-4));   // it falls off with the square: how far the lamp is. Close by it is kept down, or a lamp at the eye blinds
+            sum += l.color * (near / (1.0 + 3.0 * near) * l.shadowAttenuation * dt) * GemsThrough(t + d * 0.7);
+        LIGHT_LOOP_END
+    }
+#endif
+    return sum * 0.035 * lerp(_GemsDeep * 3.0, 1.0, 0.15) * min(_GemsDim.g / 0.15, 2.0);   // clear water has little in it that throws light back
+}
+
 float _GemsShafts;                 // strength of the sun's shafts
 Texture2D _GemsShaftMap;           // how much sun comes in through the surface at each place round the camera (GemsWaterNormals.shader, pass 2)
 float4 _GemsShaftRect;             // xy its lowest corner (world x, z), z 1 / its size, w seconds

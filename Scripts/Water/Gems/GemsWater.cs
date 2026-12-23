@@ -231,7 +231,7 @@ public sealed partial class GemsWater : MonoBehaviour
     {
         _random = new System.Random(seed);
         _big = GemsWaves.Begin(waves, _random, false);
-        _small = GemsWaves.Begin(waves, _random, true);
+        _small = GemsWaves.Begin(waves, _random, true); Blow(0f); _lake = GemsWaves.Begin(_lakeLook, _random, false);
         Push();
     }
 
@@ -263,7 +263,7 @@ public sealed partial class GemsWater : MonoBehaviour
     public void Advance(float dt)
     {
         _time += dt;
-        GemsWaves.Step(_big, waves, _random, false, dt);
+        Blow(dt); GemsWaves.Step(_big, waves, _random, false, dt); GemsWaves.Step(_lake, _lakeLook, _random, false, dt);
         GemsWaves.Step(_small, waves, _random, true, dt);
     }
 
@@ -273,10 +273,15 @@ public sealed partial class GemsWater : MonoBehaviour
         _bunch = 0.0; _longest = 0f;
         for (int i = 0; i < _big.Length; i++)
         {
-            ref var w = ref _big[i]; _longest = Mathf.Max(_longest, w.length); float k = GemsWaves.K(w.length), keep = w.Envelope(waves.fade), a = waves.ampOverLen * w.length * keep;
+            ref var w = ref _big[i]; _longest = Mathf.Max(_longest, w.length); float k = GemsWaves.K(w.length), keep = w.Envelope(waves.fade), a = SeaLook.ampOverLen * w.length * keep;
             float qa = Mathf.Min(waves.steepness / (k * _big.Length) * keep, GemsWaves.MaxSideways * a);
             _a[i] = new Vector4(w.dir.x, w.dir.y, k, w.phase); _b[i] = new Vector4(a, qa, w.length, 0f); _d[i] = w.group;
             _bunch += 0.18 * k * qa * k * qa;   // the mean square of g sin: (0.55^2 + 0.45^2 / 4) / 2
+        }
+        for (int i = 0; i < _lake.Length; i++)
+        {
+            ref var w = ref _lake[i]; float k = GemsWaves.K(w.length), keep = w.Envelope(_lakeLook.fade), a = _lakeLook.ampOverLen * w.length * keep, qa = Mathf.Min(_lakeLook.steepness / (k * _lake.Length) * keep, GemsWaves.MaxSideways * a);
+            _la[i] = new Vector4(w.dir.x, w.dir.y, k, w.phase); _lb[i] = new Vector4(a, qa, w.length, 0f); _ld[i] = w.group;
         }
         for (int i = 0; i < _small.Length; i++)
         {
@@ -300,7 +305,7 @@ public sealed partial class GemsWater : MonoBehaviour
     void Waves(Material m)
     {
         m.SetFloat(kWalls, slop);
-        m.SetVectorArray(kA, _a); m.SetVectorArray(kB, _b); m.SetVectorArray(kD, _d);
+        m.SetVectorArray(kA, _a); m.SetVectorArray(kB, _b); m.SetVectorArray(kD, _d); m.SetVectorArray(kLa, _la); m.SetVectorArray(kLb, _lb); m.SetVectorArray(kLd, _ld); m.SetVector(kBlow, new Vector4(_blowTo.x, _blowTo.y, LakeGrowth, 0f));
         Place(m); m.SetTexture(kGround, _ground); m.SetVector(kFoamRect, _foamRect); m.SetVector(kFoamAt, new Vector4(landing.x, landing.y, _first == null ? landing.z : _first.Strength > 0.05f ? landing.z * Mathf.Sqrt(_first.Strength) : 0f, 0f));
         float a = waves.windAngle * Mathf.Deg2Rad; m.SetVector(kWind, new Vector4(Mathf.Cos(a), Mathf.Sin(a), _time, 0f));
         m.SetVector(kDepths, new Vector4(calmDepth, fullWaveDepth, opaqueDepth, fullReflectionDepth));
@@ -318,7 +323,7 @@ public sealed partial class GemsWater : MonoBehaviour
         // A crest foams when the water bunches up far more than it usually does: `usual` is the spread of that over all water, now.
         float usual = Mathf.Sqrt((float)_bunch), start = usual * Mathf.Lerp(3.2f, 0.8f, whitecaps);
         _foamMat.SetVector(kFoamStep, new Vector4(Mathf.Exp(-2f * dt / foamLife), dt, start, 1f / Mathf.Max(usual * 1.1f, 1e-4f)));
-        float rough = Mathf.Clamp01((waves.ampOverLen - 0.004f) / 0.01f);   // low waves do not break
+        float rough = Mathf.Clamp01((SeaLook.ampOverLen - 0.004f) / 0.01f);   // low waves do not break
         _foamMat.SetVector(kFoamMake, new Vector4(whitecaps > 0f ? rough : 0f, shoreFoam, CrestSpeed, foamDrift)); _foamMat.SetFloat(kStay, Mathf.Exp(-2f * dt / freshFoamLife));
         Blit(_foam[0], _foam[1], _foamMat, 1);
         (_foam[0], _foam[1]) = (_foam[1], _foam[0]);
@@ -352,7 +357,7 @@ public sealed partial class GemsWater : MonoBehaviour
         m.SetVector(kProbe, new Vector4(c.x, c.y, c.z, correctMirror ? surroundingsRadius : 0f));
         for (int i = 0; i < 2; i++) _local[i] = _poolEnv[i] != null ? pools[i] : Vector4.zero;
         m.SetVectorArray(kLocal, _local); m.SetTexture(kEnv1, _poolEnv[0] != null ? _poolEnv[0] : _env); m.SetTexture(kEnv2, _poolEnv[1] != null ? _poolEnv[1] : _env);
-        m.SetVector(kFresh, freshColour.linear); m.SetFloat(kFreshCover, freshOpaqueDepth); m.SetFloat(kLongest, _longest);
+        m.SetFloat(kWindy, Windy); m.SetFloat(kRestless, restless); m.SetVector(kFresh, freshColour.linear); m.SetFloat(kFreshCover, freshOpaqueDepth); m.SetFloat(kLongest, _longest);
         m.SetVector(kProbeInfo, new Vector4(surroundingsRadius, 6f, 4f, 0f));
         m.SetVector(kColour, waterColour.linear); m.SetVector(kAbsorb, absorb); m.SetFloat(kCrest, crestLight); m.SetFloat(kGlare, glare);
         m.SetFloat(kReflect, reflection); m.SetFloat(kView, (float)view);

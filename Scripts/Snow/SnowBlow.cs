@@ -20,6 +20,11 @@ sealed class SnowBlow
     public SnowBlow(Shader streams, Shader plumes) { _stream = new Material(streams) { hideFlags = HideFlags.HideAndDontSave }; _plume = new Material(plumes) { hideFlags = HideFlags.HideAndDontSave }; }
     public void Dispose() { Object.Destroy(_stream); Object.Destroy(_plume); }
 
+    // The wind one sees: in a storm stronger than the weather's own, which still lays the drifts
+    public static Vector2 Seen(Vector3 at, Vector2 wind)
+    {
+        var seen = WindSystem.Active != null ? WindSystem.Active.StormWindAt(at) : wind; return seen.sqrMagnitude > wind.sqrMagnitude ? seen : wind;
+    }
     // cm: at the viewer; loose: 0..1, fresh and cold; wind: at the viewer, m/s
     public void Tick(Vector3 viewer, SnowLandView land, float cm, float loose, Vector2 wind, float dt, float t, bool plumes)
     {
@@ -58,7 +63,7 @@ sealed class SnowBlow
         int k = _next; _next = (_next + 1) % _count; var c = s.crests[k];
         if (wind.Sample(new Vector3(c.x, 0f, c.y), 10f, out var w))
         {
-            var v = new Vector2(w.velocity.x, w.velocity.z); float speed = v.magnitude; if (speed > 0.1f) v /= speed;
+            var v = Seen(new Vector3(c.x, 0f, c.y), new Vector2(w.velocity.x, w.velocity.z)); float speed = v.magnitude; if (speed > 0.1f) v /= speed;
             _now[k] = Mathf.Min(1f, 2.5f * s.crestBlow[k]) * SnowLand.Smooth(8f, 17f, speed) * Mathf.Min(1f, land.Share(c.x, c.y) * 5f);
             // the wind's ground has the map's under it, the scene has not
             float y = s.crestHeight[k] - Mathf.Max(0f, wind.Model.MapElevation(wind.OriginX + c.x, wind.OriginZ + c.y));

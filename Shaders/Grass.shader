@@ -2132,6 +2132,7 @@ Shader "MarchingCubes/Grass"
                     // a trodden one has lost much of it and has crumbs pressed into it, else it lies there as if cut out
                     [branch] if (i.misc.w < 0.0h) rain.snow = lerp(rain.snow, saturate(5.0 * x) * (0.30 + 0.60 * smoothstep(0.40, 0.62, SkySnowGrain(posWS, distance(_WorldSpaceCameraPos, posWS)).y)), saturate(-i.misc.w));
                     rain.snow = max(rain.snow, 0.80 * saturate(i.misc.w) * (0.7 + 0.3 * t));
+                    [branch] if (_SandOn.x > 0.0) rain.snow = max(rain.snow, _SandOn.x * saturate(2.0 * i.misc.w) * lerp(0.85, 0.15, smoothstep(0.1, 0.8, t)));     // beside a drift of sand: dusty from below
                     n = (half3)normalize(lerp(nS, (float3)i.up, 0.65 * rain.snow));      // what lies on it faces the sky
                 }
                 SkyWetAlbedo(rain, 0.3, albedo);

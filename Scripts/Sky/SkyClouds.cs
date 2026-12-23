@@ -63,6 +63,17 @@ public sealed class SkyClouds : ISkyModule
     // How far a layer has drifted (km east, north) since the start.
     public Vector2 Displacement(int layer) => new Vector2((float)_moved[layer].x, (float)_moved[layer].y);
     public bool Visible { get; private set; }
+    // The weather is another one from this Tick on. Fresh: after a cut, all is made anew at once. Dissolve: the light in some frames as it can, behind the picture there is (Making), which
+    // then goes over into the new one within DissolveSeconds.
+    public bool Fresh { get; set; }
+    public bool Dissolve { get; set; }
+    public bool Making { get; private set; }
+    // Called when the maps of this frame are on their way: the rain is made from them.
+    public Action<CommandBuffer> Made { get; set; }
+    const float DissolveSeconds = 1.4f;
+    float _dissolve, _share;
+    // How much of the new picture a frame brings in while the old one dissolves: at any frame rate within a two-hundredth of the end after so many seconds.
+    public static float DissolveShare(float dt, float seconds) => 1f - Mathf.Exp(-dt / (0.18f * seconds));
     int Drawn { get { int n = 0; foreach (bool a in _active) if (a) n++; return n; } }
 
     // ---- pure parts ---------------------------------------------------------------------------------------------------
@@ -257,7 +268,7 @@ public sealed class SkyClouds : ISkyModule
         // the light: the sun as long as it reaches the highest cloud
         Vector3 light = f.toSun.y > -Mathf.Sqrt(top * (2f * 6371f + top)) / (6371f + top) ? f.toSun : f.toMoon;
         float turned = Vector3.Angle(light, _light) * Mathf.Deg2Rad;
-        rebuild |= !Visible || (f.jumped && turned > 0.06f) || (f.camera - _camera).sqrMagnitude > FarRebuildKm * FarRebuildKm * 1e6f;
+        rebuild |= Fresh || !Visible || (f.jumped && turned > 0.06f) || (f.camera - _camera).sqrMagnitude > FarRebuildKm * FarRebuildKm * 1e6f;
         Shader.SetGlobalVector(kLight, new Vector4(light.x, light.y, light.z, 1f));
         Visible = true;
         _camera = f.camera; _light = light;
@@ -268,9 +279,16 @@ public sealed class SkyClouds : ISkyModule
         cmd.DispatchCompute(_mapCs, _kFill, 1, 1, 1);
         cmd.SetComputeTextureParam(_mapCs, _kFar, kFarOut, _far);
         cmd.DispatchCompute(_mapCs, _kFar, 1, 1, 1);
+        if (Fresh || f.jumped) _dissolve = 0f; else if (Dissolve) _dissolve = DissolveSeconds;
         Caches(cmd, s, rebuild, turned);
 
-        if (f.jumped) foreach (var v in _views.Values) v.valid = false;
+        // after a jump there is nothing to dissolve from. As long as the light is not whole the picture stands
+        Making = false;
+        if (_dissolve > 0f) { foreach (int u in _urgent) Making |= u > 0; if (!Making) _dissolve -= f.dt; }
+        _share = _dissolve <= 0f ? 0f : Making ? 1e-4f : DissolveShare(f.dt, DissolveSeconds);
+        if (f.jumped || Fresh) foreach (var v in _views.Values) v.valid = false;
+        Fresh = Dissolve = false;
+        Made?.Invoke(cmd);
         _frame++;
     }
 
@@ -332,7 +350,7 @@ public sealed class SkyClouds : ISkyModule
             if (!_active[k]) continue;
             active++;
             var made = new Vector3(Layers[k].kind, Layers[k].scale, Layers[k].baseKm + 100f * Layers[k].thicknessKm);
-            bool fresh = rebuild || _made[k].x != made.x || Mathf.Abs(_made[k].y - made.y) > 1e-3f || Mathf.Abs(_made[k].z - made.z) > 2f;
+            bool fresh = rebuild || Dissolve || _made[k].x != made.x || Mathf.Abs(_made[k].y - made.y) > 1e-3f || Mathf.Abs(_made[k].z - made.z) > 2f;
             if (fresh) { _made[k] = made; Map(cmd, k); }
             if (swapped || fresh && !rebuild) _urgent[k] = Jobs;
         }
@@ -521,7 +539,15 @@ public sealed class SkyClouds : ISkyModule
     static readonly int[] s_x = { 0, 1, 1, 0 }, s_y = { 0, 1, 0, 1 };
     const float Golden = 0.61803399f, NewShare = 0.10f, Loose = 1.25f, CutMetres = 200f;
 
+    // After a cut what is missing is not smoothness but places no ray has been to: twice in each of the first two frames, and the picture has all its pixels in the second
+    // frame, not the fourth. Fewer steps, or a blur, made it worse.
     public void Record(RenderGraph graph, ContextContainer frameData, in SkyFrame f)
+    {
+        _rounds = -1f; Draw(graph, frameData, f);
+        if (_share <= 0f && (_rounds == 0f || _rounds == 0.5f)) Draw(graph, frameData, f);
+    }
+    float _rounds;
+    void Draw(RenderGraph graph, ContextContainer frameData, in SkyFrame f)
     {
         if (!Visible || Shader.GetGlobalTexture(kTransmittance) == null) return;
         var cd = frameData.Get<UniversalCameraData>();
@@ -558,8 +584,8 @@ public sealed class SkyClouds : ISkyModule
         Vector3 step = (at - v.at) * 0.001f;
         d.prev = v.viewProj * Matrix4x4.Translate(step);
         // after a cut the plain mean of what there is so far, until that is as slow
-        v.rounds = v.valid ? v.rounds + 0.25f : 0f;
-        d.blend = new Vector4(Mathf.Max(NewShare, 1f / (1f + Mathf.Ceil(v.rounds))), Loose, v.valid ? 1f : 0f, 0f);
+        v.rounds = v.valid ? v.rounds + 0.25f : 0f; _rounds = s.reference ? -1f : v.rounds;
+        d.blend = new Vector4(Mathf.Max(NewShare, 1f / (1f + Mathf.Ceil(v.rounds))), Loose, v.valid ? 1f : 0f, s.reference ? 0f : _share);
         for (int k = 0; k < LayerCount; k++)
         {
             d.move[k] = new Vector4((float)(_moved[k].x - v.moved[k].x), (float)(_moved[k].y - v.moved[k].y), 0f, 0f);

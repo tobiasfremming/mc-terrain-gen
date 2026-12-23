@@ -10,6 +10,7 @@ public sealed class SnowSystem : MonoBehaviour
 {
     public static SnowSystem Active { get; private set; }
     public static float HandDepth = -1f;                    // cm everywhere, -1: SnowSettings.byHand, then the weather
+    public static float HandSand = -1f;                     // cm of sand from a sandstorm, -1: as the storm has laid it
     public static float HandGlitter = -1f;                  // -1: SnowSettings.glitter
     public static bool Lies { get; private set; }           // there is snow on the ground somewhere on the weather's map
     // cm lying at a place, as shown
@@ -18,7 +19,7 @@ public sealed class SnowSystem : MonoBehaviour
         var a = Active;
         if (a == null || !Lies) return 0f;
         float cm = a._cm;
-        if (a._places > 0f && a._sky != null && (world - a._viewer).sqrMagnitude > 1000f * 1000f) cm = a._s.amount * (SkyWeather.SnowDepthAt(world) + a._extra);
+        if (a._places > 0f && a._sky != null && (world - a._viewer).sqrMagnitude > 1000f * 1000f) cm = a._s.amount * (SkyWeather.SnowDepthAt(world) + a._extra) + SandCover.Film(a._sand.At(world).x);
         return cm * Mathf.Clamp(1f + (world.y - a._height) * a._perMetre, 0f, 2.5f) * a.Laid(world);
     }
     // For anything of the game's own: a mark in the soft snow, while there is some. It is remembered until it has filled up. See SnowField.Press.
@@ -37,6 +38,7 @@ public sealed class SnowSystem : MonoBehaviour
     static readonly int kHere = Shader.PropertyToID("_SnowHere"), kLook = Shader.PropertyToID("_SnowLook"), kGlint = Shader.PropertyToID("_SnowGlint"), kGlintB = Shader.PropertyToID("_SnowGlintB"), kSun = Shader.PropertyToID("_SnowSun"), kArea = Shader.PropertyToID("_SnowArea"),
         kMap = Shader.PropertyToID("_SnowMap"), kGrain = Shader.PropertyToID("_SnowGrain"), kGrainOut = Shader.PropertyToID("_Grain"),
         kDrifts = Shader.PropertyToID("_SnowDrifts"), kDriftsOut = Shader.PropertyToID("_DriftsOut"), kFar = Shader.PropertyToID("_SnowFar"), kLandAt = Shader.PropertyToID("_SnowLandAt"),
+        kSandOn = Shader.PropertyToID("_SandOn"), kSandTint = Shader.PropertyToID("_SandTint"), kSandRipples = Shader.PropertyToID("_SandRipples"), kSandWind = Shader.PropertyToID("_SandWind"),
         kMeadow = Shader.PropertyToID("_SnowMeadow"), kMeadowAt = Shader.PropertyToID("_SnowMeadowAt"), kMeadowOut = Shader.PropertyToID("_MeadowOut"), kMeadowBlades = Shader.PropertyToID("_MeadowBlades");
     const float kHigher = 1f / 400f;        // share more of it for every metre up, in the game
     const float kFieldFrom = 1.0f, kFieldTo = 0.5f;      // cm
@@ -49,6 +51,8 @@ public sealed class SnowSystem : MonoBehaviour
     CommandBuffer _cmd;
     RenderTexture _grain, _drifts, _meadow; Vector4 _meadowOf, _meadowLook; float _meadowFar;
     SnowTrail _trail;
+    Vector2 _ripples = Vector2.right;
+    readonly SandCover _sand = new SandCover(); float _snow;      // _snow: cm of snow at the viewer; _cm: with the sand
     SnowLandView _land; SnowBlow _blow;
     readonly Vector2[] _mapData = new Vector2[SkyWeatherGrid.N * SkyWeatherGrid.N];
     int _mapVersion = -1;
@@ -62,7 +66,9 @@ public sealed class SnowSystem : MonoBehaviour
     public SnowSettings Settings => _s;
     public float Glitter => Mathf.Max(0f, HandGlitter >= 0f ? HandGlitter : _s.glitter);
     public SnowField Field => _field;
-    public float Depth => _cm;              // cm at the viewer
+    public float Depth => _snow;            // cm at the viewer
+    public float Sand => _sand.Cm;          // cm of sand at the viewer
+    public void FindDrift(System.Action<Vector3, float, Vector2> found) { if (_field != null) _field.FindDrift(found); else found(default, 0f, default); }     // the deepest drift near the viewer: place, m, the way it blew
     public float CpuMs { get; private set; }
     public float LandMs => _land != null ? _land.LastMs : 0f;       // of a thread of its own, the last time the wind laid it
     public string Blowing => _blow == null ? "" : $"streamers {_blow.Streams:0.00}, plumes {_blow.Plumes}";
@@ -70,7 +76,7 @@ public sealed class SnowSystem : MonoBehaviour
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Install()
     {
-        HandDepth = HandGlitter = -1f; s_grassAt = -10;
+        HandDepth = HandGlitter = HandSand = -1f; s_grassAt = -10;
         if (Active != null) return;
         var s = Resources.Load<SnowSettings>("Snow/Snow");
         if (s == null) return;
@@ -83,6 +89,7 @@ public sealed class SnowSystem : MonoBehaviour
 
     void Off()
     {
+        Shader.SetGlobalVector(kSandOn, Vector4.zero);
         Shader.SetGlobalVector(kHere, Vector4.zero); Shader.SetGlobalVector(kArea, Vector4.zero); Shader.SetGlobalVector(kFar, Vector4.zero); Shader.SetGlobalVector(kMeadowAt, Vector4.zero); Shader.SetGlobalVector(kLandAt, SnowField.Land = Vector4.zero); _trail?.Dispose(); _trail = null; _land?.Dispose(); _land = null; _blow?.Dispose(); _blow = null; _mapVersion = -1; SnowField.Here = SnowField.Area = SnowField.Far = Vector4.zero;
         Lies = false; _on = false; Release();
     }
@@ -98,7 +105,7 @@ public sealed class SnowSystem : MonoBehaviour
         if (_weather == null && sky != null && (_weather = sky.Get<SkyWeather>()) != null) { _mapVersion = -1; _first = true; }
         bool weather = _weather != null && _sky.Running;
         float hand = HandDepth >= 0f ? HandDepth : _s.byHand;
-        if (!weather && hand < 0f) { if (_on) Off(); return; }
+        if (!weather && hand < 0f && HandSand < 0f) { if (_on) Off(); return; }
         _watch.Restart();
 
         float dt = Time.deltaTime, t = dt;       // t: on the world's clock, but one that runs very fast or stands still must not flicker or stop it
@@ -118,15 +125,22 @@ public sealed class SnowSystem : MonoBehaviour
 
         if (_grain == null || !_grain.IsCreated() || !_drifts.IsCreated()) Grain();
         Shader.SetGlobalVector(kHere, SnowField.Here = new Vector4(_cm, _height, _perMetre, 1f));
+        float top = _sand.Top; Shader.SetGlobalVector(kSandOn, new Vector4(top, _places <= 0f ? -1f : HandSand >= 0f ? 0f : 1f, _s.sandWet, top > 0f || _sandFar ? 1f : 0f));
+        if ((_storm > 0.05f || _sandWay == Vector2.zero) && _wind.sqrMagnitude > 1f) { var to = _wind.normalized; if (_sandWay == Vector2.zero || jumped) _sandWay = to; _sandWay = Vector3.RotateTowards(_sandWay, to, 0.02f * t, 1f); _sandWay.Normalize(); }
+        Shader.SetGlobalVector(kSandWind, new Vector4(_sandWay.x, _sandWay.y, _s.sandDrifts > 0f ? 1f : 0f, 0f));
+        // the ripples stand across the wind that laid them: they turn only while there are none to be seen
+        if (_sand.Cm < 0.3f && _wind.sqrMagnitude > 1f) _ripples = _wind.normalized;
+        Shader.SetGlobalVector(kSandRipples, new Vector4(_ripples.x, _ripples.y, _s.sandRipples, 0f));
+        if (top > 0f || _sandFar) Shader.SetGlobalVector(kSandTint, _sand.Tint(_s, _viewer, dt));
         Shader.SetGlobalVector(kFar, SnowField.Far = new Vector4(_s.surface ? _s.thickest : 0f, PixelAngle(), 0f, 0f));       // the ground beyond the soft surface is raised as much as that is thick
-        Shader.SetGlobalVector(kLook, SnowField.Look = new Vector4(_s.softness, _s.sparkle * Mathf.Sqrt(Glitter), _melt, _s.closedAt));
+        Shader.SetGlobalVector(kLook, SnowField.Look = new Vector4(_s.softness, _s.sparkle * Mathf.Sqrt(Glitter), _melt, Mathf.Lerp(_s.closedAt, _s.sandCloses, Mathf.Round(top * 20f) / 20f)));
         Shader.SetGlobalVector(kGlint, new Vector4(_s.glints * Glitter, _s.glintSize, _s.glintSpread, _s.glintReach)); Shader.SetGlobalVector(kGlintB, new Vector4(_s.glintColour, _s.glintFine, _s.glintContrast, _s.glintEvening));
         Shader.SetGlobalVector(kSun, new Vector4(0f, 0.8f, -0.6f * side, _s.glintOnGrass));
         Shader.SetGlobalTexture(kGrain, _grain); Shader.SetGlobalTexture(kDrifts, _drifts);
         Land(dt, t, jumped); Meadow(); Area(); Over(MCChunkManager.Instance != null);
         _prints.Fill += _fill; _prints.Forget(SnowField.FadeOver, s_depthAt);
         Soft(dt, t);
-        if (_blow != null) _blow.Tick(_viewer, _land, _cm * Laid(_viewer), _loose, _wind, dt, t, MCChunkManager.Instance != null);
+        if (_blow != null) _blow.Tick(_viewer, _land, _cm * Laid(_viewer), _loose, SnowBlow.Seen(_viewer, _wind), dt, t, MCChunkManager.Instance != null);
         else if (_s.streamShader != null && _s.plumeShader != null && _loose > 0f && _wind.sqrMagnitude > 25f) _blow = new SnowBlow(_s.streamShader, _s.plumeShader);
         (_trail ??= new SnowTrail(_prints)).Tick(_viewer, dt);
         _watch.Stop();
@@ -150,10 +164,10 @@ public sealed class SnowSystem : MonoBehaviour
             if (_places > 0f && (grid.Version != _mapVersion || Mathf.Abs(_extra - _mapExtra) > 0.3f)) { _mapVersion = grid.Version; _mapExtra = _extra; _mapNew = true; ReadMap(); }
         }
         want = (want + _extra) * _s.amount;
-        if (hand >= 0f) { want = hand; melt = 0f; _places = 0f; }
+        if (hand >= 0f) { want = hand; melt = 0f; _places = 0f; } else if (!weather) want = 0f;
         float before = _cm;
-        _cm = jumped ? want : Mathf.Lerp(_cm, want, 1f - Mathf.Exp(-dt / (hand >= 0f ? 0.15f : 2f)));
-        if (_cm < 0.01f && want <= 0f) _cm = 0f;
+        _snow = jumped ? want : Mathf.Lerp(_snow, want, 1f - Mathf.Exp(-dt / (hand >= 0f ? 0.15f : 2f)));
+        if (_snow < 0.01f && want <= 0f) _snow = 0f;
         _melt = jumped ? melt : Mathf.MoveTowards(_melt, melt, 0.05f * t);
 
         // the wind that lays it: over minutes, not gust by gust
@@ -161,11 +175,14 @@ public sealed class SnowSystem : MonoBehaviour
         if (WindSystem.Active != null && WindSystem.Active.Sample(_viewer, 10f, out var high)) _wind = new Vector2(high.velocity.x, high.velocity.z); else _wind = Vector2.zero;
         if (WindSystem.Active != null && WindSystem.Active.Sample(_viewer, 2f, out var w)) blow = new Vector2(w.velocity.x, w.velocity.z);
         float speed = blow.magnitude;
+        _storm = weather ? SkyDust.Here : 0f;
+        _sand.Tick(_s, _viewer, weather ? SkyDust.Strength : 0f, speed, weather ? _weather.Precipitation.Rain : 0f, _snow, HandSand, dt, t, _leapt, jumped); _cm = _snow + SandCover.Film(_sand.Cm);
+        if (_sand.Cm > 0f) _perMetre *= _snow / _cm;        // sand does not lie deeper higher up
         // the wind takes fresh and cold snow only: what lies packs in half a day, and what has thawed once stays
         float cold = weather && hand < 0f ? 1f - Mathf.SmoothStep(0f, 1f, (SkyWeather.TemperatureAt(_viewer) + 2f) / 2.5f) : 1f;
         _fresh = jumped || hand >= 0f || _extra > 0.5f ? 1f : falls > 0.02f ? Mathf.MoveTowards(_fresh, 1f, t / 60f) : Mathf.MoveTowards(_fresh, 0.3f, t / (12f * 60f));
         if (_melt > 0.3f) _fresh = 0f;
-        _loose = cold * _fresh * (1f - _melt);
+        _loose = cold * _fresh * (1f - _melt) * (1f - _sand.Top);
         if (speed > 1e-3f) blow *= Mathf.Clamp01((speed - 1f) / 9f) / speed;
         _drift = jumped ? blow : Vector2.Lerp(_drift, blow, 1f - Mathf.Exp(-t / 90f));
         // prints: settle, drift full, and are snowed in
@@ -188,15 +205,21 @@ public sealed class SnowSystem : MonoBehaviour
     void Land(float dt, float t, bool jumped)
     {
         _land ??= new SnowLandView(_s.compute);
-        if (_mapNew) { _mapNew = false; _land.Depths(_mapData); }
-        if (_s.windLays) _land.Tick(_viewer, dt, t + _leapt * 60f, jumped); else if (_land.State != null) { _land.Dispose(); _land = new SnowLandView(_s.compute); _land.Depths(_mapData); }
+        if (_mapNew) { _mapNew = false; _land.Depths(_mapData, _mapSand); }
+        if (_s.windLays) _land.Tick(_viewer, dt, t + _leapt * 60f, jumped); else if (_land.State != null) { _land.Dispose(); _land = new SnowLandView(_s.compute); _land.Depths(_mapData, _mapSand); }
         Shader.SetGlobalTexture(kMap, SnowField.Map = _land.Texture); Shader.SetGlobalVector(kLandAt, SnowField.Land = _land.Where);
     }
-    bool _mapNew;
+    bool _mapNew, _sandFar; readonly Vector2[] _mapSand = new Vector2[SkyWeatherGrid.N * SkyWeatherGrid.N];     // x how much of the top is sand
+    float _storm; Vector2 _sandWay;      // of the storm: how strong, and the way it blows, turning slowly
     void ReadMap()
     {
-        var ground = _weather.Grid.Ground; _mapMost = 0f;
-        for (int i = 0; i < _mapData.Length; i++) { float cm = (ground[i].z + _extra) * _s.amount; _mapData[i] = new Vector2(cm, _height); if (cm > _mapMost) _mapMost = cm; }
+        var ground = _weather.Grid.Ground; _mapMost = 0f; _sandFar = false; const int n = SkyWeatherGrid.N; float cell = 1000f * _weather.Grid.Size / n; var corner = 1000f * _weather.Grid.Corner;
+        for (int i = 0; i < _mapData.Length; i++)
+        {
+            float cm = (ground[i].z + _extra) * _s.amount; var sand = _sand.At(new Vector3(corner.x + (i % n + 0.5f) * cell, 0f, corner.y + (i / n + 0.5f) * cell));
+            _mapSand[i] = new Vector2(sand.x <= 0f ? 0f : cm <= 0f ? 1f : sand.y, 0f); cm += SandCover.Film(sand.x); _sandFar |= sand.x > 0f;
+            _mapData[i] = new Vector2(cm, _height); if (cm > _mapMost) _mapMost = cm;
+        }
     }
 
     void Grain()
@@ -231,14 +254,14 @@ public sealed class SnowSystem : MonoBehaviour
 
     void Soft(float dt, float t)
     {
-        bool want = _s.surface && (_field != null ? _cm > kFieldTo : _cm > kFieldFrom);
+        bool want = _s.surface && (_sand.Cm > (_field != null ? 0.1f : 0.3f) && _s.sandDrifts > 0f || (_field != null ? _cm > kFieldTo : _cm > kFieldFrom));
         if (!want) { if (_field != null) Release(); return; }
         _field ??= new SnowField(_s, _prints); _tracks ??= new SnowTracks(false);
         _cmd ??= new CommandBuffer { name = "Snow" };
         float here = 0.01f * _cm * Mathf.Clamp(1f + (_viewer.y - _height) * _perMetre, 0f, 2.5f) * Laid(_viewer);
-        _tracks.Tick(_field, 1f - _s.printDepth, _s.rim, _viewer, Mathf.Min(here, _s.thickest), dt);
+        _tracks.Tick(_field, Mathf.Lerp(1f - _s.printDepth, 0.4f, _sand.Top), Mathf.Lerp(_s.rim, 0.5f, _sand.Top), _viewer, Mathf.Min(here, _s.thickest), dt);
         _cmd.Clear();
-        _field.Tick(_cmd, new SnowField.Weather { viewer = _viewer, depth = 0.01f * _cm, height = _height, perMetre = _perMetre, drift = _drift, fill = _fill, land = _land.Step, quickly = _land.Quickly }, dt);
+        _field.Tick(_cmd, new SnowField.Weather { viewer = _viewer, depth = 0.01f * _cm, height = _height, perMetre = _perMetre, drift = _drift, fill = _fill, land = _land.Step, quickly = _land.Quickly, sand = _sand.Cm, sandTop = _sand.Top, sandWay = _sandWay, storm = _storm, seconds = t + 60f * _leapt, byHand = HandSand >= 0f }, dt);
         Graphics.ExecuteCommandBuffer(_cmd);
         _field.Draw(_viewer);
 

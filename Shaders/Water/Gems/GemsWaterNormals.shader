@@ -81,6 +81,16 @@ Shader "Hidden/MarchingCubes/GemsWaterNormals"
                         churn += dt * dot(solid, saturate(-slope * 3.0 - 0.15)) * 2.6 * calm + dt * 1.6 * smoothstep(0.35, 1.2, abs(s.g));
                     }
                 }
+                // Wind presses on the windward side of every small wave: those that run with it grow, the others die away, and when it drops they run on and out (after
+                // Jeffreys). Only short waves: from the slope is taken what it is over a wider stretch. Tuned in a copy of this step: 6 mm high at 6 m/s, 2 cm at 12 m/s.
+                float3 wind = GemsWindAt(p); float blows = length(wind.xy), hard = smoothstep(1.0, 11.0, blows) * wind.z * saturate(deep * 3.0);
+                [branch] if (hard > 0.0)
+                {
+                    float metres = e / _GemsStirRect.z, wt = fmod(_WindGlobal.w, 512.0);
+                    float2 lean = float2(AT(1, 0).r - AT(-1, 0).r, AT(0, 1).r - AT(0, -1).r) / (2.0 * metres), broad = float2(AT(7, 0).r - AT(-7, 0).r, AT(0, 7).r - AT(0, -7).r) / (14.0 * metres);
+                    float grows = -dot(lean - broad, wind.xy / max(blows, 1e-3)) * saturate(1.0 - length(lean) / (0.3 * (0.35 + 0.65 * hard)));
+                    s.g += dt * hard * _GemsWindy * (6.0 * grows + 1.5 * (GemsNoise(p * 2.5 + float2(wt * 3.1, -wt * 2.3)) - 0.5));
+                }
                 s.g += _GemsStirStep.z * saturate(deep * 3.0) * curve.r / dt; s.g = (s.g + 0.03 * curve.g) * exp(-0.40 * dt);
                 s.r = (s.r + s.g * dt) * exp(-0.28 * dt);
                 [loop] for (int k = 0; k < (int)_GemsBodies; k++)

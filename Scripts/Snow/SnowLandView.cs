@@ -37,17 +37,20 @@ public sealed class SnowLandView
     }
 
     // What the weather has by place (SnowSystem.ReadMap)
-    public void Depths(Vector2[] cm)
+    // sand: x how much of the top of that is sand, right of it in the texture (SkySandShare)
+    readonly Vector2[] _both = new Vector2[128 * 64];
+    public void Depths(Vector2[] cm, Vector2[] sand)
     {
-        if (_depths == null) _depths = new Texture2D(64, 64, TextureFormat.RGFloat, false, true) { name = "Snow by place", hideFlags = HideFlags.HideAndDontSave };
-        _depths.SetPixelData(cm, 0); _depths.Apply(false); if (Made()) Graphics.CopyTexture(_depths, 0, 0, 0, 0, 64, 64, _map, 0, 0, 0, 0);
+        for (int j = 0; j < 64; j++) { System.Array.Copy(cm, 64 * j, _both, 128 * j, 64); System.Array.Copy(sand, 64 * j, _both, 128 * j + 64, 64); }
+        if (_depths == null) _depths = new Texture2D(128, 64, TextureFormat.RGFloat, false, true) { name = "Snow by place", hideFlags = HideFlags.HideAndDontSave };
+        _depths.SetPixelData(_both, 0); _depths.Apply(false); if (Made()) Graphics.CopyTexture(_depths, 0, 0, 0, 0, 128, 64, _map, 0, 0, 0, 0);
     }
     // True: it was there already
     bool Made()
     {
         if (_map != null && _map.IsCreated()) return true;
         if (_map == null) _map = new RenderTexture(SnowLand.N, Rows, 0, GraphicsFormat.R32G32_SFloat) { name = "Snow by place, and as the wind has laid it", enableRandomWrite = true, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave };
-        _map.Create(); _drawn = -1f; if (_depths != null) Graphics.CopyTexture(_depths, 0, 0, 0, 0, 64, 64, _map, 0, 0, 0, 0);
+        _map.Create(); _drawn = -1f; if (_depths != null) Graphics.CopyTexture(_depths, 0, 0, 0, 0, 128, 64, _map, 0, 0, 0, 0);
         return false;
     }
 

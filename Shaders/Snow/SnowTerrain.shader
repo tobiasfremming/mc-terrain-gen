@@ -32,6 +32,7 @@ Shader "MarchingCubes/Snow On Terrain"
             #include "SnowField.hlsl"
             #include "SnowThin.hlsl"
             #include "SandUnderSnow.hlsl"
+            #include "SandCover.hlsl"
             #include "../TerrainVertexFetch.hlsl"      // after it: they share the snow's globals
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "../CaveLight.hlsl"
@@ -89,6 +90,7 @@ Shader "MarchingCubes/Snow On Terrain"
                     }
                     [branch] if (w.snow > 0.0)
                     {
+                        ns = SandRipples(ns, p, distance(_WorldSpaceCameraPos, p), w.sand * w.lit * smoothstep(1.0, 3.0, cm));
                         w.snow *= 1.0 - WaterWetness(p);      // none under water
                         float4 shadowCoord = TransformWorldToShadowCoord(p);
                     #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
@@ -98,10 +100,10 @@ Shader "MarchingCubes/Snow On Terrain"
                         [branch] if (!(BEYOND_SHADOW_FAR(shadowCoord))) sun.shadowAttenuation = MainLightRealtimeShadow(shadowCoord);
                     #endif
                         sun.color *= MC_CaveSun(skyV) * SkySunShadow(p);
-                        half3 light = sun.color * sun.shadowAttenuation, lamps = (half3)kSkySnow * MC_CaveLamps(p, (half3)n, i.positionCS);
+                        half3 light = sun.color * sun.shadowAttenuation, lamps = (half3)SkyCover(w.sand) * MC_CaveLamps(p, (half3)n, i.positionCS);
                         half cover = (half)w.snow, k = (half)(w.snow * w.lit);
                         // white in the albedo, in the ground's own light, for what stands for a meadow; over it the snow in its own
-                        color = cover * ((half3)kSkySnow * (light * saturate(dot((half3)ns, sun.direction)) + SampleSH((half3)ns) * (MC_CaveAmbient(skyV) * occ)));
+                        color = cover * ((half3)SkyCover(w.sand) * (light * saturate(dot((half3)ns, sun.direction)) + SampleSH((half3)ns) * (MC_CaveAmbient(skyV) * occ)));
                         SkySnowLight(w, color, p, ns, ns, sun.direction, light, occ); color += (cover * (1.0h - k) + k) * lamps;
                         left *= (1.0 - cover) * (1.0 - k);
                         color = MixFogColor(color, unity_FogColor.rgb * (skyV * (1.0h - (half)left)), i.fogCaveAO.x);     // the ground has its haze already: only what is laid over it gets some

@@ -3,7 +3,7 @@ using UnityEngine;
 
 // Scenes/GemsWaterLab.unity: the water of GPU Gems 1, chapters 1 and 2 (GemsWater) as one surface: a small bay, a pool on a cliff, a waterfall, and streams.
 // Everything is made on Play from GemsLabGround. Not the generated terrain: this starts at once and compiles no terrain shader.
-// You walk and fly as in GrassLab (GrassLabController). In deep water you float, and the waves carry you; Q takes you under. R digs, a click throws a ball.
+// You walk and fly as in GrassLab (GrassLabController). In deep water you float, and the waves carry you; Q takes you under. R digs, X builds up, a click throws a ball.
 public sealed class GemsWaterLab : MonoBehaviour
 {
     public Shader surface, normals, foamMaps, causticMap, ground, under, splash;
@@ -49,8 +49,30 @@ public sealed class GemsWaterLab : MonoBehaviour
         profile.Add<UnityEngine.Rendering.Universal.Tonemapping>(true).mode.value = UnityEngine.Rendering.Universal.TonemappingMode.None; profile.Add<UnityEngine.Rendering.Universal.Vignette>(true).intensity.value = 0f; profile.Add<UnityEngine.Rendering.Universal.MotionBlur>(true).intensity.value = 0f;
         UnityEngine.Rendering.Universal.CameraExtensions.GetUniversalAdditionalCameraData(_cam).renderPostProcessing = true;
 
+        StartWind();
         _walker = _cam.GetComponent<GrassLabController>(); if (_walker == null) _walker = _cam.gameObject.AddComponent<GrassLabController>();
         ToFall();
+    }
+
+    // The wind that ruffles the water: the scene's own, or one made here from the project's settings (a copy: the sliders never reach the asset).
+    WindSettings _air; float _blow = 4f;
+    void StartWind()
+    {
+        var field = WindField.Instance != null ? WindField.Instance : FindFirstObjectByType<WindField>(); WindSettings from = field != null ? field.settings : null;
+    #if UNITY_EDITOR
+        if (from == null) from = UnityEditor.AssetDatabase.LoadAssetAtPath<WindSettings>("Assets/TerrainGen/Config/WindSettings.asset");
+    #endif
+        if (from == null) return;
+        _air = Instantiate(from); _made.Add(_air); _blow = _air.globalSpeed; field = WindField.Ensure(); field.settings = _air; field.target = _cam.transform; field.mode = WindMode.Cheap;   // (the fluid needs a WindSystem for its ground)
+    }
+    void Blow()
+    {
+        if (_air == null) return;
+        float a = _water.waves.windAngle * Mathf.Deg2Rad; _air.globalDirection = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a)); _air.globalSpeed = _blow;
+        if (!Input.GetKeyDown(KeyCode.U) || WindField.Instance == null) return;
+        Vector3 at = _cam.transform.position, to = _cam.transform.forward; float far = to.y < -0.05f ? Mathf.Min((at.y - seaLevelHere(at)) / -to.y, 25f) : 12f; at += to * Mathf.Max(far, 3f);
+        WindField.Instance.AddVorticle(new WindField.Vorticle { pos = at, radius = 9f, axisOrDir = Vector3.up, strength = 16f, life = 1.6f, kind = WindField.KindBlast });
+        float seaLevelHere(Vector3 p) => _water.WaterAt(p, out float height, out _, out _) ? height : p.y - 1.7f;
     }
 
     public void ToBay() => Stand(new Vector2(-27f, 6f), 128f, 10f);
@@ -382,7 +404,7 @@ public sealed class GemsWaterLab : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.L)) _water.lens = !_water.lens;
         float dt = Mathf.Min(Time.deltaTime, 0.1f); _digDue += dt;
         if ((Input.GetKey(KeyCode.R) || Input.GetKey(KeyCode.X)) && _digDue > 0.015f) { Dig((Input.GetKey(KeyCode.R) ? 1.8f : -1.8f) * Mathf.Min(_digDue, 0.1f)); _digDue = 0f; }
-        Freshen(); Settle(dt);
+        Blow(); Freshen(); Settle(dt);
         if (Input.GetMouseButtonDown(0) && _held) Throw(_cam.transform.position + _cam.transform.forward * 0.6f, _cam.transform.forward * 9f + Vector3.up * 1.5f);
         _held = Cursor.lockState == CursorLockMode.Locked;   // the click that takes the mouse throws nothing
         if (!_paused) { Swim(dt); Roll(dt); }
@@ -407,16 +429,17 @@ public sealed class GemsWaterLab : MonoBehaviour
             GUI.Box(new Rect(Screen.width * 0.5f - 170f, 20f, 340f, 44f), "Water paused - P starts it again", big);
         }
         if (!_help) return;
-        _panel = new Rect(10, 10, 450, 796);
+        _panel = new Rect(10, 10, 450, 874);
         GUI.Box(_panel, GUIContent.none);
         GUI.Label(new Rect(18, 14, 434, 152), $"{_view}   {1f / Mathf.Max(1e-4f, Time.smoothDeltaTime):F0} fps   mirror correction {(_water.correctMirror ? "on" : "off")}   water {(_water.InSight ? "in sight" : _water.LightInSight ? "out of sight, its light is not" : "out of sight")}\n" +
             "Click to look around, Esc frees the mouse. WASD walk, Shift run, Space jump\nF fly (E up, Q down)     Go to: V waterfall  G pool  T brook  K rock pools  B bay\n" +
-            "R dig (into a wall too), X fill in: water runs in and cuts a bed     Click again: throw a ball\nIn deep water Q dives, E rises, W swims where you look     L lens effects\n" +
+            "R dig (into a wall too), X build up: water runs in and cuts a bed     Click again: throw a ball\nIn deep water Q dives, E rises, W swims where you look     L lens effects     U a blast of wind\n" +
             "1 water  2 big waves  3 small waves  4 normals  5 depth  6 reflection  7 foam\nP pause   N new waves now   M mirror correction   C recapture   H hide this\nThe sliders change all the water; waves and wind only the sea.");
         int k = 0; var w = _water.waves;
         Row(ref k, "wind (deg)", ref w.windAngle, -180f, 180f); Row(ref k, "wavelength (m)", ref w.medianLength, 2f, 60f);
         Row(ref k, "wave height", ref w.ampOverLen, 0f, 0.05f); Row(ref k, "steepness", ref w.steepness, 0f, 1f);
         Row(ref k, "small waves", ref w.rippleAmpOverLen, 0f, 0.03f); Row(ref k, "small sharpness", ref w.rippleSharpness, 1f, 6f);
+        Row(ref k, "wind (m/s)", ref _blow, 0f, 16f); Row(ref k, "wind on water", ref _water.wind, 0f, 2f); Row(ref k, "waves on lakes", ref _water.lakeWaves, 0f, 8f);
         Row(ref k, "wind patches", ref _water.windPatches, 0f, 1f); Row(ref k, "foam", ref _water.foam, 0f, 1.5f);
         Row(ref k, "whitecaps", ref _water.whitecaps, 0f, 1f); Row(ref k, "foam life (s)", ref _water.foamLife, 0.2f, 15f);
         Row(ref k, "splashes", ref _water.splashes, 0f, 2f); Row(ref k, "wake", ref _water.wake, 0f, 2f); Row(ref k, "slop on rocks", ref _water.slop, 0f, 2f); Row(ref k, "sun shafts", ref _water.shafts, 0f, 3f); Row(ref k, "sun glare", ref _water.glare, 0f, 3f); Row(ref k, "water carves", ref _water.erosion, 0f, 3f);

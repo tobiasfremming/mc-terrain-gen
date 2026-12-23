@@ -17,8 +17,9 @@ Each row has its own Reset, and Ctrl+Z works. Settings live in `Config/WorldLab/
 | Plates | `Plates.cs` | Worlds are tried roughly, the 8 best moved in full, the best one kept. Plates slide, crumple, sink, part; hot spots leave islands |
 | Continents | `Continents.cs` | Bends the coasts, lays World Domain's noise over them, sets the sea level, runs the climate |
 | Erosion | `Erosion.cs`, `Flow.cs` | From coarse to fine: the ground rises, rivers cut, no slope stays steeper than its rock holds |
+| River bends | `Meanders.cs` | Rivers wander on flat land: outer banks wear away, loops cut themselves off, hills and hard rock hold the river. "River bends" 0 leaves them as the erosion made them |
 | Valley floors, deltas | `Shape.cs` | Flat floors along rivers, sand and channels at the coast |
-| Ice | `Ice.cs` | Snow on cold mountains runs down the valleys and digs: U-valleys, hanging side valleys, long lakes, fjords |
+| Ice | `Ice.cs` | Off by default (Glaciers 0): the valleys still look like trenches. Snow on cold mountains runs down the valleys and digs: U-valleys, hanging side valleys, long lakes, fjords |
 | Extra lakes | `Lakes.cs` | Off unless asked for |
 | Water map | `Water.cs` | Sea, lakes, rivers, channels, with level and direction. Rivers that rise or end nowhere are reported, and such a world cannot be saved |
 | Climate | `Climate.cs` | Pressure, wind, rain and temperature once more, on the finished ground |
@@ -28,7 +29,7 @@ Seed 0 skips the first two and reads `Config/WorldLab/Land.bytes` (`Tools~/World
 ## Files
 Formats: `Scripts/WorldLab/WORLD_LAB.md`, their one home. Besides the three `.bytes`, a save writes `Places.txt` (WorldLab's buttons) and `Saved.json` (the settings it was made with).
 
-The world that was there moves to `Config/WorldLab/History~/<date time>/`. The three newest stay. **A folder with any other name is never touched: rename one to keep it.** `BD` is the first chosen world, without ice. To bring one back, close Play and copy its files over those in `Config/WorldLab`.
+The world that was there moves to `Config/WorldLab/History~/<date time>/`. The three newest stay. **A folder with any other name is never touched: rename one to keep it.** `BD` is the first chosen world, without ice and with "River bends" 0. Its deltas had a hard rim in the sea that the program no longer makes. To bring one back, close Play and copy its files over those in `Config/WorldLab`.
 
 ## For programmers
 - `Core/` is plain C# without UnityEditor or graphics card, so the game can use it later.

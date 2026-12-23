@@ -53,7 +53,8 @@ By hand, in `Sky.asset` or the lab's panel: one choice (world, clear, cloudy, ra
 Rain, snow and storms keep the cloud they need, whatever the cover says. Fog: see Air.
 - For the game: `SkyWeather.RainAt / SnowAt / TemperatureAt(world)`, `Wetness`, `Struck` (lightning), `TriggerLightning()`, `GroundHeight` (where there are no
   colliders). No clouds, no rain.
-- Drops and flakes round the camera follow `_WindTex`; colliders keep them off (`shelter`). Curtains far away are marched at a quarter of the size; seen from the dry they are darker and stand apart as shafts.
+- Drops and flakes round the camera follow `_WindTex`; colliders keep them off (`shelter`). Snow falls in three depths (2.75 particles for each of `flakes`; `nearFlakes` more within 12 m): a few big soft flakes within 4 m, single ones to some 12 m, sheets of up to six
+  each to 30 m, and beyond that a veil in three blowing layers (`SkySnowOver` in the composite; at the heaviest one sees some 200 m), with streaks of flakes from 16 to 80 m. Flakes are nearly twice as light as the veil, before sky and land. Temporal anti-aliasing would leave a tenth of every small flake, grain and drop: `SkyPrecip.Mark` writes a motion vector that leaves the picture where they are seen, so it keeps no history there (all flakes and grains, half the drops). The veil and the sheets go where the camera is under a roof. Curtains far away are marched at a quarter of the size; seen from the dry they are darker and stand apart as shafts.
 - Lightning is seen for `boltSeconds` (0.55): a leader in uneven steps, the stroke, one or two weaker ones in the same channel, a channel that cools and breaks up. At most three
   flashes in any second, each weaker; the button waits its turn too.
 - While a storm is over the camera one ground strike in eight (`nearStrikes`) comes down 15-150 m away (`SkyStrike`, shader `SkyStrike`). When, how far and at what angle is the
@@ -62,6 +63,11 @@ Rain, snow and storms keep the cloud they need, whatever the cover says. Fog: se
   A pit in soft snow, a small crater in sand, nothing on soil. `SkyLab`: "strike near". There is no thunder; `Struck` has place and strength for one.
 - A strike lights the scene through the ambient probe for its frames; drops add it themselves. `reducedFlashes`: a slow glow, no flash on the land.
 - Under a closed cover the eye opens (`SkySystem.OvercastOpens`) and the sky's light on the land turns grey and weaker (`overcastDims`).
+
+- `_SkyCloudData.y`, how far the cloud is, is averaged over the frames like the colour: a flash lights the cloud by its place, and one frame's rays alone showed as a comb.
+- After a cut (camera, hour, `SkyWeather.Jump`) the clouds are drawn twice in each of the first two frames: twice their cost there.
+- Another weather: `SkyWeather.Hurry()` in two seconds, the old picture dissolves into the new one (buttons, sliders), `SkyWeather.Jump()` in one frame, for a cut. Do not switch the `SkySystem` off and on for it.
+  `SkyWeather` ticks before `SkyClouds`, so the clouds of a frame are the weather's of that frame.
 
 ## The clouds' shadow
 `SkyShadow`, ticked by `SkyAir`, makes a 512 x 512 map a frame of the light the clouds let through (32 km across, fixed to the world). Every lit shader reads it itself:
@@ -96,11 +102,12 @@ next to nothing, else wet plains look like a lake. No keyword, no sampler, a few
   Settings `fogAmount`, `fogHeight`, `fogDrift`. A transparent shader calls `SkyApplyFog` of `Shaders/Sky/SkyFog.hlsl`; none does yet. Pictures and ms without the Editor: `Tools~/SkyHarness/fog_picture.py`.
 - Dust storms (`SkyDust`, `SkyDust.compute`, `SkyDust.hlsl`): `DustStorm` finds the front in the weather's dust along the wind and follows it; a thunderstorm's gust makes a wall, wind alone thickens the air without
   one. The way it runs stays while there is dust. The storm (22 x 2.7 km, 3.2 high) is baked in the frame of its front, a sixteenth a frame, and shown when it is whole. Each camera marches what is farther than 300 m
-  at a quarter of its size and fills a volume (a sixteenth, 48 slices) with the rest; the composite lays both on after the fog, with streamers over the ground and grains near the eye. The far part's air is as far as
+  at a quarter of its size and fills a volume (a sixteenth, 48 slices) with the rest; the composite lays both on after the fog, with streamers over the ground (only up to half a metre over the land as `DustGround` knows it: 128 x 128 heights round the camera, asked for 0.04 ms a frame; no streamers where nobody knows it; `SkyDust.Streamers` turns them off) and grains near the eye. The far part's air is as far as
   what is seen of it lies on average, not as its first wisp does: that made hard dark patches. Inside, clouds take half their steps. No dust: no passes, no textures, one test in the composite. Settings `dustAmount`, `dustSteps`.
-  `SkyDust.Here` is 0..1 at the camera; sand prints wear faster with it.
+  `SkyDust.Here` is 0..1 at the camera; sand prints wear faster with it. `SkyDust.Summon(place, strength, distance, seconds)` calls a storm: distance 0 is over the place in 3 s, 350 m is there in 12; from 4.5 km a wall rises at the horizon and is there in some 46; `CallOff` ends it.
   From 4.5 km on thin dust runs ahead of a wall (`DustStorm.Veil`). Where the dust is thick (`SkyDust.Cover`) no rain or snow falls (`SkyDust.RainLeft`: drops, wet ground, `RainAt`), and the particles' box holds sand instead: grains
-  that hop, puffs torn off where the ground falls away before the wind (`SkyPrecip`; `sandGrains`, `sandPuffs`, `sandSize`). They come and go by their share of the particles. Gust ribbons take the dust's colour and nearly go. The eight point and spot lights that matter most light the dust of the first 300 m (`SkyDust.Lamps`, without shadows); grains and puffs take no light from them, and transparent things are not covered yet (`SkyDustThrough` is there for them).
+  that hop, puffs torn off where the ground falls away before the wind (`SkyPrecip`; `sandGrains`, `sandPuffs`, `sandSize`). They come and go by their share of the particles. Grains (two for each of `sandGrains`), puffs and, near the camera, the streamers go with `_WindTex`, so whirls and wakes show in the sand; they rise where it runs together. Now and then a gust shuts the view for a second or two.
+  Dust devils: if the wind publishes `_WindStorm` and `_WindDevils`, each gets a ragged column in the near air and a ring of grains (`SkyDust.Devils` reads them by name; without them nothing happens). Gust ribbons take the dust's colour and nearly go. The eight point and spot lights that matter most light the dust of the first 300 m (`SkyDust.Lamps`, without shadows); grains and puffs take no light from them, and transparent things are not covered yet (`SkyDustThrough` is there for them).
 - Beams between leaves (`SkyLeafRays`, `SkyLeafRays.compute`): the main light's shadow map becomes a small volume along the light (how much comes through a
   column a quarter of a metre wide, 60 m of them before the camera), so that the gaps between single leaves melt together and the big ones stay; a march of 12 steps for each 4 x 4 pixels goes through it, in a thin haze that is always there: weak in dry air
   under a high sun, more with a low sun, humidity, wet ground and fog, strongest towards the light. A beam is a gap with shade round it and 3 m

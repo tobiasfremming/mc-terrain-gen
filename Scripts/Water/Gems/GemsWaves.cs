@@ -140,15 +140,23 @@ public static class GemsWaves
         }
     }
 
+    // ---- waves the wind raises on a lake. How long they are (m) after it has blown at `wind` m/s over `fetch` m of open water: the measured law for short fetches
+    // (Bretschneider; g T / U = 7.54 tanh(0.077 (g F / U^2)^0.25), L = g T^2 / 2 pi) comes to 0.0171 U sqrt(F) while they are young, and on a lake they always are.
+    public const float Fetch = 0.0171f;
+    public static float Peak(float wind, float fetch) => Fetch * wind * Mathf.Sqrt(Mathf.Max(fetch, 0f));
+    public static float Raised(float peak, float length) { float x = Mathf.Clamp01((peak / length - 0.55f) / 0.65f); return x * x * (3f - 2f * x); }
+    public static readonly float[] Upwind = { 1f, 2.5f, 5f, 10f, 20f, 40f, 80f };   // m: where it looks for the shore the wind comes from
+
     // Equations 9 to 12 at rest position p. `edge` is the mesh's edge length there (0 = no filter), `calm` the depth fade 0..1.
     // Qi = Q / (k A n), so Qi A = Q / (k n): the sum of Qi k A never passes Q <= 1, and the crests never loop.
     // Low waves are held to MaxSideways x their height as well (not in the chapter): nearly flat water would otherwise slosh from side to side.
-    public static Vector3 Displace(GemsWave[] w, GemsWaveSettings s, Vector2 p, float calm, float edge, out Vector3 normal)
+    // peak (m): only for the waves of a lake: the length of those the wind has raised here; longer ones are not there yet. Below 0: all of them.
+    public static Vector3 Displace(GemsWave[] w, GemsWaveSettings s, Vector2 p, float calm, float edge, out Vector3 normal, float peak = -1f)
     {
         Vector3 at = new Vector3(p.x, 0f, p.y), B = Vector3.right, T = Vector3.forward;
         for (int i = 0; i < w.Length; i++)
         {
-            float k = K(w[i].length), keep = w[i].Envelope(s.fade) * calm * EdgeFilter(w[i].length, edge);
+            float k = K(w[i].length), keep = w[i].Envelope(s.fade) * calm * EdgeFilter(w[i].length, edge) * (peak < 0f ? 1f : Raised(peak, w[i].length));
             float a = s.ampOverLen * w[i].length * keep, qa = Mathf.Min(s.steepness / (k * w.Length) * keep, MaxSideways * a);
             Vector2 d = w[i].dir;
             float x = k * (d.x * p.x + d.y * p.y) + w[i].phase, sin = Mathf.Sin(x), cos = Mathf.Cos(x);
@@ -167,12 +175,12 @@ public static class GemsWaves
     }
 
     // The height over a world point: the surface moves sideways too, so step back to the rest position that ends up here.
-    public static float HeightAt(GemsWave[] w, GemsWaveSettings s, Vector2 world, Func<Vector2, float> calm)
+    public static float HeightAt(GemsWave[] w, GemsWaveSettings s, Vector2 world, Func<Vector2, float> calm, float peak = -1f)
     {
         Vector2 p = world; Vector3 at = Vector3.zero;
         for (int i = 0; i < 6; i++)
         {
-            at = Displace(w, s, p, calm(p), 0f, out _);
+            at = Displace(w, s, p, calm(p), 0f, out _, peak);
             p += world - new Vector2(at.x, at.z);
         }
         return at.y;

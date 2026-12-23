@@ -24,7 +24,7 @@ namespace WorldBuild
         {
             var clock = Stopwatch.StartNew(); void Tell(float f, string t) { stop.ThrowIfCancellationRequested(); progress?.Invoke(f, t); }
             var w = Erosion.Run(land, s, (f, t) => progress?.Invoke(0.8f * f, t), stop);
-            Tell(0.80f, "Valley floors"); Shape.Floors(w, s);
+            Tell(0.80f, "Rivers wander"); Meanders.Carve(w, s); Tell(0.81f, "Valley floors"); Shape.Floors(w, s);
             if (s.ice > 0f || s.lakes > 0) { Tell(0.82f, "Glaciers and lakes"); Ice.Carve(w, s); Lakes.Carve(w, s); }
             Tell(0.86f, "Deltas and sand"); Shape.Deltas(w, s);
             Tell(0.90f, "Water map"); var r = new BuildResult { world = w, water = Water.Make(w, s) }; r.problems = Water.Check(w, r.water);

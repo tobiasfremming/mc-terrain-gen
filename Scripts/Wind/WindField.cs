@@ -64,6 +64,11 @@ public class WindField : MonoBehaviour
     [System.NonSerialized] public System.Func<float, float, float> ground;
     public WindMode Mode => settings == null || settings.windFluidCompute == null || settings.fluidCompute == null ? WindMode.Cheap : mode ?? settings.mode;
     public WindFluid Fluid => _fluid;   // null in Cheap mode
+    // A storm set by the scene (tests, a scene without a WindSystem). Null: the WindSystem's.
+    [System.NonSerialized] public StormAt? storm;
+    // How stormy it is at the target, as of the last Step (WindStorm.cs).
+    public StormAt Storm => _storm;
+    public int Devils => _devils.Count;
 
     static WindField s_instance;
     public static WindField Instance => s_instance;
@@ -107,6 +112,7 @@ public class WindField : MonoBehaviour
         kBenders = Shader.PropertyToID("_Benders"), kBenderCount = Shader.PropertyToID("_BenderCount"),
         kBenderParams = Shader.PropertyToID("_BenderParams"),
         kDt = Shader.PropertyToID("_Dt"),
+        kStorm = Shader.PropertyToID("_Storm"), kStormDevils = Shader.PropertyToID("_StormDevils"), kDevilsNow = Shader.PropertyToID("_WindStorm"), kDevils = Shader.PropertyToID("_WindDevils"),
         // the layered wind (WindBase.hlsl)
         kBasePrev = Shader.PropertyToID("_WindBasePrev"), kBaseNext = Shader.PropertyToID("_WindBaseNext"),
         kBaseOriginPrev = Shader.PropertyToID("_WindBaseOriginPrev"), kBaseOriginNext = Shader.PropertyToID("_WindBaseOriginNext"),
@@ -145,6 +151,8 @@ public class WindField : MonoBehaviour
     Vector2Int _windTexel, _interactTexel;      // min-corner texel index (origin / texel size)
     Vector4 _origin, _originPrev, _iorigin, _ioriginPrev;
     bool _hasPrev;
+    StormAt _storm; readonly WindDevils _devils = new WindDevils(11);
+    bool _stormFluid, _fluidFresh; float _fluidIn = 1f;   // Cheap mode with the fluid only in a sandstorm: on, new, how much of it is let in
     bool _published;   // Step has set the shader globals (Dispose zeroes them)
 
     public float WindTime => (float)_time;
@@ -208,7 +216,7 @@ public class WindField : MonoBehaviour
     {
         if (_published)
         {
-            _published = false;
+            _published = false; _devils.Clear(); _storm = default; WindStorm.Clear();
             Shader.SetGlobalVector(kWindOrigin, Vector4.zero);
             Shader.SetGlobalVector(kBaseParams, Vector4.zero);
             Shader.SetGlobalVector(kWindOriginPrev, Vector4.zero);
@@ -279,8 +287,14 @@ public class WindField : MonoBehaviour
         if (settings == null || settings.compute == null || !SystemInfo.supportsComputeShaders) return false;
         int res = Mathf.Clamp(settings.resolution, 8, 1024);
         int ires = Mathf.Clamp(settings.interactResolution, 8, 2048);
-        int wres = Mode == WindMode.Fluid ? res * Mathf.Clamp(settings.fluid.cellsPerTexel, 1, 4) : res;
-        bool fluid = Mode == WindMode.Fluid;
+        bool fluid = Mode == WindMode.Fluid || _stormFluid;
+        int wres = fluid ? res * Mathf.Clamp(settings.fluid.cellsPerTexel, 1, 4) : res;
+        if (_stormFluid && _fluid == null && _hasPrev || _stormLeft)
+        {
+            // only the fluid comes or goes, in the middle of a storm: the grass keeps its motion
+            _stormLeft = false;
+            if (_cs == settings.compute && res == _res && ires == _ires && _wind[0] != null && _wind[0].IsCreated() && fluid != (_fluid != null)) SwapFluid(fluid, wres);
+        }
         if (_cs != settings.compute || wres != _wres || fluid != (_fluid != null) || res != _res || ires != _ires || _wind[0] == null || !_wind[0].IsCreated())
         {
             Release();
@@ -305,6 +319,32 @@ public class WindField : MonoBehaviour
         }
         _rng ??= new System.Random(settings.seed);
         return true;
+    }
+
+    bool _stormLeft;
+    void SwapFluid(bool fluid, int wres)
+    {
+        _fluid?.Dispose(); _fluid = null;
+        if (_drive != null) { _drive.Release(); DestroyImmediate(_drive); _drive = null; }
+        var active = RenderTexture.active;
+        for (int i = 0; i < 2; i++) { var to = MakeRt("WindTex" + i, wres); Graphics.Blit(_wind[i], to); _wind[i].Release(); DestroyImmediate(_wind[i]); _wind[i] = to; }
+        RenderTexture.active = active; _wres = wres;
+        if (fluid) { _drive = MakeRt("WindDrive", _res); _fluid = new WindFluid(settings.windFluidCompute, settings.fluidCompute, wres, settings.extent); _fluidFresh = true; }
+    }
+
+    // The storm at the target, its dust devils, and whether a Cheap scene has the fluid now.
+    void Storms(float dt, Vector3 at, WindSystem layered, Vector2 wind)
+    {
+        var s = settings.storm;
+        System.Func<float, float, float> under = ground ?? (layered != null ? layered.SceneGround : null);
+        _devils.Step(dt, new Vector2(at.x, at.z), wind, s.devils > 0 ? _storm.sand * _storm.share : 0f, s, under, at.y - eyeHeight);
+        WindStorm.Publish(_storm, _devils);
+
+        if (Mode == WindMode.Fluid) { _fluidIn = 1f; _stormFluid = false; return; }
+        bool may = s.fluidInSandstorm && settings.windFluidCompute != null && settings.fluidCompute != null;
+        _fluidIn = Mathf.MoveTowards(_stormFluid ? _fluidIn : 0f, may && _fluid != null ? StormAt.Smooth(0.05f, 0.4f, _storm.sand) : 0f, dt / 3f);
+        if (!_stormFluid) _stormFluid = may && _storm.sand > 0.05f;
+        else if (_fluidIn <= 0f && _storm.sand < 0.03f || !may && _fluidIn <= 0f) { _stormFluid = false; _stormLeft = true; }
     }
 
     static RenderTexture MakeRt(string name, int res)
@@ -368,19 +408,27 @@ public class WindField : MonoBehaviour
             speed = gvec.magnitude;
             dir = speed > 0.05f ? gvec / speed : _hasDir ? _dir : dir;
         }
+        _storm = storm ?? (layered != null ? layered.StormHere(tp.x, tp.z) : default);
+        if (layered == null && _storm.share > 0f)
+        {
+            float to = _storm.Raise(speed, _storm.mean / WindStorm.TextureMean * strengthScale, 0f);
+            _noiseSpeed *= to / Mathf.Max(speed, 0.01f); speed = to; gvec = dir * to;
+        }
+        Storms(dt, tp, layered, gvec);
         // a turning wind turns the gust pattern about the target instead of sliding it there
         if (_hasDir && dir != _dir) RebaseGust(new Vector2(tp.x, tp.z), _dir, dir, ref _gustScroll, ref _gustAcross);
         _dir = dir; _gvec = gvec; _hasDir = true;
         Vector3 scroll = s.pressureScroll;
         float drift = layered != null ? DriftCap(speed, s.globalSpeed) : 1f;
+        double run = _storm.share > 0f ? Mathf.Lerp(1f, DriftCap(speed, WindStorm.Run), _storm.share) : 1.0;   // the gusts, and all but the large layer
         for (int l = 0; l < 3; l++)
         {
             // the large layer goes with the wind; what the others run ahead of it by stops growing past globalSpeed (else strong wind buzzes)
-            double rate = 1.0 + (scroll[l] - 1.0) * drift;
+            double rate = (l == 0 ? 1.0 : run) + (scroll[l] - 1.0) * drift;
             _advX[l] += gvec.x * rate * dt;
             _advZ[l] += gvec.y * rate * dt;
         }
-        _gustScroll += speed * (double)dt;
+        _gustScroll += speed * run * dt;
         // fine noise: fineNoiseSpeed x the global wind, in cells, wrapped by the noise's period (seamless: the hash repeats)
         double fineStep = s.fineNoiseSpeed * drift * (double)dt / s.fineNoiseScale;
         _fineX = WrapFine(_fineX + gvec.x * fineStep);
@@ -433,7 +481,7 @@ public class WindField : MonoBehaviour
         _cs.SetVector(kGlobal, new Vector4(gvec.x, gvec.y, _noiseSpeed, strengthScale));
         var inv = new Vector3(1f / s.pressureScaleLarge, 1f / s.pressureScaleMid, 1f / s.pressureScaleSmall);
         _cs.SetVector(kPressure, new Vector4(s.pressureGain, s.coriolis, s.pressureSoftness, s.pressureWarp));
-        _cs.SetVector(kPressureInv, new Vector4(inv.x, inv.y, inv.z, layered != null ? s.frontStrength : 0f));
+        _cs.SetVector(kPressureInv, new Vector4(inv.x, inv.y, inv.z, layered != null ? Mathf.Lerp(s.frontStrength, s.storm.squalls, _storm.share) : 0f));
         _cs.SetVector(kPressureW, new Vector4(s.pressureWeights.x, s.pressureWeights.y, s.pressureWeights.z, 0f));
         _cs.SetInts(kOctaves, PressureOctaves(s.pressureScaleLarge, texel), PressureOctaves(s.pressureScaleMid, texel),
             PressureOctaves(s.pressureScaleSmall, texel), 0);
@@ -453,7 +501,10 @@ public class WindField : MonoBehaviour
         int substeps = Mathf.Clamp(Mathf.CeilToInt(dt * 120f), 1, 12);   // <= 1/120 s per spring step
         SpringCoefficients(s.responseHz, s.responseDamping, out float springK, out float springC);
         _cs.SetVector(kSpring, new Vector4(springK, springC, s.maxDisplacement, substeps));
-        _cs.SetVector(kLean, new Vector4(s.leanMaxDeg * Mathf.Deg2Rad, 1f / (s.leanU0 * s.leanU0), 0f, 0f));
+        float leanU0 = _storm.share > 0f ? Mathf.Lerp(s.leanU0, Mathf.Max(s.leanU0, s.storm.leanU0), _storm.share) : s.leanU0;
+        _cs.SetVector(kLean, new Vector4(s.leanMaxDeg * Mathf.Deg2Rad, 1f / (leanU0 * leanU0), 0f, 0f));
+        _cs.SetVector(kStorm, new Vector4(_storm.share, Mathf.Max(_storm.most, 1f) * strengthScale, Mathf.Lerp(s.storm.veer.x, s.storm.veer.y, _storm.sand) * Mathf.Deg2Rad, WindStorm.NoiseKept));
+        _cs.SetFloat(kStormDevils, _fluid == null && _devils.Count > 0 ? 1f : 0f); _cs.SetVector(kDevilsNow, WindStorm.Now); _cs.SetVectorArray(kDevils, WindStorm.Devils);
         _cs.SetInt(kBenderCount, _benderCount);
         _cs.SetVector(kBenderParams, new Vector4(s.benderTrailTaper, 0f, 0f, 0f));
         _cs.SetFloat(kDt, dt);
@@ -479,7 +530,8 @@ public class WindField : MonoBehaviour
         if (_fluid != null)
         {
             _fluid.ground = ground;
-            _fluid.Run(_drive, _origin, windShift * (_wres / _res), !_hasPrev, dt, s.fluid, this, _wind[_cur]);
+            _fluid.Run(_drive, _origin, windShift * (_wres / _res), !_hasPrev || _fluidFresh, dt, s.fluid, this, _wind[_cur], _storm, s.storm, _fluidIn);
+            _fluidFresh = false;
         }
         _cs.SetVector(kOrigin, _origin);   // the spring reads the published wind
 
@@ -516,7 +568,7 @@ public class WindField : MonoBehaviour
         Shader.SetGlobalVector(kBaseOriginPrev, baseOriginPrev);
         Shader.SetGlobalVector(kBaseOriginNext, baseOriginNext);
         Shader.SetGlobalVector(kBaseParams, baseParams);
-        Shader.SetGlobalVector(kWindGrass, new Vector4(s.leanMaxDeg * Mathf.Deg2Rad, 1f / (s.leanU0 * s.leanU0), 1f / s.leanU0, 0f));
+        Shader.SetGlobalVector(kWindGrass, new Vector4(s.leanMaxDeg * Mathf.Deg2Rad, 1f / (leanU0 * leanU0), 1f / leanU0, 0f));
         Shader.SetGlobalVector(kWindGrassBob, new Vector4(s.bobHz, s.bobAmp, s.bobWindAmp, s.flutterHz));
         Shader.SetGlobalVector(kWindGrassFlutter, new Vector4(s.flutterAmp, s.flutterGustAmp, s.flutterTwist, 0f));
         Shader.SetGlobalVector(kWindFine, _fine);

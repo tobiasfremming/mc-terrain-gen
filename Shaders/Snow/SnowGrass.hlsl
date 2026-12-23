@@ -30,6 +30,7 @@ SnowOnGrass SnowOnGrassRead(uint w)
     return s;
 }
 
+float _SnowGrassSand;       // 0..1 how much of what lies here is sand: only CSCull knows it
 float SnowGrassHash(int2 c, uint seed) { return GrassHash01((uint)c.x * 0x8da6b343u ^ (uint)c.y * 0xd8163841u ^ seed); }
 
 SnowOnGrass SnowOnGrassAt(Blade b, float3 eye)
@@ -68,11 +69,19 @@ SnowOnGrass SnowOnGrassAt(Blade b, float3 eye)
         }
         [branch] if (near < 1.0 && _SnowTrailAt.w > 0.0) o.trod = max(o.trod, (1.0 - near) * smoothstep(0.15, 0.45, SnowTrailOnce(xz + 0.3 * (float2(own, tuft) - 0.5), eye.xz)));
         o.stiff *= 1.0 - o.trod;
+        // a drift of sand: it weighs them down as it comes up, and none stays standing out of it
+        float dust = 0.0;
+        [branch] if (_SnowGrassSand > 0.0)
+        {
+            float heap = max(cover - layer, 0.0) * _SnowGrassSand, of = heap / max(h, 0.05) + 0.16 * (tuft - 0.5) * saturate(20.0 * heap); o.stiff *= 1.0 - _SnowGrassSand;
+            o.bow = max(o.bow, 0.8 * smoothstep(0.08, 0.35, of)); o.lie = max(o.lie, smoothstep(0.28, 0.62, of)); dust = smoothstep(0.004, 0.05, heap);
+        }
         o.lie = max(o.lie * (1.0 - o.stiff), o.trod); o.bow = max(o.bow * (1.0 - 0.8 * o.stiff), o.trod);
 
         // What of it shows. A frozen tuft is one that was high enough.
         float grows = lerp(1.0, clamp((cover + 0.10 + 0.14 * own) / max(h, 0.05), 1.0, 1.6), o.stiff);
         o.height = grows * SnowBladeShows(SnowBladeStands(grows * h, o.bow, o.lie), cover);
+        o.stiff = max(o.stiff, 0.43 * dust);      // 3 of 7: in sand it says how dusty the blade is (Grass.shader)
     }
     return o;
 }

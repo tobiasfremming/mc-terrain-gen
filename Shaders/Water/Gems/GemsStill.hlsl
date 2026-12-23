@@ -39,6 +39,20 @@ float GemsWaveDepth(float2 p, float level, float ground) { return level - ground
 float _GemsSea;   // height of the sea (m, world)
 float GemsOpen(float level) { float over = level - _GemsSea; return smoothstep(0.45, 0.0, over) * smoothstep(-2.0, -1.0, over); }
 
+// The real wind round the camera (Scripts/Wind/WindField.cs), gusts, swirls and shock waves and all: xy m/s, z how much it counts, 0 = nobody knows: no WindField
+// here, past the edge of its map, or water that the wind does not reach.
+#ifndef MC_WIND_COMMON_INCLUDED
+Texture2D _WindTex; float4 _WindOrigin, _WindGlobal;
+#endif
+float _GemsWindy;   // how much the wind does to the small waves
+float3 GemsWindAt(float2 p)
+{
+    float2 uv = (p - _WindOrigin.xy) / max(_WindOrigin.w, 1e-3), rim = abs(uv - 0.5); float known = smoothstep(0.495, 0.42, max(rim.x, rim.y)) * step(1e-3, _WindOrigin.w) * saturate(_GemsWindy);
+    float3 wind = 0.0;
+    [branch] if (known > 0.0) wind = float3(_WindTex.SampleLevel(gems_linear_clamp_sampler, uv, 0).rg, known);
+    return wind;
+}
+
 // Patterns that ride a current: two takes, each carried along for GEMS_CARRY seconds and then set back while the other one shows.
 #define GEMS_CARRY 2.0
 void GemsCarry(float2 p, float2 flow, float seconds, out float2 a, out float2 b, out float mixing)

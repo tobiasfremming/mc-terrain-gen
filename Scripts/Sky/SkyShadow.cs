@@ -32,7 +32,7 @@ public sealed class SkyShadow : IDisposable
     // strength 0..1: SkyAirSettings.cloudShadows.
     public void Tick(in SkyFrame f, CommandBuffer cmd, SkyClouds clouds, Vector3 cloudLight, Vector3 sceneLight, float strength)
     {
-        strength *= Same(sceneLight, cloudLight);
+        strength *= Same(sceneLight, cloudLight) * SkyWeather.Through;
         if (_cs == null || clouds == null || !clouds.Visible || strength <= 0f) { Off(); return; }
         float low = float.MaxValue, top = 0f;
         foreach (var l in clouds.Layers)

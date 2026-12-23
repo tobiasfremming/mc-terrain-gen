@@ -31,6 +31,7 @@ Shader "MarchingCubes/GemsWater"
         float4 _GemsDepths;        // x depth where the waves are still (below 0: they lap up the shore), y where they reach full height,
                                    // z depth of full cover (sea), w depth of full reflection
         float4 _GemsTile;          // x 1 / metres per repeat of the small waves, y share of the second, larger sample, z small-wave strength, w wind patches 0..1
+        float _GemsRestless;       // the small waves of water that does not run
         float4 _GemsWind;          // xy the wind's direction (world x, z), z seconds
         float4 _GemsLocal[2];      // captures of their own near pools: xyz where, w radius (0 = none)
         float4 _GemsProbe;         // xyz where the surroundings were captured, w the sphere's radius (0 = no correction)
@@ -59,14 +60,27 @@ Shader "MarchingCubes/GemsWater"
         {
             float4 positionCS : SV_POSITION;
             float3 positionWS : TEXCOORD0;
-            float3 rest : TEXCOORD1;    // xy rest position (world x, z), z fog
+            float4 rest : TEXCOORD1;    // xy rest position (world x, z), z fog, w length of the waves the wind has raised here on inland water (m)
             float4 more : TEXCOORD2;    // x depth fade, y edge length, z storey, w still level; of a fall: x strength, y how steep, z 3, w the lip's height
             float4 fall0 : TEXCOORD3; float4 fall1 : TEXCOORD4; float fall2 : TEXCOORD5;   // half its width (m). The others as above, but fall1.w = metres out from the lip
         };
 
+        // How long the waves are that the wind raises on inland water here: it looks upwind for the shore. As GemsWater.LakePeak.
+        float LakePeak(float2 p, float level, float ground, bool upper)
+        {
+            float deep = level - ground, share = 1.0 - GemsOpen(level); if (_GemsBlow.z <= 0.0 || deep <= 0.02 || share <= 0.0) return 0.0;
+            const float at[7] = { 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0 }; float fetch = 0.0, wet = 1.0, was = 0.0;
+            [loop] for (int i = 0; i < 7 && wet > 0.01; i++)
+            {
+                float2 o = p - _GemsBlow.xy * at[i], l = GemsLevels(o); float there = upper ? l.y : l.x;
+                wet *= smoothstep(0.02, 0.4, there - SAMPLE_TEXTURE2D_LOD(_GemsGround, sampler_GemsGround, GemsUv(o), 0).r) * smoothstep(0.5, 0.2, abs(there - level)); fetch += wet * (at[i] - was); was = at[i];
+            }
+            return min(_GemsBlow.z * sqrt(fetch), deep * 5.0) * share * (1.0 - smoothstep(0.3, 1.2, length(GemsFlow(p).xy)));   // in the shallows they break, and a fast stream carries none
+        }
+
         Varyings Vert(Attributes v)
         {
-            Varyings o; o.fall0 = 0; o.fall1 = 0; o.fall2 = 0;
+            Varyings o; o.rest = 0; o.fall0 = 0; o.fall1 = 0; o.fall2 = 0;
             float2 p = TransformObjectToWorld(v.positionOS.xyz).xz, levels = GemsLevels(p);
             [branch] if (v.uv.y > 2.5)
             {
@@ -82,6 +96,8 @@ Shader "MarchingCubes/GemsWater"
             if (_GemsView == 2.0) calm = 0.0;
             float3 B, T, at = float3(p.x, 0, p.y);
             [branch] if (calm > 0.001 && v.uv.x * 2.0 < _GemsLongest) at = GemsDisplace(p, calm, v.uv.x, B, T);
+            o.rest.w = _GemsStill > 0.5 && _GemsView != 2.0 ? LakePeak(p, level, ground, v.uv.y > 0.5) : 0.0;
+            [branch] if (o.rest.w > 0.3) { float3 bl, tl; at += GemsDisplaceLake(p, o.rest.w, 0.3, bl, tl) - float3(p.x, 0.0, p.y); }
             // the fine square has room for what bodies stir up; towards its edge it becomes like the coarser water round it
             if (_GemsStill > 1.5) { float2 rim = abs(p - _GemsNear.xy); at.y += GemsStirred(p).x * smoothstep(_GemsNear.z - 0.3, _GemsNear.z - 2.0, max(rim.x, rim.y)); }
             at.y += level + (v.uv.y > 0.5 ? 0.0 : GemsRings(p, _GemsFoamAt.xyz, _GemsWind.z).x);
@@ -135,7 +151,7 @@ Shader "MarchingCubes/GemsWater"
         float3 SlopesInland(float2 a, float2 b, float mixing, float speed)
         {
             float3 s = lerp(Slopes(a * 3.0), Slopes(b * 3.0), mixing);
-            float keep = (0.5 + 0.45 * speed) / sqrt(mixing * mixing + (1.0 - mixing) * (1.0 - mixing));
+            float keep = lerp(_GemsRestless, 1.0, smoothstep(0.04, 0.5, speed)) * (0.5 + 0.45 * speed) / sqrt(mixing * mixing + (1.0 - mixing) * (1.0 - mixing));
             return s * float3(keep, keep, keep * keep);
         }
         // The web drawn out along the current.
@@ -190,6 +206,7 @@ Shader "MarchingCubes/GemsWater"
             if (over) current.xy = lerp(current.xy, i.fall1.xy * i.fall1.z, gone);
             float3 B = float3(1, 0, 0), T = float3(0, 0, 1);
             [branch] if (!over && i.more.x > 0.001 && i.more.y * 2.0 < _GemsLongest) GemsDisplace(p, i.more.x, i.more.y, B, T);
+            [branch] if (!over && i.rest.w > 0.3) { float3 bl, tl; GemsDisplaceLake(p, i.rest.w, 0.008 * far, bl, tl); B += bl - float3(1, 0, 0); T += tl - float3(0, 0, 1); }
             float bunch = 1.0 - (B.x * T.z - B.z * T.x), lift = i.positionWS.y - level;
             float thick = 0.0;   // on a steep place: the metres of water on it, which a look straight at it would not find
             [branch] if (open < 0.999)
@@ -213,7 +230,9 @@ Shader "MarchingCubes/GemsWater"
             float3 N0 = normalize(cross(T, B)); B = normalize(B); T = normalize(T);
 
             float2 qa, qb; float mixing, speed = length(current.xy); GemsCarry(p, current.xy, _GemsWind.z, qa, qb, mixing);
-            float gust = lerp(Patches(p), 1.0, saturate(far / 500.0 - 0.2));
+            // Near the camera the wind that really blows there, elsewhere patches that look like it.
+            float3 wind = GemsWindAt(p); float ruffled = smoothstep(0.8, 9.0, length(wind.xy));
+            float gust = lerp(lerp(Patches(p), 1.0, saturate(far / 500.0 - 0.2)), lerp(0.22, 1.65, ruffled), wind.z), gustIn = lerp(1.0, lerp(0.25, 2.0, ruffled), wind.z);
             float2 ride = _GemsWind.xy * _GemsWind.z;   // m per m/s: what drifts with the wind has come this far
             float4 map = SAMPLE_TEXTURE2D(_GemsFoam, sampler_GemsFoam, (on - _GemsFoamRect.xy) * _GemsFoamRect.z);
             float2 rim = abs((p - _GemsFoamRect.xy) * _GemsFoamRect.z - 0.5);
@@ -228,7 +247,7 @@ Shader "MarchingCubes/GemsWater"
             }
             [branch] if (open < 0.999)
             {
-                float3 s = SlopesInland(qa, qb, mixing, speed);
+                float3 s = SlopesInland(qa, qb, mixing, speed) * float3(gustIn, gustIn, gustIn * gustIn);
                 slope += s * (1.0 - open);
                 web += lerp(WebInland(qa + s.xy * 0.12, current.xy), WebInland(qb + s.xy * 0.12, current.xy), mixing) * (1.0 - open);
             }
@@ -394,6 +413,8 @@ Shader "MarchingCubes/GemsWater"
             ZWrite On ZTest LEqual Cull Front
             HLSLPROGRAM
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
+            #pragma multi_compile _ _ADDITIONAL_LIGHTS
+            #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
             #pragma vertex Vert
             #pragma fragment Frag
 
@@ -434,7 +455,7 @@ Shader "MarchingCubes/GemsWater"
                 float3 light = GemsSkyLight(float3(0, 1, 0)) + GemsSun().color;
                 col = lerp(col, light * (0.16 + 0.5 * _GemsDeep), froth * 0.8);   // foam from below: the light comes through it, dimmed
                 float3 T = GemsThrough(f.far);
-                return half4(col * T + GemsDeepColour(at.y - eye.y * min(f.far, 6.0) * 0.5, eye) * (1.0 - T) + GemsShafts(_WorldSpaceCameraPos, eye, f.far, InterleavedGradientNoise(i.positionCS.xy, 0), f.far, 0.4 * smoothstep(0.72, 0.5, eye.y)), 1);
+                return half4(col * T + GemsLamps(_WorldSpaceCameraPos, eye, f.far, InterleavedGradientNoise(i.positionCS.xy, 0), GetNormalizedScreenSpaceUV(i.positionCS)) + GemsDeepColour(at.y - eye.y * min(f.far, 6.0) * 0.5, eye) * (1.0 - T) + GemsShafts(_WorldSpaceCameraPos, eye, f.far, InterleavedGradientNoise(i.positionCS.xy, 0), f.far, 0.4 * smoothstep(0.72, 0.5, eye.y)), 1);
             }
             ENDHLSL
         }

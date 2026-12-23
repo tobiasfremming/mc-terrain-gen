@@ -90,6 +90,17 @@ public sealed class SkyLeafRays
     }
     sealed class Data { public SkyLeafRays own; public Vector4 size, right, up, forward, eye, depthParams, air, fog, toLight, aim, map; public TextureHandle depth, shadow, fogSun, some, through, wide, mean, raw, lostRaw, light, lost; }
 
+    // The graph's own black 3D texture is never made under URP (TextureXR.Initialize is HDRP's): bound, it was a texture without a name, and an error in every Play.
+    static Texture3D s_noFog; static RTHandle s_noFogHandle;
+    static RTHandle NoFog()
+    {
+        if (s_noFog != null && s_noFogHandle != null) return s_noFogHandle;
+        s_noFogHandle?.Release();
+        s_noFog = new Texture3D(1, 1, 1, TextureFormat.RGBAHalf, false) { name = "Leaf rays, no fog", hideFlags = HideFlags.HideAndDontSave };
+        s_noFog.SetPixel(0, 0, 0, new Color(0f, 1f, 0f, 0f)); s_noFog.Apply(false, true);      // no light, all of it left
+        return s_noFogHandle = RTHandles.Alloc(s_noFog);
+    }
+
     // The view's rays and depth as SkyAir has them; fogOn and fogSun of SkyFog.Record.
     public Result Record(RenderGraph graph, ContextContainer frameData, Vector4 right, Vector4 up, Vector4 forward, Vector4 depthParams, TextureHandle fogSun, Vector4 fogOn)
     {
@@ -110,7 +121,7 @@ public sealed class SkyLeafRays
         Vector3 at = cd.camera.transform.position; float reach = Mathf.Min(_reach, cd.maxShadowDistance);
         d.own = this; d.size = new Vector4(w, h, fw, fh); d.right = right; d.up = up; d.forward = forward; d.eye = new Vector4(at.x, at.y, at.z, Steps); d.depthParams = depthParams;
         d.air = new Vector4(_haze, reach, 0.6f * reach, 1f / 60f); d.fog = fog ? fogOn : Vector4.zero; d.toLight = _toLight; d.aim = _aim;
-        d.depth = res.cameraDepthTexture; d.shadow = res.mainShadowsTexture; d.fogSun = fog ? fogSun : graph.defaultResources.blackTexture3DXR;
+        d.depth = res.cameraDepthTexture; d.shadow = res.mainShadowsTexture; d.fogSun = fog ? fogSun : graph.ImportTexture(NoFog());
         b.UseTexture(d.depth); b.UseTexture(d.shadow); b.UseTexture(d.fogSun); b.UseTexture(d.light, AccessFlags.WriteAll); b.UseTexture(d.lost, AccessFlags.WriteAll); b.UseTexture(d.some, AccessFlags.WriteAll);
         b.SetRenderFunc(static (Data r, ComputeGraphContext ctx) =>
         {

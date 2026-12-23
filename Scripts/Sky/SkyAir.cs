@@ -69,9 +69,9 @@ public sealed class SkyAir : ISkyModule
 
         _haze = new Vector4(s.hazeDistanceScale, s.hazeGain, 0f, 0f);
         if (s.fadeWorldEdge) { float end = s.worldEnd > 0f ? s.worldEnd : ChunkWorldEnd(); _haze.z = EdgeStart * end; _haze.w = end; }
-        float lunar = s.rays ? MoonPower(f.toSun.y, f.toMoon.y, f.moonLit, s.moonGain) : 0f;
+        float through = SkyWeather.Through, lunar = through * (s.rays ? MoonPower(f.toSun.y, f.toMoon.y, f.moonLit, s.moonGain) : 0f);
         bool solar = f.toSun.y >= -0.13f && (s.rayStrength > 0f || s.beamLift > 0f);
-        _rays = new Vector4(s.rayStrength, s.beamLift, s.shaftContrast, s.rays && _clouds && (solar || lunar > 0f) ? 1f : 0f);
+        _rays = new Vector4(through * s.rayStrength, through * s.beamLift, through * s.shaftContrast, s.rays && _clouds && (solar || lunar > 0f) ? 1f : 0f);
         _raysB = new Vector4(s.rayDistanceKm, lunar, s.raySteps, 0f);
 
         Shader.SetGlobalVector(HazeId, _haze);
@@ -152,7 +152,7 @@ public sealed class SkyAir : ISkyModule
         Shader.SetGlobalVector(NightEyeId, new Vector4(night * a.nightColourLoss, night * a.nightLandDim, s_darkTree, a.dayShadeMuted * SkyCelestial.Smooth(0.05f, 0.35f, f.toSun.y)));
         var clouds = sky != null ? sky.Get<SkyClouds>() : null; var weather = sky != null ? sky.Get<SkyWeather>() : null;
         float cover = _clouds && clouds != null ? Mathf.Clamp01(sky.Overcast / 0.75f) : 0f, height = 1f;
-        float places = _clouds && clouds != null && clouds.WeatherAir != null ? Mathf.Clamp01(f.settings.weather.overcastDims / 0.75f) : 0f;      // a front is grey from far off too
+        float places = _clouds && clouds != null && clouds.WeatherAir != null ? Mathf.Max(0.001f, SkyWeather.Through) * Mathf.Clamp01(f.settings.weather.overcastDims / 0.75f) : 0f;      // never 0: that is another way to colour it; a front is grey from far off too
         if (cover + places > 0f && weather != null)
         {
             Vector3 v = weather.Wind(0);

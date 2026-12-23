@@ -32,7 +32,7 @@ public struct CaveSite
 //   F4   lantern on/off (caves are dark: CaveLight, Task 7A); hold Y brighter, U dimmer (reach follows)
 //   Shift + F2, F5..F9 goes to the previous site of that kind.
 // The label at the top left reads "Cavern 3/12 - 140 m below the surface, 78 x 90 m, 28 m high".
-// Keys avoid the player's own (R digs, WASD, Q/E, Space, Shift) and the other labs' brackets.
+// Keys avoid the player's own (R digs, X builds up, WASD, Q/E, Space, Shift) and the other labs' brackets.
 //
 // Water (useWaterField, the default): the live water field (WaterField + WaterFieldSurfaceRenderer; WaterFieldDebugRenderer holds the lab keys) replaces the old
 // cave water (pour lakes, stream ribbons, fall sheets, drips: not built). Springs at the stream heads and fall tops;
@@ -891,6 +891,7 @@ public class CaveLab : MonoBehaviour
     void GoToStream()
     {
         if (useWaterField) { GoToSpring(); return; }
+        if (_gems != null) { GoToGemsStream(); return; }
         if (_caveStreams == null || !_caveStreams.Ready || _caveStreams.Rivers.RiverMidpoints.Count == 0) { _label = "No cave streams (yet)."; return; }
         var pts = _caveStreams.Rivers.RiverMidpoints;
         var field = FieldNow();
@@ -1072,12 +1073,34 @@ public class CaveLab : MonoBehaviour
     public WaterField Water => _water != null ? _water.Field : null;
     public IReadOnlyList<Vector3> WaterSprings => _springAt;
 
-    GemsCaveLake _gems;
+    GemsCaveLake _gems; TerrainModificationSystem _gemsMods;
+    void GemsDug(Bounds b, bool physical) { if (physical && _gems != null) _gems.Dug(b); }
     void StartGemsLake()
     {
         var f = FieldNow(); if (f == null) { Debug.LogError("[CaveLab] No physics field: no Gems lake."); return; }
-        var lakes = new List<GemsCaveLake.Lake>(); foreach (var (q, _) in LakeJobs(_net, _sites, caveLake, searchCentre, searchRadius)) lakes.Add(new GemsCaveLake.Lake { seed = q.seed, level = q.targetLevel, deep = q.depthBelow, size = q.boxSize });
-        var go = new GameObject("Gems cave lake"); go.transform.SetParent(transform, false); _gems = go.AddComponent<GemsCaveLake>(); _gems.Begin(p => f.Sample(p), lakes);
+        var lakes = new List<GemsCaveMap.Lake>(); foreach (var (q, _) in LakeJobs(_net, _sites, caveLake, searchCentre, searchRadius)) lakes.Add(new GemsCaveMap.Lake { seed = q.seed, level = q.targetLevel, deep = q.depthBelow, size = q.boxSize });
+        var net = _net; var middle = new Vector3(searchCentre.x, 0f, searchCentre.y); float radius = searchRadius;
+        var go = new GameObject("Gems cave lake"); go.transform.SetParent(transform, false); _gems = go.AddComponent<GemsCaveLake>(); _gems.Begin(p => f.Sample(p), lakes, (runs, pools) => GemsStreams(net, f, middle, radius, runs, pools));
+        _gemsMods = MCChunkManager.Instance != null ? MCChunkManager.Instance.Modifications : null; if (_gemsMods != null) _gemsMods.RegionModified += GemsDug;
+        var swims = FindFirstObjectByType<SimplePlayerController>(); if (swims != null) swims.waterOver = _gems.Over;
+    }
+
+    // The streams of the network as the Gems water wants them. On another thread.
+    static void GemsStreams(CaveNetwork net, DensityField field, Vector3 middle, float radius, List<GemsCourse.Run> runs, List<GemsCourse.Pool> pools)
+    {
+        var streams = new List<CaveStream>(); var falls = new List<CaveFall>(); net.StreamPaths(middle, radius, streams, falls); WaterCaveStreams.TrimInRock(field, streams);
+        foreach (var s in streams) if (s.points != null && s.points.Length > 1 && s.surface != null && s.width != null) runs.Add(new GemsCourse.Run { at = s.points, surface = s.surface, width = s.width });
+        foreach (var f in falls) if (f.width > 0f && f.poolRadius > 0f) pools.Add(new GemsCourse.Pool { at = new Vector3(f.pool.x, Mathf.Max(f.pool.y - 0.1f, WaterCaveStreams.OutletLevel(streams, f)), f.pool.z), radius = f.poolRadius });
+    }
+    void GoToGemsStream()
+    {
+        var runs = _gems.Streams; var field = FieldNow(); if (runs.Count == 0) { _label = "No cave streams (yet)."; return; }
+        for (int tries = 0; tries < runs.Count; tries++)
+        {
+            _streamIndex = (_streamIndex + 1) % runs.Count; var r = runs[_streamIndex]; int k = r.at.Length / 2; Vector3 p = new Vector3(r.at[k].x, r.surface[k], r.at[k].z), stand = p + Vector3.up * StandClearance;
+            if (field != null && !MakeStandable(field, ref stand)) continue; PlacePlayer(stand, p); _label = $"Stream {_streamIndex + 1}/{runs.Count} at {p}"; return;
+        }
+        _label = "No cave stream with a place to stand.";
     }
 
     void StartWaterField(Vector3 centre)
@@ -1171,6 +1194,8 @@ public class CaveLab : MonoBehaviour
 
     void OnDisable()
     {
+        if (_gemsMods != null) _gemsMods.RegionModified -= GemsDug;
+        _gemsMods = null;
         if (_gems != null) Destroy(_gems.gameObject);
         _gems = null;
         if (_water != null) Destroy(_water.gameObject);

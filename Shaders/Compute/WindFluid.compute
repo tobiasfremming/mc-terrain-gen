@@ -6,6 +6,8 @@
 #pragma kernel CSCompose
 #pragma kernel CSPicture
 
+#include "WindDevils.hlsl"
+
 struct WindShape
 {
     float2 at;        // world x / z
@@ -32,6 +34,7 @@ float4 _Grid;          // xy world x/z of the min corner, z cell (m), w extent (
 int _ShapeCount;
 float4 _HeightGrid;    // xy min corner, z 1 / extent, w 1 = there is ground to read
 float4 _Slope;         // x drag of rises and lees (1/m), y slope from which a bank is a wall
+float4 _FluidStorm;    // x the strongest gusts (m/s), y storm 0..1, z how much of the fluid is let in 0..1
 int _PictureSize;
 float _PictureTime;
 
@@ -86,7 +89,15 @@ void CSCompose(uint3 tid : SV_DispatchThreadID)
     float2 p = id + 0.5;
     float4 drive = _Drive.SampleLevel(sampler_linear_clamp, p / _Cells, 0.0);
     float4 s = _Shapes2D[id];
-    float2 w = s.x > 0.5 ? s.yz : drive.rg + _Flow[id] * EdgeFade(p, 10.0);
+    bool inside = s.x > 0.5 && _FluidStorm.z > 0.5;
+    float2 flow = _Flow[id] * (EdgeFade(p, 10.0) * _FluidStorm.z);
+    float2 w = inside ? s.yz : drive.rg + flow, devil = 0.0;
+    [branch] if (_FluidStorm.y > 0.0 && !inside)
+    {
+        float most = 1.1 * _FluidStorm.x, s2 = dot(w, w) / (most * most);
+        w = lerp(w, w * rsqrt(sqrt(1.0 + s2 * s2)), _FluidStorm.y);
+        devil = WindDevilFlat(_Grid.xy + p * _Grid.z); w += devil;
+    }
     // the gust (flutter, particles) weakens in shelter and grows where the air is squeezed
     float ratio = (length(w) + 0.25) / (length(drive.rg) + 0.25);
     float gust = saturate(drive.b * min(ratio, 1.5));
@@ -95,7 +106,8 @@ void CSCompose(uint3 tid : SV_DispatchThreadID)
     float2 dx = (_Flow[int2(hi.x, id.y)] - _Flow[int2(lo.x, id.y)]) / (2.0 * _Grid.z), dy = (_Flow[int2(id.x, hi.y)] - _Flow[int2(id.x, lo.y)]) / (2.0 * _Grid.z);
     float turn = dx.y - dy.x, s1 = dx.x - dy.y, s2 = dx.y + dy.x;
     float whirl = sqrt(max(turn * turn - s1 * s1 - s2 * s2, 0.0));
-    gust = max(gust, 0.85 * smoothstep(0.8, 3.0, whirl) * EdgeFade(p, 10.0));
+    gust = max(gust, 0.85 * smoothstep(0.8, 3.0, whirl) * EdgeFade(p, 10.0) * _FluidStorm.z);
+    gust = max(gust, saturate(length(devil) / 8.0));
     _WindOut[id] = float4(w, gust, 0.0);
 }
 
@@ -135,7 +147,7 @@ void CSPicture(uint3 tid : SV_DispatchThreadID)
             q += side * 1.5 * v / max(length(v), 0.3);
         }
     }
-    float3 c = SpeedColour(length(w) / 12.0) * lerp(1.0, 0.45 + 1.1 * smoothstep(0.32, 0.68, sum / norm), 0.6);
+    float3 c = SpeedColour(length(w) / lerp(12.0, max(12.0, _FluidStorm.x), _FluidStorm.y)) * lerp(1.0, 0.45 + 1.1 * smoothstep(0.32, 0.68, sum / norm), 0.6);
     float4 s = _Shapes2D[min((int2)(uv * _Cells), _Cells - 1)];
     if (s.x > 0.5) c = 0.2;
     else if (dot(s.yz, s.yz) > 0.04) c = lerp(c, 1.0, saturate(s.w));

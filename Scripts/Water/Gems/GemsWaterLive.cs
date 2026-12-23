@@ -17,6 +17,44 @@ public sealed partial class GemsWater
     [Range(0f, 2f)] public float splashes = 1f;
     [Tooltip("How high the waves are that bodies make.")]
     [Range(0f, 2f)] public float wake = 1f;
+    [Tooltip("How much the wind that blows round the camera (WindField) does to the small waves. 0 = they know nothing of it. In the dark of a cave there is none.")]
+    [Range(0f, 2f)] public float wind = 1f;
+    [Tooltip("Small waves on inland water that does not run, as a share of those on water that does. 0 = a mirror.")]
+    [Range(0f, 1f)] public float restless = 1f;
+    float Windy => wind * (1f - dark);
+    [Tooltip("Height and length of the waves the wind raises on lakes and ponds, as a multiple of what has been measured on real ones.")]
+    [Range(0f, 8f)] public float lakeWaves = 4f;
+
+    // ---- what the wind does to the waves: it takes them some seconds to grow, and they run on when it drops. Without a WindField the sea is as `waves` says, and lakes have none.
+    GemsWave[] _lake; readonly GemsWaveSettings _lakeLook = new GemsWaveSettings { medianLength = 3.2f, ampOverLen = 0.026f, steepness = 0.75f, spread = 32f, life = 14f, fade = 3f };   // 0.8 .. 6.4 m
+    GemsWaveSettings _seaLook; float _blown = -1f; Vector2 _blowTo = Vector2.right; readonly Vector4[] _la = new Vector4[GemsWaves.BigCount], _lb = new Vector4[GemsWaves.BigCount], _ld = new Vector4[GemsWaves.BigCount];
+    static readonly int kLa = Id("_GemsLakeA"), kLb = Id("_GemsLakeB"), kLd = Id("_GemsLakeD"), kBlow = Id("_GemsBlow"), kWindIs = Id("_WindGlobal"), kWindOver = Id("_WindOrigin");
+    public float Blown => Mathf.Max(_blown, 0f);   // m/s: the wind as the waves have it by now
+    float LakeGrowth => lakeWaves * GemsWaves.Fetch * Blown;
+    void Blow(float dt)
+    {
+        bool known = Windy > 0f && Shader.GetGlobalVector(kWindOver).w > 0f; Vector2 now = known ? (Vector2)Shader.GetGlobalVector(kWindIs) : Vector2.zero; float fast = now.magnitude * Mathf.Min(Windy, 1f);
+        if (!known) _blown = -1f; else _blown = _blown < 0f ? fast : Mathf.Lerp(fast, _blown, Mathf.Exp(-dt / (fast > _blown ? 5f : 11f)));
+        if (fast > 0.3f) { _blowTo = Vector2.Lerp(_blowTo, now.normalized, dt <= 0f ? 1f : 1f - Mathf.Exp(-dt / 6f)); _blowTo = _blowTo.sqrMagnitude > 1e-3f ? _blowTo.normalized : now.normalized; }
+        _lakeLook.windAngle = Mathf.Atan2(_blowTo.y, _blowTo.x) * Mathf.Rad2Deg;
+        _seaLook ??= new GemsWaveSettings(); _seaLook.steepness = waves.steepness; _seaLook.fade = waves.fade; _seaLook.ampOverLen = waves.ampOverLen * SeaShare(_blown);
+    }
+    // The sea as it is set up belongs to a wind of 4 m/s. Without wind a low swell is left.
+    static float SeaShare(float blown) => blown < 0f ? 1f : blown < 4f ? Mathf.Lerp(0.25f, 1f, blown / 4f) : Mathf.Min(Mathf.Pow(blown / 4f, 0.65f), 2.2f);
+    GemsWaveSettings SeaLook => _seaLook ?? waves;
+    // As LakePeak in GemsWater.shader.
+    float LakePeak(Vector2 p, float level)
+    {
+        float deep = level - GroundAt(p), share = 1f - GemsWaves.Open(level - seaLevel); if (LakeGrowth <= 0f || deep <= 0.02f || share <= 0f) return 0f; float fetch = 0f, wet = 1f, was = 0f;
+        foreach (float far in GemsWaves.Upwind)
+        {
+            if (wet <= 0.01f) break; Vector2 o = p - _blowTo * far; Vector2 l = LevelsAt(o, out _); float there = Above(p) && Mathf.Abs(l.y - level) < Mathf.Abs(l.x - level) ? l.y : l.x;
+            wet *= Mathf.SmoothStep(0f, 1f, (there - GroundAt(o) - 0.02f) / 0.38f) * Mathf.SmoothStep(0f, 1f, (0.5f - Mathf.Abs(there - level)) / 0.3f); fetch += wet * (far - was); was = far;
+        }
+        CellOf(p, out float x, out float z); int q = Mathf.Clamp(Mathf.RoundToInt(z), 0, _n - 1) * _n + Mathf.Clamp(Mathf.RoundToInt(x), 0, _n - 1); float run = new Vector2(Mathf.HalfToFloat(_fl[q * 4]), Mathf.HalfToFloat(_fl[q * 4 + 1])).magnitude;
+        return Mathf.Min(LakeGrowth * Mathf.Sqrt(fetch), deep * 5f) * share * (1f - Mathf.SmoothStep(0f, 1f, (run - 0.3f) / 0.9f));
+    }
+    float LakeWave(Vector2 p, float level) { if (_lake == null) return 0f; float peak = LakePeak(p, level); return peak <= 0.3f ? 0f : GemsWaves.HeightAt(_lake, _lakeLook, p, _ => 1f, peak); }
 
     [Tooltip("How hard the sea beats on rocks and cliffs.")]
     [Range(0f, 2f)] public float slop = 1f;
@@ -29,22 +67,25 @@ public sealed partial class GemsWater
     [Serializable] public struct Spring { public Vector2 at; public float radius, gives; }   // m, m3/s
     [Tooltip("What feeds the pools and streams. They are water like any other: dig, and they run another way.")]
     public Spring[] springs = Array.Empty<Spring>();
+    public Func<Vector2, bool> leaves;   // where inland water leaves the place, at the level it stands at there (null: nowhere)
     public Func<Vector2, float> soft;   // how easily the ground gives: 0 rock .. 1 sand (null: all the same)
 
     [Header("Under water")]
     public Shader under;
     [Tooltip("How far you see (m), at sea and in pools and streams.")]
     [Range(2f, 60f)] public float sight = 22f;
+    [Tooltip("Under fresh water: how fast red, green and blue go, one against the other. The one that goes slowest gives the water its colour.")]
+    public Vector3 freshDim = new Vector3(1.5f, 0.85f, 1.05f);
     [Range(2f, 60f)] public float freshSight = 12f;
     [Tooltip("The sun's shafts.")]
     [Range(0f, 3f)] public float shafts = 1f;
     [Tooltip("The edge of the water on the lens, bubbles going in, drops coming out.")]
     public bool lens = true;
 
-    const float kNearHalf = 8f, kNearEdge = 0.1f, kDeepest = 9f;
+    const float kNearHalf = 8f, kNearEdge = 0.1f, kDeepest = 9f, kHighest = 6f;
     const int kStir = 512, kPage = 64; const float kStirCell = 0.05f, kStirStep = 1f / 60f, kStirSpeed = 2.2f, kHaste = 4f, kSteady = 1f;   // dug ground fills kHaste times faster than it would, then runs on at kSteady
 
-    static readonly int kNear = Id("_GemsNear"), kStirMap = Id("_GemsStir"), kStirRect = Id("_GemsStirRect"), kStirBy = Id("_GemsStirStep"), kWas = Id("_GemsWas"), kIs = Id("_GemsIs"), kTall = Id("_GemsTall"), kBodies = Id("_GemsBodies"), kDrips = Id("_GemsDrips"), kDripCount = Id("_GemsDripCount"), kWake = Id("_GemsWake"), kWalls = Id("_GemsWalls"),
+    static readonly int kNear = Id("_GemsNear"), kWindy = Id("_GemsWindy"), kRestless = Id("_GemsRestless"), kStirMap = Id("_GemsStir"), kStirRect = Id("_GemsStirRect"), kStirBy = Id("_GemsStirStep"), kWas = Id("_GemsWas"), kIs = Id("_GemsIs"), kTall = Id("_GemsTall"), kBodies = Id("_GemsBodies"), kDrips = Id("_GemsDrips"), kDripCount = Id("_GemsDripCount"), kWake = Id("_GemsWake"), kWalls = Id("_GemsWalls"),
         kEye = Id("_GemsEye"), kDim = Id("_GemsDim"), kDeepColour = Id("_GemsDeep"), kShafts = Id("_GemsShafts"), kShaftTime = Id("_GemsShaftTime"), kShaftMap = Id("_GemsShaftMap"), kShaftRect = Id("_GemsShaftRect"), kLens = Id("_GemsLens"), kLensMore = Id("_GemsLensMore");
     const string kUnderPass = "UniversalForwardOnly";
 
@@ -55,14 +96,14 @@ public sealed partial class GemsWater
 
     void Keep(int n, float size, Vector2[] ground, Vector2[] levels, ushort[] flow, float[] bare)
     {
-        _n = n; _cell = size / n; _gd = ground; _lv = levels; _fl = flow; _base = bare; _rock = new float[n * n]; _dug = new float[n * n]; _live = new bool[n * n]; _up = new bool[n * n]; var bed = new bool[n * n];
+        _n = n; _cell = size / n; _gd = ground; _lv = levels; _fl = flow; _base = bare; _rock = new float[n * n]; _dug = new float[n * n]; _new = new bool[n * n]; _anyNew = false; _live = new bool[n * n]; _up = new bool[n * n]; var bed = new bool[n * n];
         var source = new float[n * n]; var g = new float[n * n];
         for (int j = 0, q = 0; j < n; j++)
             for (int i = 0; i < n; i++, q++)
             {
                 g[q] = bare[q]; _rock[q] = ground[q].y; bool above = Above(Middle(i, j)) && levels[q].y > bare[q];
-                float level = above ? levels[q].y : levels[q].x; bool wet = level > bare[q]; source[q] = wet && Sea(level) ? seaLevel : float.NaN;   // only the sea never runs dry
-                _up[q] = above; bed[q] = wet && !Sea(level); _live[q] = above || !Sea(levels[q].x);
+                float level = above ? levels[q].y : levels[q].x; bool wet = level > bare[q]; bool out_ = wet && !Sea(level) && leaves != null && leaves(Middle(i, j)); source[q] = out_ ? level : wet && Sea(level) ? seaLevel : float.NaN;   // the sea never runs dry
+                _up[q] = above; bed[q] = wet && !Sea(level) && !out_; _live[q] = above || !Sea(levels[q].x);
             }
         var give = new float[n * n]; if (soft == null) Array.Fill(give, 1f); else Rows(n, j => { for (int i = 0; i < n; i++) give[j * n + i] = soft(Middle(i, j)); });
         _run = new GemsFlow(n, _cell, g, source); _wear = new GemsErosion(_run, bare, _dug, give, bed); _edge0 = new GemsFalls(_run, new Vector2(_groundRect.x, _groundRect.y));
@@ -84,6 +125,7 @@ public sealed partial class GemsWater
     // The level of the inland water that stands over a cell, NaN = none.
     float Bed(int q) { float d = _run.depth[q]; return d > 0f && !_run.IsSource(q) ? _base[q] + d : float.NaN; }
     Vector2 Middle(int i, int j) => new Vector2(_groundRect.x + (i + 0.5f) * _cell, _groundRect.y + (j + 0.5f) * _cell);
+    bool Shaped(int q) => _dug[q] > 0.01f || _dug[q] < -0.4f || _new[q];   // by someone, not by what the water lays down
     bool Above(Vector2 p) => (p.x - lip.x) * lip.z + (p.y - lip.y) * lip.w > 0f;
     void CellOf(Vector2 p, out float x, out float z) { x = (p.x - _groundRect.x) / _cell - 0.5f; z = (p.y - _groundRect.y) / _cell - 0.5f; }
 
@@ -100,9 +142,34 @@ public sealed partial class GemsWater
     static float Spline(float t, int i) => i == 0 ? 0.75f - t * t : 0.5f * (0.5f + i * t) * (0.5f + i * t);
 
     // The ground as it is now.
-    public float GroundAt(Vector2 p) => _height(p) - Dug(p);
+    public float GroundAt(Vector2 p) => Rebedded(p, out float g) ? g : _height(p) - Dug(p);
+    bool Rebedded(Vector2 p, out float g)
+    {
+        g = 0f; if (!_anyNew) return false; CellOf(p, out float x, out float z); int i = Mathf.FloorToInt(x), j = Mathf.FloorToInt(z); if (i < 0 || j < 0 || i >= _n - 1 || j >= _n - 1) return false;
+        int q = j * _n + i; if (!_new[q]) return false; x -= i; z -= j; g = Mathf.Lerp(Mathf.Lerp(_base[q], _base[q + 1], x), Mathf.Lerp(_base[q + _n], _base[q + _n + 1], x), z) - Dug(p); return true;
+    }
 
-    // Take `metres` out of the ground round p (below 0: put it back, never higher than it was). Whoever draws the ground redraws it within radius + 1 m.
+    // Digging in rock, which someone else keeps: they say where, read the bed again there (GemsRebed, on any thread) and give it back. No soft edges: it may be a tunnel.
+    bool[] _new; bool _anyNew;
+    public GemsRebed Rebed(Bounds b)
+    {
+        const int more = 12; Finish(); CellOf(new Vector2(b.min.x, b.min.z), out float x, out float z); int x0 = Mathf.Max(Mathf.FloorToInt(x), more + 1), z0 = Mathf.Max(Mathf.FloorToInt(z), more + 1);
+        CellOf(new Vector2(b.max.x, b.max.z), out x, out z); int x1 = Mathf.Min(Mathf.CeilToInt(x), _n - more - 2), z1 = Mathf.Min(Mathf.CeilToInt(z), _n - more - 2); if (x1 <= x0 || z1 <= z0) return null;
+        return new GemsRebed(_run.ground, _run.depth, _n, x0, z0, x1 - x0 + 1, z1 - z0 + 1, more, Middle(0, 0), _cell, b);
+    }
+    public void Lay(GemsRebed r)
+    {
+        const int rim = 3; if (r == null || r.n != _n) return; Finish(); bool any = false;
+        for (int k = 0; k < r.floor.Length; k++)
+        {
+            int q = (r.z0 + k / r.w) * _n + r.x0 + k % r.w; if (Mathf.Abs(r.floor[k] - _run.ground[q]) < 0.01f) continue; any = true; _base[q] = _rock[q] = r.floor[k]; _dug[q] = 0f; _run.ground[q] = r.floor[k];
+        }
+        if (!any) return; _anyNew = true; _hurry = 3f; _changed = true; int x0 = r.x0 - rim, z0 = r.z0 - rim, x1 = r.x0 + r.w - 1 + rim, z1 = r.z0 + r.h - 1 + rim;
+        for (int j = z0; j <= z1; j++) for (int i = x0; i <= x1; i++) { int q = j * _n + i; _new[q] = true; Mapped(q); Dirty(i, j); }
+        _run.Changed(x0, z0, x1, z1); Wake(x0, z0, x1, z1);
+    }
+
+    // Take `metres` out of the ground round p (below 0: build it up, to kHighest over what it was). Whoever draws the ground redraws it within radius + 1 m.
     public void Dig(Vector2 p, float radius, float metres)
     {
         Finish(); CellOf(p, out float x, out float z); int r = Mathf.CeilToInt(radius / _cell), i0 = Mathf.RoundToInt(x), j0 = Mathf.RoundToInt(z);
@@ -111,7 +178,7 @@ public sealed partial class GemsWater
             for (int i = i0 - r; i <= i0 + r; i++)
             {
                 float l = ((i - x) * (i - x) + (j - z) * (j - z)) * _cell * _cell / (radius * radius); if (l >= 1f) continue;
-                int q = j * _n + i; _dug[q] = Mathf.Clamp(_dug[q] + metres * (1f - l) * (1f - l), Mathf.Min(_dug[q], 0f), kDeepest);   // below 0: what water has laid down there
+                int q = j * _n + i; _dug[q] = Mathf.Clamp(_dug[q] + metres * (1f - l) * (1f - l), metres < 0f ? Mathf.Min(_dug[q], -kHighest) : -1e3f, kDeepest);
             }
         Dugout(i0, j0, r + 1);
     }
@@ -311,7 +378,7 @@ public sealed partial class GemsWater
             for (int i = x0 - 3, o = j * _n + i; i < x1 + 3; i++, o++, w++)
             {
                 float d = f.depth[o]; bool src = f.IsSource(o);
-                if (src || d > GemsFlow.Film) { _win[w] = src ? (byte)3 : (byte)2; _winLevel[w] = f.ground[o] + d; _winHas[w] = src ? 1f : Mathf.SmoothStep(0f, 1f, d / kFull) * (1f - Behind(o)); } else _win[w] = _dug[o] > 0.01f ? (byte)1 : (byte)0;
+                if (src || d > GemsFlow.Film) { _win[w] = src ? (byte)3 : (byte)2; _winLevel[w] = f.ground[o] + d; _winHas[w] = src ? 1f : Mathf.SmoothStep(0f, 1f, d / kFull) * (1f - Behind(o)); } else _win[w] = Shaped(o) ? (byte)1 : (byte)0;
             }
         }
         for (int j = z0; j < z1; j++)
@@ -321,7 +388,7 @@ public sealed partial class GemsWater
                 if (full >= 1f) level = _winLevel[m];
                 else   // the last millimetres sink into the ground little by little: a cell that is now wet, now dry must not show
                 {
-                    float sum = 0f, of = 0f; bool loose = _dug[q] > 0.01f;
+                    float sum = 0f, of = 0f; bool loose = Shaped(q);
                     for (int v = 0, c = m - 3 * kWin - 3, k = 0; v < 7; v++, c += kWin - 7)
                         for (int u = 0; u < 7; u++, c++, k++)
                         {
@@ -336,7 +403,7 @@ public sealed partial class GemsWater
                 }
                 float had = _up[q] ? _lv[q].y : _lv[q].x; bool was = _live[q]; _live[q] = true; float calm = share * Mathf.Lerp(0.2f, 1f, Mathf.Clamp01(f.depth[q] * 20f)); if (was) level = Mathf.Lerp(had, level, calm);
                 Vector2 now = _up[q] ? new Vector2(level - 0.03f, level) : new Vector2(level, _lv[q].y);   // the lower storey comes up under the upper one: never at the same height, or both would show
-                if (!_up[q] && (wet || _dug[q] > 0.01f) && now.y > f.ground[q] - 1f && now.y > now.x - 0.05f) now.y = Mathf.Min(f.ground[q], now.x) - 1f;   // here the lower storey has it
+                if (!_up[q] && (wet || Shaped(q)) && now.y > f.ground[q] - 1f && now.y > now.x - 0.05f) now.y = Mathf.Min(f.ground[q], now.x) - 1f;   // here the lower storey has it
                 _lv[q] = now; some = true; Dirty(i, j);
                 if (source) continue;
                 Vector2 run = !wet ? Vector2.zero : 0.5f * (f.Side(q) + new Vector2(f.Side(q - 1).x, f.Side(q - _n).y)) / Mathf.Max(f.depth[q], 0.05f); float speed = run.magnitude;
@@ -395,12 +462,12 @@ public sealed partial class GemsWater
         var p = new Vector2(at.x, at.z); float ground = GroundAt(p); Vector2 l = LevelsAt(p, out bool live);
         CellOf(p, out float x, out float z); int q = Mathf.Clamp(Mathf.RoundToInt(z), 0, _n - 1) * _n + Mathf.Clamp(Mathf.RoundToInt(x), 0, _n - 1);
         flow = new Vector2(Mathf.HalfToFloat(_fl[q * 4]), Mathf.HalfToFloat(_fl[q * 4 + 1]));
-        if (Above(p) && l.y > ground && l.y > l.x) { height = level = l.y; return true; }
-        level = live ? l.x : _still(p).level; height = Waved(p, level); return level > ground;
+        if (Above(p) && l.y > ground && l.y > l.x) { level = l.y; height = level + LakeWave(p, level); return true; }
+        level = live ? l.x : _still(p).level; height = Waved(p, level) + LakeWave(p, level); return level > ground;
     }
 
     float Waved(Vector2 p, float level) => _big == null || GemsWaves.Open(level - seaLevel) <= 0f ? level
-        : level + GemsWaves.HeightAt(_big, waves, p, o => GemsWaves.DepthFade(level - _height(o), calmDepth, fullWaveDepth) * GemsWaves.Open(level - seaLevel));
+        : level + GemsWaves.HeightAt(_big, SeaLook, p, o => GemsWaves.DepthFade(level - _height(o), calmDepth, fullWaveDepth) * GemsWaves.Open(level - seaLevel));
 
     // ---- bodies in the water
     sealed class Body { public Vector3 was, now, last; public float radius, tall, gone, spray; public int seen; public bool fresh = true; }
@@ -450,7 +517,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
         for (int tries = Mathf.Min(_walls.Length, 900); tries > 0 && looks < 45; tries--)
         {
             ref var w = ref _walls[_wallAt = (_wallAt + 1) % _walls.Length]; float far = (w.at - eye).sqrMagnitude; if (far > 38f * 38f) continue;
-            looks++; float calm = GemsWaves.DepthFade(seaLevel - _height(w.at), calmDepth, fullWaveDepth), high = GemsWaves.Displace(_big, waves, w.at, calm, 0f, out Vector3 up).y, gone = _time - w.seen, rise = (high - w.was) / Mathf.Max(gone, 1e-3f);
+            looks++; float calm = GemsWaves.DepthFade(seaLevel - _height(w.at), calmDepth, fullWaveDepth), high = GemsWaves.Displace(_big, SeaLook, w.at, calm, 0f, out Vector3 up).y, gone = _time - w.seen, rise = (high - w.was) / Mathf.Max(gone, 1e-3f);
             bool fair = gone < 0.6f && gone > 0f; w.was = high; w.seen = _time; if (!fair || _time < w.rests || high < 0f) continue;
             // the wave runs down its own slope: it hits where that faces the wall
             float hits = Mathf.Max(up.x * -w.off.x + up.z * -w.off.y, 0f), hard = slop * (Mathf.Max(rise, 0f) * 1.1f + hits * 4.0f) * 1.25f * Mathf.Clamp01(0.3f + high * 1.6f); if (hard < 0.13f) continue;
@@ -561,7 +628,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
                 _was[n] = new Vector4(a.x, a.y, a.z, b.radius); _is[n] = new Vector4(e.x, e.y, e.z, b.radius); _tall[n++] = b.tall;
             }
             if (s == 0 && _splash != null) _dripCount = _splash.Landed(_time, _drips, _dripCount);
-            _normalsMat.SetFloat(kDripCount, s == 0 ? _dripCount : 0f); _normalsMat.SetVectorArray(kDrips, _drips); _normalsMat.SetFloat(kWake, wake);
+            _normalsMat.SetFloat(kDripCount, s == 0 ? _dripCount : 0f); _normalsMat.SetVectorArray(kDrips, _drips); _normalsMat.SetFloat(kWake, wake); _normalsMat.SetFloat(kWindy, Windy);
             _normalsMat.SetFloat(kBodies, n); _normalsMat.SetVectorArray(kWas, _was); _normalsMat.SetVectorArray(kIs, _is); _normalsMat.SetFloatArray(kTall, _tall);
             _normalsMat.SetVector(kStirBy, new Vector4(s == 0 ? moved.x : 0f, s == 0 ? moved.y : 0f, c * c, kStirStep));
             Blit(_stir[0], _stir[1], _normalsMat, 1); (_stir[0], _stir[1]) = (_stir[1], _stir[0]);
@@ -616,7 +683,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
         if (close && _under < 0.6f && WaterAt(at + Vector3.right * d, out float x1, out _, out _) && WaterAt(at - Vector3.right * d, out float x0, out _, out _) && WaterAt(at + Vector3.forward * d, out float z1, out _, out _) && WaterAt(at - Vector3.forward * d, out float z0, out _, out _))
             up = new Vector3((x0 - x1) / (2f * d), 1f, (z0 - z1) / (2f * d)).normalized;
         _eyePlane = new Vector4(up.x, up.y, up.z, Vector3.Dot(up, new Vector3(at.x, h, at.z)));
-        float open = GemsWaves.Open(level - seaLevel), see = Mathf.Lerp(freshSight, sight, open); Vector3 dim = Vector3.Lerp(new Vector3(1.5f, 0.85f, 1.05f), new Vector3(2.6f, 0.85f, 0.75f), open) * (2.2f / see);
+        float open = GemsWaves.Open(level - seaLevel), see = Mathf.Lerp(freshSight, sight, open); Vector3 dim = Vector3.Lerp(freshDim, new Vector3(2.6f, 0.85f, 0.75f), open) * (2.2f / see);
         Color deep = Color.Lerp(freshColour.linear, waterColour.linear, open) * 3.2f;
         const float cell = kShaftReach / kShaftSize; var rect = new Vector4(Mathf.Round(at.x / cell) * cell - 0.5f * kShaftReach, Mathf.Round(at.z / cell) * cell - 0.5f * kShaftReach, 1f / kShaftReach, _time);
         if (_shaftMap == null) { _shaftMap = Map(kShaftSize, RenderTextureFormat.RHalf, false); _shaftMap.wrapMode = TextureWrapMode.Clamp; }

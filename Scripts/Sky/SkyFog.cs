@@ -54,7 +54,7 @@ public sealed class SkyFog : IDisposable
         _wait -= f.dt; _clear += f.dt;
         if (f.jumped || !_hasFog) { Follow(grid.Ground, grid.Corner, grid.Size, 1f); _hasFog = true; _wait = 0f; }
         bool renew = _wait <= 0f;
-        if (renew) { Follow(grid.Ground, grid.Corner, grid.Size, f.jumped ? 1f : 0.25f / kSeconds); _wait = 0.25f; }
+        if (renew) { Follow(grid.Ground, grid.Corner, grid.Size, f.jumped ? 1f : 0.25f / (weather != null && weather.Hurried ? 1.5f : kSeconds)); _wait = 0.25f; }
         On = Near(f.camera) * s.fogAmount > kNone && TakeGround(f, cmd);
         if (!On) { Hook(false); if (_clear > 10f) Free(); return; }
         _clear = 0f; Hook(true);

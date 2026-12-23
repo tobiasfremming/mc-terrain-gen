@@ -78,6 +78,14 @@ its own) and tiles as in snow. What a foot pushes away stands round it as a wall
 - Under snow (`SandUnderSnow.hlsl`): the snow lies in their shape, deeper in a hollow and thinner on a wall, the less so the deeper it is; `CSCompose` and `SnowTerrain.shader` both ask for it.
   Colliders and terrain stay as they are, and `FootprintEmitter` is quiet there (`quietTerrainPrints`).
 
+**Sand from a sandstorm** (`SandCover`, `Snow.asset`, heading Sand): the same layer with another top. `_SnowHere.x` is snow and sand together, so all that only asks how deep it is needs no change; `_SandOn` and
+`_SandTint` say how much of the top is sand (`SkySandShare`, by place) and its colour (`SkyCover`): the storm's tan, or the biome's sand. What came last lies on top, over half a cm.
+`Cm` is how much is **about**, not how deep it lies: open ground has a film of it (`SandCover.Film`), the rest lies where the air is slow (`SandDrift.hlsl`, near the viewer): behind stones, banks and trunks, in hollows, at most 9 cm deep
+for each cm about, no steeper than 33 degrees, always a little on its way there, so it turns with the wind. Shelter comes from the ground's height and a list of trunks and stones (`SnowGround.Posts`; what is only drawn, without a collider, comes through `SoftStands.Ask`: WindLab answers for its own); in Fluid mode the averaged wind counts too.
+A drift bows, lays down and buries the grass, and blades beside it are dusty from below (`SnowGrass.hlsl`). The lab's button "find drift" names the deepest one near by.
+It stays where it fell: `WeatherSim` keeps it for the world, `SandCover` 16 km round the viewer for storms by hand; the deeper of the two counts. Rules: `WeatherSand`. The far share lies in `_SnowMap` right of the depths.
+In the labs the slider "sand"; "storm" gives it back. Pictures: `sand_cover_picture.py --cpu`.
+
 Pictures and times without the Editor: `Tools~/SkyHarness/snow_picture.py`, `snow_far_picture.py` (far out, with grass), `snow_field_picture.py` (`--cells 0.5 --view dunes`: on flat triangles, `--bank 1 --view bank`: the foot of a wall, `--bank 2 --view stones,under`: stones, one over an overhang, `--rings`: through the drawn mesh; `--sand`: over prints in sand; `--test`: stayed against remembered, a much trodden place, the slider down and up), `snow_cost.py`,
 `snow_land_picture.py` (a range the wind has swept; its input comes from SnowLand, run in a console).
 Sand: `sand_field_picture.py` (how much lies round the prints; `--test`: made against remembered), `sand_pass_picture.py` (the pass itself, with depth priming as URP has it, and its times).

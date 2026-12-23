@@ -47,6 +47,9 @@ public sealed class GemsBasin
         Wet = last;
     }
 
+    // The deepest place of the lake, away from its shore if it can be.
+    public bool Middle(out Vector2 at) { int best = -1; for (int r = 4; r >= 0 && best < 0; r--) for (int z = r; z < n - r; z++) for (int x = r; x < n - r; x++) { int q = z * n + x; if (wet[q] && wet[q - r] && wet[q + r] && wet[q - r * n] && wet[q + r * n] && (best < 0 || ground[q] < ground[best])) best = q; } at = best < 0 ? default : corner + new Vector2(best % n, best / n) * step; return best >= 0; }
+
     public float Height(Vector2 p)
     {
         float x = Mathf.Clamp((p.x - corner.x) / step, 0f, n - 1.001f), z = Mathf.Clamp((p.y - corner.y) / step, 0f, n - 1.001f); int i = (int)x, j = (int)z, q = j * n + i; x -= i; z -= j;

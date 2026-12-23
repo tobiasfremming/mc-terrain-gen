@@ -191,7 +191,9 @@ public class SkySystem : MonoBehaviour
         SetGlobals();
         _cmd.Clear();
         _cmd.BeginSample(s_tick);
-        foreach (var m in _modules) m.Tick(_frame, _cmd);
+        // the weather before the clouds it makes, or they stand a frame behind it. Drawn (RecordAll) in the order of kOrder: the rain lies over the clouds.
+        var weather = Get<SkyWeather>(); weather?.Tick(_frame, _cmd);
+        foreach (var m in _modules) if (m != weather) m.Tick(_frame, _cmd);
         _cmd.EndSample(s_tick);
         Graphics.ExecuteCommandBuffer(_cmd);
         LightScene();

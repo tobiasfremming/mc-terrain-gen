@@ -86,5 +86,32 @@ namespace TerrainGen.Tests
             Assert.IsFalse(s.Any);
             s.ByHand(0.5f, Vector2.zero, Vector2.up); Assert.IsTrue(s.Wall); Assert.AreEqual(-2500f, s.Front, 1f, "and again");
         }
+
+        // from: 0 a clear sky, 1 a wall 2 km off, 2 in the middle of a storm. The slider of the lab is on or not
+        [Test]
+        public void Called_ItIsThereInTime_AndNothingJumps([Values(0, 1, 2)] int from, [Values(0f, 350f)] float gap, [Values(false, true)] bool slider)
+        {
+            var s = new DustStorm(); const float dt = 0.02f;
+            if (from > 0) for (int k = 0; k < (from == 1 ? 800 : 6500); k++) { s.ByHand(0.6f, Vector2.zero, Vector2.right); s.Tick(dt, Vector2.zero); }
+            s.Call(0.6f, gap, Vector2.zero, Vector2.zero, Vector2.right); float there = -1f, last = s.Strength, front = s.Front; bool wall = s.Wall && from > 0;
+            for (int k = 0; k < 3000; k++)
+            {
+                if (slider) s.ByHand(0.6f, Vector2.zero, Vector2.right); s.Tick(dt, Vector2.zero);
+                Assert.LessOrEqual(Mathf.Abs(s.Strength - last), 0.012f, "strength at " + k * dt); last = s.Strength;
+                if (wall && s.Wall && s.Strength > 0.05f) Assert.LessOrEqual(Mathf.Abs(s.Front - front), 80f, "front at " + k * dt); front = s.Front; wall = s.Wall;
+                if (there < 0f && s.Inside > 0f && s.Strength > 0.55f && (gap <= 0f || s.Wall && s.Front < 200f)) there = k * dt;
+            }
+            Assert.AreEqual(gap > 0f ? 11.7f : 2f, there, from == 0 ? 1.2f : 3.5f); Assert.AreEqual(0.6f, s.Here, 0.02f, "it stays");
+            for (int k = 0; k < 4000; k++) { if (slider) s.ByHand(0f, Vector2.zero, Vector2.right); else s.Call(0f, 0f, Vector2.zero, Vector2.zero, Vector2.right); s.Tick(dt, Vector2.zero); }
+            Assert.IsFalse(s.Called); Assert.IsFalse(s.Stands);
+        }
+
+        [Test]
+        public void Called_ForAWhile_ThenTheWeatherHasItAgain()
+        {
+            var s = new DustStorm(); s.Call(0.8f, 0f, Vector2.zero, Vector2.zero, Vector2.up, 20f); float most = 0f;
+            for (int k = 0; k < 900; k++) { s.Tick(0.05f, Vector2.zero); most = Mathf.Max(most, s.Here); }
+            Assert.AreEqual(0.8f, most, 0.01f); Assert.IsFalse(s.Called); Assert.IsFalse(s.Stands);
+        }
     }
 }

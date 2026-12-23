@@ -126,7 +126,7 @@ public class SkyLab : MonoBehaviour
         _preset = (i % presets.Length + presets.Length) % presets.Length;
         var p = presets[_preset];
         hour = p.hour; day = p.day; latitude = p.latitude;
-        if (ByHand(SkyWeatherSettings.Choice.World, p.cover, p.storm, p.rain, p.snow)) Renew();
+        if (ByHand(SkyWeatherSettings.Choice.World, p.cover, p.storm, p.rain, p.snow)) SkyWeather.Jump();
         for (int n = 0, seed = _sky.settings.aurora.seed; p.aurora && n < 60 && (SkyAurora.NightForm(day, seed) != 2 || SkyAurora.Activity(day, seed) < 0.3f); n++) day = day % 365f + 1f;
         Push();
         var m = SkyCelestial.At(day, hour, latitude, _sky.settings.atmosphere.longitude, _sky.settings.atmosphere.utcOffset);
@@ -134,8 +134,8 @@ public class SkyLab : MonoBehaviour
         Vector3 to = p.face == Preset.Face.Sun ? SkyCelestial.ToSun(m) : p.face == Preset.Face.Moon ? SkyCelestial.ToMoon(m) : Vector3.forward;
         Look(to, p);
     }
-    // The weather the sliders ask for, at once. By itself it would come in over a minute.
-    void Renew() { if (_sky.Running) { _sky.enabled = false; _sky.enabled = true; } }
+    // The weather the sliders ask for, in two seconds. By itself it would come in over a minute. Presets, which set another hour as well: at once.
+    void Renew() => SkyWeather.Hurry();
     bool _renew;        // a slider of the weather was moved: when it is let go
     bool _toStorm;      // once the weather has put its tower up
     void Look(Vector3 to, Preset p)
@@ -154,7 +154,7 @@ public class SkyLab : MonoBehaviour
 
     // Where the panel is. In a narrow Game view the weather goes under WindLab's box, and away while WindLab's map is open.
     static bool Narrow => Screen.width < 1300;
-    const float kPanel = 420f, kWeatherHigh = 482f;
+    const float kPanel = 420f, kWeatherHigh = 536f;
     Rect WeatherBox => Narrow && _wind != null && _wind.MapShown ? Rect.zero : new Rect(440f, Narrow ? 110f : 10f, kPanel, kWeatherHigh);
     Rect LeftBox => new Rect(10f, 10f, kPanel, 374f + (presets.Length + 2) / 3 * 26f);
     bool OnPanel(Vector2 p) => showPanel && (LeftBox.Contains(p) || WeatherBox.Contains(p));
@@ -264,6 +264,13 @@ public class SkyLab : MonoBehaviour
         if (!Slider(x, y, name, ref n, -0.05f, 1f, v >= 0f ? v.ToString("0.##") : _sky.settings.weather.choice == SkyWeatherSettings.Choice.World ? "the world's" : "as chosen")) return false;
         v = n < 0f ? -1f : n; _renew = true; return true;
     }
+    // As strong as the slider says, or 0.6.
+    void CallStorm(float distance)
+    {
+        var s = _sky.settings.weather; var cam = Camera.main; if (cam == null) return;
+        if (s.overrideDust <= 0f) s.overrideDust = 0.6f;
+        SkyDust.Summon(cam.transform.position, s.overrideDust, distance, 0f);
+    }
     static readonly string[] kChoices = { "world", "clear", "cloudy", "rain", "storm", "snow", "fog", "dust" };     // SkyWeatherSettings.Choice
     void Weather(float x, float y, float w)
     {
@@ -280,6 +287,10 @@ public class SkyLab : MonoBehaviour
         Hand(x, y + 52f, "rain", ref s.overrideRain);
         Hand(x, y + 78f, "snow", ref s.overrideSnow);
         y += 26f; Hand(x, y + 78f, "dust storm", ref s.overrideDust);
+        y += 28f;
+        if (GUI.Button(new Rect(x + 8f, y + 76f, 130f, 24f), "sandstorm here")) CallStorm(0f);
+        if (GUI.Button(new Rect(x + 142f, y + 76f, 134f, 24f), "sandstorm coming")) CallStorm(4500f);
+        if (GUI.Button(new Rect(x + 280f, y + 76f, 130f, 24f), "almost here")) CallStorm(350f);
         _renew |= Slider(x, y + 104f, "cloud amount x", ref s.cloudGain.x, 0f, 2f, s.cloudGain.x.ToString("0.##"));
         Slider(x, y + 130f, "cloud speed x", ref s.driftGain, 0f, 20f, s.driftGain.ToString("0.#"));
         Slider(x, y + 156f, "cloud life", ref c.lifeAmount, 0f, 1f, c.lifeAmount.ToString("0.##"));
@@ -289,11 +300,11 @@ public class SkyLab : MonoBehaviour
         Slider(x, y + 234f, "Sun glare", ref a.sunGlare, 0f, 2f, a.sunGlare.ToString("0.##"));
         y += 26f;
         Switch(x + 8f, y + 236f, "clouds", ref c.enabled); Switch(x + 144f, y + 236f, "weather", ref s.enabled); Switch(x + 280f, y + 236f, "god rays", ref a.rays);
-        Switch(x + 8f, y + 262f, "reduced flashes", ref s.reducedFlashes);
+        Switch(x + 8f, y + 262f, "reduced flashes", ref s.reducedFlashes); Switch(x + 8f, y + 352f, "sand streamers", ref SkyDust.Streamers);
         if (GUI.Button(new Rect(x + 144f, y + 262f, 58f, 24f), "lightning")) SkyWeather.TriggerLightning();
         if (GUI.Button(new Rect(x + 204f, y + 262f, 74f, 24f), "strike near")) SkyWeather.TriggerNearStrike();
         if (GUI.Button(new Rect(x + 280f, y + 262f, 130f, 24f), SkyWeather.Wetness < 0.5f ? "soak the land" : "dry the land")) SkyWeather.Soak(SkyWeather.Wetness < 0.5f ? 1f : 0f);
-        GUI.Label(new Rect(x + 8f, y + 290f, w - 16f, 36f), s.choice == SkyWeatherSettings.Choice.Dust || s.overrideDust > 0f ? "The wall comes from 2.5 km away and is here after a minute and a half." : s.choice == SkyWeatherSettings.Choice.Fog ? "Fog lies in the hollows. Here it comes at once, in the world over some minutes." : "The weather changes when you let go of a slider. Speed and life show over some minutes.");
+        GUI.Label(new Rect(x + 8f, y + 290f, w - 16f, 36f), s.choice == SkyWeatherSettings.Choice.Dust || s.overrideDust > 0f ? "Here: over you in 3 s. Coming: it rises at the horizon, here in 46 s. Almost here: 12 s. By the slider: after a minute and a half." : s.choice == SkyWeatherSettings.Choice.Fog ? "Fog lies in the hollows. Here it comes at once, in the world over some minutes." : "The weather changes when you let go of a slider. Speed and life show over some minutes.");
 #if UNITY_EDITOR
         if (_asset != null && GUI.Button(new Rect(x + 8f, y + 326f, 130f, 24f), "save as default")) SaveAsDefault();
         GUI.Label(new Rect(x + 144f, y + 328f, w - 150f, 22f), "All else here lasts for this Play only.");
