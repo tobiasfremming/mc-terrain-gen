@@ -72,5 +72,28 @@ Shader "Hidden/MarchingCubes/Plant Impostor Bake"
             }
             ENDCG
         }
+
+        // How much of it carries snow: the leaf's share in SkySnowThin (Sky/SkyWet.hlsl) for the side the picture shows. What glows carries none.
+        Pass
+        {
+            Name "Snow"
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #include "UnityCG.cginc"
+            float4 _ViewDir;    // from the plant to the picture's eye
+            struct v2f { float4 pos : SV_POSITION; float3 n : TEXCOORD0; fixed4 col : COLOR; };
+            v2f vert(float4 vertex : POSITION, float3 normal : NORMAL, fixed4 color : COLOR)
+            {
+                v2f o; o.pos = UnityObjectToClipPos(vertex); o.n = normal; o.col = color; return o;
+            }
+            float4 frag(v2f i) : SV_Target
+            {
+                float3 n = normalize(i.n);
+                float up = dot(n, _ViewDir.xyz) < 0.0 ? -n.y : n.y;
+                return float4((smoothstep(0.05, 0.60, up) * saturate(10.0 * i.col.a)).xxx, 1.0);
+            }
+            ENDCG
+        }
     }
 }

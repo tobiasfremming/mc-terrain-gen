@@ -506,9 +506,11 @@ Shader "MarchingCubes/Rock"
                 }
 
                 // --- underwater caustics on the rock, as on the terrain (exactly no-op without water) ---
-                WaterApplyCaustics(i.positionWS, n, col);
+                float wetAll;
+                WaterApplyCausticsWet(i.positionWS, n, col, wetAll);
                 float3 nRain = normalize(i.normalWS);
                 SkyWet rain = SkyWetness(i.positionWS, nRain, saturate(4.0 * _CaveV - 3.0) * (1.0 - _Wetness));
+                rain.snow *= 1.0 - wetAll;   // no snow under water
                 SkyWetAlbedo(rain, 0.7, col);
 
                 // --- lighting: the terrain's model (main light + shadows + SH with the warm shadow pull) ---

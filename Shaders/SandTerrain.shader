@@ -411,6 +411,7 @@ Shader "MarchingCubes/Sand Terrain"
                 SkyWetPuddles(rain, i.positionWS, n);
                 rain.puddle *= 1.0 - wetAll;
                 rain.soak = max(rain.soak - wetAll, 0.0);
+                rain.snow *= 1.0 - wetAll;   // no snow under water
                 SkyWetAlbedo(rain, 0.9, albedo);
 
                 tnX = half3(tnX.xy + (half2)n.zy, abs(tnX.z) * (half)n.x);
@@ -420,7 +421,7 @@ Shader "MarchingCubes/Sand Terrain"
                 // with the sharpened ones its modules sampled with
                 float3 wN = lerp(w, wS, 1.0 - (float)sandy);
                 float3 nDetail = normalize(tnX.zyx * wN.x + tnY.xzy * wN.y + tnZ.xyz * wN.z);
-                sandy *= (half)(1.0 - rain.soak);   // wet sand neither glitters nor sheens
+                sandy *= (half)(1.0 - max(rain.soak, rain.snow));   // wet sand neither glitters nor sheens, nor does sand under snow
 
                 // large-scale brightness variation to break texture tiling
                 float tv = VNoise(i.positionWS.xz / max(_TintScale, 0.5));
@@ -491,6 +492,7 @@ Shader "MarchingCubes/Sand Terrain"
                 if (nVariance > 1e6) wet = 0.0h;
             #endif
                 color += MC_TerrainSpecular(nDetail, V, mainLight, surf, wet, nVariance) * lerp(1.0h, occ, 0.35h);
+                SkySnowLight(rain, color, i.positionWS, nDetail, n, mainLight.direction, mainLight.color * mainLight.shadowAttenuation, occ);
                 SkyWetFilm(rain, color, i.positionWS, nDetail, n, mainLight.direction, 0.0, occ, 0.0);   // the sun is in the line above
 
                 // sparse sparkle glints near the sun's mirror direction.

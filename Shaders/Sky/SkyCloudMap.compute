@@ -30,7 +30,7 @@ float ClReachOf(float2 rel, ClLayer l, ClColumn c)
     float edge = ClTowerCircle(min(l.scale, 1.75));
     bool storm = l.kind == 6;
     if (storm && _SkyTowerCount.y < 0.5) { float2 cell = SkyMod(rel + _SkyCloudL[l.id * 4 + 3].xy, float2(80.0, 80.0)) - 40.0; reach = dot(cell, cell) < edge * edge ? 1.0 : -1.0; }
-    else if (storm) [loop] for (int j = 0; j < (int)_SkyTowerCount.x; j++) { float2 q = rel - _SkyTowers[j].xy; if (dot(q, q) < edge * edge) reach = 1.0; }
+    else if (storm) [loop] for (int j = 0; j < (int)_SkyTowerCount.x; j++) { float2 q = ClTowerRim(ClFlow(rel - _SkyTowers[j].xy, l), _SkyTowers[j].z, min(l.scale, 1.75)); if (dot(q, q) < 1.0) reach = 1.0; }
     [loop] for (int i = 0; i < (storm ? 0 : 8); i++)
     {
         float f = (i + 0.5) / 8.0, h = l.base + f * l.thick * c.top;
@@ -112,7 +112,7 @@ void CSSunDepth(uint3 id : SV_DispatchThreadID)
             if (!local) result.y += min(32.0, sum) * 0.85 * (1.0 - smoothstep(0.72 * 85.0, 85.0, ab.x));
         }
     }
-    _ClSunDepthOut[uint3(id.xy, _ClLayerId * (int)CL_VOL_D + slice)] = min(result, 100.0);
+    _ClSunDepthOut[uint3(id.xy, (int)(_SkyCloudMapUV[_ClLayerId].w * CL_VOL_D) + slice)] = min(result, 100.0);
 }
 
 [numthreads(1, 1, 1)]
@@ -150,14 +150,17 @@ void CSReachFar(uint3 id : SV_DispatchThreadID)
                 if (k != CL_STORM && ClPlace(k, air.x, air.z, thunder) > 0.004) found[k] = float2(min(found[k].x, max(0.0, before - 3.0)), i == N - 1 ? 1e6 : next + 3.0);
             before = r; r = next;
         }
-        float edge = ClTowerCircle(min(_SkyCloudL[CL_STORM * 4 + 1].x, 1.75)) + 2.0;
+        ClLayer st = ClGet(CL_STORM);
+        float scale = min(st.scale, 1.75);
         if (_SkyTowerCount.y < 0.5) found[CL_STORM] = float2(0.0, 1e6);
         [loop] for (i = 0; i < (int)_SkyTowerCount.x; i++)
         {
-            float2 q = _SkyTowers[i].xy;
-            float along = dot(q, way), half2 = edge * edge - dot(q, q) + along * along;
-            [branch] if (dot(q, q) < edge * edge || half2 > 0.0 && along > 0.0)
-                found[CL_STORM] = float2(min(found[CL_STORM].x, max(0.0, along - sqrt(max(0.0, half2)))), max(found[CL_STORM].y, along + sqrt(max(0.0, half2))));
+            // where the ray crosses the tower's ellipse, 5 % wider
+            float2 q = -ClTowerRim(ClFlow(-_SkyTowers[i].xy, st), _SkyTowers[i].z, scale), w = ClTowerRim(ClFlow(way, st), 1.0, scale) - ClTowerRim(0.0, 1.0, scale);
+            w /= lerp(0.5, 1.0, _SkyTowers[i].z);
+            float per = dot(w, w), along = dot(q, w) / per, half2 = along * along - (dot(q, q) - 1.1) / per;
+            [branch] if (half2 > 0.0 && along + sqrt(half2) > 0.0)
+                found[CL_STORM] = float2(min(found[CL_STORM].x, max(0.0, along - sqrt(half2))), max(found[CL_STORM].y, along + sqrt(half2)));
         }
     }
     for (k = 0; k < CL_LAYERS; k++) g_far[id.x * CL_LAYERS + k] = found[k];

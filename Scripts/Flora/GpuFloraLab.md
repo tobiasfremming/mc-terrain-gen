@@ -21,6 +21,20 @@ Open the scene and press Play. The camera starts flying over the garden (the ove
 | J / K / F3 | shrubs on/off, shrub debug view, shrub path (renderers -> system mesh -> system tubes) |
 | T / M / G | thatch, mixed-meadow plot, gust particles |
 | R | rebuild every bed and the plot from the current assets (inspector edits of a layer asset show up) |
+| N | write a note on the plant in view (also: the "note" button under a label while the cursor is free, Esc) |
+
+## Plant notes (N)
+
+Write what a plant needs changing while standing in front of it (`GpuFloraLab.Notes.cs`, file format in `PlantNoteLog.cs`).
+N picks the bed, shrub or mixed plot nearest the middle of the view (within `labelDistance`, 25 degrees); each label also
+gets a "note" button while the cursor is free. The box opens with your last note on that plant, selected, so typing
+replaces it. **Save** (Ctrl+Enter) appends the note; **Same as last time** sends the previous note again (marked
+"repeat of #N"); **Cancel** (Esc). While the box is open the lab keys and walking are off. Labels show the open notes,
+e.g. "Clover (2 notes)".
+
+Notes go to `<project>/Captures/PlantNotes/notes.txt` (append-only, never rewritten), with a screenshot taken without
+the GUI in `shots/NNNN.png`, the camera position and the lab toggles. The agent reads that file and marks a note handled
+by adding a line `#NNNN what was done` to `done.txt` in the same folder; the lab rereads both every 3 s.
 
 ## Layout (`GpuFloraLayout.Build`)
 A trial field along a gently meandering north-south path (thatch only, no tall grass) with three cross paths. West of

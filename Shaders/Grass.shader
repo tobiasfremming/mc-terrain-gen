@@ -87,9 +87,11 @@ Shader "MarchingCubes/Grass"
 
         // GrassBladeAlbedo, the colour map and the far colour, shared with GrassLabGround.shader
         #include "Compute/GrassFarColor.hlsl"
+        #include "Snow/SnowGrass.hlsl"
 
         // Per-draw / per-frame, from GrassSystem's property blocks.
         StructuredBuffer<Blade> _Blades;
+        StructuredBuffer<uint> _BladeSnow;   // as _Blades: what snow does to each (CSCull, while there is snow)
         StructuredBuffer<uint> _VisibleBlades;
         uint _LodOffset;
         uint _Segments;
@@ -254,6 +256,7 @@ Shader "MarchingCubes/Grass"
             half ao;
             half3 meanAlbedo;  // the blade's colour without root/tip and tint contrast (far flatten)
             half far;          // the far thinning, 0 near .. 1 at the fade end
+            half snow;         // 0; frozen stiff: up to 1; trodden into the snow: down to -1
         #if defined(_GRASS_STRAW)
             float4 strawLook;  // x smoothness, y translucency multiplier (stem .. head), zw t of node A / B
         #endif
@@ -1693,6 +1696,10 @@ Shader "MarchingCubes/Grass"
             float meadowMorph = GrassMeadowMorph(b, eyeDist);   // meadow LOD (Task 6): toward the next level
         #endif
 
+            // snow: what CSCull worked out for the first blade (Snow/SnowGrass.hlsl)
+            SnowOnGrass snow = (SnowOnGrass)0;
+            [branch] if (_SnowHere.w > 0.0) { snow = SnowOnGrassRead(_BladeSnow[entry & ~GRASS_SECOND_BLADE]); heightScale *= snow.height; }
+
             float ao = GrassBladeAO(b);
             float3 up = GrassUnpackOct(b.upOct);
             float3 sideDir = GrassSideDir(up, GrassBladeFacing(b));
@@ -1713,6 +1720,8 @@ Shader "MarchingCubes/Grass"
             precise float3 tiltDir = GrassTangentDir(up, GrassBladeTiltAzimuth(b));
 
             // Record (Task 2): facing, height, width, tilt, bend and side curve come from the scatter (clumps + map).
+            float lean = asin(GrassBladeTilt(b)), arch = GrassBladeBend(b); float4 load = float4(0.0, 0.0, 0.0, 1.0);
+            [branch] if (_SnowHere.w > 0.0) { float3 d = tiltDir; SnowBends(snow, up, d, lean, arch, load); tiltDir = d; }
             GrassBladeParams bp;
             bp.root = b.pos;
             bp.up = up;
@@ -1720,8 +1729,8 @@ Shader "MarchingCubes/Grass"
             bp.tiltDir = tiltDir;
             bp.sideDir = sideDir;
             bp.height = GrassBladeHeight(b) * heightScale;
-            bp.tilt = asin(GrassBladeTilt(b));   // static lean: the record holds sin(tilt) (CSScatter: lean x tilt01 + slope)
-            bp.bend = GrassBladeBend(b);
+            bp.tilt = lean;   // static lean: the record holds sin(tilt) (CSScatter: lean x tilt01 + slope)
+            bp.bend = arch;
             bp.sideCurve = GrassBladeSideCurve(b);
             float width = GrassBladeWidth(b, _BladeSize.y);
         #if defined(_GRASS_STRAW)
@@ -1779,6 +1788,11 @@ Shader "MarchingCubes/Grass"
             sw.hashFlut = GrassHash01(GrassBladeHash(b) ^ 0x6A09E667u);
             sw.wind01 = wind01;
             sw.gust = ws.w;
+            [branch] if (_SnowHere.w > 0.0)
+            {
+                wind = wind * load.w + load.xyz; sw.wind01 *= load.w; sw.gust *= load.w;
+                if (snow.stiff > 0.5) sw.time = 0.0;
+            }
             // Far blades widen by the same factor CSCull thinned them by (3-of-4 thinning or pixel floor, the larger).
             float halfWidth = 0.5 * width * widen;
 
@@ -1933,6 +1947,7 @@ Shader "MarchingCubes/Grass"
             o.t = (half)t;
             o.ao = (half)ao;
             o.meanAlbedo = meanAlbedo;
+            o.snow = (half)(snow.stiff - snow.trod);
             o.far = (half)smoothstep(_FadeParams.x, _FadeParams.y, eyeDist);
             return o;
         }
@@ -2001,7 +2016,7 @@ Shader "MarchingCubes/Grass"
                 float3 acrossN : TEXCOORD2;   // rounded normal's across part
                 half3 up : TEXCOORD3;         // terrain up: the far blend's clump normal
                 half4 color : COLOR;          // rgb albedo without the texture terms, a = t
-                half3 misc : TEXCOORD4;       // x ao, y fog, z far flatten (0..1)
+                half4 misc : TEXCOORD4;       // x ao, y fog, z far flatten (0..1), w BladeVertex.snow
                 half3 meanAlbedo : TEXCOORD5; // the far-flatten colour before the texture terms
             #if defined(_GRASS_STRAW)
                 float4 strawLook : TEXCOORD6; // x smoothness, y translucency multiplier, zw t of the nodes
@@ -2021,7 +2036,7 @@ Shader "MarchingCubes/Grass"
                 o.acrossN = b.acrossN;
                 o.up = (half3)b.up;
                 o.color = half4(b.albedo, b.t);
-                o.misc = half3(b.ao, ComputeFogFactor(o.positionCS.z), b.far * _FarFlatten);
+                o.misc = half4(b.ao, ComputeFogFactor(o.positionCS.z), b.far * _FarFlatten, b.snow);
                 o.meanAlbedo = b.meanAlbedo;
             #if defined(_GRASS_STRAW)
                 o.strawLook = b.strawLook;
@@ -2105,6 +2120,15 @@ Shader "MarchingCubes/Grass"
             #endif
                 L.color *= SkySunShadow(posWS);
                 SkyWet rain = SkyWetEven(posWS, (float3)i.up);
+                [branch] if (rain.snow > 0.0)
+                {
+                    // a dusting lies on the tips, more of it on all of the blade; a frozen one is pale all over, a trodden one has lost most of it
+                    float x = saturate(0.09 * SkySnowDepth(posWS));
+                    rain.snow = saturate(rain.snow * lerp(0.15 + 1.35 * t * t, 1.1, x)) * (1.0 - 0.55 * saturate(-i.misc.w));
+                    rain.snow = max(rain.snow, 0.80 * saturate(i.misc.w) * (0.7 + 0.3 * t));
+                    rain.snow = lerp(rain.snow, 1.0, 0.85 * i.faceNFar.w * x);      // far off it is one with the snow beyond
+                    n = (half3)normalize(lerp(nS, (float3)i.up, 0.65 * rain.snow));      // what lies on it faces the sky
+                }
                 SkyWetAlbedo(rain, 0.3, albedo);
                 rain.film *= 1.0 - 0.5 * i.faceNFar.w;
                 // Beyond shadowDistance no blade casts (Task 7), so the far field would read brighter than the near one,

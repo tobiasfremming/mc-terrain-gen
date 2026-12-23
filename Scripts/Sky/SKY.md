@@ -25,12 +25,14 @@ The V10 sky: the user's Shadertoy sky (`docs/SkyWeather/Reference/ShadertoyV9_9`
 
 ## Clouds
 `SkyClouds`: eight layers, one per kind of cloud a place can have, marched at half size, a quarter of the pixels a frame, the rest from the frames before (after a cut a plain mean, so it settles
-in under a second). What the march reads is made ahead and refreshed in small pieces: a map per layer and a volume of the light's depth (about 150 MB).
+in under a second). What the march reads is made ahead and refreshed in small pieces: a map per layer and a volume of the light's depth (about 80 to 150 MB: 16 for every kind of cloud that stands somewhere in sight).
 - By place: rain, cover and thunder of the weather's map say how much of each kind stands where (`ClPlace` in `SkyCloudDensity.hlsl`, the same in `SkyWeatherGrid.Place`:
   change both). Neighbours overlap, so there is no border. A kind that is nowhere is not drawn; `CSReachFar` tells a ray which kinds stand on its way.
   Each kind has one base height for the whole sky. Stratus or stratocumulus, cirrus or cirrocumulus are chosen at the camera and change through nothing.
 - Thunder towers (`SkyTowers`): one per storm of the weather map, eight at most, 28 km apart. They follow their storm and grow or sink in about 1.5 minutes. A storm by hand
   has one tower in every 80 km instead.
+  They are built of bulging cells (`ClTowerCells`), stand 0.7 km higher than a storm by hand, keep their fine shape to 170 km (`ClNear`; the original stops at 33) and
+  shine through less haze than the rest (`TOWER_AIR` in SkyCloudMarch.compute); at their foot and before them the small clouds thin out.
 - Without a weather the settings' three layers are 0 (low), 3 (third) and 6 (high) of the eight.
 - `lifeAmount`, `lifePeriod`: clouds grow and dissolve. 360 s; the original's time-lapse had 48, where a lone cloud blinks. It is the world's clock: WindLab
   runs that at 8, SkyLab at 1.
@@ -93,6 +95,7 @@ next to nothing, else wet plains look like a lake. No keyword, no sampler, a few
 - By night `nightColourLoss` and `nightLandDim`: dark land loses its colour, and what is brighter than a tree's crown is dimmed. From the sun 2 to 8 degrees down.
   Anything bright (lamps, glow, lightning) keeps its colour; the sky is not touched.
 - A closed rain cover gets grey (`coverGrey`) and a base with structure (`coverStructure`); the cloud march shows it as one even light.
+  How grey goes by the cover where the cloud stands (`SkyCoverAt`), so a front is grey from far off.
 - Transparent things drawn after the composite (water, drops, gust particles) get none of this.
 
 ## SkyLab

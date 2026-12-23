@@ -128,6 +128,7 @@ namespace TerrainGen.Tests
                 var mpb = new MaterialPropertyBlock();
                 mpb.SetBuffer("_Blades", blades);
                 mpb.SetBuffer("_VisibleBlades", visible);
+                mpb.SetBuffer("_BladeSnow", visible);           // only read while there is snow
                 mpb.SetInt("_LodOffset", 0);
                 mpb.SetInt("_Segments", 1);
                 mpb.SetVector("_BladeSize", new Vector4(1.8f, 1.5f, 0f, 0f));   // y: mean width the record's width byte decodes against

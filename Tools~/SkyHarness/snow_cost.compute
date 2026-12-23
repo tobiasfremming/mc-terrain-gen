@@ -1,0 +1,21 @@
+// What the snow of SkyWet.hlsl costs a full HD picture of open ground (snow_cost.py): once with, once without.
+#pragma kernel Main
+float4 unity_SHAr, unity_SHAg, unity_SHAb, unity_SHBr, unity_SHBg, unity_SHBb, unity_SHC;
+float3 _WorldSpaceCameraPos;
+#define half float
+#define half3 float3
+#include "../../Shaders/Sky/SkyWet.hlsl"
+RWTexture2D<float4> _Out;
+float4 _Sun, _SunCol, _View;
+[numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
+{
+    float2 uv = (id.xy + 0.5) / float2(1920, 1080) * 2 - 1; uv.y = -uv.y; uv.x *= 1.7778;
+    float3 d = normalize(float3(uv.x * _View.z, sin(_View.y) + uv.y * _View.z, 1));
+    float3 p = _WorldSpaceCameraPos + d * min(400.0, _WorldSpaceCameraPos.y / max(1e-3, -d.y));
+    float3 n = normalize(float3(0.2 * sin(p.x), 1, 0.2 * sin(p.z))), a = 0.2;
+    SkyWet w = SkyWetness(p, n);
+    SkyWetAlbedo(w, 0.9, a);
+    float3 col = a * (_SunCol.rgb * saturate(dot(n, _Sun.xyz)) + 0.1);
+    SkyWetFilm(w, col, p, n, n, _Sun.xyz, _SunCol.rgb, 1.0, 0.0);
+    _Out[id.xy] = float4(col, 1);
+}

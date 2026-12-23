@@ -118,10 +118,22 @@ Shader "MarchingCubes/Plant"
                 half3 n = normalize(i.normalWS);
                 if (!isFront) n = -n;
                 half farFlat = (half)(_FarFlatten * smoothstep(0.25, 1.0, footprint / max(_FlattenSize, 1e-3)));
+                half3 leaf = n;
                 n = (half3)SafeNormalize(lerp((float3)n, normalize(i.upWS), (float)farFlat));   // never NaN (n opposite up)
 
                 half3 albedo = (half3)PlantVertexAlbedo(i.color.rgb) * _BaseColor.rgb;
-                SkyWet rain = SkyWetEven(i.positionWS, n);
+                // snow lies on the leaves themselves: on the flattened normal, which looks up, the whole tree went white
+                float open = SkyWetOpen(i.positionWS);
+                SkyWet rain = SkyWetOnly(i.positionWS, n, open);
+                SkySnowThin(rain, i.positionWS, leaf, open);
+                [branch] if (farFlat > 0.0h && _SnowHere.w > 0.0)
+                {
+                    // leaves smaller than a pixel: towards their mean, so they do not blink. A quarter of a plant's sight carries snow (Tools~/PlantSnow)
+                    SkyWet even = (SkyWet)0;
+                    SkySnowThin(even, i.positionWS, float3(0.0, 1.0, 0.0), open);
+                    rain.snow = lerp(rain.snow, 0.25 * even.snow, 0.6 * farFlat);
+                }
+                rain.film *= 1.0 - rain.snow;
                 SkyWetAlbedo(rain, 0.5 * i.color.a, albedo);     // what glows stays as it is
                 rain.film *= 1.0 - 0.6 * farFlat;
                 half3 sunDir = (half3)_MainLightPosition.xyz;

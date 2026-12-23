@@ -5,7 +5,7 @@
 
 float4 _SkyNightEye;     // x colour lost by night, y how much the brighter land is dimmed, both 0 by day; z scene brightness of a dark tree; w colour lost in the shade by day
 float4 _SkyCover;        // x how closed the cover is, y share of its colour lost, z depth of its structure, w altitude of its base over the camera, km
-float4 _SkyCoverDrift;   // xz km the base has drifted
+float4 _SkyCoverDrift;   // xz km the base has drifted, y above 0: the cover is by place, and how much of it shows
 
 // Land only, scene brightness. Rods: hardly any colour, blind to red, a little blue to the mind. Lit things keep their colour.
 float3 SkyNightEye(float3 c)
@@ -27,10 +27,21 @@ float SkyCoverNoise(float2 p)
     float2 i = floor(p), f = frac(p); f = f * f * (3.0 - 2.0 * f);
     return lerp(lerp(SkyHash21(i), SkyHash21(i + float2(1, 0)), f.x), lerp(SkyHash21(i + float2(0, 1)), SkyHash21(i + 1.0), f.x), f.y);
 }
-// The finished picture; land: 0 on the sky, up to 1 how near a thing is.
-float3 SkyCoverBase(float3 c, float3 d, float land)
+#ifdef MC_SKY_CLOUD_DENSITY_INCLUDED
+// How closed the cover is where the cloud on this ray stands: a front is grey from far off, and the fair clouds seen from under it are not. dist: km to the cloud.
+// The same limits as SkyWeather.Tick has for the camera's place, so weather by hand looks as with that alone; the world's own turns grey a little sooner, for
+// the front edge of a rain field is thick and stood dark blue against the rain behind it. Thunder towers keep their light.
+float SkyCoverAt(float3 d, float dist)
 {
-    float w = _SkyCover.x * (1.0 - land), up = max(d.y, 0.0), shade = 1.0;
+    float2 uv = (_AirEye.yz + d.xz * dist - _SkyCloudInputArea.xy) / _SkyCloudInputArea.z;
+    float thunder = _SkyCloudInput.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).b, cover = _SkyCloudAir.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).z;
+    return smoothstep(lerp(0.60, 0.48, _SkyTowerCount.z), lerp(0.95, 0.80, _SkyTowerCount.z), cover * (1.0 - 0.50 * smoothstep(0.0, 0.25, thunder) * _SkyTowerCount.z)) * _SkyCoverDrift.y;
+}
+#endif
+// The finished picture; w: how much of the cover's look it takes.
+float3 SkyCoverBase(float3 c, float3 d, float w)
+{
+    float up = max(d.y, 0.0), shade = 1.0;
     [branch] if (w * _SkyCover.z > 0.0 && up > 0.015)
     {
         float2 p = _SkyCoverDrift.xz + d.xz * (_SkyCover.w / (up + 0.06));      // + : no crowding at the horizon

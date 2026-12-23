@@ -1338,6 +1338,7 @@ Shader "MarchingCubes/Shrub"
                 float nc = ShrubCoreValueNoise(lp * (1.7 * max(_ShrubCoreLook.w, 0.5)) + 41.0, i.hash * 0x85EBu + 9u);
                 half3 leaf = lerp(_LeafTop.rgb, _LeafUnder.rgb, (half)(0.15 + 0.25 * nc));
                 half3 albedo = leaf * (half)(lerp(_ShrubCoreLook.x, 0.92, f) * lerp(0.72, 1.18, nz));
+                SkyWetAlbedo(SkyWetEven(posWS, n), 0.25, albedo);   // rain and snow, as the leaves
                 // occlusion: deep at the underside, the leaf-noise cells read as gaps between leaves
                 half occ = (half)(lerp((float)_ShrubCoreLook.y, 1.0, saturate(lp.y * 0.5 + 0.5)) * lerp(0.6, 1.0, nz));
                 occ = lerp(occ, (half)1.0, (half)(0.6 * f));

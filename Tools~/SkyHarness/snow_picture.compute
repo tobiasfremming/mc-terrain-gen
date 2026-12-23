@@ -1,0 +1,54 @@
+// Snow on soil, bark, stone, leaves and grass-like cover, for snow_picture.py: the look of the snow in Shaders/Sky/SkyWet.hlsl.
+#pragma kernel Main
+float4 unity_SHAr, unity_SHAg, unity_SHAb, unity_SHBr, unity_SHBg, unity_SHBb, unity_SHC;
+float3 _WorldSpaceCameraPos;
+#define half float
+#define half3 float3
+#include "../../Shaders/Sky/SkyWet.hlsl"
+RWTexture2D<float4> _Out;
+float4 _Sun, _SunCol, _View;   // view: yaw, pitch, tan of half the height; w exposure
+int2 _Tile;
+float N2(float3 p){ return SkyWetNoise(p)*0.6+SkyWetNoise(p*2.1+5)*0.28+SkyWetNoise(p*4.3+9)*0.12; }
+static const float3 alb[5] = { float3(0.20,0.125,0.07), float3(0.17,0.12,0.085), float3(0.34,0.32,0.29), float3(0.075,0.16,0.035), float3(0.10,0.17,0.04) };
+static const float por[5] = { 1.0, 0.9, 0.7, 0.25, 0.3 };
+static const float bump[5] = { 0.05, 0.09, 0.03, 0.02, 0.02 };
+static const float freq[5] = { 9, 7, 6, 5, 25 };
+float3 Tex(int m, float3 p){ return m==1 ? p*float3(2.5,0.5,2.5) : p; }
+float H(int m, float3 p){ return N2(Tex(m,p)*freq[m]); }
+float Land(float2 p){ return 0.35*SkyWetNoise(float3(p.x*0.5,1,p.y*0.5))+0.10*SkyWetNoise(float3(p.x*1.7,4,p.y*1.7))-0.2; }
+[numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
+{
+    id.xy += _Tile; float2 size; _Out.GetDimensions(size.x,size.y); if (any(id.xy >= (uint2)size)) return;
+    float3 sum = 0;
+    for (int s=0;s<4;s++){
+    float2 uv = (id.xy + float2((s&1)*0.5+0.25,(s>>1)*0.5+0.25))/size*2-1; uv.y=-uv.y; uv.x*=size.x/size.y;
+    float cp=cos(_View.y), sp=sin(_View.y);
+    float3 d = normalize(float3(uv.x*_View.z, sp+uv.y*_View.z*cp, cp-uv.y*_View.z*sp));
+    float3 o=_WorldSpaceCameraPos; float best=1e9; int m=-1; float3 ng=0;
+    for(int i=0;i<5;i++){ float3 c=float3((i-2)*1.25,0.45,0); float3 q=o-c; float b=dot(q,d), cc=dot(q,q)-0.27, D=b*b-cc; if(D>0){ float t=-b-sqrt(D); if(t>0&&t<best){best=t;m=i;ng=normalize(o+d*t-c);} } }
+    bool ground=false; { float t=0.5; float3 p=o; [loop] for(int k=0;k<70;k++){ p=o+d*t; float h=p.y-Land(p.xz); if(h<0.002*t||t>60) break; t+=max(h*0.6,0.002); } if(t<best&&t<60){best=t;ground=true; float e=0.03; ng=normalize(float3(Land(p.xz-float2(e,0))-Land(p.xz+float2(e,0)),2*e,Land(p.xz-float2(0,e))-Land(p.xz+float2(0,e)))); } }
+    float3 col;
+    if(best>1e8) col=SkyWetSky(d);
+    else {
+        float3 p=o+d*best;
+        if(ground) m = clamp((int)floor(p.x/1.25+2.5),0,4);
+        float e=0.004*max(1,best*0.3), h0=H(m,p);
+        float3 g=float3(H(m,p+float3(e,0,0))-h0,H(m,p+float3(0,e,0))-h0,H(m,p+float3(0,0,e))-h0)/e*bump[m]*saturate(6/best);
+        float3 n=normalize(ng-(g-ng*dot(g,ng)));
+        float3 a=alb[m]*(0.65+0.7*h0);
+        float occ=1, sh=1;
+        for(int k=0;k<5;k++){ float3 c=float3((k-2)*1.25,0.45,0); if(ground){ float3 v=c-p; float l=length(v); occ*=1-0.6*saturate(dot(v/l,ng))*0.27/(l*l);} if(ground||k!=m){ float3 q=p-c; float b=dot(q,_Sun.xyz); if(b<0){ float D=b*b-dot(q,q)+0.27; sh*=1-smoothstep(-0.02,0.04,D); } } }
+        if(!ground) occ=0.55+0.45*saturate(0.5+0.5*ng.y+0.2);
+        SkyWet w; if (m>=3 && !ground) w=SkyWetEven(p,n); else w=SkyWetness(p,ng);
+        if(ground) SkyWetPuddles(w,p,ng);
+        SkyWetAlbedo(w,ground?max(por[m],0.7):por[m],a);
+        float4 an=float4(n,1), bb=n.xyzz*n.yzzx;
+        float3 amb=max(float3(dot(unity_SHAr,an)+dot(unity_SHBr,bb),dot(unity_SHAg,an)+dot(unity_SHBg,bb),dot(unity_SHAb,an)+dot(unity_SHBb,bb))+unity_SHC.rgb*(n.x*n.x-n.y*n.y),0)*occ;
+        float3 sun=_SunCol.rgb*sh;
+        col=a*(sun*saturate(dot(n,_Sun.xyz))+amb);
+        SkyWetFilm(w,col,p,n,ng,_Sun.xyz,sun,occ,0.0);
+    }
+    col*=_View.w; col=saturate(col*(2.51*col+0.03)/(col*(2.43*col+0.59)+0.14));
+    sum+=pow(col,1/2.2); }
+    _Out[id.xy]=float4(sum/4,1);
+}

@@ -63,20 +63,22 @@ void CSLimit(uint3 id : SV_DispatchThreadID)
     _ClLimitOut[id.xy] = min(CL_FAR, eye * 0.001 * length(_ClForward.xyz) / max(1e-4, dot(q, _ClForward.xyz)) );
 }
 
+// How much of the fine shape is wanted t km off. The lobes of a tower are some km wide: they show from very far.
+float ClNear(int k, float t) { return k == CL_STORM && _SkyTowerCount.y > 0.5 ? 1.0 - smoothstep(70.0, 170.0, t) : 1.0 - smoothstep(8.0, 33.0, t); }
 struct ClMix { float rho; float3 profile; int main; float most; };      // profile: extinction-weighted inside, height, ice; the deck with the most extinction, and how much
 ClMix ClMixAt(float3 d, float t, float spacing, uint mask)
 {
     ClMix m = (ClMix)0;
     m.main = -1;
     float3 p = float3(0.0, _ClEye.x, 0.0) + d * t;
-    float h = SkyAltitude(p), nearDetail = 1.0 - smoothstep(8.0, 33.0, t);
+    float h = SkyAltitude(p);
     [loop] for (; mask != 0; mask &= mask - 1)
     {
         int k = firstbitlow(mask);
         ClLayer l = ClGet(k);
         [branch] if (h > l.base && h < l.base + l.thick && t < l.range)
         {
-            float2 f = ClField(p.xz + _SkyCloudOrigin.xy, h, nearDetail * (1.0 - smoothstep(0.14, 0.80, spacing / l.feature)), l);
+            float2 f = ClField(p.xz + _SkyCloudOrigin.xy, h, ClNear(k, t) * (1.0 - smoothstep(0.14, 0.80, spacing / l.feature)), l);
             float rho = f.x * ClFade(l, t);
             m.rho += rho;
             m.profile += rho * float3(f.y, saturate((h - l.base) / l.thick), l.ice);
@@ -163,6 +165,7 @@ float3 ClLight(float3 p, float h, float3 d, float4 phase, float icePhase, float3
     }
     skyAccess *= lerp(0.68, 1.0, exp(-0.16 * (day ? tau.y : 0.0)));
     float3 light = _ClLook.w * (skyFill * 0.27 + atmosphere * 0.32) * skyAccess + 0.55 * groundFill * 0.18 * groundAccess + float3(0.000045, 0.000075, 0.00012);
+    if (dominant == CL_STORM && _SkyTowerCount.y > 0.5) light *= 0.75;     // so much water swallows the light of the sky: the shaded side stands dark
     [branch] if (day)
     {
         float T = exp(-tau.x), remoteT = exp(-tau.y);
@@ -194,6 +197,9 @@ float3 ClAirT(float3 d, float t, float h, bool down, float3 cameraT)
 Texture2D<float2> _ClFar;       // CSReachFar
 // The next stretch of the ray after `at` on which the same decks stand. merge: a short one goes with the next, for with many decks the least steps of
 // each stretch would be all there are.
+#ifndef TOWER_AIR
+#define TOWER_AIR 0.45
+#endif
 struct ClPart { uint mask; float start, end, scale, request; };
 ClPart ClNextOne(float2 bounds[CL_LAYERS], float at)
 {
@@ -209,6 +215,13 @@ ClPart ClNextOne(float2 bounds[CL_LAYERS], float at)
             if (b.x <= q.start + 1e-5) { q.mask |= 1u << k; q.end = min(q.end, b.y); q.scale = min(q.scale, _SkyCloudL[k * 4 + 1].y); }
             else q.end = min(q.end, b.x);
         }
+    }
+    // the whole of a tower is one stretch, whatever decks begin and end inside it: steps that begin again there show as lines on it
+    float2 tower = bounds[CL_STORM];
+    [branch] if (_SkyTowerCount.y > 0.5 && q.start >= tower.x - 1e-5 && q.start < tower.y - 1e-5)
+    {
+        q.end = tower.y;
+        [unroll] for (k = 0; k < CL_LAYERS; k++) if (bounds[k].y > q.start + 1e-5 && bounds[k].x < q.end) { q.mask |= 1u << k; q.scale = min(q.scale, _SkyCloudL[k * 4 + 1].y); }
     }
     q.request = (q.end - q.start) / (max(0.035, 0.040 + 0.0045 * q.start) * clamp(q.scale, 0.35, 1.6));
     return q;
@@ -332,16 +345,18 @@ ClResult ClMarch(float3 d, float jitter, float limit)
                     int dominant = max(v.main, 0);
                     float3 p = float3(0.0, alt, 0.0) + d * mid;
                     float h = SkyAltitude(p), tr = exp(-v.rho * ds), w = c.T * (1.0 - tr);
-                    float detail = (1.0 - smoothstep(8.0, 33.0, mid)) * (1.0 - smoothstep(0.14, 0.80, fine / _SkyCloudL[dominant * 4 + 1].y));
+                    bool tower = dominant == CL_STORM && _SkyTowerCount.y > 0.5;
+                    float detail = ClNear(dominant, mid) * (1.0 - smoothstep(0.14, 0.80, fine / _SkyCloudL[dominant * 4 + 1].y));
 #ifndef SKY_CLOUD_REFERENCE     // a sample that hardly counts takes the light of the one before
                     owed += w;
                     [branch] if (dominant != litLayer || owed > 0.02)
 #endif
                     {
-                        light = ClLight(p, h, d, phase, phaseIce, profile, dominant, detail, mid < 20.0 * (0.8 + 0.4 * jitter), skyFill, groundFill);
+                        light = ClLight(p, h, d, phase, phaseIce, profile, dominant, detail, mid < (tower ? 80.0 : 20.0) * (0.8 + 0.4 * jitter), skyFill, groundFill);
                         owed = 0.0; litLayer = dominant;
                     }
                     float3 viewT = ClAirT(d, mid, h, down, cameraT);
+                    if (tower) viewT = pow(max(viewT, 1e-6), TOWER_AIR);      // the towers stand out of the haze more than the rest
                     c.radiance += w * (light * viewT + glow * (1.0 - viewT));
                     distSum += w * mid;
                     c.T *= tr;

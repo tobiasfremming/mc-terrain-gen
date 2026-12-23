@@ -143,6 +143,14 @@ Shader "MarchingCubes/GrassLabGround"
         CBUFFER_END
 
         #include "Compute/GrassFarColor.hlsl"
+        #include "Sky/SnowDepth.hlsl"
+        // the same in every pass; deep snow raises it, as the terrain (TerrainVertexFetch.hlsl)
+        float3 GroundPosition(float3 positionOS)
+        {
+            precise float3 p = TransformObjectToWorld(positionOS);
+            [branch] if (_SnowHere.w > 0.0) p.y += SnowRaise(p, _WorldSpaceCameraPos.xz);
+            return p;
+        }
 
         float4 _GrassFarBase;    // sRGB rgb
         float4 _GrassFarTip;     // sRGB rgb
@@ -495,7 +503,7 @@ Shader "MarchingCubes/GrassLabGround"
             Varyings Vert(Attributes a)
             {
                 Varyings o;
-                o.posWS = TransformObjectToWorld(a.positionOS);
+                o.posWS = GroundPosition(a.positionOS);
                 o.positionCS = TransformWorldToHClip(o.posWS);
                 o.normalWS = (half3)TransformObjectToWorldNormal(a.normalOS);
                 o.aoFog = half2(a.color.a, ComputeFogFactor(o.positionCS.z));
@@ -565,7 +573,7 @@ Shader "MarchingCubes/GrassLabGround"
 
             Varyings ShadowVert(Attributes a)
             {
-                float3 posWS = TransformObjectToWorld(a.positionOS);
+                float3 posWS = GroundPosition(a.positionOS);
                 float3 nWS = TransformObjectToWorldNormal(a.normalOS);
             #if _CASTING_PUNCTUAL_LIGHT_SHADOW
                 float3 lightDir = normalize(_LightPosition - posWS);
@@ -604,7 +612,7 @@ Shader "MarchingCubes/GrassLabGround"
             Varyings DepthVert(Attributes a)
             {
                 Varyings o;
-                o.positionCS = TransformObjectToHClip(a.positionOS);
+                o.positionCS = TransformWorldToHClip(GroundPosition(a.positionOS));
                 return o;
             }
 
@@ -636,7 +644,7 @@ Shader "MarchingCubes/GrassLabGround"
             Varyings NormVert(Attributes a)
             {
                 Varyings o;
-                o.posWS = TransformObjectToWorld(a.positionOS);
+                o.posWS = GroundPosition(a.positionOS);
                 o.positionCS = TransformWorldToHClip(o.posWS);
                 o.normalWS = (half3)TransformObjectToWorldNormal(a.normalOS);
                 return o;

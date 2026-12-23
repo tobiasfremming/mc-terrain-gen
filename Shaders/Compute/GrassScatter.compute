@@ -58,6 +58,7 @@
 #define MC_AA_NO_DERIVATIVES
 #include "../AntiAliasing.hlsl"
 #include "../Biomes/BiomeSelectGlobals.hlsl"
+#include "../Snow/SnowGrass.hlsl"
 
 // ------------------------------------------------------------ scatter inputs
 ByteAddressBuffer _Verts;    // MarchingChunk layout: pos(3f) normal(3f) color(4f) = 40 B; color.a is baked AO
@@ -983,6 +984,7 @@ uint _CullSlotCount;
 // Fix round 1: metres a layer's heads / pendant pieces / weed leaves reach past the plain blade (GrassSystem.MaxHeadReach;
 // 0 for grass), added to the per-blade box's width term.
 float _GrassHeadReach;
+RWStructuredBuffer<uint> _BladeSnow;     // by blade index: what snow does to it (Snow/SnowGrass.hlsl), written here for Grass.shader; untouched without snow
 RWStructuredBuffer<uint> _VisibleBlades; // GRASS_BIN_COUNT regions of _LodCapacity blade indices (the LOD bins, then the shadow casters)
 RWStructuredBuffer<uint> _Counters;      // GRASS_BIN_COUNT x IndirectDrawIndexedArgs (5 uints each) + the occluded count; GrassSystem copies it into the real args buffer
 uint _LodCapacity;
@@ -1150,6 +1152,19 @@ void CSCull(uint3 id : SV_DispatchThreadID)
     if (GrassKeepHash01(b) * widen >= 1.0) return;
 
     float h = GrassBladeHeight(b);
+    float shown = h;     // twin and the shadow go by the blade's own height, as Grass.shader does
+    [branch] if (_SnowHere.w > 0.0)
+    {
+        // only for what the tests below may keep: it costs more than they do
+        bool seen = (slot.z & GRASS_SLOT_MAIN) != 0u;
+        [unroll] for (int f = 0; f < 6; f++) seen = seen && dot(_FrustumPlanes[f].xyz, b.pos) + _FrustumPlanes[f].w >= -_BoundsRadius;
+        if (!seen && ((slot.z & GRASS_SLOT_SHADOW) == 0u || d >= _ShadowParams.x)) return;
+        uint snow = SnowOnGrassPack(SnowOnGrassAt(b, _CamPos.xyz));
+        float k = (snow & 127u) * (1.6 / 127.0);
+        if (k <= 0.0) return;      // it lies under the snow (Scripts/Snow/SNOW.md)
+        _BladeSnow[gi] = snow;
+        shown = h * max(k, 1.0);
+    }
     // Short blades in the high LOD: two 3-segment blades (7 vertices each, the second re-hashed and offset; it
     // shrinks away over the morph band) instead of one 7-segment blade. A single 15-vertex strip cannot hold two
     // separate strips, so both go to bin 1 as two instances; the first is exactly its low-LOD self, so it never pops.
@@ -1196,8 +1211,8 @@ void CSCull(uint3 id : SV_DispatchThreadID)
     {
         float3 u = GrassUnpackOct(b.upOct);
         float w = GrassBladeWidth(b, _GrassHiZParams.w) * widen + GRASS_SECOND_OFFSET + _GrassHeadReach;
-        float ra = GRASS_HIZ_BOX_RADIUS * h + w, hb = GRASS_HIZ_BOX_HALF * h + w;
-        float3 c = b.pos + u * (0.5 * h);
+        float ra = GRASS_HIZ_BOX_RADIUS * shown + w, hb = GRASS_HIZ_BOX_HALF * shown + w;
+        float3 c = b.pos + u * (0.5 * shown);
         float3 e = hb * abs(u) + ra * sqrt(saturate(1.0 - u * u));
         if (GrassHiZOccludedBox(c, e))
         {

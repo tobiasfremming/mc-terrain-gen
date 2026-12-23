@@ -102,6 +102,7 @@ half3 CreatureShade(CreatureSurface s, CreatureLightParams p, float3 positionWS,
     g_CreatureClouds = (half)SkySunShadow(positionWS);
     light.color *= g_CreatureClouds;
     SkyWet rain = SkyWetEven(positionWS, s.normalWS);     // even: patches of the world would slide over a moving body
+    rain.snow *= 0.12;                                    // a dusting on the back at most: bodies are warm
     SkyWetAlbedo(rain, 0.35, s.albedo);
     rain.film *= saturate(1.2 - s.smoothness);            // skin that is glossy already shows it less
     AmbientOcclusionFactor ao = GetScreenSpaceAmbientOcclusion(screenUV);

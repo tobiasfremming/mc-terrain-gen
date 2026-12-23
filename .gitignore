@@ -11,3 +11,7 @@ Tools~/SpeciesGen/WingwalkerOverridesHistory/
 # The wind's saved World Domain map (WindMapBaker rebuilds it)
 Config/WindSystem/WorldMap.bytes
 Config/WindSystem/WorldMap.bytes.meta
+
+Tools~/PlantSnow/bin/
+Tools~/PlantSnow/obj/
+Tools~/PlantSnow/__pycache__/

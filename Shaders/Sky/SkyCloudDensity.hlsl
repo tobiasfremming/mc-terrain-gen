@@ -22,7 +22,7 @@
 #define _SkyCloudLifeT _SkyDeckLifeT
 float4 _SkyCloudL[4 * CL_LAYERS];   // per layer 4: (base, thickness, coverage, density) (scale, feature size, ice, range) (axis xy, seed y, kind) (storm offset xy, erosion, weather class)
 float4 _SkyCloudN[6 * CL_LAYERS];   // per layer 6: scale xy and phase xy of a noise read: 0 region, 1..4 the kind's own, 5 life
-float4 _SkyCloudMapUV[CL_LAYERS];   // per layer: 1 / extent, phase xy, 1 when the map may be read
+float4 _SkyCloudMapUV[CL_LAYERS];   // per layer: 1 / extent, phase xy, its place in _SkyCloudSunDepth
 float4 _SkyCloudShape;       // billow, detail, turbulence, top variation
 float4 _SkyCloudLife;        // amount (0 = off), growth, erosion, unused
 float4 _SkyCloudLifeT[CL_LAYERS];   // x clock phase of each layer
@@ -30,7 +30,7 @@ float4 _SkyCloudWeather;     // mode 0..4, strength, humidity, instability
 float4 _SkyCloudWeatherUV;   // 1 / map size, phase xy, front strength
 float4 _SkyCloudFront;       // axis xy, distance (km) of the front at rel = 0, width
 float4 _SkyCloudInputArea;   // world km origin xy, size, 1 = on
-float4 _SkyCloudPlace;       // x 1 = the decks stand by place, y the cover above which the low clouds close to a sheet
+float4 _SkyCloudPlace;       // x 1 = the decks stand by place, y the cover above which the low clouds close to a sheet, z places in _SkyCloudSunDepth
 float4 _SkyTowers[CL_TOWERS];   // the weather's thunder towers: xy km from the main camera, z grown 0..1
 float4 _SkyTowerCount;       // x how many, y 1 = these are all there are; else one in every 80 km tile (weather set by hand, settings); z the same, eased
 float4 _SkyCloudLight;       // xyz toward the light the sun-depth volume was made for (sun, or moon at night), w 1 while clouds are on
@@ -118,6 +118,7 @@ float ClPlace(int k, float rain, float cover, float thunder)
 {
     // round a tower the rain is the tower's own, and its anvil the veil: only what falls beside that makes rain clouds
     rain = lerp(rain, saturate(1.0 - (1.0 - rain) / max(0.05, 1.0 - 0.95 * thunder)), _SkyTowerCount.z);
+    cover *= 1.0 - 0.50 * smoothstep(0.0, 0.25, thunder) * _SkyTowerCount.z;      // and the cover the tower itself: no sheet round its foot
     float high0 = smoothstep(0.20, 0.40, thunder) * (1.0 - _SkyTowerCount.z);
     float wet = smoothstep(0.28, 0.42, rain), sheet = smoothstep(_SkyCloudPlace.y - 0.03, _SkyCloudPlace.y + 0.04, cover), veil = smoothstep(0.51, 0.575, cover);
     float free = 1.0 - smoothstep(0.04, 0.12, thunder), high = max(smoothstep(0.14, 0.26, rain), high0), w = 1.0;
@@ -134,7 +135,14 @@ float ClPlaceAt(float2 rel, int k)
 {
     float2 uv = (rel + _SkyWorld.xy - _SkyCloudInputArea.xy) / _SkyCloudInputArea.z;
     float4 a = _SkyCloudAir.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
-    return ClPlace(k, a.x, a.z, _SkyCloudInput.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).b);
+    float w = ClPlace(k, a.x, a.z, _SkyCloudInput.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).b);
+    // the air sinks round a tower: few puffs at its foot, no flecks before it. It stands free
+    if (k == 2 || k == 3) [loop] for (int i = 0; i < (int)_SkyTowerCount.x; i++)
+    {
+        float r = length(rel - _SkyTowers[i].xy);
+        w *= 1.0 - (k == 2 ? 0.75 * (1.0 - smoothstep(12.0, 22.0, r)) : 1.0 - smoothstep(18.0, 45.0, r)) * _SkyTowers[i].z * _SkyTowerCount.z;
+    }
+    return w;
 }
 // Everything about a column that does not depend on height, straight from the noise.
 ClColumn ClColumnDirect(float2 rel, ClLayer l)
@@ -289,6 +297,8 @@ float2 ClIce(float2 rel, float f, float detail, ClLayer l, ClColumn c)
 // The thunder towers: a trunk with its anvil, shoulders and a feeder; all of them in one noise. The storm's shape round one place, flow = km from it along the
 // layer's axis. grown 0..1: a young one is lower and thinner, its anvil comes last. x the envelope, y how much of it is anvil.
 float ClTowerCircle(float scale) { return 10.0 + 17.0 * scale; }      // the whole cell lies inside
+// Of a tower of the weather: a place as seen from the middle of the ellipse that holds all of it, its rim at length 1.
+float2 ClTowerRim(float2 flow, float grown, float scale) { return (flow - float2(7.0 * scale, 0.0) * lerp(0.4, 1.0, grown)) / (float2(21.0, 13.5) * scale * lerp(0.5, 1.0, grown)); }
 float2 ClTower(float2 flow, float f, float grown, float3 shapeW, float scale, ClColumn c)
 {
     f /= lerp(0.22, 1.0, grown);
@@ -309,6 +319,36 @@ float2 ClTower(float2 flow, float f, float grown, float3 shapeW, float scale, Cl
     }
     return result;
 }
+// The same for the towers of the weather, that are seen from far off: a cluster of bulging cells that lean and widen as they rise, on a flat base, and an anvil that
+// leaves the top and thins out downwind. seed 0..1 turns and scales the cells, so that no two towers are alike.
+static const float4 CL_CELLS[8] = { float4(0.00, 0.00, 0.24, 1.00), float4(0.16, 0.06, 0.52, 0.86), float4(0.40, -0.02, 0.76, 0.74), float4(-0.80, -0.36, 0.13, 0.62),
+    float4(-0.30, 0.76, 0.19, 0.66), float4(0.62, -0.60, 0.24, 0.58), float4(-0.52, -0.02, 0.44, 0.56), float4(0.58, 0.46, 0.43, 0.54) };     // along and across the wind, height, size
+float2 ClTowerCells(float2 flow, float f, float grown, float seed, float3 shapeW, float scale)
+{
+    f /= lerp(0.22, 1.0, grown);
+    float2 result = 0.0;
+    [branch] if (f < 1.0)
+    {
+        float R = 6.6 * scale * lerp(0.40, 1.0, grown), body = 0.0;
+        float2 q = flow / R + (shapeW.rg - 0.5) * 0.35;
+        float2 turn; sincos((seed - 0.5) * 2.4, turn.x, turn.y);
+        [unroll] for (int i = 0; i < 8; i++)
+        {
+            float4 c = CL_CELLS[i];
+            float size = c.w * (i < 3 ? 1.0 : 0.82 + 0.36 * frac(seed * 7.31 + i * 0.381));
+            float2 at = i < 3 ? c.xy : float2(c.x * turn.y - c.y * turn.x, c.x * turn.x + c.y * turn.y);
+            float up = (f - c.z) / (0.36 * size);
+            float3 d = float3((q - at) / size, up < 0.0 && i != 1 && i != 2 ? 0.35 * up : up);
+            body = max(body, 1.0 - smoothstep(0.50, 1.16, length(d)));
+        }
+        body *= smoothstep(0.0, 0.03, f);
+        float spread = lerp(0.35, 1.0, smoothstep(0.55, 1.0, grown)), away = saturate((flow.x + 2.0) / (24.0 * scale * spread));
+        float anvilHeight = smoothstep(lerp(0.66, 0.84, away), lerp(0.80, 0.90, away), f) * (1.0 - smoothstep(0.90, 1.0, f));
+        float anvil = (1.0 - smoothstep(0.30, 1.05, length((flow - float2(8.5, 0.1) * spread) / (float2(16.5, 7.6) * scale * spread)))) * anvilHeight * smoothstep(0.45, 0.75, grown);
+        result = float2(max(body, anvil) * lerp(0.86, 1.14, shapeW.g) * smoothstep(0.0, 0.25, grown), anvil > body ? 1.0 : anvil / max(1e-3, body));
+    }
+    return result;
+}
 float2 ClStorm(float2 rel, float h, float f, float detail, ClLayer l, ClColumn c)
 {
     float2 result = 0.0;
@@ -317,7 +357,7 @@ float2 ClStorm(float2 rel, float h, float f, float detail, ClLayer l, ClColumn c
     bool list = _SkyTowerCount.y > 0.5;
     float2 tile = list ? 0.0 : SkyMod(rel + _SkyCloudL[l.id * 4 + 3].xy, float2(80.0, 80.0)) - 40.0;
     bool near = !list && dot(tile, tile) < edge * edge;
-    [loop] for (int i = 0; i < count && !near; i++) { float2 q = rel - _SkyTowers[i].xy; near = dot(q, q) < edge * edge; }
+    [loop] for (int i = 0; i < count && !near; i++) { float2 q = rel - _SkyTowers[i].xy; if (list) q = ClTowerRim(ClFlow(q, l), _SkyTowers[i].z, scale) * edge; near = dot(q, q) < edge * edge; }
     [branch] if (near)      // without the test the reads below cost the whole sky
     {
         float3 shapeW = ClRead(l.id, 1, rel, y * _SkyCloudN[l.id * 6 + 1].x + 0.61);
@@ -325,18 +365,19 @@ float2 ClStorm(float2 rel, float h, float f, float detail, ClLayer l, ClColumn c
         if (!list) env = ClTower(ClFlow(tile, l), f, 1.0, shapeW, scale, c);
         else [loop] for (int j = 0; j < count; j++)
         {
-            float2 q = rel - _SkyTowers[j].xy;
-            [branch] if (dot(q, q) < edge * edge) { float2 e = ClTower(ClFlow(q, l), f, _SkyTowers[j].z, shapeW, scale, c); if (e.x > env.x) env = e; }
+            float2 q = ClFlow(rel - _SkyTowers[j].xy, l), rim = ClTowerRim(q, _SkyTowers[j].z, scale);
+            [branch] if (dot(rim, rim) < 1.0) { float2 e = ClTowerCells(q, f, _SkyTowers[j].z, _SkyTowers[j].w, shapeW, scale); if (e.x > env.x) env = e; }
         }
         [branch] if (env.x >= 0.005)
         {
-            float field = env.x * 0.75 + (ClRead(l.id, 2, rel, y / (12.0 * scale)).r - 0.50) * 0.90 - 0.29;
+            float field = env.x * 0.75 + (ClRead(l.id, 2, rel, y / (12.0 * scale)).r - 0.50) * (list ? 0.62 : 0.90) - 0.29;
             [branch] if (field >= -0.15)
             {
                 [branch] if (detail > 0.001)
                 {
                     field += (ClRead(l.id, 3, rel, y * _SkyCloudN[l.id * 6 + 3].x + 0.71).g - 0.50) * 0.68 * _SkyCloudShape.x * detail;
-                    [branch] if (abs(field) < 0.24)
+                    if (list) field += (ClRead(l.id, 4, rel, y * _SkyCloudN[l.id * 6 + 4].x + 0.53).g - 0.5) * 0.30 * _SkyCloudShape.x * detail;
+                    [branch] if (abs(field) < 0.24 && !list)
                         field -= 0.13 * c.erosion * detail * (1.0 - ClRead(l.id, 4, rel, y * _SkyCloudN[l.id * 6 + 4].x + 0.53).g);
                 }
                 result.x = smoothstep(0.0, lerp(0.25, 0.11, detail), field) * env.x * c.density * lerp(8.2, 2.5, env.y);
@@ -411,7 +452,7 @@ float3 ClSunDepth(float2 rel, float h, int k)
 {
     float f = saturate((h - _SkyCloudL[k * 4].x) / _SkyCloudL[k * 4].y);
     float2 uv = rel * _SkyCloudMapUV[k].x + _SkyCloudMapUV[k].yz;
-    return _SkyCloudSunDepth.SampleLevel(sky_linear_repeat_sampler, float3(uv, (k + (f * (CL_VOL_D - 1.0) + 0.5) / CL_VOL_D) / CL_LAYERS), 0.0);
+    return _SkyCloudSunDepth.SampleLevel(sky_linear_repeat_sampler, float3(uv, (_SkyCloudMapUV[k].w + (f * (CL_VOL_D - 1.0) + 0.5) / CL_VOL_D) / max(1.0, _SkyCloudPlace.z)), 0.0);
 }
 // Part of the sun's (at night the moon's) light that the clouds let through to a point: xz world km, y altitude km. 1 when clouds are off.
 // One filtered read per layer above the point.

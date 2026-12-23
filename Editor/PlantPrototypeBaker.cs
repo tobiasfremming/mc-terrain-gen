@@ -169,6 +169,13 @@ public static class PlantPrototypeBaker
 
         var rt = new RenderTexture(atlasW, atlasH, 24, RenderTextureFormat.ARGB32) { name = "ImpostorBake" };
         rt.Create();
+        // the same frames at half size: how much of each texel carries snow. Linear, premultiplied by the cover.
+        var snowRt = new RenderTexture(atlasW / 2, atlasH / 2, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "ImpostorBakeSnow", antiAliasing = 8 };
+        snowRt.Create();
+        var snowCmd = new UnityEngine.Rendering.CommandBuffer { name = "PlantImpostorSnow" };
+        snowCmd.SetRenderTarget(snowRt); snowCmd.ClearRenderTarget(true, true, Color.clear);
+        int snowPass = bakeMat.FindPass("Snow");
+        var snowProps = new MaterialPropertyBlock();
 
         // Background: the leaf colour at alpha 0. Bilinear filtering and
         // mipmaps blend edge texels with their neighbours, and blending toward
@@ -233,6 +240,11 @@ public static class PlantPrototypeBaker
                 cmd.SetViewProjectionMatrices(view, GL.GetGPUProjectionMatrix(proj, true));
                 cmd.DrawMesh(mesh, Matrix4x4.identity, bakeMat, 0, 0, barkProps);
                 if (mesh.subMeshCount > 1) cmd.DrawMesh(mesh, Matrix4x4.identity, bakeMat, 1, 0, leafProps);
+
+                snowProps.SetVector("_ViewDir", dir);
+                snowCmd.SetViewport(new Rect(i * fs / 2, v * fs / 2, fs / 2, fs / 2));
+                snowCmd.SetViewProjectionMatrices(view, GL.GetGPUProjectionMatrix(proj, true));
+                for (int sub = 0; sub < mesh.subMeshCount; sub++) snowCmd.DrawMesh(mesh, Matrix4x4.identity, bakeMat, sub, snowPass, snowProps);
             }
 
             cards[v] = BuildCard(r, yMin, yMax, frames, v, variants);
@@ -241,15 +253,25 @@ public static class PlantPrototypeBaker
 
         Graphics.ExecuteCommandBuffer(cmd);
         cmd.Release();
+        Graphics.ExecuteCommandBuffer(snowCmd);
+        snowCmd.Release();
+        var snowFlat = RenderTexture.GetTemporary(atlasW / 2, atlasH / 2, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+        Graphics.Blit(snowRt, snowFlat);     // resolves the samples
 
-        var tex = new Texture2D(atlasW, atlasH, TextureFormat.RGBA32, false);
+        Texture2D tex = new Texture2D(atlasW, atlasH, TextureFormat.RGBA32, false), snowTex = new Texture2D(atlasW / 2, atlasH / 2, TextureFormat.RGBA32, false, true);
         RenderTexture prev = RenderTexture.active;
         RenderTexture.active = rt;
         tex.ReadPixels(new Rect(0, 0, atlasW, atlasH), 0, 0);
-        tex.Apply();
+        RenderTexture.active = snowFlat;
+        snowTex.ReadPixels(new Rect(0, 0, atlasW / 2, atlasH / 2), 0, 0);
         RenderTexture.active = prev;
-        rt.Release();
-        Object.DestroyImmediate(rt);
+        var whole = WithSnow(tex.GetPixels32(), snowTex.GetPixels32(), atlasW, atlasH);
+        Object.DestroyImmediate(tex); Object.DestroyImmediate(snowTex);
+        tex = new Texture2D(atlasW, atlasH * 3 / 2, TextureFormat.RGBA32, false);
+        tex.SetPixels32(whole);
+        RenderTexture.ReleaseTemporary(snowFlat);
+        rt.Release(); snowRt.Release();
+        Object.DestroyImmediate(rt); Object.DestroyImmediate(snowRt);
         Object.DestroyImmediate(bakeMat);
 
         string pngPath = Path.ChangeExtension(assetPath, null) + "_Impostor.png";
@@ -261,7 +283,7 @@ public static class PlantPrototypeBaker
         {
             ti.textureType = TextureImporterType.Default;
             ti.alphaSource = TextureImporterAlphaSource.FromInput;
-            ti.alphaIsTransparency = true;
+            ti.alphaIsTransparency = false;      // it would paint over the snow part, whose alpha is 0; Spread does the same for the colour
             ti.sRGBTexture = true;
             ti.mipmapEnabled = true;
             ti.wrapMode = TextureWrapMode.Clamp;
@@ -302,6 +324,48 @@ public static class PlantPrototypeBaker
         set.impostorAtlas = atlas;
         set.impostorMaterial = card;
         set.impostorFrames = frames;
+    }
+
+    // Colour below, snow above on the left (PlantImpostor.shader). Tools~/PlantSnow/atlas.py does the same without the Editor.
+    static Color32[] WithSnow(Color32[] colour, Color32[] snow, int w, int h)
+    {
+        int w2 = w / 2, h2 = h / 2; double sum = 0, cover = 0;
+        foreach (var c in snow) { sum += c.g; cover += c.a; }
+        float mean = cover > 0 ? (float)(sum / cover) : 0f;
+        byte Encode(float x) => (byte)Mathf.RoundToInt(255f * Mathf.LinearToGammaSpace(Mathf.Clamp01(x)));
+        var has = new bool[snow.Length];
+        for (int i = 0; i < snow.Length; i++) { has[i] = snow[i].a > 0; byte g = Encode(has[i] ? snow[i].g / (float)snow[i].a : mean); snow[i] = new Color32(g, g, g, 0); }
+        Spread(snow, has, w2, h2, 3);
+        var full = new bool[colour.Length];
+        for (int i = 0; i < full.Length; i++) full[i] = colour[i].a > 0;
+        Spread(colour, full, w, h, 3);
+        var o = new Color32[w * (h + h2)]; colour.CopyTo(o, 0);
+        byte rest = Encode(mean); for (int i = w * h; i < o.Length; i++) o[i] = new Color32(rest, rest, rest, 0);
+        for (int y = 0; y < h2; y++) System.Array.Copy(snow, y * w2, o, (h + y) * w, w2);
+        return o;
+    }
+
+    // Empty texels take the mean colour of their full neighbours, ring by ring, so the smaller mips do not mix in the background.
+    static void Spread(Color32[] px, bool[] has, int w, int h, int rings)
+    {
+        for (int k = 0; k < rings; k++)
+        {
+            var before = (bool[])has.Clone();
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int i = y * w + x, n = 0, r = 0, g = 0, b = 0;
+                    if (before[i]) continue;
+                    for (int v = Mathf.Max(0, y - 1); v <= Mathf.Min(h - 1, y + 1); v++)
+                        for (int u = Mathf.Max(0, x - 1); u <= Mathf.Min(w - 1, x + 1); u++)
+                        {
+                            int j = v * w + u; if (!before[j]) continue;
+                            n++; r += px[j].r; g += px[j].g; b += px[j].b;
+                        }
+                    if (n == 0) continue;
+                    px[i] = new Color32((byte)(r / n), (byte)(g / n), (byte)(b / n), px[i].a); has[i] = true;
+                }
+        }
     }
 
     // Re-renders an existing set's impostor atlas from its baked LOD0 meshes,

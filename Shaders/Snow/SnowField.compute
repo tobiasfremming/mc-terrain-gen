@@ -1,0 +1,278 @@
+// Soft snow round the viewer (Scripts/Snow/SnowField.cs, SNOW.md). Lengths in m.
+#pragma kernel CSGrain
+#pragma kernel CSDrifts
+#pragma kernel CSCompose
+#pragma kernel CSPress
+#pragma kernel CSFine
+#pragma kernel CSPressFine
+#include "SnowField.hlsl"
+
+float SnHash(int2 c, int seed)
+{
+    uint h = (uint)c.x * 0x8da6b343u ^ (uint)c.y * 0xd8163841u ^ (uint)seed * 0xcb1ab31fu;
+    h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 12; h *= 0x297a2d39u; h ^= h >> 15;
+    return (h & 0xffffffu) * (1.0 / 16777215.0);
+}
+// Value noise; wrap > 0: repeats after so many cells.
+float SnNoise(float2 p, int wrap, int seed)
+{
+    int2 i = (int2)floor(p); float2 f = p - i; f = f * f * (3.0 - 2.0 * f); int2 j = i + 1;
+    if (wrap > 0) { i = (int2)((uint2)i % (uint)wrap); j = (int2)((uint2)j % (uint)wrap); }
+    return lerp(lerp(SnHash(i, seed), SnHash(int2(j.x, i.y), seed), f.x), lerp(SnHash(int2(i.x, j.y), seed), SnHash(j, seed), f.x), f.y);
+}
+
+// ---- the pattern of SkyWet.hlsl: 512 texels, repeats ----------------------------------------------------------------------
+RWTexture2D<unorm float2> _Grain;
+[numthreads(8, 8, 1)]
+void CSGrain(uint3 id : SV_DispatchThreadID)
+{
+    float2 u = id.xy / 512.0;
+    _Grain[id.xy] = float2(0.46 * SnNoise(u * 10, 10, 1) + 0.33 * SnNoise(u * 50, 50, 2) + 0.21 * SnNoise(u * 200, 200, 3), 0.45 * SnNoise(u * 90, 90, 4) + 0.55 * SnNoise(u * 250, 250, 5));
+}
+
+// Slopes of the drifts further off: long low ridges across the wind, softer to its side. One height, 256 texels = 1, repeats; SkySnowDrift lays it down twice.
+RWTexture2D<float2> _DriftsOut;
+float SnNoise2(float2 p, int2 wrap, int seed)
+{
+    int2 i = (int2)floor(p); float2 f = p - i; f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    uint2 w = (uint2)wrap; int2 j = (int2)((uint2)(i + 1 + 8 * wrap) % w); i = (int2)((uint2)(i + 8 * wrap) % w);
+    return lerp(lerp(SnHash(i, seed), SnHash(int2(j.x, i.y), seed), f.x), lerp(SnHash(int2(i.x, j.y), seed), SnHash(j, seed), f.x), f.y);
+}
+float SnDrift(float2 u)
+{
+    float2 w = u + 0.075 * float2(SnNoise2(u * 4, 4, 33), SnNoise2(u * 4, 4, 34)) + 0.022 * float2(SnNoise2(u * 11, 11, 35), SnNoise2(u * 11, 11, 36));
+    float a = SnNoise2(w * float2(4, 9), int2(4, 9), 37), b = SnNoise2(w * float2(9, 21), int2(9, 21), 38), c = SnNoise2(w * float2(5, 5) + 0.5, 5, 39);
+    return 0.5 * a + 0.3 * b * (0.4 + 0.6 * a) + 0.4 * c;       // small ones on the backs of the big ones
+}
+[numthreads(8, 8, 1)]
+void CSDrifts(uint3 id : SV_DispatchThreadID)
+{
+    const float e = 1.0 / 256.0; float2 u = id.xy * e;
+    _DriftsOut[id.xy] = float2(SnDrift(u + float2(e, 0)) - SnDrift(u - float2(e, 0)), SnDrift(u + float2(0, e)) - SnDrift(u - float2(0, e))) * (0.045 / (2.0 * e));
+}
+
+// ---- the surface ----------------------------------------------------------------------------------------------------------
+Texture2D<float> _Ground;   // world y of the ground in the window, below -1e5 where there is none; not repeating
+int2 _GroundAt;             // world texel of its first one
+int4 _Rect;                 // world texel of the first one to do, and how many
+float4 _Lies;               // x depth (m), y world y it is meant for, z more of it a metre higher (share), w m from which there is a surface at all
+float4 _Drift;              // xy the way the wind blows (its length 0..1: how much it carries), z how uneven it lies, w how much hollows gather
+float4 _Fill;               // x what is left of a print since this place was done last, 0..1; z 1 = new here: no prints
+RWTexture2D<float> _TopOut, _ThickOut, _PressOut;
+float _WaterCount, _WaterLevels[8];
+float4 _WaterCentres[8], _WaterRadii[8], _WaterUps[8], _WaterFieldWetRect;
+Texture2D<float4> _WaterFieldWet, _WaterFieldFloor;
+
+int2 SnWrap(int2 t) { return SnowWrap(t, (int)_SnowField.y); }
+float SnGround(int2 t) { return _Ground.Load(int3(clamp(t - _GroundAt, 0, (int)_SnowField.y - 1), 0)); }
+float SnGroundOr(int2 t, float g) { float h = SnGround(t); return h < -1e5 ? g : h; }
+
+// 1 in water and on its wet shore (WaterWetness of WaterCaustics.hlsl, for water that lies level)
+float SnWater(float3 p)
+{
+    float wet = 0.0;
+    [loop] for (int i = 0; i < min((int)_WaterCount, 8); i++)
+    {
+        float2 e = (p.xz - _WaterCentres[i].xz) / max(_WaterRadii[i].xy, 1e-3);
+        wet = max(wet, (1.0 - smoothstep(1.0, 1.3, length(e))) * (1.0 - smoothstep(0.0, 0.25, dot(_WaterUps[i].xyz, p) - _WaterLevels[i])));
+    }
+    [branch] if (_WaterFieldWetRect.z > 0.0)
+    {
+        float2 uv = (p.xz - _WaterFieldWetRect.xy) / _WaterFieldWetRect.z, size;
+        if (all(uv > 0.0) && all(uv < 1.0))
+        {
+            _WaterFieldFloor.GetDimensions(size.x, size.y);
+            int3 c = int3(uv * size, 0);
+            float4 off = abs(_WaterFieldFloor.Load(c) - (p.y - _WaterFieldWetRect.w)); _WaterFieldWet.GetDimensions(size.x, size.y); c.xy = uv * size;
+            float4 w = _WaterFieldWet.Load(c) * (1.0 - smoothstep(0.5, 1.5, off));
+            wet = max(wet, max(max(w.x, w.y), max(w.z, w.w)));
+        }
+    }
+    return saturate(wet);
+}
+
+// x, that never gets below -a or above b, without a kink: a kink shows as a line on snow.
+float SnSoft(float x, float a, float b) { float m = max(x < 0.0 ? a : b, 1e-5); return x / (1.0 + abs(x) / m); }
+
+// How thick fresh snow lies over the ground g at p.
+float SnFresh(int2 t, float2 p, float g, float depth)
+{
+    static const int2 ring[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
+    float cell = _SnowField.x, near = 0.0, wide = 0.0;
+    int r = (int)round(0.30 / cell), s = (int)round(0.95 / cell), r7 = (int)((uint)r * 7u / 10u), s7 = (int)((uint)s * 7u / 10u);
+    float4 e;      // the slope over 0.6 m: stones are no slope
+    [unroll] for (int i = 0; i < 8; i++)
+    {
+        float a = SnGroundOr(t + (i < 4 ? ring[i] * r : ring[i] * r7), g) - g, b = SnGroundOr(t + (i < 4 ? ring[i] * s : ring[i] * s7), g) - g;
+        if (i < 4) e[i] = a;
+        near += SnSoft(a, 0.7, 0.7); wide += SnSoft(b, 0.9, 0.9);
+    }
+    float up = 2.0 * r * cell; up /= sqrt(up * up + (e.x - e.y) * (e.x - e.y) + (e.z - e.w) * (e.z - e.w));
+    float edge = max(max(abs(e.x), abs(e.y)), max(abs(e.z), abs(e.w)));
+    float n = SnNoise(p * 0.21, 0, 11) * 0.6 + SnNoise(p * 0.67, 0, 12) * 0.4;
+    float hold = smoothstep(0.60, 0.86, up + 0.10 * (n - 0.5)) * (1.0 - smoothstep(0.55, 0.9, edge));      // steep ground sheds it, and nothing hangs over an edge
+    float d = depth * clamp(1.0 + (g - _Lies.y) * _Lies.z, 0.0, 2.5);
+    // behind what stands in the wind it gathers, on the windward side it is swept off
+    float2 w = _Drift.xy; float lee = 0.0;
+    [branch] if (dot(w, w) > 1e-4)
+    {
+        float fall = dot(w, float2(e.x - e.y, e.z - e.w)) / (2.0 * r * cell);      // an even slope is no shelter
+        lee = SnSoft(SnGroundOr(t - (int2)round(w * 1.3 / cell), g) - g + 1.3 * fall, 0.5, 0.8) + 0.6 * SnSoft(SnGroundOr(t - (int2)round(w * 3.0 / cell), g) - g + 3.0 * fall, 0.5, 0.8);
+        float2 a = float2(dot(p, w), dot(p, float2(-w.y, w.x))) / max(length(w), 0.1);
+        n += 0.22 * length(w) * (SnNoise(a * float2(2.3, 0.8), 0, 13) - 0.5);       // low ripples across the wind
+    }
+    float h = d * (1.0 + _Drift.z * 1.5 * (n - 0.5)) + SnSoft((0.35 * near / 8.0 + 0.65 * wide / 8.0) * _Drift.w + 0.30 * lee, 0.60 * d, 1.5 * d);
+    h *= hold * (1.0 - SnWater(float3(p.x, g, p.y)));
+    return max(0.0, h * smoothstep(0.3 * _Lies.w, _Lies.w, h));
+}
+
+float SnDive(float thick) { return 0.03 * (1.0 - smoothstep(0.0, 0.02, thick)); }     // where there is none it dives under the ground
+void SnWrite(int2 c, float g, float fresh, float press)
+{
+    float thick = max(fresh + press, 0.0);
+    _PressOut[c] = press; _ThickOut[c] = thick;
+    _TopOut[c] = g + thick - SnDive(thick);
+}
+
+[numthreads(8, 8, 1)]
+void CSCompose(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _Rect.zw)) return;
+    int2 t = _Rect.xy + (int2)id.xy, c = SnWrap(t); float2 p = (t + 0.5) * _SnowField.x;
+    float g = SnGround(t);
+    if (g < -1e5) { _PressOut[c] = 0.0; _ThickOut[c] = 0.0; _TopOut[c] = -1e4; return; }
+    float fresh = SnFresh(t, p, g, _Lies.x), press = 0.0;
+    // a share of itself, and nothing from its neighbours: so a print pressed again from memory (SnowPrints.cs) is the same as one that has lain here all the time
+    if (_Fill.z < 0.5) press = max(_PressOut[c] * _Fill.x, -fresh);
+    SnWrite(c, g, fresh, press);
+}
+
+// ---- a foot, a belly, a ball ----------------------------------------------------------------------------------------------
+float4 _Foot;       // xyz the middle of its underside, w radius
+float4 _FootTo;     // xy from there to its two ends (a line, for long feet and bodies on the move), z how much of the snow it leaves lying, w how high the rim, share of the depth
+float4 _FootShape;  // x 0 a round body, 1 a boot, 2 what a foot drags behind it (deepest at the first end), 3 a paw; y the side it is on, -1 left, 1 right; z toes; w a number of its own
+float4 _FootWas;    // x how deep the snow was when it was pressed (m, as _Lies.x), 0: as now; y what is left of it since then 0..1
+
+float SnCone(float2 q, float3 a, float3 b) { float2 d = b.xy - a.xy; float t = saturate(dot(q - a.xy, d) / dot(d, d)); return length(q - a.xy - d * t) - lerp(a.z, b.z, t); }
+float SnMin(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - 0.25 * h * h * k; }
+
+// How far outside its outline a place is (m, negative inside), and how much less deep it goes there (0..1).
+float SnOutline(float2 p, bool fine, out float shallow)
+{
+    float2 q = p - _Foot.xz, along = _FootTo.xy; float len = length(along), r = _Foot.w, d; shallow = 0.0;
+    float2 way = len > 1e-4 ? along / len : float2(0.0, 1.0), l = float2(dot(q, way), dot(q, float2(way.y, -way.x)) * _FootShape.y);     // ahead, outwards
+    [branch] if (_FootShape.x == 1.0 && fine)
+    {
+        float size = (len + r) / 0.14; l /= size;
+        shallow = 0.25 * smoothstep(-0.066, -0.050, l.x) * smoothstep(-0.010, -0.030, l.x);        // the arch behind the ball carries less
+        float heel = SnCone(l, float3(-0.103, 0.000, 0.036), float3(-0.084, 0.000, 0.036)), sole = SnCone(l, float3(-0.022, 0.005, 0.030), float3(0.055, 0.006, 0.047));
+        d = SnMin(SnMin(heel, sole, 0.03), SnCone(l, float3(0.055, 0.006, 0.047), float3(0.106, -0.006, 0.034)), 0.02) * size;
+    }
+    else if (_FootShape.x == 3.0 && fine)
+    {
+        d = length(l * float2(1.15, 1.0) + float2(0.22 * r, 0.0)) - 0.62 * r; int n = min((int)_FootShape.z, 6);
+        [loop] for (int i = 0; i < n; i++)
+        {
+            float a = (n > 1 ? i / (n - 1.0) - 0.5 : 0.0) * 1.9; float2 s = float2(cos(a), sin(a));
+            d = SnMin(d, SnCone(l, float3(0.45 * r * s, 0.17 * r), float3(0.98 * r * s, 0.10 * r)), 0.12 * r);
+        }
+    }
+    else
+    {
+        if (len > 1e-4) q -= way * clamp(l.x, -len, len);
+        if (_FootShape.x == 2.0) { float k = smoothstep(-len - r, len, l.x); shallow = 1.0 - 0.75 * k; r *= 0.7 + 0.3 * k; }
+        d = length(q) - r;
+    }
+    return d;
+}
+
+// How much more or less lay at a place when the foot came down than does now.
+float SnThen(float2 p, float g)
+{
+    float k = 1.0;
+    [branch] if (_FootWas.x > 0.0) { int2 t = (int2)floor(p / _SnowField.x); k = SnFresh(t, p, g, _FootWas.x) / max(SnFresh(t, p, g, _Lies.x), 1e-3); }
+    return k;
+}
+
+// The press (m) that comes out of the press that was, under this foot.
+float SnPrint(float2 p, float now, float g, float press, bool fine)
+{
+    float fresh = now * SnThen(p, g), r = _Foot.w, own = 7.3 * _FootShape.w, shallow, d = SnOutline(p, fine, shallow);
+    // what is left under it is packed; its underside, or that, whichever is higher
+    float left = max(min(_FootTo.z * fresh, 0.5), min(clamp(0.22 * fresh, 0.015, 0.03), 0.6 * fresh));
+    float want = max(_Foot.y, g + left) - (g + fresh);
+    if (want >= 0.0) return press;
+    want *= 1.0 - shallow;
+    float deep = -want, wall, f;
+    [branch] if (_FootShape.x == 0.0 || !fine && _FootShape.x == 3.0)
+    {
+        // a round body has no edge: a bowl, and neither its path nor its load is quite even
+        d += r * 0.30 * (SnNoise(p * 0.8 / max(r, 0.05) + own, 0, 23) - 0.5) + 0.02 * (SnNoise(p * 14.0, 0, 21) - 0.5);
+        wall = 0.05 + 0.55 * deep; f = 1.0 - smoothstep(-0.85 * r, wall, d);
+        want *= 0.88 + 0.24 * (SnNoise(p * 1.1 / max(r, 0.05) + own, 0, 24) - 0.5);
+    }
+    else if (!fine || _FootShape.x == 2.0) { wall = 0.035 + 0.55 * deep; f = 1.0 - smoothstep(-0.5 * r, wall, d + 0.036 * (SnNoise(p * 14.0, 0, 21) - 0.5)); }
+    else
+    {
+        // crisp where the foot stood, then a wall that leans out and crumbles more and more
+        wall = 0.020 + 0.42 * deep; float s = saturate(d / wall);
+        d += 0.004 * (SnNoise(p * 95.0, 0, 25) - 0.5) + (0.022 * (SnNoise(p * 17.0, 0, 26) - 0.5) + 0.006 * (SnNoise(p * 60.0, 0, 27) - 0.5)) * s;
+        f = 1.0 - saturate((d + 0.004) / wall); f *= sqrt(f);
+        want = min(want + 0.007 * smoothstep(0.55, 0.9, SnNoise(p * 48.0 + own, 0, 28)) * step(d, 0.0) * saturate(deep * 20.0), 0.0);      // crumbs that fell in
+    }
+    // what it pushes aside: a low, broken rim, only on snow nobody has trodden
+    float ring = smoothstep(0.45 * wall, wall, d) * (1.0 - smoothstep(wall, wall + 0.10, d)), lumps = SnNoise(p * 9.0, 0, 22), e = _FootWas.y;
+    if (fine) lumps = 0.8 * lumps + 0.2 * SnNoise(p * 34.0, 0, 29);
+    bool smooth0 = press > -0.004 * e;
+    float shape = e * (want * f + (smooth0 ? ring * min(_FootTo.w * deep, 0.035) * (0.35 + 0.65 * lumps) : 0.0));
+    return max(shape < 0.0 ? min(press, shape) : smooth0 ? max(press, shape) : press, -now);
+}
+
+[numthreads(8, 8, 1)]
+void CSPress(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _Rect.zw)) return;
+    int2 t = _Rect.xy + (int2)id.xy, c = SnWrap(t); float2 p = (t + 0.5) * _SnowField.x;
+    float thick = _ThickOut[c], press = _PressOut[c], fresh = thick - press;
+    if (thick <= 0.0 || fresh <= 0.004) return;
+    float g = _TopOut[c] + SnDive(thick) - thick;
+    if (_Foot.y < g - 0.6) return;      // that foot is in a cave, this snow lies on the hill above
+    SnWrite(c, g, fresh, SnPrint(p, fresh, g, press, false));
+}
+
+// ---- the fine window ------------------------------------------------------------------------------------------------------
+RWTexture2D<float> _FineTopOut, _FinePressOut;
+int2 _Own;      // the rows (in _Rect) that age now; the others only follow the snow they lie in
+
+int2 SnWrapFine(int2 t) { return SnowWrap(t, (int)_SnowFine.y); }
+// The untrodden surface and its depth, through a curve without a kink: bilinear, the big texels show as facets.
+float2 SnBase(float2 p)
+{
+    float2 q = p / _SnowField.x - 0.5, c = floor(q + 0.5), f = q - c, s = 0.0;
+    float2 w[3] = { 0.5 * (0.5 - f) * (0.5 - f), 0.75 - f * f, 0.5 * (0.5 + f) * (0.5 + f) };
+    [unroll] for (int j = 0; j < 3; j++) [unroll] for (int i = 0; i < 3; i++)
+    {
+        int3 a = int3(SnWrap((int2)c + int2(i - 1, j - 1)), 0); float press = _SnowPress.Load(a), thick = _SnowThick.Load(a);
+        s += w[i].x * w[j].y * float2(_SnowTop.Load(a) + SnDive(thick) - press, thick - press);
+    }
+    return s;
+}
+void SnWriteFine(int2 c, float2 b, float press) { _FinePressOut[c] = press; _FineTopOut[c] = b.x + press - SnDive(b.y + press); }
+
+[numthreads(8, 8, 1)]
+void CSFine(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _Rect.zw)) return;
+    int2 t = _Rect.xy + (int2)id.xy, c = SnWrapFine(t); float2 b = SnBase((t + 0.5) * _SnowFine.x);
+    float press = _Fill.z < 0.5 ? _FinePressOut[c] * ((int)id.y >= _Own.x && (int)id.y < _Own.y ? _Fill.x : 1.0) : 0.0;
+    SnWriteFine(c, b, max(press, -b.y));
+}
+
+[numthreads(8, 8, 1)]
+void CSPressFine(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _Rect.zw)) return;
+    int2 t = _Rect.xy + (int2)id.xy, c = SnWrapFine(t); float2 p = (t + 0.5) * _SnowFine.x, b = SnBase(p); float g = b.x - b.y;
+    if (b.y <= 0.004 || _Foot.y < g - 0.6) return;
+    SnWriteFine(c, b, SnPrint(p, b.y, g, _FinePressOut[c], true));
+}

@@ -296,6 +296,7 @@ public sealed class SkyWeatherGrid
     public static float Place(int layer, float rain, float cover, float thunder, float sheetCover, float towersOwn)
     {
         rain = Mathf.Lerp(rain, Mathf.Clamp01(1f - (1f - rain) / Mathf.Max(0.05f, 1f - 0.95f * thunder)), towersOwn);
+        cover *= 1f - 0.50f * Step01(0f, 0.25f, thunder) * towersOwn;
         switch (layer)
         {
             case 0: return Over(Step01(0.28f, 0.42f, rain));
@@ -427,7 +428,7 @@ public sealed class SkyWeather : ISkyModule
     public static void Soak(float wet) { if (s_active != null) Wetness = Mathf.Clamp01(wet); }
     // Fog at a place (m): how thick, 0..1, and how high above the ground, m.
     public static Vector2 FogAt(Vector3 world) { if (s_active == null) return Vector2.zero; Vector4 g = s_active._grid.GroundAt(new Vector2(world.x, world.z) * 0.001f); return new Vector2(g.x, g.y); }
-    // Snow lying at a place, cm, as the world's weather has it. Not drawn yet.
+    // Snow lying at a place, cm, as the world's weather has it (Scripts/Snow draws it).
     public static float SnowDepthAt(Vector3 world) => s_active != null ? s_active._grid.GroundAt(new Vector2(world.x, world.z) * 0.001f).z : 0f;
     // Air temperature, deg C.
     public static float TemperatureAt(Vector3 world) => s_active != null && s_active._grid.Version > 0 ? s_active._grid.At(new Vector2(world.x, world.z) * 0.001f).temperature - 0.0065f * (world.y - s_active._seaLevel) : 15f;
@@ -464,6 +465,7 @@ public sealed class SkyWeather : ISkyModule
 
     static readonly int kRain = Shader.PropertyToID("_SkyRain"), kWet = Shader.PropertyToID("_SkyWet"), kWetAt = Shader.PropertyToID("_SkyWetAt"), kWetArea = Shader.PropertyToID("_SkyWetArea"), kWetMap = Shader.PropertyToID("_SkyWetMap");
     static readonly Vector2[] s_stormAt = { new(8f, 19f), new(35.3f, -17.7f), new(-45.7f, 74.3f) };     // SkyClouds.Pack: the tower's place in its 80 km tile, by SkyClouds.Home
+    const float kTowerLift = 0.7f;     // km
     const float kTile = 80f, kSeen = 110f;
     const float kClockJump = 120f, kCameraJump = 200f;     // s, m in one frame
     const int kRowsPerFrame = 2;
@@ -598,7 +600,7 @@ public sealed class SkyWeather : ISkyModule
         // far off the ground is as wet as the weather has it there; rain by hand falls everywhere
         bool places = input.state != null && input.state.weather != null && Hand.Falls < 0f;
         _wetPlaces = now ? (places ? 1f : 0f) : Mathf.MoveTowards(_wetPlaces, places ? 1f : 0f, fade);
-        bool wet = Wetness > 0f || _grid.Soaked > 0.01f;
+        bool wet = Wetness > 0f || _grid.Soaked > 0.01f || SnowSystem.Lies;     // snow too stays out of caves
         float open = wet ? Open(f, s, now) : 1f, perM = SkyWeatherGrid.N / Mathf.Max(1f, 1000f * _grid.Size);
         Shader.SetGlobalVector(kWetAt, new Vector4(freezes, open, s.wetness, _roof));
         Shader.SetGlobalTexture(kWetMap, GroundMap);
@@ -785,13 +787,14 @@ public sealed class SkyWeather : ISkyModule
             if (w._byPlace)
             {
                 s_clouds.TowerCount = w._storms.Count; s_clouds.StormHeading = Mathf.Atan2(w._anvils.x, w._anvils.y) * Mathf.Rad2Deg;
-                for (int i = 0; i < w._storms.Count; i++) { var t = w._storms[i]; s_clouds.Towers[i] = new Vector3(t.at.x, t.at.y, t.grown); }
+                for (int i = 0; i < w._storms.Count; i++) { var t = w._storms[i]; s_clouds.Towers[i] = new Vector4(t.at.x, t.at.y, t.grown, t.seed); }
             }
             for (int k = 0; k < SkyClouds.LayerCount; k++)
             {
                 SkyDeck d = w._decks[k];
                 bool storm = k == SkyClouds.StormLayer, stands = storm && w._byPlace ? w._storms.Count > 0 : w._stands[k];     // a kind that is nowhere costs nothing
                 Vector2 h = SkyClouds.DefaultHeights(d.kind, latitude);
+                if (storm && w._byPlace) { h.x += kTowerLift; h.y -= kTowerLift; }      // seen from far off its dark foot and the rain under it stand over the horizon
                 s_clouds.Layers[k] = new SkyCloudLayer
                 {
                     kind = d.kind, baseKm = h.x, thicknessKm = h.y, coverage = stands ? d.Coverage : 0f, density = d.Density * (storm ? w._stormShown : 1f), scale = d.Scale, windKmPerS = d.wind,

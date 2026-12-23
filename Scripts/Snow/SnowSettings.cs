@@ -1,0 +1,47 @@
+using UnityEngine;
+
+// Resources/Snow/Snow.asset. How much snow lies follows from the weather (SkyWeather.SnowDepthAt); this is how it looks and behaves. Scripts/Snow/SNOW.md.
+[CreateAssetMenu(menuName = "Marching Cubes/Snow Settings")]
+public class SnowSettings : ScriptableObject
+{
+    [Header("How much")]
+    [Tooltip("Off: no snow lies anywhere.")]
+    public bool on = true;
+    [Range(0f, 3f), Tooltip("Times the depth the weather gives.")]
+    public float amount = 1f;
+    [Range(-1f, 60f), Tooltip("cm, everywhere, whatever the weather. -1: the weather decides.")]
+    public float byHand = -1f;
+    [Range(0.5f, 10f), Tooltip("cm at which it has closed over soil and stone. Below that it lies in patches.")]
+    public float closedAt = 3f;
+
+    [Header("Look")]
+    [Range(0f, 1f), Tooltip("How wide the light runs into the shade on snow.")]
+    public float softness = 0.75f;
+    [Range(0f, 2f), Tooltip("Single grains that glitter, near and in the sun only.")]
+    public float sparkle = 0.8f;
+
+    [Header("Soft snow round the viewer")]
+    [Tooltip("The surface with height and prints. Off: only the white on things.")]
+    public bool surface = true;
+    [Range(0.05f, 1f), Tooltip("m. It does not get thicker than this near the viewer, however much has fallen.")]
+    public float thickest = 0.45f;
+    [Range(0f, 1f), Tooltip("How unevenly the wind lays it.")]
+    public float uneven = 0.5f;
+    [Range(0f, 1.5f), Tooltip("How much of it gathers in hollows and is missing on bumps.")]
+    public float hollows = 0.7f;
+
+    [Header("Prints")]
+    [Range(0f, 1f), Tooltip("How far a foot presses it down: 1 to the ground, but for a thin packed layer.")]
+    public float printDepth = 1f;
+    [Range(0f, 1f), Tooltip("Height of the rim round a print, a share of its depth.")]
+    public float rim = 0.25f;
+    [Range(0f, 10f), Tooltip("How fast prints fill: 1 is about 0.3 cm in an hour of the game, 1.3 cm in a fresh wind, and more while it snows.")]
+    public float refill = 1f;
+    [Tooltip("Where the snow is deeper than 5 cm the FootprintEmitter does not carve the terrain under it.")]
+    public bool quietTerrainPrints = true;
+
+    [Header("Parts")]
+    public ComputeShader compute;
+    public Shader groundShader;
+    public Shader surfaceShader;
+}

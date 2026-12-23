@@ -1,0 +1,31 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 7180f1245c7e4d11905873a566c82da5, type: 3}
+  m_Name: Snow
+  m_EditorClassIdentifier: TerrainGen.Runtime::SnowSettings
+  on: 1
+  amount: 1
+  byHand: -1
+  closedAt: 3
+  softness: 0.75
+  sparkle: 0.8
+  surface: 1
+  thickest: 0.45
+  uneven: 0.5
+  hollows: 0.7
+  printDepth: 1
+  rim: 0.25
+  refill: 1
+  quietTerrainPrints: 1
+  compute: {fileID: 7200000, guid: c2737ca6fa7d4c0a91ce2649c824cd2b, type: 3}
+  groundShader: {fileID: 4800000, guid: a37a5affa9ff45e0877c1bec0f9d8c78, type: 3}
+  surfaceShader: {fileID: 4800000, guid: b722ab64b0364307822f89e730c3b0c7, type: 3}

@@ -14,6 +14,7 @@ public sealed class SkyTowers
         public Vector2 at;          // world km
         public float grown;         // 0..1
         public float thunder;       // of the weather there, 0..1
+        public float seed;          // 0..1, its own shape
         internal Vector2 shift;     // way still to go to its storm's middle
         internal bool ends;
     }
@@ -71,7 +72,7 @@ public sealed class SkyTowers
             _soft[best] = 0f;
             bool near = false;
             for (int i = 0; i < Count; i++) near |= (_t[i].at - middle).sqrMagnitude < 0.6f * Apart * Apart;
-            if (!near) _t[Count++] = new Tower { at = middle, thunder = thunder, grown = now ? Want(thunder) : 0f };
+            if (!near) _t[Count++] = new Tower { at = middle, thunder = thunder, seed = Mathf.Repeat(middle.x * 0.3719f + middle.y * 0.6173f, 1f), grown = now ? Want(thunder) : 0f };
         }
     }
     static float Want(float thunder) => Mathf.Lerp(0.35f, 1f, SkyCelestial.Smooth(0.15f, 0.55f, thunder));

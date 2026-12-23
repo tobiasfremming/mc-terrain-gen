@@ -138,15 +138,17 @@ public sealed class SkyAir : ISkyModule
         Shader.SetGlobalVector(NightEyeId, new Vector4(night * a.nightColourLoss, night * a.nightLandDim, s_darkTree, a.dayShadeMuted * SkyCelestial.Smooth(0.05f, 0.35f, f.toSun.y)));
         var clouds = sky != null ? sky.Get<SkyClouds>() : null; var weather = sky != null ? sky.Get<SkyWeather>() : null;
         float cover = _clouds && clouds != null ? Mathf.Clamp01(sky.Overcast / 0.75f) : 0f, height = 1f;
-        if (cover > 0f && weather != null)
+        float places = _clouds && clouds != null && clouds.WeatherAir != null ? Mathf.Clamp01(f.settings.weather.overcastDims / 0.75f) : 0f;      // a front is grey from far off too
+        if (cover + places > 0f && weather != null)
         {
             Vector3 v = weather.Wind(0);
             _drift.x = Mathf.Repeat(_drift.x - v.x * 0.001f * f.dt, 4096f); _drift.z = Mathf.Repeat(_drift.z - v.z * 0.001f * f.dt, 4096f);
             height = Mathf.Max(0.3f, clouds.Layers[0].baseKm - f.cameraKm);
-            cover *= SkyCelestial.Smooth(0.3f, 0.6f, clouds.Layers[0].baseKm - f.cameraKm);        // not from inside or above it
+            float below = SkyCelestial.Smooth(0.3f, 0.6f, clouds.Layers[0].baseKm - f.cameraKm);        // not from inside or above it
+            cover *= below; places *= below;
         }
         Shader.SetGlobalVector(CoverId, new Vector4(cover, s.coverGrey, s.coverStructure, height));
-        Shader.SetGlobalVector(CoverDriftId, new Vector4(_drift.x + f.camera.x * 0.001f, 0f, _drift.z + f.camera.z * 0.001f, 0f));
+        Shader.SetGlobalVector(CoverDriftId, new Vector4(_drift.x + f.camera.x * 0.001f, places, _drift.z + f.camera.z * 0.001f, 0f));
     }
     static readonly float s_darkTree = 0.004f;     // scene brightness of a tree's crown under a full moon
 

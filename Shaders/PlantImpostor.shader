@@ -13,6 +13,9 @@
 // No shadow caster pass on purpose: PlantScatter draws impostors with shadows
 // off. They live beyond any sane shadow distance anyway.
 //
+// The atlas: colour in the lower two thirds of its height; above it on the left the same frames at half size, how much of
+// each texel carries snow (the bake's Snow pass, or Tools~/PlantSnow without the Editor). Cards know one normal only.
+//
 // Instanced (RenderMeshInstanced) or procedural (RenderMeshIndirect from the
 // GPU-driven flora path: FloraSetup in FloraIndirect.hlsl sets UNITY_MATRIX_M and
 // UNITY_MATRIX_I_M from the flora pool), in every pass.
@@ -95,8 +98,16 @@ Shader "MarchingCubes/Plant Impostor"
             frame = float3(i0 / n, i1 / n, f - i0);
         }
 
+        // Share of snow, from the upper part of the atlas.
+        half SampleSnow(float2 uv, float3 frame, float2 dx, float2 dy)
+        {
+            float2 at = uv * float2(0.5, 1.0 / 3.0) + float2(0.0, 2.0 / 3.0);
+            return (half)lerp(SAMPLE_TEXTURE2D_GRAD(_MainTex, sampler_MainTex, at + float2(0.5 * frame.x, 0.0), dx, dy).g, SAMPLE_TEXTURE2D_GRAD(_MainTex, sampler_MainTex, at + float2(0.5 * frame.y, 0.0), dx, dy).g, frame.z);
+        }
+
         half4 SampleCard(float2 uv, float3 frame)
         {
+            uv.y *= 2.0 / 3.0;
             half4 a = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv + float2(frame.x, 0.0));
             half4 b = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv + float2(frame.y, 0.0));
             half4 c = lerp(a, b, (half)frame.z);
@@ -137,7 +148,7 @@ Shader "MarchingCubes/Plant Impostor"
                 float4 positionCS : SV_POSITION;
                 float2 uv : TEXCOORD0;
                 float3 frame : TEXCOORD1;
-                half3 light : TEXCOORD2;
+                half4 light : TEXCOORD2;      // w snow
                 float fog : TEXCOORD3;
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
@@ -163,8 +174,10 @@ Shader "MarchingCubes/Plant Impostor"
                 half ndl = saturate(dot((half3)upWS, sunDir));
                 half4 n4 = half4((half3)upWS, 1.0);
                 half3 sh = half3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4));
-                o.light = _MainLightColor.rgb * (lerp(ndl, (half)1.0, (half)_Ambient) * (half)SkySunShadow(posWS)) + max(sh, (half3)0.0);
-                o.light *= (half)SkyWetDarken(SkyWetEven(posWS, upWS), 0.5);   // as Plant.shader
+                o.light.rgb = _MainLightColor.rgb * (lerp(ndl, (half)1.0, (half)_Ambient) * (half)SkySunShadow(posWS)) + max(sh, (half3)0.0);
+                SkyWet rain = SkyWetEven(posWS, upWS);
+                o.light.rgb *= (half)SkyWetDarken(rain, 0.5);   // as Plant.shader
+                o.light.w = (half)rain.snow;
                 o.fog = ComputeFogFactor(o.positionCS.z);
                 return o;
             }
@@ -174,7 +187,10 @@ Shader "MarchingCubes/Plant Impostor"
                 FLORA_SETUP_FRAGMENT_INSTANCE_ID(i);
                 half4 c = SampleCard(i.uv, i.frame);
                 clip(c.a - (half)_Cutoff);
-                half3 rgb = c.rgb * _Tint.rgb * i.light;
+                float2 dx = ddx(i.uv) * float2(0.5, 1.0 / 3.0), dy = ddy(i.uv) * float2(0.5, 1.0 / 3.0);
+                half3 rgb = c.rgb * _Tint.rgb;
+                [branch] if (i.light.w > 0.0h) rgb = lerp(rgb, (half3)kSkySnow, i.light.w * SampleSnow(i.uv, i.frame, dx, dy));
+                rgb *= i.light.rgb;
                 rgb = MixFog(rgb, i.fog);
                 return half4(rgb, 1.0);
             }

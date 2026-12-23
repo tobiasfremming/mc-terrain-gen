@@ -11,6 +11,8 @@
 #ifndef MC_TERRAIN_VERTEX_FETCH_INCLUDED
 #define MC_TERRAIN_VERTEX_FETCH_INCLUDED
 
+#include "Sky/SnowDepth.hlsl"
+
 struct MC_TerrainInput
 {
 #if defined(MC_TERRAIN_PULLED)
@@ -83,6 +85,8 @@ float3 MC_TerrainPositionWS(MC_TerrainVertex v)
 #else
     precise float3 positionWS = TransformObjectToWorld(v.positionOS);
 #endif
+    // deep snow is a layer (SNOW.md); under rock (color g: how dark, CaveLight.hlsl) there is none
+    [branch] if (_SnowHere.w > 0.0) positionWS.y += SnowRaise(positionWS, _WorldSpaceCameraPos.xz) * saturate(1.0 - 4.0 * v.color.g);
     return positionWS;
 }
 

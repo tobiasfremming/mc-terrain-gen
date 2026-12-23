@@ -50,7 +50,7 @@ land, 2 % on the first 5 km of sea, 0.7 % at 10 km, 0.4 % at 30 km. Run it again
 - By hand (`SkyWeatherSettings.choice`, SkyLab's row): one choice sets cover, thunder, rain, snow and fog together. A slider adjusts one of them, but rain, snow
   and storms always keep the cloud they need (`SkyHandWeather`).
 
-## Maps for the ground (the fog is drawn by `SkyFog`; the wetness by `SkyWet.hlsl`; snow is not drawn yet)
+## Maps for the ground (the fog is drawn by `SkyFog`; the wetness by `SkyWet.hlsl`; the snow by `Scripts/Snow`)
 
 `SkyWeather.GroundMap` and `KindMap`: 64 x 64, RGBA float, over `Grid.Corner` and `Grid.Size` (world km). Ground: fog 0..1, its height in m, snow in cm,
 wetness 0..1. Kinds: the low, middle and high cloud kind (1..10, 0 none; point sampled), and the base of the low clouds in km above the sea.

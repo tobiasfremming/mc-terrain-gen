@@ -1,0 +1,68 @@
+// Pictures of the soft snow of Shaders/Snow (its own compute shader and its own look) over a made-up ground, for snow_field_picture.py.
+#pragma kernel Land
+#pragma kernel Main
+#pragma kernel Cost
+#pragma kernel Bare
+float4 unity_SHAr, unity_SHAg, unity_SHAb, unity_SHBr, unity_SHBg, unity_SHBb, unity_SHC;
+float3 _WorldSpaceCameraPos;
+#define half float
+#define half3 float3
+SamplerState sampler_LinearRepeat;
+#include "../../Shaders/Sky/SkyWet.hlsl"
+#include "../../Shaders/Snow/SnowSurface.hlsl"
+RWTexture2D<float> _LandOut;
+RWTexture2D<float4> _Out;
+Texture2D<float> _GroundTex;
+int2 _GroundAt, _Tile;
+float4 _Sun, _SunCol, _View;
+float Stone(float2 p, float2 c, float r) { float d = length(p - c); return d < r ? sqrt(r * r - d * d) - 0.35 * r : -1.0; }
+float LandAt(float2 p)
+{
+    float h = 0.9 * SkyWetNoise(float3(p.x * 0.13, 1, p.y * 0.13)) + 0.22 * SkyWetNoise(float3(p.x * 0.6, 4, p.y * 0.6)) + 0.05 * SkyWetNoise(float3(p.x * 2.3, 9, p.y * 2.3));
+    h += 2.6 * smoothstep(5.0, 7.5, p.x + 0.35 * p.y);      // a bank too steep for snow
+    float b = h; [unroll] for (int i = 0; i < 9; i++) { float2 c = float2(-3.4 + 1.9 * (i % 3) + 0.7 * i, 2.0 + 1.7 * (i / 3) + 0.37 * (i % 2)); h = max(h, b + Stone(p, c, 0.12 + 0.07 * (i * 5 % 7))); }
+    return h;
+}
+[numthreads(8,8,1)] void Land(uint3 id : SV_DispatchThreadID) { _LandOut[id.xy] = LandAt((_GroundAt + (int2)id.xy + 0.5) * _SnowField.x); }
+
+// What the surface's own shading costs: a level view over the snow, one sample a pixel. Bare: the same without it.
+float3 CostAt(uint2 id) { float2 uv = (id + 0.5) / float2(1920, 1080); float t = 1.7 / (0.06 + 0.6 * uv.y); return float3((uv.x - 0.5) * t * 1.6, 0, t - 4.0); }
+[numthreads(8,8,1)] void Bare(uint3 id : SV_DispatchThreadID) { float3 p = CostAt(id.xy * uint2(1, 8)); p.y = SnowTopAt(p.xz); _Out[id.xy] = float4(p, 1); }
+[numthreads(8,8,1)] void Cost(uint3 id : SV_DispatchThreadID)
+{
+    float3 p = CostAt(id.xy * uint2(1, 8)); p.y = SnowTopAt(p.xz); float away = distance(p, _WorldSpaceCameraPos);
+    SnowShape s = SnowShapeAt(p, away);
+    _Out[id.xy] = float4(SkySnowColor(p, s.normalWS, _Sun.xyz, _SunCol.rgb * SnowOwnShade(p, _Sun.xyz, away), s.occlusion, s.pressed), SnowKeep(p.xz));
+}
+float Fine(float3 p) { return SkyWetNoise(p * 9) * .6 + SkyWetNoise(p * 23) * .4; }
+[numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
+{
+    id.xy += _Tile; float2 size; _Out.GetDimensions(size.x, size.y); if (any(id.xy >= (uint2)size)) return;
+    float3 sum = 0;
+    for (int s = 0; s < 4; s++) {
+        float2 uv = (id.xy + float2((s & 1) * 0.5 + 0.25, (s >> 1) * 0.5 + 0.25)) / size * 2 - 1; uv.y = -uv.y; uv.x *= size.x / size.y;
+        float cp = cos(_View.y), sp = sin(_View.y), cy = cos(_View.x), sy = sin(_View.x);
+        float3 d = float3(uv.x * _View.z, sp + uv.y * _View.z * cp, cp - uv.y * _View.z * sp); d = normalize(float3(d.x * cy + d.z * sy, d.y, d.z * cy - d.x * sy));
+        float3 o = _WorldSpaceCameraPos, p = o; float t = 0.2; bool hit = false;
+        [loop] for (int k = 0; k < 170; k++) { p = o + d * t; float h = p.y - max(LandAt(p.xz), SnowTopAt(p.xz)); if (h < 0.0008 * t) { hit = true; break; } t += max(h * 0.42, 0.0012 * t); if (t > 28) break; }
+        float3 col;
+        if (!hit) col = SkyWetSky(d) * 0.9;
+        else {
+            float g = LandAt(p.xz), thick = SnowThickAt(p.xz), away = t; float3 sun = _SunCol.rgb;
+            if (thick > SNOW_THIN && SnowTopAt(p.xz) >= g - 0.002) {
+                SnowShape sh = SnowShapeAt(p, away);
+                col = SkySnowColor(p, sh.normalWS, _Sun.xyz, sun * SnowOwnShade(p, _Sun.xyz, away), sh.occlusion, sh.pressed);
+            } else {
+                float e = 0.02; float3 n = normalize(float3(LandAt(p.xz - float2(e, 0)) - LandAt(p.xz + float2(e, 0)), 2 * e, LandAt(p.xz - float2(0, e)) - LandAt(p.xz + float2(0, e))));
+                float f = Fine(p); float3 a = lerp(float3(0.17, 0.11, 0.065), float3(0.07, 0.11, 0.03), smoothstep(0.35, 0.6, SkyWetNoise(p * 1.1))) * (0.6 + 0.8 * f);
+                float3 nb = normalize(n + 0.5 * float3(SkyWetNoise(p * 21) - .5, 0, SkyWetNoise(p * 21 + 7) - .5));
+                SkyWet w = SkyWetness(p, n); SkyWetAlbedo(w, 0.9, a);
+                col = a * (sun * saturate(dot(nb, _Sun.xyz)) + SkyWetSky(nb));
+                SkyWetFilm(w, col, p, nb, n, _Sun.xyz, sun, 1.0, 0.0);
+            }
+        }
+        col *= _View.w; col = saturate(col * (2.51 * col + 0.03) / (col * (2.43 * col + 0.59) + 0.14));
+        sum += pow(col, 1 / 2.2);
+    }
+    _Out[id.xy] = float4(sum / 4, 1);
+}

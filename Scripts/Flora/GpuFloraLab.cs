@@ -16,8 +16,9 @@ using UnityEngine.Rendering;
 //   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look (click to lock, Esc frees),
 //   0 / Home overview, 1-7 jump to a group (Flowers, Weeds, Straws, Hanging-head straws, Cereal stands, Mixed meadow,
 //   Shrubs), Tab next group, L labels, F1 stats (GPU ms), F2 freeze cull, H Hi-Z occlusion, J shrubs, K shrub debug,
-//   F3 shrub path, T thatch, M mixed plot, G gust particles, R rebuild every bed from the current assets
-public class GpuFloraLab : MonoBehaviour
+//   F3 shrub path, T thatch, M mixed plot, G gust particles, R rebuild every bed from the current assets,
+//   N write a note on the plant in view (GpuFloraLab.Notes.cs; notes land in Captures/PlantNotes/notes.txt)
+public partial class GpuFloraLab : MonoBehaviour
 {
     [Tooltip("The main grass (Config/GrassSettings.asset). Its layer references (strawLayer, strawHeadLayer, standLayer, standAwnLayer, flowerLayer, weedLayer, underLayer) are the beds' sources. Empty: found in the Editor.")]
     public GrassSettings settings;
@@ -166,6 +167,7 @@ public class GpuFloraLab : MonoBehaviour
     sealed class Run
     {
         public string label, group;
+        public string noteKey, noteDetails;   // plant notes: the name a note is filed under, and what it is
         public GpuFloraLayout.Layer layer;
         public GrassSettings copy;
         public GrassSystem sys;
@@ -223,6 +225,7 @@ public class GpuFloraLab : MonoBehaviour
     void Start()
     {
         _started = true;
+        NotesEnable();
         FillDefaults();
         _plan = GpuFloraLayout.Build();
         _cam = Camera.main;
@@ -247,6 +250,7 @@ public class GpuFloraLab : MonoBehaviour
     void OnEnable()
     {
         if (!_started) return;
+        NotesEnable();
         if (_tiles.Count == 0) BuildAll();
         if (_shrubRoot == null) SpawnShrubs();
     }
@@ -404,6 +408,8 @@ public class GpuFloraLab : MonoBehaviour
                 run.labelPos.y += GrassSystem.MaxBladeHeight(run.copy) + 0.3f;
             }
             else run.labelPos.y += 1f;
+            run.noteKey = run.group + ": " + Cap(run.label);
+            run.noteDetails = src != null ? $"{run.group} bed, settings {src.name} kind {bed.kind}" : run.group + " bed, no settings";
             var b = scatter.bounds;
             b.center += origin;
             if (run.copy != null) b.Expand(new Vector3(0f, 2f * GrassSystem.MaxBladeHeight(run.copy), 0f));
@@ -515,18 +521,19 @@ public class GpuFloraLab : MonoBehaviour
     // ---- per frame ----
     void Update()
     {
+        UpdateNotes();
         UpdateShrubKeys();
         if (_cam == null) return;
         UpdateViewKeys();
-        if (Input.GetKeyDown(KeyCode.L)) showLabels = !showLabels;
-        if (Input.GetKeyDown(KeyCode.F1)) showStats = !showStats;
+        if (KeyDown(KeyCode.L)) showLabels = !showLabels;
+        if (KeyDown(KeyCode.F1)) showStats = !showStats;
         if (settings == null || settings.compute == null || settings.material == null) return;
-        if (Input.GetKeyDown(KeyCode.F2)) ToggleFreezeCull();
-        if (Input.GetKeyDown(KeyCode.H)) SetOcclusion(!_occlusion);
-        if (Input.GetKeyDown(KeyCode.T)) thatchEnabled = !thatchEnabled;
-        if (Input.GetKeyDown(KeyCode.M)) plotEnabled = !plotEnabled;
-        if (Input.GetKeyDown(KeyCode.G) && _gusts != null) _gusts.enabled = !_gusts.enabled;
-        if (Input.GetKeyDown(KeyCode.R)) Rebuild();
+        if (KeyDown(KeyCode.F2)) ToggleFreezeCull();
+        if (KeyDown(KeyCode.H)) SetOcclusion(!_occlusion);
+        if (KeyDown(KeyCode.T)) thatchEnabled = !thatchEnabled;
+        if (KeyDown(KeyCode.M)) plotEnabled = !plotEnabled;
+        if (KeyDown(KeyCode.G) && _gusts != null) _gusts.enabled = !_gusts.enabled;
+        if (KeyDown(KeyCode.R)) Rebuild();
 
         var biome = GrassSystem.BiomeParams.Uniform(density, grassBase, grassTip);
         if (_sys == null)
@@ -678,10 +685,10 @@ public class GpuFloraLab : MonoBehaviour
     void UpdateViewKeys()
     {
         int n = _plan.groups.Count;
-        if (Input.GetKeyDown(KeyCode.Alpha0) || Input.GetKeyDown(KeyCode.Keypad0) || Input.GetKeyDown(KeyCode.Home)) JumpTo(0);
+        if (KeyDown(KeyCode.Alpha0) || KeyDown(KeyCode.Keypad0) || KeyDown(KeyCode.Home)) JumpTo(0);
         for (int g = 0; g < n && g < 9; g++)
-            if (Input.GetKeyDown(KeyCode.Alpha1 + g) || Input.GetKeyDown(KeyCode.Keypad1 + g)) JumpTo(g + 1);
-        if (Input.GetKeyDown(KeyCode.Tab)) JumpTo((_view + 1) % (n + 1));
+            if (KeyDown(KeyCode.Alpha1 + g) || KeyDown(KeyCode.Keypad1 + g)) JumpTo(g + 1);
+        if (KeyDown(KeyCode.Tab)) JumpTo((_view + 1) % (n + 1));
     }
 
     void JumpTo(int view)
@@ -907,9 +914,9 @@ public class GpuFloraLab : MonoBehaviour
     void UpdateShrubKeys()
     {
         if (_shrubRoot == null) return;
-        if (Input.GetKeyDown(KeyCode.J)) { shrubsEnabled = !shrubsEnabled; ApplyShrubPath(); }
-        if (Input.GetKeyDown(KeyCode.F3)) { shrubPath = (GrassLab.ShrubPath)(((int)shrubPath + 1) % 3); ApplyShrubPath(); }
-        if (Input.GetKeyDown(KeyCode.K))
+        if (KeyDown(KeyCode.J)) { shrubsEnabled = !shrubsEnabled; ApplyShrubPath(); }
+        if (KeyDown(KeyCode.F3)) { shrubPath = (GrassLab.ShrubPath)(((int)shrubPath + 1) % 3); ApplyShrubPath(); }
+        if (KeyDown(KeyCode.K))
         {
             _shrubDebug = (_shrubDebug + 1) % 3;
             foreach (var s in _shrubs) if (s != null) s.debugView = _shrubDebug;
@@ -931,6 +938,7 @@ public class GpuFloraLab : MonoBehaviour
     // ---- teardown ----
     void OnDisable()
     {
+        NotesDisable();
         _perf?.Dispose(); _perf = null;
         ReleaseFreezeCull();
         if (_freezeLineMat != null) { Destroy(_freezeLineMat); _freezeLineMat = null; }
@@ -988,21 +996,22 @@ public class GpuFloraLab : MonoBehaviour
 
     void OnGUI()
     {
-        if (_cam == null || _plan == null) return;
+        if (_cam == null || _plan == null || _noteShotPending) return;   // nothing over the note's screenshot
         EnsureStyles();
         if (showLabels)
         {
-            foreach (var r in _beds) Label(r.labelPos, Cap(r.label), labelDistance, _labelStyle, _shadowStyle);
+            foreach (var r in _beds) Label(r.labelPos, Cap(r.label) + NoteSuffix(r.noteKey), labelDistance, _labelStyle, _shadowStyle);
             for (int g = 0; g < _plan.groups.Count; g++)
             {
                 var gr = _plan.groups[g];
-                var p = new Vector3(gr.centre.x, GroundHeight(gr.centre.x, gr.centre.y) + (g == _plan.groups.Count - 1 ? 5f : 3.2f), gr.centre.y);
-                Label(p, $"{g + 1}  {gr.name}", groupLabelDistance, _groupStyle, _groupShadowStyle);
+                var p = GroupLabelPos(g);
+                Label(p, $"{g + 1}  {gr.name}" + (gr.name == "Mixed meadow" ? NoteSuffix("Mixed meadow") : ""), groupLabelDistance, _groupStyle, _groupShadowStyle);
             }
             foreach (var s in _plan.shrubs)
-                Label(new Vector3(s.pos.x, GroundHeight(s.pos.x, s.pos.y) + (s.bramble ? 2.2f : 3.4f), s.pos.y), (s.bramble ? "Bramble seed " : "Hazel seed ") + SeedOf(s), labelDistance, _labelStyle, _shadowStyle);
+                Label(ShrubLabelPos(s), (s.bramble ? "Bramble seed " : "Hazel seed ") + SeedOf(s) + NoteSuffix(ShrubNoteKey(s)), labelDistance, _labelStyle, _shadowStyle);
         }
-        string keys = "0 overview  1-7 groups  Tab next  L labels  F1 stats  F2 freeze  H occlusion  J shrubs  K shrub debug  F3 shrub path  T thatch  M mixed plot  G gusts  R rebuild  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
+        DrawNotes();
+        string keys = "0 overview  1-7 groups  Tab next  L labels  F1 stats  F2 freeze  H occlusion  J shrubs  K shrub debug  F3 shrub path  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
         if (!showStats)
         {
             GUI.Label(new Rect(10, Screen.height - 26, Screen.width - 20, 22), keys, _shadowStyle);

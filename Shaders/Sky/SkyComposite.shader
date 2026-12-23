@@ -32,12 +32,18 @@ Shader "Hidden/Marching Cubes/Sky Composite"
                 [branch] if (_SkyNightEye.x + _SkyNightEye.y > 0.0 && depth != _AirDepthParams.w) x = SkyNightEye(x);
                 [branch] if (_SkyNightEye.w > 0.0 && depth != _AirDepthParams.w) x = SkyDayShade(x);
                 x = AirCompose(uv, x, depth);
-                [branch] if (_SkyCover.x > 0.0)
+                [branch] if (_SkyCover.x + _SkyCoverDrift.y > 0.0)
                 {
-                    float3 ray = AirRay(uv);
+                    float3 ray = AirRay(uv), d = normalize(ray);
+                    float w;
                     // only where there is cloud: past the edge of the cover the sky keeps its colour
-                    float gap = _AirParts.x > 0.5 ? smoothstep(0.35, 0.95, _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).x) : 0.0;
-                    x = SkyCoverBase(x, normalize(ray), depth == _AirDepthParams.w ? gap : 1.0 - smoothstep(0.1, 1.0, 1000.0 * AirKm(depth, ray) / max(1.0, _SkyHaze.w)));
+                    [branch] if (depth == _AirDepthParams.w)
+                    {
+                        float2 cloud = _AirParts.x > 0.5 ? _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).xy : 0.0;
+                        w = (_SkyCoverDrift.y > 0.0 && _AirParts.x > 0.5 ? SkyCoverAt(d, cloud.y) : _SkyCover.x) * (1.0 - smoothstep(0.35, 0.95, cloud.x));
+                    }
+                    else w = _SkyCover.x * smoothstep(0.1, 1.0, 1000.0 * AirKm(depth, ray) / max(1.0, _SkyHaze.w));
+                    [branch] if (w > 0.0) x = SkyCoverBase(x, d, w);
                 }
                 // ground fog lies before all of it; from above the clouds they hide it
                 [branch] if (_SkyFogOn.x > 0.5)

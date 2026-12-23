@@ -25,6 +25,7 @@ half3 FurShade(float3 posWS, float3 T, float3 N, half3 albedo, half t, float2 sc
     Light light = GetMainLight(shadowCoord, posWS, half4(1.0h, 1.0h, 1.0h, 1.0h));
     light.color *= (half)SkySunShadow(posWS);
     SkyWet rain = SkyWetEven(posWS, N);
+    rain.snow *= 0.2 * t;     // a dusting on the tips at most: bodies are warm
     SkyWetAlbedo(rain, 0.8, albedo);
     AmbientOcclusionFactor ao = GetScreenSpaceAmbientOcclusion(screenUV);
     half shadow = light.shadowAttenuation * light.distanceAttenuation * ao.directAmbientOcclusion;

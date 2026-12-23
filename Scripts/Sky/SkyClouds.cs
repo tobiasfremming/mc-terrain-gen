@@ -27,6 +27,7 @@ public sealed class SkyClouds : ISkyModule
     public const int LayerCount = 8, StormLayer = 5, Slices = 16;
     const int MapSize = 512, VolumeSize = 512, Block = 128, SliceStep = 4, NoiseSize = 64;
     const int Jobs = VolumeSize / Block * (VolumeSize / Block) * (Slices / SliceStep);     // of one layer's volume
+    const int FewestPlaces = 4;
     const int MapEvery = 2;          // frames between two layers' maps
     const int MostHurry = 18;         // urgent jobs in one frame
     const float FarRebuildKm = 20f, UrgentFrames = 12f, TurnPerRefresh = 0.3f * Mathf.Deg2Rad;
@@ -54,8 +55,8 @@ public sealed class SkyClouds : ISkyModule
     // Over the same area: x rain, z cover. With it each layer stands only where its kind belongs (ClPlace); without, every layer everywhere.
     public Texture WeatherAir { get; set; }
     public float SheetCover { get; set; } = 0.62f;    // the cover above which the low clouds close to a sheet
-    // Thunder towers, world km, z grown 0..1. TowerCount -1: one in every 80 km. TowersOwn 0..1: that rain round a tower is the tower's own, eased.
-    public Vector3[] Towers { get; } = new Vector3[SkyTowers.Most];
+    // Thunder towers, world km, z grown 0..1, w 0..1 its own shape. TowerCount -1: one in every 80 km. TowersOwn 0..1: that rain round a tower is the tower's own, eased.
+    public Vector4[] Towers { get; } = new Vector4[SkyTowers.Most];
     public int TowerCount { get; set; } = -1;
     public float TowersOwn { get; set; }
     public float StormHeading { get; set; } = float.NaN;    // the way the anvils point, degrees; NaN: the settings'
@@ -200,7 +201,9 @@ public sealed class SkyClouds : ISkyModule
     readonly int[] _urgent = new int[LayerCount];           // jobs of a layer's volume that cannot wait
     readonly int[] _next = new int[LayerCount];             // its next job
     readonly bool[] _active = new bool[LayerCount];
-    RenderTexture _noise, _weather, _map, _slow, _sunDepth, _fill, _far;
+    readonly int[] _place = { -1, -1, -1, -1, -1, -1, -1, -1 };     // of a layer in the volume
+    int _places;                                            // it has
+    RenderTexture _noise, _weather, _map, _slow, _sunDepth, _old, _fill, _far;
     RTHandle _fillHandle, _farHandle;
     Texture2D _clear; Texture2DArray _noMap; Texture3D _noDepth;
     double _weatherMoved;
@@ -243,10 +246,12 @@ public sealed class SkyClouds : ISkyModule
             any |= _active[k];
             if (_active[k]) top = Mathf.Max(top, l.baseKm + l.thicknessKm);
             if (_active[k] && !was) _made[k].x = -1f;
+            if (!_active[k]) _place[k] = -1;
         }
         _weatherMoved += (double)s.weatherSpeed * f.worldDt;
         if (!any) { Off(cmd); return; }
         bool rebuild = Textures(cmd);
+        rebuild |= Places(cmd);
 
         Constants(f, s);
         // the light: the sun as long as it reaches the highest cloud
@@ -296,6 +301,7 @@ public sealed class SkyClouds : ISkyModule
             double rate = kind == 5 || kind == 8 || kind == 9 ? 1.65 : kind == 3 || kind == 7 || kind == 10 ? 1.45 : kind == 6 ? 1.2 : 1.0;
             _lifeT[k].x = (float)Frac(f.clock / (Math.Max(3.0, s.lifePeriod) * rate));
         }
+        for (int k = 0; k < LayerCount; k++) _uv[k].w = _place[k];
         Shader.SetGlobalVectorArray(kL, _l); Shader.SetGlobalVectorArray(kN, _n); Shader.SetGlobalVectorArray(kMapUV, _uv);
         Shader.SetGlobalVector(kShape, new Vector4(s.billow, s.detail, s.turbulence, s.topVariation));
         Shader.SetGlobalVector(kLife, new Vector4(s.lifeAmount, s.lifeGrowth, s.lifeErosion, 0f));
@@ -310,8 +316,8 @@ public sealed class SkyClouds : ISkyModule
         Shader.SetGlobalVector(kInputArea, input ? WeatherInputArea : new Vector4(0f, 0f, 1f, 0f));
         input &= WeatherAir != null;
         Shader.SetGlobalTexture(kAir, input ? WeatherAir : Texture2D.whiteTexture);
-        Shader.SetGlobalVector(kPlace, new Vector4(input ? 1f : 0f, SheetCover, 0f, 0f));
-        for (int i = 0; i < SkyTowers.Most; i++) _towers[i] = i < TowerCount ? new Vector4((float)(Towers[i].x - cam.x), (float)(Towers[i].y - cam.y), Towers[i].z, 0f) : Vector4.zero;
+        Shader.SetGlobalVector(kPlace, new Vector4(input ? 1f : 0f, SheetCover, _places, 0f));
+        for (int i = 0; i < SkyTowers.Most; i++) _towers[i] = i < TowerCount ? new Vector4((float)(Towers[i].x - cam.x), (float)(Towers[i].y - cam.y), Towers[i].z, Towers[i].w) : Vector4.zero;
         Shader.SetGlobalVectorArray(kTowers, _towers);
         Shader.SetGlobalVector(kTowerCount, new Vector4(Mathf.Max(0, TowerCount), input && TowerCount >= 0 ? 1f : 0f, input ? TowersOwn : 0f, 0f));
     }
@@ -397,13 +403,12 @@ public sealed class SkyClouds : ISkyModule
     // True when they were made now: everything in them has to be.
     bool Textures(CommandBuffer cmd)
     {
-        if (_noise != null && _noise.IsCreated() && _weather.IsCreated() && _map.IsCreated() && _slow.IsCreated() && _sunDepth.IsCreated() && _fill.IsCreated() && _far.IsCreated()) return false;
+        if (_noise != null && _noise.IsCreated() && _weather.IsCreated() && _map.IsCreated() && _slow.IsCreated() && _sunDepth != null && _sunDepth.IsCreated() && _fill.IsCreated() && _far.IsCreated()) return false;
         ReleaseTextures();
         _noise = Make("Sky cloud noise", NoiseSize, NoiseSize, GraphicsFormat.A2B10G10R10_UNormPack32, TextureDimension.Tex3D, NoiseSize);
         _weather = Make("Sky cloud weather", 512, 512, GraphicsFormat.R16G16B16A16_UNorm);
         _map = Make("Sky cloud map", MapSize, MapSize, GraphicsFormat.R8G8B8A8_UNorm, TextureDimension.Tex2DArray, LayerCount * 2);
         _slow = Make("Sky cloud map, slow part", MapSize, MapSize, GraphicsFormat.R16G16B16A16_SFloat);
-        _sunDepth = Make("Sky cloud sun depth", VolumeSize, VolumeSize, GraphicsFormat.B10G11R11_UFloatPack32, TextureDimension.Tex3D, Slices * LayerCount);
         _fill = Make("Sky cloud fill light", 2, 1, GraphicsFormat.R32G32B32A32_SFloat, wrap: TextureWrapMode.Clamp);
         _fillHandle = RTHandles.Alloc(_fill);
         _far = Make("Sky cloud decks, how far", 128, LayerCount, GraphicsFormat.R32G32_SFloat, wrap: TextureWrapMode.Clamp);
@@ -422,8 +427,36 @@ public sealed class SkyClouds : ISkyModule
     void ReleaseTextures()
     {
         _fillHandle?.Release(); _farHandle?.Release(); _fillHandle = _farHandle = null;
-        foreach (var t in new[] { _noise, _weather, _map, _slow, _sunDepth, _fill, _far }) if (t != null) { t.Release(); CoreUtils.Destroy(t); }
-        _noise = _weather = _map = _slow = _sunDepth = _fill = _far = null;
+        foreach (var t in new[] { _noise, _weather, _map, _slow, _sunDepth, _old, _fill, _far }) if (t != null) { t.Release(); CoreUtils.Destroy(t); }
+        _noise = _weather = _map = _slow = _sunDepth = _old = _fill = _far = null;
+        _places = 0; Array.Fill(_place, -1);
+    }
+
+    // Every layer that stands has a place in the volume (16 MB each); the others need none. It grows when there are more, and is made small again with the rest.
+    bool Places(CommandBuffer cmd)
+    {
+        if (_old != null) { _old.Release(); CoreUtils.Destroy(_old); _old = null; }     // the copy out of it was a frame ago
+        int need = Drawn;
+        if (need > _places)
+        {
+            int more = Mathf.Min(LayerCount, Mathf.Max(FewestPlaces, need + (need & 1)));
+            var t = Make("Sky cloud sun depth", VolumeSize, VolumeSize, GraphicsFormat.B10G11R11_UFloatPack32, TextureDimension.Tex3D, Slices * more);
+            if (_sunDepth != null)
+            {
+                for (int z = 0; z < Slices * _places; z++) cmd.CopyTexture(_sunDepth, z, 0, t, z, 0);
+                _old = _sunDepth;
+            }
+            _sunDepth = t; _places = more;
+        }
+        bool any = false;
+        for (int k = 0; k < LayerCount; k++)
+        {
+            if (!_active[k] || _place[k] >= 0) continue;
+            int p = 0;
+            while (Array.IndexOf(_place, p) >= 0) p++;
+            _place[k] = p; any = true;
+        }
+        return any && !Visible;
     }
 
     void MakeNeutral()

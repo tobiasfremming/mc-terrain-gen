@@ -176,7 +176,7 @@ public sealed class GrassSystem : System.IDisposable
     readonly Material _material;
     readonly int _capacity, _maxSlots, _lodCapacity;
 
-    GraphicsBuffer _blades, _slotCounts, _slotExpected, _visibleSlots, _visibleBlades, _counters, _args, _indices;
+    GraphicsBuffer _blades, _bladeSnow, _slotCounts, _slotExpected, _visibleSlots, _visibleBlades, _counters, _args, _indices;
     // Task 4: the per-slot Hi-Z test's inputs (2 float4 per listed slot: centre, extents + pad), its compacted slot list,
     // its counters (Structured | CopySource) and their IndirectArguments copy (same size; never bound with SetBuffer).
     GraphicsBuffer _slotBounds, _culledSlots, _slotCull, _slotCullArgs;
@@ -228,7 +228,7 @@ public sealed class GrassSystem : System.IDisposable
 
     static readonly int
         kVerts = Shader.PropertyToID("_Verts"), kIndices = Shader.PropertyToID("_Indices"),
-        kBlades = Shader.PropertyToID("_Blades"), kSlotCounts = Shader.PropertyToID("_SlotCounts"), kSlotExpected = Shader.PropertyToID("_SlotExpected"),
+        kBlades = Shader.PropertyToID("_Blades"), kBladeSnow = Shader.PropertyToID("_BladeSnow"), kSlotCounts = Shader.PropertyToID("_SlotCounts"), kSlotExpected = Shader.PropertyToID("_SlotExpected"),
         kTriCount = Shader.PropertyToID("_TriCount"), kIndexBase = Shader.PropertyToID("_IndexBase"), kSlotIndex = Shader.PropertyToID("_SlotIndex"),
         kSlotBase = Shader.PropertyToID("_SlotBase"), kSlotCapacity = Shader.PropertyToID("_SlotCapacity"),
         kLocalToWorld = Shader.PropertyToID("_LocalToWorld"), kPlanetCenter = Shader.PropertyToID("_PlanetCenter"),
@@ -397,6 +397,7 @@ public sealed class GrassSystem : System.IDisposable
         _kSlotFinalize = _cs.FindKernel("CSSlotFinalize");
 
         _blades = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots * _capacity, BladeStride);
+        _bladeSnow = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots * _capacity, 4);     // what snow does to each blade (Shaders/Snow/SnowGrass.hlsl)
         _slotCounts = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 4);
         _slotCounts.SetData(new uint[_maxSlots]);
         _slotExpected = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _maxSlots, 4);
@@ -1156,7 +1157,7 @@ public sealed class GrassSystem : System.IDisposable
             cmd.SetComputeBufferParam(_cs, _kCull, kSlotCull, _slotCull);
             cmd.SetComputeFloatParam(_cs, kGrassHeadReach, headReach);
             cmd.SetComputeBufferParam(_cs, _kCull, kSlotCounts, _slotCounts);
-            cmd.SetComputeBufferParam(_cs, _kCull, kBlades, _blades);
+            cmd.SetComputeBufferParam(_cs, _kCull, kBlades, _blades); cmd.SetComputeBufferParam(_cs, _kCull, kBladeSnow, _bladeSnow);
             cmd.SetComputeBufferParam(_cs, _kCull, kVisibleBlades, _visibleBlades);
             cmd.SetComputeBufferParam(_cs, _kCull, kCounters, _counters);
             cmd.SetComputeIntParam(_cs, kVisibleSlotCount, n);
@@ -1266,7 +1267,7 @@ public sealed class GrassSystem : System.IDisposable
             bool shadowBin = l == ShadowBin;
             int level = shadowBin ? _shadowLevel : l;
             var m = _mpb[l];
-            m.SetBuffer(kBlades, _blades);
+            m.SetBuffer(kBlades, _blades); m.SetBuffer(kBladeSnow, _bladeSnow);
             m.SetBuffer(kVisibleBlades, _visibleBlades);
             m.SetInt(kLodOffset, (shadowBin ? _shadowRegion : l) * _lodCapacity);
             m.SetInt(kSegments, _lodSegments[level]);
@@ -1361,6 +1362,7 @@ public sealed class GrassSystem : System.IDisposable
     // kernel always needs a texture bound, so the off case binds a 1x1 stand-in.
     void BindHiZ(CommandBuffer cmd, Camera cam)
     {
+        SnowField.BindGrass(cmd, _cs, _kCull);      // no blades through the soft snow (Scripts/Snow)
         GrassHiZFeature.Pyramid p = null;
         bool on = _settings.occlusionCulling && occlusionEnabled && GrassHiZFeature.TryGet(cam, out p);
         HiZActive = on;
@@ -1439,7 +1441,7 @@ public sealed class GrassSystem : System.IDisposable
 
     public void Dispose()
     {
-        _blades?.Dispose(); _blades = null;
+        _blades?.Dispose(); _blades = null; _bladeSnow?.Dispose(); _bladeSnow = null;
         _slotCounts?.Dispose(); _slotCounts = null;
         _slotExpected?.Dispose(); _slotExpected = null;
         _visibleSlots?.Dispose(); _visibleSlots = null;

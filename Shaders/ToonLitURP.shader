@@ -131,6 +131,7 @@ Shader "Custom/ToonLitURP"
                 float3 albedo = baseSample.rgb;
                 SkyWet rain = SkyWetness(i.posWS, N);
                 SkyWetAlbedo(rain, 0.6, albedo);
+                rain.snow = 0.0;   // white, but lit by this look's own bands
 
                 // Main light (directional)
                 float4 shadowCoord = TransformWorldToShadowCoord(i.posWS);

@@ -1,0 +1,125 @@
+// The snow out to a kilometre, with the grass in it, for snow_far_picture.py: the soft surface near, the ground raised by the snow behind it, blades bent by Shaders/Snow/SnowGrass.hlsl.
+#pragma kernel Land
+#pragma kernel Main
+#pragma kernel Blades
+float4 unity_SHAr, unity_SHAg, unity_SHAb, unity_SHBr, unity_SHBg, unity_SHBb, unity_SHC;
+float3 _WorldSpaceCameraPos;
+#define half float
+#define half3 float3
+SamplerState sampler_LinearRepeat;
+#include "../../Shaders/Sky/SkyWet.hlsl"
+#include "../../Shaders/Snow/SnowSurface.hlsl"
+#include "../../Shaders/Compute/GrassBlade.hlsl"
+#include "../../Shaders/Snow/SnowGrass.hlsl"
+RWTexture2D<float> _LandOut;
+RWTexture2D<float4> _Out;
+RWTexture2D<uint> _Dist;
+int2 _GroundAt, _Tile;
+float4 _Sun, _SunCol, _View, _Grass;     // grass: x spacing (m), y height (m), z 1 = write colours, w how strong the wind leans it
+float LandAt(float2 p)
+{
+    float h = 0.5 * SkyWetNoise(float3(p.x * 0.13, 1, p.y * 0.13)) + 0.10 * SkyWetNoise(float3(p.x * 0.6, 4, p.y * 0.6));
+    float far = length(p);
+    h += 3.5 * (SkyWetNoise(float3(p.x * 0.035, 2, p.y * 0.035)) - 0.5) * smoothstep(10, 60, far);
+    h += 60.0 * smoothstep(60, 700, far) * SkyWetNoise(float3(p.x * 0.006 + 3, 6, p.y * 0.006)) * SkyWetNoise(float3(p.x * 0.011 + 3, 7, p.y * 0.011));
+    return h + 7.0 * smoothstep(120, 400, far) * abs(SkyWetNoise(float3(p.x * 0.03, 8, p.y * 0.03)) - 0.5);
+}
+float RaisedAt(float2 p) { float h = LandAt(p); return h + SnowRaise(float3(p.x, h, p.y), _WorldSpaceCameraPos.xz); }
+float RingAt(float2 p)
+{
+    float near = SnowFieldNear(p); if (near <= 0.0) return -1e4;
+    float top = SnowTopAt(p), thick = SnowThickAt(p); if (thick <= SNOW_THIN) return -1e4;
+    return top - (1.0 - near) * (max(thick - SnowLayer(SkySnowDepth(float3(p.x, top - thick, p.y))), 0.0) + 0.06);
+}
+[numthreads(8,8,1)] void Land(uint3 id : SV_DispatchThreadID) { _LandOut[id.xy] = LandAt((_GroundAt + (int2)id.xy + 0.5) * _SnowField.x); }
+
+void Eye(out float3 x, out float3 y, out float3 z)
+{
+    float cp = cos(_View.y), sp = sin(_View.y), cy = cos(_View.x), sy = sin(_View.x);
+    z = float3(cp * sy, sp, cp * cy); x = float3(cy, 0, -sy); y = cross(z, x);
+}
+float3 Film(float3 col) { col *= _View.w; col = saturate(col * (2.51 * col + 0.03) / (col * (2.43 * col + 0.59) + 0.14)); return pow(col, 1 / 2.2); }
+float3 Haze(float3 col, float3 d, float t) { return lerp(col, SkyWetSky(float3(d.x, 0.12, d.z)) * 1.05, 1 - exp(-t * 0.0007)); }
+
+[numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
+{
+    id.xy += _Tile; float2 size; _Out.GetDimensions(size.x, size.y); if (any(id.xy >= (uint2)size)) return;
+    float3 ex, ey, ez; Eye(ex, ey, ez);
+    float2 uv = (id.xy + 0.5) / size * 2 - 1; uv.y = -uv.y; uv.x *= size.x / size.y;
+    float3 d = normalize(ez + ex * (uv.x * _View.z) + ey * (uv.y * _View.z)), o = _WorldSpaceCameraPos, p = o; float t = 0.3; bool hit = false;
+    [loop] for (int k = 0; k < 420; k++) { p = o + d * t; float h = p.y - max(RaisedAt(p.xz), t < 40 ? RingAt(p.xz) : -1e4); if (h < 0.0009 * t) { hit = true; break; } t += max(h * 0.5, 0.0022 * t); if (t > 1100) break; }
+    float3 col = SkyWetSky(d) * 0.95;
+    if (hit)
+    {
+        float3 sun = _SunCol.rgb; float ground = RaisedAt(p.xz), ring = t < 40 ? RingAt(p.xz) : -1e4;
+        // the hills' own shade
+        float s = 0.4 + 0.004 * t, shade = 1; [loop] for (int j = 0; j < 28; j++) { float3 q = p + _Sun.xyz * s; float h = q.y - RaisedAt(q.xz); shade = min(shade, saturate(0.5 + 14 * h / s)); s *= 1.28; }
+        sun *= shade;
+        if (ring > ground && SnowKeep(p.xz) > 0)
+        {
+            SnowShape sh = SnowShapeAt(p, t); col = SkySnowColor(p, sh.normalWS, _Sun.xyz, sun * SnowOwnShade(p, _Sun.xyz, t), sh.occlusion, sh.pressed);
+        }
+        else
+        {
+            float e = max(0.15, 0.003 * t); float3 n = normalize(float3(LandAt(p.xz - float2(e, 0)) - LandAt(p.xz + float2(e, 0)), 2 * e, LandAt(p.xz - float2(0, e)) - LandAt(p.xz + float2(0, e))));
+            float f = SkyWetNoise(p * 9); float3 a = lerp(float3(0.10, 0.09, 0.05), float3(0.07, 0.11, 0.03), smoothstep(0.3, 0.6, SkyWetNoise(p * 1.1))) * (0.6 + 0.8 * f);
+            SkyWet w = SkyWetness(p, n); SkyWetAlbedo(w, 0.9, a);
+            col = a * (sun * saturate(dot(n, _Sun.xyz)) + SkyWetSky(n) * 0.8);
+            SkyWetFilm(w, col, p, n, n, _Sun.xyz, sun, 1.0, 0.0);
+        }
+        col = Haze(col, d, t);
+    }
+    _Dist[id.xy] = hit ? asuint(dot(p - o, ez)) : 0x7f000000; _Out[id.xy] = float4(Film(col), 1);
+}
+
+// A blade for every cell of a grid round the camera, drawn as many points along its curve.
+[numthreads(8,8,1)] void Blades(uint3 id : SV_DispatchThreadID)
+{
+    float2 size; _Out.GetDimensions(size.x, size.y); float3 ex, ey, ez; Eye(ex, ey, ez); float3 eye = _WorldSpaceCameraPos;
+    int2 cell = (int2)floor(eye.xz / _Grass.x) + (int2)id.xy + _Tile - 780; uint h = GrassHashInt3(int3(cell.x, 5, cell.y));
+    Blade b = (Blade)0; b.pos.xz = (cell + float2(GrassHash01(h + 1u), GrassHash01(h + 2u))) * _Grass.x; float dist = distance(b.pos.xz, eye.xz);
+    if (dist > 70 || dot(float3(b.pos.x - eye.x, 0, b.pos.z - eye.z), ez) < -0.5) return;
+    b.seed = GrassPackSeed(h >> 8, 0u, 1.0);
+    float widen = GrassFarWiden(dist, 24, 70, 1.0); if (GrassKeepHash01(b) * widen >= 1.0) return;
+    b.pos.y = LandAt(b.pos.xz);
+    GrassClump cl = GrassClumpAt(b.pos, float3(0, 1, 0), 1.8, 0.35);
+    float az = lerp(GrassHash01(h + 3u) * 6.283, atan2(cl.offset.y, cl.offset.x), 0.4), tall = _Grass.y * (0.65 + 0.7 * GrassHash01(h + 4u)) * lerp(0.7, 1.15, cl.heightFeathered);
+    b.upOct = GrassPackOct(float3(0, 1, 0)); b.facingTilt = GrassPackFacingTilt(GrassHash01(h + 5u) * 6.283, az, 0.35 * GrassHash01(h + 6u), cl.bend * 0.6 + 0.3 * GrassHash01(h + 7u));
+    b.sizeCurve = GrassPackSizeCurve(tall, 0.05 * (0.75 + 0.5 * GrassHash01(h + 8u)), 0.05, GrassHash01(h + 9u) * 2 - 1);
+    // from here on as Grass.shader
+    float heightScale = GrassFarShrink(GrassKeepHash01(b), widen) * GrassEdgeFade(dist, 24, 70);
+    SnowOnGrass snow = (SnowOnGrass)0; if (_Grass.w < 0) { snow.height = 1; if (SnowFieldNear(b.pos.xz) > 0 && tall < 0.9 * SnowFieldNear(b.pos.xz) * SnowThickAt(b.pos.xz)) return; }      // as it was
+    else [branch] if (_SnowHere.w > 0) { snow = SnowOnGrassRead(SnowOnGrassPack(SnowOnGrassAt(b, eye))); heightScale *= snow.height; if (snow.height <= 0) return; }
+    GrassBladeParams bp; float3 up = float3(0, 1, 0), ta, tb; GrassTangentFrame(up, ta, tb); float fa = GrassBladeFacing(b); bp.sideDir = cos(fa) * ta + sin(fa) * tb; bp.facingDir = cross(bp.sideDir, up);
+    float lean = asin(GrassBladeTilt(b)), arch = GrassBladeBend(b); float4 load = float4(0, 0, 0, 1); float3 tiltDir = GrassTangentDir(up, GrassBladeTiltAzimuth(b));
+    [branch] if (_SnowHere.w > 0) SnowBends(snow, up, tiltDir, lean, arch, load);
+    bp.root = b.pos; bp.up = up; bp.tiltDir = tiltDir; bp.height = GrassBladeHeight(b) * heightScale; bp.tilt = lean; bp.bend = arch; bp.sideCurve = GrassBladeSideCurve(b);
+    float3 wind = float3(0.35, 0, 0.12) * abs(_Grass.w) * (0.6 + 0.8 * GrassHash01(h + 10u)) * load.w + load.xyz;
+    float3 p0, p1, p2, p3; GrassControlPoints(bp, wind, 0, p0, p1, p2, p3);
+    float px = size.y * 0.5 / _View.z, z0 = max(dot(p0 - eye, ez), 0.3); int n = (int)clamp(1.6 * px * bp.height / z0, 3, 260); float half0 = 0.5 * GrassBladeWidth(b, 0.05) * widen;
+    float3 base = pow(float3(0.20, 0.30, 0.08), 2.2), tipC = pow(float3(0.50, 0.58, 0.22), 2.2);
+    [loop] for (int i = 0; i < n; i++)
+    {
+        float t = (i + 0.5) / n, s = 1 - t; float3 p = p0 * (s * s * s) + p1 * (3 * s * s * t) + p2 * (3 * s * t * t) + p3 * (t * t * t);
+        float3 v = p - eye; float z = dot(v, ez); if (z < 0.25) continue;
+        float3 T = normalize(3 * s * s * (p1 - p0) + 6 * s * t * (p2 - p1) + 3 * t * t * (p3 - p2)), B = normalize(bp.sideDir - T * dot(bp.sideDir, T)), N = cross(T, B);
+        float w = half0 * (1 - t * t * t) * abs(dot(B, ex)) + 0.0015 * z * 0.3; int half1 = (int)min(ceil(w * px / z - 0.5), 24);
+        float2 c = float2(dot(v, ex), -dot(v, ey)) / z * px + size * 0.5;
+        float3 col = 0;
+        if (_Grass.z > 0)
+        {
+            float3 a = lerp(base * 0.6, tipC, t) * lerp(0.88, 1.12, GrassHash01(h + 11u)); if (dot(N, v) > 0) N = -N; N = normalize(lerp(N, up, smoothstep(24, 70, dist)));
+            SkyWet rain = SkyWetEven(p, up); float trod = snow.stiff - snow.trod;
+            if (rain.snow > 0 && _Grass.w > 0) { float x = saturate(0.09 * SkySnowDepth(p)); rain.snow = saturate(rain.snow * lerp(0.15 + 1.35 * t * t, 1.1, x)) * (1 - 0.55 * saturate(-trod)); rain.snow = max(rain.snow, 0.8 * saturate(trod) * (0.7 + 0.3 * t)); rain.snow = lerp(rain.snow, 1, 0.85 * smoothstep(24, 70, dist) * x); }
+            if (rain.snow > 0 && _Grass.w > 0) N = normalize(lerp(N, up, 0.65 * rain.snow));
+            SkyWetAlbedo(rain, 0.3, a); float occ = lerp(0.45, 1, lerp(t, 0.6, smoothstep(24, 70, dist)));
+            col = a * (_SunCol.rgb * saturate((dot(N, _Sun.xyz) + 0.4) / 1.4) * lerp(0.75, 1, occ) + SkyWetSky(N) * occ); col = Film(Haze(col, v / max(length(v), 1e-3), z));
+        }
+        [loop] for (int q = -half1; q <= half1; q++)
+        {
+            int2 at = (int2)floor(c + float2(q, 0)); if (any(at < 0) || any(at >= (int2)size)) continue;
+            uint now = asuint(z), was;
+            if (_Grass.z <= 0) InterlockedMin(_Dist[at], now, was); else if (_Dist[at] == now) _Out[at] = float4(col, 1);
+        }
+    }
+}
