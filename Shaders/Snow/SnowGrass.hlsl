@@ -6,6 +6,7 @@
 #define MC_SNOW_GRASS_INCLUDED
 
 #include "SnowField.hlsl"
+#include "SnowBlade.hlsl"
 
 struct SnowOnGrass
 {
@@ -39,11 +40,10 @@ SnowOnGrass SnowOnGrassAt(Blade b, float3 eye)
     {
         float2 xz = b.pos.xz; float h = GrassBladeHeight(b), own = GrassHash01(GrassBladeHash(b) ^ 0x71C9D3A5u);
         // the load differs from tuft to tuft and a little from blade to blade; tall ones give in first
-        float2 q = xz * 0.8, f = frac(q); int2 c = (int2)floor(q); f = f * f * (3.0 - 2.0 * f);
+        float2 q = xz * SNOW_TUFTS, f = frac(q); int2 c = (int2)floor(q); f = f * f * (3.0 - 2.0 * f);
         float tuft = lerp(lerp(SnowGrassHash(c, 7u), SnowGrassHash(c + int2(1, 0), 7u), f.x), lerp(SnowGrassHash(c + int2(0, 1), 7u), SnowGrassHash(c + 1, 7u), f.x), f.y);
-        float load = cm * (0.55 + 0.75 * saturate(h / 0.7)) * (0.65 + 0.5 * tuft + 0.2 * own);
-        load *= 1.0 + smoothstep(20.0, 65.0, distance(b.pos, eye));      // it goes over into the smooth snow beyond the last blades
-        o.bow = smoothstep(0.5, 9.0, load); o.lie = smoothstep(6.0, 17.0, load);
+        float load = SnowBladeLoad(cm, h, tuft, own);
+        o.bow = SnowBladeBow(load); o.lie = SnowBladeLie(load);
 
         // now and then a tuft stays: one in 35 m2
         q = xz / 2.4; c = (int2)floor(q);
@@ -70,10 +70,9 @@ SnowOnGrass SnowOnGrassAt(Blade b, float3 eye)
         o.stiff *= 1.0 - o.trod;
         o.lie = max(o.lie * (1.0 - o.stiff), o.trod); o.bow = max(o.bow * (1.0 - 0.8 * o.stiff), o.trod);
 
-        // How high it still stands (measured on the curve of GrassControlPoints with SnowBends), and what of that shows. A frozen tuft is one that was high enough.
+        // What of it shows. A frozen tuft is one that was high enough.
         float grows = lerp(1.0, clamp((cover + 0.10 + 0.14 * own) / max(h, 0.05), 1.0, 1.6), o.stiff);
-        float stands = grows * h * lerp(1.0 - 0.64 * o.bow * (0.6 + 0.4 * o.bow), 0.09, o.lie);
-        o.height = grows * smoothstep(0.95, 1.45, stands / max(cover, 1e-3));
+        o.height = grows * SnowBladeShows(SnowBladeStands(grows * h, o.bow, o.lie), cover);
     }
     return o;
 }

@@ -1243,6 +1243,7 @@ public class GrassLab : MonoBehaviour
     // the thinning range and the scatter's grass map (for the dryness). Vectors, not colours: the shader decodes sRGB itself.
     void PublishFarColor()
     {
+        SnowSystem.Grass(settings.thinStart, settings.fadeEnd, settings.bladeHeight, settings.heightVariation, density * settings.densityScale, settings.bladeWidth);
         Shader.SetGlobalVector("_GrassFarBase", new Vector4(grassBase.r, grassBase.g, grassBase.b, 1f));
         Shader.SetGlobalVector("_GrassFarTip", new Vector4(grassTip.r, grassTip.g, grassTip.b, 1f));
         Shader.SetGlobalVector("_GrassFarRange", new Vector4(settings.thinStart, settings.fadeEnd, 0f, 0f));

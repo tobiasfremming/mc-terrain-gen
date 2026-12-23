@@ -375,8 +375,14 @@ void CSMarch(uint3 id : SV_DispatchThreadID)
     uint2 cell = id.xy + (uint2)_ClTile.xy, pixel = cell * (uint2)_ClTrace.xy + (uint2)_ClTrace.zw;
     float2 size = _ClSize.xy;
     if (any(pixel >= (uint2)size)) return;
-    float limit = 0.0;      // the farthest thing nearby: the upsampling may then use every texel it touches
-    [unroll] for (int i = 0; i < 9; i++) limit = max(limit, _ClLimit[clamp((int2)pixel + int2(i % 3, i / 3) - 1, 0, (int2)size - 1)]);
+    // the farthest thing nearby. CSResolve mixes rays up to two pixels off and the composite the pixels next to that: with less reach the lowest rows of sky
+    // over a ridge had half their clouds, a bright line along it
+    float limit = 0.0;
+    [unroll] for (int i = 0; i < 9; i++)
+    {
+        float4 g = _ClLimit.GatherRed(sky_linear_clamp_sampler, (pixel + float2(i % 3, i / 3) * 2.0 - 1.0) / size);
+        limit = max(limit, max(max(g.x, g.y), max(g.z, g.w)));
+    }
 #ifdef SKY_CLOUD_REFERENCE
     float jitter = SkyHash21(pixel + 0.5);
 #else

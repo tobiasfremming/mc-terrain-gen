@@ -13,7 +13,9 @@ using UnityEngine;
 //            off T, rest angle a in the segment's frame (its seam side vector, made perpendicular to T).
 //   twist    the wood at pre-twist angle b shows at b + theta; theta = -2 pi x (turns from here to the end of the
 //            deformed run), turns = integral of rate x ramp(r) along the axis, rate = gnarlTwistTurnsPerMetre x (1 +
-//            gnarlTwistJitter x (hash - 0.5)) per axis. 0 at the run's end: the first untouched segment meets an
+//            gnarlTwistJitter x (hash - 0.5)) per axis, x (1 + 1.25 gnarlTwistVariation n(along)) with variation on
+//            (Task 3d: n = RateNoise, a smooth 1D noise of alternating swings of random size and spacing; every
+//            integral - twist, grain shift, ring counts, helix - takes the varying rate). 0 at the run's end: the first untouched segment meets an
 //            unturned ring, nothing unwinds; thin ends turn slower. A ring is twisted by RESAMPLING, not by turning its
 //            vertices: each slot keeps its rest direction (rings never shear or pinch at any rate or ring spacing; U and
 //            tangents stay put) and takes the rest radius / UV1.w of the wood at (slot angle - theta), the radius
@@ -84,6 +86,11 @@ internal static class ShrubGnarl
         public Feature[] feats;
         public float noise, warp, lowHeight, topFactor, minR, maxR0, limbFactor, radiusExp, hollows;
         public float bark;              // gnarlTwistBark: share of the twist the bark texture follows
+        // irregular twist (Task 3d; variation 0 = the even rate, every expression below as before)
+        public float variation;         // gnarlTwistVariation
+        public float halfWave;          // metres: gnarlTwistWavelength / 2 (one noise knot)
+        public uint[] axisHash;         // per segment: its axis' hash (the rate noise stream)
+        public float[] lift;            // per segment: its axis' grain-shift lift (metres; a brief reversal would dip U below 0)
     }
 
     // The settings ask for any gnarl at all (and the A/B switch ShrubBuild.GnarlEnabled is on). A split (ShrubTrunk,
@@ -117,6 +124,9 @@ internal static class ShrubGnarl
         f.hollows = Mathf.Clamp01(s.gnarlHollows);
         f.minR = Mathf.Max(0f, s.gnarlMinRadius);
         f.bark = Mathf.Clamp01(s.gnarlTwistBark);
+        f.variation = Mathf.Clamp01(s.gnarlTwistVariation);
+        f.halfWave = 0.5f * Mathf.Max(0.05f, s.gnarlTwistWavelength);
+        if (f.variation > 0f) { f.axisHash = new uint[n]; f.lift = new float[n]; }
         f.maxR0 = 1e-6f;
         for (int i = 0; i < n; i++) f.maxR0 = Mathf.Max(f.maxR0, segs[i].axisRadius0.w);
 
@@ -163,7 +173,7 @@ internal static class ShrubGnarl
             // radians (= radii of arc) between ring vertices, plus how far the twist turns the wood between two LOD0
             // rings (seen from a slot, pre-twist features slide round by that much per ring: the sampling lattice shears)
             float aroundStep = 2f * Mathf.PI / sides
-                             + 2f * Mathf.PI * Mathf.Abs(rate) * Step(first, s, straight);
+                             + 2f * Mathf.PI * Mathf.Abs(rate) * (1f + VariationGain * f.variation) * Step(first, s, straight);
             float N = Mathf.Max(0.25f, s.gnarlNoiseRadii);
             float nAround = Mathf.Max(N, 2f * MinSteps * aroundStep);
             float nAlong = Mathf.Max(GrainStretch * N, 2f * MinSteps * Step(first, s, straight) / Mathf.Max(1e-5f, RAvg(first)));
@@ -184,6 +194,7 @@ internal static class ShrubGnarl
                 f.offset[c] = off;
                 f.nAround[c] = nAround;
                 f.nAlong[c] = nAlong;
+                if (f.axisHash != null) f.axisHash[c] = h;
             }
             // twist measured from the END of each deformed run (0 there, so the first untouched segment meets an
             // unturned ring and nothing has to unwind); the rate fades with ramp(r), so thin ends turn slower
@@ -195,8 +206,28 @@ internal static class ShrubGnarl
                     if (!f.on[c]) { acc = 0f; accS = 0f; continue; }
                     f.twistEnd[c] = acc;
                     f.shiftEnd[c] = accS;
+                    if (f.variation > 0f)
+                    {
+                        acc += segs[c].pivotLength.w * RateIntegral(in f, segs[c], c, 0f);
+                        accS += segs[c].pivotLength.w * RateIntegral(in f, segs[c], c, 0f, true);
+                        continue;
+                    }
                     acc += rate * segs[c].pivotLength.w * RampIntegral(f.minR, segs[c], 0f);
                     accS += rate * segs[c].pivotLength.w * RampIntegral(f.minR, segs[c], 0f, true);
+                }
+                // a varying rate can briefly turn back (variation near 1): the grain shift would then dip the wrong way
+                // somewhere along the run, and a ring's low-end U below 0 breaks the shader's seam blend; the axis is lifted
+                // by that dip (a constant per axis, the BarkFollows / SeamInRange rules)
+                if (f.variation > 0f && f.bark > 0f && rate != 0f)
+                {
+                    float dip = 0f, sg = Mathf.Sign(rate);
+                    foreach (int c in chain)
+                    {
+                        if (!f.on[c]) continue;
+                        for (int q = 0; q <= 16; q++)
+                            dip = Mathf.Min(dip, sg * GrainShiftAt(in f, segs, c, q / 16f, 0f));
+                    }
+                    if (dip < 0f) foreach (int c in chain) f.lift[c] = -1.02f * dip;
                 }
             }
             if (axisOn)
@@ -365,11 +396,94 @@ internal static class ShrubGnarl
     internal static float TwistAt(in Field f, ShrubSegment[] segs, int si, float t, float sAx)
     {
         if (!f.active || !f.on[si] || f.rate[si] == 0f) return 0f;
-        ShrubSegment g = segs[si];
+        return TwistCore(in f, segs[si], si, t, sAx);
+    }
+
+    static float TwistCore(in Field f, in ShrubSegment g, int si, float t, float sAx)
+    {
         float tc = Mathf.Clamp01(t);
         float rb = Mathf.Lerp(g.axisRadius0.w, g.sideRadius1.w, tc);
+        if (f.variation > 0f)
+        {
+            float tv = f.twistEnd[si] + g.pivotLength.w * RateIntegral(in f, g, si, tc)
+                     - RateAt(in f, si, g.wind.y + tc * g.pivotLength.w) * Ramp(f.minR, rb) * sAx;
+            return -2f * Mathf.PI * tv;
+        }
         float turns = f.twistEnd[si] + f.rate[si] * (g.pivotLength.w * RampIntegral(f.minR, g, tc) - Ramp(f.minR, rb) * sAx);
         return -2f * Mathf.PI * turns;
+    }
+
+    // ---- irregular twist (Task 3d) ------------------------------------------------------------------------------
+    internal const float VariationGain = 1.25f;   // rate x (1 + this x variation x n): variation 1 reaches -0.25 .. 2.25 x
+
+    // A smooth 1D noise in -1..1 with ALTERNATING swings: knot j sits at j + 0.35 (hash - 0.5) (x in knots) with value
+    // (-1)^j x (0.35 + 0.65 hash), smoothstep between knots, so the rate speeds up and slows down by random amounts at
+    // random spacing (a value noise would sometimes run flat for metres). Extremes only at knots (|n| <= 1).
+    internal static float RateNoise(uint h, float x)
+    {
+        int j = Mathf.FloorToInt(x);
+        float xj = KnotX(h, j);
+        if (x < xj) { j--; xj = KnotX(h, j); }
+        else { float xn = KnotX(h, j + 1); if (x >= xn) { j++; xj = xn; } }
+        float x1 = KnotX(h, j + 1);
+        float u = Mathf.Clamp01((x - xj) / Mathf.Max(1e-6f, x1 - xj));
+        u = u * u * (3f - 2f * u);
+        float a = KnotV(h, j), b = KnotV(h, j + 1);
+        return a + (b - a) * u;
+    }
+
+    static float KnotX(uint h, int j) => j + 0.35f * (Hash01(Hash(h, 0x2A00u + (uint)j)) - 0.5f);
+    static float KnotV(uint h, int j) => ((j & 1) == 0 ? 1f : -1f) * (0.35f + 0.65f * Hash01(Hash(h, 0x2B00u + (uint)j)));
+
+    // knot coordinate of `along` (metres from the stool) on an axis: half a wavelength per knot, a per-axis offset
+    static float KnotCoord(uint h, float along, float halfWave) => along / halfWave + 37f * Hash01(Hash(h, 0x2C00u));
+
+    // The rate factor 1 + VariationGain x variation x n at `along` on the axis with hash h (variation 0: 1).
+    internal static float RateFactor(uint h, float along, float variation, float halfWave) =>
+        variation <= 0f ? 1f : 1f + VariationGain * variation * RateNoise(h, KnotCoord(h, along, halfWave));
+
+    // the twist rate (turns / m, before the radius ramp) at `along` on segment si's axis
+    internal static float RateAt(in Field f, int si, float along) =>
+        f.variation > 0f ? f.rate[si] * RateFactor(f.axisHash[si], along, f.variation, f.halfWave) : f.rate[si];
+
+    // The axis' twist rate as Prepare sets it (base x jitter; per axis hash, axis = its first segment's sorted index).
+    internal static float AxisRate(ShrubBuildSettings s, uint seed, int axis) =>
+        s.gnarlTwistTurnsPerMetre * (1f + s.gnarlTwistJitter * (Hash01(Hash(Hash(seed, (uint)axis), 0x7157u)) - 0.5f));
+
+    // The largest |rate| (turns / m) the axis reaches between along a0 and a1 (metres from the stool): exact for this
+    // noise (extremes at its knots), so TwistRings gives each segment the rings its own stretch needs.
+    internal static float AxisRateMax(ShrubBuildSettings s, uint seed, int axis, float a0, float a1)
+    {
+        float v = Mathf.Clamp01(s.gnarlTwistVariation), hw = 0.5f * Mathf.Max(0.05f, s.gnarlTwistWavelength);
+        float rate = Mathf.Abs(AxisRate(s, seed, axis));
+        uint h = Hash(seed, (uint)axis);
+        float m = Mathf.Max(Mathf.Abs(RateFactor(h, a0, v, hw)), Mathf.Abs(RateFactor(h, a1, v, hw)));
+        if (v > 0f)
+        {
+            float x0 = KnotCoord(h, Mathf.Min(a0, a1), hw), x1 = KnotCoord(h, Mathf.Max(a0, a1), hw);
+            for (int j = Mathf.FloorToInt(x0); j <= Mathf.CeilToInt(x1) && j - x0 < 4096; j++)
+            {
+                float xj = KnotX(h, j);
+                if (xj >= x0 && xj <= x1) m = Mathf.Max(m, Mathf.Abs(1f + VariationGain * v * KnotV(h, j)));
+            }
+        }
+        return rate * m;
+    }
+
+    // integral over [t, 1] of rate(along) x ramp(r) dt (girth: x 2 pi r) on segment si, Simpson with at least 16 steps
+    // per wavelength (the noise is a smoothstep between knots half a wavelength apart)
+    static float RateIntegral(in Field f, in ShrubSegment g, int si, float t, bool girth = false)
+    {
+        float len = g.pivotLength.w, span = (1f - t) * len;
+        int N = Mathf.Clamp(2 * Mathf.CeilToInt(span / (f.halfWave / 8f) * 0.5f), 8, 512);
+        float r0 = g.axisRadius0.w, r1 = g.sideRadius1.w, h = (1f - t) / N, sum = 0f;
+        for (int k = 0; k <= N; k++)
+        {
+            float w = k == 0 || k == N ? 1f : (k % 2 == 1 ? 4f : 2f);
+            float tt = t + k * h, r = Mathf.Lerp(r0, r1, tt);
+            sum += w * RateAt(in f, si, g.wind.y + tt * len) * Ramp(f.minR, r) * (girth ? 2f * Mathf.PI * r : 1f);
+        }
+        return sum * h / 3f;
     }
 
     // integral of ramp(r(t')) dt' over [t, 1] on the segment's linear taper (Simpson, 8 intervals); girth: of
@@ -398,6 +512,9 @@ internal static class ShrubGnarl
         ShrubSegment g = segs[si];
         float tc = Mathf.Clamp01(t);
         float rb = Mathf.Lerp(g.axisRadius0.w, g.sideRadius1.w, tc);
+        if (f.variation > 0f)
+            return f.shiftEnd[si] + g.pivotLength.w * RateIntegral(in f, g, si, tc, true)
+                 - RateAt(in f, si, g.wind.y + tc * g.pivotLength.w) * 2f * Mathf.PI * rb * Ramp(f.minR, rb) * sAx;
         return f.shiftEnd[si] + f.rate[si] * (g.pivotLength.w * RampIntegral(f.minR, g, tc, true)
                                              - 2f * Mathf.PI * rb * Ramp(f.minR, rb) * sAx);
     }
@@ -507,10 +624,12 @@ internal static class ShrubGnarl
                 uv0 ??= (Vector4[])g.Uv0.Clone();
                 helix ??= new float[n];
                 float perim = g.Uv0[i + sides].x;
-                float tanB = f.bark * f.rate[si] * Ramp(f.minR, rb) * 2f * Mathf.PI * rb;   // d(grain shift)/d(along)
+                float rateHere = f.variation > 0f ? RateAt(in f, si, sg.wind.y + tc * sg.pivotLength.w + sAxs[0]) : f.rate[si];
+                float tanB = f.bark * rateHere * Ramp(f.minR, rb) * 2f * Mathf.PI * rb;   // d(grain shift)/d(along)
                 // the whole shift as the ring's own turns x perimeter (uw - uk on a uniform ring), swapped for the
                 // integrated grain shift: what stays of uw - uk is the wood's place within the ring (lobes, uneven U)
                 float dS = GrainShiftAt(in f, segs, si, w1.y, sAxs[0]) + theta * perim / (2f * Mathf.PI);
+                if (f.lift != null) dS += Mathf.Sign(f.rate[si]) * f.lift[si];   // irregular twist: a brief reversal's dip
                 for (int k = 0; k < sides; k++)
                 {
                     float jf = k - shift;
@@ -641,22 +760,31 @@ internal static class ShrubGnarl
         if (s.ovality > 0f) L = 2;
         if (s.ridgeDepth > 0f && level <= s.ridgeMaxLevel) L = Mathf.Max(L, Mathf.Max(s.ridgeCount.x, s.ridgeCount.y));
         if (isRoot && s.buttressFlare > 0f) L = Mathf.Max(L, Mathf.Max(s.buttressCount.x, s.buttressCount.y));
-        if (split && level == 0 && s.splitDepth > 0f) L = Mathf.Max(L, 2 * Mathf.Clamp(s.splitStrands, 2, 5));
+        if (split && level == 0 && s.splitDepth > 0f)
+        {
+            int k2 = 2 * Mathf.Clamp(s.splitStrands, 2, 5);
+            // uneven strands (Task 3d): the narrowest strand is (1 - 0.7 variation) of the even width (ShrubTrunk)
+            if (s.splitStrandVariation > 0f) k2 = Mathf.CeilToInt(k2 / (1f - ShrubTrunk.SplitNarrowest * Mathf.Clamp01(s.splitStrandVariation)));
+            L = Mathf.Max(L, k2);
+        }
         return Mathf.Min(L, sides / 2);
     }
 
     // The fastest twist (turns / m) any axis of these settings gets (rate x (1 + jitter / 2)); 0 with gnarl off.
+    // With variation (Task 3d) x the largest rate factor 1 + 1.25 variation.
     internal static float MaxRate(ShrubBuildSettings s) =>
-        Active(s) ? Mathf.Abs(s.gnarlTwistTurnsPerMetre) * (1f + 0.5f * Mathf.Abs(s.gnarlTwistJitter)) : 0f;
+        Active(s) ? Mathf.Abs(s.gnarlTwistTurnsPerMetre) * (1f + 0.5f * Mathf.Abs(s.gnarlTwistJitter))
+                    * (s.gnarlTwistVariation > 0f ? 1f + VariationGain * Mathf.Clamp01(s.gnarlTwistVariation) : 1f) : 0f;
 
     // Rings per segment with twist: the wood may turn at most ~0.9 x half a lobe period between rings, else a slot's
     // edge joins a ridge to its neighbour on the next ring and the spiral breaks up or reads backwards. Raises m up to
     // 2 x maxRings; gnarl off / no twist / round / not deformed: m unchanged.
     // split: the segment overlaps its axis' split span.
+    // rateMax >= 0: the segment's own largest |rate| (irregular twist, AxisRateMax) instead of the settings' bound.
     internal static int TwistRings(ShrubBuildSettings s, int level, bool isRoot, float r0, int sides, float len, int m, int maxRings,
-                                   bool split = false)
+                                   bool split = false, float rateMax = -1f)
     {
-        float rate = MaxRate(s);
+        float rate = rateMax >= 0f && Active(s) ? rateMax : MaxRate(s);
         if (rate <= 0f || level > Mathf.Clamp(s.gnarlMaxLevel, 0, 2) || r0 < Mathf.Max(0f, s.gnarlMinRadius)) return m;
         int L = Lobes(s, level, isRoot, sides, split);
         if (L <= 0) return m;
@@ -740,7 +868,8 @@ internal static class ShrubGnarl
                 if (!haveTwist)
                 {
                     haveTwist = true;
-                    if (f.rate[si] != 0f)
+                    if (f.variation > 0f) twistHere = f.rate[si] != 0f ? TwistCore(in f, g, si, tc, sAx) : 0f;
+                    else if (f.rate[si] != 0f)
                         twistHere = -2f * Mathf.PI * (f.twistEnd[si] + f.rate[si] * (g.pivotLength.w * RampIntegral(f.minR, g, tc) - Ramp(f.minR, rb) * sAx));
                 }
                 float da = Mathf.Abs(Mathf.Repeat(a + twistHere - ft.angle + Mathf.PI, 2f * Mathf.PI) - Mathf.PI);

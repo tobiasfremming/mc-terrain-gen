@@ -16,6 +16,7 @@ Program.cs
 ../../../Scripts/Shrub/ShrubBuild.cs
 ../../../Scripts/Shrub/ShrubTrunk.cs
 ../../../Scripts/Shrub/ShrubGnarl.cs
+../../../Scripts/Shrub/ShrubSpline.cs
 ../../../Scripts/Shrub/ShrubSpecies.cs
 ../../../Scripts/Shrub/ShrubWindModel.cs
 ../../../Scripts/Shrub/ShrubTubeCpu.cs

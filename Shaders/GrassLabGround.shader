@@ -522,6 +522,7 @@ Shader "MarchingCubes/GrassLabGround"
                 half3 n = (half3)s.normalWS;
                 SkyWet rain = SkyWetness(i.posWS, nGeo);
                 SkyWetPuddles(rain, i.posWS, nGeo);
+                SkySnowMeadow(rain, i.posWS, nGeo, _GrassCoverage);
                 rain.puddle *= 1.0 - w;                          // far off this is the meadow's colour, wet as Grass.shader's blades
                 SkyWetAlbedo(rain, lerp(0.9, 0.3, w), albedo);
 

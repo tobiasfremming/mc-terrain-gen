@@ -174,6 +174,7 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma shader_feature_local_fragment _ MC_STYLE_SULFUR
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #define SNOW_TERRAIN_LEAN       // the snow without the glitter and the far meadow: with them this shader takes longer to compile than Unity allows
             #include "TerrainVertexFetch.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "CaveLight.hlsl"
@@ -552,6 +553,7 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma multi_compile_local_vertex _ MC_TERRAIN_PULLED
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #define SNOW_TERRAIN_LEAN       // the snow without the glitter and the far meadow: with them this shader takes longer to compile than Unity allows
             #include "TerrainVertexFetch.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 
@@ -596,6 +598,7 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma multi_compile_local_vertex _ MC_TERRAIN_PULLED
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #define SNOW_TERRAIN_LEAN       // the snow without the glitter and the far meadow: with them this shader takes longer to compile than Unity allows
             #include "TerrainVertexFetch.hlsl"
 
             struct Varyings { float4 positionCS : SV_POSITION; };
@@ -631,6 +634,7 @@ Shader "MarchingCubes/Sand Terrain"
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #define SNOW_TERRAIN_LEAN       // the snow without the glitter and the far meadow: with them this shader takes longer to compile than Unity allows
             #include "TerrainVertexFetch.hlsl"
             #include "DepthNormalsOut.hlsl"
 

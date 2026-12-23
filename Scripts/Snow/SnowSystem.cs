@@ -10,6 +10,7 @@ public sealed class SnowSystem : MonoBehaviour
 {
     public static SnowSystem Active { get; private set; }
     public static float HandDepth = -1f;                    // cm everywhere, -1: SnowSettings.byHand, then the weather
+    public static float HandGlitter = -1f;                  // -1: SnowSettings.glitter
     public static bool Lies { get; private set; }           // there is snow on the ground somewhere on the weather's map
     // cm lying at a place, as shown
     public static float DepthAt(Vector3 world)
@@ -24,9 +25,18 @@ public sealed class SnowSystem : MonoBehaviour
     public static bool Press(Vector3 under, float radius, Vector2 along = default, float leave = 0f, float rim = 0.25f, SnowShape shape = SnowShape.Round, int side = 1, int toes = 0) =>
         SnowField.Active != null && SnowField.Active.Press(under, radius, along, leave, rim, shape, side, toes);
 
-    static readonly int kHere = Shader.PropertyToID("_SnowHere"), kLook = Shader.PropertyToID("_SnowLook"), kSun = Shader.PropertyToID("_SnowSun"), kArea = Shader.PropertyToID("_SnowArea"),
+    // Whoever draws grass, every frame: the ground stands in for its blades from (m) to (m) on, where the last one is, and is then as white as they are.
+    // height and variation (share) of a blade, and how many a m2 times how wide (1/m).
+    public static void Grass(float from, float to, float height, float variation, float perM2, float width)
+    {
+        s_grassAt = Time.frameCount; s_grassFrom = 0.6f * from; s_grassTo = Mathf.Max(to, 0.6f * from + 1f); s_blades = new Vector4(height, variation, perM2 * width * 0.75f, 0f);     // 0.75: it tapers
+    }
+    static int s_grassAt = -10; static float s_grassFrom, s_grassTo; static Vector4 s_blades;
+
+    static readonly int kHere = Shader.PropertyToID("_SnowHere"), kLook = Shader.PropertyToID("_SnowLook"), kGlint = Shader.PropertyToID("_SnowGlint"), kGlintB = Shader.PropertyToID("_SnowGlintB"), kSun = Shader.PropertyToID("_SnowSun"), kArea = Shader.PropertyToID("_SnowArea"),
         kMap = Shader.PropertyToID("_SnowMap"), kGrain = Shader.PropertyToID("_SnowGrain"), kGrainOut = Shader.PropertyToID("_Grain"),
-        kDrifts = Shader.PropertyToID("_SnowDrifts"), kDriftsOut = Shader.PropertyToID("_DriftsOut"), kFar = Shader.PropertyToID("_SnowFar");
+        kDrifts = Shader.PropertyToID("_SnowDrifts"), kDriftsOut = Shader.PropertyToID("_DriftsOut"), kFar = Shader.PropertyToID("_SnowFar"),
+        kMeadow = Shader.PropertyToID("_SnowMeadow"), kMeadowAt = Shader.PropertyToID("_SnowMeadowAt"), kMeadowOut = Shader.PropertyToID("_MeadowOut"), kMeadowBlades = Shader.PropertyToID("_MeadowBlades");
     const float kHigher = 1f / 400f;        // share more of it for every metre up, in the game
     const float kFieldFrom = 1.0f, kFieldTo = 0.5f;      // cm
 
@@ -36,7 +46,7 @@ public sealed class SnowSystem : MonoBehaviour
     readonly SnowPrints _prints = new SnowPrints();
     static readonly System.Func<Vector3, float> s_depthAt = DepthAt;
     CommandBuffer _cmd;
-    RenderTexture _grain, _drifts;
+    RenderTexture _grain, _drifts, _meadow; Vector4 _meadowOf, _meadowLook; float _meadowFar;
     SnowTrail _trail;
     Texture2D _map;
     readonly Vector2[] _mapData = new Vector2[SkyWeatherGrid.N * SkyWeatherGrid.N];
@@ -49,6 +59,7 @@ public sealed class SnowSystem : MonoBehaviour
     readonly Stopwatch _watch = new Stopwatch();
 
     public SnowSettings Settings => _s;
+    public float Glitter => Mathf.Max(0f, HandGlitter >= 0f ? HandGlitter : _s.glitter);
     public SnowField Field => _field;
     public float Depth => _cm;              // cm at the viewer
     public float CpuMs { get; private set; }
@@ -56,7 +67,7 @@ public sealed class SnowSystem : MonoBehaviour
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Install()
     {
-        HandDepth = -1f;
+        HandDepth = HandGlitter = -1f; s_grassAt = -10;
         if (Active != null) return;
         var s = Resources.Load<SnowSettings>("Snow/Snow");
         if (s == null) return;
@@ -65,11 +76,11 @@ public sealed class SnowSystem : MonoBehaviour
     }
 
     void OnEnable() { Active = this; _first = true; }
-    void OnDisable() { Off(); if (_grain != null) { _grain.Release(); Destroy(_grain); _grain = null; } if (_drifts != null) { _drifts.Release(); Destroy(_drifts); _drifts = null; } if (_map != null) Destroy(_map); _map = null; _mapVersion = -1; _cmd?.Release(); _cmd = null; if (Active == this) Active = null; }
+    void OnDisable() { Off(); if (_grain != null) { _grain.Release(); Destroy(_grain); _grain = null; } if (_drifts != null) { _drifts.Release(); Destroy(_drifts); _drifts = null; } if (_meadow != null) { _meadow.Release(); Destroy(_meadow); _meadow = null; } if (_map != null) Destroy(_map); _map = null; _mapVersion = -1; _cmd?.Release(); _cmd = null; if (Active == this) Active = null; }
 
     void Off()
     {
-        Shader.SetGlobalVector(kHere, Vector4.zero); Shader.SetGlobalVector(kArea, Vector4.zero); Shader.SetGlobalVector(kFar, Vector4.zero); _trail?.Dispose(); _trail = null; SnowField.Here = SnowField.Area = SnowField.Far = Vector4.zero;
+        Shader.SetGlobalVector(kHere, Vector4.zero); Shader.SetGlobalVector(kArea, Vector4.zero); Shader.SetGlobalVector(kFar, Vector4.zero); Shader.SetGlobalVector(kMeadowAt, Vector4.zero); _trail?.Dispose(); _trail = null; SnowField.Here = SnowField.Area = SnowField.Far = Vector4.zero;
         Lies = false; _on = false; Release();
     }
     void Release() { _field?.Dispose(); _field = null; Quiet(false); }
@@ -95,17 +106,19 @@ public sealed class SnowSystem : MonoBehaviour
         else { _leapt = 0f; var cam = Camera.main; if (cam == null) { if (_on) Off(); return; } _viewer = cam.transform.position; }
 
         How(weather, hand, dt, t, jumped, sea);
+        if (_warm < 3 && _s.surface && _field == null) { _warm++; SnowField.Warm(_s, _viewer, ref _warmed); if (_warm == 3) { Destroy(_warmed); _warmed = null; } }
         Lies = _cm > 0.02f || _places > 0f && _mapMost > 0.02f;
         if (!Lies) { if (_on) { Off(); _prints.Clear(); } _first = false; _watch.Stop(); return; }
         _on = true; _first = false;
 
         if (_grain == null || !_grain.IsCreated() || !_drifts.IsCreated()) Grain();
         Shader.SetGlobalVector(kHere, SnowField.Here = new Vector4(_cm, _height, _perMetre, 1f));
-        Shader.SetGlobalVector(kFar, SnowField.Far = new Vector4(_s.surface ? _s.thickest : 0f, 0f, 0f, 0f));       // the ground beyond the soft surface is raised as much as that is thick
-        Shader.SetGlobalVector(kLook, SnowField.Look = new Vector4(_s.softness, _s.sparkle, _melt, _s.closedAt));
-        Shader.SetGlobalVector(kSun, new Vector4(0f, 0.8f, -0.6f * side, 0f));
+        Shader.SetGlobalVector(kFar, SnowField.Far = new Vector4(_s.surface ? _s.thickest : 0f, PixelAngle(), 0f, 0f));       // the ground beyond the soft surface is raised as much as that is thick
+        Shader.SetGlobalVector(kLook, SnowField.Look = new Vector4(_s.softness, _s.sparkle * Mathf.Sqrt(Glitter), _melt, _s.closedAt));
+        Shader.SetGlobalVector(kGlint, new Vector4(_s.glints * Glitter, _s.glintSize, _s.glintSpread, _s.glintReach)); Shader.SetGlobalVector(kGlintB, new Vector4(_s.glintColour, _s.glintFine, _s.glintContrast, _s.glintEvening));
+        Shader.SetGlobalVector(kSun, new Vector4(0f, 0.8f, -0.6f * side, _s.glintOnGrass));
         Shader.SetGlobalTexture(kGrain, _grain); Shader.SetGlobalTexture(kDrifts, _drifts);
-        Area();
+        Meadow(); Area();
         _prints.Fill += _fill; _prints.Forget(SnowField.FadeOver, s_depthAt);
         Soft(dt, t);
         (_trail ??= new SnowTrail(_prints)).Tick(_viewer, dt);
@@ -147,6 +160,7 @@ public sealed class SnowSystem : MonoBehaviour
     }
     float _fill, _leapt;     // _leapt: hours of the game the clock has just been set forward
     double _days;
+    int _warm; Material _warmed;
 
     // Far off as the weather has it at the place.
     void Area()
@@ -177,6 +191,24 @@ public sealed class SnowSystem : MonoBehaviour
         _drifts.Create();
         k = _s.compute.FindKernel("CSDrifts");
         _s.compute.SetTexture(k, kDriftsOut, _drifts); _s.compute.Dispatch(k, 32, 32, 1); _drifts.GenerateMips();
+    }
+
+    static float PixelAngle() { var c = Camera.main; return c != null && !c.orthographic ? 2f * Mathf.Tan(0.5f * c.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, c.pixelHeight) : 0f; }
+
+    // What a meadow looks like from afar under every depth of snow, made anew when something about it has changed.
+    void Meadow()
+    {
+        bool grass = Time.frameCount - s_grassAt <= 2;
+        Shader.SetGlobalVector(kMeadowAt, grass ? new Vector4(s_grassFrom, s_grassTo, 0f, 1f) : Vector4.zero);
+        if (!grass) return;
+        var look = SnowField.Look; look.y = 0f; look.z = Mathf.Round(look.z * 50f) / 50f;
+        if (_meadow != null && _meadow.IsCreated() && _meadowOf == s_blades && _meadowLook == look && _meadowFar == SnowField.Far.x) return;
+        if (_meadow == null) _meadow = new RenderTexture(64, 1, 0, GraphicsFormat.R16G16B16A16_SFloat) { name = "Snow, meadow", enableRandomWrite = true, filterMode = FilterMode.Point, hideFlags = HideFlags.HideAndDontSave };
+        _meadow.Create(); _meadowOf = s_blades; _meadowLook = look; _meadowFar = SnowField.Far.x;
+        int k = _s.compute.FindKernel("CSMeadow");
+        _s.compute.SetVector(kLook, look); _s.compute.SetVector(kFar, SnowField.Far); _s.compute.SetVector(kMeadowBlades, s_blades);
+        _s.compute.SetTexture(k, kMeadowOut, _meadow); _s.compute.Dispatch(k, 1, 1, 1);
+        Shader.SetGlobalTexture(kMeadow, _meadow);
     }
 
     void Soft(float dt, float t)

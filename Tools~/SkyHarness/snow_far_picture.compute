@@ -15,9 +15,13 @@ RWTexture2D<float> _LandOut;
 RWTexture2D<float4> _Out;
 RWTexture2D<uint> _Dist;
 int2 _GroundAt, _Tile;
-float4 _Sun, _SunCol, _View, _Grass;     // grass: x spacing (m), y height (m), z 1 = write colours, w how strong the wind leans it
+float4 _Sun, _SunCol, _View, _Grass;     // view.w < 0: linear, no film. grass: x spacing (m), y height (m), z 1 = write colours, w how strong the wind leans it
+float _Flat;     // 1: level land, for measuring
+static const float3 kBase = pow(float3(0.16, 0.32, 0.08), 2.2), kTip = pow(float3(0.55, 0.72, 0.28), 2.2), kDry = pow(float3(0.78, 0.70, 0.38), 2.2);
+float3 BladeAlbedo(float t) { return lerp(lerp(kBase, kTip, pow(t, 0.8)), kDry, 0.35 * t * t); }      // as GrassFarColor.hlsl
 float LandAt(float2 p)
 {
+    if (_Flat > 0) return 0;
     float h = 0.5 * SkyWetNoise(float3(p.x * 0.13, 1, p.y * 0.13)) + 0.10 * SkyWetNoise(float3(p.x * 0.6, 4, p.y * 0.6));
     float far = length(p);
     h += 3.5 * (SkyWetNoise(float3(p.x * 0.035, 2, p.y * 0.035)) - 0.5) * smoothstep(10, 60, far);
@@ -38,7 +42,8 @@ void Eye(out float3 x, out float3 y, out float3 z)
     float cp = cos(_View.y), sp = sin(_View.y), cy = cos(_View.x), sy = sin(_View.x);
     z = float3(cp * sy, sp, cp * cy); x = float3(cy, 0, -sy); y = cross(z, x);
 }
-float3 Film(float3 col) { col *= _View.w; col = saturate(col * (2.51 * col + 0.03) / (col * (2.43 * col + 0.59) + 0.14)); return pow(col, 1 / 2.2); }
+float3 Film(float3 col) { if (_View.w < 0) return col; col *= _View.w; col = saturate(col * (2.51 * col + 0.03) / (col * (2.43 * col + 0.59) + 0.14)); return pow(col, 1 / 2.2); }
+float3 Sh(float3 n) { float4 a = float4(n, 1), b = n.xyzz * n.yzzx; return max(float3(dot(unity_SHAr, a) + dot(unity_SHBr, b), dot(unity_SHAg, a) + dot(unity_SHBg, b), dot(unity_SHAb, a) + dot(unity_SHBb, b)) + unity_SHC.rgb * (n.x * n.x - n.y * n.y), 0); }
 float3 Haze(float3 col, float3 d, float t) { return lerp(col, SkyWetSky(float3(d.x, 0.12, d.z)) * 1.05, 1 - exp(-t * 0.0007)); }
 
 [numthreads(8,8,1)] void Main(uint3 id : SV_DispatchThreadID)
@@ -63,8 +68,10 @@ float3 Haze(float3 col, float3 d, float t) { return lerp(col, SkyWetSky(float3(d
         {
             float e = max(0.15, 0.003 * t); float3 n = normalize(float3(LandAt(p.xz - float2(e, 0)) - LandAt(p.xz + float2(e, 0)), 2 * e, LandAt(p.xz - float2(0, e)) - LandAt(p.xz + float2(0, e))));
             float f = SkyWetNoise(p * 9); float3 a = lerp(float3(0.10, 0.09, 0.05), float3(0.07, 0.11, 0.03), smoothstep(0.3, 0.6, SkyWetNoise(p * 1.1))) * (0.6 + 0.8 * f);
-            SkyWet w = SkyWetness(p, n); SkyWetAlbedo(w, 0.9, a);
-            col = a * (sun * saturate(dot(n, _Sun.xyz)) + SkyWetSky(n) * 0.8);
+            // as GrassLabGround.shader
+            float far = _Grass.y > 0 ? smoothstep(14.4, 70, t) : 0; a = lerp(a, BladeAlbedo(0.6) * 0.85, far);
+            SkyWet w = SkyWetness(p, n); SkySnowMeadow(w, p, n, _Grass.y > 0); SkyWetAlbedo(w, lerp(0.9, 0.3, far), a);
+            col = a * (sun * saturate(dot(n, _Sun.xyz)) + Sh(n));
             SkyWetFilm(w, col, p, n, n, _Sun.xyz, sun, 1.0, 0.0);
         }
         col = Haze(col, d, t);
@@ -88,6 +95,7 @@ float3 Haze(float3 col, float3 d, float t) { return lerp(col, SkyWetSky(float3(d
     b.sizeCurve = GrassPackSizeCurve(tall, 0.05 * (0.75 + 0.5 * GrassHash01(h + 8u)), 0.05, GrassHash01(h + 9u) * 2 - 1);
     // from here on as Grass.shader
     float heightScale = GrassFarShrink(GrassKeepHash01(b), widen) * GrassEdgeFade(dist, 24, 70);
+    if (_SnowHere.w > 0 && _Grass.w > 0) heightScale *= SnowBladeEnds(dist, 70, saturate(GrassKeepHash01(b) * widen)); if (heightScale <= 0) return;
     SnowOnGrass snow = (SnowOnGrass)0; if (_Grass.w < 0) { snow.height = 1; if (SnowFieldNear(b.pos.xz) > 0 && tall < 0.9 * SnowFieldNear(b.pos.xz) * SnowThickAt(b.pos.xz)) return; }      // as it was
     else [branch] if (_SnowHere.w > 0) { snow = SnowOnGrassRead(SnowOnGrassPack(SnowOnGrassAt(b, eye))); heightScale *= snow.height; if (snow.height <= 0) return; }
     GrassBladeParams bp; float3 up = float3(0, 1, 0), ta, tb; GrassTangentFrame(up, ta, tb); float fa = GrassBladeFacing(b); bp.sideDir = cos(fa) * ta + sin(fa) * tb; bp.facingDir = cross(bp.sideDir, up);
@@ -97,7 +105,6 @@ float3 Haze(float3 col, float3 d, float t) { return lerp(col, SkyWetSky(float3(d
     float3 wind = float3(0.35, 0, 0.12) * abs(_Grass.w) * (0.6 + 0.8 * GrassHash01(h + 10u)) * load.w + load.xyz;
     float3 p0, p1, p2, p3; GrassControlPoints(bp, wind, 0, p0, p1, p2, p3);
     float px = size.y * 0.5 / _View.z, z0 = max(dot(p0 - eye, ez), 0.3); int n = (int)clamp(1.6 * px * bp.height / z0, 3, 260); float half0 = 0.5 * GrassBladeWidth(b, 0.05) * widen;
-    float3 base = pow(float3(0.20, 0.30, 0.08), 2.2), tipC = pow(float3(0.50, 0.58, 0.22), 2.2);
     [loop] for (int i = 0; i < n; i++)
     {
         float t = (i + 0.5) / n, s = 1 - t; float3 p = p0 * (s * s * s) + p1 * (3 * s * s * t) + p2 * (3 * s * t * t) + p3 * (t * t * t);
@@ -108,12 +115,13 @@ float3 Haze(float3 col, float3 d, float t) { return lerp(col, SkyWetSky(float3(d
         float3 col = 0;
         if (_Grass.z > 0)
         {
-            float3 a = lerp(base * 0.6, tipC, t) * lerp(0.88, 1.12, GrassHash01(h + 11u)); if (dot(N, v) > 0) N = -N; N = normalize(lerp(N, up, smoothstep(24, 70, dist)));
+            float far = smoothstep(24, 70, dist), flat01 = 0.8 * far, ts = lerp(t, 0.6, flat01); float3 a = lerp(BladeAlbedo(t) * lerp(0.88, 1.12, GrassHash01(h + 11u)), BladeAlbedo(0.6), flat01); if (dot(N, v) > 0) N = -N; N = normalize(lerp(N, up, far));
             SkyWet rain = SkyWetEven(p, up); float trod = snow.stiff - snow.trod;
-            if (rain.snow > 0 && _Grass.w > 0) { float x = saturate(0.09 * SkySnowDepth(p)); rain.snow = saturate(rain.snow * lerp(0.15 + 1.35 * t * t, 1.1, x)) * (1 - 0.55 * saturate(-trod)); rain.snow = max(rain.snow, 0.8 * saturate(trod) * (0.7 + 0.3 * t)); rain.snow = lerp(rain.snow, 1, 0.85 * smoothstep(24, 70, dist) * x); }
+            if (rain.snow > 0 && _Grass.w > 0) { rain.snow = SnowBladeWhite(SkySnowDepth(p), rain.snow, t) * (1 - 0.55 * saturate(-trod)); rain.snow = max(rain.snow, 0.8 * saturate(trod) * (0.7 + 0.3 * t)); }
             if (rain.snow > 0 && _Grass.w > 0) N = normalize(lerp(N, up, 0.65 * rain.snow));
-            SkyWetAlbedo(rain, 0.3, a); float occ = lerp(0.45, 1, lerp(t, 0.6, smoothstep(24, 70, dist)));
-            col = a * (_SunCol.rgb * saturate((dot(N, _Sun.xyz) + 0.4) / 1.4) * lerp(0.75, 1, occ) + SkyWetSky(N) * occ); col = Film(Haze(col, v / max(length(v), 1e-3), z));
+            SkyWetAlbedo(rain, 0.3, a); float occ = lerp(0.45, 1, ts);
+            // near, the shade other blades throw is made up
+            col = a * (_SunCol.rgb * max(saturate((dot(N, _Sun.xyz) + 0.45) / 1.45), 0.12) * (1 - 0.3 * (1 - ts)) * lerp(0.75, 1, occ) + Sh(N) * occ); col = Film(Haze(col, v / max(length(v), 1e-3), z));
         }
         [loop] for (int q = -half1; q <= half1; q++)
         {

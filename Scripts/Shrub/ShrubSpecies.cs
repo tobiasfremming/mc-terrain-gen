@@ -106,6 +106,8 @@ public class ShrubBuildSettings
     public float rootSink = 0.06f;
     [Tooltip("Axes thinner than this at their base are swept straight between nodes (no curve smoothing), so leaves and side twigs that sit on the segment LINE sit exactly on the bark.")]
     public float straightBelowRadius = 0.004f;
+    [Tooltip("Smooth centreline (GPU trees plan 2026-12-23, Task 3d): every curved axis (thicker than straightBelowRadius) gets extra rings where its centreline bends, so the swept Hermite through the nodes never shows a polyline corner at a joint (each ring-to-ring turn <= ~6 deg at LOD0, ~10 / ~15 deg at LOD1 / LOD2; up to 2 x maxRingsPerSegment rings a segment). Off = the old ring spacing. On for every tree species. The tube path (ShrubSystem _SHRUB_TUBE) keeps its own ring count on the same curve.")]
+    public bool smoothCentreline = false;
 
     [Header("Leaf volumes")]
     [Tooltip("Multiplies every V(r) radius.")]
@@ -291,6 +293,8 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float splitStart = 0.15f;
     [Tooltip("End of the split span, a fraction of the stem's length (it blends back to one trunk over the last 30 % of the span).")]
     [Range(0f, 1f)] public float splitEnd = 0.6f;
+    [Tooltip("Uneven strands (Task 3d), 0..1: per strand its own width (clefts moved by up to 0.2 x the even spacing), per cleft its own depth (down to 1 - 0.65 x this of the full depth: strands fused along that seam), and the clefts wander round the stem along the span (up to 0.15 x the spacing, wavelength gnarlTwistWavelength). 0 = even strands (the old split, bit for bit): a split stem then reads as a drill bit under twist.")]
+    [Range(0f, 1f)] public float splitStrandVariation = 0f;
 
     // GPU trees plan (2026-12-23, Task 3): ShrubGnarl deforms the swept bark mesh (all three LODs alike). Every knob
     // below defaults to OFF (twist 0, noise 0, knots 0, sinew 0): the pass is skipped, hazel and bramble bit-identical.
@@ -303,6 +307,10 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float gnarlTwistBark = 0f;
     [Tooltip("Per-axis share of twist variation: rate x (1 + this x (hash - 0.5)). 2 lets some axes twist the other way.")]
     public float gnarlTwistJitter = 0f;
+    [Tooltip("Irregular twist (Task 3d): the twist rate varies along each axis, rate x (1 + 1.25 x this x n(along)) with n a smooth 1D noise in -1..1 (alternating swings of random size and spacing, wavelength gnarlTwistWavelength). 0 = an even spiral (a drill bit); 0.5 = rate swings 0.4..1.6 x; 1 = 2.25 x down to briefly turning back (-0.25 x). Still one base rate (gnarlTwistTurnsPerMetre) that an age mapping can scale. Also sets the split strands' wander wavelength.")]
+    [Range(0f, 1f)] public float gnarlTwistVariation = 0f;
+    [Tooltip("Wavelength of the twist-rate variation (and of the split strands' wander) along the axis, metres: one fast + one slow stretch.")]
+    public float gnarlTwistWavelength = 0.8f;
     [Tooltip("Gnarl noise: push in and out by up to this fraction of the local radius (bulges proud, hollows shallower). 0 = off.")]
     [Range(0f, 1f)] public float gnarlNoise = 0f;
     [Tooltip("Gnarl noise wavelength around the axis, in local radii (twice this along the grain: lumps run like cords).")]
@@ -343,6 +351,28 @@ public class ShrubBuildSettings
     public float sinewLengthRadii = 6f;
     [Tooltip("Cord half-width, in child radii.")]
     public float sinewWidthRadii = 0.6f;
+
+    // GPU trees plan (2026-12-23, Task 3c): the trunk spline (ShrubSpline) bends the whole tree - the first stem and
+    // everything on it - along a designed curve at skeleton level, so laterals, leaf volumes, leaves, parts, wind and LODs
+    // follow; lengths and radii are kept. Combines with the gnarl twist (twisting and bending). Off: both curves empty
+    // (or constant), coil turns 0, lean 0.
+    [Header("Trunk spline (off: curves empty, trunkCoilTurns 0, trunkLeanDeg 0)")]
+    [Tooltip("Sideways offset of the trunk along X, in trunk lengths, as control points evenly spaced from the base (first) to the top (last), Catmull-Rom between them. The curve has zero slope at both ends (it starts upright and ends parallel to the lean). E.g. 0, 0.05, 0.13, 0.16, 0.1, 0.03, 0 = informal upright: out, back, the apex over the base. Slope = (step in value) x (points - 1). The bend lives on the trunk's internodes: give the grammar's trunk 16-20 roughly equal internodes (a coil ~16 per turn) or the trunk reads segmented. Slopes are clamped to 0.95 (the trunk keeps its length, so a bend lowers the top). Empty or constant = off.")]
+    public float[] trunkCurveX = new float[0];
+    [Tooltip("The same along Z (a curve out of the X plane: a 3D sweep).")]
+    public float[] trunkCurveZ = new float[0];
+    [Tooltip("Per-seed variation of the curve, 0..1: scale 1 +- this, turned about +Y by +- this x 180 deg (the lean turns with it). 0 = every seed bends the same way.")]
+    [Range(0f, 1f)] public float trunkCurveJitter = 0f;
+    [Tooltip("Helical coil of the trunk (corkscrew / olive / cascade): turns over the trunk's length. 0 = off.")]
+    public float trunkCoilTurns = 0f;
+    [Tooltip("Coil radius, in trunk lengths (slope 2 pi turns radius; keep it under ~0.8).")]
+    public float trunkCoilRadius = 0f;
+    [Tooltip("A straight lean of the whole tree about its base toward +X (turned with the jitter), degrees. Slanting / windswept.")]
+    [Range(-60f, 60f)] public float trunkLeanDeg = 0f;
+    [Tooltip("Wind bias (Task 3d; windswept): every grammar lateral (levels 1 and 2) turns about its attach node toward the downwind side - its heading by this x the angle to downwind, its elevation lowered by half of this - more on higher branches (0.55 at the base .. 1 at the top) and again for the level-2 branches on them (outer wood turns most). Rigid: lengths, joint radii, leaf volumes ride along. 0 = off.")]
+    [Range(0f, 1f)] public float windBias = 0f;
+    [Tooltip("Downwind direction for windBias, degrees from +X toward +Z in the plant's object space (0 = +X = the unjittered trunkLeanDeg direction). An instance turned by yaw needs this minus its yaw.")]
+    public float windDirDeg = 0f;
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the

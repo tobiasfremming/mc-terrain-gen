@@ -6,16 +6,42 @@
 
 float4 _SnowHere;    // at the camera: x snow on the ground (cm), y world y it is meant for, z how much more of it a metre higher (share), w 0 = no snow far and wide
 float4 _SnowLook;    // x softness of its light 0..1, y sparkle, z how much it melts 0..1, w depth (cm) at which it has closed over soil and stone
-float4 _SnowSun;     // xyz where the sun stands at noon: that side melts first
+float4 _SnowSun;     // xyz where the sun stands at noon: that side melts first; w how much grass and shrubs glitter 0..1
 float4 _SnowArea;    // of _SnowMap: texel = world xz * z + xy, w 0 = as at the camera everywhere
+#ifdef SNOW_TERRAIN_LEAN
 Texture2D<float2> _SnowMap;     // x cm, y world y it is meant for; 64 x 64
+#else
+Texture2D<float2> _SnowMap;     // x cm, y world y it is meant for; 64 x 64. Under it, from row 64 on, the snow the wind has laid (_SnowLandAt)
+float4 _SnowLandAt;  // 256 x 256 of them, x how much of the snow lies there (1: as it fell): texel = world xz * z + xy, w 0 = none. Then 256 x 256 of four times the size round the same middle
+#endif
 
 float4 _SnowField;   // the soft surface round the viewer (Shaders/Snow/SnowField.hlsl): x texel (m), y texels a side, z 1 / (x * y), w 1 = there is one
 float4 _SnowFieldAt; // xz the viewer, y how far that surface reaches (m), w over how many of them it goes over into the ground
-float4 _SnowFar;     // further off the ground itself is raised by the snow: x at most (m; 0: not at all)
+float4 _SnowFar;     // further off the ground itself is raised by the snow: x at most (m; 0: not at all); y the angle of a pixel (0: not known)
 
 float4 _SnowTrailAt; // trails further off than the soft surface: x texels a metre, y texels a side, z what is left of them 0..1, w how far they are kept (m; 0: none)
 Texture2D<float> _SnowTrail;    // how much of the snow there is trodden; repeats over the world
+#ifndef SNOW_TERRAIN_LEAN
+
+float SnowLandAt(float2 q, int row)
+{
+    q = clamp(q, 0.0, 254.999); float2 f = frac(q); int3 i = int3((int2)q + int2(0, row), 0);
+    return lerp(lerp(_SnowMap.Load(i).x, _SnowMap.Load(i, int2(1, 0)).x, f.x), lerp(_SnowMap.Load(i, int2(0, 1)).x, _SnowMap.Load(i, int2(1, 1)).x, f.x), f.y);
+}
+// How much of the snow the wind has left at a place, or brought there; 1 where nobody knows
+float SnowLand(float2 xz)
+{
+    float share = 1.0;
+    [branch] if (_SnowLandAt.w > 0.0)
+    {
+        float2 q = xz * _SnowLandAt.z + _SnowLandAt.xy, m = q - 127.5; float at = max(abs(m.x), abs(m.y)), far = smoothstep(100.0, 124.0, at), gone = smoothstep(400.0, 500.0, at);
+        [branch] if (far < 1.0) share = SnowLandAt(q, 64);
+        [branch] if (far > 0.0 && gone < 1.0) share = lerp(share, SnowLandAt(m * 0.25 + 127.5, 320), far);
+        share = lerp(share, 1.0, gone);
+    }
+    return share;
+}
+#endif
 
 // cm on level ground, seen from the eye the globals are meant for
 float SkySnowDepth(float3 positionWS, float2 eye)
@@ -31,7 +57,11 @@ float SkySnowDepth(float3 positionWS, float2 eye)
             s = lerp(s, lerp(lerp(_SnowMap.Load(i), _SnowMap.Load(i, int2(1, 0)), f.x), lerp(_SnowMap.Load(i, int2(0, 1)), _SnowMap.Load(i, int2(1, 1)), f.x), f.y), far);
         }
     }
+#ifdef SNOW_TERRAIN_LEAN
     return s.x * clamp(1.0 + (positionWS.y - s.y) * _SnowHere.z, 0.0, 2.5);     // the valley floor is green while the slope above is white
+#else
+    return s.x * clamp(1.0 + (positionWS.y - s.y) * _SnowHere.z, 0.0, 2.5) * SnowLand(positionWS.xz);     // the valley floor is green while the slope above is white
+#endif
 }
 
 // 1 round the viewer, where the soft surface is, 0 further off
@@ -51,6 +81,11 @@ float SnowRaise(float3 positionWS, float2 eye)
     [branch] if (_SnowHere.w > 0.0 && _SnowFar.x > 0.0) up = SnowLayer(SkySnowDepth(positionWS, eye)) * (1.0 - SnowFieldNear(positionWS.xz));
     return up;
 }
+#ifndef SNOW_TERRAIN_LEAN
+
+// How white a thin thing is that lies level, g the pattern 0..1
+float SkySnowThinShare(float cm, float g) { float x = cm / (cm + 0.7 * _SnowLook.w); return x * (1.0 + 0.004 * cm) * (1.0 + (1.0 - x) * (1.1 - 2.6 * g)) - _SnowLook.z * 0.4 * g; }
+#endif
 
 int2 SnowWrap(int2 t, int n) { return (int2)((uint2)(t + n * 4096) % (uint)n); }     // world texel -> texel
 

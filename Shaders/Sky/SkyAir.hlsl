@@ -129,9 +129,24 @@ float AirEnd(float km, float3 d)
     return km < AIR_FAR ? km : max(1e-3, earth.x >= 0.0 && earth.y > earth.x ? earth.x : SkyExitDist(_AirEye.x, d.y));
 }
 
-// The clouds before the sky just over direction d, where there is land or the empty world's ground in the way: from the first open sky above it.
-float3 AirBehind(float3 sky, float3 d)
+// Where in the picture the direction with this azimuth (unit) and height is.
+float2 AirUv(float2 flat, float y)
 {
+    y = min(0.95, y);
+    float3 e = float3(flat * sqrt(1.0 - y * y), y).xzy;
+    float2 q = float2(dot(e, _AirRight.xyz) / dot(_AirRight.xyz, _AirRight.xyz), dot(e, _AirUp.xyz) / dot(_AirUp.xyz, _AirUp.xyz)) / max(1e-3, dot(e, _AirForward.xyz) / dot(_AirForward.xyz, _AirForward.xyz));
+    return saturate(q * 0.5 + 0.5);
+}
+// 0 open sky, 1 a near thing (what lies behind it is not known), 2 land that fades into the sky or is about to
+int AirWhat(float2 uv)
+{
+    float z = _AirDepth[min((uint2)(uv * _AirSize.xy), (uint2)_AirSize.xy - 1)];
+    return z == _AirDepthParams.w ? 0 : (_AirDepthParams.x * z + _AirDepthParams.y) * 0.5 * (_SkyHaze.w > 0.0 ? _SkyHaze.z : _AirRight.w) < 1.0 ? 2 : 1;
+}
+// The clouds before the sky just over direction d, where there is land or the empty world's ground in the way: from the first open sky above it.
+float3 AirBehind(float3 sky, float3 d, out float3 at)      // at: where in the picture that open sky is, and how much of it was taken
+{
+    at = 0.0;
     [branch] if (_AirParts.x < 0.5) return sky;
     // only seen from well below the clouds: from above them the horizon's clouds are not behind the ground
     float base = 1e9;
@@ -140,30 +155,52 @@ float3 AirBehind(float3 sky, float3 d)
     [branch] if (share <= 0.0) return sky;
     static const float up[5] = { 0.003, 0.015, 0.04, 0.09, 0.18 };
     float2 flat = SkyHorizontal(d);
-    float low = max(d.y, SkyHorizon(_AirEye.x));
-    [loop] for (int i = 0; i < 5; i++)
+    float low = max(d.y, SkyHorizon(_AirEye.x)), shut = 0.0, open = -1.0, near = -1.0;
+    [loop] for (int i = 0; i < 5 && open < 0.0; i++)
     {
-        float y = min(0.95, low + up[i]);
-        float3 e = float3(flat * sqrt(1.0 - y * y), y).xzy;
-        float2 q = float2(dot(e, _AirRight.xyz) / dot(_AirRight.xyz, _AirRight.xyz), dot(e, _AirUp.xyz) / dot(_AirUp.xyz, _AirUp.xyz)) / max(1e-3, dot(e, _AirForward.xyz) / dot(_AirForward.xyz, _AirForward.xyz));
-        float2 uv = saturate(q * 0.5 + 0.5);
-        float4 c = _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
-        [branch] if (c.z > 100.0) return lerp(sky, sky * c.x + _SkyCloudColor.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).rgb, share);
+        int what = AirWhat(AirUv(flat, low + up[i]));
+        if (what == 0) open = up[i]; else if (what == 2) { shut = up[i]; near = -1.0; } else if (near < 0.0) near = up[i];
     }
-    return sky;
+    if (open < 0.0) open = near;        // a tree up to the picture's edge: the ridge is somewhere before it
+    [branch] if (open < 0.0) return sky;
+    // the ridge itself: all that lies under it takes the same sky. With the steps above alone it showed again some pixels lower
+    [loop] for (i = 0; i < 6; i++)
+    {
+        float mid = 0.5 * (shut + open);
+        if (AirWhat(AirUv(flat, low + mid)) < 2) open = mid; else shut = mid;
+    }
+    // land under the horizon has the horizon's sky, not that of a ridge high over it
+    share *= 1.0 - smoothstep(0.0, 0.006, low - d.y) * smoothstep(0.002, 0.012, open);
+    // the mean of the open sky in a fan over the ridge, the wider the farther down this is: one place would hang under the ridge as a curtain, and a leaf in front
+    // of that place would show on the mountain
+    static const float3 fan[8] = { float3(0.0, 0.0, 1.0), float3(-0.13, 0.10, 1.0), float3(0.16, 0.16, 1.0), float3(-0.34, 0.24, 1.0), float3(0.40, 0.30, 1.0), float3(-0.08, 0.38, 1.0), float3(0.62, 0.12, 0.6), float3(-0.66, 0.16, 0.6) };
+    float y = low + open + _AirEye.w;
+    float2 uv = AirUv(flat, y), up1 = AirUv(flat, y + open) - uv, side = float2(up1.y, -up1.x) * float2(_AirSize.y / _AirSize.x, _AirSize.x / _AirSize.y);
+    float4 sum = 0.0; float all = 1e-4;
+    [loop] for (i = 0; i < 8; i++)
+    {
+        float2 q = uv + side * fan[i].x + up1 * fan[i].y;
+        float4 c = _SkyCloudData.SampleLevel(sky_linear_clamp_sampler, q, 0.0);
+        float w = fan[i].z * (saturate(c.z * 0.001 - 0.5) + 1e-4);
+        sum += w * float4(_SkyCloudColor.SampleLevel(sky_linear_clamp_sampler, q, 0.0).rgb, c.x); all += w;
+    }
+    sum = (sum + 1e-4 * float4(0.0, 0.0, 0.0, 1.0)) / all;
+    at = float3(uv, share);
+    return lerp(sky, sky * sum.a + sum.rgb, share);
 }
 
 // The empty world's ground below the horizon is part of the sky, seen through as much air as there is in reality. With more air on the scene it
 // needs the same, or the world would end in front of a band that is clearer than the haze.
-float3 AirBelow(float3 sky, float3 d)
+float3 AirBelow(float3 sky, float3 d, out float3 at)
 {
+    at = 0.0;
     [branch] if (_SkyHaze.x > 1.0 && d.y < SkyHorizon(_AirEye.x))
     {
         float3 extra = SkyTransmission(SkyDensity(0.5 * _AirEye.x) * (AirEnd(AIR_FAR, d) * (_SkyHaze.x - 1.0)));
         // at night that ground is black, a dark band between the land's end and the sky: there the land ends in the sky's colour
         extra *= 1.0 - (1.0 - smoothstep(-0.19, -0.055, _SkySun.y)) * (1.0 - smoothstep(0.05, 0.3, SkyHorizon(_AirEye.x) - d.y));
         float y = SkyHorizon(_AirEye.x) + 1e-4;
-        sky = lerp(AirBehind(SkyRadiance(float3(SkyHorizontal(d) * sqrt(1.0 - y * y), y).xzy, _AirEye.w, false), d), sky, extra);
+        sky = lerp(AirBehind(SkyRadiance(float3(SkyHorizontal(d) * sqrt(1.0 - y * y), y).xzy, _AirEye.w, false), d, at), sky, extra);
     }
     return sky;
 }
@@ -280,32 +317,64 @@ float3 AirBeams(float3 x, float3 d, float2 uv, float km, float cloudT)
     return x;
 }
 
+// Stars go out in fog long before the moon does: they are points, brighter than the picture holds. Only dimmed as the fog dims they stood in it at full strength.
+// x: the open sky of the scene, fogT: what the fog on the way lets through.
+float3 AirStars(float3 x, float3 d, float fogT)
+{
+    [branch] if (fogT < 0.995 && _SkySun.y < -0.055)
+    {
+        float3 points = max(0.0, x - SkyRadiance(d, _AirEye.w, false) * _SkyExposure.x);
+        float keep = smoothstep(0.35, 1.0, fogT);
+        x -= points * (1.0 - max(keep * keep * fogT, smoothstep(0.10, 0.02, length(d - _SkyMoon.xyz))));
+    }
+    return x;
+}
+
 // scene(): x is the picture so far (scene brightness: the opaque things and the sky with sun, moon and stars), depth the raw depth there.
 float3 AirCompose(float2 uv, float3 x, float depth)
 {
     float3 ray = AirRay(uv), d = normalize(ray);
-    float km = AirKm(depth, ray), exposure = max(_SkyExposure.x, 1e-6);
+    float km = AirKm(depth, ray), exposure = max(_SkyExposure.x, 1e-6), gone = 0.0;
+    float3 open = 0.0;
     x /= exposure;
-    [branch] if (km >= AIR_FAR) { x = AirBelow(x, d); if (_AirParts.z > 0.5) x += SkyAurora(uv); }
+    [branch] if (km >= AIR_FAR) { float3 none; x = AirBelow(x, d, none); if (_AirParts.z > 0.5) x += SkyAurora(uv); }
     else
     {
         [branch] if (_AirParts.z > 0.5) x += SkyAuroraGround(d, _SkyAirB.xyz);
         [branch] if (_SkyHaze.x > 0.0) { SkyHaze a = SkyHazeTo(_AirEye.x, d, km); x = x * a.T + a.light; }
         // where the world ends it has become the sky behind it
         float2 flat = abs(d.xz) * km * 1000.0;
-        float gone = smoothstep(_SkyHaze.z, _SkyHaze.w, max(flat.x, flat.y));
+        gone = smoothstep(_SkyHaze.z, _SkyHaze.w, max(flat.x, flat.y));
         gone = max(_SkyHaze.w > 0.0 ? gone : 0.0, _AirUp.w > 0.0 ? smoothstep(_AirRight.w, _AirUp.w, km * 1000.0 / length(ray)) : 0.0);
         [branch] if (gone > 0.0)
         {
             float3 sky = SkyRadiance(d, _AirEye.w, false);
             if (_AirParts.z > 0.5) sky += SkyAurora(uv);
-            [branch] if (d.y < SkyHorizon(_AirEye.x)) sky = AirBelow(sky, d); else sky = AirBehind(sky, d);
+            [branch] if (d.y < SkyHorizon(_AirEye.x)) sky = AirBelow(sky, d, open); else sky = AirBehind(sky, d, open);
+            // under the horizon the open sky beside it has the rays and the rain of its own direction, and so has the land
+            open.z *= smoothstep(-0.003, 0.0, d.y - SkyHorizon(_AirEye.x));
+#if SKY_AIR_PRECIP
+            // and the rain that falls behind it: what is before it comes last, over everything
+            [branch] if (_SkyPrecipSize.x > 0.0 && open.z > 0.0)
+            {
+                float3 far, near, sun; float farT, nearT;
+                SkyPrecipAt(open.xy, AIR_FAR, far, farT, sun); SkyPrecipAt(uv, km, near, nearT, sun);
+                sky = lerp(sky, sky * min(1.0, farT / max(nearT, 0.001)) + max(0.0, far - near) / max(nearT, 0.05), open.z);
+            }
+#endif
             x = lerp(x, sky, gone);
         }
     }
     AirCloud c = AirClouds(uv, km, d.y);
     x = x * c.T + c.light + AirOptics(d, c);
-    x = AirBeams(x, d, uv, km, c.T);
+    [branch] if (gone * open.z > 0.0)       // the sky's rays with the sky, or the ridge shows again as the end of its shorter ones
+    {
+        float3 r = normalize(AirRay(open.xy)); r = normalize(r + float3(0.0, 12.0 * _AirEye.w, 0.0));      // clear of the quarter size texels that saw the land
+        float3 all = AirBeams(x, r, AirUv(SkyHorizontal(r), r.y), AIR_FAR, c.T);
+        [branch] if (gone * open.z < 1.0) all = lerp(AirBeams(x, d, uv, km, c.T), all, gone * open.z);
+        x = all;
+    }
+    else x = AirBeams(x, d, uv, km, c.T);
 #if SKY_AIR_LIGHTNING
     x += SkyLightningAll(d, km, c.T, c.dist, _AirEye.w);
 #endif

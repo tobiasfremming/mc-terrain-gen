@@ -256,6 +256,7 @@ Shader "MarchingCubes/Grass"
             half ao;
             half3 meanAlbedo;  // the blade's colour without root/tip and tint contrast (far flatten)
             half far;          // the far thinning, 0 near .. 1 at the fade end
+            float3 still;      // xz root, y m along the blade: its glitter in snow sways with it
             half snow;         // 0; frozen stiff: up to 1; trodden into the snow: down to -1
         #if defined(_GRASS_STRAW)
             float4 strawLook;  // x smoothness, y translucency multiplier (stem .. head), zw t of node A / B
@@ -1691,6 +1692,7 @@ Shader "MarchingCubes/Grass"
             float pixelWiden = MC_PixelWidenFactor(_PixelFloor.w, eyeDist, _PixelFloor.x, _PixelFloor.y, _PixelFloor.z);
             float widen = GrassFarWiden(eyeDist, _FadeParams.x, _FadeParams.y, pixelWiden);
             float heightScale = GrassFarShrink(GrassKeepHash01(b), widen) * GrassEdgeFade(eyeDist, _FadeParams.x, _FadeParams.y);
+            [branch] if (_SnowHere.w > 0.0) heightScale *= SnowBladeEnds(eyeDist, _FadeParams.y, saturate(GrassKeepHash01(b) * widen));
             float morph = GrassLodMorph(eyeDist, _GrassLod.x, _GrassLod.y);
         #if defined(_GRASS_STRAW) || defined(_GRASS_FLOWER)
             float meadowMorph = GrassMeadowMorph(b, eyeDist);   // meadow LOD (Task 6): toward the next level
@@ -1945,6 +1947,7 @@ Shader "MarchingCubes/Grass"
         #endif
             o.albedo = albedo;
             o.t = (half)t;
+            o.still = float3(b.pos.x, (float)o.t * bp.height, b.pos.z);
             o.ao = (half)ao;
             o.meanAlbedo = meanAlbedo;
             o.snow = (half)(snow.stiff - snow.trod);
@@ -2018,6 +2021,7 @@ Shader "MarchingCubes/Grass"
                 half4 color : COLOR;          // rgb albedo without the texture terms, a = t
                 half4 misc : TEXCOORD4;       // x ao, y fog, z far flatten (0..1), w BladeVertex.snow
                 half3 meanAlbedo : TEXCOORD5; // the far-flatten colour before the texture terms
+                float3 still : TEXCOORD7;     // BladeVertex.still
             #if defined(_GRASS_STRAW)
                 float4 strawLook : TEXCOORD6; // x smoothness, y translucency multiplier, zw t of the nodes
             #endif
@@ -2037,7 +2041,7 @@ Shader "MarchingCubes/Grass"
                 o.up = (half3)b.up;
                 o.color = half4(b.albedo, b.t);
                 o.misc = half4(b.ao, ComputeFogFactor(o.positionCS.z), b.far * _FarFlatten, b.snow);
-                o.meanAlbedo = b.meanAlbedo;
+                o.meanAlbedo = b.meanAlbedo; o.still = b.still;
             #if defined(_GRASS_STRAW)
                 o.strawLook = b.strawLook;
             #endif
@@ -2122,13 +2126,12 @@ Shader "MarchingCubes/Grass"
                 SkyWet rain = SkyWetEven(posWS, (float3)i.up);
                 [branch] if (rain.snow > 0.0)
                 {
-                    // a dusting lies on the tips, more of it on all of the blade; a frozen one is pale all over
-                    float x = saturate(0.09 * SkySnowDepth(posWS));
-                    rain.snow = saturate(rain.snow * lerp(0.15 + 1.35 * t * t, 1.1, x));
+                    // a frozen one is pale all over
+                    float cm = SkySnowDepth(posWS), x = saturate(0.09 * cm);
+                    rain.snow = SnowBladeWhite(cm, rain.snow, t);
                     // a trodden one has lost much of it and has crumbs pressed into it, else it lies there as if cut out
                     [branch] if (i.misc.w < 0.0h) rain.snow = lerp(rain.snow, saturate(5.0 * x) * (0.30 + 0.60 * smoothstep(0.40, 0.62, SkySnowGrain(posWS, distance(_WorldSpaceCameraPos, posWS)).y)), saturate(-i.misc.w));
                     rain.snow = max(rain.snow, 0.80 * saturate(i.misc.w) * (0.7 + 0.3 * t));
-                    rain.snow = lerp(rain.snow, 1.0, 0.85 * i.faceNFar.w * x);      // far off it is one with the snow beyond
                     n = (half3)normalize(lerp(nS, (float3)i.up, 0.65 * rain.snow));      // what lies on it faces the sky
                 }
                 SkyWetAlbedo(rain, 0.3, albedo);
@@ -2196,6 +2199,11 @@ Shader "MarchingCubes/Grass"
                 half3 ambient = SampleSH(n) * occ;
 
                 half3 rgb = albedo * (sun * lerp(0.75h, 1.0h, occ) + ambient) + specRGB;
+            #if defined(_GRASS_FLOWER)
+                rain.snow = 0.0;      // no glitter on petals: all of one is the same way along the stem
+            #else
+                rain.still = i.still + float3(-0.56, 0.0, 0.83) * (0.012 * (u - 0.5));
+            #endif
                 SkyWetFilm(rain, rgb, posWS, nSpec, (float3)i.up, (float3)Ld, L.color * (0.5 * L.shadowAttenuation), 0.6 * occ, specVar);
                 rgb = MixFog(rgb, i.misc.y);
                 return half4(rgb, 1.0h);

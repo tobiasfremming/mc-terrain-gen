@@ -17,8 +17,29 @@ public class SnowSettings : ScriptableObject
     [Header("Look")]
     [Range(0f, 1f), Tooltip("How wide the light runs into the shade on snow.")]
     public float softness = 0.75f;
-    [Range(0f, 2f), Tooltip("Single grains that glitter, near and in the sun only.")]
-    public float sparkle = 0.8f;
+    [Header("Glitter: crystals in the sun or the moon. All of it can be changed while playing")]
+    [Range(0f, 4f), Tooltip("All of it at once: how many and how bright. The slider in the labs goes before it. 0: none.")]
+    public float glitter = 1f;
+    [Range(0f, 3f), Tooltip("How bright they are.")]
+    public float sparkle = 1f;
+    [Range(0f, 10f), Tooltip("How many.")]
+    public float glints = 1.8f;
+    [Range(0.7f, 2.5f), Tooltip("How big: 1 is about two pixels, however far away. Below 1 they may flicker.")]
+    public float glintSize = 1.15f;
+    [Range(0.5f, 4f), Tooltip("How far round the way of the sun they are seen.")]
+    public float glintSpread = 1.5f;
+    [Range(20f, 300f), Tooltip("m up to which there are single ones; further off only a sheen.")]
+    public float glintReach = 130f;
+    [Range(0f, 1f), Tooltip("Hints of the rainbow.")]
+    public float glintColour = 0.6f;
+    [Range(0f, 1f), Tooltip("How bright the many small ones between the few bright ones are.")]
+    public float glintFine = 0.5f;
+    [Range(0f, 0.4f), Tooltip("How much darker the snow under a high sun is between them, so that they are seen at noon.")]
+    public float glintContrast = 0.13f;
+    [Range(0f, 3f), Tooltip("How many more there are when the sun is low.")]
+    public float glintEvening = 0.25f;
+    [Range(0f, 1f), Tooltip("On snowy grass and shrubs. Not on plants and trees: they know no shade.")]
+    public float glintOnGrass = 0.7f;
 
     [Header("Soft snow round the viewer")]
     [Tooltip("The surface with height and prints. Off: only the white on things.")]

@@ -32,6 +32,7 @@ Shader "Hidden/Marching Cubes/Sky Composite"
                 float depth = _AirDepth[at];
                 [branch] if (_SkyNightEye.x + _SkyNightEye.y > 0.0 && depth != _AirDepthParams.w) x = SkyNightEye(x);
                 [branch] if (_SkyNightEye.w > 0.0 && depth != _AirDepthParams.w) x = SkyDayShade(x);
+                [branch] if (_SkyFogOn.x > 0.5 && depth == _AirDepthParams.w) x = AirStars(x, normalize(AirRay(uv)), SkyFogAt(uv, 1e9).a);
                 x = AirCompose(uv, x, depth);
                 [branch] if (_SkyCover.x + _SkyCoverDrift.y > 0.0)
                 {

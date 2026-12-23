@@ -52,6 +52,10 @@ public static class ShrubBuild
     // the species' twist / noise / knot / sinew knobs. Read at build time only.
     public static bool GnarlEnabled = true;
 
+    // Trunk spline A/B (GPU trees plan 2026-12-23, Task 3c; ShrubSpline): false builds the unbent skeleton whatever the
+    // species' trunk curve / coil / lean knobs. Read at build time only.
+    public static bool TrunkSplineEnabled = true;
+
     public static TurtleSettings Turtle
     {
         get
@@ -167,6 +171,12 @@ public static class ShrubBuild
 
         // -- grammar segments: parent, continuation, level ---------------------------
         for (int i = 0; i < skel.Nodes.Count; i++) P.Add(skel.Nodes[i].Position * fit);
+        // trunk spline (Task 3c): bend the fitted skeleton before anything is built from it; markerRot = the rotation each
+        // node was carried with (null: off, nothing below changes)
+        Quaternion[] markerRot = TrunkSplineEnabled && ShrubSpline.Active(s) ? ShrubSpline.Warp(skel, P, s, seed) : null;
+        // wind bias (Task 3d, windswept): the grammar laterals turn toward the downwind side, after the trunk warp (same
+        // switch: a skeleton-level bend); off = nothing below changes
+        if (TrunkSplineEnabled && ShrubSpline.BiasActive(s)) ShrubSpline.Bias(skel, P, s, ref markerRot);
         var endingAt = new int[skel.Nodes.Count];
         for (int i = 0; i < endingAt.Length; i++) endingAt[i] = -1;
         var contChild = new List<int>(skel.Segments.Count + 1024);
@@ -275,6 +285,7 @@ public static class ShrubBuild
             var rng = new LRandom(seed, 0x5A170000u + (uint)V.Count);
 
             Quaternion q = Normalized(mk.Orientation);
+            if (markerRot != null) q = Normalized(markerRot[mk.Node] * q);
             Vector3 fwd = q * Vector3.forward, up = q * Vector3.up;
             float r = Mathf.Max(0.02f, skel.GetMarkerParam(mk, 0, 0.15f) * fit * s.volumeScale);
             float e = Mathf.Max(0.5f, skel.GetMarkerParam(mk, 1, 1.4f));
@@ -1244,7 +1255,7 @@ public static class ShrubBuild
                 ShrubSegment ps = segs[first.parent];
                 parentR = Mathf.Lerp(ps.axisRadius0.w, ps.sideRadius1.w, first.attachT);
             }
-            float sink = isRoot ? s.rootSink : 0.6f * parentR;
+            float sink = isRoot ? RootSink(s, segs[s0].Axis, first.r0) : 0.6f * parentR;
             float flare = isRoot ? s.rootFlare : s.collar;
             float ownR = Mathf.Max(s.minRadius, first.r1);
             int level = Mathf.Clamp(first.level, 0, 7);
@@ -1371,7 +1382,7 @@ public static class ShrubBuild
         }
         float flare = isRoot ? s.rootFlare : s.collar;
         float ownR = Mathf.Max(s.minRadius, first.r1);
-        float sink = isRoot ? s.rootSink : 0.6f * parentR;
+        float sink = isRoot ? RootSink(s, segs[chain[0]].Axis, first.r0) : 0.6f * parentR;
 
         // Initial seam direction: the underside; for an upright axis, the side
         // facing the shrub's centre.
@@ -1445,7 +1456,9 @@ public static class ShrubBuild
             int m = straight ? 1 : Mathf.Clamp(Mathf.CeilToInt(len / spacing), 1, maxRings);
             if (!straight && GnarlEnabled && gnarlTwist)   // twist on: rings dense enough that lobes spiral, not alias
                 m = ShrubGnarl.TwistRings(s, level, isRoot, w.r0, sides, len, m, maxRings,
-                                          sec.splitStrands > 0 && along[si] + len - axisAlong0 > sec.splitA0 && along[si] - axisAlong0 < sec.splitA1);
+                                          sec.splitStrands > 0 && along[si] + len - axisAlong0 > sec.splitA0 && along[si] - axisAlong0 < sec.splitA1,
+                                          // irregular twist: this segment's own fastest stretch (the sunk start ring too)
+                                          s.gnarlTwistVariation > 0f ? ShrubGnarl.AxisRateMax(s, seed, s0, along[si] - (k == 0 ? sink : 0f), along[si] + len) : -1f);
             B.ts.Clear();
             if (k == 0)
             {
@@ -1461,7 +1474,11 @@ public static class ShrubBuild
                     }
                 }
             }
-            for (int q = 1; q <= m; q++) B.ts.Add(q / (float)m);
+            // smooth centreline (Task 3d): extra rings where the Hermite bends, placed by its turn, so no ring-to-ring step
+            // turns more than ~6 deg (x sqrt(ringScale) at the coarser LODs) and a joint never shows as a polyline corner
+            if (s.smoothCentreline && !straight && len > 1e-6f) SmoothRingTs(B.ts, a, b, ta, tb, m, SmoothTurn * Mathf.Sqrt(Mathf.Max(1f, lod.ringScale)),
+                                                                        2 * Mathf.Max(maxRings, s.maxRingsPerSegment));
+            else for (int q = 1; q <= m; q++) B.ts.Add(q / (float)m);
             B.ts.Sort();
 
             float lastT = -1f;
@@ -1596,6 +1613,33 @@ public static class ShrubBuild
         }
     }
 
+    // How far a root axis' start ring sinks along its first tangent: rootSink; with the trunk spline on (Task 3c fix 3), a
+    // tilted root (a long bole takes the lean / curve at its middle) sinks further by R tan(theta), R = r0 (1 + rootFlare)
+    // (1 + lumpAmplitude) the largest start-ring radius, theta its tilt off +Y (capped at 75 deg), so the ring's highest
+    // point stays at -rootSink cos(theta) whatever the bole length and the trunk radius. Spline off: rootSink exactly.
+    // Task 3d: R also bounds the trunk section (ovality, ridges, root buttresses up to buttressFlare, fork swell, the split's
+    // swell) and the gnarl push (<= 0.6 of the base radius after the soft clamp), + 5 % for the twist's band-limited resample.
+    static float RootSink(ShrubBuildSettings s, Vector3 axis, float r0)
+    {
+        if (!(TrunkSplineEnabled && ShrubSpline.Active(s))) return s.rootSink;
+        float c = Mathf.Clamp(axis.y, 0.2588f, 1f), sn = Mathf.Sqrt(Mathf.Max(0f, 1f - c * c));
+        return s.rootSink + r0 * RootRingBound(s) * sn / c;
+    }
+
+    // the largest start-ring radius of a root axis, in base radii (RootSink)
+    internal static float RootRingBound(ShrubBuildSettings s)
+    {
+        float k = (1f + s.rootFlare) * (1f + Mathf.Max(0f, s.lumpAmplitude)) * (1f + Mathf.Max(0f, s.ovality));
+        if (ShrubTrunk.Active(s))
+        {
+            if (s.ridgeDepth > 0f) k *= 1f + s.ridgeDepth;
+            k *= 1f + Mathf.Max(0f, s.buttressFlare) + Mathf.Max(0f, s.forkSwell);
+            if (s.splitDepth > 0f) k *= 1.35f;
+        }
+        if (ShrubGnarl.Active(s)) k += 0.6f;
+        return 1.05f * k;
+    }
+
     internal static float RingRadius(float baseR, float t, float distFromPivot, float flare, float ownR, float parentR,
                             bool isRoot, float alongM, float axisHash, ShrubBuildSettings s)
     {
@@ -1700,6 +1744,48 @@ public static class ShrubBuild
             B.idx.Add(a0); B.idx.Add(b1); B.idx.Add(b0);
             B.idx.Add(a0); B.idx.Add(a1); B.idx.Add(b1);
         }
+    }
+
+    // smooth centreline: the largest ring-to-ring turn of the centreline at LOD0 (radians)
+    internal const float SmoothTurn = 6f * Mathf.Deg2Rad;
+
+    // The ring t's (0, 1] of one segment with the smooth centreline: mU rings' worth of even spacing (the ring spacing /
+    // twist count) plus mT = ceil(turn / maxTurn) rings' worth of the Hermite's turn, N = mU + mT rings at equal steps of
+    // that cost - so every interval is <= 1 / mU in t AND turns <= turn / mT <= maxTurn (rings gather where the curve
+    // bends, which with the averaged node tangents is often at a segment's end). N is capped at `cap` (then the turn
+    // bound loosens). A segment turning < maxTurn / 2 keeps its even rings.
+    static void SmoothRingTs(List<float> ts, Vector3 a, Vector3 b, Vector3 ta, Vector3 tb, int mU, float maxTurn, int cap)
+    {
+        const int S = 32;
+        var cum = new float[S + 1];
+        Hermite(a, b, ta, tb, 0f, out _, out Vector3 dPrev);
+        for (int q = 1; q <= S; q++)
+        {
+            Hermite(a, b, ta, tb, q / (float)S, out _, out Vector3 d);
+            float c = Vector3.Dot(dPrev, d) / Mathf.Max(1e-12f, Mathf.Sqrt(dPrev.sqrMagnitude * d.sqrMagnitude));
+            cum[q] = cum[q - 1] + Mathf.Acos(Mathf.Clamp(c, -1f, 1f));
+            dPrev = d;
+        }
+        float turn = cum[S];
+        if (turn < 0.5f * maxTurn)
+        {
+            for (int q = 1; q <= mU; q++) ts.Add(q / (float)mU);
+            return;
+        }
+        int mT = Mathf.CeilToInt(turn / maxTurn - 1e-4f);
+        int N = Mathf.Min(mU + mT, Mathf.Max(cap, mU));
+        float total = mU + mT;
+        int s = 0;
+        for (int j = 1; j < N; j++)
+        {
+            float target = total * j / N;
+            // cost(t) = mU t + mT cum(t) / turn, piecewise linear over the samples
+            while (s < S && mU * (s + 1) / (float)S + mT * cum[s + 1] / turn < target) s++;
+            float c0 = mU * s / (float)S + mT * cum[s] / turn, c1 = mU * (s + 1) / (float)S + mT * cum[Mathf.Min(S, s + 1)] / turn;
+            float f = c1 > c0 ? Mathf.Clamp01((target - c0) / (c1 - c0)) : 0f;
+            ts.Add((s + f) / S);
+        }
+        ts.Add(1f);
     }
 
     internal static void Hermite(Vector3 p0, Vector3 p1, Vector3 m0, Vector3 m1, float t, out Vector3 p, out Vector3 d)

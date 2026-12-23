@@ -6,16 +6,16 @@ using Object = UnityEngine.Object;
 
 // The soft snow round the viewer: 72 m of 4.7 cm texels that hold the height of the snow and what has been pressed into it, and 18 m of 1.2 cm ones close by, where
 // a print has its shape (Shaders/Snow/SnowField.compute); and the surface drawn from them (SnowSurface.shader). Texels belong to places in the world, so a print never
-// moves. What leaves a window is pressed again from memory (SnowPrints) when it comes back. SnowSystem owns it and lets go of it without snow.
+// moves. What leaves a window is pressed again from memory (SnowPrints) when it comes back: tile by tile (SnowTiles), each in one go and shown only then. SnowSystem owns it and lets go of it without snow.
 public sealed class SnowField
 {
-    public const int N = 1536, Step = 64, Band = 16;      // texels: a side; how far the window jumps; rows renewed at a time
+    public const int N = 1536, Step = 64;      // texels: a side; a tile, and how far the window jumps
     public const float Texel = 3f / 64f, Side = N * Texel, Reach = 30f, Fade = 7f;      // m
     public const int FineN = 1536, FineStep = 128;
     public const float FineTexel = Texel / 4f, FineSide = FineN * FineTexel, FineReach = 7f;
     public const float FadeOver = 0.04f;        // m of filling after which a third of a print is left. A share, not so many mm: see CSCompose
-    const int Bands = N / Band, MaxFeet = 32, MaxAgain = 100, Queue = 32768;
-    const float AgainEach = 700f, AgainFast = 2400f;       // prints pressed again a second; the fast one keeps up with someone who runs through a much trodden place
+    const int MaxFeet = 32;
+    const int MaxPresses = 1500, MaxTiles = 48, MaxList = 16384;      // from memory, a frame. A tile is never left half done, so it may be more
 
     public struct Weather
     {
@@ -24,24 +24,14 @@ public sealed class SnowField
         public Vector2 drift;                   // where the wind blows it, length 0..1
         public float fill;                      // m that prints fill in this frame
     }
-    struct Again { public int print, x, z, w, h; }      // a print to press once more, in this part of the window (texels)
-    sealed class Ring
-    {
-        readonly Again[] _all = new Again[Queue]; int _first;
-        public int Count { get; private set; }
-        public void Add(in Again a) { if (Count < Queue) { _all[(_first + Count) % Queue] = a; Count++; } }
-        public Again Take() { var a = _all[_first]; _first = (_first + 1) % Queue; Count--; return a; }
-        public void Clear() => Count = 0;
-    }
-
     static SnowField s_active;
     static readonly int kField = Shader.PropertyToID("_SnowField"), kFieldAt = Shader.PropertyToID("_SnowFieldAt"), kMesh = Shader.PropertyToID("_SnowMesh"),
         kTop = Shader.PropertyToID("_SnowTop"), kThick = Shader.PropertyToID("_SnowThick"), kPress = Shader.PropertyToID("_SnowPress"),
         kTopOut = Shader.PropertyToID("_TopOut"), kThickOut = Shader.PropertyToID("_ThickOut"), kPressOut = Shader.PropertyToID("_PressOut"),
         kGround = Shader.PropertyToID("_Ground"), kGroundAt = Shader.PropertyToID("_GroundAt"), kRect = Shader.PropertyToID("_Rect"), kLies = Shader.PropertyToID("_Lies"),
-        kDrift = Shader.PropertyToID("_Drift"), kFill = Shader.PropertyToID("_Fill"), kFoot = Shader.PropertyToID("_Foot"), kFootTo = Shader.PropertyToID("_FootTo"), kFootShape = Shader.PropertyToID("_FootShape"), kFootWas = Shader.PropertyToID("_FootWas"),
+        kDrift = Shader.PropertyToID("_Drift"), kFill = Shader.PropertyToID("_Fill"), kFeet = Shader.PropertyToID("_Feet"), kList = Shader.PropertyToID("_List"),
         kFine = Shader.PropertyToID("_SnowFine"), kFineTop = Shader.PropertyToID("_SnowFineTop"), kFinePress = Shader.PropertyToID("_SnowFinePress"),
-        kFineTopOut = Shader.PropertyToID("_FineTopOut"), kFinePressOut = Shader.PropertyToID("_FinePressOut"), kOwn = Shader.PropertyToID("_Own"),
+        kFineTopOut = Shader.PropertyToID("_FineTopOut"), kFinePressOut = Shader.PropertyToID("_FinePressOut"),
         kWaterWet = Shader.PropertyToID("_WaterFieldWet"), kWaterFloor = Shader.PropertyToID("_WaterFieldFloor"),
         kHere = Shader.PropertyToID("_SnowHere"), kLook = Shader.PropertyToID("_SnowLook"), kArea = Shader.PropertyToID("_SnowArea"), kMap = Shader.PropertyToID("_SnowMap"), kFar = Shader.PropertyToID("_SnowFar"),
         kTrailAt = Shader.PropertyToID("_SnowTrailAt"), kTrail = Shader.PropertyToID("_SnowTrail");
@@ -54,13 +44,15 @@ public sealed class SnowField
     readonly SnowGround _ground;
     readonly Material _material;
     readonly Mesh _mesh;
-    readonly double[] _filled = new double[Bands];
-    readonly bool[] _stale = new bool[Bands];
+    readonly SnowTiles _wide = new SnowTiles(N, Step, Texel), _near = new SnowTiles(FineN, FineStep, FineTexel);
     readonly SnowPrints _prints;
-    readonly int[] _new = new int[256], _found = new int[Queue];
-    readonly Ring _again = new Ring(), _againFine = new Ring();
+    struct Foot { public Vector4 foot, to, shape, was; }
+    readonly Foot[] _feet = new Foot[MaxList]; int _list;       // all that is pressed this frame
+    ComputeBuffer _feetBuffer;
+    readonly int[] _new = new int[256], _found = new int[32768];
     readonly int[] _ints2 = new int[2], _ints4 = new int[4];
-    int _newFirst, _newCount, _band;
+    int _newFirst, _newCount;
+    float _reach, _fineReach;       // how far the two windows show now (m): as far as they are done
     struct Landing { public int print; public float age; }
     readonly Landing[] _landing = new Landing[MaxFeet]; int _landings;      // feet that are going down: the snow gives way over kSinks, and the grass with it
     const float kSinks = 0.16f;     // s
@@ -72,7 +64,7 @@ public sealed class SnowField
 
     public static SnowField Active => s_active;
     public int Feet { get; private set; }           // pressed in the last frame
-    public int Waiting => _again.Count + _againFine.Count;      // to be pressed again from memory
+    public int Waiting => _wide.Open + _near.Open + _wide.Again + _near.Again;      // tiles to be done from memory
     public SnowPrints Prints => _prints;
     public int GroundThings => _ground.Count;
     public Vector2 Middle => new Vector2(_at.x + N / 2, _at.y + N / 2) * Texel;
@@ -83,8 +75,9 @@ public sealed class SnowField
         _s = s; _cs = s.compute; _kCompose = _cs.FindKernel("CSCompose"); _kPress = _cs.FindKernel("CSPress"); _kFine = _cs.FindKernel("CSFine"); _kPressFine = _cs.FindKernel("CSPressFine");
         _top = Make("Snow, top", N); _thick = Make("Snow, thickness", N); _press = Make("Snow, prints", N); _fineTop = Make("Snow, top close by", FineN); _finePress = Make("Snow, prints close by", FineN);
         _ground = new SnowGround(s.groundShader, N);
+        _feetBuffer = new ComputeBuffer(MaxList, 64);
         _material = new Material(s.surfaceShader) { hideFlags = HideFlags.HideAndDontSave };
-        _mesh = BuildMesh();
+        _mesh = TheMesh();
         MarchingChunk.ColliderChanged += Chunk;
         s_active = this;
     }
@@ -101,9 +94,9 @@ public sealed class SnowField
         MarchingChunk.ColliderChanged -= Chunk;
         if (s_active == this) s_active = null;
         Shader.SetGlobalVector(kField, Vector4.zero); Shader.SetGlobalVector(kFine, Vector4.zero);
-        _ground.Dispose();
+        _ground.Dispose(); _feetBuffer.Release(); _feetBuffer = null;
         foreach (var t in new[] { _top, _thick, _press, _fineTop, _finePress }) { t.Release(); Object.Destroy(t); }
-        Object.Destroy(_material); Object.Destroy(_mesh);
+        Object.Destroy(_material);
     }
 
     void Chunk(MarchingChunk c)
@@ -131,27 +124,26 @@ public sealed class SnowField
     {
         var at = new Vector2Int(Corner(w.viewer.x, _at.x, Texel, Step, N), Corner(w.viewer.z, _at.y, Texel, Step, N));
         var fineAt = new Vector2Int(Corner(w.viewer.x, _fineAt.x, FineTexel, FineStep, FineN), Corner(w.viewer.z, _fineAt.y, FineTexel, FineStep, FineN));
-        Vector2Int by = at - _at, fineBy = fineAt - _fineAt;
         bool lost = !_top.IsCreated();
-        if (lost) { _top.Create(); _thick.Create(); _press.Create(); _fineTop.Create(); _finePress.Create(); }
-        bool all = !_has || lost || Mathf.Abs(by.x) >= N || Mathf.Abs(by.y) >= N, allFine = all || Mathf.Abs(fineBy.x) >= FineN || Mathf.Abs(fineBy.y) >= FineN;
+        if (lost) { _top.Create(); _thick.Create(); _press.Create(); _fineTop.Create(); _finePress.Create(); _wide.Lost(); _near.Lost(); }
         if (!_ground.Texture.IsCreated()) _ground.Texture.Create();
-        bool moved = all || by != Vector2Int.zero; _at = at; _fineAt = fineAt; _has = true;
-        if (w.fill > 0.001f) _hurry = Bands;        // the clock leapt
+        bool moved = !_has || lost || at != _at; _at = at; _fineAt = fineAt; _has = true; _viewer = w.viewer;
+        _wide.MoveTo(at); _near.MoveTo(fineAt);
 
-        _lookIn -= dt;
+        _lookIn -= dt; bool other = false;
         if (moved || _lookIn <= 0f)
         {
             _lookIn = 2f;
             var m = Middle;
-            bool other = _ground.Scan(new Vector3(m.x, w.viewer.y, m.y), 0.5f * Side);
+            other = _ground.Scan(new Vector3(m.x, w.viewer.y, m.y), 0.5f * Side);
             if (moved || other) _ground.Draw(cmd, new Vector2(at.x, at.y) * Texel, Side);
-            if (other) Stale();
         }
 
+        // A leap (the slider, much snow at once, other ground) is laid everywhere in one frame, so no edge runs over the snow. What only creeps goes in turns.
         float depth = Mathf.Min(w.depth, _s.thickest);
-        float off = Mathf.Abs(depth - _depth);
-        if (off > 0.0003f || (w.drift - _drift).sqrMagnitude > 0.0025f) { Stale(); if (off > 0.01f) _hurry = Bands; _depth = depth; _drift = w.drift; }
+        bool leap = Mathf.Abs(depth - _laid) > 0.002f || (w.drift - _drift).sqrMagnitude > 0.0025f; _depth = depth;
+        _list = 0;
+        if (leap) { _laid = depth; _drift = w.drift; }
 
         cmd.SetComputeVectorParam(_cs, kField, new Vector4(Texel, N, 1f / Side, 1f)); cmd.SetComputeVectorParam(_cs, kFine, FineVector);
         cmd.SetComputeVectorParam(_cs, kLies, new Vector4(_depth, w.height, w.perMetre, Mathf.Clamp(0.01f * _s.closedAt + 0.005f, 0.02f, 0.05f)));
@@ -161,10 +153,13 @@ public sealed class SnowField
         Under(cmd, _kCompose, wet, floor); Under(cmd, _kPress, wet, floor); Under(cmd, _kPressFine, wet, floor);
         Out(cmd, _kCompose); Out(cmd, _kPress); OutFine(cmd, _kFine); OutFine(cmd, _kPressFine);
 
-        if (all) { _again.Clear(); Array.Clear(_stale, 0, Bands); for (int i = 0; i < Bands; i++) _filled[i] = _fill; _hurry = 0; }
-        if (allFine) _againFine.Clear();
-        Enter(cmd, at, by, N, all, false); Enter(cmd, fineAt, fineBy, FineN, allFine, true);
-        if (!all) Renew(cmd);
+        if ((leap || other) && _wide.Open < _wide.Count)
+        {
+            Compose(cmd, at.x, at.y, N, N, 1f, false); Fine(cmd, fineAt.x, fineAt.y, FineN, FineN, 1f, false);
+            for (int i = 0; i < _wide.Count; i++) _wide.Laid(i, _depth, other);
+            for (int i = 0; i < _near.Count; i++) _near.Laid(i, _depth, other);
+        }
+        Age(cmd, w.fill > 0.001f);
 
         Feet = 0;
         for (; _newCount > 0 && Feet < MaxFeet; _newFirst = (_newFirst + 1) % _new.Length, _newCount--)
@@ -172,77 +167,112 @@ public sealed class SnowField
             if (!_prints.Get(_new[_newFirst], out var p)) continue;
             bool foot = p.shape != (int)SnowShape.Round && _landings < MaxFeet;
             if (foot) { _landing[_landings++] = new Landing { print = _new[_newFirst] }; continue; }
-            Stamp(cmd, p, true, fineAt.x, fineAt.y, FineN, FineN);
-            if (Stamp(cmd, p, false, at.x, at.y, N, N)) Feet++;
+            if (Stamp(cmd, p)) Feet++;
         }
+        // Feet that are going down: the same print again and again, deeper each time. When one has come to rest, what is round it is made again from memory, where every
+        // print counts once: so it is the same whether one stayed or comes back.
+        Vector2 from = Vector2.positiveInfinity, to = Vector2.negativeInfinity;
         for (int i = 0; i < _landings; i++)
         {
-            // the same print again and again, deeper each time: what comes out is what the last one makes alone, to 3 mm
-            ref var l = ref _landing[i]; l.age += dt; float k = Mathf.SmoothStep(0f, 1f, l.age / kSinks); bool there = _prints.Get(l.print, out var p);
-            if (there) { Stamp(cmd, p, true, fineAt.x, fineAt.y, FineN, FineN, k); if (Stamp(cmd, p, false, at.x, at.y, N, N, k)) Feet++; }
-            if (!there || k >= 1f) _landing[i--] = _landing[--_landings];
+            ref var l = ref _landing[i]; l.age += dt; bool there = _prints.Get(l.print, out var p);
+            if (there && l.age < kSinks) continue;
+            if (there) { var c = new Vector2(p.under.x, p.under.z); var by = Vector2.one * (p.ReachIn(_depth) + 0.13f);      // SnowPrints.Add may have dropped one that near
+                from = Vector2.Min(from, c - by); to = Vector2.Max(to, c + by); Feet++; }
+            _landing[i--] = _landing[--_landings];
         }
-        // what one comes back to: at the windows' rims, where nothing of it shows yet, so it may take some frames
-        int left = Mathf.Clamp(Mathf.CeilToInt((Waiting > 400 ? AgainFast : AgainEach) * dt), 4, MaxAgain), wide = _again.Count > 0 ? left / 2 : 0;       // neither waits for the other
-        for (left -= wide; left > 0 && _againFine.Count > 0;) if (Again1(cmd, _againFine.Take(), true)) left--;
-        for (left += wide; left > 0 && _again.Count > 0;) if (Again1(cmd, _again.Take(), false)) left--;
+        if (to.x > from.x) { Again(cmd, _wide, from, to, false); Again(cmd, _near, from, to, true); }
+        for (int i = 0; i < _landings; i++)
+            if (_prints.Get(_landing[i].print, out var p))
+            {
+                if (Stamp(cmd, p, Mathf.SmoothStep(0f, 1f, _landing[i].age / kSinks), true)) Feet++;
+            }
+        Remember(cmd);
+        if (_list > 0) _feetBuffer.SetData(_feet, 0, 0, _list);
+        var v = new Vector2(w.viewer.x, w.viewer.z);
+        // back out no faster than one can follow, in at once
+        _reach = Mathf.Min(Mathf.Min(Reach, _wide.Clear(v) - 0.25f), _reach + 40f * dt); _fineReach = Mathf.Min(Mathf.Min(FineReach, _near.Clear(v) - 0.25f), _fineReach + 12f * dt);
+        _reach = Mathf.Max(_reach, 0f); _fineReach = Mathf.Max(_fineReach, 0f);
 
         Shader.SetGlobalVector(kField, new Vector4(Texel, N, 1f / Side, 1f)); Shader.SetGlobalVector(kFine, FineVector);
         Shader.SetGlobalVector(kFieldAt, FieldAt(w.viewer));
         Shader.SetGlobalTexture(kTop, _top); Shader.SetGlobalTexture(kThick, _thick); Shader.SetGlobalTexture(kPress, _press);
         Shader.SetGlobalTexture(kFineTop, _fineTop); Shader.SetGlobalTexture(kFinePress, _finePress);
-        _viewer = w.viewer;
     }
     Vector3 _viewer;
-    int _hurry;      // bands to renew quickly: the depth leapt
-    static Vector4 FineVector => new Vector4(FineTexel, FineN, 1f / FineSide, FineReach);
+    float _laid = -1f;       // the depth all was laid for in one go, the last time
+    Vector4 FineVector => new Vector4(FineTexel, FineN, 1f / FineSide, _fineReach);
 
-    // The part of a window that is new: untrodden, and then the prints that are remembered there. Each only within that part: the rest has them already.
-    void Enter(CommandBuffer cmd, Vector2Int at, Vector2Int by, int n, bool all, bool fine)
+    // What is not known yet or has to be done again: laid afresh, and in the same frame every print that is remembered there, in the order they were made. The nearest first.
+    void Remember(CommandBuffer cmd)
     {
-        if (all) { New(cmd, at.x, at.y, n, n, fine); return; }
-        if (by.x != 0) New(cmd, by.x > 0 ? at.x + n - by.x : at.x, at.y, Mathf.Abs(by.x), n, fine);
-        if (by.y == 0) return;
-        // without the corner the columns have done
-        int x = by.x < 0 ? at.x - by.x : at.x, w = n - Mathf.Abs(by.x);
-        New(cmd, x, by.y > 0 ? at.y + n - by.y : at.y, w, Mathf.Abs(by.y), fine);
+        var v = new Vector2(_viewer.x, _viewer.z);
+        for (int presses = 0, tiles = 0; presses < MaxPresses && _list < MaxList / 2 && tiles < MaxTiles; tiles++)
+        {
+            int a = _wide.Next(v, out float away), b = _near.Next(v, out float awayFine);
+            if (a < 0 && b < 0) return;
+            presses += b >= 0 && (a < 0 || awayFine + 2.5f < away) ? Again(cmd, _near, b, true) : Again(cmd, _wide, a, false);      // the fine one lies on the wide one
+        }
     }
-    void New(CommandBuffer cmd, int x, int z, int w, int h, bool fine)
+    int Again(CommandBuffer cmd, SnowTiles t, int i, bool fine)
     {
-        if (fine) Fine(cmd, x, z, w, h, 0, h, 1f, true); else Compose(cmd, x, z, w, h, 1f, true);
-        float texel = fine ? FineTexel : Texel;
-        int n = _prints.Gather(new Vector2(x, z) * texel, new Vector2(x + w, z + h) * texel, _found);
-        var ring = fine ? _againFine : _again;
-        for (int i = 0; i < n; i++) ring.Add(new Again { print = _found[i], x = x, z = z, w = w, h = h });
+        var c = t.Corner(i); t.Done(i, _depth, _fill);
+        return Again(cmd, c.x, c.y, t.Size, t.Size, t.Texel, fine);
     }
-    bool Again1(CommandBuffer cmd, in Again a, bool fine) => _prints.Get(a.print, out var p) && Stamp(cmd, p, fine, a.x, a.z, a.w, a.h);
+    int Again(CommandBuffer cmd, int x, int z, int w, int h, float texel, bool fine)
+    {
+        if (fine) Fine(cmd, x, z, w, h, 1f, true); else Compose(cmd, x, z, w, h, 1f, true);
+        int found = _prints.Gather(new Vector2(x, z) * texel, new Vector2(x + w, z + h) * texel, _found), done = 0;
+        for (int k = Mathf.Max(0, found - (MaxList - _list)); k < found; k++) if (!Lands(_found[k]) && _prints.Get(_found[k], out var p) && List(p, 1f, false)) done++;
+        Press(cmd, fine, x, z, w, h, _list - done, done);
+        return done;
+    }
+    // A part of the ground (m), as far as the window has it
+    void Again(CommandBuffer cmd, SnowTiles t, Vector2 from, Vector2 to, bool fine)
+    {
+        int x0 = Mathf.Max(t.At.x, Mathf.FloorToInt(from.x / t.Texel)), x1 = Mathf.Min(t.At.x + t.N, Mathf.CeilToInt(to.x / t.Texel)), z0 = Mathf.Max(t.At.y, Mathf.FloorToInt(from.y / t.Texel)), z1 = Mathf.Min(t.At.y + t.N, Mathf.CeilToInt(to.y / t.Texel));
+        if (x1 <= x0 || z1 <= z0) return;
+        for (int i = 0; i < t.Count; i++)       // its tiles first brought up to now: what is made here is as old as that
+        {
+            var c = t.Corner(i);
+            if (t.Ready(i) && c.x < x1 && c.x + t.Size > x0 && c.y < z1 && c.y + t.Size > z0) Age(cmd, t, i, fine);
+        }
+        Again(cmd, x0, z0, x1 - x0, z1 - z0, t.Texel, fine);
+    }
+    bool Lands(int print) { for (int i = 0; i < _landings; i++) if (_landing[i].print == print) return true; return false; }
 
     static Texture Or(Texture t) => t != null ? t : Texture2D.blackTexture;
-    static Vector4 FieldAt(Vector3 v) => new Vector4(v.x, Reach, v.z, Fade);
-    void Stale() { for (int i = 0; i < Bands; i++) _stale[i] = true; }
+    Vector4 FieldAt(Vector3 v) => new Vector4(v.x, _reach, v.z, Fade);
 
     // A window's corner: the viewer in its middle, on whole steps, and only once they are more than 5/8 of a step from it, so standing on a line does not toggle it.
     int Corner(float x, int now, float texel, int step, int n) => _has && Mathf.Abs(x / texel - (now + n / 2)) < 0.625f * step ? now : Axis(x, texel, step, n);
     public static int Axis(float x, float texel = Texel, int step = Step, int n = N) => Mathf.RoundToInt(x / (texel * step)) * step - n / 2;
-    // First world row in a window from `corner` that lies in the texture's row `row`.
-    public static int WorldRow(int row, int corner) { int d = (row - corner) % N; return corner + (d < 0 ? d + N : d); }
 
-    // Some rows in turn: where the depth, the ground or the age of the prints has changed. In small steps, so no edge shows between rows done and rows to come.
-    void Renew(CommandBuffer cmd)
+    // Tiles in turn: prints fill, and the depth creeps. In small steps, so no edge shows between tiles done and tiles to come.
+    void Age(CommandBuffer cmd, bool all)
     {
-        int left = _hurry > 0 ? 12 : 1 + Mathf.Clamp((int)((_fill - _filled[_band]) / 0.0001), 0, 5); bool prints = _prints.Count > 0;
-        for (int i = 0; i < Bands && left > 0; i++)
+        bool prints = _prints.Count > 0;
+        Age(cmd, _wide, prints, all ? _wide.Count : 12, false); Age(cmd, _near, prints, all ? _near.Count : 3, true);
+    }
+    void Age(CommandBuffer cmd, SnowTiles t, bool prints, int left, bool fine)
+    {
+        for (int k = 0; k < t.Count && left > 0; k++)
         {
-            int b = _band; _band = (_band + 1) % Bands;
-            float fill = (float)(_fill - _filled[b]);
-            if (!_stale[b] && (!prints || fill < 0.0001f)) continue;
-            _stale[b] = false; _filled[b] = _fill; left--; if (_hurry > 0) _hurry--;
-            float stays = Mathf.Exp(-fill / FadeOver); int z = WorldRow(b * Band, _at.y);
-            Compose(cmd, _at.x, z, N, Band, stays, false);
-            // the fine rows on it, and once more the last ones before, whose curve reaches into these
-            int from = Mathf.Max(_fineAt.y, 4 * (z - 2)), own = Mathf.Max(_fineAt.y, 4 * z), to = Mathf.Min(_fineAt.y + FineN, 4 * (z + Band));
-            if (to > own) Fine(cmd, _fineAt.x, from, FineN, to - from, own - from, to - from, stays, false);
+            int i = t.Turn(); if (!t.Ready(i)) continue;
+            float fill = (float)(_fill - t.Fill(i)); bool deeper = !fine && Mathf.Abs(t.Lay(i) - _depth) > 0.0003f;
+            if (!deeper && (!prints || fill < 0.0001f)) continue;
+            left--; Age(cmd, t, i, fine);
         }
+    }
+    void Age(CommandBuffer cmd, SnowTiles t, int i, bool fine)
+    {
+        var c = t.Corner(i); int n = t.Size; float stays = Mathf.Exp((float)(t.Fill(i) - _fill) / FadeOver); t.Aged(i, _fill);
+        if (fine) { Fine(cmd, c.x, c.y, n, n, stays, false); return; }
+        Compose(cmd, c.x, c.y, n, n, stays, false);
+        if (Mathf.Abs(t.Lay(i) - _depth) < 1e-6f) return;
+        // the fine ones on it, and two more all round, whose curve reaches into it
+        t.Laid(i, _depth, false);
+        int x0 = Mathf.Max(_fineAt.x, 4 * (c.x - 2)), x1 = Mathf.Min(_fineAt.x + FineN, 4 * (c.x + n + 2)), z0 = Mathf.Max(_fineAt.y, 4 * (c.y - 2)), z1 = Mathf.Min(_fineAt.y + FineN, 4 * (c.y + n + 2));
+        if (x1 > x0 && z1 > z0) Fine(cmd, x0, z0, x1 - x0, z1 - z0, 1f, false);
     }
 
     void Compose(CommandBuffer cmd, int x, int z, int w, int h, float stays, bool fresh)
@@ -251,27 +281,46 @@ public sealed class SnowField
         Rect(cmd, x, z, w, h);
         cmd.DispatchCompute(_cs, _kCompose, (w + 7) / 8, (h + 7) / 8, 1);
     }
-    void Fine(CommandBuffer cmd, int x, int z, int w, int h, int own, int ownTo, float stays, bool fresh)
+    void Fine(CommandBuffer cmd, int x, int z, int w, int h, float stays, bool fresh)
     {
         cmd.SetComputeVectorParam(_cs, kFill, new Vector4(stays, 0f, fresh ? 1f : 0f, 0f));
-        _ints2[0] = own; _ints2[1] = ownTo; cmd.SetComputeIntParams(_cs, kOwn, _ints2);
         Rect(cmd, x, z, w, h);
         cmd.DispatchCompute(_cs, _kFine, (w + 7) / 8, (h + 7) / 8, 1);
     }
 
-    // A print, as much of it as is left by now, within a part of a window. False: nothing to do.
-    bool Stamp(CommandBuffer cmd, in SnowPrint p, bool fine, int x, int z, int w, int h, float share = 1f)
+    // Puts a print on the list, as much of it as is left by now. False: nothing is.
+    bool List(in SnowPrint p, float share, bool goesOn)
     {
-        float stays = share * Mathf.Exp((float)(p.fill - _fill) / FadeOver), texel = fine ? FineTexel : Texel, reach = p.radius + p.along.magnitude + 0.2f + 1.4f * Mathf.Max(p.depth, _depth);
-        if (stays * p.depth < 0.002f) return false;
-        var at = fine ? _fineAt : _at; int n = fine ? FineN : N;
-        int x0 = Mathf.Max(Mathf.Max(x, at.x), Mathf.FloorToInt((p.under.x - reach) / texel)), x1 = Mathf.Min(Mathf.Min(x + w, at.x + n), Mathf.CeilToInt((p.under.x + reach) / texel) + 1);
-        int z0 = Mathf.Max(Mathf.Max(z, at.y), Mathf.FloorToInt((p.under.z - reach) / texel)), z1 = Mathf.Min(Mathf.Min(z + h, at.y + n), Mathf.CeilToInt((p.under.z + reach) / texel) + 1);
+        float stays = share * Mathf.Exp((float)(p.fill - _fill) / FadeOver);
+        if (stays * p.depth < 0.002f || _list >= MaxList) return false;
+        _feet[_list++] = new Foot
+        {
+            foot = new Vector4(p.under.x, p.under.y, p.under.z, p.radius), to = new Vector4(p.along.x, p.along.y, p.leave, p.rim), shape = new Vector4(p.shape, p.side, p.toes, p.own),
+            was = new Vector4(p.depth == _depth ? 0f : p.depth, stays, goesOn ? 1f : 0f, p.ReachIn(_depth)),
+        };
+        return true;
+    }
+    void Press(CommandBuffer cmd, bool fine, int x, int z, int w, int h, int first, int count)
+    {
+        if (count <= 0) return;
+        _ints2[0] = first; _ints2[1] = count; cmd.SetComputeIntParams(_cs, kList, _ints2); int k = fine ? _kPressFine : _kPress;
+        cmd.SetComputeBufferParam(_cs, k, kFeet, _feetBuffer);
+        Rect(cmd, x, z, w, h);
+        cmd.DispatchCompute(_cs, k, (w + 7) / 8, (h + 7) / 8, 1);
+    }
+    // One print into both windows. False: not in there.
+    bool Stamp(CommandBuffer cmd, in SnowPrint p, float share = 1f, bool goesOn = false)
+    {
+        if (!List(p, share, goesOn)) return false;
+        Stamp(cmd, p, true, _fineAt, FineN, FineTexel); return Stamp(cmd, p, false, _at, N, Texel);
+    }
+    bool Stamp(CommandBuffer cmd, in SnowPrint p, bool fine, Vector2Int at, int n, float texel)
+    {
+        float reach = p.ReachIn(_depth);
+        int x0 = Mathf.Max(at.x, Mathf.FloorToInt((p.under.x - reach) / texel)), x1 = Mathf.Min(at.x + n, Mathf.CeilToInt((p.under.x + reach) / texel) + 1);
+        int z0 = Mathf.Max(at.y, Mathf.FloorToInt((p.under.z - reach) / texel)), z1 = Mathf.Min(at.y + n, Mathf.CeilToInt((p.under.z + reach) / texel) + 1);
         if (x1 <= x0 || z1 <= z0) return false;
-        cmd.SetComputeVectorParam(_cs, kFoot, new Vector4(p.under.x, p.under.y, p.under.z, p.radius)); cmd.SetComputeVectorParam(_cs, kFootTo, new Vector4(p.along.x, p.along.y, p.leave, p.rim));
-        cmd.SetComputeVectorParam(_cs, kFootShape, new Vector4(p.shape, p.side, p.toes, p.own)); cmd.SetComputeVectorParam(_cs, kFootWas, new Vector4(p.depth == _depth ? 0f : p.depth, stays, 0f, 0f));
-        Rect(cmd, x0, z0, x1 - x0, z1 - z0);
-        cmd.DispatchCompute(_cs, fine ? _kPressFine : _kPress, (x1 - x0 + 7) / 8, (z1 - z0 + 7) / 8, 1);
+        Press(cmd, fine, x0, z0, x1 - x0, z1 - z0, _list - 1, 1);
         return true;
     }
 
@@ -296,7 +345,7 @@ public sealed class SnowField
     {
         var f = s_active; bool on = f != null && f._has;
         cmd.SetComputeVectorParam(cs, kField, on ? new Vector4(Texel, N, 1f / Side, 1f) : Vector4.zero);
-        cmd.SetComputeVectorParam(cs, kFieldAt, on ? FieldAt(f._viewer) : Vector4.zero);
+        cmd.SetComputeVectorParam(cs, kFieldAt, on ? f.FieldAt(f._viewer) : Vector4.zero);
         cmd.SetComputeTextureParam(cs, kernel, kThick, on ? f._thick : Texture2D.blackTexture);
         cmd.SetComputeTextureParam(cs, kernel, kPress, on ? f._press : Texture2D.blackTexture);
         cmd.SetComputeVectorParam(cs, kHere, Here); cmd.SetComputeVectorParam(cs, kLook, Look); cmd.SetComputeVectorParam(cs, kArea, Area); cmd.SetComputeVectorParam(cs, kFar, Far);
@@ -326,6 +375,16 @@ public sealed class SnowField
 
     // Five square rings round one middle, 192 cells across, each twice as coarse as the one inside. xy: metres from the middle, z: the cell. A submesh a quarter.
     public const int Rings = 5;
+    static Mesh s_mesh;     // 180,000 vertices: once
+    static Mesh TheMesh() => s_mesh != null ? s_mesh : s_mesh = BuildMesh();
+    // While the scene starts: builds the mesh and draws it for a frame with nothing to be seen of it, so that its shader is there when the snow comes.
+    public static void Warm(SnowSettings s, Vector3 viewer, ref Material material)
+    {
+        if (material == null) material = new Material(s.surfaceShader) { hideFlags = HideFlags.HideAndDontSave };
+        var black = Texture2D.blackTexture; foreach (int id in new[] { kTop, kThick, kPress, kFineTop, kFinePress }) Shader.SetGlobalTexture(id, black);     // no snow anywhere: every pixel is dropped
+        var p = new RenderParams(material) { shadowCastingMode = ShadowCastingMode.Off, receiveShadows = true, worldBounds = new Bounds(viewer, Vector3.one * 100f) };
+        material.SetVector(kMesh, new Vector4(viewer.x, viewer.z, 0f, 0f)); Graphics.RenderMesh(p, TheMesh(), 0, Matrix4x4.identity);
+    }
     public static Mesh BuildMesh()
     {
         const int half = 96, row = 2 * half + 1;

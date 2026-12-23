@@ -146,6 +146,7 @@ Shader "MarchingCubes/Plant"
                 half3 sh = max(half3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4)), 0.0h);
                 half clouds = (half)SkySunShadow(i.positionWS);
                 half3 lit = albedo * (_MainLightColor.rgb * (diffuse * clouds) + sh);
+                rain.snow = 0.0;      // it is in the albedo; it would glitter in the shade, which this shader does not know
                 SkyWetFilm(rain, lit, i.positionWS, n, n, sunDir, _MainLightColor.rgb * (0.4h * clouds), 0.7, 0.05);   // no shadows here: a weak sun
 
                 half emissive = 1.0h - i.color.a;

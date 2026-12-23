@@ -161,6 +161,7 @@ public class WindLab : MonoBehaviour, IWindShapes, IGroundProbe
             _hills.AddComponent<MeshFilter>().sharedMesh = _hillMesh;
             _hillMat = new Material(Shader.Find("MarchingCubes/Sky Lit") ?? Shader.Find("Universal Render Pipeline/Lit")) { color = hillColor };
             _hillMat.SetFloat("_Smoothness", 0.05f);
+            _hillMat.EnableKeyword("_MEADOW");     // the grass ends at the field's edge, under snow no line may show there
             _hills.AddComponent<MeshRenderer>().sharedMaterial = _hillMat;
         }
         _hillMesh.Clear();

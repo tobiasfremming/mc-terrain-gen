@@ -15,7 +15,8 @@ public struct SnowPrint
     public byte toes, own;          // own: a number that makes it unlike the others
     public float depth;             // m of snow there was
     public float fill;              // SnowPrints.Fill then: what has filled it since is the difference
-    public float Reach => radius + along.magnitude + 0.2f + 1.4f * depth;
+    public float Reach => ReachIn(depth);
+    public float ReachIn(float now) => radius + along.magnitude + 0.2f + 0.9f * Mathf.Max(depth, now);     // m from its middle: beyond, SnPrint of SnowField.compute changes nothing
 }
 
 // Every mark in the snow, the newest hundred thousand, by tiles of the ground, so a trail is still there when one comes back (as TerrainModificationCache does
@@ -51,15 +52,17 @@ public sealed class SnowPrints
         return s.number == number;
     }
 
-    // Its number. One that lies where a late one of the same kind does takes its place.
+    // Its number. One that lies where a late one of the same kind does takes its place; and of many on one spot only the last few count, so a much trodden place
+    // stays quick to make again.
     public int Add(in SnowPrint p)
     {
         long key = Key(p); int number = _next++;
         if (_tiles.TryGetValue(key, out var l))
-            for (int k = l.last, i = 0; k >= 0 && i < 24; i++)
+            for (int k = l.last, i = 0, here = 0; k >= 0; i++)
             {
                 ref var s = ref _slots[k % _slots.Length]; int before = s.before;
-                if (Same(s.print, p)) { Remove(k); break; }
+                if (i < 24 && Same(s.print, p)) { Remove(k); break; }
+                if (s.print.radius < 1.5f * p.radius && s.print.shape == p.shape && (s.print.under - p.under).sqrMagnitude < 0.12f * 0.12f && ++here > 1) Remove(k);
                 k = before;
             }
         int at = number % _slots.Length;

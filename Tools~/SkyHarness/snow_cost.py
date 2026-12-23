@@ -1,5 +1,5 @@
 """What the snow of SkyWet.hlsl costs on open ground, as a multiple of the same picture (snow_cost.compute) without snow, which took 0.34 ms at 1700 MHz for 1920 x 1080
-on an RTX 3050 laptop. python snow_cost.py [another SkyWet.hlsl to compare with]. All variants run in turn, shuffled, in short dispatches: the clock wanders and others use the GPU."""
+on an RTX 3050 laptop. python snow_cost.py [another SkyWet.hlsl to compare with]. YAW=2.4 looks towards the sun, LIGHT=dusk another light. All variants run in turn, shuffled, in short dispatches: the clock wanders and others use the GPU."""
 import os, random, subprocess, sys
 import numpy as np
 import snow_picture as P, sky_hlsl as H
@@ -16,7 +16,7 @@ def bench(ks, cm, pitch, rounds=60, sparkle=1, melt=0):
         random.shuffle(jobs)
         for i, g in enumerate((3, 11)):      # what counts is how the time grows with the width
             for j in jobs:
-                c = {**P.light('noon'), **P.snow(j[1], melt, sparkle=sparkle), '_WorldSpaceCameraPos': (0, 1.7, 0), '_View': (0, pitch, .58, 1), '_SkyWet': (0, 1, 1, .5), '_SkyWetAt': (1e5, 1, 0, 0), '_SkyWetArea': (0, 0, 1e-5, 0), '_SnowFar': (.45, 0, 0, 0), '_SnowTrailAt': (2, 1024, 1, 224)}
+                c = {**P.light(os.environ.get('LIGHT','noon')), **P.snow(j[1], melt, sparkle=sparkle), '_WorldSpaceCameraPos': (0, 1.7, 0), '_View': (float(os.environ.get('YAW', 0)), pitch, .58, 1), '_SkyWet': (0, 1, 1, .5), '_SkyWetAt': (1e5, 1, 0, 0), '_SkyWetArea': (0, 0, 1e-5, 0), '_SnowFar': (.45, 0, 0, 0), '_SnowTrailAt': (2, 1024, 1, 224)}
                 T[j][i].append(min(H.run(ks[j[0]], c, {'_SnowGrain': GRAIN, '_SnowDrifts': DRIFTS, '_SnowTrail': TRAIL}, {'_Out': OUT}, (g, 135, 1), repeat=4, read=False)['_ms_all'][1:]))
     d = {j: np.array(t[1]) - np.array(t[0]) for j, t in T.items()}; bare = d['this', 0]; ok = bare > 0
     return {k: np.median(d[k, cm][ok] / bare[ok]) for k in ks}

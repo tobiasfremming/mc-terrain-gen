@@ -136,13 +136,24 @@ float ClPlaceAt(float2 rel, int k)
     float2 uv = (rel + _SkyWorld.xy - _SkyCloudInputArea.xy) / _SkyCloudInputArea.z;
     float4 a = _SkyCloudAir.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
     float w = ClPlace(k, a.x, a.z, _SkyCloudInput.SampleLevel(sky_linear_clamp_sampler, uv, 0.0).b);
-    // the air sinks round a tower: few puffs at its foot, no flecks before it. It stands free
-    if (k == 2 || k == 3) [loop] for (int i = 0; i < (int)_SkyTowerCount.x; i++)
+    // the air sinks round a tower: few puffs at its foot, no flecks before it. It stands free, and is its own rain cloud
+    if (k == 0 || k == 2 || k == 3) [loop] for (int i = 0; i < (int)_SkyTowerCount.x; i++)
     {
         float r = length(rel - _SkyTowers[i].xy);
-        w *= 1.0 - (k == 2 ? 0.75 * (1.0 - smoothstep(12.0, 22.0, r)) : 1.0 - smoothstep(18.0, 45.0, r)) * _SkyTowers[i].z * _SkyTowerCount.z;
+        w *= 1.0 - (k == 2 ? 0.75 * (1.0 - smoothstep(12.0, 22.0, r)) : k == 0 ? 1.0 - smoothstep(11.0, 24.0, r) : 1.0 - smoothstep(18.0, 45.0, r)) * _SkyTowers[i].z * _SkyTowerCount.z;
     }
     return w;
+}
+// How much of the land round a place, 4, 8 and 12 km off, has the rain cloud too.
+float ClRainWide(float2 rel)
+{
+    float sum = 0.0;
+    [unroll] for (int i = 0; i < 18; i++)
+    {
+        float2 way; sincos((i + (i / 6) / 3.0) * SKY_PI / 3.0, way.x, way.y);
+        sum += ClPlaceAt(rel + way * 4.0 * (i / 6 + 1), 0);
+    }
+    return sum / 18.0;
 }
 // Everything about a column that does not depend on height, straight from the noise.
 ClColumn ClColumnDirect(float2 rel, ClLayer l)
@@ -155,7 +166,10 @@ ClColumn ClColumnDirect(float2 rel, ClLayer l)
         float2 uv = (rel + _SkyWorld.xy - _SkyCloudInputArea.xy) / _SkyCloudInputArea.z;
         float4 w = _SkyCloudInput.SampleLevel(sky_linear_clamp_sampler, uv, 0.0);
         coverage = saturate(coverage * w.r); density *= w.g; c.top *= saturate(w.a);
-        if (_SkyCloudPlace.x > 0.5) { float here = ClPlaceAt(rel, l.id); coverage *= here; density *= min(1.0, 2.0 * here); }
+        if (_SkyCloudPlace.x > 0.5) { float here = ClPlaceAt(rel, l.id); coverage *= here; density *= min(1.0, 2.0 * here);
+            // the rain cloud is as high as it is wide: a few wet cells of the weather would stand there as a smooth block 4 km high
+            [branch] if (l.id == 0) c.top *= here > 0.0 ? lerp(0.16, 1.0, smoothstep(0.10, 0.85, ClRainWide(rel))) : 0.16;
+        }
         if (l.kind == 6 && _SkyTowerCount.y < 0.5) density *= smoothstep(0.05, 0.45, w.b);      // towers stand only where the weather has a storm
         if (l.kind == 6 && _SkyTowerCount.y > 0.5) { coverage = 0.8 * l.coverage; c.top = 1.0; }     // the tower itself says how big it is
     }

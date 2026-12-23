@@ -20,13 +20,13 @@ class Snow:
     def under(self): return {'_Ground': self.g, '_WaterFieldWet': np.zeros((4, 4, 4), 'f4'), '_WaterFieldFloor': np.zeros((4, 4, 4), 'f4')}
     def out(self): return dict(zip(('_TopOut', '_ThickOut', '_PressOut'), self.t))
     def shown(self): return dict(zip(('_SnowTop', '_SnowThick', '_SnowPress', '_SnowFineTop', '_SnowFinePress'), self.t + self.f))
-    def fine(self, kernel, c, groups, repeat=1):
-        return run(FIELD + kernel, {**self.c, **c}, {**{k: v for k, v in self.shown().items() if 'Fine' not in k}, **(self.under() if 'Press' in kernel else {})}, dict(zip(('_FineTopOut', '_FinePressOut'), self.f)), groups, read=False, repeat=repeat)['_ms']
+    def fine(self, kernel, c, groups, repeat=1, feet=None):
+        return run(FIELD + kernel, {**self.c, **c}, {**{k: v for k, v in self.shown().items() if 'Fine' not in k}, **({**self.under(), '_Feet': feet} if 'Press' in kernel else {})}, dict(zip(('_FineTopOut', '_FinePressOut'), self.f)), groups, read=False, repeat=repeat)['_ms']
     def compose(self, repeat=1, rows=128, **c):
         self.c.update(c); ms = 0
         for y in range(0, N, rows): ms += run(FIELD + 'CSCompose', {**self.c, '_Rect': (-N // 2, -N // 2 + y, N, rows)}, self.under(), self.out(), (N // 8, rows // 8, 1), read=False, repeat=repeat)['_ms']
         self.ms['compose'] = ms
-        self.ms['fine'] = sum(self.fine('CSFine', {'_Rect': (-NF // 2, -NF // 2 + y, NF, 64), '_Own': (0, 64)}, (NF // 8, 8, 1), repeat) for y in range(0, NF, 64))
+        self.ms['fine'] = sum(self.fine('CSFine', {'_Rect': (-NF // 2, -NF // 2 + y, NF, 64)}, (NF // 8, 8, 1), repeat) for y in range(0, NF, 64))
         self.c['_Fill'] = (1, 0, 0, 0)
     def age(self, left, steps=5):
         """left: what is left of every print, 0..1"""
@@ -40,15 +40,50 @@ class Snow:
     def press(self, x, z, radius, along=(0, 0), leave=0, rim=.25, y=None, kind='round', side=1, toes=0):
         f = {'_Foot': (x, self.at(x, z) if y is None else y, z, radius), '_FootTo': (*along, leave, rim), '_FootShape': (KINDS[kind], side, toes, len(self.feet) % 61)}
         self.feet.append((f, self.left, self.c['_Lies'][0])); self.stamp(f, 1.)
+    def row(self, f, left, then=None):
+        x, _, z, radius = f['_Foot']; now = self.c['_Lies'][0]; then = then or now
+        return [*f['_Foot'], *f['_FootTo'], *f['_FootShape'], 0 if then == now else then, left, 0, radius + math.hypot(*f['_FootTo'][:2]) + .2 + .9 * max(now, then)]
     def stamp(self, f, left, repeat=1, then=None):
-        x, _, z, radius = f['_Foot']; now = self.c['_Lies'][0]; then = then or now; reach = radius + math.hypot(*f['_FootTo'][:2]) + .2 + 1.4 * max(now, then); c = {**f, '_FootWas': (0 if then == now else then, left, 0, 0)}
-        def rect(texel): a = [int(math.floor((v - reach) / texel)) for v in (x, z)]; n = int(2 * reach / texel) + 2; return {**c, '_Rect': (*a, n, n)}, (-(-n // 8), -(-n // 8), 1)
-        a, g = rect(FINE); self.ms['press fine'] = self.fine('CSPressFine', a, g, repeat)
-        a, g = rect(TEXEL); self.ms['press'] = run(FIELD + 'CSPress', {**self.c, **a}, self.under(), self.out(), g, read=False, repeat=repeat)['_ms']
+        b = np.array([self.row(f, left, then)], 'f4'); r = b[0, -1]; x, z = b[0, 0], b[0, 2]; self.press_list(b, (x - r, z - r), (x + r, z + r), repeat)
+    def press_list(self, b, lo, hi, repeat=1, windows=(0, 1)):
+        """Many in one go into a part of the ground, as SnowField.Press; big parts in pieces."""
+        for w in windows:
+            texel, n = ((TEXEL, N), (FINE, NF))[w]; x0, z0 = [max(-n // 2, math.floor(v / texel)) for v in lo]; x1, z1 = [min(n // 2, math.ceil(v / texel)) for v in hi]; ms = 0
+            for z in range(z0, z1, 128):
+                for x in range(x0, x1, 128):
+                    q = (min(128, x1 - x), min(128, z1 - z)); g = (-(-q[0] // 8), -(-q[1] // 8), 1); c = {'_Rect': (x, z, *q), '_List': (0, len(b))}
+                    if w: ms += self.fine('CSPressFine', c, g, repeat, b)
+                    else: ms += run(FIELD + 'CSPress', {**self.c, **c}, {**self.under(), '_Feet': b}, self.out(), g, read=False, repeat=repeat)['_ms']
+            self.ms[('press', 'press fine')[w]] = ms
     def replay(self):
         """As when one comes back: no prints, then every remembered one again with what is left of it."""
         self.compose(_Fill=(1, 0, 1, 0))
-        for f, was, depth in self.feet: self.stamp(f, self.left / was, then=depth)
+        if self.feet: self.press_list(np.array([self.row(f, self.left / was, depth) for f, was, depth in self.feet], 'f4'), (-40, -40), (40, 40))
+    def again(self, lo, hi):
+        """A part of the ground from memory, as SnowField.Again does it in one frame."""
+        b = np.array([q for q in (self.row(f, self.left / was, depth) for f, was, depth in self.feet) if q[0] + q[-1] > lo[0] and q[0] - q[-1] < hi[0] and q[2] + q[-1] > lo[1] and q[2] - q[-1] < hi[1]], 'f4')
+        for w, (texel, n) in enumerate(((TEXEL, N), (FINE, NF))):
+            x0, z0 = [max(-n // 2, math.floor(v / texel)) for v in lo]; x1, z1 = [min(n // 2, math.ceil(v / texel)) for v in hi]; c = {'_Rect': (x0, z0, x1 - x0, z1 - z0), '_Fill': (1, 0, 1, 0)}; g = (-(-(x1 - x0) // 8), -(-(z1 - z0) // 8), 1)
+            if w: self.fine('CSFine', c, g)
+            else: run(FIELD + 'CSCompose', {**self.c, **c}, self.under(), self.out(), g, read=False)
+        if len(b): self.press_list(b, lo, hi)
+    def tread(self, steps, area, seed=2):
+        """To and fro on one place, as the game does it: of many prints on one spot the last few count, and what is round a new one is made again."""
+        q = np.random.default_rng(seed); x = z = 0.; side = 1
+        while steps > 0:
+            tx, tz = (q.random(2) - .5) * area; L = math.hypot(tx - x, tz - z); h = ((tx - x) / L, (tz - z) / L)
+            for _ in range(int(L / .74)):
+                x += .74 * h[0]; z += .74 * h[1]; side = -side; steps -= 1; lo, hi = [], []
+                for kind, back, r, al, leave in (('drag', .35, .055, .22, .5), ('boot', 0, .058, .098, 0)):
+                    px, pz = x + side * .11 * h[1] - back * h[0], z - side * .11 * h[0] - back * h[1]; here = 0
+                    for i in range(len(self.feet) - 1, -1, -1):
+                        f = self.feet[i][0]
+                        if f['_FootShape'][0] == KINDS[kind] and math.hypot(f['_Foot'][0] - px, f['_Foot'][2] - pz) < .12:
+                            here += 1
+                            if here > 1: del self.feet[i]
+                    self.feet.append(({'_Foot': (px, self.at(px, pz), pz, r), '_FootTo': (al * h[0], al * h[1], leave, .25), '_FootShape': (KINDS[kind], side, 0, len(self.feet) % 61)}, self.left, self.c['_Lies'][0]))
+                    k = self.row(*self.feet[-1])[-1] + .13; lo.append((px - k, pz - k)); hi.append((px + k, pz + k))
+                self.again(np.min(lo, 0), np.max(hi, 0))
     def walk(self, path, stride=.72, wide=.11, drag=.55):
         """Feet left and right along a line of points, as SnowTracks sets them."""
         side = 1; last = None; left = 0.; out = math.radians(8)
@@ -84,10 +119,15 @@ def remembered():
         a = [r.read()[..., 0] for r in (*s.t, *s.f)]; s.replay(); b = [r.read()[..., 0] for r in (*s.t, *s.f)]
         for n, i in (('coarse', 2), ('fine', 4)):
             d = 1000 * np.abs(a[i] - b[i]); m = np.minimum(a[i], b[i]) < -.003
-            print('%-52s %-6s prints down to %5.1f mm; difference: largest %.3f, 99.9 %% below %.3f' % (name, n, -1000 * a[i].min(), d.max(), np.percentile(d[m], 99.9)))
+            print('%-52s %-6s prints down to %5.1f mm; difference: largest %.3f, 99.9 %% below %.3f' % (name, n, -1000 * a[i].min(), d.max(), np.percentile(d[m], 99.9)), '; over 2 mm: %.4f %% of the trodden texels' % (100 * (d[m] > 2).mean()))
         return a, b
     s = Snow(14); s.walk([(-.35, -3), (.15, 1.2), (-.6, 3)]); differ('left and come back', s)
-    s = Snow(14); s.walk([(-.35, -3), (.15, 1.2), (-.6, 3)]); s.snows(3); differ('3 cm of new snow meanwhile', s)
+    s = Snow(14); s.walk([(-.35, -3), (.15, 1.2), (-.6, 3)]); s.snows(1); differ('1 cm of new snow: then tiles are made again', s); s.snows(2); differ('2 cm more at once', s)
+    s = Snow(52.8); s.tread(300, 5); s.again((-1.5, -3), (0, 3)); s.again((.3, -1.5), (1.8, 0)); s.age(.97); differ('52.8 cm, 300 steps on 5 x 5 m, made again, aged', s)
+    a = s.f[1].read()[..., 0]
+    for cm in (30, 10, 25, 52.8): s.compose(_Lies=(cm / 100, *s.c['_Lies'][1:]))
+    was = s.f[1].read()[..., 0].min(); s.again((-40, -40), (40, 40)); b = s.f[1].read()[..., 0]
+    print('slider 52.8, 10, 52.8 cm: prints down to %.0f mm, %.0f as only laid again, %.0f when pressed again; difference to before: largest %.3f' % (-1000 * a.min(), -1000 * was, -1000 * b.min(), 1000 * np.abs(a - b).max()))
     s = Snow(14); s.walk([(-2, -2), (2, 2)]); s.snows(1.5); s.walk([(-2, 2), (2, -2)]); s.beast([(-2, .3), (2, -.3)]); s.snows(1.5); a, b = differ('a new trail over a half filled one, snow all along', s)
 def filling(size, out):
     """One trail as it snows, 0, 1, 3 and 6 cm; the lower row caught while its rows are renewed in hard snowfall, half of them done."""
@@ -98,7 +138,7 @@ def filling(size, out):
         # 3 cm an hour, an hour a minute: what falls while all rows have their turn once, 6 bands a frame
         fall = 3 / 60 * (N / 16 / 6 / 60); s.c.update(_Lies=(d[0] + .01 * fall, *d[1:]), _Fill=(math.exp(-.006 * fall / FADE), 0, 0, 0))
         for k, g, rect, t in (('CSCompose', (N // 8, 96, 1), (-N // 2, -N // 2, N, 736), None), ('CSFine', (NF // 8, 88, 1), (-NF // 2, -NF // 2, NF, 640), 1)):
-            if t: s.fine(k, {'_Rect': rect, '_Own': (0, 640)}, g)
+            if t: s.fine(k, {'_Rect': rect}, g)
             else: run(FIELD + k, {**s.c, '_Rect': rect}, s.under(), s.out(), g, read=False)
         rows[1].append(picture(s, 'eye', 'dusk', 14 + cm, size, view)); print('%d cm: step between done and not done at most %.2f mm' % (cm, 1000 * np.abs(s.f[0].read()[..., 0] - old[0]).max()))
         s.c['_Fill'] = (1, 0, 0, 0)

@@ -10,6 +10,8 @@ ME = os.path.join(HERE, 'snow_far_picture.compute') + ':'; F.PICTURE = ME       
 VIEWS = {'zoom': (1.7, (.78, -.27, .2)), 'eye': (1.7, (.25, -.09, .55)), 'hill': (14, (.25, -.10, .55)), 'down': (1.9, (.1, -.42, .5)), 'far': (6, (.25, -.03, .25))}
 def drifts():
     d = Resource(device(), (256, 256), 'rg32f'); run(F.FIELD + 'CSDrifts', {}, {}, {'_DriftsOut': d}, read=False); return d
+def meadow(c, height=.55, per=60 * .05 * .75):
+    m = Resource(device(), (64, 1), 'rgba32f'); run(F.FIELD + 'CSMeadow', {**c, '_MeadowBlades': (height, .35, per, 0)}, {}, {'_MeadowOut': m}, (1, 1, 1), read=False); return m
 def trail(path, n=1024, texel=.5):
     """As SnowTrail.cs draws them."""
     v = np.zeros((n, n), 'f4'); i = (np.arange(n) + .5) * texel; i = np.where(i > n * texel / 2, i - n * texel, i); x, z = np.meshgrid(i, i)
@@ -21,8 +23,8 @@ def trail(path, n=1024, texel=.5):
 def picture(s, depth, view, kind, size, grass, T, at=(0, -1.5), thickest=.45, up=None):
     big = (size[0] * 2, size[1] * 2); y, look = VIEWS[view]; eye = (at[0], s.at(*at) + min(depth, 45) / 100 * .5 + (up or y), at[1]); d = device()
     c = {**s.c, **light(kind), **snow(depth), '_WorldSpaceCameraPos': eye, '_View': (*look, EXPOSURE), '_SkyWet': (0, 1, 1, .5), '_SkyWetAt': (1e5, 1, 0, 0), '_SnowFieldAt': (at[0], 19, at[1], 6),
-         '_SnowField': (*s.c['_SnowField'][:3], 1 if depth > .5 else 0), '_SnowFar': (thickest, 0, 0, 0), '_SnowTrailAt': (2, 1024, 1, 224), '_Grass': (.09, grass, 0, .6 if thickest else -.6)}
-    t = {**s.shown(), '_SnowGrain': F.grain_(), '_SnowDrifts': T[0], '_SnowTrail': T[1]}; o = {'_Out': Resource(d, big), '_Dist': Resource(d, big, 'r32u')}
+         '_SnowField': (*s.c['_SnowField'][:3], 1 if depth > .5 else 0), '_SnowFar': (thickest, 2 * look[2] / size[1], 0, 0), '_SnowMeadowAt': (14.4, 70, 0, grass > 0), '_SnowTrailAt': (2, 1024, 1, 224), '_Grass': (.09, grass, 0, .6 if thickest else -.6)}
+    t = {**s.shown(), '_SnowGrain': F.grain_(), '_SnowDrifts': T[0], '_SnowTrail': T[1], '_SnowMeadow': meadow(c)}; o = {'_Out': Resource(d, big), '_Dist': Resource(d, big, 'r32u')}
     run(ME + 'Main', c, t, o, (-(-big[0] // 8), -(-big[1] // 8), 1), tile=('_Tile', 20, 9), read=False)
     if grass > 0:
         for z in (0, 1): run(ME + 'Blades', {**c, '_Grass': (.09, grass, z, .6 if thickest else -.6)}, t, o, (195, 195, 1), tile=('_Tile', 20, 20), read=False)

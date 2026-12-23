@@ -17,7 +17,17 @@ MonoBehaviour:
   byHand: -1
   closedAt: 3
   softness: 0.75
-  sparkle: 0.8
+  glitter: 1
+  sparkle: 1
+  glints: 1.8
+  glintSize: 1.15
+  glintSpread: 1.5
+  glintReach: 130
+  glintColour: 0.6
+  glintFine: 0.5
+  glintContrast: 0
+  glintEvening: 0.25
+  glintOnGrass: 0.7
   surface: 1
   thickest: 0.45
   uneven: 0.5

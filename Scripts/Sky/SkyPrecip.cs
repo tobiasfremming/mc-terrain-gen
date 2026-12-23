@@ -80,7 +80,7 @@ public sealed class SkyPrecip
         bool can = s.precipitation && s.strength > 0f && w.Grid.Wettest > 0.02f;
         if (can && _cs != null && SkyWeather.Clouds.On) { Constants(f, s, w); Sweep(f, w, cmd, now); }
         else if (_maps[0] != null) FreeMaps();
-        if (!Curtains) Shader.SetGlobalVector(kOutSize, Vector4.zero);
+        if (!Curtains || !_mapReady) Shader.SetGlobalVector(kOutSize, Vector4.zero);
 
         Vector2 want = s.precipitation ? At(f.camera, w.Grid) : Vector2.zero;
         if (s.precipitation && SkyWeather.Clouds.On && w.Hand.Falls >= 0f) want = new Vector2(Mathf.Max(0f, w.Hand.rain), Mathf.Max(0f, w.Hand.snow));
@@ -102,7 +102,7 @@ public sealed class SkyPrecip
     GraphicsBuffer _groundBuffer;
     readonly Action<AsyncGPUReadbackRequest> _onRead;
     int _strip, _back, _generation;
-    bool _mapReady, _reading, _answered;
+    bool _mapReady, _reading, _answered, _whole;
     readonly float[] _base = new float[kRains];
     float _lowest = 100f;      // km, the lowest cloud that is not ice
     readonly float[] _groundData = new float[2 * Ground * Ground + 1];
@@ -114,8 +114,35 @@ public sealed class SkyPrecip
     static bool Ice(int kind) => kind == 5 || kind == 8 || kind == 9;
     static float Frac(double x) => (float)(x - Math.Floor(x));
 
+    // The wind that the land makes of the weather's. Under the clouds, 300 m over the ground, km/s: half of what the curtains lean with. It is the camera's for
+    // all of them, so it goes there in half a minute and nothing swings when the camera moves. _lift: up or down at the camera, m/s, for drops and flakes.
+    Vector2 _under, _underWanted;
+    float _underShare, _lift, _liftWanted;
+    int _windIn;
+    bool _hasUnder;
+    void TerrainWind(in SkyFrame f)
+    {
+        if (--_windIn <= 0)
+        {
+            _windIn = 8;
+            var wind = WindSystem.Active;
+            WindSample high = default;
+            _hasUnder = wind != null && wind.Sample(f.camera, 300f, out high);
+            if (_hasUnder)
+            {
+                _underWanted = new Vector2(high.velocity.x, high.velocity.z) * 0.001f;
+                if (_underShare <= 0f) _under = _underWanted;
+                wind.Sample(f.camera, 10f, out WindSample low); _liftWanted = Mathf.Clamp(low.velocity.y, -4f, 4f);
+            }
+            else _liftWanted = 0f;
+        }
+        _under = Vector2.Lerp(_under, _underWanted, 1f - Mathf.Exp(-f.dt / 25f));
+        _underShare = Mathf.MoveTowards(_underShare, _hasUnder ? 0.5f : 0f, f.dt / 40f);
+        _lift = Mathf.Lerp(_lift, _liftWanted, 1f - Mathf.Exp(-f.dt));
+    }
     void Constants(in SkyFrame f, SkyWeatherSettings s, SkyWeather w)
     {
+        TerrainWind(f);
         double x = f.camera.x * 0.001, y = f.camera.z * 0.001, inv = 1.0 / Mathf.Max(0.2f, s.snowFlurryScale);
         _lowest = 100f;
         for (int k = 0; k < kRains; k++) _g[k] = new Vector4(0f, 0f, 100f, 0f);
@@ -138,8 +165,9 @@ public sealed class SkyPrecip
             int by = SkyWeather.Clouds.Driven ? s_by[k] : s_byFixed[k];
             SkyCloudLayer d = SkyWeather.Clouds.Layer(by);
             // it falls behind the cloud: the prototype's 0.34 km a km, for a wind of 12 m/s
-            float speed = d.windKmPerS.magnitude;
-            Vector2 lean = speed > 1e-6f ? d.windKmPerS / speed * (0.34f * Mathf.Clamp(speed / 0.012f, 0f, 2f)) : Vector2.zero;
+            Vector2 carry = Vector2.Lerp(d.windKmPerS, _under, _underShare);
+            float speed = carry.magnitude;
+            Vector2 lean = speed > 1e-6f ? carry / speed * (0.34f * Mathf.Clamp(speed / 0.012f, 0f, 2f)) : Vector2.zero;
             _d[k] = new Vector4(lean.x, lean.y, 1f, 0f);
             Vector2 moved = SkyWeather.Clouds.Displacement(by);
             double a = x - moved.x, b = y - moved.y;
@@ -169,7 +197,10 @@ public sealed class SkyPrecip
             _groundBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2 * Ground * Ground + 1, 4);
             _strip = 0; _mapReady = false;
         }
-        if (now) { _strip = 0; _mapReady = false; }
+        // The clouds make their maps later in the frame than this. After a jump the map waits for them: made at once it rained out of the clouds from before, or
+        // out of all of the sky, until the strips had been round again.
+        if (now) { _strip = 0; _mapReady = false; _whole = true; return; }
+        now = _whole; _whole = false;
         int strips = MapSize / Strip, n = now ? strips : 1;
         cmd.SetComputeBufferParam(_cs, _reset, kGround, _groundBuffer);
         cmd.SetComputeBufferParam(_cs, _source, kGround, _groundBuffer);
@@ -364,6 +395,7 @@ public sealed class SkyPrecip
             tex = field.WindTexture != null && field.Origin.w > 0f;
             Vector4 g = field.GlobalVector; wind = new Vector3(g.x, 0f, g.y);
         }
+        wind.y = _lift;
         cmd.SetComputeVectorParam(_cs, kBoxMin, min);
         cmd.SetComputeVectorParam(_cs, kBoxSize, new Vector4(2f * s.reach, kHigh, 2f * s.reach, restart ? 1f : 0f));
         cmd.SetComputeVectorParam(_cs, kMove, new Vector4(Mathf.Min(f.dt, 0.05f), _share, pool, (float)(_seconds % 600.0)));

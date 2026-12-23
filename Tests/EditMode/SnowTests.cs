@@ -10,7 +10,7 @@ namespace TerrainGen.Tests
         {
             var s = Resources.Load<SnowSettings>("Snow/Snow");
             Assert.IsNotNull(s); Assert.IsNotNull(s.compute); Assert.IsNotNull(s.groundShader); Assert.IsNotNull(s.surfaceShader);
-            foreach (var k in new[] { "CSGrain", "CSDrifts", "CSCompose", "CSPress", "CSFine", "CSPressFine" }) Assert.IsTrue(s.compute.HasKernel(k), k);
+            foreach (var k in new[] { "CSGrain", "CSDrifts", "CSCompose", "CSPress", "CSFine", "CSPressFine", "CSMeadow" }) Assert.IsTrue(s.compute.HasKernel(k), k);
             Assert.AreEqual(-1f, s.byHand, "the asset must leave the depth to the weather");
         }
 
@@ -21,12 +21,6 @@ namespace TerrainGen.Tests
                 int a = SnowField.Axis(x);
                 Assert.AreEqual(0, a % SnowField.Step);
                 Assert.LessOrEqual(Mathf.Abs((a + SnowField.N / 2) * SnowField.Texel - x), 0.5f * SnowField.Step * SnowField.Texel + 1e-2f);
-                for (int b = 0; b < SnowField.N; b += SnowField.Band)
-                {
-                    int row = SnowField.WorldRow(b, a);
-                    Assert.IsTrue(row >= a && row + SnowField.Band <= a + SnowField.N, "a band stays in one piece in the window");
-                    Assert.AreEqual(b, ((row % SnowField.N) + SnowField.N) % SnowField.N);
-                }
             }
         }
 
@@ -54,6 +48,28 @@ namespace TerrainGen.Tests
             Assert.AreEqual(50, s.Gather(new Vector2(0f, 0f), new Vector2(300f, 2f), found));
             s.Fill = 1.0; for (int i = 0; i < 10; i++) s.Forget(SnowField.FadeOver);
             Assert.AreEqual(0, s.Count); Assert.AreEqual(0, s.Tiles);
+        }
+
+        // What comes into a window counts only once it is done, and nothing near is ever taken for done that is not.
+        [Test] public void Tiles_ThatCameIn_AreNotShown_BeforeTheyAreDone()
+        {
+            var t = new SnowTiles(SnowField.FineN, SnowField.FineStep, SnowField.FineTexel); float mid = 0.5f * SnowField.FineSide;
+            t.MoveTo(new Vector2Int(-768, -768)); Assert.AreEqual(0f, t.Clear(Vector2.zero)); float last = -1f;
+            for (int i; (i = t.Next(Vector2.zero, out float how)) >= 0; last = how) { Assert.GreaterOrEqual(how, last); Assert.LessOrEqual(t.Clear(Vector2.zero), how + 1e-4f); t.Done(i, 0.3f, 0.0); }
+            Assert.AreEqual(mid, t.Clear(Vector2.zero), 1e-3f); Assert.AreEqual(0, t.Open);
+            t.MoveTo(new Vector2Int(-640, -768)); Assert.AreEqual(12, t.Open);
+            Assert.AreEqual(mid - 1.5f, t.Clear(new Vector2(1.5f, 0f)), 1e-3f, "as far as the strip that came in");
+            t.MoveTo(new Vector2Int(-768, -768)); Assert.AreEqual(12, t.Open, "what went out and came back is not known either");
+            while (t.Open > 0) t.Done(t.Next(Vector2.zero, out _), 0.3f, 0.0);
+            t.Laid(0, 0.305f, false); Assert.AreEqual(0, t.Again); t.Laid(0, 0.32f, false); t.Laid(1, 0.3f, true); Assert.AreEqual(2, t.Again); Assert.AreEqual(mid, t.Clear(Vector2.zero), 1e-3f, "pressing again hides nothing");
+            Assert.IsTrue(t.Ready(t.Next(Vector2.zero, out _)));
+        }
+
+        [Test] public void Prints_OnAMuchTroddenPlace_StayFew()
+        {
+            var s = new SnowPrints(20000); var r = new System.Random(1);
+            for (int i = 0; i < 10000; i++) s.Add(At(3f * (float)r.NextDouble(), 3f * (float)r.NextDouble()));
+            Assert.Less(s.Count, 1500);
         }
 
         // The trail far off is the same whether one watched it being made or comes back to it.

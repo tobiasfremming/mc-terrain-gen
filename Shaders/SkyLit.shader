@@ -46,6 +46,7 @@ Shader "MarchingCubes/Sky Lit"
             #pragma shader_feature_local_fragment _EMISSION
             #pragma shader_feature_local_fragment _METALLICSPECGLOSSMAP
             #pragma shader_feature_local_fragment _OCCLUSIONMAP
+            #pragma shader_feature_local_fragment _MEADOW      // land with grass on it that nobody draws (WindLab's hills): under snow as white as snowy grass
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
             #pragma multi_compile_fragment _ _ADDITIONAL_LIGHT_SHADOWS
@@ -74,6 +75,9 @@ Shader "MarchingCubes/Sky Lit"
                 float3 nGeo = normalize(i.normalWS);
                 SkyWet rain = SkyWetness(d.positionWS, nGeo);
                 SkyWetPuddles(rain, d.positionWS, nGeo);
+            #if defined(_MEADOW)
+                SkySnowMeadow(rain, d.positionWS, nGeo, 1.0);
+            #endif
                 SkyWetAlbedo(rain, 0.85 * (1.0 - s.smoothness) * (1.0 - s.metallic), s.albedo);
 
                 // UniversalFragmentPBR of URP 17.2, with the clouds on the sun

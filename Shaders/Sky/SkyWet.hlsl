@@ -23,6 +23,10 @@ Texture2D<float4> _SkyWetMap;   // w wetness of the ground 0..1
 #include "SnowDepth.hlsl"       // how much lies where
 Texture2D<float2> _SnowGrain;   // the pattern it falls and melts in, 512 x 512 over 24 m, repeats: x for ground, y for leaves
 Texture2D<float2> _SnowDrifts;  // slopes of drifts, 256 x 256, repeats
+#ifndef SNOW_TERRAIN_LEAN
+Texture2D<float4> _SnowMeadow;  // of a meadow under 0.0126 i i cm of snow (CSMeadow of SnowField.compute), 64 x 1: x how much of the blades a level look meets, y how white they are, z their tips
+float4 _SnowMeadowAt;           // where the ground stands in for the blades: x from (m), y to, w 0: no grass known
+#endif
 #ifdef SKY_SNOW_NO_MIPS
 #define SKY_SNOW_MIP 0.0
 #define SKY_DRIFT_MIP 0.0
@@ -39,6 +43,9 @@ struct SkyWet
     float snow;      // how much of it snow covers
     float lit;       // 1: SkyWetFilm gives the snow its light, 0: the shader's own light on the whitened albedo
     float layer;     // m: it lies as a closed layer with drifts and trails in it
+#ifndef SNOW_TERRAIN_LEAN
+    float3 still;    // where it glitters, for what sways: xz its root, y m along it, so that the crystals sway with it. 0: the position itself
+#endif
 };
 
 float SkyWetNoise(float3 p)
@@ -132,8 +139,43 @@ void SkySnowThin(inout SkyWet w, float3 p, float3 n, float open)
         float d = SkySnowDepth(p) * open;
         [branch] if (d > 0.01)
         {
+#ifdef SNOW_TERRAIN_LEAN     // SandTerrain only
             float g = SkySnowGrain(p, distance(_WorldSpaceCameraPos, p)).y, x = d / (d + 0.7 * _SnowLook.w);
             w.snow = saturate((x * (1.0 + 0.004 * d) * (1.0 + (1.0 - x) * (1.1 - 2.6 * g)) - _SnowLook.z * 0.4 * g) * smoothstep(0.05, 0.60, n.y + 0.25 * (g - 0.5)));
+#else
+            float g = SkySnowGrain(p, distance(_WorldSpaceCameraPos, p)).y;
+            w.snow = saturate(SkySnowThinShare(d, g) * smoothstep(0.05, 0.60, n.y + 0.25 * (g - 0.5)));
+        }
+    }
+}
+
+// Meadow beyond its last blades. In a little snow they still stand out of it, so the land must not be white before they are buried. grass: how much of it grows
+// here, 0..1. The albedo under the snow has to be the grass's (GrassLabGround: GrassFarColor; the terrain's own meadow). Ground only, after SkyWetness.
+void SkySnowMeadow(inout SkyWet w, float3 p, float3 n, float grass)
+{
+    [branch] if (_SnowHere.w > 0.0 && _SnowMeadowAt.w > 0.0 && grass > 0.0)
+    {
+        float3 v = _WorldSpaceCameraPos - p; float away = length(v);
+        grass *= smoothstep(_SnowMeadowAt.x, _SnowMeadowAt.y, away) * (1.0 - SnowFieldNear(p.xz));
+        float cm = SkySnowDepth(p);
+        [branch] if (grass > 0.0 && cm > 0.01)
+        {
+            float x = min(sqrt(cm / 0.0126), 62.999); int i = (int)x;
+            float3 m = lerp(_SnowMeadow.Load(int3(i, 0, 0)).xyz, _SnowMeadow.Load(int3(i + 1, 0, 0)).xyz, x - i);
+            [branch] if (m.x > 0.0)
+            {
+                // from the side one sees grass, from above the snow between it
+                float up = max(dot(n, v) / away, 0.01);
+                float mip = clamp(log2(max(away, 1.0) * (0.0016 / 0.047) / sqrt(up)), 0.0, SKY_SNOW_MIP);
+                float2 g = SkySnowGrainAt(p.xz / 24.0, (int)mip);
+                float seen = grass * (1.0 - exp(-m.x * (0.35 + 1.5 * sqrt(1.0 - min(up * up, 1.0)) / up) * (0.4 + 1.2 * g.x)));
+                float white = lerp(m.z, m.y, sqrt(saturate(v.y / away)));      // blades stand upright on a slope too
+                // the speckle of tufts and gaps; the pattern's mips take it back as it grows too small to see. And where somebody went: green, and in deep snow white
+                white += min(white, 1.0 - white) * (3.6 * (g.y - 0.5) + 1.4 * (g.x - 0.5)) * (1.0 - 0.35 * frac(mip)) * saturate(6.0 * m.x);
+                white += SnowTrailOnce(p.xz, _WorldSpaceCameraPos.xz) * lerp(-0.75, 0.40, saturate(0.125 * cm - 0.25)) * white;
+                w.snow = lerp(w.snow, saturate(white), seen); w.layer *= 1.0 - seen; w.lit *= 1.0 - seen;     // it is in the albedo: lit as well it would count twice
+            }
+#endif
         }
     }
 }
@@ -220,6 +262,7 @@ float3 SkyWetSky(float3 r)
 
 // ---- snow: its light ------------------------------------------------------------------------------------------------------
 
+#ifdef SNOW_TERRAIN_LEAN
 // Single grains that mirror the sun, near and in the sun only. A grain is never smaller than 2.5 pixels, else TAA averages it away.
 float SkySnowSparkle(float3 p, float3 h, float away)
 {
@@ -229,6 +272,67 @@ float SkySnowSparkle(float3 p, float3 h, float away)
     q = frac((q.xxy + q.yzz) * q.zyx);
     float3 facet = 2.0 * q - 1.0; float s = dot(facet, h);      // how near its mirror is to the middle between eye and sun
     return smoothstep(0.985, 0.9995, s * abs(s) / max(dot(facet, facet), 1e-3)) * q.z * (1.0 - smoothstep(6.0, 15.0, away));
+#else
+// Glitter: flat crystals that mirror the sun, each for a narrow angle, so it stands still while eye and sun do and lives as one walks. They lie in cells of the
+// ground, one that shines in a cell, drawn as a round dot of two pixels whatever the distance: never smaller than TAA or the raster can hold. Cells grow with the
+// distance in steps of two, blended. Most lie nearly level: hence the band towards a low sun. Beyond the last dots only its sheen is left.
+// All that decides it comes from Snow.asset, so none of it needs a compile.
+float4 _SnowGlint;    // x how many, y how big (1: some two pixels), z how wide round the way of the sun, w m up to which there are single ones
+float4 _SnowGlintB;   // x how coloured 0..1, y how bright the small ones between are 0..1, z how much darker the snow lies between them 0..1, w how many more when the sun is low
+float SkySnowTwo(float2 v) { return dot(v, v); }
+// The crystals of one scale: one point in every cell, and only on it is there anything to do.
+float3 SkySnowGlints(float2 q, float2 along, float2 tilt, float pixel, float up, float each, float some, int k)
+{
+    float size = exp2(k + 1.0) / 512.0; float2 cell = floor(q / size);
+    uint r = (uint)cell.x * 0x8da6b343u ^ (uint)cell.y * 0xd8163841u ^ (uint)k * 0xcb1ab31fu; r ^= r >> 15; r *= 0x2c1b3c6du; r ^= r >> 13;
+    float2 e = q - (cell + 0.3 + (0.4 / 255.0) * float2(r & 255u, r >> 8 & 255u)) * size; e = float2(2.0 * e.x + e.y, 2.0 * e.y - e.x) * 0.2;
+    float spot = 1.0 - SkySnowTwo(float2(dot(e, along) * up, e.x * along.y - e.y * along.x) / pixel) / 4.4; float3 c = 0.0;
+    [branch] if (spot > 0.0)
+    {
+        float2 turn = tilt / each + float2(r >> 16 & 255u, r >> 24) * (7.0 / 255.0), which = round(turn);
+        r = (r ^ (uint)((int)which.x * 73 + (int)which.y * 1291 + 65536)) * 0x297a2d39u; r ^= r >> 14; r *= 0x8da6b343u;
+        float3 b = float3(r >> 8 & 255u, r >> 16 & 255u, r >> 24) / 255.0;
+        float big = b.y * b.y; big *= big * b.y; spot = 1.0 - (1.0 - spot) * lerp(1.8, 1.0, big);      // the many small ones are finer than the few big ones, but never less than a pixel and a half
+        [branch] if (spot > 0.0)
+        {
+            float shine = smoothstep(0.050, 0.015, length(turn - which) * each) * step(b.x, some) * (_SnowGlintB.y * (0.10 + 0.35 * b.y) + 1.7 * big);
+            float3 hue = saturate(abs(frac(b.z * 7.3 + float3(0.0, 0.667, 0.333)) * 6.0 - 3.0) - 1.0);     // hints of the rainbow
+            c = lerp(1.0, 0.25 + 1.5 * hue, _SnowGlintB.x * smoothstep(0.35, 0.65, b.z)) * (spot * spot * shine * 22.0);
+        }
+    }
+    return c;
+}
+// x 0..1 how much glitters in that direction, yz the slope of a crystal that shines now
+float3 SkySnowMany(float3 v, float3 n, float3 light)
+{
+    float3 h = light + v; float2 tilt = h.xz / max(h.y, 0.05);
+    float off = 1.0 + 1.6 / max(_SnowGlint.z * _SnowGlint.z, 0.01) * SkySnowTwo(tilt - n.xz / max(n.y, 0.2)), graze = 1.0 - 0.25 * dot(h, h);
+    return float3(max((0.6 + 1.4 * graze * graze * graze) / (off * off) - 0.05, 0.0), tilt);
+}
+// stands 1: blades and twigs. Height counts there, a place on the ground would be a line down them, and they face the eye, so nothing is foreshortened
+float3 SkySnowGlitter(float3 p, float3 at, float3 n, float3 light, float3 sun, float pressed, float stands)
+{
+    float3 v = _WorldSpaceCameraPos - p; float away = max(length(v), 0.1); v /= away;
+    float3 m = SkySnowMany(v, n, light); float many = m.x, up = max(dot(n, v), stands > 0.0 ? 1.0 : 0.03); float2 tilt = m.yz; float3 c = 0.0;
+    [branch] if (many > 0.0)
+    {
+        c = (0.22 * many * smoothstep(0.2, 0.9, away / _SnowGlint.w)).xxx;
+        float dots = 1.0 - smoothstep(0.5, 1.0, away / _SnowGlint.w);
+        [branch] if (dots > 0.0)
+        {
+            float pixel = away * (_SnowFar.y > 0.0 ? _SnowFar.y : 0.0011), level = max(log2(pixel * 7.6 * _SnowGlint.y * 512.0 / up), 1.0), k = floor(level), next = level - k;
+            pixel *= _SnowGlint.y;
+            float2 q = at.xz + stands * at.y * float2(0.83, 0.56); q -= 512.0 * floor(q / 512.0); q = float2(2.0 * q.x - q.y, q.x + 2.0 * q.y); q -= 512.0 * floor(q / 512.0);     // across the world's axes, or one sees rows
+            float2 along = v.xz / max(length(v.xz), 1e-3);
+            float each = lerp(0.26, 0.13, saturate(0.03 * away));     // how far apart the crystals of one cell are turned: far off, where there are fewer cells, more shine
+            float more = _SnowGlint.x * (1.0 + _SnowGlintB.w * smoothstep(0.50, 0.15, light.y)), dense = max(each / sqrt(max(more, 0.01)), 0.10); more *= dense * dense / (each * each); each = dense;     // more crystals in a cell, then more cells with some
+            float some = many * more * lerp(0.35, 1.3, saturate(12.0 * sun.g)) * (1.0 - 0.7 * pressed), over = saturate(5.0 * next - 4.0);     // the next scale comes in over the last fifth
+            c += SkySnowGlints(q, along, tilt, pixel, up, each, some * exp2(1.0 - 2.0 * next), (int)k) * (dots * (1.0 - over));      // as many of them on the screen at every distance
+            [branch] if (over > 0.0) c += SkySnowGlints(q, along, tilt, pixel, up, each, 2.0 * some, (int)k + 1) * (dots * over);
+        }
+    }
+    return c * sun;
+#endif
 }
 
 // The drifts the wind has laid, as a slope to lay on the normal; layer: m of snow. Two sizes, across each other so that neither is seen to repeat.
@@ -264,11 +368,20 @@ float3 SkySnowColor(float3 positionWS, float3 n, float3 light, float3 sun, float
                      + unity_SHC.rgb * (n.x * n.x - n.y * n.y), 0.0);
     float3 lit = sun * (wrapped * lerp(float3(0.80, 0.91, 1.0), 1.0, saturate(lam / max(wrapped, 1e-3)))) + sky * (occlusion * float3(0.96, 1.0, 1.04));
     float3 c = kSkySnow * lerp(1.0, float3(0.80, 0.85, 0.90), pressed) * lit;
+#ifdef SNOW_TERRAIN_LEAN
     [branch] if (_SnowLook.y * sun.g * lam > 0.0)
     {
         float3 v = _WorldSpaceCameraPos - positionWS;
         float away = length(v);
         [branch] if (away < 15.0) c += sun * (_SnowLook.y * saturate(2.0 * lam) * (1.0 - 0.6 * pressed) * 1.6 * SkySnowSparkle(positionWS, normalize(light + v / max(away, 1e-3)), away));
+#else
+    float glitter = _SnowLook.y * saturate(4.0 * lam) * (1.0 - 0.85 * _SnowLook.z);     // wet snow has none
+    [branch] if (glitter * sun.g > 1e-4)
+    {
+        // what the crystals throw to the eye is missing between them: on snow that is nearly white already they would not be seen otherwise
+        c *= 1.0 - _SnowGlintB.z * saturate(glitter) * (1.0 - pressed) * smoothstep(0.15, 0.55, light.y);
+        c += glitter * SkySnowGlitter(positionWS, positionWS, n, light, sun, pressed, 0.0);
+#endif
     }
     return c;
 }
@@ -276,7 +389,18 @@ float3 SkySnowColor(float3 positionWS, float3 n, float3 light, float3 sun, float
 // The snow over the lit colour; the arguments as for SkyWetFilm, which calls it.
 void SkySnowLight(inout SkyWet w, inout half3 color, float3 positionWS, float3 bumpWS, float3 normalWS, float3 light, float3 sun, float occlusion)
 {
+#ifdef SNOW_TERRAIN_LEAN
     float k = w.snow * w.lit;
+#else
+    float k = w.snow * w.lit, thin = w.snow - k;
+    // white in the albedo only: blades, twigs, the meadow far off. It glitters all the same, where the sun meets it
+    thin = saturate(2.0 * thin - 0.5) * _SnowSun.w * _SnowLook.y * (1.0 - 0.85 * _SnowLook.z) * saturate(4.0 * dot(normalWS, light));
+    [branch] if (thin * sun.g > 1e-4)
+    {
+        color += (half3)(thin * SkySnowGlitter(positionWS, dot(w.still, w.still) > 0.0 ? w.still : positionWS, float3(0.0, 1.0, 0.0), light, sun, 0.0, w.lit > 0.0 ? 0.0 : 1.0));     // ground is lit, if only a little
+        if (k <= 0.0) w.snow = 0.0;       // once only: the film calls this again
+    }
+#endif
     [branch] if (k > 0.0)
     {
         k = saturate(k + 5.0 * k * (1.0 - k) * (bumpWS.y - normalWS.y));       // what stands out of the ground comes through last

@@ -735,6 +735,7 @@ public partial class GpuFloraLab : MonoBehaviour
 
     void PublishFarColor()
     {
+        SnowSystem.Grass(settings.thinStart, settings.fadeEnd, settings.bladeHeight, settings.heightVariation, density * settings.densityScale, settings.bladeWidth);
         Shader.SetGlobalVector("_GrassFarBase", new Vector4(grassBase.r, grassBase.g, grassBase.b, 1f));
         Shader.SetGlobalVector("_GrassFarTip", new Vector4(grassTip.r, grassTip.g, grassTip.b, 1f));
         Shader.SetGlobalVector("_GrassFarRange", new Vector4(settings.thinStart, settings.fadeEnd, 0f, 0f));

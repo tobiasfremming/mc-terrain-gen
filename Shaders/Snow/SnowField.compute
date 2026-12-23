@@ -1,11 +1,13 @@
 // Soft snow round the viewer (Scripts/Snow/SnowField.cs, SNOW.md). Lengths in m.
 #pragma kernel CSGrain
 #pragma kernel CSDrifts
+#pragma kernel CSMeadow
 #pragma kernel CSCompose
 #pragma kernel CSPress
 #pragma kernel CSFine
 #pragma kernel CSPressFine
 #include "SnowField.hlsl"
+#include "SnowBlade.hlsl"
 
 float SnHash(int2 c, int seed)
 {
@@ -17,7 +19,7 @@ float SnHash(int2 c, int seed)
 float SnNoise(float2 p, int wrap, int seed)
 {
     int2 i = (int2)floor(p); float2 f = p - i; f = f * f * (3.0 - 2.0 * f); int2 j = i + 1;
-    if (wrap > 0) { i = (int2)((uint2)i % (uint)wrap); j = (int2)((uint2)j % (uint)wrap); }
+    if (wrap > 0) { i = (int2)((uint2)i % (uint)max(wrap, 1)); j = (int2)((uint2)j % (uint)max(wrap, 1)); }
     return lerp(lerp(SnHash(i, seed), SnHash(int2(j.x, i.y), seed), f.x), lerp(SnHash(int2(i.x, j.y), seed), SnHash(j, seed), f.x), f.y);
 }
 
@@ -49,6 +51,27 @@ void CSDrifts(uint3 id : SV_DispatchThreadID)
 {
     const float e = 1.0 / 256.0; float2 u = id.xy * e;
     _DriftsOut[id.xy] = float2(SnDrift(u + float2(e, 0)) - SnDrift(u - float2(e, 0)), SnDrift(u + float2(0, e)) - SnDrift(u - float2(0, e))) * (0.045 / (2.0 * e));
+}
+
+// What still stands out of so much snow (SkySnowMeadow): a thousand made-up blades of the meadow for every depth, by the numbers the drawn ones have.
+RWTexture2D<float4> _MeadowOut;
+float4 _MeadowBlades;       // x height (m), y how much it varies (share), z blades a m2 x their mean width (1 / m)
+[numthreads(64, 1, 1)]
+void CSMeadow(uint3 id : SV_DispatchThreadID)
+{
+    float cm = 0.0126 * id.x * id.x, layer = SnowLayer(cm), area = 0.0, white = 0.0, tips = 0.0, tip = 0.0;
+    [loop] for (int i = 0; i < 1024; i++)
+    {
+        float4 r = frac((i + 0.5) * float4(0.8191725, 0.6710436, 0.5497005, 0.4503000)); float tall = frac((i + 0.5) * 0.3688703);
+        float h = _MeadowBlades.x * (1.0 - _MeadowBlades.y + 2.0 * _MeadowBlades.y * r.x) * lerp(0.7, 1.15, tall), tuft = lerp(0.5, r.y, 0.85), load = SnowBladeLoad(cm, h, tuft, r.z);
+        float stands = SnowBladeStands(h, SnowBladeBow(load), SnowBladeLie(load)), top = stands * (cm > 0.2 ? SnowBladeShows(stands, layer) : 1.0), out0 = max(top - layer, 0.0);
+        float t = lerp(layer / max(top, 1e-3), 1.0, r.w);
+        float is = SnowBladeWhite(cm, saturate(SkySnowThinShare(cm, 0.35 + 0.3 * r.y)), t), high = out0 * exp(24.0 * (t * top - layer - 0.2));
+        area += out0; white += out0 * is; tips += high; tip += high * is;
+    }
+    // white blades stand in each other's shade and are darker than level snow: measured with Tools~/SkyHarness/snow_far_picture.py --strip
+    float shade = lerp(0.86, 0.68, saturate(0.25 * cm));
+    _MeadowOut[uint2(id.x, 0)] = float4(area * (0.64 / 1024.0) * _MeadowBlades.z, shade * white / max(area, 1e-4), shade * tip / max(tips, 1e-6), 0.0);
 }
 
 // ---- the surface ----------------------------------------------------------------------------------------------------------
@@ -148,10 +171,14 @@ void CSCompose(uint3 id : SV_DispatchThreadID)
 }
 
 // ---- a foot, a belly, a ball ----------------------------------------------------------------------------------------------
-float4 _Foot;       // xyz the middle of its underside, w radius
-float4 _FootTo;     // xy from there to its two ends (a line, for long feet and bodies on the move), z how much of the snow it leaves lying, w how high the rim, share of the depth
-float4 _FootShape;  // x 0 a round body, 1 a boot, 2 what a foot drags behind it (deepest at the first end), 3 a paw; y the side it is on, -1 left, 1 right; z toes; w a number of its own
-float4 _FootWas;    // x how deep the snow was when it was pressed (m, as _Lies.x), 0: as now; y what is left of it since then 0..1
+// What is pressed in one go: _List.y of _Feet from _List.x on, in the order they were made.
+struct SnFoot { float4 foot, to, shape, was; };
+StructuredBuffer<SnFoot> _Feet;
+int2 _List;
+static float4 _Foot;       // xyz the middle of its underside, w radius
+static float4 _FootTo;     // xy from there to its two ends (a line, for long feet and bodies on the move), z how much of the snow it leaves lying, w how high the rim, share of the depth
+static float4 _FootShape;  // x 0 a round body, 1 a boot, 2 what a foot drags behind it (deepest at the first end), 3 a paw; y the side it is on, -1 left, 1 right; z toes; w a number of its own
+static float4 _FootWas;    // x how deep the snow was when it was pressed (m, as _Lies.x), 0: as now; y what is left of it since then 0..1; z 1 = still going down, pressed again next frame; w how far from its middle it changes anything (m)
 
 float SnCone(float2 q, float3 a, float3 b) { float2 d = b.xy - a.xy; float t = saturate(dot(q - a.xy, d) / dot(d, d)); return length(q - a.xy - d * t) - lerp(a.z, b.z, t); }
 float SnMin(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - 0.25 * h * h * k; }
@@ -194,29 +221,33 @@ float SnThen(float2 p, float g)
     return k;
 }
 
+// How far a wall leans out: steep in a little snow, in deep snow it slides in.
+float SnWall(float deep) { return 0.42 * min(deep, 0.12) + 0.80 * max(deep - 0.12, 0.0); }
+
 // The press (m) that comes out of the press that was, under this foot.
 float SnPrint(float2 p, float now, float g, float press, bool fine)
 {
     float fresh = now * SnThen(p, g), r = _Foot.w, own = 7.3 * _FootShape.w, shallow, d = SnOutline(p, fine, shallow);
     // what is left under it is packed; its underside, or that, whichever is higher
-    float left = max(min(_FootTo.z * fresh, 0.5), min(clamp(0.22 * fresh, 0.015, 0.03), 0.6 * fresh));
+    // deep snow bears before one is through it: a firm floor, a little uneven
+    float left = max(min(_FootTo.z * fresh, 0.5), min(clamp(0.22 * fresh, 0.015, 0.03) + max(fresh - 0.14, 0.0) * (0.22 + 0.16 * SnNoise(p * 2.6, 0, 30)), 0.6 * fresh));
     float want = max(_Foot.y, g + left) - (g + fresh);
     if (want >= 0.0) return press;
     want *= 1.0 - shallow;
-    float deep = -want, wall, f;
+    float deep = -want, wall, f, rough = 1.0 / (1.0 + 7.0 * max(deep - 0.06, 0.0));      // on a long wall crumbs would be ribs
     [branch] if (_FootShape.x == 0.0 || !fine && _FootShape.x == 3.0)
     {
         // a round body has no edge: a bowl, and neither its path nor its load is quite even
-        d += r * 0.30 * (SnNoise(p * 0.8 / max(r, 0.05) + own, 0, 23) - 0.5) + 0.02 * (SnNoise(p * 14.0, 0, 21) - 0.5);
+        d += r * 0.30 * (SnNoise(p * 0.8 / max(r, 0.05) + own, 0, 23) - 0.5) + 0.02 * rough * (SnNoise(p * 14.0, 0, 21) - 0.5);
         wall = 0.05 + 0.55 * deep; f = 1.0 - smoothstep(-0.85 * r, wall, d);
         want *= 0.88 + 0.24 * (SnNoise(p * 1.1 / max(r, 0.05) + own, 0, 24) - 0.5);
     }
-    else if (!fine || _FootShape.x == 2.0) { wall = 0.035 + 0.55 * deep; f = 1.0 - smoothstep(-0.5 * r, wall, d + 0.036 * (SnNoise(p * 14.0, 0, 21) - 0.5)); }
+    else if (!fine || _FootShape.x == 2.0) { wall = 0.035 + 0.13 * min(deep, 0.12) + SnWall(deep); f = 1.0 - smoothstep(-0.5 * r, wall, d + 0.036 * rough * (SnNoise(p * 14.0, 0, 21) - 0.5)); }
     else
     {
         // crisp where the foot stood, then a wall that leans out and crumbles more and more
-        wall = 0.020 + 0.42 * deep; float s = saturate(d / wall);
-        d += 0.004 * (SnNoise(p * 95.0, 0, 25) - 0.5) + (0.022 * (SnNoise(p * 17.0, 0, 26) - 0.5) + 0.006 * (SnNoise(p * 60.0, 0, 27) - 0.5)) * s;
+        wall = 0.020 + SnWall(deep); float s = saturate(d / wall);
+        d += 0.004 * (SnNoise(p * 95.0, 0, 25) - 0.5) + (0.022 * (SnNoise(p * 17.0, 0, 26) - 0.5) + 0.006 * (SnNoise(p * 60.0, 0, 27) - 0.5)) * (s * rough);
         f = 1.0 - saturate((d + 0.004) / wall); f *= sqrt(f);
         want = min(want + 0.007 * smoothstep(0.55, 0.9, SnNoise(p * 48.0 + own, 0, 28)) * step(d, 0.0) * saturate(deep * 20.0), 0.0);      // crumbs that fell in
     }
@@ -225,7 +256,28 @@ float SnPrint(float2 p, float now, float g, float press, bool fine)
     if (fine) lumps = 0.8 * lumps + 0.2 * SnNoise(p * 34.0, 0, 29);
     bool smooth0 = press > -0.004 * e;
     float shape = e * (want * f + (smooth0 ? ring * min(_FootTo.w * deep, 0.035) * (0.35 + 0.65 * lumps) : 0.0));
-    return max(shape < 0.0 ? min(press, shape) : smooth0 ? max(press, shape) : press, -now);
+    [branch] if (_FootWas.z > 0.5) return max(shape < 0.0 ? min(press, shape) : smooth0 ? max(press, shape) : press, -now);
+    // Every foot shakes down what stands round it, broken snow more than whole, and no edge is left between two pits: in the end a trodden, lumpy floor, a little
+    // higher than the last foot went. So the order counts, and that every print is made once: SnowField.cs does a place again from memory when a foot has come to rest.
+    float bed = min(-e * (fresh - left - min(0.18 * fresh, 0.045)), 0.0), part = smoothstep(min(0.10 + 0.9 * fresh, 0.45), 0.0, d);
+    press = min(press, lerp(press, bed, part * (0.15 + 0.17 * saturate(press / min(bed, -1e-4)))));
+    [branch] if (shape < 0.0)
+    {
+        float k = 0.9 * min(-press, -shape), low = min(press, shape), h = saturate(1.0 - abs(press - shape) / max(k, 1e-5));
+        press = min(low, max(low - 0.25 * h * h * k, bed));
+    }
+    else if (smooth0) press += shape;
+    return max(press, -now);
+}
+
+float SnPrints(float2 p, float now, float g, float press, bool fine)
+{
+    [loop] for (int i = _List.x; i < _List.x + _List.y; i++)
+    {
+        _Foot = _Feet[i].foot; _FootWas = _Feet[i].was; float2 q = abs(p - _Foot.xz);
+        [branch] if (max(q.x, q.y) < _FootWas.w && _Foot.y >= g - 0.6) { _FootTo = _Feet[i].to; _FootShape = _Feet[i].shape; press = SnPrint(p, now, g, press, fine); }      // lower: that foot is in a cave, this snow lies on the hill above
+    }
+    return press;
 }
 
 [numthreads(8, 8, 1)]
@@ -236,13 +288,11 @@ void CSPress(uint3 id : SV_DispatchThreadID)
     float thick = _ThickOut[c], press = _PressOut[c], fresh = thick - press;
     if (thick <= 0.0 || fresh <= 0.004) return;
     float g = _TopOut[c] + SnDive(thick) - thick;
-    if (_Foot.y < g - 0.6) return;      // that foot is in a cave, this snow lies on the hill above
-    SnWrite(c, g, fresh, SnPrint(p, fresh, g, press, false));
+    SnWrite(c, g, fresh, SnPrints(p, fresh, g, press, false));
 }
 
 // ---- the fine window ------------------------------------------------------------------------------------------------------
 RWTexture2D<float> _FineTopOut, _FinePressOut;
-int2 _Own;      // the rows (in _Rect) that age now; the others only follow the snow they lie in
 
 int2 SnWrapFine(int2 t) { return SnowWrap(t, (int)_SnowFine.y); }
 // The untrodden surface and its depth, through a curve without a kink: bilinear, the big texels show as facets.
@@ -264,7 +314,7 @@ void CSFine(uint3 id : SV_DispatchThreadID)
 {
     if (any((int2)id.xy >= _Rect.zw)) return;
     int2 t = _Rect.xy + (int2)id.xy, c = SnWrapFine(t); float2 b = SnBase((t + 0.5) * _SnowFine.x);
-    float press = _Fill.z < 0.5 ? _FinePressOut[c] * ((int)id.y >= _Own.x && (int)id.y < _Own.y ? _Fill.x : 1.0) : 0.0;
+    float press = _Fill.z < 0.5 ? _FinePressOut[c] * _Fill.x : 0.0;
     SnWriteFine(c, b, max(press, -b.y));
 }
 
@@ -273,6 +323,6 @@ void CSPressFine(uint3 id : SV_DispatchThreadID)
 {
     if (any((int2)id.xy >= _Rect.zw)) return;
     int2 t = _Rect.xy + (int2)id.xy, c = SnWrapFine(t); float2 p = (t + 0.5) * _SnowFine.x, b = SnBase(p); float g = b.x - b.y;
-    if (b.y <= 0.004 || _Foot.y < g - 0.6) return;
-    SnWriteFine(c, b, SnPrint(p, b.y, g, _FinePressOut[c], true));
+    if (b.y <= 0.004) return;
+    SnWriteFine(c, b, SnPrints(p, b.y, g, _FinePressOut[c], true));
 }

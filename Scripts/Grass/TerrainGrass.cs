@@ -46,6 +46,8 @@ public class TerrainGrass : MonoBehaviour
     public GrassSystem System => _sys;
     public int Starved { get; private set; }  // chunks that wanted a slot this frame and found the pool full
 
+    static readonly int kSnowGrows = Shader.PropertyToID("_SnowGrows"), kSnowGrowsAt = Shader.PropertyToID("_SnowGrowsAt");
+    readonly Vector4[] _grows = new Vector4[GrassSystem.BiomeParams.MaxBiomes];
     void OnEnable() { TerrainTuning.Changed += OnTuningChanged; }
 
     void OnDisable()
@@ -97,6 +99,14 @@ public class TerrainGrass : MonoBehaviour
         wf.target = v;
         wf.eyeHeight = 0f;
         EnsureViewerBender(v);
+        if (planet == null)     // where grass grows, for the ground beyond it under snow (SandTerrain.shader)
+        {
+            float most = 0f; for (int i = 0; i < _grows.Length; i++) most = Mathf.Max(most, _biome.table[i].x);
+            for (int i = 0; i < _grows.Length; i++) { var b = _biome.table[i]; _grows[i] = new Vector4(most > 0f ? b.x / most : 0f, b.y, b.z, 0f); }
+            Shader.SetGlobalVectorArray(kSnowGrows, _grows);
+            Shader.SetGlobalVector(kSnowGrowsAt, new Vector4(Mathf.Cos(settings.slopeEndDeg * Mathf.Deg2Rad), Mathf.Cos(settings.slopeStartDeg * Mathf.Deg2Rad), 0f, 0f));
+            if (most > 0f) SnowSystem.Grass(settings.thinStart, settings.fadeEnd, settings.bladeHeight, settings.heightVariation, most * settings.densityScale, settings.bladeWidth);
+        }
         _sys.Render(cam, v.position, planetCenter, _biome, _slotList, gameObject.layer);
         _status = "OK";
     }

@@ -20,6 +20,12 @@ using UnityEngine;
 //               their own low-pass (mean + first harmonic: a plain k-flute, LobeFade), so LOD1 / LOD2 keep the mean
 //               radius and never alias the clefts; stems get >= 8 sides per strand at LOD0 and 4 at LOD1 (SplitSides, up
 //               to 48), LOD2 keeps its own (a round trunk at the mean radius).
+//               Uneven strands (Task 3d, splitStrandVariation v > 0): cleft j sits at its even angle + 0.2 v x spacing x
+//               (2 hash - 1) + a wander 0.15 v x spacing x n(along) (ShrubGnarl.RateNoise, wavelength gnarlTwistWavelength),
+//               so strands differ in width (>= 1 - 0.7 v of the even one) and drift round the stem; a strand's petal runs
+//               over its own angular span (P = Petal(sin(pi x)), x 0..1 between its clefts), and each cleft has its own
+//               depth d_j in [1 - 0.65 v, 1]: P' = 1 - d (1 - P) on the half strand next to it (a shallow cleft = two
+//               strands fused along that seam). v = 0 is the even split above, bit for bit.
 // Everything defaults OFF (ShrubBuildSettings "Trunk sections"): an inactive section leaves EmitRing on its old
 // arithmetic, so the hazel and the bramble build bit for bit as before (identity_digest.py).
 internal static class ShrubTrunk
@@ -42,6 +48,11 @@ internal static class ShrubTrunk
         public float splitDepth;        // 0..1
         public float splitPhase;        // radians: a strand's crest
         public float splitA0, splitA1;  // metres from the axis start: the span
+        public float splitVariation;    // uneven strands (Task 3d): 0 = even
+        public float[] splitCleft;      // per cleft: base angle (radians, sorted, phase included)
+        public float[] splitCleftDepth; // per cleft: depth factor 1 - 0.65 v .. 1
+        public uint splitHash;          // the wander streams
+        public float splitHalfWave;     // metres per wander knot
     }
 
     // the split's petal shape (stems, Task 3b): the cleft is cut flat at SplitCleft of the rose (about one LOD0 ring step
@@ -49,6 +60,9 @@ internal static class ShrubTrunk
     // section swells by SplitSwell at full depth (the strands spread)
     const float SplitCleft = 0.2f, SplitWeb = 0.1f, SplitSwell = 0.35f, SplitBlend = 0.3f;
     internal const int SplitMaxSides = 48;
+    // uneven strands: base cleft offset, wander (x the even spacing x variation), shallowest cleft (1 - this x variation)
+    const float SplitJitter = 0.2f, SplitWander = 0.15f, SplitShallow = 0.65f;
+    internal const float SplitNarrowest = 2f * (SplitJitter + SplitWander);   // the narrowest strand: 1 - this x variation
     // mean and first harmonic (cos k a) of the petal profile P(|cos(k a / 2)|): its low-pass, the plain flute
     static readonly float SplitMean, SplitHarm1;
 
@@ -114,6 +128,27 @@ internal static class ShrubTrunk
                 a.splitDepth = Mathf.Clamp01(s.splitDepth);
                 a.splitPhase = Hash01(Hash(h, 0x5A17u)) * 2f * Mathf.PI;
                 a.splitA0 = a0; a.splitA1 = a1;
+                float v = Mathf.Clamp01(s.splitStrandVariation);
+                if (v > 0f)
+                {
+                    int k = a.splitStrands;
+                    float sp = 2f * Mathf.PI / k;
+                    a.splitVariation = v;
+                    a.splitCleft = new float[k];
+                    a.splitCleftDepth = new float[k];
+                    a.splitHash = Hash(h, 0x5A18u);
+                    a.splitHalfWave = 0.5f * Mathf.Max(0.05f, s.gnarlTwistWavelength);
+                    // cleft depths on a ladder from full to the shallowest (1 - 0.65 v), turned by a random offset, so every
+                    // seed has both a deep and a near-fused seam
+                    float off = Hash01(Hash(a.splitHash, 0x1Fu));
+                    for (int j = 0; j < k; j++)
+                    {
+                        // the even clefts lie half a strand off the crest at splitPhase (|cos(k psi / 2)| = 0)
+                        a.splitCleft[j] = a.splitPhase + (j + 0.5f) * sp + SplitJitter * v * sp * (2f * Hash01(Hash(a.splitHash, 0x10u + (uint)j)) - 1f);
+                        float q = Mathf.Repeat((j + 0.3f * Hash01(Hash(a.splitHash, 0x20u + (uint)j))) / k + off, 1f);
+                        a.splitCleftDepth[j] = 1f - SplitShallow * v * q;
+                    }
+                }
             }
         }
         a.active = a.ridgeDepth > 0f || a.buttressFlare > 0f || a.forkSwell > 0f || a.splitStrands > 0;
@@ -141,18 +176,55 @@ internal static class ShrubTrunk
     {
         float e = SplitWeight(in a, alongFromStart);
         if (e <= 0f) return 0f;
+        if (a.splitVariation > 0f)
+        {
+            StrandAt(in a, ang, alongFromStart, out float x, out float d);
+            return e * d * (1f - Petal(Mathf.Sin(Mathf.PI * x)));
+        }
         return e * (1f - Petal(Mathf.Abs(Mathf.Cos(0.5f * a.splitStrands * (ang - a.splitPhase)))));
     }
 
-    // the split's radius multiplier (1 at e = 0)
-    static float SplitScale(in AxisSection a, float e, float ang, int sides)
+    // Uneven strands: where ang lies within its strand (x 0 at the cleft below, 1 at the one above, going round) at
+    // alongFromStart, and the depth factor of the nearer cleft.
+    internal static void StrandAt(in AxisSection a, float ang, float alongFromStart, out float x, out float depth)
     {
         int k = a.splitStrands;
-        float psi = ang - a.splitPhase;
-        float P = Petal(Mathf.Abs(Mathf.Cos(0.5f * k * psi)));
+        float sp = 2f * Mathf.PI / k, wa = SplitWander * a.splitVariation * sp;
+        // cleft angles now (base + wander), as offsets from cleft 0 in [0, 2 pi): sorted, gaps >= (1 - 0.7 v) sp
+        float c0 = a.splitCleft[0] + wa * ShrubGnarl.RateNoise(Hash(a.splitHash, 0x30u), alongFromStart / a.splitHalfWave);
+        float rel = Mathf.Repeat(ang - c0, 2f * Mathf.PI);
+        float lo = 0f, hi = 2f * Mathf.PI; int jl = 0, jh = 0;
+        for (int j = 1; j < k; j++)
+        {
+            float cj = a.splitCleft[j] + wa * ShrubGnarl.RateNoise(Hash(a.splitHash, 0x30u + (uint)j), alongFromStart / a.splitHalfWave) - c0;
+            if (cj <= rel) { lo = cj; jl = j; }
+            else { hi = cj; jh = j; break; }
+        }
+        x = Mathf.Clamp01((rel - lo) / Mathf.Max(1e-6f, hi - lo));
+        depth = x < 0.5f ? a.splitCleftDepth[jl] : a.splitCleftDepth[jh];
+    }
+
+    // the split's radius multiplier (1 at e = 0)
+    static float SplitScale(in AxisSection a, float e, float ang, int sides, float alongFromStart)
+    {
+        int k = a.splitStrands;
         float full = Mathf.Clamp01((sides / (float)k - 4f) / 4f);
-        if (full < 1f)
-            P = Mathf.Lerp(SplitMean + SplitHarm1 * LobeFade(k, sides) * Mathf.Cos(k * psi), P, full);
+        float P;
+        if (a.splitVariation > 0f)
+        {
+            // uneven strands: the petal over the strand's own span (cos(k psi) = -cos(2 pi x) there), each cleft its depth
+            StrandAt(in a, ang, alongFromStart, out float x, out float d);
+            P = Petal(Mathf.Sin(Mathf.PI * x));
+            if (full < 1f) P = Mathf.Lerp(SplitMean - SplitHarm1 * LobeFade(k, sides) * Mathf.Cos(2f * Mathf.PI * x), P, full);
+            P = 1f - d * (1f - P);
+        }
+        else
+        {
+            float psi = ang - a.splitPhase;
+            P = Petal(Mathf.Abs(Mathf.Cos(0.5f * k * psi)));
+            if (full < 1f)
+                P = Mathf.Lerp(SplitMean + SplitHarm1 * LobeFade(k, sides) * Mathf.Cos(k * psi), P, full);
+        }
         return (1f + SplitSwell * e) * ((1f - e) + e * (SplitWeb + (1f - SplitWeb) * P));
     }
 
@@ -205,7 +277,7 @@ internal static class ShrubTrunk
         if (a.splitStrands > 0)
         {
             float e = SplitWeight(in a, alongFromStart);
-            if (e > 0f) scale *= SplitScale(in a, e, ang, sides);   // after the floor: the clefts reach the web
+            if (e > 0f) scale *= SplitScale(in a, e, ang, sides, alongFromStart);   // after the floor: the clefts reach the web
         }
         return scale;
     }
