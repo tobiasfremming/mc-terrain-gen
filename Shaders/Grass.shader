@@ -2122,9 +2122,11 @@ Shader "MarchingCubes/Grass"
                 SkyWet rain = SkyWetEven(posWS, (float3)i.up);
                 [branch] if (rain.snow > 0.0)
                 {
-                    // a dusting lies on the tips, more of it on all of the blade; a frozen one is pale all over, a trodden one has lost most of it
+                    // a dusting lies on the tips, more of it on all of the blade; a frozen one is pale all over
                     float x = saturate(0.09 * SkySnowDepth(posWS));
-                    rain.snow = saturate(rain.snow * lerp(0.15 + 1.35 * t * t, 1.1, x)) * (1.0 - 0.55 * saturate(-i.misc.w));
+                    rain.snow = saturate(rain.snow * lerp(0.15 + 1.35 * t * t, 1.1, x));
+                    // a trodden one has lost much of it and has crumbs pressed into it, else it lies there as if cut out
+                    [branch] if (i.misc.w < 0.0h) rain.snow = lerp(rain.snow, saturate(5.0 * x) * (0.30 + 0.60 * smoothstep(0.40, 0.62, SkySnowGrain(posWS, distance(_WorldSpaceCameraPos, posWS)).y)), saturate(-i.misc.w));
                     rain.snow = max(rain.snow, 0.80 * saturate(i.misc.w) * (0.7 + 0.3 * t));
                     rain.snow = lerp(rain.snow, 1.0, 0.85 * i.faceNFar.w * x);      // far off it is one with the snow beyond
                     n = (half3)normalize(lerp(nS, (float3)i.up, 0.65 * rain.snow));      // what lies on it faces the sky

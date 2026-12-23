@@ -31,6 +31,7 @@ public static class Program {
       Console.WriteLine("     digest " + Digest(d).ToString("X16"));
       TubeVerts(d);
       Habit(d);
+      Trunk(d, s);
       if (d.Parts.Length > 0) Parts(d, s);
       if (s.shellInner > 0f) CoreModel(d, s, skel, seed);
       if (seed == vseeds[0]) TubeChecks(d, s);
@@ -118,6 +119,30 @@ public static class Program {
             if (o > 0f) { outBox++; worstOut = Math.Max(worstOut, o); } else minSlack = Math.Min(minSlack, -o); } } }
     Console.WriteLine($"     TUBEBOX outside {outBox} worst {worstOut * 1000f:F3} mm (rest, 20 m/s, 30 m/s gusts{(Species.TipClearance > 0f ? $", 6 ground-clamped 30 m/s poses, max bend {clampBend:F2} rad" : "")}; bins 0-1)");
     Console.WriteLine($"     TUBETEST rings {rings} (sunk {sunk}) worst centre {wc * 1000f:F4} mm radius {wr * 1000f:F4} mm at {at} | joints {joints} bad {bad} order {order} (wind moved them up to {moved * 100f:F1} cm) | leaf base {wl * 1000f:F3} mm | NaN {nanT}");
+  }
+
+  // GPU trees Task 2 (2026-12-23): trunk sections on the first stem (segment 0's axis): its level-0 ring sides per bark LOD,
+  // max/min radius about the centroid of its LOD0 ring nearest 1.3 m up, and the buttress ratio = the max radius of its
+  // lowest ring above the stem base over that of its ring nearest buttressHeightRadii x base radius up (1.00-ish: round).
+  static void Trunk(ShrubData d, ShrubBuildSettings s) {
+    var rings = new List<(int sides, Vector3 c, float mx, float mn)>[3];
+    var geos = new[] { d.BarkGeometry, d.BarkLodGeometry[0], d.BarkLodGeometry[1] };
+    for (int l = 0; l < 3; l++) { var g = geos[l]; var list = new List<(int, Vector3, float, float)>(); int n = g.Positions.Length;
+      for (int i = 0; i < n;) {
+        if (g.Uv0[i].z == 0f) { i++; continue; }
+        int j = i + 1; while (j < n && g.Uv1[j] == g.Uv1[i] && g.Uv0[j].y == g.Uv0[i].y && g.Uv0[j].z != 0f) j++;
+        int sides = j - i - 1, sg = (int)(g.Uv1[i].x + 0.5f);
+        if (sides >= 3 && g.Uv1[i].z == 0f && d.Segments[sg].axisStart == 0) {
+          Vector3 c = Vector3.zero; for (int k = 0; k < sides; k++) c += g.Positions[i + k]; c /= sides;
+          float mx = 0f, mn = 1e9f; for (int k = 0; k < sides; k++) { float r = (g.Positions[i + k] - c).magnitude; mx = Math.Max(mx, r); mn = Math.Min(mn, r); }
+          list.Add((sides, c, mx, mn)); }
+        i = j; }
+      rings[l] = list; }
+    float y0 = d.Segments[0].Pivot.y, r0 = d.Segments[0].axisRadius0.w;
+    (int sides, Vector3 c, float mx, float mn) Near(List<(int, Vector3, float, float)> L, float y) { var best = L[0]; foreach (var x in L) if (Math.Abs(x.Item2.y - y) < Math.Abs(best.Item2.y - y)) best = x; return best; }
+    var at13 = Near(rings[0], y0 + 1.3f); var up = Near(rings[0], y0 + s.buttressHeightRadii * r0);
+    var low = up; bool have = false; foreach (var x in rings[0]) if (x.c.y > y0 + 1e-4f && (!have || x.c.y < low.c.y)) { low = x; have = true; }
+    Console.WriteLine($"     trunk: sides L0 {rings[0][0].sides} L1 {rings[1][0].sides} L2 {rings[2][0].sides} | ring max/min at 1.3 m {at13.mx / Math.Max(1e-9f, at13.mn):F2} | buttress ratio {low.mx / Math.Max(1e-9f, up.mx):F2}");
   }
 
   // Bramble (2026-12-22) habit stats, printed for every species: canes and rooted tips (tip end height: the species'

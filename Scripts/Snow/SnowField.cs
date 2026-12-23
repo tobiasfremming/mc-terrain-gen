@@ -14,7 +14,8 @@ public sealed class SnowField
     public const int FineN = 1536, FineStep = 128;
     public const float FineTexel = Texel / 4f, FineSide = FineN * FineTexel, FineReach = 7f;
     public const float FadeOver = 0.04f;        // m of filling after which a third of a print is left. A share, not so many mm: see CSCompose
-    const int Bands = N / Band, MaxFeet = 32, MaxAgain = 12, MaxAgainFast = 40, Queue = 32768;
+    const int Bands = N / Band, MaxFeet = 32, MaxAgain = 100, Queue = 32768;
+    const float AgainEach = 700f, AgainFast = 2400f;       // prints pressed again a second; the fast one keeps up with someone who runs through a much trodden place
 
     public struct Weather
     {
@@ -182,9 +183,9 @@ public sealed class SnowField
             if (!there || k >= 1f) _landing[i--] = _landing[--_landings];
         }
         // what one comes back to: at the windows' rims, where nothing of it shows yet, so it may take some frames
-        int left = _againFine.Count + _again.Count > 400 ? MaxAgainFast : MaxAgain;
-        for (; left > 0 && _againFine.Count > 0;) if (Again1(cmd, _againFine.Take(), true)) left--;
-        for (; left > 0 && _again.Count > 0;) if (Again1(cmd, _again.Take(), false)) left--;
+        int left = Mathf.Clamp(Mathf.CeilToInt((Waiting > 400 ? AgainFast : AgainEach) * dt), 4, MaxAgain), wide = _again.Count > 0 ? left / 2 : 0;       // neither waits for the other
+        for (left -= wide; left > 0 && _againFine.Count > 0;) if (Again1(cmd, _againFine.Take(), true)) left--;
+        for (left += wide; left > 0 && _again.Count > 0;) if (Again1(cmd, _again.Take(), false)) left--;
 
         Shader.SetGlobalVector(kField, new Vector4(Texel, N, 1f / Side, 1f)); Shader.SetGlobalVector(kFine, FineVector);
         Shader.SetGlobalVector(kFieldAt, FieldAt(w.viewer));

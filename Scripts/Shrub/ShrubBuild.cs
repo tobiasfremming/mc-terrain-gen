@@ -44,6 +44,10 @@ public static class ShrubBuild
     // (2026-12-22: the cores read as dark random clumps; their lighting pass waits on the user): true is the comparison.
     public static bool ShellCoreEnabled = false;
 
+    // Trunk sections A/B (GPU trees plan 2026-12-23, Task 2; ShrubTrunk): false sweeps every ring round (the old
+    // arithmetic) whatever the species' ridge / buttress / fork-swell knobs. Read at build time only.
+    public static bool TrunkSectionsEnabled = true;
+
     public static TurtleSettings Turtle
     {
         get
@@ -372,7 +376,7 @@ public static class ShrubBuild
         ShrubBarkGeometry bark = SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed);
         // Distance LODs (ShrubRenderer cross-fades them): fewer ring sides and rings, then the thinnest axes and the
         // twigs inside the leaf volumes dropped. Same UV1 (segment id, t) streams, so every LOD sways identically.
-        var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(), seed), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(), seed) };
+        var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(s), seed), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(s), seed) };
         // Tube strands (ShrubSystem's _SHRUB_TUBE bark): after the LOD0 sweep, which recorded every seam side.
         ShrubTube[] tubes = BuildTubes(S, cont, segs, along, s);
 
@@ -1182,14 +1186,15 @@ public static class ShrubBuild
 
         public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true };
         // ~1/3 of LOD0's triangles (ShrubBuildTests.Build_BarkLodsShrink: < 1/2)
-        public static BarkLod Mid() => new BarkLod
+        // the species' ringSidesLod1 / ringSidesLod2 when set (trees: more sides on the trunk so its section reads)
+        public static BarkLod Mid(ShrubBuildSettings s) => new BarkLod
         {
-            sides = new[] { 6, 5, 3, 3, 3 }, ringScale = 2.5f, maxRings = 2, dropSideVolumeTwigs = true, straightBelowRadius = 0.006f,
+            sides = s != null && s.ringSidesLod1 != null && s.ringSidesLod1.Length > 0 ? s.ringSidesLod1 : new[] { 6, 5, 3, 3, 3 }, ringScale = 2.5f, maxRings = 2, dropSideVolumeTwigs = true, straightBelowRadius = 0.006f,
         };
         // ~1/10 (test: < 1/6)
-        public static BarkLod Far() => new BarkLod
+        public static BarkLod Far(ShrubBuildSettings s) => new BarkLod
         {
-            sides = new[] { 4, 3, 3, 3, 3 }, ringScale = 6f, maxRings = 1, dropVolumeTwigs = true, dropBelowRadius = 0.0022f,
+            sides = s != null && s.ringSidesLod2 != null && s.ringSidesLod2.Length > 0 ? s.ringSidesLod2 : new[] { 4, 3, 3, 3, 3 }, ringScale = 6f, maxRings = 1, dropVolumeTwigs = true, dropBelowRadius = 0.0022f,
             straightBelowRadius = 0.05f,
         };
     }
@@ -1363,12 +1368,34 @@ public static class ShrubBuild
         Vector3 prevT = T0;
         float axisAlong0 = along[s0];
 
+        // Trunk section (ridges, buttresses, fork swell; ShrubTrunk): built once per axis; inactive = the old rings.
+        ShrubTrunk.AxisSection sec = default;
+        if (ShrubTrunk.Active(s))
+        {
+            float[] forkAlong = null, forkRadius = null;
+            if (s.forkSwell > 0f)
+            {
+                // the grammar laterals (levels <= 2, not volume twigs) leaving this axis: where along it (from its
+                // start) and how thick; foliage twigs on a trunk raise no bulges
+                var inChain = new HashSet<int>(chain);
+                var fa = new List<float>(); var fr = new List<float>();
+                for (int j = 0; j < S.Length; j++)
+                    if (!S[j].cont && !S[j].volumeTwig && S[j].level <= 2 && S[j].parent >= 0 && inChain.Contains(S[j].parent))
+                    {
+                        fa.Add(along[j] - axisAlong0);
+                        fr.Add(S[j].r0);
+                    }
+                forkAlong = fa.ToArray(); forkRadius = fr.ToArray();
+            }
+            sec = ShrubTrunk.For(s, level, isRoot, axisHash, first.r0, forkAlong, forkRadius);
+        }
+
         int prevRing = -1;
         // Sunk start ring (inside the parent, or under the ground).
         {
             Vector3 c = P[first.from] - T0 * sink;
             float r = RingRadius(first.r0, 0f, -sink, flare, ownR, parentR, isRoot, axisAlong0 - sink, axisHash, s);
-            prevRing = EmitRing(B, c, T0, u, r, 0f, sides, axisAlong0 - sink, axisHash, s0, 0f, level, s);
+            prevRing = EmitRing(B, c, T0, u, r, 0f, sides, axisAlong0 - sink, axisHash, s0, 0f, level, s, in sec, -sink);
         }
 
         for (int k = 0; k < nc; k++)
@@ -1446,7 +1473,7 @@ public static class ShrubBuild
                     float rB = RingRadius(Mathf.LerpUnclamped(w.r0, w.r1, t - dt), t - dt, al - ds - axisAlong0, flare, ownR, parentR, isRoot, al - ds, axisHash, s);
                     slope = Mathf.Clamp((rA - rB) / (2f * ds), -2f, 2f);
                 }
-                int ring = EmitRing(B, c, T, u, r, slope, sides, al, axisHash, si, t, level, s);
+                int ring = EmitRing(B, c, T, u, r, slope, sides, al, axisHash, si, t, level, s, in sec, al - axisAlong0);
                 Stitch(B, prevRing, ring, sides);
                 prevRing = ring;
             }
@@ -1557,9 +1584,13 @@ public static class ShrubBuild
     // slope = dr/ds of the ring radius along T; the normal leans back by it
     // (plus the ovality's own along-axis change), so collars, the stool flare
     // and lumps shade as the slopes they are.
+    // sec: the axis' trunk section (ShrubTrunk); inactive = the old arithmetic below, untouched (bit-identical builds).
+    // alongFromStart = metres from the axis start (the section's buttress and fork-swell coordinate).
     static int EmitRing(BarkBuffers B, Vector3 c, Vector3 T, Vector3 u, float r, float slope, int sides,
-                        float alongM, float axisHash, int seg, float t, int level, ShrubBuildSettings s)
+                        float alongM, float axisHash, int seg, float t, int level, ShrubBuildSettings s,
+                        in ShrubTrunk.AxisSection sec, float alongFromStart)
     {
+        if (sec.active) return EmitSectionRing(B, c, T, u, r, slope, sides, alongM, axisHash, seg, t, level, s, in sec, alongFromStart);
         int start = B.pos.Count;
         Vector3 v = Vector3.Cross(T, u);
         float girth = 2f * Mathf.PI * r;
@@ -1579,6 +1610,57 @@ public static class ShrubBuild
             B.uv0.Add(new Vector4(k / (float)sides * girth, alongM, girth, 0f));
             B.uv1.Add(new Vector4(seg, Mathf.Clamp01(t), level, 0f));
         }
+        return start;
+    }
+
+    // EmitRing with a trunk section: radius r x ovality x ShrubTrunk.RadiusScale per vertex; the normal from the section's
+    // derivatives around and along (n = dir - T dR/ds - tg (dR/dang) / R), the tangent made perpendicular to it; U runs
+    // along the ring's true perimeter (buttress lobes do not stretch the bark), UV0.z = that perimeter (the shader's
+    // seam period). The ovality fades out like a 2-lobe pattern where the ring has too few sides for it (<= 4: none).
+    static int EmitSectionRing(BarkBuffers B, Vector3 c, Vector3 T, Vector3 u, float r, float slope, int sides,
+                               float alongM, float axisHash, int seg, float t, int level, ShrubBuildSettings s,
+                               in ShrubTrunk.AxisSection sec, float alongFromStart)
+    {
+        int start = B.pos.Count;
+        Vector3 v = Vector3.Cross(T, u);
+        float phase = alongM * 5.3f + axisHash * 6.2831853f;
+        float ovA = s.ovality * ShrubTrunk.LobeFade(2, sides);
+        const float dA = 1e-3f;
+        float dS = Mathf.Max(1e-4f, 0.05f * r);
+        var ring = new Vector3[sides];
+        for (int k = 0; k < sides; k++)
+        {
+            float ang = k * (2f * Mathf.PI / sides);
+            float ca = Mathf.Cos(ang), sa = Mathf.Sin(ang);
+            Vector3 dir = u * ca + v * sa;
+            Vector3 tg = Vector3.Cross(T, dir);   // d dir / d ang
+            float ov = 1f + ovA * Mathf.Cos(2f * ang + phase);
+            float sn = Mathf.Sin(2f * ang + phase);
+            float sc = ShrubTrunk.RadiusScale(in sec, ang, alongFromStart, r, sides);
+            float R = r * ov * sc;
+            ring[k] = c + dir * R;
+            float scA = (ShrubTrunk.RadiusScale(in sec, ang + dA, alongFromStart, r, sides) - ShrubTrunk.RadiusScale(in sec, ang - dA, alongFromStart, r, sides)) / (2f * dA);
+            float scS = (ShrubTrunk.RadiusScale(in sec, ang, alongFromStart + dS, r, sides) - ShrubTrunk.RadiusScale(in sec, ang, alongFromStart - dS, r, sides)) / (2f * dS);
+            float dRds = (slope * ov - r * ovA * sn * 5.3f) * sc + r * ov * scS;
+            float dRda = r * (-2f * ovA * sn * sc + ov * scA);
+            Vector3 nrm = (dir - T * dRds - tg * (dRda / Mathf.Max(R, 1e-6f))).normalized;
+            Vector3 tt = tg - nrm * Vector3.Dot(tg, nrm);
+            tt = tt.sqrMagnitude > 1e-12f ? tt.normalized : tg;
+            B.pos.Add(ring[k]);
+            B.nrm.Add(nrm);
+            B.tan.Add(new Vector4(tt.x, tt.y, tt.z, 1f));
+            B.uv0.Add(Vector4.zero);   // U filled below
+            B.uv1.Add(new Vector4(seg, Mathf.Clamp01(t), level, 0f));
+        }
+        float perim = 0f;
+        var us = new float[sides + 1];
+        for (int k = 0; k < sides; k++) { us[k] = perim; perim += (ring[(k + 1) % sides] - ring[k]).magnitude; }
+        us[sides] = perim;
+        for (int k = 0; k < sides; k++) B.uv0[start + k] = new Vector4(us[k], alongM, perim, 0f);
+        // the seam vertex repeats k = 0 exactly (U = the perimeter)
+        B.pos.Add(B.pos[start]); B.nrm.Add(B.nrm[start]); B.tan.Add(B.tan[start]);
+        B.uv0.Add(new Vector4(perim, alongM, perim, 0f));
+        B.uv1.Add(B.uv1[start]);
         return start;
     }
 

@@ -98,11 +98,16 @@ Shader "MarchingCubes/Plant Impostor"
             frame = float3(i0 / n, i1 / n, f - i0);
         }
 
-        // Share of snow, from the upper part of the atlas.
+        // Share of snow, from the upper part of the atlas. That is half as fine as the colour: near, where one sees it, patches with an edge, as on the
+        // leaves themselves (blurred, green and white make grey); far off the mean it is. The two ends keep that mean.
         half SampleSnow(float2 uv, float3 frame, float2 dx, float2 dy)
         {
             float2 at = uv * float2(0.5, 1.0 / 3.0) + float2(0.0, 2.0 / 3.0);
-            return (half)lerp(SAMPLE_TEXTURE2D_GRAD(_MainTex, sampler_MainTex, at + float2(0.5 * frame.x, 0.0), dx, dy).g, SAMPLE_TEXTURE2D_GRAD(_MainTex, sampler_MainTex, at + float2(0.5 * frame.y, 0.0), dx, dy).g, frame.z);
+            half2 s = half2(SAMPLE_TEXTURE2D_GRAD(_MainTex, sampler_MainTex, at + float2(0.5 * frame.x, 0.0), dx, dy).g, SAMPLE_TEXTURE2D_GRAD(_MainTex, sampler_MainTex, at + float2(0.5 * frame.y, 0.0), dx, dy).g);
+            float2 px = dx * _MainTex_TexelSize.zw, py = dy * _MainTex_TexelSize.zw;
+            half near = (half)saturate(1.5 - max(length(px), length(py)));
+            s = lerp(s, smoothstep(0.18h, 0.60h, s), 0.65h * near);
+            return lerp(s.x, s.y, lerp((half)frame.z, smoothstep(0.3h, 0.7h, (half)frame.z), near));
         }
 
         half4 SampleCard(float2 uv, float3 frame)
@@ -174,7 +179,9 @@ Shader "MarchingCubes/Plant Impostor"
                 half ndl = saturate(dot((half3)upWS, sunDir));
                 half4 n4 = half4((half3)upWS, 1.0);
                 half3 sh = half3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4));
-                o.light.rgb = _MainLightColor.rgb * (lerp(ndl, (half)1.0, (half)_Ambient) * (half)SkySunShadow(posWS)) + max(sh, (half3)0.0);
+                // and more of it on the side the sun stands on: with the sun in one's back one sees the lit sides of the leaves
+                half facing = saturate((half)dot(normalize(_WorldSpaceCameraPos - posWS), (float3)sunDir));
+                o.light.rgb = _MainLightColor.rgb * ((lerp(ndl, (half)1.0, (half)_Ambient) + 0.45h * facing) * (half)SkySunShadow(posWS)) + max(sh, (half3)0.0);
                 SkyWet rain = SkyWetEven(posWS, upWS);
                 o.light.rgb *= (half)SkyWetDarken(rain, 0.5);   // as Plant.shader
                 o.light.w = (half)rain.snow;

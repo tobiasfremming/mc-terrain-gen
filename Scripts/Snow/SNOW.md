@@ -11,8 +11,8 @@ the thin places and leaves wet ground. A shader that must stay clear of it sets 
 close by where a print has its shape, and a mesh of five rings raised to them, 30 m far.
 - Ground: whatever has a collider, drawn from above (`SnowGround`), when the window moves (every 3 m), a chunk's collider changes, or something else stands there (looked at every 2 s).
 - Texels belong to places in the world: prints never move.
-- Trails are remembered (`SnowPrints`): not texels but every press, 44 bytes, the newest 100,000, for this run only. What comes back into a window is pressed again, 12
-  to 40 a frame, with what has been left of it since. For that a print loses a share of itself, not mm, and nothing depends on its neighbours: keep it so. Gone when it has
+- Trails are remembered (`SnowPrints`): not texels but every press, 44 bytes, the newest 100,000, for this run only. What comes back into a window is pressed again, 700
+  to 2400 a second, with what has been left of it since. For that a print loses a share of itself, not mm, and nothing depends on its neighbours: keep it so. Gone when it has
   filled up or no snow lies there. How fast it fills is taken from the weather where the viewer is.
 - Steep ground, edges and water carry none; hollows and the lee of stones more. No collider changes: one stands on the ground, the snow is round one's feet.
 - Prints: `SnowTracks` (whoever has a `GrassBender`, creatures' feet and low bellies, rigid bodies). For your own: `SnowSystem.Press(underside, radius, along)`, with a `SnowShape` (round, boot, drag,

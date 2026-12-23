@@ -946,8 +946,10 @@ namespace TerrainGen.Tests
                     four.AddRange(Stems(sys, small, Matrix4x4.Translate(new Vector3(4f * x, 0f, 4f * z)), biome));
 
             Assert.Greater(one.Count, 8 * 6, "clusters grow (at least ~8 cells x 6 stems)");
-            CollectionAssert.AreEqual(one, again, "a rescatter gives the same stems");
+            // the GPU appends them in any order
             one.Sort(System.StringComparer.Ordinal);
+            again.Sort(System.StringComparer.Ordinal);
+            CollectionAssert.AreEqual(one, again, "a rescatter gives the same stems");
             four.Sort(System.StringComparer.Ordinal);
             CollectionAssert.AreEqual(one, four, "the same stems whatever the tiling");
         }

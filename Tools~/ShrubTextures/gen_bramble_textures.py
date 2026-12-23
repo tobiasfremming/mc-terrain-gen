@@ -332,6 +332,8 @@ def write_meta(path, template, guid, replace=()):
 
 
 CLAMP = (('    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n', '    wrapU: 1\n    wrapV: 1\n    wrapW: 1\n'),)
+ALPHA_FROM_INPUT = (('  alphaUsage: 0\n', '  alphaUsage: 1\n'),)     # the hazel template drops alpha
+COMPRESSED = (('    textureCompression: 0\n', '    textureCompression: 1\n'),)   # tree textures
 
 
 def write_all(alb, nrm, mask, calb, cnrm, cmask):
@@ -351,19 +353,28 @@ def write_all(alb, nrm, mask, calb, cnrm, cmask):
 
     save('Berry_Drupelet_Albedo.png', alb, A, CLAMP, optimize=True)
     save('Berry_Drupelet_Normal.png', nrm, Mm, CLAMP, optimize=True)   # object space: Default type, linear
-    save('Berry_Drupelet_Mask.png', mask, Mm, CLAMP, optimize=True)
+    save('Berry_Drupelet_Mask.png', mask, Mm, CLAMP + ALPHA_FROM_INPUT, optimize=True)
     save('Bark_Bramble_Albedo.jpg', calb, A, quality=88)
     save('Bark_Bramble_Normal.jpg', cnrm, Nm, quality=94, subsampling=0)
     save('Bark_Bramble_Mask.png', cmask, Mm, optimize=True)
     src = os.path.join(OUT, 'SOURCES.md')
-    with open(src, 'w', newline='\n') as f:
-        f.write(SOURCES_MD)
+    keep = ''                                       # other scripts' notes live below the marker: keep them
+    if os.path.exists(src):
+        with open(src, encoding='utf-8') as f:
+            old = f.read()
+        at = old.find(SOURCES_MARKER)
+        if at >= 0:
+            keep = '\n' + old[at:]
+    with open(src, 'w', newline='\n', encoding='utf-8') as f:
+        f.write(SOURCES_MD + keep)
     write_meta(src, S, guid_for('Textures/Shrub/SOURCES.md'))
 
 
+SOURCES_MARKER = '<!-- downloaded CC0 sets (pack_tree_textures.py) -->'
+
 SOURCES_MD = f"""# Shrub texture sources
 
-All files here are generated (no third-party source) by `Assets/TerrainGen/Tools~/ShrubTextures/gen_bramble_textures.py`
+The berry and bramble files in this table are generated (no third-party source) by `Assets/TerrainGen/Tools~/ShrubTextures/gen_bramble_textures.py`
 (numpy + PIL), seed `{SEED}`. Re-run the script to rebuild them; the .meta files are kept (written only when missing,
 guids derived from the asset path). Plan: `docs/superpowers/plans/2026-12-22-bramble-berries-tips.md`, Task 1.
 

@@ -68,7 +68,8 @@ Shader "MarchingCubes/Snow Surface"
             #if defined(_MAIN_LIGHT_SHADOWS_SCREEN)
                 float4 at = float4(GetNormalizedScreenSpaceUV(i.positionCS), 0.0, 1.0);
             #else
-                float4 at = TransformWorldToShadowCoord(p + s.normalWS * 0.02);
+                // further off the raised ground, which casts, comes up to the surface, and the shadow's texels are wide: a low sun drew stripes
+                float4 at = TransformWorldToShadowCoord(p + s.normalWS * lerp(0.02, 0.14, saturate((away - 6.0) / 12.0)));
             #endif
                 Light sun = GetMainLight(at, p, half4(1.0h, 1.0h, 1.0h, 1.0h));
                 float ao = s.occlusion, direct = 1.0;

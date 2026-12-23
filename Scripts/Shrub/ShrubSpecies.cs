@@ -249,6 +249,32 @@ public class ShrubBuildSettings
     public Vector3 coreThinning = new Vector3(18f, 55f, 0.55f);
     [Tooltip("Share of the leaf shadow casters dropped (by thinning rank) while the core is on: the core casts the volume's shadow.")]
     [Range(0f, 0.9f)] public float coreShadowThin = 0.5f;
+
+    // GPU trees plan (2026-12-23, Task 2). Every knob below defaults to OFF: the bark rings stay on their old arithmetic
+    // (ShrubTrunk; hazel and bramble bit-identical). Mesh bark only (the tube path stays round).
+    [Header("Trunk sections (off: ridgeDepth 0, buttressFlare 0, forkSwell 0)")]
+    [Tooltip("Bark ridges (fluting) around an axis, picked per axis in this range. (0, 0) = none.")]
+    public Vector2Int ridgeCount = new Vector2Int(0, 0);
+    [Tooltip("Ridge depth, a fraction of the radius (the ring swings +- this between crest and groove). Faded out where a ring has too few sides to draw the ridges (full from 4 sides per ridge, none at 2 or fewer). 0 = off.")]
+    [Range(0f, 0.5f)] public float ridgeDepth = 0f;
+    [Tooltip("0 round ridges .. 1 broad ridges between sharp, narrow grooves.")]
+    [Range(0f, 1f)] public float ridgeSharpness = 0.5f;
+    [Tooltip("Highest branch level that gets ridges; level 0 full depth, every level above it half.")]
+    [Range(0, 3)] public int ridgeMaxLevel = 0;
+    [Tooltip("Root buttresses: lobes around the base of every stem (root axis), picked per stem in this range. (0, 0) = none.")]
+    public Vector2Int buttressCount = new Vector2Int(0, 0);
+    [Tooltip("Extra radius of a buttress lobe at the ground, a fraction of the radius (the root flare comes on top). 0 = off.")]
+    [Range(0f, 3f)] public float buttressFlare = 0f;
+    [Tooltip("How many base radii up the stem the buttresses take to fade (to 1/e).")]
+    public float buttressHeightRadii = 3f;
+    [Tooltip("Fork swell: the parent bulges where a lateral leaves it, by this x the lateral's radius (a Gaussian along the parent). 0 = off.")]
+    [Range(0f, 1.5f)] public float forkSwell = 0f;
+    [Tooltip("Length of the fork swell along the parent, in the lateral's radii.")]
+    public float forkSwellLengthRadii = 2.5f;
+    [Tooltip("Bark LOD1 ring sides per level (empty = { 6, 5, 3, 3, 3 }, the shrubs'). Trees want more on the trunk so its ridges survive mid distance.")]
+    public int[] ringSidesLod1 = new int[0];
+    [Tooltip("Bark LOD2 ring sides per level (empty = { 4, 3, 3, 3, 3 }).")]
+    public int[] ringSidesLod2 = new int[0];
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the

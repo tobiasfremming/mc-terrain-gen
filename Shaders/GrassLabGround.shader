@@ -544,6 +544,8 @@ Shader "MarchingCubes/GrassLabGround"
                 half3 direct = LightingPhysicallyBased(brdf, L, n, V) * lerp(1.0h, s.occlusion, 0.5h);
                 half3 ambient = SampleSH(n) * brdf.diffuse * s.occlusion;
                 half3 rgb = (direct + ambient) * vertexAO;
+                // snow that has closed over the ground lies above its hollows and above the grass: the whole sky lights it, as it does the soft surface
+                SkySnowLight(rain, rgb, i.posWS, n, nGeo, L.direction, L.color * L.shadowAttenuation, lerp(s.occlusion * vertexAO, 1.0, saturate(20.0 * rain.layer)));
                 SkyWetFilm(rain, rgb, i.posWS, n, nGeo, L.direction, L.color * L.shadowAttenuation, s.occlusion * vertexAO * lerp(1.0, 0.5, w), 0.02);
                 rgb = MixFog(rgb, i.aoFog.y);
                 return half4(rgb, 1.0h);
