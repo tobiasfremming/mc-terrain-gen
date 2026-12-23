@@ -31,6 +31,7 @@ namespace TerrainGen.Tests
             f.biomes = new[] { B(Biome.SurfaceStyle.Sand, 0.1f) }; Assert.AreEqual(0.9f, SandSystem.Softness(f, Vector3.zero), 1e-3f);
             f.biomes = new[] { B(Biome.SurfaceStyle.Sand, 1f) }; Assert.AreEqual(0f, SandSystem.Softness(f, Vector3.zero), 1e-3f);
             f.biomes = new[] { B(other, 0f) }; Assert.AreEqual(0f, SandSystem.Softness(f, Vector3.zero));
+            var sand = GroundTypeTests.G(0.05f, 0.5f); var b = B(Biome.SurfaceStyle.Sand, 0.1f); b.land = GroundTypeTests.L(sand, sand, sand); f.biomes = new[] { b }; Assert.AreEqual(0.5f, SandSystem.Softness(f, Vector3.zero), 1e-3f, "the ground's own number");
         }
 
         [Test] public void WhatIsPushedAway_StandsRoundIt()

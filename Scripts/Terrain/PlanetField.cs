@@ -285,6 +285,26 @@ public class PlanetField : DensityField, ICaveGround
         return h;
     }
 
+    public override float GroundPrint(Vector3 p, Vector3 normal)
+    {
+        if (!(surface is BiomeDensityField bdf)) return base.GroundPrint(p, normal);
+        Vector3 rel = p - center, up = rel.normalized;
+        int n = bdf.BiomeCount;
+        Span<float> bw = stackalloc float[BiomeDensityField.MaxBiomes];
+        bdf.ComputeWeights3D(up * radius, bw, n);
+        return bdf.GroundPrintWithWeights(bw, n, Vector3.Dot(normal, up), rel.magnitude - radius);
+    }
+
+    public override GroundType GroundAt(Vector3 p, Vector3 normal)
+    {
+        if (!(surface is BiomeDensityField bdf)) return null;
+        Vector3 rel = p - center, up = rel.normalized;
+        int n = bdf.BiomeCount;
+        Span<float> bw = stackalloc float[BiomeDensityField.MaxBiomes];
+        bdf.ComputeWeights3D(up * radius, bw, n);
+        return bdf.GroundWithWeights(bw, n, Vector3.Dot(normal, up), rel.magnitude - radius);
+    }
+
     // Same convention as the shader's triplanar blend (SandTerrain.shader):
     // weight each axis by how aligned the point's radial direction is with it.
     static Vector3 BlendWeights(Vector3 rel)

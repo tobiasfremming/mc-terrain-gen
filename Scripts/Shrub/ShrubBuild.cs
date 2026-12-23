@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using LSystems;
 using UnityEngine;
 using UnityEngine.Rendering;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 // ShrubSpecies + seed -> ShrubData: branch table, leaf volumes, leaf records,
 // bark mesh. Built once per variant; nothing here runs per frame.
@@ -47,6 +49,9 @@ public static class ShrubBuild
     // Clump cards A/B (GPU trees plan 2026-12-23, Task 7b): false builds every species without cards (the loose leaves at
     // maxLeaves, placed as before) whatever its clumpCards. Read at build time only.
     public static bool ClumpCardsEnabled = true;
+    // Task 7c A/B: frond cards on the pines (off = the 7b clump cards), the merged crown on the oak (off = cards per pad)
+    public static bool FrondCardsEnabled = true;
+    public static bool CrownFieldEnabled = true;
 
     // Trunk sections A/B (GPU trees plan 2026-12-23, Task 2; ShrubTrunk): false sweeps every ring round (the old
     // arithmetic) whatever the species' ridge / buttress / fork-swell knobs. Read at build time only.
@@ -76,22 +81,115 @@ public static class ShrubBuild
 
     // groundAt: the ground under this variant in its OBJECT space (height at object x, z; ShrubGround.ObjectGround makes
     // one from a world height function and the instance's transform); null = flat y = 0. Only tipClearance uses it.
+    // Synchronous (tests, the harness, one-off builds): Job + BuildMaths + CreateMeshes, the same steps BuildMany runs.
     public static ShrubData Build(ShrubSpecies species, uint seed, Func<float, float, float> groundAt = null)
+    {
+        BuildJob job = Job(species, seed, groundAt);
+        ShrubData d = BuildMaths(in job);
+        CreateMeshes(d, job.name);
+        return d;
+    }
+
+    // ---- threaded builds (GPU trees plan Task 7e) -----------------------------------------------------------------
+    // One build's inputs as plain managed data, read from the species on the MAIN thread: a worker never touches the
+    // ScriptableObject (its name, its == null, its lazily parsed grammar). The grammar is parsed here (EnsureParsed is
+    // locked, but parsing first keeps the workers to pure maths), the build settings object is shared read-only.
+    public struct BuildJob
+    {
+        public LSystemGrammar grammar;
+        public int iterations;
+        public ShrubBuildSettings settings;
+        public ShrubLeafShape leafShape;
+        public uint seed;
+        public Func<float, float, float> groundAt;   // must be thread-safe if the job runs on a worker (BuildMany)
+        public string name;                          // the species' name, for the mesh names
+    }
+
+    public static BuildJob Job(ShrubSpecies species, uint seed, Func<float, float, float> groundAt = null)
     {
         if (species == null) throw new ArgumentNullException(nameof(species));
         if (species.grammar == null) throw new ArgumentException("ShrubSpecies '" + species.name + "' has no grammar", nameof(species));
         LSystemGrammar g = species.grammar.Grammar;
         if (g == null || !species.grammar.IsValid)
             throw new InvalidOperationException("Shrub grammar '" + species.grammar.name + "' does not parse: " + string.Join("; ", species.grammar.Errors));
+        return new BuildJob
+        {
+            grammar = g,
+            iterations = species.iterationsOverride >= 0 ? species.iterationsOverride : species.grammar.EffectiveIterations,
+            settings = species.build ?? new ShrubBuildSettings(),
+            leafShape = species.leafShape,
+            seed = seed,
+            groundAt = groundAt,
+            name = species.name,
+        };
+    }
 
-        int n = species.iterationsOverride >= 0 ? species.iterationsOverride : species.grammar.EffectiveIterations;
+    // Grammar -> turtle -> BuildFromSkeleton(createMesh: false): managed maths only (the turtle's Quaternion.AngleAxis /
+    // LookRotation are IsThreadSafe natives), so it runs on any thread. No Mesh: CreateMeshes on the main thread.
+    public static ShrubData BuildMaths(in BuildJob job)
+    {
+        long t0 = Stopwatch.GetTimestamp();
         var rw = new LSystemRewriter();
-        LModuleString word = rw.Rewrite(g, n, seed, 0u);
+        LModuleString word = rw.Rewrite(job.grammar, job.iterations, job.seed, 0u);
         LSkeleton skel = TurtleInterpreter.Build(word, Turtle);
-        ShrubData d = BuildFromSkeleton(skel, species.build ?? new ShrubBuildSettings(), seed, true, groundAt, species.leafShape);
+        long t1 = Stopwatch.GetTimestamp();
+        ShrubData d = BuildFromSkeleton(skel, job.settings, job.seed, false, job.groundAt, job.leafShape);
         d.Truncated = rw.Truncated;
-        if (d.Bark != null) d.Bark.name = "ShrubBark " + species.name + " #" + seed;
+        d.Times.grammar += t1 - t0;
+        d.Times.total = Stopwatch.GetTimestamp() - t0;   // the whole maths (BuildFromSkeleton's own total is inside it)
         return d;
+    }
+
+    // The bark meshes from the build's streams (main thread: Mesh is a Unity object). name: the species', for the mesh
+    // name (null = unnamed, as BuildFromSkeleton(createMesh: true) leaves them).
+    public static void CreateMeshes(ShrubData d, string name = null)
+    {
+        if (d == null || d.BarkGeometry == null) return;
+        long t0 = Stopwatch.GetTimestamp();
+        d.Bark = CreateBarkMesh(d.BarkGeometry);
+        d.BarkLods = new Mesh[d.BarkLodGeometry.Length];
+        for (int l = 0; l < d.BarkLodGeometry.Length; l++) d.BarkLods[l] = CreateBarkMesh(d.BarkLodGeometry[l]);
+        if (name != null) d.Bark.name = "ShrubBark " + name + " #" + d.Seed;
+        long dt = Stopwatch.GetTimestamp() - t0;
+        d.Times.mesh += dt;
+        d.Times.total += dt;
+    }
+
+    // The maths of every job on dedicated worker Threads (NOT Task.Run: a blocking threadpool worker has crashed Mono in
+    // this project, see PlantScatter), the caller's thread waiting; results in job order, so the outcome does not depend
+    // on which worker took which job (each build is a pure function of its job: bit-identical to BuildMaths in a loop).
+    // No meshes: call CreateMeshes per result on the main thread. A job that throws leaves null and its exception in
+    // errors[i]. threads <= 0: ProcessorCount - 1 (at least 1, at most the job count); 1 = on the caller's thread.
+    // a worker's stack, as deep as the main thread's (a deep grammar / recursive walk must not overflow only off-thread)
+    const int WorkerStackBytes = 16 * 1024 * 1024;
+
+    public static ShrubData[] BuildMany(IReadOnlyList<BuildJob> jobs, int threads, out Exception[] errors)
+    {
+        int n = jobs != null ? jobs.Count : 0;
+        var results = new ShrubData[n];
+        var errs = new Exception[n];
+        errors = errs;
+        if (n == 0) return results;
+        if (threads <= 0) threads = Environment.ProcessorCount - 1;
+        threads = Math.Max(1, Math.Min(threads, n));
+        int next = -1;
+        void Work()
+        {
+            for (int i = Interlocked.Increment(ref next); i < n; i = Interlocked.Increment(ref next))
+            {
+                try { results[i] = BuildMaths(jobs[i]); }
+                catch (Exception e) { errs[i] = e; }
+            }
+        }
+        if (threads == 1) { Work(); return results; }
+        var workers = new Thread[threads];
+        for (int t = 0; t < threads; t++)
+        {
+            workers[t] = new Thread(Work, WorkerStackBytes) { IsBackground = true, Name = "ShrubBuild worker " + t };
+            workers[t].Start();
+        }
+        foreach (Thread w in workers) w.Join();
+        return results;
     }
 
     // Ground-aware tips: the shortest cut tip segment (metres); a shorter stub is dropped and the cane ends a node earlier.
@@ -178,6 +276,8 @@ public static class ShrubBuild
     {
         if (skel == null) throw new ArgumentNullException(nameof(skel));
         if (s == null) s = new ShrubBuildSettings();
+        ShrubBuildTimes times = default;   // Task 7e: per-stage ticks (diagnostics only)
+        long tick, tStart = Stopwatch.GetTimestamp();
 
         var P = new List<Vector3>(skel.Nodes.Count + 1024);
         var W = new List<WSeg>(skel.Segments.Count + 1024);
@@ -192,6 +292,9 @@ public static class ShrubBuild
 
         // -- grammar segments: parent, continuation, level ---------------------------
         for (int i = 0; i < skel.Nodes.Count; i++) P.Add(skel.Nodes[i].Position * fit);
+        // Task 7c fix 1: the tree's height for the frond youth test, on the UNBENT skeleton (a swept trunk is lower)
+        float rawTop = 0f;
+        foreach (Vector3 p in P) rawTop = Mathf.Max(rawTop, p.y);
         // trunk spline (Task 3c): bend the fitted skeleton before anything is built from it; markerRot = the rotation each
         // node was carried with (null: off, nothing below changes)
         Quaternion[] markerRot = TrunkSplineEnabled && ShrubSpline.Active(s) ? ShrubSpline.Warp(skel, P, s, seed) : null;
@@ -216,7 +319,8 @@ public static class ShrubBuild
         // nothing below changes. A cut segment is shortened along its line and its end node is dead (as a rooted cane tip:
         // its continuation, laterals and markers there and beyond are dropped); a dead segment (a jin's subtree, the dead
         // apex) is thinned by jinThin and carries no foliage.
-        ShrubDamage.Breaks brk = DamageEnabled && ShrubDamage.BreaksActive(s) ? ShrubDamage.ChooseBreaks(skel, fit, s, seed) : new ShrubDamage.Breaks { apex = -1 };
+        // (Task 7c: a grammar's J-marked dead fork snag breaks too, whatever the chances)
+        ShrubDamage.Breaks brk = DamageEnabled && (ShrubDamage.BreaksActive(s) || ShrubDamage.HasSnag(skel)) ? ShrubDamage.ChooseBreaks(skel, fit, s, seed) : new ShrubDamage.Breaks { apex = -1 };
         bool breaks = brk.Any;
         float[] cutAt = null; bool[] cutBroken = null, jinStart = null;
         if (breaks)
@@ -513,7 +617,9 @@ public static class ShrubBuild
         int shariCount = 0;
         if (DamageEnabled && (ShrubDamage.Active(s) || breaks))
         {
+            tick = Stopwatch.GetTimestamp();
             SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed);
+            times.sweep += Stopwatch.GetTimestamp() - tick;
             bool[] deadAxis = null;
             if (breaks) { deadAxis = new bool[n]; for (int i = 0; i < n; i++) deadAxis[i] = S[i].dead; }
             shari = ShrubDamage.ChooseStrips(segs, cont, s, seed, deadAxis);
@@ -539,13 +645,16 @@ public static class ShrubBuild
             }
             joints = ShrubJoint.Prepare(segs, cont, eligible, s);
         }
+        tick = Stopwatch.GetTimestamp();
         ShrubBarkGeometry bark = SweepBark(S, cont, segs, along, P, s, BarkLod.Full(s), seed, shari, zones, caps?[0], joints);
         // Distance LODs (ShrubRenderer cross-fades them): fewer ring sides and rings, then the thinnest axes and the
         // twigs inside the leaf volumes dropped. Same UV1 (segment id, t) streams, so every LOD sways identically.
         var barkLods = new[] { SweepBark(S, cont, segs, along, P, s, BarkLod.Mid(s), seed, shari, zones, caps?[1], joints), SweepBark(S, cont, segs, along, P, s, BarkLod.Far(s), seed, shari, zones, caps?[2]) };
+        times.sweep += Stopwatch.GetTimestamp() - tick;
         // Gnarl (twist, gnarl noise, knots, sinew; ShrubGnarl): one field, every bark LOD deformed alike; off = skipped.
         bool gnarl = ShrubGnarl.Active(s);
         ShrubGnarl.Field gfCaps = default;
+        tick = Stopwatch.GetTimestamp();
         if (gnarl)
         {
             ShrubGnarl.Field gf = ShrubGnarl.Prepare(segs, cont, s, seed);
@@ -554,8 +663,10 @@ public static class ShrubBuild
             ShrubGnarl.Deform(ref barkLods[1], in gf, segs);
             gfCaps = gf;
         }
+        times.deform += Stopwatch.GetTimestamp() - tick;
         // Joint fillets (Task 3e): on the deformed LOD0 / LOD1 rings, before the caps (a dropped buried ring renumbers the
         // vertices: the recorded cap rings follow); the far LOD carries zero streams
+        tick = Stopwatch.GetTimestamp();
         if (joints != null)
         {
             int[] rm0 = ShrubJoint.Apply(ref bark, joints, segs);
@@ -563,6 +674,7 @@ public static class ShrubBuild
             ShrubJoint.ZeroStreams(barkLods[1]);
             if (caps != null) { RemapCaps(caps[0], rm0); RemapCaps(caps[1], rm1); }
         }
+        times.joint += Stopwatch.GetTimestamp() - tick;
         if (caps != null)
         {
             AppendBreakCaps(ref bark, caps[0], in gfCaps, segs, s, seed);
@@ -576,6 +688,21 @@ public static class ShrubBuild
         ShrubTube[] tubes = BuildTubes(S, cont, segs, along, s, segDry);
 
         // -- volumes and leaves, with sorted segment indices ------------------------------
+        tick = Stopwatch.GetTimestamp();
+        // Task 7c merged crown (the oak): the field first; the loose leaves on its surface, grouped by their twig's volume
+        bool crown = clump && s.crownField && !shell && CrownFieldEnabled && !(s.frondCards && FrondCardsEnabled);
+        ShrubCrownField crownField = null; TwigIndex twigIndex = null; List<ShrubLeaf>[] crownLeaves = null;
+        if (crown)
+        {
+            crownField = BuildCrownField(V, P, W, tw, s, seed);
+            twigIndex = new TwigIndex(V, P, W, tw);
+            if (crownField.SurfaceVoxels == 0 || twigIndex.seg.Count == 0) crown = false;
+            else
+            {
+                crownLeaves = PlaceCrownLeaves(crownField, twigIndex, V, Mathf.Max(0, s.leavesOverClumps), s, P, W, tw, newIdx, seed);
+                for (int v = 0; v < V.Count; v++) leafCount[v] = crownLeaves[v].Count;
+            }
+        }
         var vols = new ShrubLeafVolume[V.Count];
         int total = 0;
         for (int v = 0; v < V.Count; v++) total += leafCount[v];
@@ -595,19 +722,61 @@ public static class ShrubBuild
                 leafCount = leafCount[v],
                 hash = wv.hash,
             };
-            var rng = new LRandom(seed, 0x1EAF0000u + (uint)v);
-            PlaceLeaves(wv, v, leafCount[v], ref rng, s, P, W, tw, newIdx, seed, leaves, li, leafShape == ShrubLeafShape.NeedleCard);
+            if (crown)
+            {
+                // the crown leaves of this volume: its thinning rank (golden ratio) and hash, as PlaceLeaves gives them
+                float volHash01 = Hash01(wv.hash);
+                List<ShrubLeaf> cl = crownLeaves[v];
+                for (int j = 0; j < cl.Count; j++)
+                {
+                    ShrubLeaf l = cl[j];
+                    float rank = (j * 0.61803399f + volHash01) % 1f;
+                    l.volumeRank = ((uint)v & 0xFFFFu) | (ShrubPack.Unorm(rank, 16) << 16);
+                    l.rollHash = (l.rollHash & 0xFFFFu) | (Hash(seed, 0x1EAFu + (uint)(li + j)) & 0xFFFF0000u);
+                    leaves[li + j] = l;
+                }
+            }
+            else
+            {
+                var rng = new LRandom(seed, 0x1EAF0000u + (uint)v);
+                PlaceLeaves(wv, v, leafCount[v], ref rng, s, P, W, tw, newIdx, seed, leaves, li, leafShape == ShrubLeafShape.NeedleCard);
+            }
             li += leafCount[v];
         }
-        // clump cards (Task 7b), each volume on its own random stream (nothing above moves)
+        // clump cards (Task 7b), each volume on its own random stream (nothing above moves); Task 7c: frond cards (pines)
+        // or the merged crown's cards (oak) instead
         List<ShrubLeaf> clumpCards = null;
+        ShrubCardKind cardKind = ShrubCardKind.None;
+        float cardCover = 0f, frondGrown = 0f;
         if (clump)
         {
             clumpCards = new List<ShrubLeaf>(4096);
-            ClumpBudget(V, s, out float sideScale, out float coverScale);
-            for (int v = 0; v < V.Count; v++)
-                if (V[v].clump) PlaceClumpCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, sideScale, coverScale);
+            if (s.frondCards && FrondCardsEnabled)
+            {
+                cardKind = ShrubCardKind.Frond;
+                FrondBudget(V, s, out float lenScale, out float coverScale);
+                frondGrown = FrondGrown(s, rawTop);
+                float droop = FrondTreeDroop(s, rawTop);
+                for (int v = 0; v < V.Count; v++)
+                    if (V[v].clump) PlaceFrondCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, lenScale, coverScale, droop, frondGrown);
+                cardCover = s.frondCoverage * coverScale;
+            }
+            else if (crown)
+            {
+                cardKind = ShrubCardKind.Crown;
+                PlaceCrownCards(crownField, twigIndex, V, s, P, W, newIdx, seed, clumpCards, out float coverScale);
+                cardCover = s.clumpCoverage * coverScale;
+            }
+            else
+            {
+                cardKind = ShrubCardKind.Clump;
+                ClumpBudget(V, s, out float sideScale, out float coverScale);
+                for (int v = 0; v < V.Count; v++)
+                    if (V[v].clump) PlaceClumpCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, sideScale, coverScale);
+                cardCover = s.clumpCoverage * coverScale;
+            }
         }
+        times.leaves += Stopwatch.GetTimestamp() - tick;
 
         // -- bounds ----------------------------------------------------------------------------
         Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
@@ -648,11 +817,18 @@ public static class ShrubBuild
             Wind = ShrubWindResponse.From(s),
             ShariStrips = shariCount,
             DeadStubs = deadStubs,
+            Times = times,
         };
+        data.Times.total = Stopwatch.GetTimestamp() - tStart;   // CreateMeshes adds its own time to it (other never < 0)
         if (clumpCards != null)
         {
             data.Cards = clumpCards.ToArray();
-            data.Crown = VolumesBox(vols);
+            data.CardKind = cardKind;
+            data.CardCoverTarget = cardCover;
+            data.FrondGrown = frondGrown;
+            data.LeafOffsets = crown;
+            data.CrownArea = crown ? crownField.Area : 0f;
+            data.Crown = cardKind == ShrubCardKind.Clump ? VolumesBox(vols) : CardsBox(vols, data.Cards, leaves, segs, crown);
         }
         if (breaks)
         {
@@ -689,12 +865,7 @@ public static class ShrubBuild
             data.GroundedTips = gt;
         }
         for (int i = 0; i < n; i++) if (S[i].parent < 0) data.CaneCount++;
-        if (createMesh)
-        {
-            data.Bark = CreateBarkMesh(bark);
-            data.BarkLods = new Mesh[barkLods.Length];
-            for (int l = 0; l < barkLods.Length; l++) data.BarkLods[l] = CreateBarkMesh(barkLods[l]);
-        }
+        if (createMesh) CreateMeshes(data);
         return data;
     }
 
@@ -1392,6 +1563,386 @@ public static class ShrubBuild
                 rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(up, nrm) / (2f * Mathf.PI), 16) | (hsh & 0xFFFF0000u),
             });
         }
+    }
+
+    // ---- frond cards (Task 7c, pines; design docs/research/2026-12-23-foliage-redo-design.md §2.3) --------------------
+    // Per pad (its own stream: seed + 0xF20D0000 + volume) tall branchlet cards laid ALONG the pad's own twigs: anchored
+    // at arc positions spaced so the pad's plane area (pi rx rz, from above) gets frondCoverage of opaque frond, each card
+    // lying in the pad plane (levelled toward horizontal by frondLevel: tidy tiers), along its twig's flattened tangent
+    // fanned +-frondFan alternately, rolled +-frondRoll about its spine, its base 0.12 L behind the anchor (consecutive
+    // cards shingle: each starts on the previous one's needles); every twig end gets a tip card with its base 0.55 L back
+    // (the foliage overhangs the wood). Length frondLength by the pad's size (small pads shorter), width L / 2.
+    // Droop: the tree's (frondDroop, blended toward frondYoungDroop for the youngest trees) x 0.6-1.4 per card.
+    public const float FrondMaxGrow = 1.3f;
+    const float FrondPitchKeep = 0.2f;   // share of the twig's pitch out of the pad plane a (young) frond keeps
+
+    static float FrondPadArea(in WVolume vol) => Mathf.PI * vol.radii.x * vol.radii.z;
+
+    static float FrondBaseLength(in WVolume vol, ShrubBuildSettings s)
+    {
+        float lo = Mathf.Max(0.05f, Mathf.Min(s.frondLength.x, s.frondLength.y)), hi = Mathf.Max(lo, Mathf.Max(s.frondLength.x, s.frondLength.y));
+        return Mathf.Lerp(lo, hi, vol.sizeT) * Mathf.Min(1f, 0.25f + 0.75f * Mathf.Min(vol.radii.x, vol.radii.z) / 0.9f);
+    }
+
+    static float FrondWant(in WVolume vol, ShrubBuildSettings s, float lenScale)
+    {
+        float L = FrondBaseLength(vol, s) * lenScale;
+        return Mathf.Max(0f, s.frondCoverage) * FrondPadArea(vol) / (L * L * ShrubLeafShapes.FrondAspect * Mathf.Clamp(s.frondFill, 0.1f, 1f));
+    }
+
+    // The frond budget (as ClumpBudget): over maxFrondCards the fronds grow (up to FrondMaxGrow long), then the cover drops.
+    static void FrondBudget(List<WVolume> V, ShrubBuildSettings s, out float lenScale, out float coverScale)
+    {
+        lenScale = 1f; coverScale = 1f;
+        if (s.maxFrondCards <= 0) return;
+        float want = 0f;
+        foreach (var vol in V) if (vol.clump) want += FrondWant(vol, s, 1f);
+        if (want <= s.maxFrondCards) return;
+        lenScale = Mathf.Min(Mathf.Sqrt(want / s.maxFrondCards), FrondMaxGrow);
+        coverScale = Mathf.Min(1f, s.maxFrondCards * lenScale * lenScale / want);
+    }
+
+    // How grown the tree is for its fronds: 0 at the bottom of heightRange .. 1 from frondYoungShare of the range up
+    // (smoothstep), measured on the unbent skeleton's height.
+    internal static float FrondGrown(ShrubBuildSettings s, float height)
+    {
+        float lo = Mathf.Min(s.heightRange.x, s.heightRange.y), hi = Mathf.Max(s.heightRange.x, s.heightRange.y);
+        float g = hi > lo && s.frondYoungShare > 1e-4f ? Mathf.Clamp01((height - lo) / ((hi - lo) * s.frondYoungShare)) : 1f;
+        return g * g * (3f - 2f * g);
+    }
+
+    // The tree's frond droop: frondDroop, blended toward frondYoungDroop for a tree in the lowest frondYoungShare of its
+    // heightRange (young pine shoots turn up; grown trees' fronds lie level or hang).
+    internal static float FrondTreeDroop(ShrubBuildSettings s, float height) =>
+        Mathf.Lerp(s.frondYoungDroop, s.frondDroop, FrondGrown(s, height));
+
+    static void PlaceFrondCards(in WVolume vol, int volIndex, ShrubBuildSettings s, List<Vector3> P, List<WSeg> W,
+                                List<WTwig> tw, int[] newIdx, uint seed, List<ShrubLeaf> cards, float lenScale, float coverScale, float droop,
+                                float grown)
+    {
+        var rng = new LRandom(seed, 0xF20D0000u + (uint)volIndex);
+        float L0 = FrondBaseLength(vol, s) * lenScale;
+        float need = FrondWant(vol, s, lenScale) * coverScale;
+        float total = 0f;
+        for (int j = 0; j < vol.twigCount; j++) total += tw[vol.twigStart + j].length;
+        if (need <= 0f || total <= 1e-4f || L0 <= 1e-4f) return;
+        // every twig end gets its tip card; the rest of the pad's count is shared by twig length (the remainder carried
+        // from twig to twig, so the pad gets its count: per-pad cover, not per-twig rounding)
+        float body = Mathf.Max(0f, need - vol.twigCount), carry = 0.5f;
+        Vector3 padUp = vol.rot * Vector3.up;
+        if (padUp.y < 0f) padUp = -padUp;
+        // Task 7c fix 1: a grown tree's pads are levelled fully (frondLevel only for the young: tidy, never tilted up)
+        Vector3 planeUp = Vector3.Lerp(padUp, Vector3.up, Mathf.Lerp(Mathf.Clamp01(s.frondLevel), 1f, grown)).normalized;
+        Vector3 fwd0 = vol.rot * Vector3.forward;
+        float fanLo = Mathf.Min(s.frondFan.x, s.frondFan.y) * Mathf.Deg2Rad, fanHi = Mathf.Max(s.frondFan.x, s.frondFan.y) * Mathf.Deg2Rad;
+        float rollMax = Mathf.Abs(s.frondRoll) * Mathf.Deg2Rad, fold = Mathf.Clamp(s.frondFold, 0f, 0.5f);
+        float volHash01 = Hash01(vol.hash ^ 0xF20DF20Du);
+        float side = rng.NextFloat() < 0.5f ? -1f : 1f;
+        int c = 0;
+        for (int j = 0; j < vol.twigCount; j++)
+        {
+            WTwig twig = tw[vol.twigStart + j];
+            carry += body * twig.length / total;
+            int n = Mathf.Clamp(Mathf.FloorToInt(carry), 0, 1024);
+            carry -= n;
+            for (int k = 0; k <= n; k++, c++)
+            {
+                bool tip = k == n;
+                float u = rng.Range(0.2f, 0.8f), fanR = rng.Range(fanLo, fanHi), rollR = rng.Range(-1f, 1f), lenR = rng.Range(0.85f, 1.15f), dr = rng.Range(0.6f, 1.4f);
+                uint hsh = Hash(seed, 0xF20D0000u + (uint)cards.Count);
+                float arc = tip ? twig.length : (k + u) / n * twig.length;
+                LocateOnTwig(twig, arc, P, W, out int seg, out float t);
+                uint tq = ShrubPack.Unorm(t, 12);
+                Vector3 a = P[W[seg].from], b = P[W[seg].to];
+                Vector3 anchor = Vector3.LerpUnclamped(a, b, tq / 4095f);
+                Vector3 d = (b - a).sqrMagnitude > 1e-12f ? (b - a).normalized : fwd0;
+                // along: the twig flattened into the pad plane (FrondPitchKeep of its pitch kept), fanned in-plane
+                Vector3 A = d - planeUp * (Vector3.Dot(d, planeUp) * (1f - FrondPitchKeep));
+                // Task 7c fix 1: a grown tree's fronds keep only DOWNWARD pitch (the spine never rises; the sag then hangs
+                // the tip): the rise fades out with the growth
+                if (A.y > 0f) A.y *= 1f - grown;
+                if (A.sqrMagnitude < 1e-8f) A = fwd0 - planeUp * Vector3.Dot(fwd0, planeUp);
+                if (A.sqrMagnitude < 1e-8f) ShrubPack.RollFrame(planeUp, out A, out _);
+                A.Normalize();
+                float fan = tip ? 0f : side * fanR;
+                if (!tip) side = -side;
+                Vector3 X0 = Vector3.Cross(planeUp, A).normalized;
+                A = (A * Mathf.Cos(fan) + X0 * Mathf.Sin(fan)).normalized;
+                // the card normal: the plane's up, rolled about the spine
+                Vector3 N = planeUp - A * Vector3.Dot(planeUp, A);
+                N = N.sqrMagnitude > 1e-8f ? N.normalized : X0;
+                float ra = rollR * rollMax;
+                Vector3 Xr = Vector3.Cross(N, A);
+                N = (N * Mathf.Cos(ra) + Xr * Mathf.Sin(ra)).normalized;
+                float L = L0 * lenR;
+                Vector3 basePos = anchor - A * (L * (tip ? 0.55f : 0.12f));
+                uint dq = ShrubLeafShapes.FrondDroopBits(droop * dr);
+                float dDec = ShrubLeafShapes.FrondDroop(dq << 4);
+                float off = (basePos - anchor).magnitude;
+                float extra = fold * ShrubLeafShapes.FrondAspect * L + Mathf.Abs(dDec) * L;
+                uint h16 = ((hsh >> 16) & ~0x3F0u) | (dq << 4);
+                float rank = (c * 0.61803399f + volHash01) % 1f;
+                cards.Add(new ShrubLeaf
+                {
+                    volumeRank = ((uint)volIndex & 0xFFFFu) | (ShrubPack.Unorm(rank, 16) << 16),
+                    segmentT = ((uint)newIdx[seg] & 0xFFFFFu) | (tq << 20),
+                    localPos = basePos - vol.attach,
+                    sizePetiole = ShrubPack.FloatToHalfUp(off + L * ShrubLeafShapes.FrondReach) | ((uint)ShrubPack.FloatToHalfUp(extra) << 16),
+                    tipOct = ShrubPack.OctEncode(A),
+                    rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(A, N) / (2f * Mathf.PI), 16) | (h16 << 16),
+                });
+            }
+        }
+    }
+
+    // ---- the merged crown (Task 7c, oak; design §3 option B): cards and loose leaves on ShrubCrownField's surface ------
+    // The field: every clump pad (x PadShrink) + a lumpy blob at every volume twig's end (crownTwigBlob radius, squashed
+    // 0.6-0.9 in y, jittered 0.25 m, weight 0.8-1.1; stream seed + 0xC20E0000).
+    static ShrubCrownField BuildCrownField(List<WVolume> V, List<Vector3> P, List<WSeg> W, List<WTwig> tw, ShrubBuildSettings s, uint seed)
+    {
+        var blobs = new List<ShrubCrownField.Blob>();
+        var rng = new LRandom(seed, 0xC20E0000u);
+        float bLo = Mathf.Max(0.1f, Mathf.Min(s.crownTwigBlob.x, s.crownTwigBlob.y)), bHi = Mathf.Max(bLo, Mathf.Max(s.crownTwigBlob.x, s.crownTwigBlob.y));
+        foreach (WVolume vol in V)
+        {
+            if (!vol.clump) continue;
+            blobs.Add(new ShrubCrownField.Blob { centre = vol.centre, rot = vol.rot, radii = vol.radii * ShrubCrownField.PadShrink, weight = ShrubCrownField.PadWeight });
+            for (int j = 0; j < vol.twigCount; j++)
+            {
+                WTwig twig = tw[vol.twigStart + j];
+                Vector3 end = P[W[twig.segStart + twig.segCount - 1].to];
+                float r = rng.Range(bLo, bHi), sq = rng.Range(0.6f, 0.9f);
+                var jit = new Vector3(rng.Range(-0.25f, 0.25f), rng.Range(-0.25f, 0.25f), rng.Range(-0.25f, 0.25f));
+                blobs.Add(new ShrubCrownField.Blob { centre = end + jit, rot = Quaternion.identity, radii = new Vector3(r, r * sq, r), weight = rng.Range(0.8f, 1.1f) });
+            }
+        }
+        return ShrubCrownField.Build(blobs, Mathf.Clamp01(s.crownNoise), seed);
+    }
+
+    // every clump volume's twig segments (working index, volume): the cards' and leaves' nearest-twig search, on a
+    // uniform grid (cell TwigCell m; each segment listed in every cell its AABB touches) searched in growing shells
+    sealed class TwigIndex
+    {
+        const float TwigCell = 0.6f;
+        public readonly List<int> seg = new List<int>(), vol = new List<int>();
+        public readonly List<Vector3> a = new List<Vector3>(), ab = new List<Vector3>();
+        readonly Dictionary<long, List<int>> _grid = new Dictionary<long, List<int>>();
+        Vector3Int _lo, _hi;
+        static long Key(int x, int y, int z) => ((long)(x + 4096) << 26) | ((long)(y + 4096) << 13) | (long)(z + 4096);
+        static Vector3Int CellOf(Vector3 p) => new Vector3Int(Mathf.FloorToInt(p.x / TwigCell), Mathf.FloorToInt(p.y / TwigCell), Mathf.FloorToInt(p.z / TwigCell));
+        public TwigIndex(List<WVolume> V, List<Vector3> P, List<WSeg> W, List<WTwig> tw)
+        {
+            for (int v = 0; v < V.Count; v++)
+            {
+                if (!V[v].clump) continue;
+                for (int j = 0; j < V[v].twigCount; j++)
+                {
+                    WTwig twig = tw[V[v].twigStart + j];
+                    for (int k = 0; k < twig.segCount; k++)
+                    {
+                        int i = twig.segStart + k;
+                        seg.Add(i); vol.Add(v); a.Add(P[W[i].from]); ab.Add(P[W[i].to] - P[W[i].from]);
+                    }
+                }
+            }
+            _lo = new Vector3Int(int.MaxValue, int.MaxValue, int.MaxValue); _hi = new Vector3Int(int.MinValue, int.MinValue, int.MinValue);
+            for (int k = 0; k < seg.Count; k++)
+            {
+                Vector3Int c0 = CellOf(Vector3.Min(a[k], a[k] + ab[k])), c1 = CellOf(Vector3.Max(a[k], a[k] + ab[k]));
+                _lo = Vector3Int.Min(_lo, c0); _hi = Vector3Int.Max(_hi, c1);
+                for (int z = c0.z; z <= c1.z; z++)
+                    for (int y = c0.y; y <= c1.y; y++)
+                        for (int x = c0.x; x <= c1.x; x++)
+                        {
+                            long key = Key(x, y, z);
+                            if (!_grid.TryGetValue(key, out var list)) _grid[key] = list = new List<int>(4);
+                            list.Add(k);
+                        }
+            }
+        }
+        // the nearest twig point to p: (working segment, t, volume); false when there is no twig
+        // exact: shells of cells round p's cell until the next shell's nearest possible point is farther than the best
+        // (ties go to the lowest list index, as a linear scan: deterministic)
+        public bool Nearest(Vector3 p, out int wseg, out float t, out int v)
+        {
+            wseg = -1; t = 0f; v = -1;
+            if (seg.Count == 0) return false;
+            float best = float.MaxValue; int bestK = -1;
+            Vector3Int c = CellOf(p);
+            int maxR = Mathf.Max(Mathf.Max(Mathf.Abs(c.x - _lo.x), Mathf.Abs(c.x - _hi.x)),
+                                 Mathf.Max(Mathf.Max(Mathf.Abs(c.y - _lo.y), Mathf.Abs(c.y - _hi.y)), Mathf.Max(Mathf.Abs(c.z - _lo.z), Mathf.Abs(c.z - _hi.z))));
+            for (int r = 0; r <= maxR; r++)
+            {
+                if (bestK >= 0)
+                {
+                    float reach = (r - 1) * TwigCell;   // every point in shell r is at least this far from p
+                    if (reach > 0f && reach * reach > best) break;
+                }
+                for (int z = c.z - r; z <= c.z + r; z++)
+                    for (int y = c.y - r; y <= c.y + r; y++)
+                        for (int x = c.x - r; x <= c.x + r; x++)
+                        {
+                            if (Mathf.Max(Mathf.Abs(x - c.x), Mathf.Max(Mathf.Abs(y - c.y), Mathf.Abs(z - c.z))) != r) continue;
+                            if (!_grid.TryGetValue(Key(x, y, z), out var list)) continue;
+                            foreach (int k in list)
+                            {
+                                Vector3 d = ab[k];
+                                float tt = d.sqrMagnitude > 1e-12f ? Mathf.Clamp01(Vector3.Dot(p - a[k], d) / d.sqrMagnitude) : 0f;
+                                float dd = (a[k] + d * tt - p).sqrMagnitude;
+                                if (dd < best || (dd == best && k < bestK)) { best = dd; bestK = k; t = tt; }
+                            }
+                        }
+            }
+            wseg = seg[bestK]; v = vol[bestK];
+            return true;
+        }
+    }
+
+    // Cards on the merged crown (stream seed + 0xC20C0000): sides from clumpCardSize until their opaque area reaches the
+    // crown surface's area x clumpCoverage (the 7b count rule on the merged area; the budget grows the sides, then drops
+    // the cover); centres on the surface (uniform, the underside thinned by clumpUnderside), 0.05-0.3 m inward; the card
+    // plane = the BLURRED crown normal (the crown lights as one mass), rolled at random; tied to the nearest twig point of
+    // any pad (t quantised first), so it rides that pad in the wind; the crown AO in hash bits 4-9.
+    static void PlaceCrownCards(ShrubCrownField cf, TwigIndex ti, List<WVolume> V, ShrubBuildSettings s, List<Vector3> P,
+                                List<WSeg> W, int[] newIdx, uint seed, List<ShrubLeaf> cards, out float coverScale)
+    {
+        coverScale = 1f;
+        var rng = new LRandom(seed, 0xC20C0000u);
+        float lo = Mathf.Max(0.05f, Mathf.Min(s.clumpCardSize.x, s.clumpCardSize.y)), hi = Mathf.Max(lo, Mathf.Max(s.clumpCardSize.x, s.clumpCardSize.y));
+        float fill = Mathf.Clamp(s.clumpCardFill, 0.1f, 1f);
+        float area = cf.Area, cov = Mathf.Max(0f, s.clumpCoverage);
+        float want = area * cov / (fill * (lo * lo + lo * hi + hi * hi) / 3f);
+        float sideScale = 1f;
+        if (s.maxClumpCards > 0 && want > s.maxClumpCards)
+        {
+            sideScale = Mathf.Min(Mathf.Sqrt(want / s.maxClumpCards), ClumpMaxSideScale);
+            coverScale = Mathf.Min(1f, s.maxClumpCards * sideScale * sideScale / want);
+        }
+        float target = area * cov * coverScale, acc = 0f;
+        float under0 = Mathf.Clamp01(s.clumpUnderside);
+        float rank0 = Hash01(Hash(seed, 0xC20CC20Cu));
+        int guard = 0;
+        while (acc < target && cards.Count < 8192 && guard++ < 200000)
+        {
+            float side = rng.Range(lo, hi) * sideScale;
+            float pick = rng.NextFloat(), depth = rng.Range(0.05f, 0.3f), ra = rng.NextFloat() * 2f * Mathf.PI;
+            if (!cf.SurfacePoint(ref rng, out Vector3 sp, out Vector3 fn)) continue;
+            Vector3 nb = cf.CrownNormal(sp);
+            float keep = Mathf.Lerp(under0, 1f, Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((nb.y + 0.7f) / 0.7f)));
+            if (pick >= keep) continue;
+            Vector3 centre = sp - fn * depth;
+            if (!ti.Nearest(centre, out int wseg, out float t, out int v)) break;
+            ShrubPack.RollFrame(nb, out Vector3 bx, out Vector3 by);
+            Vector3 up = (bx * Mathf.Cos(ra) + by * Mathf.Sin(ra)).normalized;
+            float h = 0.5f * side, bend = 0.1f * h;
+            uint tq = ShrubPack.Unorm(t, 12);
+            Vector3 basePos = Vector3.LerpUnclamped(P[W[wseg].from], P[W[wseg].to], tq / 4095f);
+            float off = (centre - basePos).magnitude;
+            uint hsh = Hash(seed, 0xC20C0000u + (uint)cards.Count);
+            uint h16 = ((hsh >> 16) & ~0x3F0u) | (ShrubLeafShapes.CrownAoBits(cf.CrownAo(centre)) << 4);
+            float rank = (cards.Count * 0.61803399f + rank0) % 1f;
+            cards.Add(new ShrubLeaf
+            {
+                volumeRank = ((uint)v & 0xFFFFu) | (ShrubPack.Unorm(rank, 16) << 16),
+                segmentT = ((uint)newIdx[wseg] & 0xFFFFFu) | (tq << 20),
+                localPos = centre - V[v].attach,
+                sizePetiole = ShrubPack.FloatToHalfUp(off + h * ShrubLeafShapes.Sqrt2) | ((uint)ShrubPack.FloatToHalfUp(bend) << 16),
+                tipOct = ShrubPack.OctEncode(up),
+                rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(up, nb) / (2f * Mathf.PI), 16) | (h16 << 16),
+            });
+            acc += side * side * fill;
+        }
+    }
+
+    // Loose leaves on the merged crown (the hybrid near layer; stream seed + 0xC20D0000): count leaves in the
+    // crownLeafBand round the surface (outside included: a ragged edge), each tied to its nearest twig point and riding a
+    // fixed rest offset from it (ShrubData.LeafOffsets); the tip runs along the surface, drooping a little; the face toward
+    // the sky turned faceOutward toward the blurred crown normal, jittered. Grouped by the volume of their twig. A pad
+    // that got none (buried inside the crown) keeps minLeavesPerVolume leaves on its own twigs (offset 0).
+    static List<ShrubLeaf>[] PlaceCrownLeaves(ShrubCrownField cf, TwigIndex ti, List<WVolume> V, int count, ShrubBuildSettings s,
+                                              List<Vector3> P, List<WSeg> W, List<WTwig> tw, int[] newIdx, uint seed)
+    {
+        var per = new List<ShrubLeaf>[V.Count];
+        for (int v = 0; v < V.Count; v++) per[v] = new List<ShrubLeaf>();
+        var rng = new LRandom(seed, 0xC20D0000u);
+        float bLo = Mathf.Min(s.crownLeafBand.x, s.crownLeafBand.y), bHi = Mathf.Max(s.crownLeafBand.x, s.crownLeafBand.y);
+        float jit = Mathf.Tan(Mathf.Clamp(s.faceJitter, 0f, 80f) * Mathf.Deg2Rad);
+        int placed = 0, guard = 0;
+        while (placed < count && guard++ < count * 4 + 64)
+        {
+            float u = rng.Range(bLo, bHi), droop = rng.Range(0f, 0.3f), lenR = rng.NextFloat(), pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
+            var r3 = new Vector3(rng.Range(-1f, 1f), rng.Range(-1f, 1f), rng.Range(-1f, 1f));
+            var j3 = new Vector3(rng.Range(-1f, 1f), rng.Range(-1f, 1f), rng.Range(-1f, 1f)) * jit;
+            if (!cf.SurfacePoint(ref rng, out Vector3 sp, out Vector3 fn)) continue;
+            Vector3 b = sp + fn * u;
+            if (!ti.Nearest(b, out int wseg, out float t, out int v)) break;
+            Vector3 nb = cf.CrownNormal(sp);
+            Vector3 tan = r3 - nb * Vector3.Dot(r3, nb);
+            if (tan.sqrMagnitude < 1e-6f) ShrubPack.RollFrame(nb, out tan, out _);
+            Vector3 tip = (tan.normalized - Vector3.up * droop).normalized;
+            Vector3 n0 = Vector3.Lerp(Vector3.up, nb, s.faceOutward).normalized + j3;
+            Vector3 nrm = n0 - tip * Vector3.Dot(n0, tip);
+            if (nrm.sqrMagnitude < 1e-8f) ShrubPack.RollFrame(tip, out _, out nrm);
+            nrm.Normalize();
+            per[v].Add(CrownLeaf(V[v], wseg, t, b, tip, nrm, Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, lenR), pet, P, W, newIdx));
+            placed++;
+        }
+        int minPer = Mathf.Max(1, s.minLeavesPerVolume);
+        for (int v = 0; v < V.Count; v++)
+        {
+            if (per[v].Count > 0 || V[v].twigCount == 0) continue;
+            var rv = new LRandom(seed, 0xC20D8000u + (uint)v);
+            WTwig twig = tw[V[v].twigStart];
+            for (int q = 0; q < minPer; q++)
+            {
+                LocateOnTwig(twig, (0.3f + 0.7f * (q + 0.5f) / minPer) * twig.length, P, W, out int seg, out float t);
+                Vector3 a = P[W[seg].from], d = P[W[seg].to] - a;
+                Vector3 tdir = d.sqrMagnitude > 1e-12f ? d.normalized : V[v].rot * Vector3.forward;
+                Vector3 side = Vector3.Cross(Vector3.up, tdir);
+                side = side.sqrMagnitude > 1e-8f ? side.normalized : V[v].rot * Vector3.right;
+                Vector3 tip = (tdir * 0.5f + side * ((q & 1) == 0 ? 1f : -1f) - Vector3.up * 0.2f).normalized;
+                Vector3 nrm = Vector3.up - tip * Vector3.Dot(Vector3.up, tip);
+                if (nrm.sqrMagnitude < 1e-8f) ShrubPack.RollFrame(tip, out _, out nrm);
+                nrm.Normalize();
+                uint tq = ShrubPack.Unorm(t, 12);
+                per[v].Add(CrownLeaf(V[v], seg, tq / 4095f, Vector3.LerpUnclamped(a, a + d, tq / 4095f), tip, nrm,
+                                     Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, rv.NextFloat()), rv.Range(s.petioleLength.x, s.petioleLength.y), P, W, newIdx));
+            }
+        }
+        return per;
+    }
+
+    // a crown leaf record (volume rank and hash filled in when the volumes' leaves are laid out): petiole base b, tied to
+    // (wseg, t) with t quantised first; the petiole slot holds |b - twig point| + the petiole, rounded up
+    static ShrubLeaf CrownLeaf(in WVolume vol, int wseg, float t, Vector3 b, Vector3 tip, Vector3 nrm, float len, float pet,
+                               List<Vector3> P, List<WSeg> W, int[] newIdx)
+    {
+        uint tq = ShrubPack.Unorm(t, 12);
+        Vector3 anchor = Vector3.LerpUnclamped(P[W[wseg].from], P[W[wseg].to], tq / 4095f);
+        float off = (b - anchor).magnitude;
+        return new ShrubLeaf
+        {
+            segmentT = ((uint)newIdx[wseg] & 0xFFFFFu) | (tq << 20),
+            localPos = b - vol.attach,
+            sizePetiole = ShrubPack.FloatToHalf(len) | ((uint)ShrubPack.FloatToHalfUp(off + pet) << 16),
+            tipOct = ShrubPack.OctEncode(tip),
+            rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(tip, nrm) / (2f * Mathf.PI), 16),
+        };
+    }
+
+    // The cards' (and with leaf offsets the leaves') rest reach box: every record's cull sphere at rest, plus the volumes.
+    static Bounds CardsBox(ShrubLeafVolume[] vols, ShrubLeaf[] cards, ShrubLeaf[] leaves, ShrubSegment[] segs, bool withLeaves)
+    {
+        Bounds b = VolumesBox(vols);
+        void Add(in ShrubLeaf l)
+        {
+            Vector3 p = segs[l.Segment].PointAt(l.T);
+            float r = l.BladeLength + l.PetioleLength;
+            b.Encapsulate(new Bounds(p, 2f * new Vector3(r, r, r)));
+        }
+        foreach (var c in cards) Add(c);
+        if (withLeaves) foreach (var l in leaves) Add(l);
+        return b;
     }
 
     // The volumes' rest AABB (each rotated ellipsoid exactly): the clump cards' crown.

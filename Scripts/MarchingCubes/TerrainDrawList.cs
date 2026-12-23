@@ -65,6 +65,8 @@ public sealed class TerrainDrawList : IDisposable
     public Func<uint, Material> MaterialFor;
     // Drawn once more over all of them, whatever their bucket: the snow (Scripts/Snow/SnowOver.cs). Null: nothing. It has to use TerrainVertexFetch.hlsl.
     public static Material Over;
+    // And over that: the Ground Lab's map (Scripts/Ground/LandMap.cs). As Over.
+    public static Material Map;
     // Drawn once more over those chunks that have any: prints in the sand (Scripts/Snow/SandSystem.cs). As Over.
     public static Material Prints; public static Func<Bounds, bool> HasPrints;
 
@@ -334,12 +336,16 @@ public sealed class TerrainDrawList : IDisposable
                         if (HasPrints(r.worldBounds)) Issue(cam, cb, arena, terrainLayer, Prints, r.worldBounds, call++, c, 1, mode == CommandIdMode.Absolute ? 0 : c, false);
                         c++;
                     }
-            if (Over == null) return;
-            for (int k = 0; k < _buckets.Count; k++)
+            if (Over != null) Again(Over); if (Map != null) Again(Map);
+
+            void Again(Material over)
             {
-                Bucket b = _buckets[k]; bool one = mode == CommandIdMode.PerDraw;
-                for (int i = 0; i < (one ? b.commandCount : 1); i++)
-                    Issue(cam, cb, arena, terrainLayer, Over, b.worldBounds, call++, b.startCommand + i, one ? 1 : b.commandCount, CommandBase(b, i, mode), false);
+                for (int k = 0; k < _buckets.Count; k++)
+                {
+                    Bucket b = _buckets[k]; bool one = mode == CommandIdMode.PerDraw;
+                    for (int i = 0; i < (one ? b.commandCount : 1); i++)
+                        Issue(cam, cb, arena, terrainLayer, over, b.worldBounds, call++, b.startCommand + i, one ? 1 : b.commandCount, CommandBase(b, i, mode), false);
+                }
             }
         }
     }

@@ -9,8 +9,52 @@ using UnityEngine;
 //   PadCoverage              per volume: (opaque card area + loose leaf area) / the volume's ellipsoid surface
 //   Check                    coverage per pad, every card point inside its cull sphere (rest, a gusting 30 m/s, grow
 //                            1 and the far grow, turned or not), the card on a twig of its own volume, the far cover held
+// Task 7c: the same for frond cards (ShrubCardKind.Frond, the pines: FrondPoint = ShrubFrondVertex; cover per pad over its
+// plane area pi rx rz) and the merged crown's cards (ShrubCardKind.Crown, the oak: the clump card's geometry; cover over the
+// crown surface's area, ShrubData.CrownArea; no card farther than MaxCrownOffset from its twig point: no floaters).
 public static class ShrubClumps
 {
+    // Task 7c: a frond pad must reach this share of the cover the build aimed at (ShrubData.CardCoverTarget)
+    public const float MinFrondShare = 0.9f;
+    // Task 7c: the merged crown's cards: this share of the aimed cover over the crown's area, and no card centre farther
+    // than this from the twig point it rides (a floater: a lobe with no wood under it)
+    public const float MinCrownShare = 0.9f, MaxCrownOffset = 1.6f;
+
+    // Task 7c: a frond card's length (its width = FrondAspect x it), from the record
+    public static float FrondLength(ShrubData d, in ShrubLeaf c)
+    {
+        Vector3 off = RestCentre(d, c) - d.Segments[c.Segment].PointAt(c.T);
+        return ShrubLeafShapes.FrondLength(c.BladeLength, off.magnitude);
+    }
+
+    // a card's own (unthinned, ungrown) area, m^2, whatever its kind
+    public static float CardArea(ShrubData d, in ShrubLeaf c)
+    {
+        if (d.CardKind == ShrubCardKind.Frond) { float L = FrondLength(d, c); return ShrubLeafShapes.FrondAspect * L * L; }
+        float h = HalfSize(d, c);
+        return 4f * h * h;
+    }
+
+    // A point of a frond card (= Shrub.shader ShrubFrondVertex): x in +-FrondAspect / 2, y in 0..1 (base .. tip), grown
+    // about the base, turned toward eye by bb about its spine, folded by fold and sagging by the record's droop.
+    public static Vector3 FrondPoint(ShrubData d, ShrubWindModel.State st, in ShrubLeaf c, float x, float y, float grow, Vector3 eye, float bb, float fold)
+    {
+        Vector3 b = CardCentre(d, st, c);
+        Vector4 q = FrameAt(st, c.Segment, c.T);
+        Vector3 A = ShrubWindModel.QRotate(q, c.Tip), N0 = ShrubWindModel.QRotate(q, c.Normal), N = N0;
+        if (bb > 0f)
+        {
+            Vector3 V = (eye - b).normalized;
+            float nv = Vector3.Dot(N, V);
+            N += V * (2f * bb * Mathf.Clamp(nv * 4f, -1f, 1f));
+        }
+        N -= A * Vector3.Dot(N, A);
+        N = N.sqrMagnitude > 1e-10f ? N.normalized : N0;
+        Vector3 X = Vector3.Cross(N, A);
+        float L = FrondLength(d, c) * grow, W = ShrubLeafShapes.FrondAspect * L;
+        float droop = ShrubLeafShapes.FrondDroop(c.Hash16);
+        return b + A * (y * L) + X * (x * L) - N * (fold * W * Mathf.Abs(x) * (2f / ShrubLeafShapes.FrondAspect)) - Vector3.up * (droop * L * y * y);
+    }
     // a loose leaf's area in blade lengths squared (as ShrubBuild.BuildCores' shell cover)
     public const float LeafAreaPerL2 = 0.5f;
     // the per-pad cover the build must reach (research §4.1.6)
@@ -65,6 +109,14 @@ public static class ShrubClumps
     {
         int nv = d.Volumes.Length;
         var area = new float[nv];
+        if (d.CardKind == ShrubCardKind.Frond)
+        {
+            // Task 7c: opaque frond area per pad over its plane area (pi rx rz), cards only (the build's own measure)
+            float ff = Mathf.Clamp(s.frondFill, 0.1f, 1f);
+            foreach (var c in d.Cards) area[c.Volume] += CardArea(d, c) * ff;
+            for (int v = 0; v < nv; v++) area[v] /= Math.Max(1e-6f, Mathf.PI * d.Volumes[v].radii.x * d.Volumes[v].radii.z);
+            return area;
+        }
         float fill = Mathf.Clamp(s.clumpCardFill, 0.1f, 1f);
         foreach (var c in d.Cards) { float h = HalfSize(d, c); area[c.Volume] += 4f * h * h * fill; }
         foreach (var l in d.Leaves) area[l.Volume] += LeafAreaPerL2 * l.BladeLength * l.BladeLength;
@@ -85,7 +137,7 @@ public static class ShrubClumps
         float grow = ShrubTreeScale.Grow(keep), all = 0f, kept = 0f;
         foreach (var c in d.Cards)
         {
-            float h = HalfSize(d, c), a = 4f * h * h;
+            float a = CardArea(d, c);
             all += a;
             if (c.Rank < keep) kept += a * grow * grow;
         }
@@ -94,24 +146,48 @@ public static class ShrubClumps
 
     public struct Stats
     {
-        public int cards, volumes, outside, offTwig, nan;
-        public float minCover, meanCover, worstOut, farCover, minFarPad;
+        public int cards, volumes, outside, offTwig, nan, floaters;
+        public float minCover, meanCover, worstOut, farCover, minFarPad, need, maxOffset;
+        public ShrubCardKind kind;
         public override string ToString() =>
-            $"cards {cards} on {volumes} volumes | pad cover min {minCover:F2} mean {meanCover:F2} (>= {MinPadCoverage}) | outside cull {outside} worst {worstOut * 1000f:F2} mm | off its twigs {offTwig} | NaN {nan} | far cover (keep {ShrubTreeScale.CardKeepFar}) x{farCover:F3}, worst pad x{minFarPad:F2}";
+            $"{kind} cards {cards} on {volumes} volumes | " + (kind == ShrubCardKind.Crown
+                ? $"crown cover {meanCover:F2} (>= {need:F2}) max offset {maxOffset:F2} m floaters {floaters}"
+                : $"pad cover min {minCover:F2} mean {meanCover:F2} (>= {need:F2})")
+            + $" | outside cull {outside} worst {worstOut * 1000f:F2} mm | off its twigs {offTwig} | NaN {nan} | far cover (keep {ShrubTreeScale.CardKeepFar}) x{farCover:F3}, worst pad x{minFarPad:F2}";
     }
 
     // null = pass. Wind: a gusting 30 m/s for 3 s (as the oak's InstanceBoundsHoldWindPose). Points: the near grid (5 x 3)
     // corners and edge middles, at grow 1 and the far grow, flat and turned fully toward an eye off the crown.
     public static string Check(ShrubData d, ShrubBuildSettings s, out Stats st)
     {
-        st = new Stats { cards = d.Cards.Length, volumes = d.Volumes.Length, minCover = float.MaxValue, minFarPad = float.MaxValue };
+        st = new Stats { cards = d.Cards.Length, volumes = d.Volumes.Length, minCover = float.MaxValue, minFarPad = float.MaxValue, kind = d.CardKind };
         if (d.Cards.Length == 0) return "no cards";
         string fail = null;
-        float[] cov = PadCoverage(d, s);
-        float sum = 0f;
-        for (int v = 0; v < cov.Length; v++) { st.minCover = Math.Min(st.minCover, cov[v]); sum += cov[v]; }
-        st.meanCover = sum / Math.Max(1, cov.Length);
-        if (st.minCover < MinPadCoverage) fail ??= $"a pad covered x{st.minCover:F2} < {MinPadCoverage}";
+        if (d.CardKind == ShrubCardKind.Crown)
+        {
+            // Task 7c merged crown: the cover over the whole crown surface; no floating card
+            float a = 0f, fill = Mathf.Clamp(s.clumpCardFill, 0.1f, 1f);
+            foreach (var c in d.Cards)
+            {
+                a += CardArea(d, c) * fill;
+                float off = (RestCentre(d, c) - d.Segments[c.Segment].PointAt(c.T)).magnitude;
+                st.maxOffset = Math.Max(st.maxOffset, off);
+                if (off > MaxCrownOffset) st.floaters++;
+            }
+            st.meanCover = st.minCover = a / Math.Max(1e-6f, d.CrownArea);
+            st.need = MinCrownShare * d.CardCoverTarget;
+            if (st.meanCover < st.need) fail ??= $"the crown covered x{st.meanCover:F2} < {st.need:F2}";
+            if (st.floaters > 0) fail ??= $"{st.floaters} cards over {MaxCrownOffset} m from their twig (floaters)";
+        }
+        else
+        {
+            float[] cov = PadCoverage(d, s);
+            float sum = 0f;
+            for (int v = 0; v < cov.Length; v++) { st.minCover = Math.Min(st.minCover, cov[v]); sum += cov[v]; }
+            st.meanCover = sum / Math.Max(1, cov.Length);
+            st.need = d.CardKind == ShrubCardKind.Frond ? MinFrondShare * d.CardCoverTarget : MinPadCoverage;
+            if (st.minCover < st.need) fail ??= $"a pad covered x{st.minCover:F2} < {st.need:F2}";
+        }
 
         ShrubWindModel.SegmentVolumes(d, out int[] segVol, out _);
         foreach (var c in d.Cards)
@@ -124,7 +200,9 @@ public static class ShrubClumps
         for (int k = 0; k < 180; k++) { float tt = k * dt; ShrubWindModel.Step(d, wind, x => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(tt * 3f + x.x)), 0f, 9f * Mathf.Cos(tt * 2.3f), 1f), dt, tt, false); }
         float farGrow = ShrubTreeScale.Grow(ShrubTreeScale.CardKeepFar);
         Vector3 eye = d.Crown.center + new Vector3(30f, 2f, 10f);
-        float[] xs = { -0.5f, 0f, 0.5f }, ys = { -0.5f, 0f, 0.5f };
+        bool frond = d.CardKind == ShrubCardKind.Frond;
+        float fold = Mathf.Clamp(s.frondFold, 0f, 0.5f), hw = 0.5f * ShrubLeafShapes.FrondAspect;
+        float[] xs = frond ? new[] { -hw, 0f, hw } : new[] { -0.5f, 0f, 0.5f }, ys = frond ? new[] { 0f, 0.5f, 1f } : new[] { -0.5f, 0f, 0.5f };
         foreach (var state in new[] { null, wind })
             foreach (var c in d.Cards)
                 foreach (float g in new[] { 1f, farGrow })
@@ -134,7 +212,7 @@ public static class ShrubClumps
                         float r = (c.PetioleLength + c.BladeLength) * g + ShrubLeafShapes.CullPad;
                         foreach (float x in xs) foreach (float y in ys)
                         {
-                            Vector3 p = CardPoint(d, state, c, x, y, g, eye, bb);
+                            Vector3 p = frond ? FrondPoint(d, state, c, x, y, g, eye, bb, fold) : CardPoint(d, state, c, x, y, g, eye, bb);
                             if (float.IsNaN(p.x + p.y + p.z)) { st.nan++; continue; }
                             float o = (p - b).magnitude - r;
                             if (o > 0f) { st.outside++; st.worstOut = Math.Max(st.worstOut, o); }
@@ -147,7 +225,7 @@ public static class ShrubClumps
         float keep = ShrubTreeScale.CardKeepFar, grow = ShrubTreeScale.Grow(keep);
         st.farCover = ThinnedCover(d, keep);
         var all = new float[d.Volumes.Length]; var kept = new float[d.Volumes.Length];
-        foreach (var c in d.Cards) { float h = HalfSize(d, c), a = 4f * h * h; all[c.Volume] += a; if (c.Rank < keep) kept[c.Volume] += a * grow * grow; }
+        foreach (var c in d.Cards) { float a = CardArea(d, c); all[c.Volume] += a; if (c.Rank < keep) kept[c.Volume] += a * grow * grow; }
         for (int v = 0; v < all.Length; v++) if (all[v] > 0f) st.minFarPad = Math.Min(st.minFarPad, kept[v] / all[v]);
         if (st.farCover < 0.9f) fail ??= $"far crown keeps x{st.farCover:F2} of its card cover";
         return fail;

@@ -11,7 +11,7 @@ using UnityEngine;
 public static class PlayerBootstrap
 {
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-    static void EnsurePlayer()
+    internal static void EnsurePlayer()
     {
         var manager = Object.FindFirstObjectByType<MCChunkManager>();
         if (manager == null) return; // not a terrain scene

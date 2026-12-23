@@ -444,6 +444,47 @@ public class BiomeDensityField : DensityField, ICaveGround
         return h;
     }
 
+    static readonly Func<GroundType, float> kPrint = g => g.Print;
+
+    // How deep a foot sinks, with weights from outside. upness: the normal along up; height: m over the sea
+    public float GroundPrintWithWeights(ReadOnlySpan<float> w, int n, float upness, float height)
+    {
+        float print = 1f - SurfaceHardnessWithWeights(w, n);
+        for (int i = 0; i < n; i++)
+        {
+            var b = biomes[i];
+            if (b != null && b.land != null && b.land.Blend(upness, height, kPrint, out float own)) print += w[i] * (own - (1f - b.hardness));
+        }
+        return Mathf.Clamp01(print);
+    }
+
+    // The ground of the biome that weighs most
+    public GroundType GroundWithWeights(ReadOnlySpan<float> w, int n, float upness, float height)
+    {
+        int best = -1;
+        for (int i = 0; i < n; i++) if (biomes[i] != null && (best < 0 || w[i] > w[best])) best = i;
+        var land = best >= 0 ? biomes[best].land : null;
+        return land != null && land.Whole ? land.Main(upness, height) : null;
+    }
+
+    public override float GroundPrint(Vector3 p, Vector3 normal)
+    {
+        int n = Mathf.Min(biomes.Length, kMaxBiomes);
+        if (n == 0) return base.GroundPrint(p, normal);
+        Span<float> w = stackalloc float[kMaxBiomes];
+        ComputeWeights(p.x, p.z, w, n);
+        return GroundPrintWithWeights(w, n, normal.y, p.y);
+    }
+
+    public override GroundType GroundAt(Vector3 p, Vector3 normal)
+    {
+        int n = Mathf.Min(biomes.Length, kMaxBiomes);
+        if (n == 0) return null;
+        Span<float> w = stackalloc float[kMaxBiomes];
+        ComputeWeights(p.x, p.z, w, n);
+        return GroundWithWeights(w, n, normal.y, p.y);
+    }
+
     // ---- caves (flat frame). SampleWithWeights stays cave-free: PlanetField
     // calls it per triplanar face and carves once, in its own frame. ----
     [ThreadStatic] static float t_carveFw;

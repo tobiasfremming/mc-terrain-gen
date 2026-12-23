@@ -151,6 +151,20 @@ public static class ShrubLeafShapes
     // every point of the card in every pose and at every grow (it scales about the card centre).
     public const float Sqrt2 = 1.41421356f;
     public static float ClumpHalfSize(float reach, float off) => Mathf.Max(0f, reach - off) / Sqrt2;
+
+    // Frond cards (Task 7c): a card of length L and width FrondAspect x L from its base along its spine; the farthest flat
+    // point is the tip corner, FrondReach x L from the base. Record: blade slot = reach (|base off| + L x FrondReach,
+    // rounded up), petiole slot = extra (fold x W + |droop| x L, rounded up); the shader takes L = (reach - |off|) /
+    // FrondReach. The droop (-0.3..0.3, in L at the tip) rides in hash bits 4-9 (6 bits); the fold is the species'.
+    public const float FrondAspect = 0.5f;
+    public const float FrondReach = 1.0307764f;   // sqrt(1 + (aspect / 2)^2)
+    public const float FrondDroopRange = 0.3f;
+    public static float FrondLength(float reach, float off) => Mathf.Max(0f, reach - off) / FrondReach;
+    public static uint FrondDroopBits(float droop) => (uint)Mathf.RoundToInt(Mathf.Clamp01((droop + FrondDroopRange) / (2f * FrondDroopRange)) * 63f);
+    public static float FrondDroop(uint hash16) => ((hash16 >> 4) & 63u) * (2f * FrondDroopRange / 63f) - FrondDroopRange;
+    // merged-crown cards (Task 7c): the crown AO in hash bits 4-9 (0..1)
+    public static uint CrownAoBits(float ao) => (uint)Mathf.RoundToInt(Mathf.Clamp01(ao) * 63f);
+    public static float CrownAo(uint hash16) => ((hash16 >> 4) & 63u) * (1f / 63f);
 }
 
 // The build knobs. A plain serializable class (not on the ScriptableObject
@@ -454,6 +468,10 @@ public class ShrubBuildSettings
     public float trunkCoilRadius = 0f;
     [Tooltip("A straight lean of the whole tree about its base toward +X (turned with the jitter), degrees. Slanting / windswept.")]
     [Range(-60f, 60f)] public float trunkLeanDeg = 0f;
+    [Tooltip("Uneven coil (Task 7c, ancient pine), 0..1: the coil's turning rate swings along the trunk (x 1 +- 1.25 this, a smooth per-seed noise: it speeds up, stalls, even turns back briefly) and its radius by +- 0.6 this, so the corkscrew is never a regular helix. 0 = an even coil (the old warp, bit for bit).")]
+    [Range(0f, 1f)] public float trunkCoilVariation = 0f;
+    [Tooltip("Random bends (Task 7c, ancient pine): 4 slope bumps per seed of random height on the trunk, size (0.35..1 x this, a slope: 0.4 ~ 22 deg) and direction, each over ~5-11 % of the trunk: irregular elbows on top of the designed curve. 0 = off.")]
+    [Range(0f, 0.9f)] public float trunkWander = 0f;
     [Tooltip("Wind bias (Task 3d; windswept): every grammar lateral (levels 1 and 2) turns about its attach node toward the downwind side - its heading by this x the angle to downwind, its elevation lowered by half of this - more on higher branches (0.55 at the base .. 1 at the top) and again (x 0.7) for the level-2 branches on them (outer wood turns most). Each branch aims at downwind +- a hashed 25 deg, so the crown fans out on the lee side. Rigid: lengths, joint radii, leaf volumes ride along. 0 = off.")]
     [Range(0f, 1f)] public float windBias = 0f;
     [Tooltip("Downwind direction for windBias, degrees from +X toward +Z in the plant's object space (0 = +X = the unjittered trunkLeanDeg direction). An instance turned by yaw needs this minus its yaw.")]
@@ -530,6 +548,8 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float deadApexChance = 0f;
     [Tooltip("Share of the leader's length still living below the dead apex (the apex starts at the first node above it).")]
     public Vector2 deadApexKeep = new Vector2(0.6f, 0.85f);
+    [Tooltip("Dead fork snag (Task 7c, ancient pine): a grammar that marks a lateral with a J marker (pine.lsys FRK: the trunk forks in two) gets it broken off at this share of its length, jagged; with no foliage on it, it dies back to dry wood from its base (the dead-stub rule). Only read when the skeleton has a J marker.")]
+    public Vector2 snagKeep = new Vector2(0.35f, 0.6f);
 
     [Header("Joint fillets (off: jointFillet false; GPU trees plan 2026-12-23 Task 3e)")]
     [Tooltip("Branches grown together instead of tubes stuck into tubes: denser rings around every sprout, the child's rings buried in the parent clipped, and the bark pushed out onto a smooth fillet (smin of the two tubes) at each fork, with the parent's bark blended up the child's base and the crotch stretching in the wind (tree bark variant only). LOD0 and LOD1; the far LOD and the tube path keep plain joints. Off = the old joints, bit for bit.")]
@@ -552,6 +572,49 @@ public class ShrubBuildSettings
     public int leavesOverClumps = 5000;
     [Tooltip("Card budget per tree (0: none). A crown that would need more at clumpCardSize gets bigger cards (up to x1.5 a side), then a thinner cover, as maxLeaves caps the leaves.")]
     public int maxClumpCards = 2500;
+
+    // Task 7c (design docs/research/2026-12-23-foliage-redo-design.md §2): pine foliage as branch-frond cards. With
+    // clumpCards and frondCards on, every pad gets frond cards laid along its own twigs (ShrubBuild.PlaceFrondCards)
+    // instead of the clump cards on its ellipsoid; the species' clusterCard is then the frond atlas (gen_frond_atlas.py).
+    [Header("Frond cards (off: frondCards false; Task 7c, pines)")]
+    [Tooltip("Branch-frond cards: each pad's twigs carry tall alpha cards of a baked pine branchlet (4 x 2 cells, base at v 0), lying in the pad plane along the twig, shingled, with a V fold and a droop. Needs clumpCards. Off = the clump cards.")]
+    public bool frondCards = false;
+    [Tooltip("Frond length range, metres (width = half of it, the atlas cell's aspect). Small pads get shorter fronds.")]
+    public Vector2 frondLength = new Vector2(0.7f, 0.9f);
+    [Tooltip("Opaque frond area per square metre of the pad's plane area (pi rx rz, seen from above).")]
+    public float frondCoverage = 1.6f;
+    [Tooltip("Share of a frond card the atlas covers (alpha >= 0.5; gen_frond_atlas.py prints it).")]
+    [Range(0.1f, 1f)] public float frondFill = 0.38f;
+    [Tooltip("Sag along the frond, in frond lengths at its tip (droop x L x y^2): + hangs, - turns up. Level or slightly drooping on grown trees.")]
+    [Range(-0.3f, 0.3f)] public float frondDroop = 0.05f;
+    [Tooltip("The droop of the youngest trees (- = tips turned up, as young pine shoots): a tree in the lowest frondYoungShare of heightRange blends from frondDroop to this.")]
+    [Range(-0.3f, 0.3f)] public float frondYoungDroop = -0.08f;
+    [Tooltip("Share of heightRange (from its bottom) a tree must grow past to count as grown (frondDroop); below it the droop blends toward frondYoungDroop.")]
+    [Range(0f, 1f)] public float frondYoungShare = 0.25f;
+    [Tooltip("V fold across the frond's spine, in frond widths (each half bends back by this x |x|): an edge-on frond is never a line.")]
+    [Range(0f, 0.5f)] public float frondFold = 0.18f;
+    [Tooltip("Random fan of the fronds in the pad plane, alternating sides, degrees (low = tidy, parallel sprays).")]
+    public Vector2 frondFan = new Vector2(10f, 25f);
+    [Tooltip("Random roll of each frond about its spine, degrees (pads are never quite one plane).")]
+    public float frondRoll = 10f;
+    [Tooltip("How far each pad's plane is levelled toward horizontal, 0..1 (tidy horizontal layers).")]
+    [Range(0f, 1f)] public float frondLevel = 0.5f;
+    [Tooltip("Frond budget per tree (0: none): over it the fronds grow (up to x1.3 long), then the cover drops.")]
+    public int maxFrondCards = 3000;
+
+    // Task 7c (design §3 option B): the oak's merged irregular crown. With clumpCards and crownField on, the cards and loose
+    // leaves sit on ONE crown surface (ShrubCrownField: every pad x 0.8 + a blob at every twig end, x 2-octave noise, its
+    // iso surface) instead of each pad's ellipsoid; every card faces the field's blurred normal and carries its crown AO.
+    // The loose leaves ride a rest offset from their twig (the hybrid: many real leaves near, the cards farther out).
+    [Header("Merged crown (off: crownField false; Task 7c, oak)")]
+    [Tooltip("One irregular crown surface from a metaball field (pads x 0.8, a lumpy blob at every twig end, x noise): the cards and the loose leaves lie on it, lit by its blurred normal, so pads merge into lobes and the crown lights as one mass. Needs clumpCards. Off = the cards on each pad's ellipsoid.")]
+    public bool crownField = false;
+    [Tooltip("Radius of the blob at each twig end, metres (squashed 0.6-0.9 in y).")]
+    public Vector2 crownTwigBlob = new Vector2(0.55f, 1.15f);
+    [Tooltip("Noise multiplied into the field (1 + this x n): bumps and sky holes in the crown.")]
+    [Range(0f, 1f)] public float crownNoise = 0.75f;
+    [Tooltip("Loose leaves on the crown: the band they sit in round the surface, metres (- inside, + outside).")]
+    public Vector2 crownLeafBand = new Vector2(-0.25f, 0.1f);
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the
@@ -596,6 +659,7 @@ public static class ShrubLook
         {
             m.SetVector(kTreeLeaf, TreeLeafVector(sp));
             if (sp.needleCard != null) m.SetTexture(kNeedleCard, sp.needleCard);
+            m.SetVector(kCrown, CrownVector(sp, false));
         }
         if (!sp.UsesDryWood) return;
         m.SetTexture(kDryAlbedo, sp.dryAlbedo);
@@ -610,7 +674,39 @@ public static class ShrubLook
 
     static readonly int kTreeLeaf = Shader.PropertyToID("_ShrubTreeLeaf"), kNeedleCard = Shader.PropertyToID("_NeedleCard"),
         kClusterCard = Shader.PropertyToID("_ClusterCard"), kClump = Shader.PropertyToID("_ShrubClump"),
-        kCrownCentre = Shader.PropertyToID("_ShrubCrownCentre"), kCrownExtents = Shader.PropertyToID("_ShrubCrownExtents");
+        kCrownCentre = Shader.PropertyToID("_ShrubCrownCentre"), kCrownExtents = Shader.PropertyToID("_ShrubCrownExtents"),
+        kCrown = Shader.PropertyToID("_ShrubCrown");
+
+    // Task 7c: the build's card kind from the species (= ShrubBuild.BuildFromSkeleton's choice; every variant of a species
+    // builds the same kind)
+    public static bool UsesFronds(ShrubSpecies sp) =>
+        sp != null && sp.build != null && sp.build.clumpCards && sp.build.frondCards && ShrubBuild.ClumpCardsEnabled && ShrubBuild.FrondCardsEnabled;
+    public static bool UsesCrownField(ShrubSpecies sp) =>
+        sp != null && sp.build != null && sp.build.clumpCards && sp.build.crownField && !sp.build.frondCards
+        && ShrubBuild.ClumpCardsEnabled && ShrubBuild.CrownFieldEnabled && !(ShrubBuild.ShellCoreEnabled && sp.build.shellInner > 0f);
+
+    // _ShrubCrown (Task 7c): x 1 = loose leaves on rest offsets (the merged crown; leaf blocks), y 1 = merged-crown cards
+    // (card blocks), z the frond fold (card blocks), w 0
+    public static Vector4 CrownVector(ShrubSpecies sp, bool cards)
+    {
+        bool crown = UsesCrownField(sp);
+        return new Vector4(!cards && crown ? 1f : 0f, cards && crown ? 1f : 0f,
+                           cards && UsesFronds(sp) ? Mathf.Clamp(sp.build.frondFold, 0f, 0.5f) : 0f, 0f);
+    }
+
+    // Task 7c fix 6: the leaf / card kind the BUILD chose (ShrubData.LeafOffsets / CardKind; the build can fall back from
+    // the merged crown to plain clump cards), over what SetTree / SetClump read from the species. Call after them.
+    public static void SetBuilt(MaterialPropertyBlock m, ShrubSpecies sp, bool leafOffsets, ShrubCardKind kind, bool cards)
+    {
+        if (sp == null || !sp.UsesTreeLeaf) return;
+        float fold = sp.build != null ? Mathf.Clamp(sp.build.frondFold, 0f, 0.5f) : 0f;
+        m.SetVector(kCrown, new Vector4(!cards && leafOffsets ? 1f : 0f, cards && kind == ShrubCardKind.Crown ? 1f : 0f,
+                                        cards && kind == ShrubCardKind.Frond ? fold : 0f, 0f));
+        if (!cards || kind == ShrubCardKind.None) return;
+        Vector4 tl = TreeLeafVector(sp);
+        tl.x = kind == ShrubCardKind.Frond ? 3f : 2f;
+        m.SetVector(kTreeLeaf, tl);
+    }
 
     // The clump card draws (Task 7b), after SetTree on their block: _ShrubTreeLeaf.x = 2 (cluster card), the atlas,
     // _ShrubClump (x facing near, y facing far, z underside AO, w crown blend) and the crown box (object space; ShrubSystem
@@ -619,8 +715,9 @@ public static class ShrubLook
     {
         if (sp == null) return;
         Vector4 tl = TreeLeafVector(sp);
-        tl.x = 2f;
+        tl.x = UsesFronds(sp) ? 3f : 2f;   // Task 7c: 3 = frond cards (the clusterCard is the frond atlas)
         m.SetVector(kTreeLeaf, tl);
+        m.SetVector(kCrown, CrownVector(sp, true));
         if (sp.clusterCard != null) m.SetTexture(kClusterCard, sp.clusterCard);
         m.SetVector(kClump, ClumpVector(sp));
         m.SetVector(kCrownCentre, crown.center);

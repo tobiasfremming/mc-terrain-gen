@@ -8,7 +8,7 @@ using UnityEngine;
 public static class DesertAtmosphere
 {
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-    static void Setup()
+    internal static void Setup()
     {
         var manager = Object.FindFirstObjectByType<MCChunkManager>();
         if (manager == null) return;

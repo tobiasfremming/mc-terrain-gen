@@ -909,16 +909,28 @@ public partial class GpuFloraLab : MonoBehaviour
         return groveWindAzimuthDeg;
     }
 
+    // Task 7e: every distinct (species, seed) of the grove is built ONCE, its maths on worker threads (ShrubBuild.BuildMany:
+    // dedicated Threads, the main thread waits), its bark meshes here on the main thread; the species' ShrubSystem owns the
+    // build (AddVariant(ShrubData): Dispose destroys the meshes) and every ShrubRenderer of that tree only borrows it
+    // (SetShared). Without a system (no instanced materials) the lab owns the builds (_groveBuilds, DestroyShrubs).
+    // Trees have no ground-aware tips (tipClearance), so no build here is per-instance.
+    readonly List<ShrubData> _groveBuilds = new();
+
     void SpawnTrees()
     {
         bool renderers = shrubCompute != null && treeBarkMaterial != null && treeLeafMaterial != null;
         bool system = shrubSystemCompute != null && treeBarkInstancedMaterial != null && treeLeafInstancedMaterial != null;
         if (!renderers && !system) { Debug.LogWarning("GpuFloraLab: trees need TreeBark/TreeLeaf(.Instanced).mat (not found).", this); return; }
-        var watch = System.Diagnostics.Stopwatch.StartNew();   // every tree builds synchronously here (a visible wait at Play)
+        var watch = System.Diagnostics.Stopwatch.StartNew();   // the builds run while the main thread waits (a visible wait at Play)
         _treeRoot = new GameObject("GpuFloraTrees");
         _treeRoot.transform.SetParent(transform, false);
         float windAz = GroveWindAzimuth();
-        var variantOf = new Dictionary<(int, uint), int>();
+
+        // 1. the placements, and one build job per distinct (species, seed), in plan order (main thread: ground, assets)
+        var runs = new List<(TreeRun run, Quaternion rot, int job)>();
+        var jobOf = new Dictionary<(int, uint), int>();
+        var jobs = new List<ShrubBuild.BuildJob>();
+        var jobSpecies = new List<int>();
         foreach (var t in _plan.trees)
         {
             var sp = TreeSpecies(t.species);
@@ -935,30 +947,85 @@ public partial class GpuFloraLab : MonoBehaviour
             var pos = new Vector3(t.pos.x, y, t.pos.y);
             bool windswept = sp.build != null && sp.build.windBias > 0f;
             Quaternion rot = windswept ? GpuFloraLayout.WindsweptRotation(windAz, sp.build.windDirDeg) : Quaternion.AngleAxis(t.yawDeg, Vector3.up);
-            var run = new TreeRun { tree = t, species = sp, seed = seed, pos = pos };
-            if (system)
+            if (!jobOf.TryGetValue((t.species, seed), out int j))
             {
-                ref var sys = ref _treeSystems[t.species];
-                if (sys == null)
-                {
-                    sys = new ShrubSystem(sp, shrubSystemCompute, treeBarkInstancedMaterial, treeLeafInstancedMaterial, shrubTubeMaterial, treeSystemSettings);
-                    sys.statsCamera = _cam;
-                    sys.debugView = _shrubDebug;
-                    sys.occlusionCulling = _occlusion;
-                }
-                if (!variantOf.TryGetValue((t.species, seed), out int v)) { v = sys.AddVariant(seed); variantOf[(t.species, seed)] = v; }
-                if (v >= 0) sys.AddInstance(v, pos, rot, t.scale);
+                j = -1;
+                try { jobs.Add(ShrubBuild.Job(sp, seed)); jobSpecies.Add(t.species); j = jobs.Count - 1; }
+                catch (System.Exception e) { Debug.LogException(e, this); }
+                jobOf[(t.species, seed)] = j;
             }
+            runs.Add((new TreeRun { tree = t, species = sp, seed = seed, pos = pos }, rot, j));
+        }
+
+        // 2. the maths on worker threads, 3. the meshes here
+        int threads = Mathf.Max(1, Mathf.Min(System.Environment.ProcessorCount - 1, jobs.Count));
+        ShrubData[] built = ShrubBuild.BuildMany(jobs, threads, out System.Exception[] errors);
+        double mathsS = watch.Elapsed.TotalSeconds;
+        ShrubBuildTimes times = default;
+        double meshS = 0;
+        var variantOf = new int[jobs.Count];
+        var owned = new bool[jobs.Count];   // handed to a system or to _groveBuilds (their teardown destroys the meshes)
+        try
+        {
+            for (int j = 0; j < built.Length; j++)
+            {
+                if (errors[j] != null) { Debug.LogException(errors[j], this); built[j] = null; continue; }
+                ShrubBuild.CreateMeshes(built[j], jobs[j].name);
+                times.Add(built[j].Times);
+            }
+            meshS = watch.Elapsed.TotalSeconds - mathsS;
+
+            // 4. variants (the system owns them), instances, renderers (they borrow the same build)
+            for (int j = 0; j < jobs.Count; j++)
+            {
+                variantOf[j] = -1;
+                ShrubData d = built[j];
+                if (d == null) continue;
+                if (system)
+                {
+                    int si = jobSpecies[j];
+                    ref var sys = ref _treeSystems[si];
+                    if (sys == null)
+                    {
+                        sys = new ShrubSystem(TreeSpecies(si), shrubSystemCompute, treeBarkInstancedMaterial, treeLeafInstancedMaterial, shrubTubeMaterial, treeSystemSettings);
+                        sys.statsCamera = _cam;
+                        sys.debugView = _shrubDebug;
+                        sys.occlusionCulling = _occlusion;
+                    }
+                    variantOf[j] = sys.AddVariant(d);
+                }
+                if (variantOf[j] < 0) _groveBuilds.Add(d);   // no system took it: the lab destroys its meshes
+                owned[j] = true;
+            }
+        }
+        catch
+        {
+            // a throw mid hand-over (CreateMeshes, new ShrubSystem): the meshes nobody owns yet must not leak
+            for (int j = 0; j < built.Length; j++)
+            {
+                if (owned[j] || built[j] == null) continue;
+                DestroyGroveMesh(built[j].Bark);
+                if (built[j].BarkLods != null) foreach (var m in built[j].BarkLods) DestroyGroveMesh(m);
+            }
+            throw;
+        }
+        foreach (var (run, rot, j) in runs)
+        {
+            ShrubData d = j >= 0 ? built[j] : null;
+            if (d == null) { Debug.LogWarning($"GpuFloraLab: {GpuFloraLayout.TreeNames[run.tree.species]} seed {run.seed} not placed (its build failed, see the exception above)", this); continue; }
+            if (system && j >= 0 && variantOf[j] >= 0) _treeSystems[run.tree.species].AddInstance(variantOf[j], run.pos, rot, run.tree.scale);
             if (renderers)
             {
-                var go = new GameObject(GpuFloraLayout.TreeNames[t.species] + " " + seed);
+                var t = run.tree;
+                var go = new GameObject(GpuFloraLayout.TreeNames[t.species] + " " + run.seed);
                 go.transform.SetParent(_treeRoot.transform, false);
-                go.transform.SetPositionAndRotation(pos, rot);
+                go.transform.SetPositionAndRotation(run.pos, rot);
                 go.transform.localScale = Vector3.one * t.scale;
-                go.SetActive(false);   // fields first, then OnEnable builds
+                go.SetActive(false);   // fields first, then OnEnable builds (here: takes the shared build)
                 var sr = go.AddComponent<ShrubRenderer>();
-                sr.species = sp;
-                sr.seed = seed;
+                sr.species = run.species;
+                sr.seed = run.seed;
+                if (d != null) sr.SetShared(run.species, d);
                 sr.windCompute = shrubCompute;
                 sr.barkMaterial = treeBarkMaterial;
                 sr.leafMaterial = treeLeafMaterial;
@@ -973,11 +1040,11 @@ public partial class GpuFloraLab : MonoBehaviour
             _trees.Add(run);
         }
         watch.Stop();
-        int built = 0;
-        foreach (var s in _treeSystems) if (s != null) built += s.VariantCount;
-        foreach (var t in _trees) if (t.sr != null) built++;
-        string msg = $"GpuFloraLab: grove built {built} trees in {watch.Elapsed.TotalSeconds:F1} s";
+        int builds = 0;
+        foreach (var d in built) if (d != null) builds++;
+        string msg = $"GpuFloraLab: grove built {builds} trees in {watch.Elapsed.TotalSeconds:F1} s ({runs.Count} placed; maths {mathsS:F1} s on {threads} threads, meshes {meshS:F1} s)";
         Debug.Log(msg, this);
+        Debug.Log($"GpuFloraLab: grove build stages, summed over {builds} builds: {times}", this);
         NoteStatus(msg);
     }
 
@@ -1075,6 +1142,18 @@ public partial class GpuFloraLab : MonoBehaviour
         _treeRoot = null;
         _trees.Clear();
         for (int i = 0; i < _treeSystems.Length; i++) { _treeSystems[i]?.Dispose(); _treeSystems[i] = null; }
+        foreach (var d in _groveBuilds)   // builds no system owns (Task 7e): their renderers are gone with _treeRoot
+        {
+            DestroyGroveMesh(d.Bark);
+            if (d.BarkLods != null) foreach (var m in d.BarkLods) DestroyGroveMesh(m);
+        }
+        _groveBuilds.Clear();
+    }
+
+    static void DestroyGroveMesh(Mesh m)
+    {
+        if (m == null) return;
+        if (Application.isPlaying) Destroy(m); else DestroyImmediate(m);
     }
 
     void LateUpdate()

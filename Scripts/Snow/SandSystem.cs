@@ -47,7 +47,9 @@ public sealed class SandSystem : MonoBehaviour, ISoftGround
     // Where sand takes prints of its own the terrain is not carved
     bool Quiet(Vector3 foot) => _s != null && _s.on && _s.quietTerrainPrints && _biomes != null && Softness(_biomes, foot) > 0f;
 
-    // How soft the ground is that takes prints: 0 anywhere but on ground that is all Sand style, and there 1 - hardness. Its weights as the terrain's shader has them (MC_BiomeShadeWeights).
+    static readonly System.Func<GroundType, float> kPrint = g => g.Print;
+
+    // How soft the ground is that takes prints: 0 anywhere but on ground that is all Sand style, and there what the land's flat ground says, else 1 - hardness. Its weights as the terrain's shader has them (MC_BiomeShadeWeights).
     public static float Softness(BiomeDensityField f, Vector3 p)
     {
         int n = f != null && f.biomes != null ? Mathf.Min(f.biomes.Length, BiomeDensityField.MaxBiomes) : 0; if (n == 0) return 0f;
@@ -55,7 +57,7 @@ public sealed class SandSystem : MonoBehaviour, ISoftGround
         for (int i = 0; i < n; i++)
         {
             var b = f.biomes[i]; float a = Mathf.Pow(Mathf.Max(w[i], 0.0001f), 1f / Mathf.Max(b != null ? b.blendSharpness : 1f, 0.01f)); all += a;
-            if (b != null && b.surfaceStyle == Biome.SurfaceStyle.Sand) { sand += a; hard += a * b.hardness; }
+            if (b != null && b.surfaceStyle == Biome.SurfaceStyle.Sand) { sand += a; hard += a * (b.land != null && b.land.Blend(1f, p.y, kPrint, out float print) ? 1f - print : b.hardness); }
         }
         return sand >= 0.99f * all ? Mathf.Clamp01(1f - hard / all) : 0f;
     }

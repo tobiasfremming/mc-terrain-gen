@@ -32,16 +32,14 @@ static class TerrainOver
     static readonly Dictionary<MeshRenderer, int> s_at = new Dictionary<MeshRenderer, int>(2048);
     static readonly List<int> s_new = new List<int>();
     static readonly List<Material> s_has = new List<Material>(4), s_want = new List<Material>(4);
-    static Material s_snow, s_sand;
+    static Material s_snow, s_sand, s_map;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-    static void Fresh() { s_snow = s_sand = null; s_all.Clear(); s_at.Clear(); s_new.Clear(); }
+    static void Fresh() { s_snow = s_sand = s_map = null; s_all.Clear(); s_at.Clear(); s_new.Clear(); }
 
-    public static Material Snow
-    {
-        get => s_snow;
-        set { if (ReferenceEquals(s_snow, value)) return; s_snow = value; foreach (var c in MarchingChunk.Active) if (c != null && c.TryGetComponent(out MeshRenderer r)) Set(r, null); }
-    }
+    public static Material Snow { get => s_snow; set { if (ReferenceEquals(s_snow, value)) return; s_snow = value; All(); } }
+    public static Material Map { get => s_map; set { if (ReferenceEquals(s_map, value)) return; s_map = value; All(); } }       // the Ground Lab's, on all
+    static void All() { foreach (var c in MarchingChunk.Active) if (c != null && c.TryGetComponent(out MeshRenderer r)) Set(r, null); }
     public static Material Sand
     {
         get => s_sand;
@@ -76,7 +74,7 @@ static class TerrainOver
     static void Set(MeshRenderer r, Material ground)
     {
         r.GetSharedMaterials(s_has); if (ground == null) ground = s_has.Count > 0 ? s_has[0] : null; if (ground == null) return;
-        s_want.Clear(); s_want.Add(ground); if (s_snow != null) s_want.Add(s_snow); if (s_sand != null && s_at.TryGetValue(r, out int i) && s_all[i].sand) s_want.Add(s_sand);
+        s_want.Clear(); s_want.Add(ground); if (s_snow != null) s_want.Add(s_snow); if (s_sand != null && s_at.TryGetValue(r, out int i) && s_all[i].sand) s_want.Add(s_sand); if (s_map != null) s_want.Add(s_map);
         bool same = s_has.Count == s_want.Count; for (int k = 0; same && k < s_want.Count; k++) same = ReferenceEquals(s_has[k], s_want[k]);
         if (!same) r.SetSharedMaterials(s_want);
     }

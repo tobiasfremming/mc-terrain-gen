@@ -16,6 +16,7 @@ MonoBehaviour:
   terrain: {fileID: 11400000, guid: 0b27220feb990825bb6b10c166b5131a, type: 2}
   bias: 0.3
   surfaceStyle: 3
+  land: {fileID: 11400000, guid: 58d6dd2cb9c7040e75d9a8348a57e0ea, type: 2}
   hardness: 1
   blendSharpness: 1
   colorFlat: {r: 0.8, g: 0.9, b: 0.96, a: 1}

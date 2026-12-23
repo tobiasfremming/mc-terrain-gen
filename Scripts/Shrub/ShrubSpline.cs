@@ -14,6 +14,10 @@ using UnityEngine;
 //   design   a horizontal offset O(h), in units of L: (trunkCurveX(h), trunkCurveZ(h)) (uniform control points over
 //            h 0..1, Catmull-Rom with zero-slope ends) + a coil trunkCoilRadius x (cos(2 pi turns h) - 1, sin(2 pi turns h)); the whole
 //            offset scaled by 1 + trunkCurveJitter x (+-1) and turned about +Y by trunkCurveJitter x (+-180 deg) per seed.
+//            Task 7c (ancient pine, "bend more randomly"): trunkCoilVariation makes the coil uneven (its turning rate and
+//            radius swing along h by smooth per-seed noise: it speeds up, stalls and swings wide), and trunkWander adds
+//            WanderBends slope bumps of random height, size and direction per seed (irregular elbows, not a helix). Both
+//            0 = the old warp, bit for bit (their random streams are drawn only when on).
 //   tangent  arc length is kept: the centreline direction at h is T = (O'x, sqrt(1 - |O'|^2), O'z) with |O'| clamped to
 //            0.95, so the warped trunk's horizontal offset at arc length h L is O(h) L - O(0) L exactly while the slope
 //            stays under the clamp, and the vertical takes what length is left (a bend makes the tree lower, never longer).
@@ -52,7 +56,68 @@ internal static class ShrubSpline
                                     // long first internode concentrates more: lean 60 on a 30 % bole puts ~0.54 on node 1)
 
     public static bool Active(ShrubBuildSettings s) =>
-        HasCurve(s.trunkCurveX) || HasCurve(s.trunkCurveZ) || (s.trunkCoilTurns != 0f && s.trunkCoilRadius != 0f) || s.trunkLeanDeg != 0f;
+        HasCurve(s.trunkCurveX) || HasCurve(s.trunkCurveZ) || (s.trunkCoilTurns != 0f && s.trunkCoilRadius != 0f) || s.trunkLeanDeg != 0f
+        || s.trunkWander > 0f;
+
+    // Task 7c: the per-seed irregularity of the trunk line (default: none, the old warp). Coil: noise phase; wander: up to
+    // WanderBends slope bumps (centre h, width in h, slope vector in the curve plane, before the jitter turn).
+    internal struct Irregular
+    {
+        public float coilVar, coilPhase, radPhase;
+        public Vector4[] bumps;   // x centre h, y width h, z / w slope x / z
+    }
+    internal const int WanderBends = 4;
+    const float CoilNoiseCells = 4f;   // coil noise cells over the trunk's length
+
+    internal static Irregular MakeIrregular(ShrubBuildSettings s, uint seed)
+    {
+        var irr = new Irregular();
+        if (s.trunkCoilVariation > 0f && s.trunkCoilTurns != 0f && s.trunkCoilRadius != 0f)
+        {
+            var rc = new LRandom(seed, 0x5B1E0001u);
+            irr.coilVar = Mathf.Clamp01(s.trunkCoilVariation);
+            irr.coilPhase = rc.NextFloat() * 97f;
+            irr.radPhase = rc.NextFloat() * 97f;
+        }
+        if (s.trunkWander > 0f)
+        {
+            var rw = new LRandom(seed, 0x5B1E0002u);
+            irr.bumps = new Vector4[WanderBends];
+            for (int b = 0; b < WanderBends; b++)
+            {
+                // spread over the trunk (one bump per quarter, jittered), each its own size and direction
+                float hc = Mathf.Lerp(0.14f, 0.92f, (b + rw.Range(0.15f, 0.85f)) / WanderBends);
+                float wid = rw.Range(0.05f, 0.11f);
+                float az = rw.NextFloat() * 2f * Mathf.PI;
+                float mag = s.trunkWander * rw.Range(0.35f, 1f);
+                irr.bumps[b] = new Vector4(hc, wid, mag * Mathf.Cos(az), mag * Mathf.Sin(az));
+            }
+        }
+        return irr;
+    }
+
+    // smooth 1D value noise in -1..1 (cubic between hashed lattice values)
+    static float Noise1(float x)
+    {
+        float fl = Mathf.Floor(x), f = x - fl;
+        int i = (int)fl;
+        float a = Lattice(i), b = Lattice(i + 1);
+        return Mathf.Lerp(a, b, f * f * (3f - 2f * f));
+    }
+
+    static float Lattice(int i) => ((ShrubCore.Hash(0xC011u, (uint)i) >> 8) * (1f / 16777216f)) * 2f - 1f;
+
+    // the coil's turning-rate factor and its integral over 0..h (24 midpoint steps), and the radius factor
+    static float CoilRate(in Irregular irr, float h) => 1f + 1.25f * irr.coilVar * Noise1(h * CoilNoiseCells + irr.coilPhase);
+    static float CoilAngleShare(in Irregular irr, float h)
+    {
+        if (irr.coilVar <= 0f) return h;
+        const int N = 24;
+        float acc = 0f, dh = h / N;
+        for (int k = 0; k < N; k++) acc += CoilRate(irr, (k + 0.5f) * dh);
+        return acc * dh;
+    }
+    static float CoilRadius(in Irregular irr, float h) => irr.coilVar <= 0f ? 1f : 1f + 0.6f * irr.coilVar * Noise1(h * CoilNoiseCells * 0.75f + irr.radPhase);
 
     public static bool BiasActive(ShrubBuildSettings s) => s.windBias > 0f;
 
@@ -186,6 +251,7 @@ internal static class ShrubSpline
 
         // -- per-seed jitter, lean --
         var rng = new LRandom(seed, 0x5B1E0000u);
+        Irregular irr = MakeIrregular(s, seed);
         float j = Mathf.Clamp01(s.trunkCurveJitter);
         float scale = 1f + j * (2f * rng.NextFloat() - 1f);
         float phi = j * (2f * rng.NextFloat() - 1f) * Mathf.PI;
@@ -202,7 +268,7 @@ internal static class ShrubSpline
             // every segment at its middle: the curves start at zero slope and the lean / coil ramp in, so the root collar
             // stands near upright without an elbow at node 1
             float h = 0.5f * (arc[k] + arc[k + 1]) / L;
-            R[k] = FromTo(Vector3.up, Direction(s, h, rampEnd, scale, cphi, sphi, leanAxis));
+            R[k] = FromTo(Vector3.up, Direction(s, h, rampEnd, scale, cphi, sphi, leanAxis, irr));
         }
         var Q = new Vector3[nn];
         var rot = new Quaternion[nn];
@@ -243,10 +309,11 @@ internal static class ShrubSpline
     // starts at zero slope, and ramping them would lose offset: the S apex would no longer return over the base). So the root
     // collar stands near upright: the sunk start ring and the root flare stay in the ground and the sweep's seam reference
     // stays in its vertical branch. The total tilt is clamped to MaxTiltDeg.
-    internal static Vector3 Direction(ShrubBuildSettings s, float h, float rampEnd, float scale, float cphi, float sphi, Vector3 leanAxis)
+    internal static Vector3 Direction(ShrubBuildSettings s, float h, float rampEnd, float scale, float cphi, float sphi, Vector3 leanAxis,
+                                      in Irregular irr = default)
     {
         float x = Mathf.Clamp01(h / rampEnd), ramp = x * x * (3f - 2f * x);
-        Vector3 T = Tangent(s, h, scale, ramp, cphi, sphi);
+        Vector3 T = Tangent(s, h, scale, ramp, cphi, sphi, irr);
         if (s.trunkLeanDeg != 0f) T = AxisAngle(leanAxis, s.trunkLeanDeg * ramp * Mathf.Deg2Rad) * T;
         float cosMax = Mathf.Cos(MaxTiltDeg * Mathf.Deg2Rad);
         if (T.y < cosMax)
@@ -260,9 +327,9 @@ internal static class ShrubSpline
     }
 
     // The unit centreline direction at h (before the lean and the base ramp).
-    internal static Vector3 Tangent(ShrubBuildSettings s, float h, float scale, float coilRamp, float cphi, float sphi)
+    internal static Vector3 Tangent(ShrubBuildSettings s, float h, float scale, float coilRamp, float cphi, float sphi, in Irregular irr = default)
     {
-        Vector2 d = Slope(s, h, coilRamp) * scale;
+        Vector2 d = Slope(s, h, coilRamp, irr) * scale;
         d = new Vector2(cphi * d.x - sphi * d.y, sphi * d.x + cphi * d.y);
         float m = d.magnitude;
         if (m > MaxSlope) { d *= MaxSlope / m; m = MaxSlope; }
@@ -270,14 +337,31 @@ internal static class ShrubSpline
     }
 
     // dO/dh of the designed offset, unjittered.
-    internal static Vector2 Slope(ShrubBuildSettings s, float h, float coilRamp = 1f)
+    internal static Vector2 Slope(ShrubBuildSettings s, float h, float coilRamp = 1f, in Irregular irr = default)
     {
         var d = new Vector2(CatmullRomSlope(s.trunkCurveX, h), CatmullRomSlope(s.trunkCurveZ, h));
         if (s.trunkCoilTurns != 0f && s.trunkCoilRadius != 0f)
         {
-            float w = 2f * Mathf.PI * s.trunkCoilTurns, th = w * h;
-            d += coilRamp * s.trunkCoilRadius * w * new Vector2(-Mathf.Sin(th), Mathf.Cos(th));
+            float w = 2f * Mathf.PI * s.trunkCoilTurns;
+            if (irr.coilVar > 0f)
+            {
+                // uneven coil (Task 7c): the angle is the integral of a swinging rate, the radius swings too
+                float th = w * CoilAngleShare(irr, h);
+                d += coilRamp * s.trunkCoilRadius * CoilRadius(irr, h) * w * CoilRate(irr, h) * new Vector2(-Mathf.Sin(th), Mathf.Cos(th));
+            }
+            else
+            {
+                float th = w * h;
+                d += coilRamp * s.trunkCoilRadius * w * new Vector2(-Mathf.Sin(th), Mathf.Cos(th));
+            }
         }
+        if (irr.bumps != null)
+            foreach (Vector4 b in irr.bumps)
+            {
+                float u = (h - b.x) / b.y;
+                float g = Mathf.Exp(-u * u) * coilRamp;   // ramped in with the coil: the root collar stays upright
+                d += g * new Vector2(b.z, b.w);
+            }
         return d;
     }
 

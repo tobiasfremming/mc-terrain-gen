@@ -277,8 +277,16 @@ public static class ShrubWindModel
     public static Vector3 LinePoint(ShrubData d, State st, int i, float t) =>
         MovePoint(st.frames[i], d.Segments[i], t, d.Segments[i].PointAt(t));
 
-    // A leaf's moved petiole base: its twig's line at its t (what Shrub.shader does).
-    public static Vector3 LeafBase(ShrubData d, State st, in ShrubLeaf l) => LinePoint(d, st, l.Segment, l.T);
+    // A leaf's moved petiole base: its twig's line at its t (what Shrub.shader does); Task 7c merged crown
+    // (ShrubData.LeafOffsets): + its rest offset from that point, turned by the segment's frame at t (_ShrubCrown.x).
+    public static Vector3 LeafBase(ShrubData d, State st, in ShrubLeaf l)
+    {
+        Vector3 b = LinePoint(d, st, l.Segment, l.T);
+        if (!d.LeafOffsets) return b;
+        var sg = d.Segments[l.Segment];
+        Vector3 off = d.Volumes[l.Volume].AttachPoint + l.localPos - sg.PointAt(l.T);
+        return b + QRotate(QNlerp(st.frames[l.Segment].q0, st.frames[l.Segment].q1, l.T), off);
+    }
 
     // ---- berries and flowers (bramble plan 2026-12-22 Task 3; = Shrub.shader _SHRUB_PART) ---------------------------
     // A part's moved stalk base: its rest point (the segment line at t + the base offset onto the bark centreline) moved

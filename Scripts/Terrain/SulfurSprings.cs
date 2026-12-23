@@ -64,7 +64,7 @@ public class SulfurSprings : MonoBehaviour
     float _air;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-    static void Bootstrap()
+    internal static void Bootstrap()
     {
         var mgr = Object.FindFirstObjectByType<MCChunkManager>();
         if (mgr == null || mgr.worldConfig == null) return;

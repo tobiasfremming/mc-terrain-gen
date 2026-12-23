@@ -392,6 +392,27 @@ public class MCChunkManager : MonoBehaviour
         return _renderField != null ? _renderField.SurfaceHardness(worldPos) : 0f;
     }
 
+    // The way out of the ground as it was made (footprints and holes left out, which would turn it at every step)
+    Vector3 GroundNormal(Vector3 worldPos)
+    {
+        Vector3 g = BaseField != null ? BaseField.Gradient(worldPos, 0.5f, 0f) : Vector3.down;
+        return g.sqrMagnitude > 1e-12f ? -g.normalized : Vector3.up;
+    }
+
+    // How deep a foot sinks into the ground there: 0 leaves no print .. 1 the deepest
+    public float PrintAt(Vector3 worldPos)
+    {
+        EnsureField();
+        return _renderField != null ? _renderField.GroundPrint(worldPos, GroundNormal(worldPos)) : 1f;
+    }
+
+    // Which ground lies there; null where the land has not said (Biome.land)
+    public GroundType GroundAt(Vector3 worldPos)
+    {
+        EnsureField();
+        return _renderField != null ? _renderField.GroundAt(worldPos, GroundNormal(worldPos)) : null;
+    }
+
     // Lets player/gravity code ask "are we on a planet, and if so where's its
     // center/radius" without needing to know about PlanetField or WorldConfig
     // itself -- true exactly when WorldConfig.useGlobe is on.

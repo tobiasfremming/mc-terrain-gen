@@ -1,0 +1,31 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: d28451ebc002e9d6eef1e2a661828fd8, type: 3}
+  m_Name: PebbleCanyon
+  m_EditorClassIdentifier: TerrainGen.Runtime::LandType
+  displayName: Pebble canyon
+  world: {fileID: 11400000, guid: 8583f91b63f229ab1e880cd86418d41a, type: 2}
+  steep: {fileID: 11400000, guid: bfb8d3dc2df58194d6c8b99c6288cc0f, type: 2}
+  middle: {fileID: 11400000, guid: bfb8d3dc2df58194d6c8b99c6288cc0f, type: 2}
+  flat: {fileID: 11400000, guid: bfb8d3dc2df58194d6c8b99c6288cc0f, type: 2}
+  steepUp: {x: 0.839, y: 0.934}
+  flatUp: {x: -2, y: -1}
+  bareShares: {x: 0.35, y: 0.65, z: 0}
+  bareAboveGrassLine: 0
+  flatBelowSandLine: 0
+  keySettings:
+  - scale
+  - canyonSpacing
+  - hillAmp
+  - pebbleAmp
+  - tunnelRadius
+  - pathAmpA

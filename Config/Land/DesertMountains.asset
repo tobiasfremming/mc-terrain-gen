@@ -1,0 +1,32 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: d28451ebc002e9d6eef1e2a661828fd8, type: 3}
+  m_Name: DesertMountains
+  m_EditorClassIdentifier: TerrainGen.Runtime::LandType
+  displayName: Desert mountains
+  world: {fileID: 11400000, guid: 905e5a6e6ab543c794b95d502f09a598, type: 2}
+  steep: {fileID: 11400000, guid: 986ab167b756bd1507e2d1fe42a5696d, type: 2}
+  middle: {fileID: 11400000, guid: 986ab167b756bd1507e2d1fe42a5696d, type: 2}
+  flat: {fileID: 11400000, guid: ca0fe809ab3ad6426d5903b5e1bf9d66, type: 2}
+  steepUp: {x: 0.74, y: 0.98}
+  flatUp: {x: -2, y: -1}
+  bareShares: {x: 0.35, y: 0.65, z: 0}
+  bareAboveGrassLine: 0
+  flatBelowSandLine: 1
+  keySettings:
+  - baseAmp
+  - baseScale
+  - erosion.strength
+  - erosion.scale
+  - sandLevel
+  - sandAmp
+  - sandBlend

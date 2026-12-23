@@ -110,19 +110,19 @@ MonoBehaviour:
 
     #define TW 2.6
 
-    #define TT 0.9
+    #define TT 0.87
 
-    #define TK 6
+    #define TK 8
 
-    #define TUP 2
+    #define TUP 0.6
 
-    #define CB 0.45
+    #define CB 0.5
 
     #define WE 2
 
-    #define WMIN 3
+    #define WMIN 2
 
-    #define WMAX 5
+    #define WMAX 4
 
     #define AZC 0
 
@@ -152,9 +152,9 @@ MonoBehaviour:
 
     #define UPT 11
 
-    #define LP 0.4
+    #define LP 0.3
 
-    #define PR 1.5
+    #define PR 1.15
 
     #define APX 35
 
@@ -174,15 +174,29 @@ MonoBehaviour:
 
     #define IL1 1.5
 
-    #define WSK 0.15
+    #define WSK 0.2
 
-    #define LONE 0.25
+    #define LONE 0.1
 
     #define AZJ 0.8
 
     #define WSP 0.3
 
-    #define SV0 0.55
+    #define SV0 0.5
+
+    #define TKB 4
+
+    #define FRK 1
+
+    #define FKH 0.85
+
+    #define FKA 34
+
+    #define FKW 0.85
+
+    #define FKL 0.7
+
+    #define FKS 6
 
 
     X -> /(R0*rand(360)) A(rand(AGE0,AGE1))
@@ -201,9 +215,27 @@ MonoBehaviour:
 
     // internode is TR x as long: the flare sits low and the first whorl / stub is not lifted a whole year up.
 
-    T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 > 0.5 -> !(w*rand(0.95,1.05)) F(l*rand(IL0,IL1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(rand(-30,30)) $ ^(TUP*rand(0,1)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
+    T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 > 0.5 && (FRK < 0.5 || n-k+1 != max(2,floor(FKH*n))) -> !(w*rand(0.95,1.05)) F(l*rand(IL0,IL1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)*min(1,(n-k+1)/max(TKB,1))) +(rand(-TK,TK)*min(1,(n-k+1)/max(TKB,1))) /(rand(-30,30)) $ ^(TUP*rand(0,1)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
 
-    T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 < 0.5 -> !(w*rand(0.95,1.05)) F(l*rand(IL0,IL1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
+    T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 < 0.5 && (FRK < 0.5 || n-k+1 != max(2,floor(FKH*n))) -> !(w*rand(0.95,1.05)) F(l*rand(IL0,IL1)*(1-(1-TR)*(k==n))) &(rand(-TK,TK)) +(rand(-TK,TK)) /(APD*(k<=2)) &(APX*(k<=2)*rand(0.7,1.2)) /(-APD*(k<=2)) W(n-k+1, n, w, s, p, rand(1)) T(k-1, n, l, w*TT, s, p+137.5+rand(-20,20))
+
+    // Task 7c: TKB > 0 ramps the R0 1 trunk kinks in over the first TKB nodes (a massive bole''s rings must not tilt into the
+
+    // ground; TKB 0 = x 1 everywhere, the other styles as before).
+
+    // Task 7c (ancient, FRK 1; FRK 0 = never, so every other style rewrites as before): at trunk node max(2, floor(FKH n))
+
+    // the trunk forks in two. One fork is a thick lateral (FKW x the trunk''s width, no foliage) leaning
+
+    // FKA off one side, FKS internodes long in two segments with a bend between them, marked J at its end (the cut lands far from the fork''s fillet): ShrubDamage breaks it off short and jagged (snagKeep) and, with no
+
+    // foliage on it, it dies to dry wood (the dead snag). The other is the living leader: it leans FKA x 0.4 the other way
+
+    // and goes on FKL x thinner, carrying the crown. No whorl at the fork node (its limbs would start inside the snag or
+
+    // the bent leader). (The other trunk rules skip that node when FRK is on.)
+
+    T(k,n,l,w,s,p) : n > 0 && k > 0 && R0 > 0.5 && FRK > 0.5 && n-k+1 == max(2,floor(FKH*n)) -> !(w*rand(0.95,1.05)) F(l*rand(IL0,IL1)) /(rand(360)) [ &(FKA*rand(0.8,1.2)) !(w*FKW) F(l*FKS*rand(0.5,0.6)) &(rand(-14,14)) +(rand(-14,14)) !(w*FKW*0.85) F(l*FKS*rand(0.4,0.5)) J ] ^(FKA*0.4*rand(0.8,1.2)) $ T(k-1, n, l, w*TT*FKL, s, p+137.5+rand(-20,20))
 
     // the leader''s top: a pointed pad (apical dominance), or with APX a broad flat one on the bent-over top
 

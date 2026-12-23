@@ -9,11 +9,12 @@ public static class Program {
     ShrubBuild.ShellCoreEnabled = true;
     uint[] vseeds = Species.VariantSeeds();
     var seeds = new List<uint>(); for (uint i = 1; i <= 8; i++) seeds.Add(i); foreach (uint v in vseeds) if (!seeds.Contains(v)) seeds.Add(v);
+    ulong firstDigest = 0;
     Console.WriteLine("seed  rawH  fit  H    W    stems gSeg tSeg vols leaves bVerts bTris maxLvl maxDepth stray lean minY trunc  leafVolMin/Max");
     foreach (uint seed in seeds) {
       var rw = new LSystemRewriter(); var word = rw.Rewrite(g, Species.Iterations(g), seed, 0u);
       var skel = TurtleInterpreter.Build(word, ShrubBuild.Turtle);
-      int stray = skel.Markers.Count(m => m.Symbol != 'V');
+      int stray = skel.Markers.Count(m => m.Symbol != 'V' && m.Symbol != ShrubDamage.SnagSymbol);   // J = the ancient's snag (Task 7c)
       float rawH = skel.Nodes.Max(n => n.Position.y);
       var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape);
       int stems = d.Segments.Count(x => x.parent < 0);
@@ -41,8 +42,22 @@ public static class Program {
       if (seed == vseeds[0]) TubeChecks(d, s);
       if (seed == vseeds[0]) Fillet(s, skel, seed);
       if (args.Length > 1) Dump(d, args[1] + "/dump_" + seed + ".txt");
+      if (seed == vseeds[0]) firstDigest = Digest(d);
     }
+    Threaded(g, s, vseeds[0], firstDigest);
     return 0;
+  }
+  // Task 7e (GPU trees plan): ShrubBuild.BuildMany on worker threads == BuildMaths on this thread == the loop's
+  // BuildFromSkeleton build, for one seed (two jobs of it on two threads: light), and the stage times of that build.
+  static void Threaded(LSystemGrammar g, ShrubBuildSettings s, uint seed, ulong loopDigest) {
+    var job = new ShrubBuild.BuildJob { grammar = g, iterations = Species.Iterations(g), settings = s, leafShape = Species.LeafShape, seed = seed };
+    var sync = ShrubBuild.BuildMaths(job);
+    ulong ds = Digest(sync);
+    var many = ShrubBuild.BuildMany(new[] { job, job }, 2, out var errs);
+    bool ok = errs.All(e => e == null) && many.All(m => m != null && Digest(m) == ds);
+    foreach (var e in errs) if (e != null) Console.WriteLine("threaded ERR " + e);
+    Console.WriteLine($"threaded seed {seed}: BuildMany x2 on 2 threads == BuildMaths {ok}, == loop build {ds == loopDigest}");
+    Console.WriteLine($"stages seed {seed}: " + sync.Times);
   }
   // Task 10 (GPU trees plan 2026-12-23): vertices one tree submits to the camera at 15 / 50 / 100 m with
   // ShrubSystemSettings.TreeScale()'s distances (ShrubTreeScale, the shared consts in ShrubTubeCpu.cs). Eye 1.7 m up at
@@ -98,8 +113,22 @@ public static class Program {
   static void Clumps(ShrubData d, ShrubBuildSettings s) {
     string fail = ShrubClumps.Check(d, s, out var st);
     float hMin = 1e9f, hMax = 0f, bMax = 0f, reach = 0f; var cells = new int[8];
-    foreach (var c in d.Cards) { float h = ShrubClumps.HalfSize(d, c); hMin = Math.Min(hMin, h); hMax = Math.Max(hMax, h); bMax = Math.Max(bMax, c.PetioleLength); reach = Math.Max(reach, c.BladeLength); cells[c.Hash16 & 7]++; }
-    Console.WriteLine($"     CLUMPS {(fail == null ? "ok" : "FAIL " + fail)} | {st} | side {2f * hMin:F2}-{2f * hMax:F2} m bend <= {bMax:F3} m reach <= {reach:F2} m | cells {string.Join("/", cells)} | loose leaves {d.Leaves.Length}");
+    bool frond = d.CardKind == ShrubCardKind.Frond;   // Task 7c: "side" = a frond's length
+    foreach (var c in d.Cards) { float h = frond ? 0.5f * ShrubClumps.FrondLength(d, c) : ShrubClumps.HalfSize(d, c); hMin = Math.Min(hMin, h); hMax = Math.Max(hMax, h); bMax = Math.Max(bMax, c.PetioleLength); reach = Math.Max(reach, c.BladeLength); cells[c.Hash16 & 7]++; }
+    Console.WriteLine($"     CLUMPS {(fail == null ? "ok" : "FAIL " + fail)} | {st} | {(frond ? "length" : "side")} {2f * hMin:F2}-{2f * hMax:F2} m {(frond ? "extra" : "bend")} <= {bMax:F3} m reach <= {reach:F2} m | cells {string.Join("/", cells)} | loose leaves {d.Leaves.Length}");
+    if (frond && d.Cards.Length > 0)
+    {
+      // Task 7c fix 1: each frond's rest TIP angle (spine A, sag droop: tip - base = L (A - droop up)), degrees above level
+      var deg = new List<float>(); int up0 = 0, up10 = 0;
+      foreach (var c in d.Cards)
+      {
+        Vector3 A = c.Tip; float rise = A.y - ShrubLeafShapes.FrondDroop(c.Hash16);
+        float a = Mathf.Atan2(rise, new Vector2(A.x, A.z).magnitude) * Mathf.Rad2Deg;
+        deg.Add(a); if (a > 0.5f) up0++; if (a > 10f) up10++;
+      }
+      deg.Sort();
+      Console.WriteLine($"     FRONDTIP grown {d.FrondGrown:F2} | tip angle median {deg[deg.Count / 2]:F1} deg (p5 {deg[(int)(0.05f * (deg.Count - 1))]:F1}, p95 {deg[(int)(0.95f * (deg.Count - 1))]:F1}) | up > 0.5 deg {100f * up0 / deg.Count:F1} % | up > 10 deg {100f * up10 / deg.Count:F1} %");
+    }
   }
 
   // Task 6: modelled bark vertices per pass, tubes (ShrubTubeCpu.PickBin at a 1080p, 60 deg camera, drops excluded; the
@@ -150,7 +179,10 @@ public static class Program {
           if (state != null) moved = Math.Max(moved, (a - ShrubTubeCpu.RingPoint(d, s, ti, 0, side, bin, null)).magnitude); } }
       joints++; }
     float wl = 0; foreach (var l in d.Leaves) { var bb = ShrubWindModel.LeafBase(d, ShrubWindModel.CreateState(d), l);
-      ShrubTubeCpu.RingAt(d, s, l.Segment, l.T, null, out Vector3 c, out _, out _); wl = Math.Max(wl, (bb - c).magnitude); }
+      ShrubTubeCpu.RingAt(d, s, l.Segment, l.T, null, out Vector3 c, out _, out _);
+      // Task 7c: a merged-crown leaf sits its rest offset (turned, so same length) away from the line: measure the rest
+      float offLen = d.LeafOffsets ? (d.Volumes[l.Volume].AttachPoint + l.localPos - d.Segments[l.Segment].PointAt(l.T)).magnitude : 0f;
+      wl = Math.Max(wl, Math.Abs((bb - c).magnitude - offLen)); }
     int nanT = 0; for (int ti = 0; ti < d.Tubes.Length; ti++) { var tb = d.Tubes[ti]; for (int bin = 0; bin < 3; bin++) {
       int R = ShrubTubeCpu.BinRingsPerSegment[bin]; for (int ring = 0; ring <= tb.Count * R; ring++) { var p = ShrubTubeCpu.RingPoint(d, s, ti, ring, 1, bin, st); if (float.IsNaN(p.x + p.y + p.z)) nanT++; } } }
     // CSTubeCull's box: the moved end points + maxRadius must hold every ring point, at rest, after the 20 m/s run and
@@ -245,6 +277,41 @@ public static class Program {
       line += $" | broken {d.BrokenBranches} jin {d.JinBranches} (stubs {d.DeadStubs}, apex {(d.DeadApex >= 0 ? "yes" : "no")}) | volumes kept {kept:F0} % | leaves past break {lPast} | jin leaves {lJin}";
     }
     Console.WriteLine(line);
+    if (ShrubDamage.HasSnag(skel)) Snag(d);
+  }
+
+  // Task 7c fix round 1 (ancient): the trunk (level 0, the root's axis) as a polyline: its length, the fork's height
+  // share; the snag = the thick broken level >= 1 tip: its kept length / the trunk's, its dry share (LOD0 ring vertices,
+  // min over its segments), leaves / pads on it; the sweep: horizontal offset of the trunk from its base, the lower
+  // half's peak (in trunk lengths), how far back toward the base the top comes (share of that peak, along its direction).
+  static void Snag(ShrubData d) {
+    int n = d.Segments.Length, ax0 = d.Segments[0].axisStart;
+    var trunk = new List<int>(); for (int i = 0; i < n; i++) if (d.Segments[i].level == 0 && d.Segments[i].axisStart == ax0) trunk.Add(i);
+    float L = 0f; var arc = new List<float>(); var pts = new List<Vector3>();
+    pts.Add(d.Segments[trunk[0]].Pivot); arc.Add(0f);
+    foreach (int i in trunk) { L += (d.Segments[i].End - d.Segments[i].Pivot).magnitude; arc.Add(L); pts.Add(d.Segments[i].End); }
+    float r0 = d.Segments[0].axisRadius0.w; int snag = -1;
+    foreach (int tip in d.BrokenTips) if (d.Segments[tip].level == 1 && d.Segments[d.Segments[tip].axisStart].axisRadius0.w >= 0.12f * r0 && (snag < 0 || d.Segments[d.Segments[tip].axisStart].axisRadius0.w > d.Segments[d.Segments[snag].axisStart].axisRadius0.w)) snag = tip;
+    string s = "     SNAG ";
+    if (snag < 0) s += "none";
+    else {
+      int sax = d.Segments[snag].axisStart; float sl = 0f, dmin = 1f; int ns = 0;
+      float[] dry = ShrubBuild.SegmentDryShare(d.BarkGeometry, n);
+      for (int i = 0; i < n; i++) if (d.Segments[i].axisStart == sax) { sl += (d.Segments[i].End - d.Segments[i].Pivot).magnitude; dmin = Math.Min(dmin, dry[i]); ns++; }
+      int par = d.Segments[sax].parent; float fh = 0f;
+      for (int k = 0; k < trunk.Count; k++) if (trunk[k] == par) fh = arc[k + 1] / L;
+      int lf = 0; foreach (var l in d.Leaves) if (d.Segments[l.Segment].axisStart == sax) lf++;
+      int pd = 0; foreach (var v in d.Volumes) if (d.Segments[v.attachSegment].axisStart == sax) pd++;
+      int cd = 0; foreach (var c in d.Cards) if (d.Segments[c.Segment].axisStart == sax) cd++;
+      s += $"fork at {fh:F2} of the trunk | kept length {sl:F2} m = {sl / L:F2} trunk ({ns} segs, r {d.Segments[sax].axisRadius0.w / r0:F2} r0) | dry min {dmin:F2} | leaves {lf} pads {pd} cards {cd}";
+    }
+    // sweep
+    Vector3 b0 = pts[0]; float peak = 0f; Vector3 pdir = Vector3.zero; float hPeak = 0f;
+    for (int k = 0; k < pts.Count; k++) { if (arc[k] / L > 0.5f) break; var o = pts[k] - b0; o.y = 0f; if (o.magnitude > peak) { peak = o.magnitude; pdir = o.normalized; hPeak = arc[k] / L; } }
+    var oTop = pts[pts.Count - 1] - b0; oTop.y = 0f; float back = peak > 1e-4f ? 1f - Vector3.Dot(oTop, pdir) / peak : 0f;
+    float maxAll = 0f; foreach (var p in pts) { var o = p - b0; o.y = 0f; maxAll = Math.Max(maxAll, o.magnitude); }
+    s += $" | SWEEP trunk {L:F2} m, low peak {peak / L:F2} L at h {hPeak:F2}, top comes back {back:F2} of it ({(back > 0.3f ? "reverses" : "NO REVERSAL")}), max offset {maxAll / L:F2} L";
+    Console.WriteLine(s);
   }
 
   // GPU trees Task 3 (2026-12-23): gnarl deformers (ShrubGnarl). Off species: "gnarl: off". On: the push (after the clamp)
@@ -527,7 +594,8 @@ public static class Program {
     int outside = 0; float worstQ = 0;
     for (int i = 0; i < d.Leaves.Length; i++) { var L = d.Leaves[i]; var vol = d.Volumes[L.Volume]; var sg = d.Segments[L.Segment];
       Vector3 basePos = vol.AttachPoint + L.localPos; Vector3 onSeg = sg.PointAt(L.T);
-      if ((basePos - onSeg).magnitude > 0.002f) fails.Add("leaf off twig " + i + " " + (basePos - onSeg).magnitude);
+      // Task 7c merged crown (LeafOffsets): the base rides a rest offset from its twig point, inside its petiole slot
+      if (d.LeafOffsets ? (basePos - onSeg).magnitude > L.PetioleLength + 1e-3f : (basePos - onSeg).magnitude > 0.002f) fails.Add("leaf off twig " + i + " " + (basePos - onSeg).magnitude);
       if (sg.level < 3) fails.Add("leaf on non volume twig " + i);
       if (Mathf.Abs(Vector3.Dot(L.Normal, L.Tip)) > 0.02f) fails.Add("normal not perp " + i);
       Quaternion q = vol.Rotation; Quaternion inv = new Quaternion(-q.x,-q.y,-q.z,q.w);

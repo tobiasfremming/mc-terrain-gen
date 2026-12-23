@@ -24,3 +24,6 @@ Config/WorldLab/Places.txt
 Config/WorldLab/Places.txt.meta
 Config/WorldLab/Saved.json
 Config/WorldLab/Saved.json.meta
+
+# The Ground Lab's copies of what a save replaced
+Config/Ground/History~/

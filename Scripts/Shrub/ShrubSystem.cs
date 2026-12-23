@@ -361,7 +361,23 @@ public sealed class ShrubSystem : IDisposable
         if (_disposed || _species == null || _species.grammar == null) return -1;
         if (_aliveCount > 0 && _segments != null)
             Debug.LogWarning("ShrubSystem: AddVariant after instances were drawn repacks the variants and resets every wind slot to rest; add variants first");
-        ShrubData d = ShrubBuild.Build(_species, seed, groundObj);
+        return AddVariantData(ShrubBuild.Build(_species, seed, groundObj), seed);
+    }
+
+    // A variant built elsewhere (GPU trees plan Task 7e: GpuFloraLab builds the grove on worker threads, ShrubBuild.BuildMany
+    // + CreateMeshes, and lends the same data to its ShrubRenderers). The system takes ownership: Dispose destroys its
+    // Bark / BarkLods meshes, so a renderer that shares it must not (ShrubRenderer.SetShared). It must be this species'
+    // build. -1 (and nothing owned: the caller still holds the meshes) when it is empty or the system is gone.
+    public int AddVariant(ShrubData built)
+    {
+        if (_disposed || built == null) return -1;
+        if (_aliveCount > 0 && _segments != null)
+            Debug.LogWarning("ShrubSystem: AddVariant after instances were drawn repacks the variants and resets every wind slot to rest; add variants first");
+        return AddVariantData(built, built.Seed);
+    }
+
+    int AddVariantData(ShrubData d, uint seed)
+    {
         if (d == null || d.Segments == null || d.Segments.Length == 0) { Debug.LogWarning("ShrubSystem: variant " + seed + " built nothing"); return -1; }
         ShrubSystemCpu.RestBounds(d, out Vector3 c, out Vector3 e);
         _variants.Add(d);
@@ -1259,6 +1275,9 @@ public sealed class ShrubSystem : IDisposable
         SetCommon(_mpbFar, eye); _mpbFar.SetInteger(kShListOffset, _offFar);
         ShrubLook.SetTree(_mpbNear, _species);   // tree leaves (lobed / needle card; nothing for a Blade species)
         ShrubLook.SetTree(_mpbFar, _species);
+        BuiltKinds(out bool leafOffsets, out ShrubCardKind cardKind);   // Task 7c fix 6: what the builds chose
+        ShrubLook.SetBuilt(_mpbNear, _species, leafOffsets, cardKind, false);
+        ShrubLook.SetBuilt(_mpbFar, _species, leafOffsets, cardKind, false);
         var lp = rp;
         lp.material = _leafMat;
         lp.shadowCastingMode = ShadowCastingMode.Off;
@@ -1270,6 +1289,7 @@ public sealed class ShrubSystem : IDisposable
         {
             SetCommon(_mpbShadow, eye); _mpbShadow.SetInteger(kShListOffset, _offShadow);
             ShrubLook.SetTree(_mpbShadow, _species);
+            ShrubLook.SetBuilt(_mpbShadow, _species, leafOffsets, cardKind, false);
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbShadow;
             Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafShadow);
@@ -1277,6 +1297,20 @@ public sealed class ShrubSystem : IDisposable
         if (PartsActive) DrawParts(rp, eye, casts && leafShadows);
         if (CoresActive && _coresCulled) DrawCores(rp, eye, casts && leafShadows);
         if (CardsActive && _cardsCulled) DrawCards(rp, eye, casts && leafShadows);
+    }
+
+    // Task 7c fix 6: the leaf / card kind the variants' builds chose (one draw holds every variant: a variant that fell
+    // back from the merged crown has zero leaf offsets, so offsets on is harmless for it; the frond kind wins, then the crown)
+    void BuiltKinds(out bool leafOffsets, out ShrubCardKind kind)
+    {
+        leafOffsets = false; kind = ShrubCardKind.None;
+        foreach (ShrubData d in _variants)
+        {
+            if (d == null) continue;
+            leafOffsets |= d.LeafOffsets;
+            if (d.CardKind == ShrubCardKind.Frond || (d.CardKind == ShrubCardKind.Crown && kind != ShrubCardKind.Frond)
+                || (d.CardKind == ShrubCardKind.Clump && kind == ShrubCardKind.None)) kind = d.CardKind;
+        }
     }
 
     // Clump cards: near / far camera lists (no shadows) + the casters, the leaf material and index buffer, one draw each;
@@ -1294,6 +1328,8 @@ public sealed class ShrubSystem : IDisposable
             m.SetVector(kThin, CardThinParams());
             ShrubLook.SetTree(m, _species);
             ShrubLook.SetClump(m, _species, default);   // (the instanced shader reads the crown from the variant table)
+            BuiltKinds(out bool lo, out ShrubCardKind ck);
+            ShrubLook.SetBuilt(m, _species, lo, ck, true);   // Task 7c fix 6
         }
         var lp = rp;
         lp.material = _leafMat;

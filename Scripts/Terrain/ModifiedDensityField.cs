@@ -123,6 +123,8 @@ public class ModifiedDensityField : DensityField
 
     public override float SurfaceHardness(Vector3 p) =>
         source != null ? source.SurfaceHardness(p) : 0f;
+    public override float GroundPrint(Vector3 p, Vector3 normal) => source != null ? source.GroundPrint(p, normal) : base.GroundPrint(p, normal);
+    public override GroundType GroundAt(Vector3 p, Vector3 normal) => source != null ? source.GroundAt(p, normal) : null;
 
 
     // Reports the BASE terrain's bounds only. Edits are handled per chunk via

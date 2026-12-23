@@ -24,4 +24,5 @@ Program.cs
 ../../../Scripts/Shrub/ShrubDamage.cs
 ../../../Scripts/Shrub/ShrubJoint.cs
 ../../../Scripts/Shrub/ShrubClumps.cs
+../../../Scripts/Shrub/ShrubCrownField.cs
 /nologo /target:exe /out:out/harness.dll /langversion:9 /nowarn:CS0618,CS0649

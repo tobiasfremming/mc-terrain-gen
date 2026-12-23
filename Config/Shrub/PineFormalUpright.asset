@@ -128,8 +128,20 @@ MonoBehaviour:
     clumpCoverage: 1.5
     clumpCardFill: 0.47
     clumpUnderside: 0.5
-    leavesOverClumps: 4500
+    leavesOverClumps: 1200
     maxClumpCards: 1500
+    frondCards: 1
+    frondLength: {x: 0.7, y: 0.9}
+    frondCoverage: 1.6
+    frondFill: 0.274
+    frondDroop: 0.1
+    frondYoungDroop: -0.08
+    frondYoungShare: 0.25
+    frondFold: 0.18
+    frondFan: {x: 10, y: 25}
+    frondRoll: 10
+    frondLevel: 0.5
+    maxFrondCards: 2400
   barkTileMetres: 1.2
   barkTint: {r: 0.88, g: 0.76, b: 0.66, a: 1}
   youngBarkTint: {r: 0.78, g: 0.52, b: 0.32, a: 1}
@@ -152,7 +164,7 @@ MonoBehaviour:
   leafShape: 2
   needleCard: {fileID: 2800000, guid: 29cc44a22c8ce3becd65643ec6b8a0ed, type: 3}
   cardAspect: 0.45
-  clusterCard: {fileID: 2800000, guid: d8b23cbf3ed14b01075098d515688f1a, type: 3}
-  clumpFacing: {x: 0, y: 0.3}
+  clusterCard: {fileID: 2800000, guid: f1bf0dd8bb32a0feda226b661cf3f94d, type: 3}
+  clumpFacing: {x: 0, y: 0.2}
   clumpUnderAo: 0.4
   clumpCrownBlend: 0.35

@@ -263,12 +263,23 @@ internal static class ShrubDamage
         public bool[] cutBroken;    // true: a broken limb (jagged end); false: a jin shortened by jinKeep (pointed end)
         public int[] brokenAxes;    // skeleton start segments of the broken axes
         public int[] jinAxes;       // skeleton start segments of the jins (their subtrees are dead)
+        public int[] snagAxes;      // skeleton start segments of the dead fork snags (Task 7c; broken, dead by the stub rule)
         public int apex;            // skeleton segment where the dead apex starts on the leader; -1 none
         public bool Any => (cutSeg != null && cutSeg.Length > 0) || (jinAxes != null && jinAxes.Length > 0) || apex >= 0;
     }
 
     internal static bool BreaksActive(ShrubBuildSettings s) =>
         s != null && (s.brokenChance > 0f || s.jinChance > 0f || s.deadApexChance > 0f);
+
+    // Task 7c (ancient pine): the grammar marks a dead fork with a SnagSymbol marker at the end of its first segment
+    // (pine.lsys FRK). No marker (every other grammar) = nothing changes.
+    public const char SnagSymbol = 'J';
+    internal static bool HasSnag(LSkeleton skel)
+    {
+        if (skel == null) return false;
+        foreach (LSkeletonMarker m in skel.Markers) if (m.Symbol == SnagSymbol) return true;
+        return false;
+    }
 
     // Per tree: broken limbs (gate Hash(seed, 0xB4E1) < brokenChance, count Hash(seed, 0xB4E2), picks from stream 0xB4E3),
     // jins (0x7141 / 0x7142 / 0x7143), the dead apex (0xDEA1 / stream 0xDEA3); each jin / apex-subtree axis' own keep share
@@ -278,7 +289,7 @@ internal static class ShrubDamage
     internal static Breaks ChooseBreaks(LSkeleton skel, float fit, ShrubBuildSettings s, uint seed)
     {
         var none = new Breaks { apex = -1 };
-        if (!BreaksActive(s) || skel == null || skel.Segments.Count == 0) return none;
+        if ((!BreaksActive(s) && !HasSnag(skel)) || skel == null || skel.Segments.Count == 0) return none;
         int n = skel.Segments.Count;
         var endingAt = new int[skel.Nodes.Count];
         for (int i = 0; i < endingAt.Length; i++) endingAt[i] = -1;
@@ -328,6 +339,22 @@ internal static class ShrubDamage
                     acc += skel.Segments[c].Length * fit;
                 }
             }
+        }
+        // the dead fork snag (Task 7c): each J-marked lateral breaks at snagKeep of its length (jagged, own stream
+        // 0x5AA6 + axis); it carries no foliage, so ShrubBuild's dead-stub rule turns it to dry wood from its base. Picked
+        // first: no jin or broken limb is chosen inside or around it.
+        var snags = new List<int>();
+        foreach (LSkeletonMarker mk in skel.Markers)
+        {
+            if (mk.Symbol != SnagSymbol || mk.Node < 0 || mk.Node >= endingAt.Length) continue;
+            int sg = endingAt[mk.Node];
+            if (sg < 0) continue;
+            int ax = axisOf[sg];
+            if (parent[ax] < 0 || snags.Contains(ax)) continue;   // never the trunk itself
+            var rs2 = new LRandom(Hash(seed, 0x5AA6u + (uint)ax), 0x5AA6u);
+            float share = Mathf.Clamp(RangeOf(s.snagKeep, ref rs2), 0.05f, 0.98f);
+            if (!CutAt(skel, fit, contChild, ax, share * axisLen[ax], axisR0[ax], out int cs, out float cf)) continue;
+            snags.Add(ax); picked.Add(ax); cuts.Add((cs, cf, true));
         }
         // jins
         var jins = new List<int>();
@@ -391,7 +418,7 @@ internal static class ShrubDamage
         var r = new Breaks
         {
             cutSeg = new int[cuts.Count], cutFrac = new float[cuts.Count], cutBroken = new bool[cuts.Count],
-            brokenAxes = broken.ToArray(), jinAxes = jins.ToArray(), apex = apex,
+            brokenAxes = broken.ToArray(), jinAxes = jins.ToArray(), apex = apex, snagAxes = snags.ToArray(),
         };
         for (int k = 0; k < cuts.Count; k++) { r.cutSeg[k] = cuts[k].seg; r.cutFrac[k] = cuts[k].frac; r.cutBroken[k] = cuts[k].broken; }
         System.Array.Sort(r.brokenAxes); System.Array.Sort(r.jinAxes);

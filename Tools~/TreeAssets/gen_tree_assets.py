@@ -102,7 +102,7 @@ SPECIES = {
             volumeLift=0.2,
             twigsPerVolume=V(6, 10),
             volumeTwigRadius=V(0.012, 0.004),
-            maxLeaves=13000,                # 18 near verts a leaf: ~234k near leaf verts a tree (Task 10)
+            maxLeaves=26000,                # Task 7c: >= leavesOverClumps (the hybrid's near leaves); was 13000
             leavesPerSquareMetre=60,
             minLeavesPerVolume=12,
             bladeLength=V(0.12, 0.2),       # stylized: a real 7-12 cm leaf left the crown bare (fix round 1)
@@ -178,11 +178,17 @@ SPECIES = {
             # the crown full; ~5k loose leaves stay over them for the near edge
             clumpCards=True,
             clumpCardSize=V(0.7, 1.1),
-            clumpCoverage=1.6,
+            clumpCoverage=1.9,              # Task 7c (the user: "a bit more coverage"): 1.6 -> 1.9 on the merged crown
             clumpCardFill=0.38,             # gen_cluster_atlas.py: Cluster_Oak.png alpha >= 0.5 share of a card
             clumpUnderside=0.5,
-            leavesOverClumps=5000,
-            maxClumpCards=3000,             # the big crowns (seeds 3-5, 28: ~6-7k cards at 0.7-1.1 m) get bigger cards
+            leavesOverClumps=24000,         # Task 7c hybrid: many real leaves near (thinned 15-50 m), the cards beyond
+            maxClumpCards=3000,             # the big crowns get bigger cards (x1.5 a side), then a thinner cover
+            # Task 7c (design §3 option B): one merged irregular crown - pads x 0.8 + a blob per twig end, x noise; the
+            # cards and the loose leaves on its surface, lit by its blurred normal
+            crownField=True,
+            crownTwigBlob=V(0.55, 1.15),
+            crownNoise=0.75,
+            crownLeafBand=V(-0.25, 0.1),
         ),
     ),
 }
@@ -197,7 +203,7 @@ SPECIES['OakTree']['species'].update(
 # lumpy, kinked: not smooth cones), a straighter bole and milder kinks (defines), little twist, mild gnarl, rare damage.
 _calm = dict(SPECIES['OakTree'], species=dict(SPECIES['OakTree']['species']), build=dict(SPECIES['OakTree']['build']))
 _calm.update(grammar='OakTreeCalmGrammar', defines=dict(KT=3, LN0=0, LN1=4, KP=8, KY=12, BD0=12, BD1=24))
-_calm["species"]["variantSeeds"] = [6, 1]          # 6 mid-size, 1 young: both undamaged (harness damage lines)
+_calm["species"]["variantSeeds"] = [1, 2, 3, 4]    # = the committed asset (it had drifted from [6, 1]; Task 7c keeps the asset's)
 _calm['build'].update(
     gnarlTwistTurnsPerMetre=0.03, gnarlTwistVariation=0.3, gnarlNoise=0.15, gnarlHollows=0.5, gnarlWarp=0.4,
     knotsPerMetre=0.3, knotScarsPerMetre=0.15, sinew=0.4, ridgeDepth=0.08, buttressFlare=0.45,
@@ -234,8 +240,8 @@ PINE_SPECIES = dict(
     leafShape=2,                               # ShrubLeafShape.NeedleCard
     needleCard=tex('Textures/Shrub/Needle_Pine_Card.png'),
     cardAspect=0.45,
-    clusterCard=tex('Textures/Shrub/Cluster_Pine.png'),   # clump cards (Task 7b, research §4.2)
-    clumpFacing=V(0.0, 0.3),                   # pads lie flat: never fully camera-facing
+    clusterCard=tex('Textures/Shrub/Frond_Pine.png'),     # Task 7c: branch-frond cards (gen_frond_atlas.py)
+    clumpFacing=V(0.0, 0.2),                   # fronds lie in their pad plane: only a little toward the eye far out
     clumpUnderAo=0.4,                          # strong underside darkening
     clumpCrownBlend=0.35,
 )
@@ -246,8 +252,22 @@ PINE_BUILD = dict(
     clumpCoverage=1.5,                         # 1.5 from the cards alone (the rim needles add the rest) hold ~1-2k
     clumpCardFill=0.47,                        # gen_cluster_atlas.py: Cluster_Pine.png
     clumpUnderside=0.5,
-    leavesOverClumps=4500,
+    leavesOverClumps=1200,                     # Task 7c: the fronds carry the look; a few loose tufts for the near edge
     maxClumpCards=1500,
+    # Task 7c (design §2, the user: "a bit less coverage and looks more neat", "not point upwards except if its very
+    # young"): branch-frond cards along the pads' twigs, in tidy levelled tiers, level or drooping
+    frondCards=True,
+    frondLength=V(0.7, 0.9),
+    frondCoverage=1.6,
+    frondFill=0.274,                           # gen_frond_atlas.py: Frond_Pine.png alpha >= 0.5 share of a cell
+    frondDroop=0.1,                            # fix round 1: grown trees hang gently (their spines never rise)
+    frondYoungDroop=-0.08,
+    frondYoungShare=0.25,
+    frondFold=0.18,
+    frondFan=V(10, 25),
+    frondRoll=10,
+    frondLevel=0.5,
+    maxFrondCards=2400,                        # over it the fronds grow (x1.3 max): 100 m cost ~ the 7b cards + 50 %
     ringSidesByLevel=[32, 10, 6, 4, 3],        # 32: lifelines / plates; [1] >= 10 (Task 5)
     ringSpacingMin=0.2,                        # many limbs: thin wood gets few rings (cost, Task 10)
     ringSpacingRadii=0.6,
@@ -419,19 +439,32 @@ for _name, _entry in (
     # living lifelines spiralling up the strands, jins, broken limbs, a dead top - and a living crown of dense pads on
     # long spreading limbs. Short and wide, lots of size variation (age 0.4..1).
     pine('Ancient',
-         dict(R0=1, AGE0=0.4, AGE1=1, S0=0.6, S1=0.7, HT=8.5, TN0=12, TN1=15, TW=2.6, TT=0.9, TK=6, TUP=2, CB=0.45, WE=2,
-              WMIN=3, WMAX=5, AZC=0, AZS=360, AZH=2, STUB=0, BW=0.32, BL=0.5, BLT=0.16, CONE=0.6, LA0=86, LA1=66,
-              BK=16, BBD=35, SAG=4, UPT=11, LP=0.4, PR=1.5, APX=35, APD=0, BAL=0, AZB=180,
-              IL0=0.55, IL1=1.5, WSK=0.15, LONE=0.25, AZJ=0.8, WSP=0.3, SV0=0.55),
+         # fix round 1: the fork near the top (FKH 0.8) into a leader and a long dead limb (FKS internodes, FKW x the trunk);
+         # a sparse crown like the juniper reference: few limbs (WMIN..WMAX, SV0 pruning, WSK skips), few side shoots
+         # (LP), smaller pads (PR) - sky between the living limbs
+         dict(R0=1, AGE0=0.4, AGE1=1, S0=0.6, S1=0.7, HT=8.5, TN0=12, TN1=15, TW=2.6, TT=0.87, TK=8, TUP=0.6, TKB=4, CB=0.5, WE=2,
+              FRK=1, FKH=0.85, FKA=34, FKW=0.85, FKL=0.7, FKS=6,
+              WMIN=2, WMAX=4, AZC=0, AZS=360, AZH=2, STUB=0, BW=0.32, BL=0.5, BLT=0.16, CONE=0.6, LA0=86, LA1=66,
+              BK=16, BBD=35, SAG=4, UPT=11, LP=0.3, PR=1.15, APX=35, APD=0, BAL=0, AZB=180,
+              IL0=0.55, IL1=1.5, WSK=0.2, LONE=0.1, AZJ=0.8, WSP=0.3, SV0=0.5),
          [2, 4],                       # 2: shari, broken x2, jin; 4: shari, jin x2, dead top (harness damage lines)
-         build=dict(heightRange=V(7, 16), rootFlare=0.35, buttressFlare=0.3, buttressCount=V(4, 6), buttressHeightRadii=1.2,
-                    gnarlTwistTurnsPerMetre=0.12, gnarlTwistVariation=0.8, gnarlTwistJitter=0.5, gnarlNoise=0.4, sinew=0.9,
+         build=dict(heightRange=V(8, 17), rootFlare=0.35, buttressFlare=0.3, buttressCount=V(4, 6), buttressHeightRadii=1.2,
+                    gnarlTwistTurnsPerMetre=0.04, gnarlTwistVariation=0.8, gnarlTwistJitter=0.5, gnarlNoise=0.4, sinew=0.9,
+                    # Task 7c (the user: "bend more randomly", the juniper reference's S-sweep): a sweep that varies per
+                    # seed, an uneven coil and four random elbows; the trunk forks into a living leader and a dead snag
+                    # fix round 1: a LOW, big S - out hard from near the base, back over it by the top (it reverses on
+                    # every seed: no lean, the coil and the elbows smaller than the sweep)
+                    trunkCurveX=[0, 0.08, 0.18, 0.12, -0.04, -0.02], trunkCurveZ=[0, 0.01, 0.03, 0.01, -0.02, -0.02],
+                    trunkCurveJitter=0.3, trunkCoilTurns=0.6, trunkCoilRadius=0.05, trunkCoilVariation=0.6,
+                    trunkWander=0.15, trunkLeanDeg=0, snagKeep=V(0.65, 0.85),
+                    # a sparse crown: fewer, shorter fronds and few loose tufts
+                    frondCoverage=1.2, maxFrondCards=900, leavesOverClumps=400,
                     knotsPerMetre=0.6, gnarlLowHeightFraction=0.5, gnarlTopFactor=0.7,
                     splitDepth=0.6, splitStrands=4, splitStart=0.04, splitEnd=0.4, splitStrandVariation=0.8,
                     shariChance=1.0, shariStrips=V(2, 3), shariWidth=V(0.3, 0.55), shariLength=V(4.0, 10.0),
                     shariLifelines=4, lifelineWidth=V(0.12, 0.2),
                     brokenChance=0.5, brokenPerTree=V(1, 2), jinChance=0.8, jinPerTree=V(1, 3), jinKeep=V(0.3, 0.7),
-                    deadApexChance=0.6, deadApexKeep=V(0.8, 0.93))),
+                    deadApexChance=0.0, deadApexKeep=V(0.8, 0.93))),   # Task 7c: the living leader carries the crown (the snag is the dead fork)
 ):
     SPECIES[_name] = _entry
 

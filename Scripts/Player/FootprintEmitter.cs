@@ -85,9 +85,9 @@ public class FootprintEmitter : MonoBehaviour
 
         if (Elsewhere != null && Elsewhere(foot)) { _hasLastStamp = false; return; }
 
-        // Soft ground takes footprints; hard rock doesn't. Hardness blends
-        // smoothly across biome transitions, so prints fade out gradually.
-        float soft = 1f - _terrain.HardnessAt(foot);
+        // Soft ground takes footprints; hard rock doesn't. The ground blends
+        // smoothly across slopes and lands, so prints fade out gradually.
+        float soft = _terrain.PrintAt(foot);
         if (soft <= 0.05f)
         {
             _hasLastStamp = false;

@@ -149,6 +149,9 @@ public class ShrubRenderer : MonoBehaviour
     const int MaxBenders = 8, CounterWords = 17;   // 15 args words (3 x 5) + 2 stats; _args is the same size (CopyBuffer)
 
     ShrubData _data;
+    bool _ownsData;                 // false: _data is lent (SetShared), its meshes are its owner's to destroy
+    ShrubData _shared;              // SetShared: used instead of a build while species / seed are the ones it was built for
+    ShrubSpecies _sharedSpecies;
     GraphicsBuffer _segments, _depthStart, _segState, _segFrames, _volumes, _volState, _leaves, _visible, _counters, _args, _leafIndices;
     GraphicsBuffer _statsCounters;   // the stats camera's copy of _counters (same size), read by ReadCounts
     // berries and flowers (partMaterial + ShrubData.Parts): their records, visible lists (near | far | shadow, as the
@@ -227,6 +230,7 @@ public class ShrubRenderer : MonoBehaviour
     // Rebuilds with another species / seed (Task 4's lab calls this, or set the fields before enabling).
     public void Rebuild(ShrubSpecies sp, uint s)
     {
+        _shared = null; _sharedSpecies = null;
         species = sp;
         seed = s;
         Release();
@@ -245,6 +249,16 @@ public class ShrubRenderer : MonoBehaviour
         cardThin = s.cardThin; looseLeafThin = s.looseLeafThin; looseLeafShadowDistance = s.looseLeafShadowDistance;
         barkLodDistances = s.barkLodDistances; barkLodFade = s.barkLodFade;
         occlusionDepthMargin = s.occlusionDepthMargin;
+    }
+
+    // GPU trees plan Task 7e: draw an already built ShrubData (the same species' build for seed d.Seed, e.g. a ShrubSystem
+    // variant) instead of building it again. Lent, not given: Release never destroys its meshes, the owner (the system's
+    // Dispose) does, so the owner must outlive this renderer's drawing. Ignored for a build with its own ground
+    // (tipClearance > 0: it is built for this renderer's transform) and once species or seed change (a normal build).
+    // Call before OnEnable builds.
+    public void SetShared(ShrubSpecies sp, ShrubData d)
+    {
+        _shared = d; _sharedSpecies = d != null ? sp : null;
     }
 
     void OnEnable()
@@ -282,7 +296,9 @@ public class ShrubRenderer : MonoBehaviour
         System.Func<float, float, float> groundObj = null;
         if (clearance > 0f)
             groundObj = ShrubGround.ObjectGround(groundHeight, transform.position, transform.rotation, transform.lossyScale.x);
-        _data = ShrubBuild.Build(species, seed, groundObj);
+        bool shared = _shared != null && clearance <= 0f && _sharedSpecies == species && _shared.Seed == seed;
+        _data = shared ? _shared : ShrubBuild.Build(species, seed, groundObj);
+        _ownsData = !shared;
         _groundLift = clearance > 0f ? 0.5f * clearance : 0f;
         _ground ??= new Vector4[ShrubGround.Grid.Float4s];
         if (_groundLift > 0f && _data != null && _data.Segments != null)
@@ -410,12 +426,13 @@ public class ShrubRenderer : MonoBehaviour
         BarkVertsSubmitted = 0; BarkShadowCasters = 0; SegmentsStepped = 0;
         _windCmd?.Release(); _windCmd = null;
         _cullCmd?.Release(); _cullCmd = null;
-        if (_data != null)
+        if (_data != null && _ownsData)
         {
             DestroyMesh(_data.Bark);
             if (_data.BarkLods != null) foreach (var m in _data.BarkLods) DestroyMesh(m);
         }
         _data = null;
+        _ownsData = false;
     }
 
     static void DestroyMesh(Mesh m)
@@ -964,6 +981,7 @@ public class ShrubRenderer : MonoBehaviour
             m.SetVector(kThin, CardThinParams());
             ShrubLook.SetTree(m, species);
             ShrubLook.SetClump(m, species, _data.Crown);
+            ShrubLook.SetBuilt(m, species, _data.LeafOffsets, _data.CardKind, true);   // Task 7c fix 6
         }
         var lp = rp;
         lp.material = leafMaterial;
@@ -1022,6 +1040,8 @@ public class ShrubRenderer : MonoBehaviour
         SetCommon(_mpbFar, eye, o2w, w2o);
         ShrubLook.SetTree(_mpbNear, species);   // tree leaves (lobed / needle card; nothing for a Blade species)
         ShrubLook.SetTree(_mpbFar, species);
+        ShrubLook.SetBuilt(_mpbNear, species, _data.LeafOffsets, _data.CardKind, false);   // Task 7c fix 6
+        ShrubLook.SetBuilt(_mpbFar, species, _data.LeafOffsets, _data.CardKind, false);
         _mpbFar.SetInteger(kLeafRegion, N);
         var lp = rp;
         lp.material = leafMaterial;
@@ -1034,6 +1054,7 @@ public class ShrubRenderer : MonoBehaviour
         {
             SetCommon(_mpbShadow, eye, o2w, w2o);
             ShrubLook.SetTree(_mpbShadow, species);
+            ShrubLook.SetBuilt(_mpbShadow, species, _data.LeafOffsets, _data.CardKind, false);
             _mpbShadow.SetInteger(kLeafRegion, 2 * N);
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbShadow;

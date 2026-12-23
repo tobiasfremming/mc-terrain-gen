@@ -221,7 +221,13 @@ Shader "MarchingCubes/Shrub"
         float4 _ShrubClump;          // x facing near, y facing far (toward the eye, over the billboard distances), z underside AO, w crown blend
         float4 _ShrubCrownCentre;    // ShrubRenderer: the crown box (object space); ShrubSystem reads the card variant's rest box
         float4 _ShrubCrownExtents;
+        // Task 7c: x 1 = the loose leaves ride a rest offset from their twig (the merged crown's leaves: ShrubData.LeafOffsets),
+        // y 1 = the cards are the merged crown's (their rest normal IS the blurred crown normal, the crown AO baked in hash
+        // bits 4-9), z the frond fold (in frond widths), w unused. ShrubLook.SetTree / SetClump (0 = the old paths).
+        float4 _ShrubCrown;
         #define SHRUB_CLUMP_VB 0.85      // a clump card is lit mostly by the mass normal (pad + crown)
+        #define SHRUB_FROND_ASPECT 0.5   // = ShrubLeafShapes.FrondAspect (frond width / length)
+        #define SHRUB_FROND_REACH 1.0307764   // = ShrubLeafShapes.FrondReach
         #define SHRUB_CLUMP_TEXELS 512.0 // atlas texels across a card (one cell)
     #endif
 
@@ -683,11 +689,14 @@ Shader "MarchingCubes/Shrub"
         #endif
             float3 cl = (restC - cc) / ce;
             float3 crownN = normalize(cl / ce + 1e-6);
-            float3 nMass = ShrubQRotate(ShrubQMul(dq, qa), normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6));
-            // AO: depth in the pad x depth in the crown x the underside
-            float ao = lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc)))
-                     * lerp(0.6, 1.0, smoothstep(0.35, 1.0, length(cl)))
-                     * lerp(_ShrubClump.z, 1.0, saturate(0.5 + 0.5 * nMass.y));
+            // Task 7c merged crown: the card's own rest normal is the field's blurred normal, its AO baked (hash bits 4-9)
+            bool merged = _ShrubCrown.y > 0.5;
+            float3 nRest = merged ? n0 : normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6);
+            float3 nMass = ShrubQRotate(ShrubQMul(dq, qa), nRest);
+            // AO: depth in the pad x depth in the crown x the underside (merged: the baked crown AO x the underside)
+            float aoMass = merged ? (float)((hash >> 4) & 63u) * (1.0 / 63.0)
+                                  : lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc))) * lerp(0.6, 1.0, smoothstep(0.35, 1.0, length(cl)));
+            float ao = aoMass * lerp(_ShrubClump.z, 1.0, saturate(0.5 + 0.5 * nMass.y));
 
             ShrubV o = (ShrubV)0;
             precise float3 pw = ShrubToWorld(p, prev);
@@ -706,6 +715,89 @@ Shader "MarchingCubes/Shrub"
             return o;
         }
     #endif
+
+    #if defined(_SHRUB_TREELEAF)
+        // A frond card (shape 3, Task 7c pines): from its base = the moved twig point + the rest offset turned by the
+        // segment's frame at t, along its spine A (tipOct) for L = (reach - |offset|) / FrondReach, FrondAspect x L wide,
+        // x the grow about the base; folded back along -N by fold x W x |x| / (W / 2) (a V across the spine) and sagging
+        // by droop x L x y^2 (object down; droop from hash bits 4-9, + hangs, - turns up): every point stays within
+        // (reach + extra) x grow of the twig point (CSLeafCull's sphere, extra in the petiole slot). Turned toward the eye
+        // about its spine only (the spray keeps its direction). Lit by the pad's mass normal, as a clump card.
+        ShrubV ShrubFrondVertex(uint vid, ShrubLeaf l, ShrubLeafVolume vol, ShrubVolState vs, float3 restBase, float3 base,
+                                float4 qt, float3 a0r, float3 n0, uint hash, bool prev)
+        {
+            precise float reach = f16tof32(l.sizePetiole & 0xFFFFu);
+            precise float3 restB = vol.attachPoint.xyz + l.localPos;
+            precise float3 off = restB - restBase;
+            precise float L = max(reach - length(off), 0.0) * (1.0 / SHRUB_FROND_REACH);
+            precise float3 b = base + ShrubQRotate(qt, off);
+            float droop = (float)((hash >> 4) & 63u) * (0.6 / 63.0) - 0.3;
+
+            float3 cW = ShrubToWorld(vol.centreRadius.xyz, false);
+            float dist = distance(cW, _ShrubEye.xyz);
+            float keep = ShrubKeepFraction(dist, _ShrubThin);
+            float grow = min(rsqrt(max(keep, 0.05)), 1.7);
+            L *= grow;
+
+            precise float3 A = ShrubQRotate(qt, a0r);
+            precise float3 N = ShrubQRotate(qt, n0);
+            float bb = lerp(_ShrubClump.x, _ShrubClump.y, smoothstep(_ShrubShade.z, _ShrubShade.w, dist));
+        #if defined(_SHRUB_INSTANCED)
+            precise float3 Vo = normalize(ShrubInstanceToObject(s_ShrubInst, _ShrubEye.xyz) - b);
+        #else
+            precise float3 Vo = normalize(_ShrubEyeObj.xyz - b);
+        #endif
+            precise float nv = dot(N, Vo);
+            N = N + Vo * (2.0 * bb * clamp(nv * 4.0, -1.0, 1.0));
+            N = N - A * dot(N, A);
+            N = dot(N, N) > 1e-10 ? normalize(N) : ShrubQRotate(qt, n0);
+            precise float3 X = cross(N, A);
+
+            float2 xy = ShrubCardVertexXY(vid, SHRUB_FROND_ASPECT);   // x in +-aspect / 2, y in 0..1 (base .. tip)
+            float W = SHRUB_FROND_ASPECT * L;
+            precise float3 p = b + A * (xy.y * L) + X * (xy.x * L) - N * (_ShrubCrown.z * W * abs(xy.x) * (2.0 / SHRUB_FROND_ASPECT))
+                             - float3(0.0, 1.0, 0.0) * (droop * L * xy.y * xy.y);
+
+            // the pad's mass normal and AO, as a clump card's (rest frame, turned by the pad's wind rotation)
+            float4 a0, a1; float3 ap;
+            ShrubFrame((uint)vol.attachSegment, prev, a0, a1, ap);
+            float4 qa = ShrubFrameAt(a0, a1, vol.radii.w);
+            float4 dq = ShrubQFromRotVec(0.5 * vs.rot.xyz);
+            float4 qr = vol.rotation;
+            float3 restM = restB + a0r * (0.5 * L / grow);
+            float3 loc = ShrubQRotate(float4(-qr.xyz, qr.w), restM - vol.centreRadius.xyz) / max(vol.radii.xyz, 1e-3);
+            float3 volN = ShrubQRotate(qr, normalize(loc / max(vol.radii.xyz, 1e-3) + 1e-6));
+        #if defined(_SHRUB_INSTANCED)
+            float3 cc = s_ShrubVar.restCentre, ce = max(s_ShrubVar.restExtents, 0.05);
+        #else
+            float3 cc = _ShrubCrownCentre.xyz, ce = max(_ShrubCrownExtents.xyz, 0.05);
+        #endif
+            float3 cl = (restM - cc) / ce;
+            float3 crownN = normalize(cl / ce + 1e-6);
+            float3 nMass = ShrubQRotate(ShrubQMul(dq, qa), normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6));
+            float ao = lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc)))
+                     * lerp(0.6, 1.0, smoothstep(0.35, 1.0, length(cl)))
+                     * lerp(_ShrubClump.z, 1.0, saturate(0.5 + 0.5 * nMass.y));
+
+            ShrubV o = (ShrubV)0;
+            precise float3 pw = ShrubToWorld(p, prev);
+            o.posWS = pw;
+            o.normalWS = ShrubToWorldDir(N);
+            o.tangentWS = float4(ShrubToWorldDir(A), 1.0);
+            // the atlas cell's p in [-0.5, 0.5]^2 (ShrubLeafSurface's clump branch): x over the width, y base .. tip
+            o.uv = float4(xy.x * (1.0 / SHRUB_FROND_ASPECT), xy.y - 0.5, 0.0, smoothstep(_ShrubShade.x, _ShrubShade.y, dist));
+            o.volN = ShrubToWorldDir(nMass);
+            o.ao = ao;
+            o.hash = hash;
+            o.debug = length(vs.rot.xyz);
+            o.level = 5.0;
+        #if defined(_SHRUB_INSTANCED)
+            o.lodFade = 0.0;
+        #endif
+            return o;
+        }
+    #endif
+
 
         ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
         {
@@ -746,9 +838,21 @@ Shader "MarchingCubes/Shrub"
         #if defined(_SHRUB_TREELEAF)
             ShrubV oClump = (ShrubV)0;
             bool clumpCard = _ShrubTreeLeaf.x > 1.5;
-            [branch] if (clumpCard) oClump = ShrubClumpVertex(v.vid, l, vol, vs, restBase, base, qt, tip0, n0, hash, prev);
+            [branch] if (clumpCard)
+            {
+                [branch] if (_ShrubTreeLeaf.x > 2.5) oClump = ShrubFrondVertex(v.vid, l, vol, vs, restBase, base, qt, tip0, n0, hash, prev);
+                else oClump = ShrubClumpVertex(v.vid, l, vol, vs, restBase, base, qt, tip0, n0, hash, prev);
+            }
             else
             {
+            // Task 7c merged crown: the leaf's petiole base rides its rest offset from the twig point (turned by the
+            // segment's frame at t, as a card's centre); the petiole slot holds |offset| + the petiole
+            [branch] if (_ShrubCrown.x > 0.5)
+            {
+                precise float3 offL = vol.attachPoint.xyz + l.localPos - restBase;
+                base += ShrubQRotate(qt, offL);
+                pet = max(pet - length(offL), 0.0);
+            }
         #endif
             precise float3 T = ShrubQRotate(qt, tip0);
             precise float3 N = ShrubQRotate(qt, n0);

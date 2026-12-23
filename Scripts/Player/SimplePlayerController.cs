@@ -66,7 +66,7 @@ public class SimplePlayerController : MonoBehaviour
     void HandleCursor()
     {
         if (Input.GetKeyDown(KeyCode.Escape)) LockCursor(false);
-        else if (Input.GetMouseButtonDown(0) && Cursor.lockState != CursorLockMode.Locked) LockCursor(true);
+        else if (Input.GetMouseButtonDown(0) && Cursor.lockState != CursorLockMode.Locked && !GrassLabController.OnPanel(new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y))) LockCursor(true);
     }
 
     static void LockCursor(bool locked)

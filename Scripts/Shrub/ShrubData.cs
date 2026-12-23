@@ -47,6 +47,9 @@ public sealed class ShrubData
     public int GrammarSegmentCount; // segments from the L-system (the rest are volume twigs)
     public bool Truncated;          // the rewriter hit MaxModules (should never be true)
     public uint Seed;
+    // Where this build's time went (GPU trees plan Task 7e; Stopwatch ticks, ShrubBuildTimes): diagnostics only, never
+    // part of a digest or an upload.
+    public ShrubBuildTimes Times;
     // ShrubBuildSettings.rootCaneTips: the segments (sorted indices) whose end is a cane tip cut tipBuryDepth below the
     // ground, or with tipClearance > 0 cut tipClearance above the looked-up ground (a cane that ran out of segments
     // below the ground is listed too). Empty for species without rooting canes. CPU only (tests, harness), not uploaded.
@@ -95,8 +98,28 @@ public sealed class ShrubData
     //               (atlas cell = hash bits 16-18, mirror bit 19)
     public ShrubLeaf[] Cards = System.Array.Empty<ShrubLeaf>();
     // The crown box (the volumes' rest AABB, object space): the clump cards' crown normal. Zero without cards.
+    // (Task 7c: with a merged crown it also holds every card and loose leaf.)
     public Bounds Crown;
+    // Task 7c: what the cards are. Clump (7b: square cards on each pad's ellipsoid, as above); Frond (pines: tall branchlet
+    // cards along the twigs; localPos = the card's BASE - attach, sizePetiole = f16 reach (|base off| + L x FrondReach) |
+    // f16 extra (fold + droop, rounded up), tipOct = the along axis, hash bits 4-9 = the droop (FrondDroop)); Crown (oak:
+    // square cards on the merged crown surface, the roll gives the blurred crown normal, hash bits 4-9 = the crown AO).
+    public ShrubCardKind CardKind;
+    // The cover the build aimed at per square metre (frondCoverage / clumpCoverage x the budget's cover scale): the checks'
+    // target. 0 without cards.
+    public float CardCoverTarget;
+    // Task 7c merged crown: the crown surface's area, m^2 (ShrubCrownField.Area; 0 otherwise)
+    public float CrownArea;
+    // Task 7c (merged crown): the loose leaves sit on the crown surface, a fixed rest offset from their twig point
+    // (localPos = the petiole base - attach; the petiole slot holds |offset| + the petiole, rounded up; the shader moves the
+    // offset with the twig's frame at t, as a card's). False: every leaf's petiole base is on its twig (the old rule).
+    public bool LeafOffsets;
+    // Task 7c fix 1 (frond cards): how grown the tree is for its fronds (ShrubBuild.FrondGrown: 0 young, tips up .. 1 grown:
+    // pads levelled, no rising spine, droop); 0 without fronds
+    public float FrondGrown;
 }
+
+public enum ShrubCardKind { None, Clump, Frond, Crown }
 
 // The volume core (shrub shell-core plan 2026-12-22; Shrub.shader _SHRUB_CORE is the GPU side, keep them in step).
 // One record per shell volume (a ShrubLeaf, so both CSLeafCull kernels cull a core buffer bound as _Leaves; the only
@@ -655,5 +678,30 @@ public static class ShrubPack
         else if (exp == 31) v = float.PositiveInfinity;
         else v = (1f + mant / 1024f) * (float)Math.Pow(2, exp - 15);
         return sign != 0 ? -v : v;
+    }
+}
+
+// Per-stage build time of one ShrubData (GPU trees plan Task 7e), in Stopwatch ticks, so a grove build can log where the
+// CPU goes (and whether Burst would pay). grammar = rewrite + turtle; sweep = every SweepBark (incl. the damage pre-sweep);
+// deform = ShrubGnarl Prepare + Deform; joint = ShrubJoint.Apply; leaves = leaves + cards (crown field included);
+// mesh = CreateBarkMesh (main thread); total = the whole build (maths on its thread + mesh).
+public struct ShrubBuildTimes
+{
+    public long grammar, sweep, deform, joint, leaves, mesh, total;
+
+    public void Add(in ShrubBuildTimes o)
+    {
+        grammar += o.grammar; sweep += o.sweep; deform += o.deform; joint += o.joint; leaves += o.leaves; mesh += o.mesh; total += o.total;
+    }
+
+    static double Ms(long t) => t * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    // "grammar 812 ms, sweep 2301 ms, ..." (summed over builds; other = total minus the named stages)
+    public override string ToString()
+    {
+        long other = total - grammar - sweep - deform - joint - leaves - mesh;
+        return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+            "grammar {0:F0} ms, sweep {1:F0} ms, deform {2:F0} ms, joint {3:F0} ms, leaves/cards {4:F0} ms, mesh {5:F0} ms, other {6:F0} ms (sum {7:F0} ms)",
+            Ms(grammar), Ms(sweep), Ms(deform), Ms(joint), Ms(leaves), Ms(mesh), Ms(other), Ms(total));
     }
 }

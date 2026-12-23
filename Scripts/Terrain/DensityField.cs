@@ -32,6 +32,12 @@ public abstract class DensityField : ScriptableObject
     // Biome blends override this; plain fields default to soft.
     public virtual float SurfaceHardness(Vector3 worldPos) => 0f;
 
+    // How deep a foot sinks: 0 leaves no print .. 1 the deepest. By the ground that lies there (GroundType) where the
+    // land says so, else by the hardness. normal: out of the ground.
+    public virtual float GroundPrint(Vector3 worldPos, Vector3 normal) => 1f - SurfaceHardness(worldPos);
+    // The ground that lies at a point, or null where nobody has said
+    public virtual GroundType GroundAt(Vector3 worldPos, Vector3 normal) => null;
+
     // Signed erosion ridge signal at a position (terrain material stack plan,
     // Task 8): -1 in creases (gullies), +1 on ridges, 0 = none. A pure function
     // of position and filter width like Sample; fields without an erosion

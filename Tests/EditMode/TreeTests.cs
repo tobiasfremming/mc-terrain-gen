@@ -504,6 +504,39 @@ namespace TerrainGen.Tests
             finally { ReleaseMeshes(d); }
         }
 
+        // Task 7e: the grove's threaded build (ShrubBuild.BuildMany on worker threads + CreateMeshes on this thread) is the
+        // synchronous ShrubBuild.Build, bit for bit (one seed, two jobs on two threads).
+        [Test]
+        public void Oak_ThreadedBuildEqualsSync()
+        {
+            ShrubSpecies sp = Oak();
+            ShrubData sync = ShrubBuild.Build(sp, OakCheck.Seed);
+            ShrubBuild.BuildJob job = ShrubBuild.Job(sp, OakCheck.Seed);
+            ShrubData[] many = ShrubBuild.BuildMany(new[] { job, job }, 2, out System.Exception[] errors);
+            try
+            {
+                for (int k = 0; k < many.Length; k++)
+                {
+                    Assert.That(errors[k], Is.Null);
+                    ShrubBuild.CreateMeshes(many[k], job.name);
+                    ShrubData d = many[k];
+                    Assert.That(d.Segments, Is.EqualTo(sync.Segments), "segments");
+                    Assert.That(d.DepthStart, Is.EqualTo(sync.DepthStart), "depth start");
+                    Assert.That(d.Volumes, Is.EqualTo(sync.Volumes), "volumes");
+                    Assert.That(d.Leaves, Is.EqualTo(sync.Leaves), "leaves");
+                    Assert.That(d.Cards, Is.EqualTo(sync.Cards), "cards");
+                    Assert.That(d.Tubes, Is.EqualTo(sync.Tubes), "tubes");
+                    Assert.That(d.BarkGeometry.Positions, Is.EqualTo(sync.BarkGeometry.Positions), "bark positions");
+                    Assert.That(d.BarkGeometry.Uv1, Is.EqualTo(sync.BarkGeometry.Uv1), "bark uv1");
+                    Assert.That(d.BarkGeometry.Indices, Is.EqualTo(sync.BarkGeometry.Indices), "bark indices");
+                    for (int l = 0; l < d.BarkLodGeometry.Length; l++)
+                        Assert.That(d.BarkLodGeometry[l].Positions, Is.EqualTo(sync.BarkLodGeometry[l].Positions), "bark lod " + (l + 1));
+                    Assert.That(d.Bark != null && d.Bark.vertexCount == sync.Bark.vertexCount, Is.True, "bark mesh");
+                }
+            }
+            finally { ReleaseMeshes(sync); foreach (var d in many) ReleaseMeshes(d); }
+        }
+
         [Test]
         public void Oak_InstanceBoundsHoldWindPose()
         {
@@ -762,10 +795,12 @@ namespace TerrainGen.Tests
                     // maxClumpCards x the build's overshoot), not from one seed's count; a seed's count must stay inside it
                     if (sp.build.clumpCards)
                     {
-                        Assert.That(sp.build.maxClumpCards, Is.GreaterThan(0), GrovePaths[i] + " maxClumpCards (a card budget)");
-                        Assert.That(d.Cards.Length, Is.LessThanOrEqualTo(Mathf.CeilToInt(sp.build.maxClumpCards * ShrubTreeScale.CardBudgetOvershoot)), GrovePaths[i] + " cards within the budget");
-                        int needCards = Mathf.CeilToInt(sp.build.maxClumpCards * ShrubTreeScale.CardBudgetOvershoot) * GpuFloraLayout.TreeCounts[i];
-                        if (needCards > worstCards) { worstCards = needCards; atCards = $"{GpuFloraLayout.TreeNames[i]}: budget {sp.build.maxClumpCards} x {ShrubTreeScale.CardBudgetOvershoot} x {GpuFloraLayout.TreeCounts[i]} trees"; }
+                        // Task 7c: frond cards (pines) have their own budget, maxFrondCards
+                        int budget = sp.build.frondCards ? sp.build.maxFrondCards : sp.build.maxClumpCards;
+                        Assert.That(budget, Is.GreaterThan(0), GrovePaths[i] + (sp.build.frondCards ? " maxFrondCards" : " maxClumpCards") + " (a card budget)");
+                        Assert.That(d.Cards.Length, Is.LessThanOrEqualTo(Mathf.CeilToInt(budget * ShrubTreeScale.CardBudgetOvershoot)), GrovePaths[i] + " cards within the budget");
+                        int needCards = Mathf.CeilToInt(budget * ShrubTreeScale.CardBudgetOvershoot) * GpuFloraLayout.TreeCounts[i];
+                        if (needCards > worstCards) { worstCards = needCards; atCards = $"{GpuFloraLayout.TreeNames[i]}: budget {budget} x {ShrubTreeScale.CardBudgetOvershoot} x {GpuFloraLayout.TreeCounts[i]} trees"; }
                     }
                 }
                 finally { ReleaseMeshes(d); }
@@ -854,11 +889,13 @@ namespace TerrainGen.Tests
         [Test]
         public void Clump_OakPadsCovered() => Assert.That(OnClumps(0, out var st), Is.Null, st.ToString());
 
+        // Task 7c: the pines' cards are branch fronds (tall, along the twigs) up to maxFrondCards (+ rounding)
         [Test]
         public void Clump_PineCards()
         {
             Assert.That(OnClumps(Formal, out var st), Is.Null, st.ToString());
-            Assert.That(st.cards, Is.InRange(300, 2500), "a pine's tuft-cluster cards (research: ~600-900)");
+            Assert.That(st.kind, Is.EqualTo(ShrubCardKind.Frond), "pine cards are fronds (Task 7c)");
+            Assert.That(st.cards, Is.InRange(800, Species(Formal).build.maxFrondCards + 50), "a pine's frond cards");
         }
 
         // off (the A/B switch) = no cards, the full loose-leaf budget, the same pads (the twigs differ: clump pads push
@@ -875,10 +912,94 @@ namespace TerrainGen.Tests
                 ShrubBuild.ClumpCardsEnabled = false;
                 off = ShrubBuild.Build(sp, sp.variantSeeds[0]);
                 Assert.That(off.Cards.Length, Is.EqualTo(0), "no cards when off");
-                Assert.That(off.Leaves.Length, Is.GreaterThan(on.Leaves.Length), "the full leaf budget when off");
+                Assert.That(off.CardKind, Is.EqualTo(ShrubCardKind.None), "no card kind when off");
+                Assert.That(off.LeafOffsets, Is.False, "plain leaves on their twigs when off (Task 7c: the merged crown needs cards)");
+                Assert.That(off.Leaves.Length, Is.GreaterThan(0), "the loose-leaf budget when off");
                 Assert.That(off.Volumes.Length, Is.EqualTo(on.Volumes.Length), "same pads");
             }
             finally { ShrubBuild.ClumpCardsEnabled = was; ReleaseMeshes(on); ReleaseMeshes(off); }
+        }
+
+        // ---- Task 7c: foliage redo + ancient trunk (design docs/research/2026-12-23-foliage-redo-design.md). One seed each.
+
+        // "not point upwards except if its very young": every grown formal pine's fronds level or drooping (droop >= 0),
+        // their spines near the pad plane (the 90th percentile no steeper than 20 deg up); the youngest trees turn up.
+        [Test]
+        public void Frond_PineLevelNotUp()
+        {
+            ShrubSpecies sp = Species(Formal);
+            Assert.That(ShrubBuild.FrondTreeDroop(sp.build, sp.build.heightRange.x), Is.LessThan(0f), "the youngest trees' fronds turn up");
+            Assert.That(ShrubBuild.FrondTreeDroop(sp.build, sp.build.heightRange.y), Is.GreaterThanOrEqualTo(0f), "grown trees' fronds level or drooping");
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+            try
+            {
+                Assert.That(d.CardKind, Is.EqualTo(ShrubCardKind.Frond));
+                Assert.That(d.FrondGrown, Is.EqualTo(1f).Within(1e-4f), "the shipped seed is a grown tree");
+                // fix round 1: the TIP, not only the spine: rest tip - base = L (A - droop up) (ShrubFrondVertex at y 1)
+                int up = 0; var deg = new List<float>();
+                foreach (ShrubLeaf c in d.Cards)
+                {
+                    Vector3 A = c.Tip;
+                    float rise = A.y - ShrubLeafShapes.FrondDroop(c.Hash16), run = new Vector2(A.x, A.z).magnitude;
+                    float a = Mathf.Atan2(rise, run) * Mathf.Rad2Deg;
+                    deg.Add(a);
+                    if (a > 0.5f) up++;
+                }
+                deg.Sort();
+                Assert.That(up, Is.LessThanOrEqualTo(0.05f * d.Cards.Length), $"a grown tree's frond tips point up ({up} of {d.Cards.Length})");
+                Assert.That(deg[deg.Count / 2], Is.InRange(-15f, 0f), "level tiers with a gentle droop (median tip angle)");
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
+        // option B: the oak's cards and its many loose leaves sit on one merged crown (cover over the crown's area, no
+        // floaters: ShrubClumps.Check's Crown branch); the hybrid's near leaves ride offsets within their petiole slots
+        [Test]
+        public void Crown_OakMergedNoFloaters()
+        {
+            Assert.That(OnClumps(0, out var st), Is.Null, st.ToString());
+            Assert.That(st.kind, Is.EqualTo(ShrubCardKind.Crown), "the oak's cards are on the merged crown");
+            ShrubSpecies sp = Species(0);
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+            try
+            {
+                Assert.That(d.LeafOffsets, Is.True);
+                Assert.That(d.Leaves.Length, Is.InRange(20000, sp.build.maxLeaves), "many real leaves near (the hybrid)");
+                foreach (ShrubLeaf l in d.Leaves)
+                {
+                    float off = (d.Volumes[l.Volume].AttachPoint + l.localPos - d.Segments[l.Segment].PointAt(l.T)).magnitude;
+                    Assert.That(off, Is.LessThanOrEqualTo(l.PetioleLength + 1e-3f), "a crown leaf's offset inside its petiole slot (the cull sphere)");
+                }
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
+        // "thinner towards the end, the branch part in 2 where the second part is just dead and broken": the trunk tapers
+        // to <= 0.3 of its base, and a thick dead fork snag (a broken lateral >= 0.18 x the base radius, no leaves on it)
+        [Test]
+        public void Ancient_TaperAndDeadForkSnag()
+        {
+            ShrubSpecies sp = Species(Ancient);
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+            try
+            {
+                float r0 = d.Segments[0].axisRadius0.w, rTop = r0;
+                for (int i = 0; i < d.Segments.Length; i++)
+                    if (d.Segments[i].level == 0 && d.Segments[i].axisStart == d.Segments[0].axisStart) rTop = Mathf.Min(rTop, d.Segments[i].axisRadius0.w);
+                Assert.That(rTop / r0, Is.LessThan(0.3f), "the trunk thins strongly toward its top");
+                int snag = -1;
+                foreach (int tip in d.BrokenTips)   // fix round 1: the thickest broken level-1 axis (the fork sits high now)
+                {
+                    float ra = d.Segments[d.Segments[tip].axisStart].axisRadius0.w;
+                    if (d.Segments[tip].level == 1 && ra >= 0.12f * r0 && (snag < 0 || ra > d.Segments[d.Segments[snag].axisStart].axisRadius0.w)) snag = tip;
+                }
+                Assert.That(snag, Is.GreaterThanOrEqualTo(0), "a thick broken fork (the snag)");
+                Assert.That(d.DeadStubs, Is.GreaterThanOrEqualTo(1), "the snag is dead wood");
+                int axis = d.Segments[snag].axisStart;
+                foreach (ShrubLeaf l in d.Leaves) Assert.That(d.Segments[l.Segment].axisStart, Is.Not.EqualTo(axis), "no foliage on the snag");
+                foreach (ShrubLeafVolume v in d.Volumes) Assert.That(d.Segments[v.attachSegment].axisStart, Is.Not.EqualTo(axis), "no pad on the snag");
+            }
+            finally { ReleaseMeshes(d); }
         }
 
         static ShrubData BuildGnarlOff(ShrubBuildSettings s)

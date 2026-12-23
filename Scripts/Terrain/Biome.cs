@@ -41,6 +41,8 @@ public class Biome : ScriptableObject
     [Header("Surface material")]
     [Tooltip("Which shading module renders this biome's surface. Independent of this biome's position in the BiomeWorld list.")]
     public SurfaceStyle surfaceStyle = SurfaceStyle.Sand;
+    [Tooltip("Which ground lies where on this land, and how hard it is (Config/Land). Set, footprints ask the ground they are on instead of the hardness below.")]
+    public LandType land;
     [Tooltip("0 = soft sand (deep footprints) ... 1 = hard rock (no footprints).")]
     [Range(0f, 1f)] public float hardness = 0f;
     [Tooltip("How sharply this biome's shading cross-fades in, independent of BiomeDensityField.sharpness (which only shapes the terrain surface). 1 = no change from the raw vertex-baked weight.")]

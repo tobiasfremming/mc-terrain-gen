@@ -45,7 +45,7 @@ MonoBehaviour:
     volumeLift: 0.2
     twigsPerVolume: {x: 6, y: 10}
     volumeTwigRadius: {x: 0.012, y: 0.004}
-    maxLeaves: 13000
+    maxLeaves: 26000
     leavesPerSquareMetre: 60
     minLeavesPerVolume: 12
     bladeLength: {x: 0.12, y: 0.2}
@@ -125,11 +125,15 @@ MonoBehaviour:
     jointBlend: 0.8
     clumpCards: 1
     clumpCardSize: {x: 0.7, y: 1.1}
-    clumpCoverage: 1.6
+    clumpCoverage: 1.9
     clumpCardFill: 0.38
     clumpUnderside: 0.5
-    leavesOverClumps: 5000
+    leavesOverClumps: 24000
     maxClumpCards: 3000
+    crownField: 1
+    crownTwigBlob: {x: 0.55, y: 1.15}
+    crownNoise: 0.75
+    crownLeafBand: {x: -0.25, y: 0.1}
   barkTileMetres: 1
   barkTint: {r: 0.86, g: 0.82, b: 0.78, a: 1}
   youngBarkTint: {r: 0.62, g: 0.56, b: 0.46, a: 1}
