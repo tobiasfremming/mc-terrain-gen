@@ -112,10 +112,12 @@ def shrubs():
 
 # ---- the grove (GPU trees plan 2026-12-23, Task 11; GpuFloraLayout.AddStand) ----
 TREE_NAMES = ["Oak", "Oak calm", "Pine formal upright", "Pine informal upright", "Pine slanting", "Pine windswept",
-              "Pine literati", "Pine ancient", "Pine high crown"]
+              "Pine literati", "Pine ancient", "Pine high crown", "Olive"]
 OAK_SPECIES = 2
-TREE_COUNTS = [3, 2, 2, 2, 1, 1, 2, 2, 2]
-TREE_CROWN = [[9.5, 9.0, 10.5, 15.6], [10.8, 7.3], [6.7, 7.0], [5.0, 5.7], [8.0, 7.0], [5.0, 5.9], [6.0, 4.4], [6.0, 6.3], [6.5, 6.0]]
+PINE_END = 9
+TREE_COUNTS = [3, 2, 2, 2, 1, 1, 2, 2, 2, 4]
+TREE_CROWN = [[9.5, 9.0, 10.5, 15.6], [10.8, 7.3], [6.7, 7.0], [5.0, 5.7], [8.0, 7.0], [5.0, 5.9], [6.0, 4.4], [6.0, 6.3], [6.5, 6.0],
+              [1.8, 2.5, 3.2, 4.0]]
 FIELD_HALF = 64.0
 TREE_SCALE = (0.75, 1.3)
 TREE_SPACING = 0.6
@@ -146,8 +148,9 @@ def stand(lst, side, salt, z_mid, x_near, x_step):
 
 def trees():
     oaks = [(sp, k) for sp in range(OAK_SPECIES) for k in range(TREE_COUNTS[sp])]
-    pines = [(sp, k) for sp in range(OAK_SPECIES, len(TREE_NAMES)) for k in range(TREE_COUNTS[sp])]
-    return stand(oaks, -1.0, 300, -6.0, 40.0, 7.0), stand(pines, 1.0, 320, -6.0, 38.0, 9.0)
+    pines = [(sp, k) for sp in range(OAK_SPECIES, PINE_END) for k in range(TREE_COUNTS[sp])]
+    olives = [(sp, k) for sp in range(PINE_END, len(TREE_NAMES)) for k in range(TREE_COUNTS[sp])]
+    return stand(oaks, -1.0, 300, -6.0, 40.0, 7.0), stand(pines, 1.0, 320, -6.0, 38.0, 9.0), stand(olives, 1.0, 340, 46.0, 16.0, 6.0)
 
 def check_trees(bs, ts):
     bad = []
@@ -184,8 +187,8 @@ def main(png):
     bad = check(bs)
     print("beds", len(bs), "problems", len(set(map(str, bad))))
     for p in sorted(set(map(str, bad)))[:20]: print("  ", p)
-    oaks, pines = trees()
-    ts = oaks + pines
+    oaks, pines, olives = trees()
+    ts = oaks + pines + olives
     tbad = check_trees(bs, ts)
     print("trees", len(ts), "problems", len(tbad), "scales", round(min(t["sc"] for t in ts), 2), "-", round(max(t["sc"] for t in ts), 2))
     for p in tbad: print("  ", p)
@@ -228,14 +231,14 @@ def main(png):
     for k, x, z in views:
         ax.plot([x], [z], marker="o", color="r", ms=5, zorder=7); ax.text(x + 0.6, z - 1.2, str(k), color="r", fontsize=8, zorder=7)
     ax.plot([path_x(-47)], [-47], marker="^", color="r", ms=10, zorder=7); ax.text(path_x(-47) + 1, -47, "start view (0)", fontsize=8, color="r")
-    # the grove: crown discs (radius x scale) and trunks, the 8 / 9 views
-    tcol = ["#3d6b2a", "#6b8a3a", "#1f4d3a", "#2a5c45", "#356b4f", "#4a7a5a", "#5d6e3a", "#6e5a3a", "#2f5a2a"]
+    # the grove: crown discs (radius x scale) and trunks, the 8 / 9 / V views
+    tcol = ["#3d6b2a", "#6b8a3a", "#1f4d3a", "#2a5c45", "#356b4f", "#4a7a5a", "#5d6e3a", "#6e5a3a", "#2f5a2a", "#8a9a6a"]
     for t in ts:
         r = crown(t["sp"], t["v"]) * t["sc"]
         ax.add_patch(plt.Circle((t["x"], t["z"]), r, fc=tcol[t["sp"]], ec="k", lw=0.4, alpha=0.35, zorder=4))
         ax.plot([t["x"]], [t["z"]], marker="o", color="#4a3020", ms=4, zorder=5)
         ax.text(t["x"], t["z"] - 1.8, f"{TREE_NAMES[t['sp']]} {t['v']}\nx{t['sc']:.2f}", ha="center", fontsize=6, zorder=6)
-    for k, (gname, g) in ((8, ("Oaks", oaks)), (9, ("Pines", pines))):
+    for k, (gname, g) in ((8, ("Oaks", oaks)), (9, ("Pines", pines)), ("V", ("Olives", olives))):   # each stand its own centroid (the olives are not pines)
         cx = sum(t["x"] for t in g) / len(g); cz = sum(t["z"] for t in g) / len(g)
         side = -1.0 if gname == "Oaks" else 1.0
         vx, vz = cx - side * 30.0, cz - 22.0

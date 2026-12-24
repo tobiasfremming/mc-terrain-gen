@@ -44,6 +44,7 @@ public static class ShrubJoint
 
     internal const float WindBand = 3f;       // x k: how far the wind blend reaches past the crease
     internal const float BarkBand = 0.5f;     // x k: the bark cross-fade band past the crease (narrow: no ghosting)
+    internal const float MaxBarkBand = 2.5f;  // x k: Task 7i's widest band (inside WindBand: only fillet vertices carry UV3)
     internal const float RingStepRadii = 0.5f; // densified ring spacing on the child at a joint, in child radii (LOD0; x ringScale)
     internal const float ParentStepRadii = 0.8f;  // the same on the parent (its rings carry its many sides: the cost)
     internal const float GradLimit = 0.5f;    // |push difference| between mesh neighbours <= this x their distance (no folds)
@@ -84,6 +85,8 @@ public static class ShrubJoint
     {
         public Joint[] joints;
         public float blend;
+        // Task 7i item 1: the bark cross-fade band past the crease, x k (ShrubBuildSettings.jointBarkBand; 0 = BarkBand)
+        public float barkBand = BarkBand;
         // per joint: the along of the child's first ring not wholly inside the parent, found on LOD0 (Apply runs LOD0 first)
         // and reused by LOD1, so both LODs clip the child at the same place (NaN until LOD0 ran; +inf: LOD0 found the
         // whole child inside its parent, LOD1 then finds no emergence either)
@@ -96,7 +99,7 @@ public static class ShrubJoint
     // curved at LOD0, its parent too). cont: the continuation of each segment (-1 at an axis end).
     internal static Plan Prepare(ShrubSegment[] segs, int[] cont, bool[] eligible, ShrubBuildSettings s)
     {
-        var plan = new Plan { blend = Mathf.Max(0.05f, s.jointBlend) };
+        var plan = new Plan { blend = Mathf.Max(0.05f, s.jointBlend), barkBand = s.jointBarkBand > 0f ? Mathf.Min(s.jointBarkBand, MaxBarkBand) : BarkBand };
         var list = new List<Joint>();
         for (int c = 0; c < segs.Length; c++)
         {
@@ -603,7 +606,7 @@ public static class ShrubJoint
             }
             if (bestChild[vi])
             {
-                float wb = Mathf.Clamp01(1f - (d - 0.25f * k) / Mathf.Max(1e-6f, BarkBand * k));
+                float wb = Mathf.Clamp01(1f - (d - 0.25f * k) / Mathf.Max(1e-6f, plan.barkBand * k));
                 if (wb > 0f) uv3[vi] = new Vector4(hf.u, hf.v, wb, hf.mirrored ? -hf.girth : hf.girth);
             }
         }
@@ -1077,17 +1080,20 @@ public static class ShrubJoint
     internal static string Check(Func<ShrubData> build, out Stats st)
     {
         st = default;
-        bool en = Enabled, off = OffsetEnabled;
+        bool en = Enabled, off = OffsetEnabled, ro = ShrubBuild.RingOptEnabled;
         ShrubData on, flat, none;
         ApplyCounts st0;
         try
         {
+            // Task 7i: the fillet is checked on its own rings (vertex for vertex against the no-offset build); adaptive
+            // rings run after it and never touch a ring with fillet data or inside a densify window (ShrubRingOpt)
+            ShrubBuild.RingOptEnabled = false;
             Enabled = true; OffsetEnabled = true; Counts = default; on = build();
             st0 = Counts;
             OffsetEnabled = false; flat = build();
             Enabled = false; OffsetEnabled = true; none = build();
         }
-        finally { Enabled = en; OffsetEnabled = off; }
+        finally { Enabled = en; OffsetEnabled = off; ShrubBuild.RingOptEnabled = ro; }
         string r = Check(on, flat, none, out st);
         st.skirtJoints = st0.skirtJoints; st.unskirted = st0.unskirted; st.restoredCols = st0.restoredCols;
         st.siblingPushSkipped = st0.siblingPushSkipped; st.noEmergence = st0.noEmergence;

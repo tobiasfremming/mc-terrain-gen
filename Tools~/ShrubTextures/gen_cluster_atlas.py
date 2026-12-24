@@ -115,6 +115,65 @@ def oak_cell(rng):
     return col * edge, alpha * edge
 
 
+# ---- the olive leaf (Task 13: Shrub.shader ShrubLobedCoverage with _ShrubTreeLeaf.y = 0, the lanceolate envelope) ----
+def lance_shape(y):
+    """the lanceolate factor on the hazel envelope (= ShrubLanceShape in Shrub.shader): a cuneate base, an acute tip"""
+    yy = np.clip(y, 0, 1)
+    sm = lambda a, b, x: (lambda t: t * t * (3 - 2 * t))(np.clip((x - a) / (b - a), 0, 1))
+    return 0.6 * np.sqrt(sm(0.0, 0.4, yy)) * (1 - 0.4 * sm(0.5, 1.0, yy))
+
+
+def lance_coverage(x, y, R=0.36, petiole=0.06):
+    ax = np.abs(x)
+    pet = np.where((y < 0.02) & (y > -petiole), 0.01 - ax, -1.0)
+    hw = R * blade_half_width(y) * lance_shape(y)
+    blade = np.where((y >= 0) & (y <= 1), hw - ax, -1.0)
+    return np.maximum(pet, blade)
+
+
+def olive_cell(rng):
+    """110-140 narrow olive leaves fanned out from the middle (tips out), about a third turned over: their silvery
+    undersides show as brighter leaves (the shader tints the grey by leafTop)."""
+    n = CELL * SS
+    col = np.zeros((n, n), np.float32); alpha = np.zeros((n, n), np.float32)
+    yy, xx = (np.mgrid[0:n, 0:n] + 0.5) / n
+    cx, cy = 0.5 + rng.uniform(-0.02, 0.02), 0.5 + rng.uniform(-0.02, 0.02)
+    count = int(rng.integers(110, 141))
+    leaves = []
+    for j in range(count):
+        centre = j < count // 4
+        rho = (0.15 if centre else 0.30) * np.sqrt(rng.uniform(0.0, 1.0))
+        a = rng.uniform(0, 2 * np.pi)
+        bx, by = cx + rho * np.cos(a), cy + rho * np.sin(a)
+        out = rng.uniform(0, 2 * np.pi) if centre else a + rng.normal(0, 0.6)
+        L = rng.uniform(0.15, 0.21) * (0.85 + 0.3 * rho / 0.30)
+        room = min(0.5 - MARGIN / CELL - 0.02, 0.4 + 0.02 * rng.uniform())
+        while L > 0.06 and np.hypot(bx + L * np.cos(out) - 0.5, by + L * np.sin(out) - 0.5) > room: L *= 0.92
+        leaves.append(dict(depth=rng.uniform(), bx=bx, by=by, ang=out, L=L, tilt=rng.uniform(0.82, 1.1),
+                           under=rng.uniform() < 0.33, R=rng.uniform(0.32, 0.4)))
+    leaves.sort(key=lambda l: l['depth'])
+    for i, lf in enumerate(leaves):
+        ca, sa = np.cos(lf['ang']), np.sin(lf['ang'])
+        L = lf['L']
+        x0, x1 = int(max(0, (min(lf['bx'], lf['bx'] + L * ca) - 0.2 * L) * n)), int(min(n, (max(lf['bx'], lf['bx'] + L * ca) + 0.2 * L) * n) + 1)
+        y0, y1 = int(max(0, (min(lf['by'], lf['by'] + L * sa) - 0.2 * L) * n)), int(min(n, (max(lf['by'], lf['by'] + L * sa) + 0.2 * L) * n) + 1)
+        if x1 <= x0 or y1 <= y0: continue
+        dx, dy = xx[y0:y1, x0:x1] - lf['bx'], yy[y0:y1, x0:x1] - lf['by']
+        along = (dx * ca + dy * sa) / L
+        across = (-dx * sa + dy * ca) / L
+        cov = lance_coverage(across, along, R=lf['R'])
+        m = cov > 0
+        layer = 0.62 + 0.38 * (i + 0.5) / len(leaves)
+        v = layer * lf['tilt'] * (1.55 if lf['under'] else 1.0)
+        v = v + 0.06 * np.exp(-(across / 0.008) ** 2) * (along > 0) * (along < 0.9)   # the midrib
+        col[y0:y1, x0:x1] = np.where(m, v, col[y0:y1, x0:x1])
+        alpha[y0:y1, x0:x1] = np.where(m, 1.0, alpha[y0:y1, x0:x1])
+    r = np.hypot(xx - cx, yy - cy)
+    col *= 0.62 + 0.38 * np.clip(r / 0.32, 0, 1)
+    edge = (np.minimum(np.minimum(xx, 1 - xx), np.minimum(yy, 1 - yy)) * CELL) >= MARGIN
+    return col * edge, alpha * edge
+
+
 def pine_cell(rng, tuft):
     n = CELL * SS
     canvas = Image.new('RGBA', (n, n), (0, 0, 0, 0))
@@ -222,7 +281,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--preview')
     ap.add_argument('--no-write', action='store_true')
+    ap.add_argument('--only', choices=['olive'], help='bake only this atlas (Task 13: the olive; oak and pine untouched)')
     args = ap.parse_args()
+    if args.only == 'olive':
+        olive, fill = assemble([olive_cell(np.random.default_rng(SEED + 13)) for _ in range(1)] +
+                               [olive_cell(np.random.default_rng(SEED + 13 + k)) for k in range(1, 8)], LUMA_OAK)
+        print('olive fill per cell', ' '.join('%.3f' % f for f in fill), ' mean %.3f' % np.mean(fill))
+        if not args.no_write: print('wrote', write_png('Cluster_Olive.png', olive))
+        if args.preview: preview(args.preview, olive, olive)
+        return
     rng = np.random.default_rng(SEED)
     oak, oak_fill = assemble([oak_cell(rng) for _ in range(8)], LUMA_OAK)
     tuft = np.asarray(Image.open(NEEDLE).convert('RGBA'))

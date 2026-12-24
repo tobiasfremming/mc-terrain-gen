@@ -40,6 +40,7 @@ public sealed class ShrubData
     public ShrubTube[] Tubes;
 
     public Bounds Bounds;           // bark + volumes
+    public float BarkPad;           // Task 7i: the bark shader's max displacement along the normal (bounds pad), metres; 0 = none
     public float Height;            // top of the bark or of a volume, metres
     public float Width;             // largest horizontal extent, metres
     public float FitScale;          // uniform scale applied to the grammar's output to land in the species height range

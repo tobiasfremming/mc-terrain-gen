@@ -496,6 +496,147 @@ namespace TerrainGen.Tests
             finally { ReleaseMeshes(d); }
         }
 
+        // ---- Task 7i (2026-12-24): SpeedTree-method wood on the oak, one seed (OakCheck.Seed). UNRUN until the Editor batch.
+        [Test]
+        public void Wood7i_OffByDefault()
+        {
+            var s = new ShrubBuildSettings();
+            Assert.That(s.jointBarkBand, Is.EqualTo(0f)); Assert.That(s.prunedKnotChance, Is.EqualTo(0f));
+            Assert.That(s.forceAttract, Is.EqualTo(0f)); Assert.That(s.ringOptimizeAngle, Is.EqualTo(0f));
+            Assert.That(s.collisionAvoid, Is.EqualTo(0f));
+            Assert.That(ShrubForces.Active(s, null), Is.False, "forces off");
+            Assert.That(ShrubRingOpt.Active(s), Is.False, "adaptive rings off");
+            var hz = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(HazelPath);
+            Assert.That(hz.barkDisplace, Is.EqualTo(0f), "hazel: no displacement");
+            var m = new MaterialPropertyBlock();
+            ShrubLook.SetWood(m, hz);
+            Assert.That(m.HasVector("_ShrubBarkDisp"), Is.False, "hazel block carries no displacement");
+        }
+
+        [Test]
+        public void Wood7i_OakAdaptiveRings_FewerVertsFilletsIntact()
+        {
+            ShrubSpecies sp = Oak();
+            Assert.That(sp.build.ringOptimizeAngle, Is.GreaterThan(0f), "oak opts in");
+            bool ro = ShrubBuild.RingOptEnabled;
+            ShrubData on = null, off = null;
+            try
+            {
+                ShrubBuild.RingOptEnabled = true; ShrubRingOpt.Last = default; on = ShrubBuild.Build(sp, OakCheck.Seed);
+                int removed = ShrubRingOpt.Last.removed;
+                ShrubBuild.RingOptEnabled = false; off = ShrubBuild.Build(sp, OakCheck.Seed);
+                Assert.That(removed, Is.GreaterThan(0), "rings removed");
+                Assert.That(on.BarkGeometry.Positions.Length, Is.LessThan(off.BarkGeometry.Positions.Length), "LOD0 lighter");
+                Assert.That(on.BarkLodGeometry[0].Positions.Length, Is.LessThanOrEqualTo(off.BarkLodGeometry[0].Positions.Length), "LOD1 not heavier");
+                foreach (var p in on.BarkGeometry.Positions) Assert.That(float.IsNaN(p.x + p.y + p.z), Is.False);
+                int n = on.BarkGeometry.Positions.Length;
+                foreach (int i in on.BarkGeometry.Indices) Assert.That(i >= 0 && i < n, Is.True, "indices remapped");
+            }
+            finally { ShrubBuild.RingOptEnabled = ro; ReleaseMeshes(on); ReleaseMeshes(off); }
+            // the fillet gates still hold on the oak with the Task 7i knobs (Check builds with adaptive rings off itself)
+            string fail = ShrubJoint.Check(() => ShrubBuild.Build(sp, OakCheck.Seed), out ShrubJoint.Stats st);
+            Assert.That(fail, Is.Null, fail);
+            Assert.That(ShrubJoint.FailedGates(st), Is.Empty);
+        }
+
+        [Test]
+        public void Wood7i_OakPrunedKnots_MarkTheBole()
+        {
+            ShrubSpecies sp = Oak();
+            ShrubData d = ShrubBuild.Build(sp, OakCheck.Seed);
+            try
+            {
+                var f = ShrubGnarl.Prepare(d.Segments, GnarlCheck.Continuations(d), sp.build, OakCheck.Seed);
+                int pruned = 0;
+                foreach (var q in f.feats) if (q.kind >= 4 && q.kind <= 6) pruned++;
+                Assert.That(pruned, Is.GreaterThan(0), "pruned sites placed");
+                int marked = 0; var g = d.BarkGeometry;
+                for (int i = 0; i < g.Uv1.Length; i++)
+                    if (Mathf.Abs(g.Uv1[i].w - 0.62f) < 1e-4f || Mathf.Abs(g.Uv1[i].w - 0.28f) < 1e-4f || Mathf.Abs(g.Uv1[i].w - 0.24f) < 1e-4f) marked++;
+                Assert.That(marked, Is.GreaterThan(0), "knot core / lip marks on the bark");
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
+        [Test]
+        public void Wood7i_OakForces_TurnLimbsKeepHeight()
+        {
+            ShrubSpecies sp = Oak();
+            bool fe = ShrubBuild.ForcesEnabled;
+            ShrubData d = null;
+            try
+            {
+                ShrubBuild.ForcesEnabled = true; ShrubForces.Last = default;
+                d = ShrubBuild.Build(sp, OakCheck.Seed);
+                Assert.That(ShrubForces.Last.lobes, Is.GreaterThan(0), "crown lobes");
+                Assert.That(ShrubForces.Last.turned, Is.GreaterThan(0), "limbs turned into the lobes");
+                Assert.That(ShrubForces.Last.maxTurnDeg, Is.LessThanOrEqualTo(sp.build.forceMaxTurnDeg + 1e-3f), "turn bound");
+                Assert.That(OakCheck.IsATree(d, sp.build, out string stats), Is.Null, stats);
+            }
+            finally { ShrubBuild.ForcesEnabled = fe; ReleaseMeshes(d); }
+        }
+
+        const uint CollideSeed = 2u;   // harness SHRUB_COLLIDE=1: oak seed 2 has 3 avoidance turns + 1 stop (seed 13 none)
+        [Test]
+        public void Wood7i_CollisionOptIn_Builds()
+        {
+            ShrubSpecies sp = Oak();
+            var s = JsonUtility.FromJson<ShrubBuildSettings>(JsonUtility.ToJson(sp.build));
+            s.collisionAvoid = 1f;
+            ShrubForces.Last = default;
+            var sp2 = Object.Instantiate(sp); sp2.build = s;
+            ShrubData d = ShrubBuild.Build(sp2, CollideSeed);
+            var hits = ShrubForces.Last;
+            ShrubData d0 = ShrubBuild.Build(sp, CollideSeed);   // the same oak, collision off
+            Object.DestroyImmediate(sp2);
+            try
+            {
+                foreach (var p in d.BarkGeometry.Positions) Assert.That(float.IsNaN(p.x + p.y + p.z), Is.False);
+                Assert.That(hits.collisions + hits.stopped, Is.GreaterThan(0), "collision avoidance acted on the oak");
+                // end-point clearance: segment ends of one axis closer than the two radii to another axis' segment
+                int near = NearEnds(d), near0 = NearEnds(d0);
+                Assert.That(near, Is.LessThanOrEqualTo(near0), $"ends touching another limb: {near} with avoidance, {near0} without");
+            }
+            finally { ReleaseMeshes(d); ReleaseMeshes(d0); }
+        }
+
+        // segment ends (levels >= 1) within (own radius + other radius) of a segment of another axis that is not its
+        // parent axis (the fork itself is not a collision)
+        static int NearEnds(ShrubData d)
+        {
+            var sg = d.Segments; int cnt = 0;
+            for (int a = 0; a < sg.Length; a++)
+            {
+                if (sg[a].level < 1) continue;
+                Vector3 e = sg[a].End; float ra = sg[a].sideRadius1.w;
+                int pa = sg[sg[a].axisStart].parent, paAx = pa >= 0 ? sg[pa].axisStart : -1;
+                for (int b = 0; b < sg.Length; b++)
+                {
+                    if (sg[b].axisStart == sg[a].axisStart || sg[b].axisStart == paAx || sg[b].level < 1) continue;
+                    int pb = sg[sg[b].axisStart].parent;
+                    if (pb >= 0 && sg[pb].axisStart == sg[a].axisStart) continue;   // a child axis of this one
+                    Vector3 p0 = sg[b].Pivot, p1 = sg[b].End, ab = p1 - p0;
+                    float tt = Mathf.Clamp01(Vector3.Dot(e - p0, ab) / Mathf.Max(1e-9f, ab.sqrMagnitude));
+                    if ((p0 + ab * tt - e).magnitude < ra + Mathf.Lerp(sg[b].axisRadius0.w, sg[b].sideRadius1.w, tt)) { cnt++; break; }
+                }
+            }
+            return cnt;
+        }
+
+        [Test]
+        public void Wood7i_OakBarkDisplacementUniforms()
+        {
+            ShrubSpecies sp = Oak();
+            Assert.That(sp.barkDisplace, Is.GreaterThan(0f));
+            Vector4 v = ShrubLook.BarkDispVector(sp);
+            Assert.That(v.x, Is.EqualTo(sp.barkDisplace)); Assert.That(v.y, Is.EqualTo(sp.barkDisplaceFade.x));
+            Assert.That(v.z, Is.EqualTo(1f / (sp.barkDisplaceFade.y - sp.barkDisplaceFade.x)).Within(1e-5f));
+            Assert.That(v.w, Is.GreaterThan(0f), "mip floored by the ring spacing");
+            var m = new MaterialPropertyBlock();
+            ShrubLook.SetTree(m, sp);
+            Assert.That(m.GetVector("_ShrubBarkDisp"), Is.EqualTo(v));
+        }
+
         [Test]
         public void Oak_TrunkStifferThanLimbs()
         {
@@ -574,7 +715,7 @@ namespace TerrainGen.Tests
         // ---- Task 9: the pine styles (Config/Shrub/Pine<Style>.asset, grammars Pine<Style>Grammar.asset, all from the
         // template Tools~/TreeAssets/pine.lsys + the style table in gen_tree_assets.py). One seed per test: the style's
         // first variant seed. Bodies in PineCheck (plain C#, mirrored offline).
-        // Grove order = GpuFloraLayout.TreeNames: the oak, the calm oak (look round 1), then the six pine styles.
+        // Grove order = GpuFloraLayout.TreeNames: the oak, the calm oak (look round 1), the seven pine styles, the olive.
         const int Formal = 2, Informal = 3, Slanting = 4, Windswept = 5, Literati = 6, Ancient = 7;
         static readonly string[] GrovePaths =
         {
@@ -586,6 +727,8 @@ namespace TerrainGen.Tests
             "Assets/TerrainGen/Config/Shrub/PineWindswept.asset",
             "Assets/TerrainGen/Config/Shrub/PineLiterati.asset",
             "Assets/TerrainGen/Config/Shrub/PineAncient.asset",
+            "Assets/TerrainGen/Config/Shrub/PineHighCrown.asset",   // Task 7h (slot 8)
+            "Assets/TerrainGen/Config/Shrub/OliveTree.asset",       // Task 13 (slot 9, the olive stand)
         };
 
         static ShrubSpecies Species(int i)
@@ -1263,6 +1406,122 @@ namespace TerrainGen.Tests
                 int axis = d.Segments[snag].axisStart;
                 foreach (ShrubLeaf l in d.Leaves) Assert.That(d.Segments[l.Segment].axisStart, Is.Not.EqualTo(axis), "no foliage on the snag");
                 foreach (ShrubLeafVolume v in d.Volumes) Assert.That(d.Segments[v.attachSegment].axisStart, Is.Not.EqualTo(axis), "no pad on the snag");
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
+        // ---- Task 13: the olive deformers (ShrubOlive) and its age range. Each deformer on the thick split hazel trunk
+        // (GnarlCheck.Split, seed 23): its knobs with the strength at 0 = today's mesh; on = a different mesh with no NaN,
+        // inside the rest bounds' growth limit, the stem rings no wider than OliveCheck.MaxGrowth x today's. Bodies in OliveCheck.
+
+        [Test] public void Olive_BossesOffIsTodayOnIsBounded() => OliveDeformer(s => { s.bossCount = new Vector2Int(5, 5); s.bossSize = new Vector2(0.45f, 0.9f); }, s => s.bossFlare = 0.8f, false);
+        [Test] public void Olive_FlutesOffIsTodayOnIsBounded() => OliveDeformer(s => { s.fluteCount = new Vector2Int(6, 6); s.fluteMaxLevel = 1; }, s => s.fluteDepth = 0.3f, false);
+        [Test] public void Olive_LumpsOffIsTodayOnIsBounded() => OliveDeformer(s => s.sectionLumpWavelength = 2f, s => s.sectionLumps = 0.2f, false);
+        [Test] public void Olive_PruneBossesOffIsTodayOnIsBounded() => OliveDeformer(s => s.pruneMaxLevel = 1, s => s.pruneBossesPerMetre = 1f, true);
+        [Test] public void Olive_CavitiesOffIsTodayOnIsBounded() => OliveDeformer(s => s.cavitiesPerTree = new Vector2Int(2, 2), s => s.cavityChance = 1f, true);
+        [Test] public void Olive_SplitStaysOpenOffIsTodayOnIsBounded() => OliveDeformer(s => { }, s => { s.splitOpen = 0.8f; s.splitRejoin = false; }, false);
+
+        static void OliveDeformer(System.Action<ShrubBuildSettings> knobs, System.Action<ShrubBuildSettings> on, bool dry)
+        {
+            ShrubBuildSettings today = GnarlCheck.Split(0f), off = GnarlCheck.Split(0f), with = GnarlCheck.Split(0f);
+            knobs(off); knobs(with); on(with);
+            ShrubData t = Build(today), o = Build(off), w = Build(with);
+            try
+            {
+                Assert.That(SameBark(o, t), Is.True, "the knobs at strength 0 change the mesh");
+                Assert.That(SameBark(w, t), Is.False, "on changes nothing (the test proves nothing)");
+                ShrubSystemCpu.RestBounds(w, out Vector3 c, out Vector3 e);
+                Assert.That(GnarlCheck.BoundsHold(w, c, e), Is.Null, "bounds");
+                Assert.That(OliveCheck.Sane(w, t, dry), Is.Null);
+            }
+            finally { ReleaseMeshes(t); ReleaseMeshes(o); ReleaseMeshes(w); }
+        }
+
+        const string OlivePath = "Assets/TerrainGen/Config/Shrub/OliveTree.asset";
+
+        // the variant seeds run young .. ancient (gen_tree_assets.py): the first is a slim young tree, the last a massive old one
+        [Test]
+        public void Olive_AgeRangeYoungSlimOldMassive()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(OlivePath);
+            Assert.That(sp, Is.Not.Null, OlivePath);
+            Assert.That(sp.variantSeeds != null && sp.variantSeeds.Length >= 2, Is.True, "variant seeds");
+            ShrubData young = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+            ShrubData old = ShrubBuild.Build(sp, sp.variantSeeds[sp.variantSeeds.Length - 1]);
+            try { Assert.That(OliveCheck.AgeRange(young, old), Is.Null); }
+            finally { ReleaseMeshes(young); ReleaseMeshes(old); }
+        }
+
+        // the oldest variant: inside its instance bounds at rest and at 30 m/s (the deformers, crown and dead wood together)
+        [Test]
+        public void Olive_InstanceBoundsHoldWindPose()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(OlivePath);
+            Assert.That(sp, Is.Not.Null, OlivePath);
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[sp.variantSeeds.Length - 1]);
+            try { Assert.That(OakCheck.InstanceBoundsHoldWindPose(d), Is.Null); }
+            finally { ReleaseMeshes(d); }
+        }
+
+        // ---- olive look round 4 (2026-12-24): knot holes, braid bundles (2-3 scaffolds), the stool. One seed: the ancient.
+
+        [Test]
+        public void Olive4_KnobsOffByDefault()
+        {
+            var s = new ShrubBuildSettings();
+            Assert.That(s.knotHoleDepth, Is.EqualTo(0f), "knotHoleDepth");
+            Assert.That(s.braidPart, Is.EqualTo(0f), "braidPart");
+            Assert.That(s.braidBundle, Is.EqualTo(0f), "braidBundle");
+        }
+
+        // the dark eyes (015001) and the dark cavity floors: the ancient olive marks some bark with the dark crease band
+        // (ShrubOlive.DarkMark: 0.36 <= UV1.w < 0.5), and still has bare dry wood (>= 0.5) and no NaN in any LOD
+        [Test]
+        public void Olive4_AncientHasDarkKnotHoles()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(OlivePath);
+            Assert.That(sp, Is.Not.Null, OlivePath);
+            Assert.That(sp.build.knotHoleDepth, Is.GreaterThan(0f), "the olive turns knot holes on");
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[sp.variantSeeds.Length - 1]);
+            try
+            {
+                int dark = 0, dry = 0;
+                foreach (Vector4 u in d.BarkGeometry.Uv1) { if (u.w >= 0.36f && u.w < 0.5f) dark++; else if (u.w >= 0.5f) dry++; }
+                Assert.That(dark, Is.GreaterThan(0), "dark knot-hole / cavity-floor marks");
+                Assert.That(dry, Is.GreaterThan(0), "dry wood marks");
+                Assert.That(OliveCheck.Sane(d, d, true), Is.Null);
+                // the shaded result (ShrubLook.BarkMarkAlbedoScale mirrors the bark shader): a dark mark is at least 50 %
+                // darker than the plain bark at every bark height, and the dark-hole term is off on the oak
+                for (float b = 0f; b <= 1.001f; b += 0.1f)
+                    Assert.That(ShrubLook.BarkMarkAlbedoScale(sp, ShrubOlive.DarkMark, b), Is.LessThanOrEqualTo(0.5f), $"dark mark at bark height {b:F1}");
+                var oak = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(OakPath);
+                Assert.That(ShrubLook.DryWoodVector(oak).w, Is.EqualTo(0f), "the oak has no dark-hole term");
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
+        // "2-3 main scaffold limbs leaving the braided trunk": of the ancient's root axes (the strands and the stool), 2-3
+        // are long (a bundle's lead, which peels into a scaffold: >= 0.6 x the longest), the rest end in the braid
+        [Test]
+        public void Olive4_AncientHasTwoOrThreeScaffolds()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(OlivePath);
+            Assert.That(sp, Is.Not.Null, OlivePath);
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[sp.variantSeeds.Length - 1]);
+            try
+            {
+                var len = new Dictionary<int, float>();
+                ShrubSegment[] g = d.Segments;
+                for (int i = 0; i < g.Length; i++)
+                {
+                    int a = g[i].axisStart;
+                    if (a < 0 || a >= g.Length || g[a].parent >= 0) continue;   // root axes only
+                    len[a] = (len.TryGetValue(a, out float l) ? l : 0f) + g[i].pivotLength.w;
+                }
+                float mx = 0f; foreach (float l in len.Values) mx = Mathf.Max(mx, l);
+                int leads = 0; foreach (float l in len.Values) if (l >= 0.6f * mx) leads++;
+                Assert.That(len.Count, Is.GreaterThanOrEqualTo(4), "a braid of strands");
+                Assert.That(leads, Is.InRange(2, 3), $"long root axes (scaffold leads) of {len.Count}");
             }
             finally { ReleaseMeshes(d); }
         }
@@ -3712,4 +3971,84 @@ namespace TerrainGen.Tests
         }
     }
     // ---- end pine checks ----
+    // ---- olive checks (Task 13; plain C#, mirrored offline) ----
+    static class OliveCheck
+    {
+        public const float MaxGrowth = 1.8f;   // a stem ring's widest radius at most this x today's widest
+
+        static float StemRMax(ShrubData d)
+        {
+            ShrubBarkGeometry g = d.BarkGeometry; float mx = 0f; int n = g.Positions.Length;
+            for (int i = 0; i < n;)
+            {
+                if (!ShrubBarkGeometry.IsRingVertex(g.Uv0[i])) { i++; continue; }
+                int j = i + 1;
+                while (j < n && ShrubBarkGeometry.IsRingVertex(g.Uv0[j]) && g.Uv0[j].y == g.Uv0[i].y && g.Uv1[j].x == g.Uv1[i].x && g.Uv1[j].y == g.Uv1[i].y) j++;
+                int sides = j - i - 1;
+                if (sides >= 3 && g.Uv1[i].z == 0f)
+                {
+                    Vector3 c = Vector3.zero;
+                    for (int k = 0; k < sides; k++) c += g.Positions[i + k];
+                    c /= sides;
+                    for (int k = 0; k < sides; k++) mx = Mathf.Max(mx, (g.Positions[i + k] - c).magnitude);
+                }
+                i = j;
+            }
+            return mx;
+        }
+
+        static string NaN(ShrubBarkGeometry g, string what)
+        {
+            for (int i = 0; i < g.Positions.Length; i++)
+            {
+                Vector3 p = g.Positions[i], m = g.Normals[i];
+                if (float.IsNaN(p.x + p.y + p.z) || float.IsInfinity(p.x + p.y + p.z) || float.IsNaN(m.x + m.y + m.z)) return $"{what} vertex {i} NaN";
+            }
+            return null;
+        }
+
+        // no NaN in any LOD, the stem no wider than MaxGrowth x today's, and (prune bosses, cavities) dry wood marked
+        public static string Sane(ShrubData on, ShrubData today, bool dry)
+        {
+            string e = NaN(on.BarkGeometry, "LOD0") ?? NaN(on.BarkLodGeometry[0], "LOD1") ?? NaN(on.BarkLodGeometry[1], "LOD2");
+            if (e != null) return e;
+            float a = StemRMax(on), b = StemRMax(today);
+            if (!(a <= MaxGrowth * b)) return $"stem ring radius {a:F3} > {MaxGrowth} x today's {b:F3}";
+            if (dry)
+            {
+                int marked = 0;
+                foreach (Vector4 u in on.BarkGeometry.Uv1) if (u.w >= 0.5f) marked++;
+                if (marked == 0) return "no dry wood marked (uv1.w >= 0.5)";
+            }
+            return null;
+        }
+
+        // the stem's base radius and the tree's bark volume proxy (sum of r^2 x length): the old tree at least 3x / 8x the young
+        public static string AgeRange(ShrubData young, ShrubData old)
+        {
+            float ry = BaseRadius(young), ro = BaseRadius(old), vy = Wood(young), vo = Wood(old);
+            if (!(ry > 0f && ro >= 3f * ry)) return $"base radius young {ry:F3} old {ro:F3} (old < 3 x young)";
+            if (!(vo >= 8f * vy)) return $"wood young {vy:F3} old {vo:F3} (old < 8 x young)";
+            if (!(ry <= 0.12f)) return $"young base radius {ry:F3} > 0.12 m (not slim)";
+            return null;
+        }
+
+        static float BaseRadius(ShrubData d)
+        {
+            float r = 0f;
+            foreach (ShrubSegment s in d.Segments) if (s.level == 0 && s.axisStart == 0) { r = Mathf.Max(r, s.axisRadius0.w); }
+            return r;
+        }
+
+        static float Wood(ShrubData d)
+        {
+            float v = 0f;
+            foreach (ShrubSegment s in d.Segments)
+            {
+                float L = s.pivotLength.w, r = 0.5f * (s.axisRadius0.w + s.sideRadius1.w);
+                v += r * r * L;
+            }
+            return v;
+        }
+    }
 }

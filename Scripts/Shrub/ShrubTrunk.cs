@@ -54,6 +54,9 @@ internal static class ShrubTrunk
         public float[] splitCleftDepth; // per cleft: depth factor 1 - 0.65 v .. 1
         public uint splitHash;          // the wander streams
         public float splitHalfWave;     // metres per wander knot
+        public float splitWeb;          // the web at the axis, x the scaled radius (SplitWeb; splitOpen thins it, Task 13)
+        public bool splitStays;         // splitRejoin off (Task 13): no blend back at the span's end (it runs to the axis end)
+        public ShrubOlive.Section olive;   // olive bosses, flutes, lumpy section (Task 13; inactive = none)
     }
 
     // the split's petal shape (stems, Task 3b): the cleft is cut flat at SplitCleft of the rose (about one LOD0 ring step
@@ -88,11 +91,11 @@ internal static class ShrubTrunk
         ShrubBuild.TrunkSectionsEnabled && s != null
         && ((s.ridgeDepth > 0f && Mathf.Max(s.ridgeCount.x, s.ridgeCount.y) > 0)
             || (s.buttressFlare > 0f && Mathf.Max(s.buttressCount.x, s.buttressCount.y) > 0)
-            || s.forkSwell > 0f || s.splitDepth > 0f);
+            || s.forkSwell > 0f || s.splitDepth > 0f || ShrubOlive.SectionActive(s));
 
-    // axisLength: metres, the whole axis (the split span is a share of it)
+    // axisLength: metres, the whole axis (the split span is a share of it). age: the tree's (ShrubOlive.Age; 1 = off).
     internal static AxisSection For(ShrubBuildSettings s, int level, bool isRoot, float axisHash, float r0,
-                                    float[] forkAlong, float[] forkRadius, float axisLength)
+                                    float[] forkAlong, float[] forkRadius, float axisLength, float age = 1f)
     {
         var a = new AxisSection();
         if (!Active(s)) return a;
@@ -123,10 +126,14 @@ internal static class ShrubTrunk
         {
             float a0 = Mathf.Clamp01(Mathf.Min(s.splitStart, s.splitEnd)) * axisLength;
             float a1 = Mathf.Clamp01(Mathf.Max(s.splitStart, s.splitEnd)) * axisLength;
+            if (!s.splitRejoin) a1 = axisLength + 1f;   // stays split: past the axis end, no blend back
             if (a1 - a0 > 1e-4f)
             {
                 a.splitStrands = Mathf.Clamp(s.splitStrands, 2, 5);
                 a.splitDepth = Mathf.Clamp01(s.splitDepth);
+                if (ShrubOlive.AgeOn(s)) a.splitDepth *= ShrubOlive.YoungScale(s, age);
+                a.splitWeb = SplitWeb * (1f - 0.8f * Mathf.Clamp01(s.splitOpen));
+                a.splitStays = !s.splitRejoin;
                 a.splitPhase = Hash01(Hash(h, 0x5A17u)) * 2f * Mathf.PI;
                 a.splitA0 = a0; a.splitA1 = a1;
                 float v = Mathf.Clamp01(s.splitStrandVariation);
@@ -152,7 +159,8 @@ internal static class ShrubTrunk
                 }
             }
         }
-        a.active = a.ridgeDepth > 0f || a.buttressFlare > 0f || a.forkSwell > 0f || a.splitStrands > 0;
+        if (ShrubOlive.SectionActive(s)) a.olive = ShrubOlive.For(s, level, isRoot, Hash(h, 0x011Eu), r0, axisLength, age);
+        a.active = a.ridgeDepth > 0f || a.buttressFlare > 0f || a.forkSwell > 0f || a.splitStrands > 0 || a.olive.active;
         return a;
     }
 
@@ -167,7 +175,7 @@ internal static class ShrubTrunk
     {
         if (a.splitStrands <= 0 || alongFromStart <= a.splitA0 || alongFromStart >= a.splitA1) return 0f;
         float bl = SplitBlend * (a.splitA1 - a.splitA0);
-        float w = Smooth((alongFromStart - a.splitA0) / bl) * Smooth((a.splitA1 - alongFromStart) / bl);
+        float w = Smooth((alongFromStart - a.splitA0) / bl) * (a.splitStays ? 1f : Smooth((a.splitA1 - alongFromStart) / bl));
         return a.splitDepth * w;
     }
 
@@ -229,7 +237,7 @@ internal static class ShrubTrunk
             if (full < 1f)
                 P = Mathf.Lerp(SplitMean + SplitHarm1 * LobeFade(k, sides) * Mathf.Cos(k * psi), P, full);
         }
-        return (1f + SplitSwell * e) * ((1f - e) + e * (SplitWeb + (1f - SplitWeb) * P));
+        return (1f + SplitSwell * e) * ((1f - e) + e * (a.splitWeb + (1f - a.splitWeb) * P));
     }
 
     static float Smooth(float x)
@@ -279,6 +287,11 @@ internal static class ShrubTrunk
                 if (x * x < 16f) swell = Mathf.Max(swell, (cr / rr) * Mathf.Exp(-x * x));
             }
             add += a.forkSwell * swell;
+        }
+        if (a.olive.active)
+        {
+            sc *= ShrubOlive.Scale(in a.olive, ang, alongFromStart, sides, out float bossAdd);   // Task 13
+            add += bossAdd;
         }
         float scale = Mathf.Max(0.55f, sc * (1f + add));
         if (a.splitStrands > 0)

@@ -77,6 +77,11 @@ public static class ShrubBuild
     // shari knobs. Read at build time only.
     public static bool DamageEnabled = true;
 
+    // Task 7i A/B (ShrubForces, ShrubRingOpt): false builds without geometry forces / collision, or without adaptive rings,
+    // whatever the species' knobs. Read at build time only (the harness and the plots compare with them).
+    public static bool ForcesEnabled = true;
+    public static bool RingOptEnabled = true;
+
     public static TurtleSettings Turtle
     {
         get
@@ -111,6 +116,8 @@ public static class ShrubBuild
         public uint seed;
         public Func<float, float, float> groundAt;   // must be thread-safe if the job runs on a worker (BuildMany)
         public string name;                          // the species' name, for the mesh names
+        public ShrubForces.Shape[] shapes;           // Task 7i: external force shapes (object space; read-only on a worker)
+        public float barkPad;                        // Task 7i: the shader's max bark displacement (barkDisplace x max(mean, 1 - mean)), metres
     }
 
     public static BuildJob Job(ShrubSpecies species, uint seed, Func<float, float, float> groundAt = null)
@@ -129,6 +136,7 @@ public static class ShrubBuild
             seed = seed,
             groundAt = groundAt,
             name = species.name,
+            barkPad = Mathf.Max(0f, species.barkDisplace) * (species.barkHeightMean > 0f ? Mathf.Max(species.barkHeightMean, 1f - species.barkHeightMean) : 1f),
         };
     }
 
@@ -141,8 +149,9 @@ public static class ShrubBuild
         LModuleString word = rw.Rewrite(job.grammar, job.iterations, job.seed, 0u);
         LSkeleton skel = TurtleInterpreter.Build(word, Turtle);
         long t1 = Stopwatch.GetTimestamp();
-        ShrubData d = BuildFromSkeleton(skel, job.settings, job.seed, false, job.groundAt, job.leafShape);
+        ShrubData d = BuildFromSkeleton(skel, job.settings, job.seed, false, job.groundAt, job.leafShape, job.shapes);
         d.Truncated = rw.Truncated;
+        d.BarkPad = job.barkPad;
         d.Times.grammar += t1 - t0;
         d.Times.total = Stopwatch.GetTimestamp() - t0;   // the whole maths (BuildFromSkeleton's own total is inside it)
         return d;
@@ -280,7 +289,8 @@ public static class ShrubBuild
     // leafShape (GPU trees plan Task 7; the species' look): NeedleCard records start on their twig (petiole 0), every other
     // shape builds as before (Blade and Lobed share the hazel's placement, bit for bit).
     public static ShrubData BuildFromSkeleton(LSkeleton skel, ShrubBuildSettings s, uint seed, bool createMesh,
-                                              Func<float, float, float> groundAt = null, ShrubLeafShape leafShape = ShrubLeafShape.Blade)
+                                              Func<float, float, float> groundAt = null, ShrubLeafShape leafShape = ShrubLeafShape.Blade,
+                                              ShrubForces.Shape[] shapes = null)
     {
         if (skel == null) throw new ArgumentNullException(nameof(skel));
         if (s == null) s = new ShrubBuildSettings();
@@ -306,9 +316,15 @@ public static class ShrubBuild
         // trunk spline (Task 3c): bend the fitted skeleton before anything is built from it; markerRot = the rotation each
         // node was carried with (null: off, nothing below changes)
         Quaternion[] markerRot = TrunkSplineEnabled && ShrubSpline.Active(s) ? ShrubSpline.Warp(skel, P, s, seed) : null;
+        // olive braid (Task 13 round 2): strand stems (U markers) wound round one wandering axis; only with the species'
+        // braid knob on (the pine grammars use U as a production symbol), else nothing changes
+        if (TrunkSplineEnabled && ShrubBraid.Active(skel, s)) ShrubBraid.Apply(skel, P, s, seed, fit, ref markerRot);
         // wind bias (Task 3d, windswept): the grammar laterals turn toward the downwind side, after the trunk warp (same
         // switch: a skeleton-level bend); off = nothing below changes
         if (TrunkSplineEnabled && ShrubSpline.BiasActive(s)) ShrubSpline.Bias(skel, P, s, ref markerRot, seed);
+        // geometry forces + branch collision (Task 7i items 3, 6; ShrubForces): limbs bent into the crown's lobes, around
+        // external shapes and away from each other, the same skeleton-level way; off = nothing below changes
+        if (ForcesEnabled && ShrubForces.Active(s, shapes)) ShrubForces.Apply(skel, P, s, fit, ref markerRot, seed, shapes);
         var endingAt = new int[skel.Nodes.Count];
         for (int i = 0; i < endingAt.Length; i++) endingAt[i] = -1;
         var contChild = new List<int>(skel.Segments.Count + 1024);
@@ -683,6 +699,14 @@ public static class ShrubBuild
             if (caps != null) { RemapCaps(caps[0], rm0); RemapCaps(caps[1], rm1); }
         }
         times.joint += Stopwatch.GetTimestamp() - tick;
+        // adaptive rings (Task 7i item 5, ShrubRingOpt): LOD0 / LOD1 rings their neighbours interpolate go, on the finished
+        // rings (gnarl, fillets), before the caps (renumbered vertices: the recorded cap rings follow); off = skipped
+        if (RingOptEnabled && ShrubRingOpt.Active(s))
+        {
+            int[] ro0 = ShrubRingOpt.Apply(bark, segs, s, gfCaps, joints, false);
+            int[] ro1 = ShrubRingOpt.Apply(barkLods[0], segs, s, gfCaps, joints, true);
+            if (caps != null) { RemapCaps(caps[0], ro0); RemapCaps(caps[1], ro1); }
+        }
         if (caps != null)
         {
             AppendBreakCaps(ref bark, caps[0], in gfCaps, segs, s, seed);
@@ -2311,6 +2335,7 @@ public static class ShrubBuild
 
     sealed class BarkBuffers
     {
+        public float age = 1f;   // Task 13: the tree's age (ShrubOlive.Age), once per sweep (1 with ageRadius off)
         public readonly List<Vector3> pos = new List<Vector3>(), nrm = new List<Vector3>();
         public readonly List<Vector4> tan = new List<Vector4>(), uv0 = new List<Vector4>(), uv1 = new List<Vector4>();
         public readonly List<int> idx = new List<int>();
@@ -2505,6 +2530,7 @@ public static class ShrubBuild
     {
         var B = new BarkBuffers();
         B.caps = caps;
+        B.age = ShrubOlive.AgeOn(s) ? ShrubOlive.Age(s, segs) : 1f;
         int n = S.Length;
         var chain = new List<int>();
         var dropped = new bool[n];   // parents first: an axis off a dropped one is dropped too
@@ -2612,7 +2638,8 @@ public static class ShrubBuild
             }
             float axisLen = 0f;
             foreach (int c in chain) axisLen += segs[c].pivotLength.w;
-            sec = ShrubTrunk.For(s, level, isRoot, axisHash, first.r0, forkAlong, forkRadius, axisLen);
+            sec = ShrubTrunk.For(s, level, isRoot, axisHash, first.r0, forkAlong, forkRadius, axisLen,
+                                 B.age);   // Task 13: the tree's age
             sides = ShrubTrunk.SplitSides(in sec, sides, lod.splitSidesPerStrand);   // split stems: >= 8 / 4 sides per strand at LOD0 / LOD1
         }
 
@@ -2866,6 +2893,7 @@ public static class ShrubBuild
             if (s.ridgeDepth > 0f) k *= 1f + s.ridgeDepth;
             k *= 1f + Mathf.Max(0f, s.buttressFlare) + Mathf.Max(0f, s.forkSwell);
             if (s.splitDepth > 0f) k *= 1.35f;
+            if (ShrubOlive.SectionActive(s)) k *= ShrubOlive.RootBound(s);   // Task 13: bosses, cords, lumps
         }
         if (ShrubGnarl.Active(s)) k += 0.6f;
         if (DamageEnabled && (ShrubDamage.Active(s) || ShrubDamage.BreaksActive(s))) k *= 1f + Mathf.Clamp(s.callusLift, 0f, 0.5f);   // a callus lip (Task 4; Task 5 wounds)

@@ -497,7 +497,7 @@ public class ShrubRenderer : MonoBehaviour
         // the farthest the wind can carry a tip (composed bends up to ~2 rad at the top): Expand grows the size, so this is 1 x reach on every side
         Bounds lb = _data.Bounds;
         if (CardsActive) lb.Encapsulate(_cardBounds);   // a card's corner can stand past its volume
-        float reach = 0.35f * _data.Height + 0.5f;
+        float reach = 0.35f * _data.Height + 0.5f + Mathf.Max(0f, _data.BarkPad);   // + the bark displacement (Task 7i)
         lb.Expand(2f * reach);
         _drawBounds = TransformBounds(o2w, lb);
         // windStep off (key 5): one frozen step on the transition (dt = 0: every Prev = now, so no stale motion

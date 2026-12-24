@@ -61,7 +61,37 @@ public class ShrubSpecies : ScriptableObject
     [Range(0f, 2f)] public float dryNormalScale = 1.3f;
     [Tooltip("The crease where the callus lip rolls into the dry wood is darkened to this (1 = no crease line). The lip's crown is a lighter, smoother rolled-bark tone.")]
     [Range(0f, 1f)] public float callusDarken = 0.7f;
+    [Tooltip("Dark holes (olive fix round 1): bark marked with ShrubOlive.DarkMark (knot-hole sockets, cavity floors) is darkened by this share in the tree bark shader (albedo and occlusion), whatever the bark height. 0 = off (no change).")]
+    [Range(0f, 0.9f)] public float holeDarken = 0f;
     public bool UsesDryWood => dryAlbedo != null;
+
+    // GPU trees plan (2026-12-24, Task 7i): the tree bark variant's wood look (Materials/TreeBark*.mat, _SHRUB_DRYWOOD).
+    // ShrubLook.SetTree puts _ShrubBarkDisp / _ShrubJointBark on both paths' bark blocks; 0 = off / the Task 3e blend.
+    [Header("Tree bark displacement and joint blend (off: barkDisplace 0; Task 7i)")]
+    [Tooltip("Close-up bark displacement (SpeedTree displacement, from the bark texture): the bark mask's height (B, about its mean) pushes each bark vertex along its normal by up to +- half this, metres; fades out between barkDisplaceFade.x and .y metres from the camera, with the height mip picked from the distance and the ring spacing (never from derivatives), so every depth pass places the vertex identically. Vertex displacement on the existing rings (no tessellation). 0 = off.")]
+    [Range(0f, 0.2f)] public float barkDisplace = 0f;
+    [Tooltip("The bark mask's mean height (B, 0..1; gen_tree_assets.py measures it), the displacement's zero level: the bounds pad = barkDisplace x max(mean, 1 - mean). 0 = unknown: the pad is the full barkDisplace.")]
+    [Range(0f, 1f)] public float barkHeightMean = 0f;
+    [Tooltip("Displacement fade: full up to x metres from the camera, gone at y.")]
+    public Vector2 barkDisplaceFade = new Vector2(3f, 8f);
+    [Tooltip("Bark thinner than this radius (m) is not displaced (it fades in from half of it): twigs stay smooth.")]
+    public float barkDisplaceMinRadius = 0.06f;
+    [Tooltip("The finest height mip the displacement reads: the mesh's ring spacing in texels (log2). 0 = derived from the trunk's LOD0 ring spacing, barkTileMetres and a 2048 texture.")]
+    [Range(0f, 12f)] public float barkDisplaceMip = 0f;
+    [Tooltip("Close-up bark relief (Task 7i look round): parallax occlusion mapping of the bark mask's height (B) in the bark's Forward pass - the furrows' depth in metres (ridge top to furrow floor). Shading only: no depth offset, so the depth passes and the depth prepass are untouched. Fades out between barkParallaxFade.x and .y metres. 0 = off.")]
+    [Range(0f, 0.1f)] public float barkParallax = 0f;
+    [Tooltip("Parallax fade start / end distance from the camera, metres (LOD0 range only).")]
+    public Vector2 barkParallaxFade = new Vector2(2f, 5f);
+    [Tooltip("Parallax ray-march steps at a head-on view (more at grazing angles, up to x2); 8-16.")]
+    [Range(4, 24)] public int barkParallaxSteps = 12;
+    [Tooltip("Self-shadowing in the furrows from the sun (a short march toward the light through the height): 0 = none, 1 = full.")]
+    [Range(0f, 1f)] public float barkParallaxShadow = 0f;
+    [Tooltip("Furrow width: the parallax marches a blurrier mip of the height (this many mips coarser than the pixel's), so the scan's hairline cracks open into V-shaped grooves that read deep instead of vanishing behind the plates. 3 = 8 texels.")]
+    [Range(0f, 5f)] public float barkParallaxWidth = 3f;
+    [Tooltip("Joint bark blend (Task 7i item 1): how much the bark height decides where the parent's bark ends on the child's collar (SpeedTree's height blend; the parent's plates win where they stand higher). 0 = the Task 3e value 0.6.")]
+    [Range(0f, 3f)] public float jointBarkHeight = 0f;
+    [Tooltip("Joint bark blend edge softness (half-width of the cross-fade in blend weight). 0 = the Task 3e value 0.2.")]
+    [Range(0f, 0.5f)] public float jointBarkSoftness = 0f;
 
     [Header("Berry and flower look (renderer; bramble plan 2026-12-22 Task 3)")]
     [Tooltip("Ripeness tints over the neutral drupelet albedo (Textures/Shrub/Berry_Drupelet_*): green (unripe), red (half ripe), black (ripe); the shader blends them by each berry's ripeness.")]
@@ -132,7 +162,9 @@ public class ShrubSpecies : ScriptableObject
 }
 
 // The tree leaf kinds (Shrub.shader _SHRUB_TREELEAF, _ShrubTreeLeaf.x: 0 lobed, 1 needle card).
-public enum ShrubLeafShape { Blade, Lobed, NeedleCard }
+// Lanceolate (Task 13, olive): the lobed path with _ShrubTreeLeaf.y = 0 - a narrow willow-like blade (cuneate base, acute
+// tip, no lobes, a midrib only) on the same strip and cull sphere.
+public enum ShrubLeafShape { Blade, Lobed, NeedleCard, Lanceolate }
 
 public static class ShrubLeafShapes
 {
@@ -398,6 +430,10 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float splitEnd = 0.6f;
     [Tooltip("Uneven strands (Task 3d), 0..1: per strand its own width (clefts moved by up to 0.2 x the even spacing), per cleft its own depth (down to 1 - 0.65 x this of the full depth: strands fused along that seam), and the clefts wander round the stem along the span (up to 0.15 x the spacing, wavelength gnarlTwistWavelength). 0 = even strands (the old split, bit for bit): a split stem then reads as a drill bit under twist.")]
     [Range(0f, 1f)] public float splitStrandVariation = 0f;
+    [Tooltip("Open clefts (Task 13, olive), 0..1: the web joining the strands at the axis thins from 0.1 to 0.02 x the radius, so the clefts read as near gaps between separate strands. 0 = the plain split.")]
+    [Range(0f, 1f)] public float splitOpen = 0f;
+    [Tooltip("Off (Task 13, olive): the strands stay split to the end of the stem (the span runs from splitStart to the stem's end, no blend back; give the grammar's stem an end in a fork so the strands go on as real limbs). On = they rejoin at splitEnd.")]
+    public bool splitRejoin = true;
 
     // GPU trees plan (2026-12-23, Task 3): ShrubGnarl deforms the swept bark mesh (all three LODs alike). Every knob
     // below defaults to OFF (twist 0, noise 0, knots 0, sinew 0): the pass is skipped, hazel and bramble bit-identical.
@@ -454,6 +490,72 @@ public class ShrubBuildSettings
     public float sinewLengthRadii = 6f;
     [Tooltip("Cord half-width, in child radii.")]
     public float sinewWidthRadii = 0.6f;
+
+    // GPU trees plan (2026-12-23, Task 13): the olive deformers (ShrubOlive). Every knob defaults OFF: hazel, bramble,
+    // oaks and pines build bit for bit as before.
+    [Header("Olive deformers (off: ageRadius 0, bossFlare 0, fluteDepth 0, sectionLumps 0, pruneBossesPerMetre 0, cavityChance 0)")]
+    [Tooltip("Age by girth: the root stem's base radius (m) at which a tree is young (x, age 0) and ancient (y, age 1), smoothstep between. Age scales every olive deformer below. (0, 0) = off: every tree counts as ancient.")]
+    public Vector2 ageRadius = Vector2.zero;
+    [Tooltip("With ageRadius on: share of the twist, gnarl noise, knots / scars and split depth the youngest tree keeps (1 = age does not touch them; 0.15 = smooth young bark, a light twist).")]
+    [Range(0f, 1f)] public float ageYoungGnarl = 1f;
+    [Tooltip("Basal bosses (ovoli): irregular lobes round the root collar and the lower trunk, picked per root stem in this range. (0, 0) = none.")]
+    public Vector2Int bossCount = new Vector2Int(0, 0);
+    [Tooltip("Basal bosses: the largest lobe's extra radius, a fraction of the radius (x age, x 0.4..1 per lobe). 0 = off.")]
+    [Range(0f, 2f)] public float bossFlare = 0f;
+    [Tooltip("Basal bosses: how far up the stem the lobes sit, in base radii (their centres; each reaches down into the flare).")]
+    public float bossHeightRadii = 3f;
+    [Tooltip("Basal bosses: half-width of a lobe around the stem, radians (picked per lobe in this range).")]
+    public Vector2 bossSize = new Vector2(0.45f, 0.9f);
+    [Tooltip("Spiral fluting: deep grooves with rope-like cords between, picked per axis in this range; the gnarl twist spirals them. (0, 0) = none.")]
+    public Vector2Int fluteCount = new Vector2Int(0, 0);
+    [Tooltip("Spiral fluting: groove depth, a fraction of the radius (x age; limbs half; the cords stand 0.25 x this proud). Up to 0.45. 0 = off.")]
+    [Range(0f, 0.45f)] public float fluteDepth = 0f;
+    [Tooltip("Spiral fluting: a groove's half-width as a share of the spacing between grooves (0.1 narrow cuts .. 0.5 grooves meeting).")]
+    [Range(0.1f, 0.5f)] public float fluteWidth = 0.35f;
+    [Tooltip("Spiral fluting: share of the axis length the flutes run up (fading over the top 30 % of it).")]
+    [Range(0f, 1f)] public float fluteHeight = 0.8f;
+    [Tooltip("Spiral fluting: highest level that gets flutes (0 stems, 1 + the main limbs / strands).")]
+    [Range(0, 2)] public int fluteMaxLevel = 0;
+    [Tooltip("Spiral fluting: per groove its own depth (down to 1 - 0.6 x this) and angle, wandering along the axis. 0 = even grooves.")]
+    [Range(0f, 1f)] public float fluteVariation = 0.6f;
+    [Tooltip("Lumpy section: low harmonics (2, 3, 4) of the radius, this fraction at most (x age; limbs 0.6 x), drifting round as they go up, so the section is never round. 0 = off.")]
+    [Range(0f, 0.3f)] public float sectionLumps = 0f;
+    [Tooltip("Lumpy section: metres along the axis over which a harmonic's phase drifts by up to half its period.")]
+    public float sectionLumpWavelength = 2.5f;
+    [Tooltip("Braid on (olive; ShrubBraid): the grammar's U markers are braid strands, wound round one shared axis. Off (default) = U is an ordinary symbol (the pine grammars use U as a production), nothing is braided.")]
+    public bool braid = false;
+    [Tooltip("Braid (olive.lsys U strands only; ShrubBraid): the shared trunk axis leans up to this many degrees (x a per-seed 0.35..1).")]
+    [Range(0f, 30f)] public float braidLeanDeg = 0f;
+    [Tooltip("Braid: the shared axis's S-bend amplitude, metres (x a per-seed 0.65..1.15).")]
+    public float braidSBend = 0f;
+    [Tooltip("Braid: how far the strands open up the braid (their orbit radius grows by this share over its top half): sky gaps between the cords.")]
+    [Range(0f, 2f)] public float braidGap = 0.6f;
+    [Tooltip("Braid: each strand's orbit radius wanders by this share along the braid, so the grooves vary.")]
+    [Range(0f, 0.5f)] public float braidRadiusWander = 0.1f;
+    [Tooltip("Pruning bosses per metre of axis (x age): stubby swollen knobs where an old limb was cut, flat dry-wood tops. 0 = off.")]
+    public float pruneBossesPerMetre = 0f;
+    [Tooltip("Pruning bosses: half-size range in local radii.")]
+    public Vector2 pruneBossSize = new Vector2(0.25f, 0.45f);
+    [Tooltip("Pruning bosses: height in local radii (the gnarl clamp caps any push at 0.6 r).")]
+    [Range(0f, 0.6f)] public float pruneBossHeight = 0.4f;   // (the gnarl clamp caps any push at 0.6 r: higher would do nothing)
+    [Tooltip("Pruning bosses: highest level that gets them (0 stems, 1 + main limbs).")]
+    [Range(0, 2)] public int pruneMaxLevel = 1;
+    [Tooltip("Cavities: chance (x age) that a root stem has hollows opening into it (dry rotten wood inside, a callus lip). 0 = off.")]
+    [Range(0f, 1f)] public float cavityChance = 0f;
+    [Tooltip("Cavities per stem that has them.")]
+    public Vector2Int cavitiesPerTree = new Vector2Int(1, 2);
+    [Tooltip("Cavities: half-width around the stem, radians (x), and half-length along it in local radii (y) - each picked per cavity from 0.7 .. 1 x.")]
+    public Vector2 cavitySize = new Vector2(0.6f, 2f);
+    [Tooltip("Cavities: depth in local radii (never closer than 0.15 r to the axis).")]
+    [Range(0f, 0.85f)] public float cavityDepth = 0.5f;
+    [Tooltip("Knot holes (olive look round 4, the dark eyes): Task 7i's open knots (prunedKnotChance) become dark eye sockets - a basin inside the lip ring this deep, in knot sizes (never closer than 0.15 r to the axis), its inside marked as the dark callus crease (UV1.w 0.40; the species' callusDarken sets how dark) instead of bare dry wood. 0 = off.")]
+    [Range(0f, 2f)] public float knotHoleDepth = 0f;
+    [Tooltip("Braid bundles (olive look round 4; olive.lsys U strands with an nb parameter): over braidPartHeight the strand bundles move apart by this x the orbit radius - a hole right through the trunk between them - and part again at the top, so each bundle's lead peels off as one scaffold. 0 = off.")]
+    [Range(0f, 3f)] public float braidPart = 0f;
+    [Tooltip("Braid bundles: the window, in shares of the braid's height, where the bundles stand apart (the hole).")]
+    public Vector2 braidPartHeight = new Vector2(0.4f, 0.62f);
+    [Tooltip("Braid bundles: from the window up, each bundle's strands draw together by up to this share of their spread (one rope per scaffold). 0 = off.")]
+    [Range(0f, 0.8f)] public float braidBundle = 0f;
 
     // GPU trees plan (2026-12-23, Task 3c): the trunk spline (ShrubSpline) bends the whole tree - the first stem and
     // everything on it - along a designed curve at skeleton level, so laterals, leaf volumes, leaves, parts, wind and LODs
@@ -560,6 +662,43 @@ public class ShrubBuildSettings
     public bool jointFillet = false;
     [Tooltip("Fillet blend radius in the smaller local radius (child base / parent at the sprout): 0.6 a tight natural crotch .. 1.0 a soft one; above ~1.2 the crotch swells.")]
     [Range(0.3f, 1.5f)] public float jointBlend = 0.8f;
+
+    // GPU trees plan (2026-12-24, Task 7i): SpeedTree's wood methods. Every knob 0 / off = the build before it, bit for bit.
+    [Header("SpeedTree wood (off: all 0; GPU trees plan 2026-12-24 Task 7i)")]
+    [Tooltip("Bark texture blend at joins (SpeedTree 'extend a scanned trunk with texture blending', its blend band applied at every fillet joint): how far up the child's base the parent's bark (its UV frame carried into the collar) blends into the child's, in fillet radii k past the crease. 0 = the Task 3e band (0.5 k, narrow). Needs jointFillet. 1.5-2.5: the trunk's bark flows up the limb's collar.")]
+    [Range(0f, 4f)] public float jointBarkBand = 0f;
+    [Tooltip("Knots at pruned branch sites (SpeedTree knot generator: outer lip, inner, core): where an axis' own lateral pattern (its laterals' spacing and phyllotaxy) continues onto its bare stretches - the clean bole under the crown, gaps between whorls - an old branch fell off. Chance per site, 0..1. 0 = off.")]
+    [Range(0f, 1f)] public float prunedKnotChance = 0f;
+    [Tooltip("Pruned knot size: half-width in the axis' mean lateral base radius (x, y = random range).")]
+    public Vector2 prunedKnotSize = new Vector2(0.6f, 1.1f);
+    [Tooltip("Pruned knot height (the lip, SpeedTree Outer Offset), in the knot's own size.")]
+    [Range(0f, 1f)] public float prunedKnotHeight = 0.35f;
+    [Tooltip("Share of the pruned knots that are healed scars: bark grown over, a rolled lip (the bark shader's callus lip) round a shallow dimple, no dry core. The rest are open knots: lip + sunken dry, dark core (bare wood in the tree bark variant).")]
+    [Range(0f, 1f)] public float prunedKnotHealed = 0.5f;
+    [Tooltip("Share of the pruned sites that grew a burl instead: a large lumpy dome, prunedBurlSize x the knot size, prunedBurlHeight x the parent radius high.")]
+    [Range(0f, 1f)] public float prunedBurlShare = 0f;
+    public float prunedBurlSize = 2.5f;
+    [Range(0f, 0.6f)] public float prunedBurlHeight = 0.25f;
+    [Tooltip("Highest axis level that gets pruned knots (0 trunk only, 1 + main limbs).")]
+    [Range(0, 2)] public int prunedKnotMaxLevel = 1;
+    [Tooltip("Geometry forces (SpeedTree 'add and apply geometry forces', Attract): limbs bend toward the crown's blob field - one lobe per main limb, the merged-crown noise (ShrubCrownField) - so a limb that sticks out turns back into its lobe and the crown reads as irregular lobed masses with gaps between them. Turn per segment, 0..1 (1 = up to forceMaxTurnDeg). 0 = off.")]
+    [Range(0f, 1f)] public float forceAttract = 0f;
+    [Tooltip("Lobe size: the blob radii in the spread of each main limb's foliage markers. Larger = rounder, fuller lobes.")]
+    public float forceLobeScale = 1.2f;
+    [Tooltip("Largest turn per segment the forces (and the collision) may give, degrees.")]
+    public float forceMaxTurnDeg = 14f;
+    [Tooltip("Cut short (SpeedTree Results: Prune it): a segment whose end lies outside the shape by more than this share of its lobe radius is shortened (down to 0.3 x) so the limb ends at the surface. 0 = off.")]
+    [Range(0f, 1f)] public float forceCut = 0f;
+    [Tooltip("Lowest level the forces bend (1 = main limbs and up; 0 also the trunk).")]
+    [Range(0, 3)] public int forceMinLevel = 1;
+    [Tooltip("Adaptive rings (SpeedTree branch generator Segments > Length > Optimization): after the gnarl and the fillets, a ring the mesh does not need - its neighbours interpolate it (position within ringOptimizeTolerance x r, normal within this angle) - is removed; bends, knots, burls, ridge twist and joints keep theirs. Degrees, 0 = off.")]
+    [Range(0f, 30f)] public float ringOptimizeAngle = 0f;
+    [Tooltip("Adaptive rings: the largest position error a removed ring may leave, in local radii.")]
+    [Range(0.005f, 0.2f)] public float ringOptimizeTolerance = 0.03f;
+    [Tooltip("Adaptive rings: never a gap longer than this, in local radii (lighting and the bark texture interpolate along it).")]
+    public float ringOptimizeMaxGapRadii = 2f;
+    [Tooltip("Branch collision (SpeedTree Geometry Force Crawling, Obstruct): during the build each limb segment (level >= 1) that would come within (r + r') x this + 2 cm of another branch turns away from it (up to forceMaxTurnDeg) or, when turning is not enough, stops short. 0 = off.")]
+    [Range(0f, 3f)] public float collisionAvoid = 0f;
 
     [Header("Clump cards (off: clumpCards false; GPU trees plan 2026-12-23 Task 7b)")]
     [Tooltip("Leaf-cluster cards: every volume (pad) gets square alpha cards of a baked leaf cluster on its ellipsoid (0.75-0.95 r, fewer underneath), each riding its nearest twig point, drawn as a separate list (ShrubData.Cards); the loose leaves then sit in a 0.9-1.12 r band over them (leavesOverClumps of them). The species' clusterCard is the atlas. Off = the old build, bit for bit.")]
@@ -708,9 +847,31 @@ public static class ShrubLook
     // (the hazel and the bramble keep their blocks as they were; w then reads 0 and the shader draws no dry wood, so a
     // damaged species without a dry set never shades its dead wood black). Task 7: the tree leaves (_ShrubTreeLeaf
     // x kind 0 lobed / 1 card, y lobes per side, z lobe depth, w card aspect; _NeedleCard) when the species uses them.
+    // _ShrubDryWood: x tile m, y callus darken, z dry normal scale, w dark-hole darkening (0 for every species but the olive)
+    public static Vector4 DryWoodVector(ShrubSpecies sp) =>
+        new Vector4(Mathf.Max(0.01f, sp.dryTileMetres), Mathf.Clamp01(sp.callusDarken), Mathf.Max(0f, sp.dryNormalScale), Mathf.Clamp(sp.holeDarken, 0f, 0.9f));
+
+    // CPU mirror of the tree bark shader's albedo scale on lipped / dark wood (Shrub.shader Forward, _SHRUB_DRYWOOD): the
+    // rolled lip's lightening, the callus crease and the dark-hole term, for a UV1.w mark, the bark height (mask B) and a
+    // feature-size AA width. 1 = the plain bark albedo (dry wood's own colour also counted as 1).
+    public static float BarkMarkAlbedoScale(ShrubSpecies sp, float mark, float maskB, float aa = 0.02f)
+    {
+        float dE = mark + 0.3f * (maskB - 0.5f);
+        float wDry = SmoothStep(0.5f - aa, 0.5f + aa, dE);
+        float lip = SmoothStep(0.12f, 0.3f, mark) * (1f - wDry);
+        float crease = SmoothStep(0.36f, 0.5f, dE) * (1f - wDry);
+        float k = (1f - 0.5f * lip) + 0.5f * lip * 1.4f;   // the lip's lighter grey (lumB x ~1.4 on a grey bark)
+        k *= Mathf.Lerp(1f, Mathf.Clamp01(sp.callusDarken), crease);
+        float hole = Mathf.Clamp(sp.holeDarken, 0f, 0.9f) * Mathf.Clamp01(1f - Mathf.Abs(mark - 0.40f) * 20f);
+        return (k * (1f - wDry) + wDry) * (1f - hole);   // the dry share counted at 1 (its own colour); the hole term darkens both
+    }
+
+    static float SmoothStep(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3f - 2f * t); }
+
     public static void SetTree(MaterialPropertyBlock m, ShrubSpecies sp)
     {
         if (sp == null) return;
+        SetWood(m, sp);
         if (sp.UsesTreeLeaf)
         {
             m.SetVector(kTreeLeaf, TreeLeafVector(sp));
@@ -726,8 +887,44 @@ public static class ShrubLook
         m.SetColor(kDryTint, sp.dryTint);
         m.SetColor(kDryTintGold, sp.dryTintGold);
         m.SetColor(kDryTintRed, sp.dryTintRed);
-        m.SetVector(kDryWood, new Vector4(Mathf.Max(0.01f, sp.dryTileMetres), Mathf.Clamp01(sp.callusDarken), Mathf.Max(0f, sp.dryNormalScale), 0f));
+        m.SetVector(kDryWood, DryWoodVector(sp));
         m.SetVector(kDryLook, DryLookVector(sp));
+    }
+
+    static readonly int kBarkDisp = Shader.PropertyToID("_ShrubBarkDisp"), kBarkDisp2 = Shader.PropertyToID("_ShrubBarkDisp2"),
+        kJointBark = Shader.PropertyToID("_ShrubJointBark"), kBarkPom = Shader.PropertyToID("_ShrubBarkPom"), kBarkPom2 = Shader.PropertyToID("_ShrubBarkPom2");
+
+    // Task 7i (tree bark variant): _ShrubBarkDisp (x amplitude m, y fade start m, z 1 / (fade end - start), w finest mip),
+    // _ShrubBarkDisp2 (x min radius m, yzw 0), _ShrubBarkPom (x furrow depth m, y fade start m, z 1 / (fade end - start),
+    // w steps), _ShrubBarkPom2 (x furrow self-shadow, y height gradient scale = 2^barkParallaxWidth), _ShrubJointBark (x height contrast, y softness; 0 = the Task 3e 0.6 / 0.2).
+    // Set only when the species turns one on: every other block stays as it was (the shader reads 0 = off).
+    public static void SetWood(MaterialPropertyBlock m, ShrubSpecies sp)
+    {
+        if (sp == null) return;
+        if (sp.barkDisplace > 0f) { m.SetVector(kBarkDisp, BarkDispVector(sp)); m.SetVector(kBarkDisp2, new Vector4(Mathf.Max(0f, sp.barkDisplaceMinRadius), 0f, 0f, 0f)); }
+        if (sp.barkParallax > 0f)
+        {
+            float p0 = Mathf.Max(0f, sp.barkParallaxFade.x), p1 = Mathf.Max(p0 + 0.1f, sp.barkParallaxFade.y);
+            m.SetVector(kBarkPom, new Vector4(sp.barkParallax, p0, 1f / (p1 - p0), Mathf.Clamp(sp.barkParallaxSteps, 4, 24)));
+            m.SetVector(kBarkPom2, new Vector4(Mathf.Clamp01(sp.barkParallaxShadow), Mathf.Pow(2f, Mathf.Clamp(sp.barkParallaxWidth, 0f, 5f)), 0f, 0f));
+        }
+        if (sp.jointBarkHeight > 0f || sp.jointBarkSoftness > 0f) m.SetVector(kJointBark, new Vector4(Mathf.Max(0f, sp.jointBarkHeight), Mathf.Clamp(sp.jointBarkSoftness, 0f, 0.5f), 0f, 0f));
+    }
+
+    // _ShrubBarkDisp: the finest mip = log2(texels per LOD0 trunk ring step): the trunk's ring sides around a 0.3 m radius
+    // over barkTileMetres on the mask's width (2048 when unknown), so a vertex never samples finer detail than it can carry
+    public static Vector4 BarkDispVector(ShrubSpecies sp)
+    {
+        float mip = sp.barkDisplaceMip;
+        if (!(mip > 0f))
+        {
+            int sides = sp.build != null && sp.build.ringSidesByLevel != null && sp.build.ringSidesByLevel.Length > 0 ? Mathf.Max(3, sp.build.ringSidesByLevel[0]) : 9;
+            float res = sp.barkMask != null ? sp.barkMask.width : 2048f;
+            float step = 2f * Mathf.PI * 0.3f / sides;
+            mip = Mathf.Max(0f, Mathf.Log(Mathf.Max(1f, step / Mathf.Max(0.01f, sp.barkTileMetres) * res), 2f));
+        }
+        float f0 = Mathf.Max(0f, sp.barkDisplaceFade.x), f1 = Mathf.Max(f0 + 0.1f, sp.barkDisplaceFade.y);
+        return new Vector4(Mathf.Max(0f, sp.barkDisplace), f0, 1f / (f1 - f0), mip);
     }
 
     static readonly int kTreeLeaf = Shader.PropertyToID("_ShrubTreeLeaf"), kNeedleCard = Shader.PropertyToID("_NeedleCard"),
@@ -811,9 +1008,9 @@ public static class ShrubLook
     public static Vector4 DryLookVector(ShrubSpecies sp) =>
         new Vector4(Mathf.Clamp01(sp.dryTintJitter), Mathf.Max(0f, sp.dryGrain), Mathf.Clamp(sp.dryValueJitter, 0f, 0.5f), sp.UsesDryWood ? 1f : 0f);
 
-    // _ShrubTreeLeaf: x 0 lobed / 1 needle card, y lobes per side, z lobe depth, w card aspect (width / length)
+    // _ShrubTreeLeaf: x 0 lobed / 1 needle card, y lobes per side (0 = lanceolate, Task 13), z lobe depth, w card aspect (width / length)
     public static Vector4 TreeLeafVector(ShrubSpecies sp) =>
-        new Vector4(sp.leafShape == ShrubLeafShape.NeedleCard ? 1f : 0f, Mathf.Clamp(sp.lobesPerSide, 1, 9),
+        new Vector4(sp.leafShape == ShrubLeafShape.NeedleCard ? 1f : 0f, sp.leafShape == ShrubLeafShape.Lanceolate ? 0f : Mathf.Clamp(sp.lobesPerSide, 1, 9),
                     Mathf.Clamp(sp.lobeDepth, 0f, 0.9f), Mathf.Clamp(sp.cardAspect, 0.1f, 1.2f));
 
     // ShrubRenderer (one tree per renderer): the per-tree deadwood hue (0..1) from its seed; ShrubSystem instances take

@@ -1,9 +1,13 @@
 using System; using System.Collections.Generic; using System.Linq; using LSystems; using UnityEngine;
 public static class Program {
   static int Main(string[] args) {
+    // Task 7i A/B: SHRUB_WOOD7I=0 builds with every Task 7i build knob off (forces, adaptive rings, pruned knots, joint band, collision)
+    if (Environment.GetEnvironmentVariable("SHRUB_WOOD7I") == "0") { ShrubBuild.ForcesEnabled = false; ShrubBuild.RingOptEnabled = false; }
     string text = System.IO.File.ReadAllText(args[0]);
     if (!LSystemParser.TryParse(text, out var g, out var errs)) { foreach (var e in errs) Console.WriteLine("ERR " + e); return 1; }
     var s = Species.Build();
+    if (Environment.GetEnvironmentVariable("SHRUB_WOOD7I") == "0") { s.prunedKnotChance = 0f; s.jointBarkBand = 0f; s.collisionAvoid = 0f; }
+    if (Environment.GetEnvironmentVariable("SHRUB_COLLIDE") == "1") s.collisionAvoid = 1f;   // Task 7i: collision avoidance on (opt-in A/B)
     // the build harness checks the shell + core build (key 7 on, the comparison) as its main build; digest(off) = the
     // default build (ShrubBuild.ShellCoreEnabled false since 2026-12-22). WindProg runs the default build.
     ShrubBuild.ShellCoreEnabled = true;
@@ -16,7 +20,9 @@ public static class Program {
       var skel = TurtleInterpreter.Build(word, ShrubBuild.Turtle);
       int stray = skel.Markers.Count(m => m.Symbol != 'V' && m.Symbol != ShrubDamage.SnagSymbol);   // J = the ancient's snag (Task 7c)
       float rawH = skel.Nodes.Max(n => n.Position.y);
+      ShrubRingOpt.Last = default;
       var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape);
+      var wf = ShrubForces.Last; var wr = ShrubRingOpt.Last;
       int stems = d.Segments.Count(x => x.parent < 0);
       var bg = d.BarkGeometry;
       Vector3 vc = Vector3.zero; foreach (var v in d.Volumes) vc += v.Centre; vc /= Math.Max(1, d.Volumes.Length);
@@ -30,6 +36,9 @@ public static class Program {
         bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Parts.SequenceEqual(d2.Parts) && d.Cards.SequenceEqual(d2.Cards) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
         Console.WriteLine("     deterministic " + same + "  bytes seg " + d.Segments.Length*80 + " leaves " + d.Leaves.Length*32 + " vols " + d.Volumes.Length*80 + " leafSize " + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeaf>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegment>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeafVolume>()); }
       Console.WriteLine("     digest " + Digest(d).ToString("X16"));
+      // Task 7i: geometry forces / collision and adaptive rings of this build (0 when off)
+      Console.WriteLine($"     WOOD7I forces turned {wf.turned} cut {wf.cut} collide {wf.collisions} stopped {wf.stopped} lobes {wf.lobes} max turn {wf.maxTurnDeg:F1} deg | rings LOD0+1 {wr.rings} candidates {wr.candidates} removed {wr.removed} | ends touching another limb {NearEnds(d)}");
+      if (Environment.GetEnvironmentVariable("SHRUB_MESHDUMP") is string md && md.Length > 0 && seed == vseeds[0]) MeshDump(d, s, skel, seed, md);
       TubeVerts(d);
       TreeCost(d);
       TreeCost7d(d, s);
@@ -867,7 +876,7 @@ public static class Program {
         worst = Math.Max(worst, best / (g1.Uv0[i].z / (2f * Mathf.PI))); }
       return worst; }
     float tq0 = RingTurn(d, d.BarkGeometry, f, s, out float td0), tq1 = RingTurn(d, d.BarkLodGeometry[0], f, s, out float td1);
-    Console.WriteLine($"     gnarl: max push {mx:F2} r, mean {sum / Math.Max(1, cnt):F3} r | bounds growth {grow:F2} m | LOD1 worst {LodWorst(d):F2} r (rest build {LodWorst(off):F2} r) | {f.feats.Length} knots / cords, max push bound {ShrubGnarl.MaxPush(f, off.Segments):F3} m | turn per ring / half lobe period LOD0 {tq0:F2} ({td0:F0} deg) LOD1 {tq1:F2} ({td1:F0} deg){(tq0 > 1f || tq1 > 1f ? " ALIAS" : "")}{(tq0 > ShrubGnarl.NearTwistTurn + 0.02f ? " BAND" : "")}");
+    Console.WriteLine($"     gnarl: max push {mx:F2} r, mean {sum / Math.Max(1, cnt):F3} r | bounds growth {grow:F2} m | LOD1 worst {LodWorst(d):F2} r (rest build {LodWorst(off):F2} r) | {f.feats.Length} knots / cords (pruned open {f.feats.Count(q => q.kind == 4)} healed {f.feats.Count(q => q.kind == 5)} burls {f.feats.Count(q => q.kind == 6)}), max push bound {ShrubGnarl.MaxPush(f, off.Segments):F3} m | turn per ring / half lobe period LOD0 {tq0:F2} ({td0:F0} deg) LOD1 {tq1:F2} ({td1:F0} deg){(tq0 > 1f || tq1 > 1f ? " ALIAS" : "")}{(tq0 > ShrubGnarl.NearTwistTurn + 0.02f ? " BAND" : "")}");
   }
   // worst twist turn between consecutive rings of an axis / half its lobe period (Lobes), over one bark LOD; > 1 = the
   // lobes alias (a ridge joins its neighbour on the next ring). Also the worst turn in degrees. Rings inside a stem's
@@ -1090,6 +1099,37 @@ public static class Program {
       cover += nc / (float)Math.Max(1, ns) * 0.5f; coverL += nl / (float)Math.Max(1, ns) * 0.5f; }
     return (cover, coverL);
   }
+  // Task 7i plots: the LOD0 bark (positions, normals, UV0, UV1, UV3, indices) and the volumes of this build ("on") and of
+  // the same skeleton with every Task 7i build knob neutral ("off"), binary float32 / int32, for Tools~ plot scripts.
+  static void MeshDump(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed, string dir) {
+    var off = (ShrubBuildSettings)typeof(object).GetMethod("MemberwiseClone", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(s, null);
+    off.jointBarkBand = 0f; off.prunedKnotChance = 0f; off.forceAttract = 0f; off.ringOptimizeAngle = 0f; off.collisionAvoid = 0f;
+    var d0 = ShrubBuild.BuildFromSkeleton(skel, off, seed, false, null, Species.LeafShape);
+    void W(ShrubData x, string name) {
+      var b = x.BarkGeometry; int n = b.Positions.Length;
+      using var f = new System.IO.BinaryWriter(System.IO.File.Create(System.IO.Path.Combine(dir, "mesh_" + name + ".bin")));
+      f.Write(n); f.Write(b.Indices.Length); f.Write(x.Volumes.Length);
+      foreach (var p in b.Positions) { f.Write(p.x); f.Write(p.y); f.Write(p.z); }
+      foreach (var p in b.Normals) { f.Write(p.x); f.Write(p.y); f.Write(p.z); }
+      foreach (var p in b.Uv0) { f.Write(p.x); f.Write(p.y); f.Write(p.z); f.Write(p.w); }
+      foreach (var p in b.Uv1) { f.Write(p.x); f.Write(p.y); f.Write(p.z); f.Write(p.w); }
+      for (int i = 0; i < n; i++) { var p = b.Uv3 != null && b.Uv3.Length == n ? b.Uv3[i] : Vector4.zero; f.Write(p.x); f.Write(p.y); f.Write(p.z); f.Write(p.w); }
+      foreach (int i in b.Indices) f.Write(i);
+      foreach (var v in x.Volumes) { var c = v.Centre; f.Write(c.x); f.Write(c.y); f.Write(c.z); f.Write(v.centreRadius.w); }
+    }
+    W(d, "on"); W(d0, "off");
+    Console.WriteLine("     MESHDUMP seed " + seed + " -> " + dir + " (on " + d.BarkGeometry.Positions.Length + " verts, off " + d0.BarkGeometry.Positions.Length + ")");
+  }
+  // = TreeTests.NearEnds: segment ends (level >= 1) within the two radii of another axis' segment (not its parent / child axis)
+  static int NearEnds(ShrubData d) {
+    var sg = d.Segments; int cnt = 0;
+    for (int a = 0; a < sg.Length; a++) { if (sg[a].level < 1) continue; Vector3 e = sg[a].End; float ra = sg[a].sideRadius1.w;
+      int pa = sg[sg[a].axisStart].parent, paAx = pa >= 0 ? sg[pa].axisStart : -1;
+      for (int b = 0; b < sg.Length; b++) { if (sg[b].axisStart == sg[a].axisStart || sg[b].axisStart == paAx || sg[b].level < 1) continue;
+        int pb = sg[sg[b].axisStart].parent; if (pb >= 0 && sg[pb].axisStart == sg[a].axisStart) continue;
+        Vector3 p0 = sg[b].Pivot, p1 = sg[b].End, ab = p1 - p0; float tt = Mathf.Clamp01(Vector3.Dot(e - p0, ab) / Mathf.Max(1e-9f, ab.sqrMagnitude));
+        if ((p0 + ab * tt - e).magnitude < ra + Mathf.Lerp(sg[b].axisRadius0.w, sg[b].sideRadius1.w, tt)) { cnt++; break; } } }
+    return cnt; }
   static void Dump(ShrubData d, string path) {
     var sb = new System.Text.StringBuilder();
     foreach (var x in d.Segments) { var a = x.Pivot; var b = x.End; sb.AppendLine($"S {a.x} {a.y} {a.z} {b.x} {b.y} {b.z} {x.axisRadius0.w} {x.level}"); }

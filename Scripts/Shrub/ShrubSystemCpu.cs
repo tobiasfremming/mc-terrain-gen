@@ -159,11 +159,12 @@ public static class ShrubSystemCpu
             if (!any) { mn = lo; mx = hi; any = true; return; }
             mn = Vector3.Min(mn, lo); mx = Vector3.Max(mx, hi);
         }
-        if (d.Bounds.size != Vector3.zero) { Add(d.Bounds.min, 0f); Add(d.Bounds.max, 0f); }
+        float pad = Math.Max(0f, d.BarkPad);   // Task 7i: the shader's bark displacement pushes bark out by up to this
+        if (d.Bounds.size != Vector3.zero) { Add(d.Bounds.min, pad); Add(d.Bounds.max, pad); }
         if (d.Segments != null)
             foreach (var s in d.Segments)
             {
-                float r = Math.Max(s.axisRadius0.w, s.sideRadius1.w);
+                float r = Math.Max(s.axisRadius0.w, s.sideRadius1.w) + pad;
                 Add(s.Pivot, r);
                 Add(s.End, r);
             }

@@ -18,7 +18,7 @@ using UnityEngine.Rendering;
 //   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look (click to lock, Esc frees),
 //   0 / Home overview, 1-9 jump to a group (Flowers, Weeds, Straws, Hanging-head straws, Cereal stands, Mixed meadow,
 //   Shrubs, Oaks, Pines), Tab next group, L labels, F1 stats (GPU ms), F2 freeze cull, H Hi-Z occlusion, J shrubs and
-//   trees, K shrub debug, F3 shrub path, O oaks, P pines (A/B for GPU ms), T thatch, M mixed plot, G gust particles,
+//   trees, K shrub debug, F3 shrub path, O oaks, P pines (A/B for GPU ms), V olives (Task 13; Shift+V on / off), T thatch, M mixed plot, G gust particles,
 //   R rebuild every bed from the current assets, Shift+B cut a big limb off the nearest oak (again: undo; Task 7f),
 //   N write a note on the plant in view (GpuFloraLab.Notes.cs; notes land in Captures/PlantNotes/notes.txt)
 public partial class GpuFloraLab : MonoBehaviour
@@ -72,13 +72,15 @@ public partial class GpuFloraLab : MonoBehaviour
     [Tooltip("The calmer, straighter oak (look round 1): stands with the oaks (O).")]
     public ShrubSpecies oakCalmSpecies;
     [Tooltip("The seven pine styles in GpuFloraLayout.TreeNames order: FormalUpright, InformalUpright, Slanting, Windswept, Literati, Ancient, HighCrown (Task 7h).")]
-    public ShrubSpecies[] pineSpecies = new ShrubSpecies[GpuFloraLayout.TreeSpeciesCount - GpuFloraLayout.OakSpeciesCount];
+    public ShrubSpecies[] pineSpecies = new ShrubSpecies[GpuFloraLayout.PineSpeciesEnd - GpuFloraLayout.OakSpeciesCount];
+    [Tooltip("The olive (Task 13): young orchard trees to ancient ones, its own stand (V jumps there, Shift+V draws it on / off).")]
+    public ShrubSpecies oliveSpecies;
     public Material treeBarkMaterial, treeLeafMaterial, treeBarkInstancedMaterial, treeLeafInstancedMaterial;
     // Task 7f fix round 3: the cut tree bark variant (_SHRUB_CUT), referenced so a player build keeps it (ShrubSystem.CutBarkTemplate)
     public Material treeBarkCutMaterial;
     [Tooltip("The tree systems' settings (and, via ShrubRenderer.ApplySettings, the tree renderers'). Trees only: never the hazel / bramble.")]
     public ShrubSystemSettings treeSystemSettings = ShrubSystemSettings.TreeScale();
-    public bool oaksDrawn = true, pinesDrawn = true;
+    public bool oaksDrawn = true, pinesDrawn = true, olivesDrawn = true;
     [Tooltip("Tree leaves drawn fast (GPU trees Task 7d), the tree systems only: F5 per-leaf work once in the cull (off = the old per-vertex path), F6 leaf LOD by pixels, F7 pad pre-cull, F8 cheap leaf shadows.")]
     public bool treeLeafPrep = true, treeLeafLod = true, treePadCull = true, treeCheapShadows = true;
     [Tooltip("Degrees from +X toward +Z the windswept pines face when the scene has no wind to read (WindField global vector, then the wind settings' globalDirection come first).")]
@@ -252,6 +254,7 @@ public partial class GpuFloraLab : MonoBehaviour
             if (old != null) System.Array.Copy(old, pineSpecies, Mathf.Min(old.Length, pines.Length));
         }
         for (int i = 0; i < pines.Length; i++) pineSpecies[i] = Load(pineSpecies[i], "Config/Shrub/" + pines[i] + ".asset");
+        oliveSpecies = Load(oliveSpecies, "Config/Shrub/OliveTree.asset");
         treeBarkMaterial = Load(treeBarkMaterial, "Materials/TreeBark.mat");
         treeLeafMaterial = Load(treeLeafMaterial, "Materials/TreeLeaf.mat");
         treeBarkInstancedMaterial = Load(treeBarkInstancedMaterial, "Materials/TreeBarkInstanced.mat");
@@ -728,6 +731,9 @@ public partial class GpuFloraLab : MonoBehaviour
         for (int g = 0; g < n && g < 9; g++)
             if (KeyDown(KeyCode.Alpha1 + g) || KeyDown(KeyCode.Keypad1 + g)) JumpTo(g + 1);
         if (KeyDown(KeyCode.Tab)) JumpTo((_view + 1) % (n + 1));
+        // Task 13: the olive stand is group 10 (past the digit keys): V jumps there (Shift+V is its draw toggle)
+        if (KeyDown(KeyCode.V) && !(Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)))
+            for (int g = 0; g < n; g++) if (_plan.groups[g].name == "Olives") { JumpTo(g + 1); break; }
     }
 
     void JumpTo(int view)
@@ -742,6 +748,7 @@ public partial class GpuFloraLab : MonoBehaviour
             var g = _plan.groups[Mathf.Min(view - 1, _plan.groups.Count - 1)];
             from = g.viewFrom; at = g.centre; h = g.viewHeight;
             if (g.name == "Oaks" || g.name == "Pines") aimUp = 8f;   // the crowns, not the trunks' feet
+            else if (g.name == "Olives") aimUp = 3f;
         }
         var pos = new Vector3(from.x, GroundHeight(from.x, from.y) + h, from.y);
         var target = new Vector3(at.x, GroundHeight(at.x, at.y) + aimUp, at.y);
@@ -900,8 +907,9 @@ public partial class GpuFloraLab : MonoBehaviour
     const int OldOakVerts = 27000;                     // the old oak's LOD0 (the plan's cost reference)
 
     ShrubSpecies TreeSpecies(int i) => i == 0 ? oakSpecies : i == 1 ? oakCalmSpecies
+        : i >= GpuFloraLayout.PineSpeciesEnd ? oliveSpecies
         : pineSpecies != null && i - GpuFloraLayout.OakSpeciesCount < pineSpecies.Length ? pineSpecies[i - GpuFloraLayout.OakSpeciesCount] : null;
-    bool TreeDrawn(int i) => i < GpuFloraLayout.OakSpeciesCount ? oaksDrawn : pinesDrawn;
+    bool TreeDrawn(int i) => i < GpuFloraLayout.OakSpeciesCount ? oaksDrawn : i < GpuFloraLayout.PineSpeciesEnd ? pinesDrawn : olivesDrawn;
 
     // The world azimuth the windswept pines face (degrees from +X toward +Z, the way the wind blows): the scene wind's
     // global vector (read once, read only), else the wind settings' globalDirection, else groveWindAzimuthDeg.
@@ -1184,6 +1192,7 @@ public partial class GpuFloraLab : MonoBehaviour
         if (KeyDown(KeyCode.F3)) { shrubPath = (GrassLab.ShrubPath)(((int)shrubPath + 1) % 3); ApplyShrubPath(); }
         if (KeyDown(KeyCode.O)) { oaksDrawn = !oaksDrawn; ApplyShrubPath(); }
         if (KeyDown(KeyCode.P)) { pinesDrawn = !pinesDrawn; ApplyShrubPath(); }
+        if (KeyDown(KeyCode.V) && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))) { olivesDrawn = !olivesDrawn; ApplyShrubPath(); }   // Task 13
         // Task 7d A/B (F4 sweep rows: one toggle at a time, the HUD's verts and the GPU ms)
         if (KeyDown(KeyCode.F5)) treeLeafPrep = !treeLeafPrep;
         if (KeyDown(KeyCode.F6)) treeLeafLod = !treeLeafLod;
@@ -1302,7 +1311,7 @@ public partial class GpuFloraLab : MonoBehaviour
                 Label(TreeLabelPos(t), TreeName(t) + NoteSuffix(TreeNoteKey(t)), treeLabelDistance, _labelStyle, _shadowStyle);
         }
         DrawNotes();
-        string keys = "0 overview  1-9 groups  Tab next  L labels  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
+        string keys = "0 overview  1-9 groups  Tab next  L labels  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  V olives (Shift+V on/off)  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
         if (!showStats)
         {
             GUI.Label(new Rect(10, Screen.height - 26, Screen.width - 20, 22), keys, _shadowStyle);
@@ -1406,7 +1415,7 @@ public partial class GpuFloraLab : MonoBehaviour
     void TreeLines(System.Text.StringBuilder sb)
     {
         if (_trees.Count == 0) { sb.Append("\n8 Oaks / 9 Pines: no trees (species or tree materials missing)"); return; }
-        sb.Append($"\n8 Oaks {(oaksDrawn ? "on" : "off")} (O), 9 Pines {(pinesDrawn ? "on" : "off")} (P), path as the shrubs (F3, J)");
+        sb.Append($"\n8 Oaks {(oaksDrawn ? "on" : "off")} (O), 9 Pines {(pinesDrawn ? "on" : "off")} (P), V Olives {(olivesDrawn ? "on" : "off")} (Shift+V), path as the shrubs (F3, J)");
         sb.Append($"\ntree leaves: prep {(treeLeafPrep ? "on" : "off")} (F5), LOD {(treeLeafLod ? "on" : "off")} (F6), pads {(treePadCull ? "on" : "off")} (F7), cheap shadows {(treeCheapShadows ? "on" : "off")} (F8)");
         if (!shrubsEnabled) return;
         for (int i = 0; i < GpuFloraLayout.TreeSpeciesCount; i++)

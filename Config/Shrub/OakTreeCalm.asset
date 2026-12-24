@@ -123,6 +123,21 @@ MonoBehaviour:
     jinVein: 3
     jointFillet: 1
     jointBlend: 0.8
+    jointBarkBand: 1.8
+    prunedKnotChance: 0.6
+    prunedKnotSize: {x: 0.6, y: 1.1}
+    prunedKnotHeight: 0.35
+    prunedKnotHealed: 0.55
+    prunedBurlShare: 0.12
+    prunedBurlSize: 2.5
+    prunedBurlHeight: 0.22
+    prunedKnotMaxLevel: 1
+    forceAttract: 0.6
+    forceLobeScale: 1.2
+    forceMaxTurnDeg: 12
+    ringOptimizeAngle: 8
+    ringOptimizeTolerance: 0.03
+    ringOptimizeMaxGapRadii: 2
     clumpCards: 1
     clumpCardSize: {x: 0.7, y: 1.1}
     clumpCoverage: 1.9
@@ -166,6 +181,16 @@ MonoBehaviour:
   dryTileMetres: 0.5
   dryTint: {r: 0.72, g: 0.7, b: 0.66, a: 1}
   dryTintJitter: 0.3
+  barkDisplace: 0.15
+  barkHeightMean: 0.7415
+  barkDisplaceFade: {x: 3, y: 8}
+  barkDisplaceMinRadius: 0.06
+  barkParallax: 0.05
+  barkParallaxFade: {x: 2, y: 5}
+  barkParallaxSteps: 12
+  barkParallaxShadow: 0.85
+  jointBarkHeight: 1
+  jointBarkSoftness: 0.15
   leafTop: {r: 0.17, g: 0.3, b: 0.08, a: 1}
   leafUnder: {r: 0.34, g: 0.43, b: 0.22, a: 1}
   leafAutumn: {r: 0.58, g: 0.46, b: 0.15, a: 1}

@@ -60,7 +60,10 @@ internal static class ShrubGnarl
 
     internal struct Feature
     {
-        public int kind;            // 0 raised bump, 1 sunken knot (rim + hollow), 2 cord, 3 lateral guard (push floor)
+        public int kind;            // 0 raised bump, 1 sunken knot (rim + hollow), 2 cord, 3 lateral guard (push floor),
+                                    // Task 7i pruned sites: 4 open knot (lip + sunken dry core), 5 healed scar (rolled lip,
+                                    // dimple), 6 burl (lumpy dome; widen / tail = its two lump phases); Task 13 olive: 7 prune
+                                    // boss, 8 cavity (ShrubOlive.KindPrune / KindCavity)
         public float along;         // metres from the stool (the vertex's along coordinate) of its centre / top
         public float angle;         // pre-twist angle (radians, the segment frame)
         public float halfAround;    // radians
@@ -73,6 +76,8 @@ internal static class ShrubGnarl
     internal struct Field
     {
         public bool active;
+        public bool knotMarks;          // Task 7i: pruned open knots / healed scars write UV1.w marks (dry core, lip)
+        public float knotHole;          // olive round 4: knotHoleDepth (open knots sink a dark socket; 0 = off)
         public bool[] on;               // per segment: deformed
         public Vector3[] tan0, tan1;    // per segment: SweepAxis' Hermite node tangents (unit) at t = 0 / 1
         public float[] w0;              // per segment: grain coordinate (radii, integrated along the axis) at its pivot
@@ -91,6 +96,7 @@ internal static class ShrubGnarl
         public float halfWave;          // metres: gnarlTwistWavelength / 2 (one noise knot)
         public uint[] axisHash;         // per segment: its axis' hash (the rate noise stream)
         public float[] lift;            // per segment x LiftSamples: the grain-shift lift (metres; a brief reversal would dip U below 0)
+        public bool olive;              // Task 13: prune bosses / cavities present (kinds 7 / 8; dry wood marks)
     }
 
     // The settings ask for any gnarl at all (and the A/B switch ShrubBuild.GnarlEnabled is on). A split (ShrubTrunk,
@@ -99,7 +105,7 @@ internal static class ShrubGnarl
     internal static bool Active(ShrubBuildSettings s) =>
         ShrubBuild.GnarlEnabled && s != null
         && (s.gnarlTwistTurnsPerMetre != 0f || s.gnarlNoise > 0f || s.knotsPerMetre > 0f || s.knotScarsPerMetre > 0f
-            || s.knotBranchBase > 0f || s.sinew > 0f || s.splitDepth > 0f);
+            || s.knotBranchBase > 0f || s.sinew > 0f || s.splitDepth > 0f || ShrubOlive.FeaturesActive(s) || s.prunedKnotChance > 0f);
 
     // segs: the sorted segment table after the LOD0 sweep (side vectors written); cont[i] = i's continuation (-1 none).
     internal static Field Prepare(ShrubSegment[] segs, int[] cont, ShrubBuildSettings s, uint seed)
@@ -114,6 +120,12 @@ internal static class ShrubGnarl
         f.offset = new Vector3[n]; f.nAround = new float[n]; f.nAlong = new float[n];
         f.featStart = new int[n]; f.featCount = new int[n];
         f.noise = Mathf.Max(0f, s.gnarlNoise);
+        // Task 13: the tree's age (olive; 1 with ageRadius off) and the share of twist / noise / knots a young tree keeps
+        bool ageOn = ShrubOlive.AgeOn(s);
+        float age = ageOn ? ShrubOlive.Age(s, segs) : 1f, young = ShrubOlive.YoungScale(s, age);
+        if (ageOn) f.noise *= young;
+        f.knotMarks = s.prunedKnotChance > 0f;
+        f.knotHole = s.prunedKnotChance > 0f ? Mathf.Max(0f, s.knotHoleDepth) : 0f;
         f.warp = Mathf.Clamp01(s.gnarlWarp);
         float plantH = 1e-3f;
         for (int i = 0; i < segs.Length; i++) plantH = Mathf.Max(plantH, Mathf.Max(segs[i].pivotLength.y, segs[i].End.y));
@@ -167,6 +179,7 @@ internal static class ShrubGnarl
             float along0 = first.wind.y;
             uint h = Hash(seed, (uint)a0);
             float rate = s.gnarlTwistTurnsPerMetre * (1f + s.gnarlTwistJitter * (Hash01(Hash(h, 0x7157u)) - 0.5f));
+            if (ageOn) rate *= young;   // Task 13: a young olive twists lightly (AxisRateMax stays an upper bound)
             var off = new Vector3(Hash01(Hash(h, 0x0FF1u)) * 157f, Hash01(Hash(h, 0x0FF2u)) * 157f, Hash01(Hash(h, 0x0FF3u)) * 157f);
             int sides = Mathf.Clamp(sidesTable[Mathf.Min(level, sidesTable.Length - 1)], 3, 32);
             bool straight = first.axisRadius0.w < s.straightBelowRadius;
@@ -241,8 +254,8 @@ internal static class ShrubGnarl
                 float minAround = MinSteps * aroundStep;
                 // random knots and scars along the axis (per-axis hash stream, no LRandom touched)
                 uint k = Hash(h, 0x4E07u);
-                int nk = Mathf.FloorToInt(Mathf.Max(0f, s.knotsPerMetre) * L + Hash01(k));
-                int ns = Mathf.FloorToInt(Mathf.Max(0f, s.knotScarsPerMetre) * L + Hash01(Hash(k, 1u)));
+                int nk = Mathf.FloorToInt(Mathf.Max(0f, s.knotsPerMetre) * (ageOn ? young : 1f) * L + Hash01(k));
+                int ns = Mathf.FloorToInt(Mathf.Max(0f, s.knotScarsPerMetre) * (ageOn ? young : 1f) * L + Hash01(Hash(k, 1u)));
                 float sLo = Mathf.Min(s.knotSize.x, s.knotSize.y), sHi = Mathf.Max(s.knotSize.x, s.knotSize.y);
                 for (int q = 0; q < nk + ns; q++)
                 {
@@ -264,6 +277,14 @@ internal static class ShrubGnarl
                         height = Mathf.Max(0f, s.knotHeight) * rb * (scar ? 1f : 0.7f + 0.3f * Hash01(Hash(hq, 5u))),
                     });
                 }
+                // Task 13 (olive): pruning bosses (old cut limbs) and cavities (root stems), own hash streams
+                int oliveFirst = feats.Count;
+                if (ShrubOlive.FeaturesActive(s) && age > 0f)
+                    AddOliveFeatures(feats, chain, segs, s, h, level, first.parent < 0, L, along0, age, minAround, straight, ref f.olive);
+                // Task 7i: knots, healed scars and burls where old branches fell off (pruned sites); with the olive's
+                // pruning bosses on, a site that falls on one of this axis' bosses is that boss (one cut limb, one feature)
+                if (s.prunedKnotChance > 0f && level <= Mathf.Min(s.prunedKnotMaxLevel, 2) && children[a0] != null)
+                    AddPrunedSites(feats, chain, segs, children[a0], in f, s, h, along0, L, minAround, straight, s.pruneBossesPerMetre > 0f ? oliveFirst : -1);
                 // lateral bases: a swelling, and a cord down the parent under each big enough lateral
                 if (children[a0] != null && (s.knotBranchBase > 0f || s.sinew > 0f))
                     foreach (int j in children[a0])
@@ -321,7 +342,7 @@ internal static class ShrubGnarl
                 if (level == 0 && s.splitDepth > 0f)
                 {
                     spA0 = along0 + Mathf.Clamp01(Mathf.Min(s.splitStart, s.splitEnd)) * L;
-                    spA1 = along0 + Mathf.Clamp01(Mathf.Max(s.splitStart, s.splitEnd)) * L;
+                    spA1 = s.splitRejoin ? along0 + Mathf.Clamp01(Mathf.Max(s.splitStart, s.splitEnd)) * L : along0 + L + 1f;
                 }
                 if (sprouts[a0] != null)
                     foreach (int j in sprouts[a0])
@@ -362,6 +383,240 @@ internal static class ShrubGnarl
         }
         f.feats = feats.ToArray();
         return f;
+    }
+
+    // Task 13 (olive): pruning bosses along axes of level <= pruneMaxLevel (stratified, x age), cavities on root stems
+    // (chance x age). Features in pre-twist angle space like the knots; their dry wood is marked in Deform (DryAt).
+    static void AddOliveFeatures(List<Feature> feats, List<int> chain, ShrubSegment[] segs, ShrubBuildSettings s, uint h,
+                                 int level, bool rootStem, float L, float along0, float age, float minAround, bool straight, ref bool any)
+    {
+        if (s.pruneBossesPerMetre > 0f && level <= Mathf.Min(s.pruneMaxLevel, 2))
+        {
+            uint k = Hash(h, 0x9B05u);
+            int n = Mathf.FloorToInt(s.pruneBossesPerMetre * age * L + Hash01(k));
+            float lo = Mathf.Min(s.pruneBossSize.x, s.pruneBossSize.y), hi = Mathf.Max(s.pruneBossSize.x, s.pruneBossSize.y);
+            for (int q = 0; q < n; q++)
+            {
+                uint hq = Hash(k, 0x100u + (uint)q);
+                float sOff = (0.15f + 0.75f * (q + Hash01(Hash(hq, 1u))) / n) * L;   // not at the very base or the tip
+                Locate(chain, segs, sOff, out int si, out float t);
+                float rb = Mathf.Lerp(segs[si].axisRadius0.w, segs[si].sideRadius1.w, t);
+                float size = Mathf.Lerp(lo, hi, Hash01(Hash(hq, 2u)));
+                float alongH = Mathf.Max(MinSteps * Step(segs[si], s, straight), size * rb);
+                feats.Add(new Feature
+                {
+                    kind = ShrubOlive.KindPrune, along = along0 + sOff, angle = Hash01(Hash(hq, 4u)) * 2f * Mathf.PI,
+                    halfAround = Mathf.Max(minAround, size), halfUp = alongH, halfDown = alongH,
+                    height = Mathf.Max(0f, s.pruneBossHeight) * rb * (0.7f + 0.3f * Hash01(Hash(hq, 5u))),
+                });
+                any = true;
+            }
+        }
+        if (s.cavityChance > 0f && level == 0 && rootStem && Hash01(Hash(h, 0xCA71u)) < s.cavityChance * age)
+        {
+            uint k = Hash(h, 0xCA72u);
+            int lo = Mathf.Min(s.cavitiesPerTree.x, s.cavitiesPerTree.y), hi = Mathf.Max(s.cavitiesPerTree.x, s.cavitiesPerTree.y);
+            int n = Mathf.Max(0, lo + Mathf.Min(hi - lo, (int)(Hash01(k) * (hi - lo + 1))));
+            for (int q = 0; q < n; q++)
+            {
+                uint hq = Hash(k, 0x200u + (uint)q);
+                float sOff = (0.06f + 0.5f * (q + Hash01(Hash(hq, 1u))) / n) * L;   // the lower trunk
+                Locate(chain, segs, sOff, out int si, out float t);
+                float rb = Mathf.Lerp(segs[si].axisRadius0.w, segs[si].sideRadius1.w, t);
+                float sc = 0.7f + 0.3f * Hash01(Hash(hq, 2u));
+                float alongH = Mathf.Max(MinSteps * Step(segs[si], s, straight), s.cavitySize.y * rb * sc);
+                feats.Add(new Feature
+                {
+                    kind = ShrubOlive.KindCavity, along = along0 + sOff,
+                    angle = (q + 0.6f * Hash01(Hash(hq, 4u))) * 2f * Mathf.PI / Mathf.Max(1, n),
+                    halfAround = Mathf.Max(2f * minAround, Mathf.Min(0.45f * Mathf.PI, s.cavitySize.x * sc)), halfUp = alongH, halfDown = alongH,
+                    height = Mathf.Max(0f, s.cavityDepth) * rb * (0.75f + 0.25f * Hash01(Hash(hq, 5u))),
+                });
+                any = true;
+            }
+        }
+    }
+
+    // The dry-wood mark (UV1.w, ShrubDamage's contract) the olive features put on the wood at pre-twist angle a, along
+    // alongV of segment si: 0 without them.
+    internal static float DryAt(in Field f, int si, float a, float alongV)
+    {
+        if (!f.olive || !f.on[si]) return 0f;
+        float d = 0f;
+        int k0 = f.featStart[si], k1 = k0 + f.featCount[si];
+        for (int k = k0; k < k1; k++)
+        {
+            ref readonly Feature ft = ref f.feats[k];
+            if (ft.kind != ShrubOlive.KindPrune && ft.kind != ShrubOlive.KindCavity) continue;
+            float x = FeatureDist(in ft, a, alongV);
+            if (x < 1f) d = Mathf.Max(d, ShrubOlive.Dry(ft.kind, x));
+        }
+        return d;
+    }
+
+    // normalised (angle, along) distance of the wood from a bump feature's centre (>= 1 outside)
+    static float FeatureDist(in Feature ft, float a, float alongV)
+    {
+        float dl = alongV - ft.along;
+        if (dl > ft.halfUp || dl < -ft.halfDown) return 1f;
+        float da = Mathf.Repeat(a - ft.angle + Mathf.PI, 2f * Mathf.PI) - Mathf.PI;
+        float y = dl / (dl >= 0f ? ft.halfUp : ft.halfDown), xa = da / ft.halfAround;
+        return Mathf.Sqrt(xa * xa + y * y);
+    }
+
+    // ---- Task 7i: pruned sites (knots, healed scars, burls where old branches fell off) ---------------------------------
+    // SpeedTree's knot generator places a knot (outer lip, inner, core) on the parent where a branch was; our build keeps
+    // no record of branches that never grew, so the sites come from the axis' OWN lateral pattern: its laterals' tiers
+    // (laterals within half an axis radius along are one tier: a whorl) and their median spacing, continued down the bare
+    // stretch below the lowest tier (the clean bole under a crown: self-pruned lower limbs) and into gaps longer than 1.7
+    // spacings between tiers, the angle continuing the golden angle from the nearest lateral. Each site is kept with
+    // prunedKnotChance; prunedBurlShare of the kept become burls, prunedKnotHealed of the rest healed scars. Hash stream
+    // per axis (no LRandom touched), sizes from the axis' mean lateral base radius; the sampling rule (>= 2 LOD0 ring
+    // steps) as every feature.
+    const float GoldenAngle = 2.39996323f;
+    // olive fix round 1: knot holes - the socket's radius in the knot's footprint, its least width in LOD0 ring steps,
+    // the widest footprint (radians round the stem) a hole may take
+    const float HoleR = 0.65f, HoleSteps = 2.5f, HoleMaxAround = 1.0f;
+    static void AddPrunedSites(List<Feature> feats, List<int> chain, ShrubSegment[] segs, List<int> kids, in Field f,
+                               ShrubBuildSettings s, uint h, float along0, float L, float minAround, bool straight, int oliveFirst = -1)
+    {
+        int oliveEnd = feats.Count;   // this axis' olive features: feats[oliveFirst .. oliveEnd)
+        int nk = kids.Count;
+        if (nk == 0 || L <= 1e-4f) return;
+        var al = new float[nk]; var ang = new float[nk];
+        float rcSum = 0f;
+        for (int q = 0; q < nk; q++)
+        {
+            ShrubSegment c = segs[kids[q]];
+            int p = c.parent;
+            float tp = Mathf.Clamp01(c.wind.w);
+            al[q] = c.wind.y - along0;
+            rcSum += c.axisRadius0.w;
+            Vector3 T = Vector3.Lerp(f.tan0[p], f.tan1[p], tp).normalized;
+            Vector3 d = (Vector3)c.axisRadius0 - T * Vector3.Dot(c.axisRadius0, T);
+            Frame(segs[p], T, out Vector3 e1, out Vector3 e2);
+            ang[q] = d.sqrMagnitude > 1e-8f ? Mathf.Atan2(Vector3.Dot(d, e2), Vector3.Dot(d, e1)) - TwistAt(in f, segs, p, tp, 0f) : 0f;
+        }
+        System.Array.Sort(al, ang);
+        float r0 = segs[chain[0]].axisRadius0.w;
+        float rcMean = rcSum / nk;
+        // tiers (whorls)
+        var tierA = new List<float>(); var tierAng = new List<float>();
+        float merge = 0.5f * r0;
+        for (int q = 0; q < nk; q++)
+            if (tierA.Count == 0 || al[q] - tierA[tierA.Count - 1] > merge) { tierA.Add(al[q]); tierAng.Add(ang[q]); }
+        float ds;
+        if (tierA.Count >= 2)
+        {
+            var gaps = new float[tierA.Count - 1];
+            for (int q = 0; q + 1 < tierA.Count; q++) gaps[q] = tierA[q + 1] - tierA[q];
+            System.Array.Sort(gaps);
+            ds = gaps[gaps.Length / 2];
+        }
+        else ds = Mathf.Max(4f * r0, L / 8f);
+        ds = Mathf.Max(ds, 2f * r0, 0.05f);
+        var sites = new List<Vector2>();   // (along from the axis start, angle)
+        float lowStop = Mathf.Max(2.5f * r0, 0.06f * L);
+        for (int j = 1; j < 64; j++)
+        {
+            float x = tierA[0] - j * ds;
+            if (x <= lowStop) break;
+            sites.Add(new Vector2(x, tierAng[0] - j * GoldenAngle));
+        }
+        for (int q = 0; q + 1 < tierA.Count; q++)
+        {
+            float gap = tierA[q + 1] - tierA[q];
+            if (gap <= 1.7f * ds) continue;
+            int ni = Mathf.Max(1, Mathf.RoundToInt(gap / ds) - 1);
+            for (int e = 1; e <= ni && e < 64; e++) sites.Add(new Vector2(tierA[q] + gap * e / (ni + 1), tierAng[q] + e * GoldenAngle));
+        }
+        float zLo = Mathf.Min(s.prunedKnotSize.x, s.prunedKnotSize.y), zHi = Mathf.Max(s.prunedKnotSize.x, s.prunedKnotSize.y);
+        uint hp = Hash(h, 0x7B0E7u);
+        for (int q = 0; q < sites.Count; q++)
+        {
+            uint hq = Hash(hp, (uint)q);
+            if (Hash01(hq) >= s.prunedKnotChance) continue;
+            float sOff = sites[q].x;
+            Locate(chain, segs, sOff, out int si, out float t);
+            if (!f.on[si]) continue;
+            float rb = Mathf.Max(1e-4f, Mathf.Lerp(segs[si].axisRadius0.w, segs[si].sideRadius1.w, t));
+            float rk = Mathf.Min(rcMean * Mathf.Lerp(zLo, zHi, Hash01(Hash(hq, 1u))), 0.6f * rb);
+            bool burl = Hash01(Hash(hq, 2u)) < s.prunedBurlShare;
+            bool healed = !burl && Hash01(Hash(hq, 3u)) < s.prunedKnotHealed;
+            float step = Step(segs[si], s, straight);
+            float a = sites[q].y + 0.35f * (Hash01(Hash(hq, 4u)) - 0.5f);
+            if (oliveFirst >= 0 && OnPruneBoss(feats, oliveFirst, oliveEnd, along0 + sOff, a, rk, rb)) continue;
+            if (burl)
+            {
+                float rr = Mathf.Min(rk * Mathf.Max(1f, s.prunedBurlSize), 1.2f * rb);
+                feats.Add(new Feature
+                {
+                    kind = 6, along = along0 + sOff, angle = a,
+                    halfAround = Mathf.Clamp(rr / rb, minAround, 0.8f * Mathf.PI),
+                    halfUp = Mathf.Max(MinSteps * step, rr), halfDown = Mathf.Max(MinSteps * step, 1.15f * rr),
+                    height = Mathf.Max(0f, s.prunedBurlHeight) * rb,
+                    widen = 6.2831853f * Hash01(Hash(hq, 5u)), tail = 6.2831853f * Hash01(Hash(hq, 6u)),
+                });
+                continue;
+            }
+            float kA = Mathf.Clamp(rk / rb, minAround, 0.6f * Mathf.PI);
+            float kU = Mathf.Max(MinSteps * step, rk), kD = Mathf.Max(MinSteps * step, 1.3f * rk);
+            float holeFlag = 0f;
+            if (f.knotHole > 0f && !healed)
+            {
+                // olive fix round 1: a knot hole's socket (radius HoleR x the footprint) spans >= HoleSteps LOD0 ring steps
+                // round and along, so the bowl is drawn by several rings; the knot grows to make room, and one that would
+                // grow past HoleMaxAround (radians) or 1.2 rb stays a plain knot (no socket, no dark mark)
+                float hA = Mathf.Max(kA, HoleSteps * (minAround / MinSteps) / HoleR);
+                float hU = Mathf.Max(kU, HoleSteps * step / HoleR), hD = Mathf.Max(kD, HoleSteps * step / HoleR);
+                if (hA <= HoleMaxAround && hD <= 1.2f * rb) { kA = hA; kU = hU; kD = hD; holeFlag = 1f; }
+            }
+            feats.Add(new Feature
+            {
+                kind = healed ? 5 : 4, along = along0 + sOff, angle = a,
+                halfAround = kA, halfUp = kU, halfDown = kD,
+                height = Mathf.Max(0f, s.prunedKnotHeight) * rk * (healed ? 0.8f : 1f),
+                widen = holeFlag,   // kind 4: 1 = a knot hole (socket + dark mark)
+            });
+        }
+    }
+
+    // olive round 4: does a pruned site (along, pre-twist angle a, size rk on radius rb) overlap one of the axis' prune bosses?
+    static bool OnPruneBoss(List<Feature> feats, int first, int end, float along, float a, float rk, float rb)
+    {
+        for (int k = first; k < end; k++)
+        {
+            Feature b = feats[k];
+            if (b.kind != ShrubOlive.KindPrune) continue;
+            float dl = along - b.along;
+            if (dl > b.halfUp + rk || dl < -(b.halfDown + rk)) continue;
+            float da = Mathf.Abs(Mathf.Repeat(a - b.angle + Mathf.PI, 2f * Mathf.PI) - Mathf.PI);
+            if (da < b.halfAround + rk / rb) return true;
+        }
+        return false;
+    }
+
+    // The UV1.w mark (Task 7i) of the pruned sites at pre-twist angle a, alongV: an open knot's core 0.62 (>= 0.5: bare
+    // dry wood in the tree bark variant, its edge following the bark plates) inside a callus-lip band 0.28 (the shader's
+    // rolled, lighter lip); a healed scar the lip band only (0.24). 0 elsewhere (max'ed with the damage marks).
+    static float KnotMark(in Field f, int si, float a, float alongV)
+    {
+        float m = 0f;
+        int k0 = f.featStart[si], k1 = k0 + f.featCount[si];
+        for (int k = k0; k < k1; k++)
+        {
+            ref readonly Feature ft = ref f.feats[k];
+            if (ft.kind != 4 && ft.kind != 5) continue;
+            float dl = alongV - ft.along;
+            if (dl > ft.halfUp || dl < -ft.halfDown) continue;
+            float da = Mathf.Repeat(a - ft.angle + Mathf.PI, 2f * Mathf.PI) - Mathf.PI;
+            float y = dl / (dl >= 0f ? ft.halfUp : ft.halfDown), xa = da / ft.halfAround;
+            float d = Mathf.Sqrt(xa * xa + y * y);
+            if (d >= 0.8f) continue;
+            if (ft.kind == 4) m = Mathf.Max(m, ft.widen > 0.5f ? (d < 0.5f ? ShrubOlive.DarkMark : 0.28f) : d < 0.38f ? 0.62f : 0.28f);
+            else if (d > 0.3f) m = Mathf.Max(m, 0.24f);
+        }
+        return m;
     }
 
     // How far (metres) any vertex can move off its rest radius: the clamp's upper bound on the thickest deformed segment.
@@ -625,6 +880,9 @@ internal static class ShrubGnarl
                 if (still && push == 0f) continue;
                 pos[i + k] = c + Tr * ax + dirs[k] * (r + push);
                 uv1[i + k].w = Mathf.Lerp(g.Uv1[i + s0].w, g.Uv1[i + s1].w, fr);
+                if (f.olive)   // Task 13: prune-boss cut faces and cavity insides are dry wood
+                    uv1[i + k].w = Mathf.Max(uv1[i + k].w, DryAt(in f, si, a0 + k * step - theta, sg.wind.y + tc * sg.pivotLength.w + ax));
+                if (f.knotMarks) uv1[i + k].w = Mathf.Max(uv1[i + k].w, KnotMark(in f, si, a0 + k * step - theta, sg.wind.y + tc * sg.pivotLength.w + ax));
                 moved[i + k] = true;
                 any++;
             }
@@ -781,6 +1039,7 @@ internal static class ShrubGnarl
             if (s.splitStrandVariation > 0f) k2 = Mathf.CeilToInt(k2 / (1f - ShrubTrunk.SplitNarrowest * Mathf.Clamp01(s.splitStrandVariation)));
             L = Mathf.Max(L, k2);
         }
+        if (ShrubOlive.SectionActive(s)) L = Mathf.Max(L, ShrubOlive.Lobes(s, level, isRoot));   // Task 13
         return Mathf.Min(L, sides / 2);
     }
 
@@ -874,11 +1133,33 @@ internal static class ShrubGnarl
                 m += rb * f.noise * shaped;
             }
             for (int k = k0; k < k1; k++)
-                if (f.feats[k].kind != 3) m += FeatureAt(in f.feats[k], a, alongV);
+                if (f.feats[k].kind != 3) m += FeatureAt(in f.feats[k], a, alongV);   // the cavity (ShrubOlive.KindCavity): its lip only
             // the deepest hollow is PushMin x rb; where the rest wood lies closer to the axis than half rb (a split's
             // clefts, Task 3b) it shrinks with it, so the bark never crosses the axis (sections otherwise stay >= 0.55 rb)
             float lo = PushMin * rb * Mathf.Max(1e-3f, Mathf.Min(1f, rho / (0.5f * rb)));
             push = SoftClamp(strength * m, lo, PushMax * rb);
+        }
+        if (f.olive || f.knotHole > 0f)
+        {
+            // Task 13: cavities sink past the clamp's floor (a deep hollow), never closer than 0.15 rb to the axis;
+            // round 4: so do the knot holes (an open knot's socket inside its lip ring, knotHoleDepth x its size)
+            float cav = 0f;
+            for (int k = k0; k < k1; k++)
+            {
+                int kind = f.feats[k].kind;
+                if (kind == ShrubOlive.KindCavity)
+                {
+                    float x = FeatureDist(in f.feats[k], a, alongV);
+                    if (x < 1f) cav = Mathf.Max(cav, f.feats[k].height * ShrubOlive.CavityBasin(x));
+                }
+                else if (kind == 4 && f.feats[k].widen > 0.5f)
+                {
+                    // a smooth bowl over the whole socket (>= HoleSteps ring steps wide), depth knotHole x the knot's size
+                    float x = FeatureDist(in f.feats[k], a, alongV) / HoleR;
+                    if (x < 1f) cav = Mathf.Max(cav, f.knotHole * f.feats[k].halfUp * ShrubOlive.Cos2(x));
+                }
+            }
+            if (cav > 0f) push -= Mathf.Min(cav * ramp, Mathf.Max(0f, rho + push - 0.15f * rb));
         }
         // guards: never closer to the axis than a lateral's sunk start needs (flat window, cos^2 fade beyond it; on a
         // split stem only on the sunk start's side, in twisted wood: pre-twist angle a shows at a + twist)
@@ -932,8 +1213,19 @@ internal static class ShrubGnarl
         float d2 = xa * xa + y * y;
         if (d2 >= 1f) return 0f;
         float d = Mathf.Sqrt(d2);
+        if (ft.kind == ShrubOlive.KindPrune) return ft.height * ShrubOlive.PruneProfile(d);   // Task 13
+        if (ft.kind == ShrubOlive.KindCavity) return ft.height * ShrubOlive.CavityLip(d);
         float prof = Cos2(d);
         if (ft.kind == 1 && d < 0.55f) prof -= 1.8f * Cos2(d / 0.55f);   // a hollow inside a rim: an old branch stub
+        else if (ft.kind == 4)
+            // open knot (SpeedTree Outer lip, Inner, Core): a lip ring at 0.65, a dish inside it, a small stub in the core
+            prof = Cos2(Mathf.Abs(d - 0.65f) / 0.35f) - 0.8f * Cos2(d / 0.45f) + 0.3f * Cos2(d / 0.18f);
+        else if (ft.kind == 5)
+            // healed scar: a low mound with a rolled lip, a shallow dimple where the stub was
+            prof = 0.55f * prof + 0.5f * Cos2(Mathf.Abs(d - 0.55f) / 0.3f) - 0.45f * Cos2(d / 0.32f);
+        else if (ft.kind == 6)
+            // burl: a dome, lumpy (two crossed waves of random phase)
+            prof = Mathf.Sqrt(prof) * prof * (1f + 0.3f * (Mathf.Sin(5.1f * xa + ft.widen) + Mathf.Sin(4.3f * y + ft.tail)));
         return ft.height * prof;
     }
 

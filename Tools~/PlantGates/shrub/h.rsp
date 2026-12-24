@@ -15,6 +15,8 @@ Program.cs
 ../../../Scripts/Shrub/ShrubData.cs
 ../../../Scripts/Shrub/ShrubBuild.cs
 ../../../Scripts/Shrub/ShrubTrunk.cs
+../../../Scripts/Shrub/ShrubOlive.cs
+../../../Scripts/Shrub/ShrubBraid.cs
 ../../../Scripts/Shrub/ShrubGnarl.cs
 ../../../Scripts/Shrub/ShrubSpline.cs
 ../../../Scripts/Shrub/ShrubSpecies.cs
@@ -23,6 +25,8 @@ Program.cs
 ../../../Scripts/Shrub/ShrubGround.cs
 ../../../Scripts/Shrub/ShrubDamage.cs
 ../../../Scripts/Shrub/ShrubJoint.cs
+../../../Scripts/Shrub/ShrubForces.cs
+../../../Scripts/Shrub/ShrubRingOpt.cs
 ../../../Scripts/Shrub/ShrubClumps.cs
 ../../../Scripts/Shrub/ShrubCrownField.cs
 ../../../Scripts/Shrub/ShrubLeafLod.cs

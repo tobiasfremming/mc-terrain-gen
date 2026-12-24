@@ -41,9 +41,9 @@ public static class Species {
   }
   // the species' leaf look the fullness model needs (run_shrub.py writes SHRUB_WIDTH from bladeWidthRatio; hazel default)
   public static float WidthRatio => float.TryParse(Environment.GetEnvironmentVariable("SHRUB_WIDTH"), NumberStyles.Float, CultureInfo.InvariantCulture, out float w) ? w : 0.82f;
-  // the species' leaf shape (run_shrub.py writes SHRUB_LEAFSHAPE from leafShape: 0 Blade, 1 Lobed, 2 NeedleCard; = the
+  // the species' leaf shape (run_shrub.py writes SHRUB_LEAFSHAPE from leafShape: 0 Blade, 1 Lobed, 2 NeedleCard, 3 Lanceolate; = the
   // ShrubSpecies the Editor passes to BuildFromSkeleton, so pine cards build without petioles here too). Unset: Blade.
-  public static ShrubLeafShape LeafShape => int.TryParse(Environment.GetEnvironmentVariable("SHRUB_LEAFSHAPE"), out int k) && k >= 0 && k <= 2 ? (ShrubLeafShape)k : ShrubLeafShape.Blade;
+  public static ShrubLeafShape LeafShape => int.TryParse(Environment.GetEnvironmentVariable("SHRUB_LEAFSHAPE"), out int k) && k >= 0 && k <= 3 ? (ShrubLeafShape)k : ShrubLeafShape.Blade;
   public static uint[] VariantSeeds() {
     string v = Environment.GetEnvironmentVariable("SHRUB_SEEDS");
     if (string.IsNullOrEmpty(v)) return new uint[] { 11, 23, 37, 41, 59, 73 };

@@ -39,7 +39,7 @@ namespace TerrainGen.Tests
                     Assert.IsTrue(seen.Contains(((GpuFloraLayout.Layer)l, k)), $"no bed for {(GpuFloraLayout.Layer)l} {k}");
             }
             Assert.AreEqual(total, p.beds.Count);
-            Assert.AreEqual(9, p.groups.Count);
+            Assert.AreEqual(10, p.groups.Count);   // + the olive stand (Task 13)
             int hazels = 0, brambles = 0;
             foreach (var s in p.shrubs) if (s.bramble) brambles++; else hazels++;
             Assert.AreEqual(6, hazels);
@@ -120,6 +120,7 @@ namespace TerrainGen.Tests
             CollectionAssert.AreEqual(GpuFloraLayout.TreeCounts, n);
             Assert.AreEqual("Oaks", p.groups[7].name);
             Assert.AreEqual("Pines", p.groups[8].name);
+            Assert.AreEqual("Olives", p.groups[9].name);   // Task 13
             Assert.AreEqual(GpuFloraLayout.TreeSpeciesCount, GpuFloraLayout.TreeCrownRadii.Length);
         }
 

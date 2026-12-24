@@ -29,6 +29,14 @@ def guid_for(rel):
     return hashlib.md5(('MarchingCubes/Assets/TerrainGen/' + rel).encode()).hexdigest()
 
 
+def mask_mean(rel):
+    # Task 7i fix round 1 (M1): the bark mask's mean height (B), = the shader's mip-12 mean, for the bounds pad
+    from PIL import Image
+    import numpy as np
+    a = np.asarray(Image.open(os.path.join(TG, rel)).convert('RGB'), dtype=np.float64)[..., 2] / 255.0
+    return round(float(a.mean()), 4)
+
+
 def tex(rel):
     """A texture reference by the guid in its .meta (Textures/Shrub/...)."""
     meta = os.path.join(TG, rel + '.meta')
@@ -221,6 +229,39 @@ SPECIES['OakTree']['species'].update(
     clumpCrownBlend=0.35,
 )
 
+# Task 7i (SpeedTree's wood methods; the user 2026-12-24: "go with all of these"): joint bark blend, close-up bark
+# displacement, pruned knots / healed scars / burls, geometry forces into the crown's lobes, adaptive rings. Collision
+# (collisionAvoid) stays opt-in. OakTreeCalm copies these below.
+SPECIES['OakTree']['build'].update(
+    jointBarkBand=1.8,              # the trunk's bark flows ~2 fillet radii up each limb's collar (Task 3e: 0.5)
+    prunedKnotChance=0.6,
+    prunedKnotSize=V(0.6, 1.1),
+    prunedKnotHeight=0.35,
+    prunedKnotHealed=0.55,          # oak: most old branch sites healed over (rolled lips), the rest open dry knots
+    prunedBurlShare=0.12,
+    prunedBurlSize=2.5,
+    prunedBurlHeight=0.22,
+    prunedKnotMaxLevel=1,
+    forceAttract=0.6,
+    forceLobeScale=1.2,
+    forceMaxTurnDeg=12,
+    ringOptimizeAngle=8,
+    ringOptimizeTolerance=0.03,
+    ringOptimizeMaxGapRadii=2.0,
+)
+SPECIES['OakTree']['species'].update(
+    barkHeightMean=mask_mean('Textures/Shrub/Bark_Oak_Mask.png'),
+    barkDisplace=0.15,              # silhouette lumps ~+-1.5 cm (the ring-spacing mip keeps the big plates; look rounds 0.03 -> 0.06 -> 0.15)
+    barkDisplaceFade=V(3, 8),
+    barkParallax=0.05,              # controller look: "ridges and furrows really stick out" - 5 cm deep oak furrows (POM, shading only)
+    barkParallaxFade=V(2, 5),
+    barkParallaxSteps=12,
+    barkParallaxShadow=0.85,
+    barkDisplaceMinRadius=0.06,
+    jointBarkHeight=1.0,            # the parent's plates decide the edge (Task 3e 0.6)
+    jointBarkSoftness=0.15,
+)
+
 # OakTreeCalm (look round 1): "some oaks that don't look as deformed" - the same grammar and limb character (crooked,
 # lumpy, kinked: not smooth cones), a straighter bole and milder kinks (defines), little twist, mild gnarl, rare damage.
 _calm = dict(SPECIES['OakTree'], species=dict(SPECIES['OakTree']['species']), build=dict(SPECIES['OakTree']['build']))
@@ -391,6 +432,36 @@ PINE_BUILD = dict(
 )
 
 
+# Task 7i (pines: items 1, 2, 4, 5; the forces are an oak crown method): joint bark blend, bark displacement, pruned
+# knots (the clean bole of the high-crown pine, gaps between whorls), adaptive rings
+PINE_BUILD.update(
+    jointBarkBand=1.5,
+    prunedKnotChance=0.7,
+    prunedKnotSize=V(0.6, 1.0),
+    prunedKnotHeight=0.4,
+    prunedKnotHealed=0.4,           # pines keep more open, resinous dead-branch knots
+    prunedBurlShare=0.05,
+    prunedBurlSize=2.0,
+    prunedBurlHeight=0.18,
+    prunedKnotMaxLevel=1,
+    ringOptimizeAngle=8,
+    ringOptimizeTolerance=0.03,
+    ringOptimizeMaxGapRadii=2.0,
+)
+PINE_SPECIES.update(
+    barkHeightMean=mask_mean('Textures/Shrub/Bark_Pine_Mask.png'),
+    barkDisplace=0.12,              # plated pine bark (ring-spacing mip: the big plates only), ~+-1.2 cm
+    barkDisplaceFade=V(3, 8),
+    barkParallax=0.035,             # pine plates: shallower, flaky furrows
+    barkParallaxFade=V(2, 5),
+    barkParallaxSteps=12,
+    barkParallaxShadow=0.75,
+    barkDisplaceMinRadius=0.06,
+    jointBarkHeight=1.0,
+    jointBarkSoftness=0.15,
+)
+
+
 def pine(style, defines, seeds, species=None, build=None):
     sp = dict(PINE_SPECIES); sp['variantSeeds'] = seeds; sp.update(species or {})
     b = dict(PINE_BUILD); b.update(build or {})
@@ -526,6 +597,179 @@ for _name, _entry in (
                     crownNormalBlend=0.8, crownPuffiness=0.3, crownLobeRadius=2.6, **CLOUD, cloudInflate=0.8, cloudThickness=0.75, cloudUpBias=0.35)),
 ):
     SPECIES[_name] = _entry
+
+
+
+# ---- the olive (Task 13): young orchard tree .. ancient monument tree, one species; the age drawn per seed in olive.lsys
+# drives size and habit, the build's ageRadius (the stem's base radius) drives the olive deformers (ShrubOlive) and how
+# much of the twist / gnarl / split a young tree keeps (ageYoungGnarl). Damage only reaches thick wood (min radii), so
+# young trees stay clean. Reuses the PineAncient trunk machinery (twist, split strands, coil, dry wood, snag), the oak's
+# merged crown + near leaves, a lanceolate leaf and its own cluster atlas (gen_cluster_atlas.py --only olive).
+SPECIES['OliveTree'] = dict(
+    grammar='OliveTreeGrammar', lsys='olive.lsys', grammar_iterations=20,
+    species=dict(
+        iterationsOverride=-1,
+        variantSeeds=[1, 6, 8, 4],             # young: one slim stem (r 0.08) .. 2 cords (6, 8) .. ancient: 5 cords (4): the twelve-seed check
+        barkTileMetres=0.8,
+        barkTint=C(0.62, 0.61, 0.58),          # old wood: darker grey, the oak's fissured set desaturated
+        youngBarkTint=C(0.86, 0.86, 0.82),     # young wood: smooth pale grey
+        barkAlbedo=tex('Textures/Shrub/Bark_Oak_Albedo.jpg'),
+        barkNormal=tex('Textures/Shrub/Bark_Oak_Normal.jpg'),
+        barkMask=tex('Textures/Shrub/Bark_Oak_Mask.png'),
+        barkDesaturate=0.75,
+        dryAlbedo=tex('Textures/Shrub/Wood_Dry_Albedo.jpg'),
+        dryNormal=tex('Textures/Shrub/Wood_Dry_Normal.jpg'),
+        dryMask=tex('Textures/Shrub/Wood_Dry_Mask.png'),
+        dryTileMetres=0.5,
+        dryTint=C(0.52, 0.47, 0.39),           # weathered grey-tan heart wood, not white (cavities, cut faces, dead strands)
+        dryTintJitter=0.3,
+        leafTop=C(0.27, 0.31, 0.24),           # grey-green above, lighter and greyer than the oak
+        leafUnder=C(0.66, 0.70, 0.64),         # silvery below (peltate scales)
+        leafAutumn=C(0.40, 0.40, 0.24),
+        yellowingFraction=0.04,
+        damageFraction=0.05,
+        translucency=0.2,
+        bladeWidthRatio=0.36,                  # x the lanceolate envelope's 0.6: width / length ~0.2 (1-1.5 x 5-8 cm)
+        teethPerSide=0,
+        leafShape=3,                           # ShrubLeafShape.Lanceolate
+        clusterCard=tex('Textures/Shrub/Cluster_Olive.png'),
+        clumpFacing=V(0.2, 0.7),
+        clumpUnderAo=0.5,
+        clumpCrownBlend=0.35,
+        callusDarken=0.3,                      # round 4: the lip creases read dark
+        holeDarken=0.65,                       # fix round 1: knot-hole sockets and cavity floors (DarkMark) 65 % darker, whatever the bark height
+        # Task 7i bark (round 4): close-up displacement + parallax on the oak's fissured set (olive bark: finer, shallower
+        # furrows than the oak's 0.15 / 0.05), the joint bark blend
+        barkHeightMean=mask_mean('Textures/Shrub/Bark_Oak_Mask.png'),
+        barkDisplace=0.1,
+        barkDisplaceFade=V(3, 8),
+        barkDisplaceMinRadius=0.05,
+        barkParallax=0.04,
+        barkParallaxFade=V(2, 5),
+        barkParallaxSteps=12,
+        barkParallaxShadow=0.85,
+        jointBarkHeight=1.0,
+        jointBarkSoftness=0.15,
+    ),
+    build=dict(
+        heightRange=V(3, 10),
+        ringSidesByLevel=[28, 12, 7, 4, 3],    # cords are thin: 28 sides each (cost under the oak at 6 cords)
+        ringSpacingMin=0.05,
+        ringSpacingRadii=0.4,
+        maxRingsPerSegment=8,
+        minRadius=0.002,
+        lumpAmplitude=0.08,
+        lumpLength=0.8,
+        ovality=0.06,
+        collar=0.45,
+        collarLength=2.0,
+        rootFlare=0.4,                         # each cord flares into its own buttress at the ground, then roots dive
+        rootSink=0.15,
+        straightBelowRadius=0.01,
+        smoothCentreline=True,
+        volumeFlatten=0.3,                     # rounded pads: a dense rounded crown
+        volumeAhead=0.3,
+        volumeLift=0.2,
+        twigsPerVolume=V(6, 10),
+        volumeTwigRadius=V(0.01, 0.003),
+        maxLeaves=26000,
+        leavesPerSquareMetre=90,
+        minLeavesPerVolume=12,
+        bladeLength=V(0.08, 0.12),             # stylized x1.5 of a real 5-8 cm leaf (the oak's rule)
+        petioleLength=V(0.002, 0.005),
+        leafSpread=V(30, 60),
+        faceOutward=0.4,
+        faceJitter=30,
+        windBendByLevel=V(0.05, 0.035, 0.03, 0.25),
+        windFrequencyByLevel=V(0.45, 0.6, 0.8, 1.0),
+        windTurbulenceByLevel=V(0.5, 0.7, 1.0, 1.2),
+        windLeafGain=1.0,
+        # sections: root buttresses + fork swells (the olive deformers carry the rest)
+        buttressCount=V(3, 5),
+        buttressFlare=0.35,
+        buttressHeightRadii=1.5,
+        forkSwell=0.15,
+        forkSwellLengthRadii=2.5,
+        ringSidesLod1=[16, 8, 4, 3, 3],
+        ringSidesLod2=[12, 4, 3, 3, 3],
+        # split strands (Task 3b/3d + 13): the bole's fused strands, open clefts, rejoining under the crown base
+        splitDepth=0.0, splitStrands=3, splitStart=0.04, splitEnd=0.4, splitStrandVariation=0.8, splitOpen=1.0,   # strands are real stems now (ShrubBraid)
+        # gnarl (Task 3 / 3d): strong irregular twist, burly noise, knots, scars, cords
+        gnarlTwistTurnsPerMetre=0.25,          # flutes twist with the cord
+        gnarlTwistBark=0.8,
+        gnarlTwistJitter=0.5,
+        gnarlTwistVariation=0.7,
+        gnarlTwistWavelength=2.5,
+        gnarlNoise=0.3,
+        gnarlNoiseRadii=2.5,
+        gnarlWarp=0.7,
+        gnarlLowHeightFraction=0.5,
+        gnarlTopFactor=0.6,
+        gnarlLimbFactor=0.7,
+        gnarlRadiusExponent=0.2,
+        gnarlHollows=1.0,
+        gnarlMinRadius=0.03,
+        gnarlMaxLevel=2,
+        knotsPerMetre=1.4,
+        knotBranchBase=0.35,
+        knotScarsPerMetre=0.4,
+        knotHeight=0.5,
+        knotSunkenShare=0.5,
+        sinew=1.0,
+        # olive deformers (Task 13)
+        ageRadius=V(0.06, 0.26),             # a strand's base radius: the braid's strands are thinner than one trunk
+        ageYoungGnarl=0.15,
+        bossCount=V(3, 5), bossFlare=0.22, bossHeightRadii=1.2, bossSize=V(0.3, 0.55),   # small bosses only
+        fluteCount=V(2, 3), fluteDepth=0.42, fluteWidth=0.3, fluteHeight=1.0, fluteMaxLevel=1, fluteVariation=0.8,
+        sectionLumps=0.18, sectionLumpWavelength=1.5,
+        braid=True,                            # U markers are braid strands (fix round 1: gated, the pines use U as a symbol)
+        braidLeanDeg=12, braidSBend=0.35, braidGap=0.9, braidRadiusWander=0.22,
+        braidPart=1.1, braidPartHeight=V(0.4, 0.6), braidBundle=0.45,   # round 4: the bundles part (the sky hole), gather, peel as 2-3 scaffolds
+        knotHoleDepth=0.9,                     # round 4: the 7i open knots are dark eye sockets
+        pruneBossesPerMetre=1.0, pruneBossSize=V(0.3, 0.6), pruneBossHeight=0.6, pruneMaxLevel=1,   # burls where limbs were cut, dry core (0.6: the Range top = the gnarl clamp)
+        cavityChance=1.0, cavitiesPerTree=V(1, 3), cavitySize=V(0.4, 1.2), cavityDepth=0.8,
+        # trunk spline (Task 3c): an uneven coil and wander
+        trunkCoilTurns=0, trunkCoilRadius=0, trunkCoilVariation=0, trunkWander=0,   # the braid bends the trunk
+        # damage: only on thick wood
+        shariChance=0.5, shariStrips=V(1, 2), shariWidth=V(0.06, 0.14), shariLength=V(0.4, 1.2), shariMaxLevel=1,   # small dry patches
+        shariMinRadius=0.25, shariDepth=0.06, callusLift=0.15, callusWidth=0.35, shariRagged=0.55, shariRaggedLength=0.18,
+        brokenChance=0.4, brokenPerTree=V(1, 2), brokenMinRadius=0.12, brokenMaxLevel=2, brokenKeep=V(0.2, 0.6), breakJag=0.9,
+        jinChance=0.3, jinPerTree=V(1, 2), jinMinRadius=0.1, jinKeep=V(0.4, 0.8), jinVein=3,
+        snagKeep=V(0.5, 0.8),
+        jointFillet=True,
+        jointBlend=0.8,
+        # Task 7i wood (round 4): joint bark band, knots / scars / burls at the pruned sites (olive: burly, most open),
+        # crown forces (each sub-limb into its lobe: the dome), adaptive rings
+        jointBarkBand=1.8,
+        prunedKnotChance=0.6,
+        prunedKnotSize=V(0.7, 1.2),
+        prunedKnotHeight=0.4,
+        prunedKnotHealed=0.35,
+        prunedBurlShare=0.25,
+        prunedBurlSize=2.5,
+        prunedBurlHeight=0.3,
+        prunedKnotMaxLevel=1,
+        forceAttract=0.45,
+        forceLobeScale=1.3,
+        forceMaxTurnDeg=12,
+        forceMinLevel=1,
+        ringOptimizeAngle=8,
+        ringOptimizeTolerance=0.03,
+        ringOptimizeMaxGapRadii=2.0,
+        # foliage (Task 7b/7c): merged crown, cards + near leaves
+        clumpCards=True,
+        clumpCardSize=V(0.5, 0.8),
+        clumpCoverage=1.9,
+        clumpCardFill=0.3,                     # gen_cluster_atlas.py --only olive: Cluster_Olive.png mean fill 0.297
+        clumpUnderside=0.5,
+        leavesOverClumps=20000,
+        maxClumpCards=2400,                    # the 6-cord ancients stay under the oak's cost
+        crownField=True,
+        crownTwigBlob=V(0.3, 0.6),             # small blobs: the pads stay separate rounded clumps with sky between
+        crownNoise=0.85,
+        crownLeafBand=V(-0.2, 0.1),
+    ),
+)
 
 
 def apply_defines(text, defines):

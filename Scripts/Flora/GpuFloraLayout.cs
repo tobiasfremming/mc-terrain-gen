@@ -28,14 +28,16 @@ public static class GpuFloraLayout
 
     // The tree grove (GPU trees plan 2026-12-23, Tasks 9-11 + look round 1): species i = Config/Shrub/OakTree.asset,
     // OakTreeCalm.asset (the first OakSpeciesCount: the oaks stand), then
-    // Pine{FormalUpright,InformalUpright,Slanting,Windswept,Literati,Ancient,HighCrown}.asset; TreeCounts[i] trees of it, tree k using the
+    // Pine{FormalUpright,InformalUpright,Slanting,Windswept,Literati,Ancient,HighCrown}.asset (species OakSpeciesCount .. PineSpeciesEnd - 1:
+    // the pines stand), then OliveTree.asset (Task 13: the olive stand, young to ancient); TreeCounts[i] trees of it, tree k using the
     // species' variantSeeds[k % n]. Windswept pines (windBias > 0) take instance yaw = world wind azimuth - windDirDeg (no
     // random yaw), so a stand faces one real wind; the others random yaw.
-    public const int TreeSpeciesCount = 9;
-    public const int OakSpeciesCount = 2;          // species 0 .. OakSpeciesCount - 1 stand with the oaks, the rest with the pines
-    public static readonly int[] TreeCounts = { 3, 2, 2, 2, 1, 1, 2, 2, 2 };
+    public const int TreeSpeciesCount = 10;
+    public const int OakSpeciesCount = 2;          // species 0 .. OakSpeciesCount - 1 stand with the oaks
+    public const int PineSpeciesEnd = 9;           // species OakSpeciesCount .. PineSpeciesEnd - 1 with the pines, the rest (olive) with the olives
+    public static readonly int[] TreeCounts = { 3, 2, 2, 2, 1, 1, 2, 2, 2, 4 };
     public static readonly string[] TreeNames =
-        { "Oak", "Oak calm", "Pine formal upright", "Pine informal upright", "Pine slanting", "Pine windswept", "Pine literati", "Pine ancient", "Pine high crown" };
+        { "Oak", "Oak calm", "Pine formal upright", "Pine informal upright", "Pine slanting", "Pine windswept", "Pine literati", "Pine ancient", "Pine high crown", "Olive" };
 
     // Crown radius (half the built width W, metres, at instance scale 1) of each species' variantSeeds[k] as shipped, from
     // the offline harness (`run_shrub.py --species <asset> --only build`, column W, 2026-12-23 look round 1): oak 13/25/12/28,
@@ -52,6 +54,7 @@ public static class GpuFloraLayout
         new[] { 6.0f, 4.4f },
         new[] { 6.0f, 6.3f },
         new[] { 6.5f, 6.0f },
+        new[] { 1.8f, 2.5f, 3.2f, 4.0f },          // olive young .. ancient (Task 13 round 4: half the crown width W, seeds 1 6 8 4)
     };
     public static float TreeCrownRadius(int species, int variant) { var r = TreeCrownRadii[species]; return r[variant % r.Length]; }
 
@@ -98,9 +101,9 @@ public static class GpuFloraLayout
     public sealed class Plan
     {
         public readonly List<Bed> beds = new();
-        public readonly List<Group> groups = new();   // 0..4 bed groups, 5 mixed meadow, 6 shrubs, 7 oaks, 8 pines
+        public readonly List<Group> groups = new();   // 0..4 bed groups, 5 mixed meadow, 6 shrubs, 7 oaks, 8 pines, 9 olives
         public readonly List<Shrub> shrubs = new();
-        public readonly List<Tree> trees = new();     // the oaks (group 7), then the pines (group 8) in TreeNames order
+        public readonly List<Tree> trees = new();     // the oaks (group 7), the pines (group 8), the olives (group 9) in TreeNames order
         public Bed plot;                              // the mixed-meadow plot (layer / kind unused)
         public Vector2 overviewFrom;                  // the start view (key 0)
         public float overviewHeight;
@@ -224,10 +227,14 @@ public static class GpuFloraLayout
         for (int sp = 0; sp < OakSpeciesCount; sp++)
             for (int k = 0; k < TreeCounts[sp]; k++) oaks.Add((sp, k));
         var pines = new List<(int, int)>();
-        for (int sp = OakSpeciesCount; sp < TreeSpeciesCount; sp++)
+        for (int sp = OakSpeciesCount; sp < PineSpeciesEnd; sp++)
             for (int k = 0; k < TreeCounts[sp]; k++) pines.Add((sp, k));
+        var olives = new List<(int, int)>();
+        for (int sp = PineSpeciesEnd; sp < TreeSpeciesCount; sp++)
+            for (int k = 0; k < TreeCounts[sp]; k++) olives.Add((sp, k));
         AddStand(p, "Oaks", oaks, -1f, 300, -6f, 40f, 7f);
         AddStand(p, "Pines", pines, 1f, 320, -6f, 38f, 9f);
+        AddStand(p, "Olives", olives, 1f, 340, 46f, 16f, 6f);   // Task 13: north-east, past the shrub row, young to ancient
 
         p.overviewFrom = new Vector2(PathX(-47f), -47f);
         p.overviewHeight = 15f;

@@ -198,7 +198,7 @@ Shader "MarchingCubes/Shrub"
         half4 _DryTint;         // silver-grey weathered deadwood (the mean dry-wood colour)
         half4 _DryTintGold;     // orange-gold (younger exposure)
         half4 _DryTintRed;      // reddish (freshly stripped)
-        float4 _ShrubDryWood;   // x tile (m), y callus crease darken, z dry normal scale, w 0
+        float4 _ShrubDryWood;   // x tile (m), y callus crease darken, z dry normal scale, w dark-hole darkening (ShrubSpecies.holeDarken; 0 off)
         float4 _ShrubDryLook;   // x per-tree tint jitter, y grain contrast, z per-tree value jitter, w 1 dry wood on (unset 0: off)
         float _ShrubDryHue;     // ShrubRenderer: this tree's hue 0..1 (ShrubSystem: the instance hash)
 
@@ -209,6 +209,17 @@ Shader "MarchingCubes/Shrub"
             half3 c = lerp(lerp(_DryTint.rgb, _DryTintGold.rgb, (half)saturate(s * (1.0 / 0.6))), _DryTintRed.rgb, (half)saturate((s - 0.6) * (1.0 / 0.4)));
             return c * (half)(1.0 + _ShrubDryLook.z * (frac(hue * 7.31 + 0.37) * 2.0 - 1.0));
         }
+    #endif
+    #if defined(_SHRUB_DRYWOOD)
+        // Task 7i (ShrubLook.SetWood; outside UnityPerMaterial, 0 when the species sets none = off / the Task 3e blend):
+        float4 _ShrubBarkDisp;   // x amplitude (m), y fade start (m), z 1 / fade length, w the finest height mip
+        float4 _ShrubBarkDisp2;  // x min radius (m)
+        float4 _ShrubJointBark;  // x joint bark height contrast (0 = 0.6), y edge softness (0 = 0.2)
+        float4 _ShrubBarkPom;    // x furrow depth (m; 0 = off), y fade start (m), z 1 / fade length, w steps (Forward only)
+        float4 _ShrubBarkPom2;   // x furrow self-shadow strength, y the height's gradient scale (2^furrow width mips)
+        // the bark mask (B = height) is read in every pass's vertex function by the displacement (an inline sampler: no
+        // pass is left with a sampler whose texture was stripped)
+        TEXTURE2D(_BarkMask);
     #endif
 
     #if defined(_SHRUB_TREELEAF)
@@ -577,6 +588,58 @@ Shader "MarchingCubes/Shrub"
     #elif defined(_SHRUB_CORE)
         // (the volume core: ShrubCoreVertex below)
     #elif !defined(_SHRUB_LEAF)
+    #if defined(_SHRUB_DRYWOOD)
+        // the bark height around its mean at a bark UV (metres), the girth seam blended exactly as Forward's bark
+        // (uv.w = the seam coordinate), at an explicit mip
+        float ShrubBarkHeight(float4 uv0, float mip)
+        {
+            float lowU = uv0.w < -0.5 ? -1.0 - uv0.w : uv0.w;
+            float girth = uv0.z;
+            float tile = max(_BarkTile, 1e-3);
+            float2 uvA = uv0.xy / tile;
+            float2 uvB = uvA - float2(girth / tile, 0.0);
+            float band = min(0.25 * girth, 0.03);
+            float ws = girth > 1e-4 ? smoothstep(girth - band, girth, uv0.x - lowU) : 0.0;
+            float hA = SAMPLE_TEXTURE2D_LOD(_BarkMask, sampler_LinearRepeat, uvA, mip).b;
+            float hB = SAMPLE_TEXTURE2D_LOD(_BarkMask, sampler_LinearRepeat, uvB, mip).b;
+            return lerp(hA, hB, ws);
+        }
+
+        // Close-up bark displacement (Task 7i item 2; SpeedTree displacement from the bark texture): a ring vertex moves
+        // along its rest normal by amplitude x (height - mean), faded by its REST distance to the camera (the same in
+        // every pass and in the motion vectors' previous position) and on thin bark; the mip from that distance over the
+        // ring spacing's floor (never derivatives). A fillet child vertex takes the parent's height where the parent's
+        // bark shows (UV3 weight), so the crease moves with the parent's surface.
+        // k: the cut variant's per-vertex scale (fix round 1, review I1): 0 on every vertex a cut moved (slid, clamped,
+        // rebuilt on a kept segment, crack-joint rings) and faded to 0 within 0.15 m of a cut range end, so each piece's
+        // boundary rings are the undisplaced ShrubCut.BarkVertex positions on both pieces (the CPU mirror stays exact).
+        float3 ShrubBarkDisplace(float3 posOS, ShrubVIn v, float k)
+        {
+            precise float3 p = posOS;
+            [branch] if (_ShrubBarkDisp.x > 0.0 && k > 0.0 && v.uv0.z > 0.0 && v.uv0.w > -0.5)
+            {
+                float3 wr = ShrubToWorld(posOS, false);
+                float dist = length(_WorldSpaceCameraPos - wr);
+                float fade = 1.0 - saturate((dist - _ShrubBarkDisp.y) * _ShrubBarkDisp.z);
+                float r = v.uv0.z * (1.0 / 6.2831853);
+                float rf = smoothstep(0.5 * _ShrubBarkDisp2.x, _ShrubBarkDisp2.x, r);
+                [branch] if (fade * rf > 0.0)
+                {
+                    float mip = _ShrubBarkDisp.w + log2(max(1.0, dist / max(_ShrubBarkDisp.y, 0.25)));
+                    float h = ShrubBarkHeight(v.uv0, mip);
+                    [branch] if (v.uv3.z > 0.0)
+                    {
+                        float hp = SAMPLE_TEXTURE2D_LOD(_BarkMask, sampler_LinearRepeat, v.uv3.xy / max(_BarkTile, 1e-3), mip).b;
+                        h = lerp(h, hp, saturate(v.uv3.z));
+                    }
+                    float mean = SAMPLE_TEXTURE2D_LOD(_BarkMask, sampler_LinearRepeat, float2(0.5, 0.5), 12.0).b;
+                    precise float d = _ShrubBarkDisp.x * (h - mean) * fade * rf * k;
+                    p = posOS + v.normalOS * d;
+                }
+            }
+            return p;
+        }
+    #endif
         ShrubV ShrubBuildVertex(ShrubVIn v, bool prev)
         {
         #if defined(_SHRUB_INSTANCED)
@@ -606,6 +669,7 @@ Shader "MarchingCubes/Shrub"
             float filletW = v.uv2.z;
             float2 cutRun = float2(0.0, (float)s.axisStart);
             float cutDV = 0.0;   // fix round 4: the bark V shift of a moved vertex (= ShrubCut.BarkAlongShift)
+            float cutDispK = 1.0;   // Task 7i fix round 1 (I1): the bark displacement's scale on a cut instance (ShrubBarkDisplace)
             uint cutRec = ShrubInstanceCut(s_ShrubInst);
             [branch] if (cutRec != 0u)
             {
@@ -650,7 +714,7 @@ Shader "MarchingCubes/Shrub"
                         uint dj = ShrubCrackJoint(cb, fsc, seg);
                         uint nx = _ShrubSegNext[fsc + seg];
                         if (dj == 1u || dj == 3u) { sn = nx; tn = 0.0; cr = ShrubCutDecode(_ShrubCuts[cb + nx]); }
-                        if (dj != 0u) cjDone = true;
+                        if (dj != 0u) { cjDone = true; cutDispK = 0.0; }
                         else if (cr.y >= 1.0 && nx != 0xFFFFFFFFu && _ShrubSegRings[(fsc + nx) * 3u + _ShrubBarkLodIndex].y < 0.0
                                  && ShrubCrackJoint(cb, fsc, nx) == 1u)
                         {   // P = this end ring (the next segment has no ring before its own end ring): onto it, at its range end
@@ -666,6 +730,12 @@ Shader "MarchingCubes/Shrub"
                     [branch] if (!cjDone && t == rg.y && ShrubCrackJoint(cb, fsc, seg) == 1u) tn = cr.y;   // P: to the range end
                 }
                 precise float tc = clamp(tn, cr.x, cr.y);
+                {   // Task 7i (I1): no bark displacement on moved vertices, faded out toward this segment's cut range ends
+                    float Lm = s.pivotLength.w;
+                    float e0 = cr.x > 0.0 ? (t - cr.x) * Lm : 1e9, e1 = cr.y < 1.0 ? (cr.y - t) * Lm : 1e9;
+                    float kEnd = saturate(min(e0, e1) * (1.0 / 0.15));
+                    cutDispK = (cutHidden || sn != seg || tc != t) ? 0.0 : min(cutDispK, kEnd);
+                }
                 [branch] if (!cutHidden && (sn != seg || tc != t))
                 {
                     ShrubSegment sd = _Segments[fsc + sn];
@@ -692,6 +762,16 @@ Shader "MarchingCubes/Shrub"
             #define SHRUB_FILLET_W v.uv2.z
         #else
             #define SHRUB_BARK_POS_OS v.positionOS
+        #endif
+        #if defined(_SHRUB_DRYWOOD)
+            // Task 7i: the close-up bark displacement, before the wind frames (every pass the same [precise] chain)
+        #if defined(SHRUB_CUT_ON)
+            precise float3 posBark = ShrubBarkDisplace(SHRUB_BARK_POS_OS, v, cutDispK);
+        #else
+            precise float3 posBark = ShrubBarkDisplace(SHRUB_BARK_POS_OS, v, 1.0);
+        #endif
+            #undef SHRUB_BARK_POS_OS
+            #define SHRUB_BARK_POS_OS posBark
         #endif
             float4 q0, q1; float3 pivot;
             ShrubFrame(seg, prev, q0, q1, pivot);
@@ -1813,6 +1893,14 @@ Shader "MarchingCubes/Shrub"
         // q runs over y 0.04 .. 0.97; per leaf (hash) the sides are offset a little and the depth varies.
         float ShrubLobeQ(float y, float lobes) { return (y - 0.04) * (lobes + 0.5) / 0.93; }
 
+        // Task 13 (olive): the lanceolate factor on the hazel envelope (lobes 0): a cuneate base and an acute tip, 0.6 x
+        // as wide at most - inward only, so the strip and the cull sphere hold it (= gen_cluster_atlas.py lance_shape)
+        float ShrubLanceShape(float y)
+        {
+            float yy = saturate(y);
+            return 0.6 * sqrt(smoothstep(0.0, 0.4, yy)) * (1.0 - 0.4 * smoothstep(0.5, 1.0, yy));
+        }
+
         float ShrubLobeSinus(float q, float lobes)
         {
             float c = 0.5 + 0.5 * cos(6.2831853 * q);
@@ -1823,14 +1911,14 @@ Shader "MarchingCubes/Shrub"
         // (inward only: the hazel envelope holds it), its petiole and base lobes and damage as the hazel's. precise: fxc
         // reassociated the damage holes differently per pass (shader_parity), a clip mismatch under depth priming.
         float ShrubLobedCoverage(float2 p, float widthRatio, float petiole, float teeth, float toothFade, float damage, uint hash,
-                                 float lobes, float depth)
+                                 float lobes, float depth, bool lance)
         {
             precise float ax = abs(p.x);
             precise float R = widthRatio;
             precise float pet = (p.y < 0.02 && p.y > -petiole) ? 0.014 - ax : -1.0;
             float yl = min(0.045, 0.45 * petiole);
             precise float lobe = -1.0;
-            if (p.y < 0.0 && p.y > -yl)
+            if (p.y < 0.0 && p.y > -yl && !lance)
             {
                 float u = -p.y / yl;
                 float g0 = R * 0.2104;
@@ -1847,7 +1935,8 @@ Shader "MarchingCubes/Shrub"
                 float tq = yy * teeth / 0.94;
                 float t1 = pow(1.0 - frac(tq), 1.6);
                 float t2 = pow(1.0 - frac(2.0 * tq + 0.37), 1.6);
-                precise float hw = R * ShrubBladeHalfWidth(yy) * (1.0 - saturate(d) * ShrubLobeSinus(q, lobes)) - dent * (0.75 * t1 + 0.35 * t2) * step(0.5, teeth);
+                precise float env = lance ? ShrubLanceShape(yy) : 1.0 - saturate(d) * ShrubLobeSinus(q, lobes);
+                precise float hw = R * ShrubBladeHalfWidth(yy) * env - dent * (0.75 * t1 + 0.35 * t2) * step(0.5, teeth);
                 blade = hw - ax;
             }
             precise float cov = max(pet, max(lobe, blade));
@@ -1908,7 +1997,8 @@ Shader "MarchingCubes/Shrub"
             {
                 float toothFade = MC_AADetailFade(footprint, 2.0 * _Teeth);
                 float lobes = max(_ShrubTreeLeaf.y, 1.0);
-                o.cov = ShrubLobedCoverage(p, _WidthRatio, petFrac, _Teeth, toothFade, _DamageFrac, hash, lobes, _ShrubTreeLeaf.z);
+                bool lance = _ShrubTreeLeaf.y < 0.5;   // Task 13: lanceolate (olive), no lobes, a midrib only
+                o.cov = ShrubLobedCoverage(p, _WidthRatio, petFrac, _Teeth, toothFade, _DamageFrac, hash, lobes, _ShrubTreeLeaf.z, lance);
                 // pinnate veins as the hazel's (sunken on top), spaced as the lobes: a vein meets the edge (|x| ~ 0.3 R)
                 // at a lobe centre
                 float vf = (lobes + 0.5) / 0.93;
@@ -1920,8 +2010,8 @@ Shader "MarchingCubes/Shrub"
                 float q = (p.y - vs * ax) * vf + vq0;
                 float c = saturate(0.5 + 0.5 * cos(6.2831853 * q));
                 float c9 = pow(c, 9.0);
-                o.vein = c9 * c * veinFade;
-                float dVdq = -10.0 * c9 * 0.5 * 6.2831853 * sin(6.2831853 * q) * veinFade;
+                o.vein = lance ? 0.0 : c9 * c * veinFade;
+                float dVdq = lance ? 0.0 : -10.0 * c9 * 0.5 * 6.2831853 * sin(6.2831853 * q) * veinFade;
                 float mr = exp(-(p.x * p.x) / (0.012 * 0.012)) * step(0.0, p.y) * (1.0 - smoothstep(0.8, 0.98, p.y));
                 o.midrib = mr * MC_AADetailFade(footprint, 25.0);
                 const float veinDepth = 0.004, ribDepth = 0.006;
@@ -1998,7 +2088,10 @@ Shader "MarchingCubes/Shrub"
 
             TEXTURE2D(_BarkAlbedo); SAMPLER(sampler_BarkAlbedo);
             TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
-            TEXTURE2D(_BarkMask);   SAMPLER(sampler_BarkMask);
+        #if !defined(_SHRUB_DRYWOOD)
+            TEXTURE2D(_BarkMask);
+        #endif
+            SAMPLER(sampler_BarkMask);
         #if defined(_SHRUB_DRYWOOD)
             // read with sampler_BarkNormal (Forward and DepthNormals read _BarkNormal, so the sampler always has its texture)
             TEXTURE2D(_DryAlbedo);
@@ -2213,13 +2306,82 @@ Shader "MarchingCubes/Shrub"
                 float band = min(0.25 * girth, 0.03);
             #if defined(_SHRUB_DRYWOOD)
                 float ws = girth > 1e-4 ? smoothstep(girth - band, girth, i.uv.w) : 0.0;   // uv.w: the seam coordinate (twisted bark)
+                // --- close-up bark relief (Task 7i look round): parallax occlusion mapping of the mask height (B, 1 = ridge
+                // top) in the tangent frame (x = U around, y = V along, as the normal map). Shading only: SV_Position and
+                // every depth pass are untouched (no depth offset), so the depth prepass and parity hold. The derivatives
+                // are taken before the branch; the march reads with them (no divergent implicit gradients).
+                float pomShadow = 1.0, pomCav = 1.0, pomWv = 0.0;
+                float3 pomWS = float3(0.0, 0.0, 0.0);   // the parallax shift in world metres (the fillet's parent bark rides it)
+                float2 pGx = ddx(uvA), pGy = ddy(uvA);
+                {
+                    float pomDist = length(_WorldSpaceCameraPos - posWS);
+                    float pomW = _ShrubBarkPom.x > 0.0 ? saturate(1.0 - (pomDist - _ShrubBarkPom.y) * _ShrubBarkPom.z) : 0.0;
+                    [branch] if (pomW > 0.0)
+                    {
+                        float3 pN = normalize(i.normalWS);
+                        float3 pT = normalize(i.tangentWS.xyz - pN * dot(i.tangentWS.xyz, pN));
+                        float3 pB = cross(pN, pT) * i.tangentWS.w;
+                        float3 vts = float3(dot(V, pT), dot(V, pB), dot(V, pN));
+                        float2 hGx = pGx * max(_ShrubBarkPom2.y, 1.0), hGy = pGy * max(_ShrubBarkPom2.y, 1.0);   // blurrier height: wider furrows
+                        float depthT = _ShrubBarkPom.x * pomW / max(_BarkTile, 1e-3);   // metres -> tiles
+                        float2 pDir = vts.xy / max(vts.z, 0.3) * depthT;                    // the uv shift over the full depth
+                        float steps = round(_ShrubBarkPom.w * lerp(2.0, 1.0, saturate(vts.z)));
+                        float dl = 1.0 / steps;
+                        float layer = 0.0, hPrev = 0.0, dPrev = 0.0;
+                        float2 off = 0.0;
+                        float hCur = lerp(SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, uvA, hGx, hGy).b,
+                                          SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, uvB, hGx, hGy).b, ws);
+                        [loop] for (int k = 0; k < 24 && k < (int)steps && layer < 1.0 - hCur; k++)
+                        {
+                            hPrev = hCur; dPrev = layer;
+                            layer += dl; off -= pDir * dl;
+                            hCur = lerp(SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, uvA + off, hGx, hGy).b,
+                                        SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, uvB + off, hGx, hGy).b, ws);
+                        }
+                        // refine between the last two layers (the depth curve 1 - h crossing the ray)
+                        float a0 = (1.0 - hPrev) - dPrev, a1 = (1.0 - hCur) - layer;
+                        float fr = layer > 0.0 ? saturate(a1 / min(a1 - a0, -1e-5)) : 0.0;
+                        off += pDir * dl * fr;
+                        float hHit = lerp(hCur, hPrev, fr);
+                        uvA += off; uvB += off;
+                        pomWS = (pT * off.x + pB * off.y) * max(_BarkTile, 1e-3);
+                        pomWv = pomW;
+                        // cavity: the furrow floor sees less sky (the depth below the ridge tops), with the self-shadow strength
+                        pomCav = lerp(1.0, saturate(0.15 + 1.1 * hHit), pomW * _ShrubBarkPom2.x);
+                        // furrow self-shadow: march from the hit toward the sun through the height (6 steps)
+                        [branch] if (_ShrubBarkPom2.x > 0.0)
+                        {
+                            float3 lts = float3(dot(Ld, pT), dot(Ld, pB), dot(Ld, pN));
+                            if (lts.z > 0.02)
+                            {
+                                float2 lDir = lts.xy / max(lts.z, 0.15) * depthT * (1.0 - hHit) / 6.0;
+                                float occl = 0.0;
+                                [unroll] for (int q = 1; q <= 6; q++)
+                                {
+                                    float hq = lerp(SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, uvA + lDir * q, hGx, hGy).b,
+                                                    SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, uvB + lDir * q, hGx, hGy).b, ws);
+                                    float rayH = hHit + (1.0 - hHit) * (q / 6.0);
+                                    occl = max(occl, saturate((hq - rayH) * 8.0) * (1.0 - (q - 1) / 6.0));
+                                }
+                                pomShadow = 1.0 - _ShrubBarkPom2.x * occl * pomW;
+                            }
+                            else pomShadow = 1.0 - _ShrubBarkPom2.x * pomW;
+                        }
+                    }
+                }
             #else
                 float ws = girth > 1e-4 ? smoothstep(girth - band, girth, i.uv.x) : 0.0;
             #endif
-                half3 alb = lerp(SAMPLE_TEXTURE2D(_BarkAlbedo, sampler_BarkAlbedo, uvA).rgb, SAMPLE_TEXTURE2D(_BarkAlbedo, sampler_BarkAlbedo, uvB).rgb, (half)ws);
-                half4 nA = SAMPLE_TEXTURE2D(_BarkNormal, sampler_BarkNormal, uvA), nB = SAMPLE_TEXTURE2D(_BarkNormal, sampler_BarkNormal, uvB);
+            #if defined(_SHRUB_DRYWOOD)
+                #define SHRUB_BARK_SAMPLE(t, sm, uv) SAMPLE_TEXTURE2D_GRAD(t, sm, uv, pGx, pGy)   // the parallax shift is not differentiated
+            #else
+                #define SHRUB_BARK_SAMPLE(t, sm, uv) SAMPLE_TEXTURE2D(t, sm, uv)
+            #endif
+                half3 alb = lerp(SHRUB_BARK_SAMPLE(_BarkAlbedo, sampler_BarkAlbedo, uvA).rgb, SHRUB_BARK_SAMPLE(_BarkAlbedo, sampler_BarkAlbedo, uvB).rgb, (half)ws);
+                half4 nA = SHRUB_BARK_SAMPLE(_BarkNormal, sampler_BarkNormal, uvA), nB = SHRUB_BARK_SAMPLE(_BarkNormal, sampler_BarkNormal, uvB);
                 half3 tn = normalize(lerp(UnpackNormalScale(nA, _BarkNormalScale), UnpackNormalScale(nB, _BarkNormalScale), (half)ws));
-                half4 mask = lerp(SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkMask, uvA), SAMPLE_TEXTURE2D(_BarkMask, sampler_BarkMask, uvB), (half)ws);
+                half4 mask = lerp(SHRUB_BARK_SAMPLE(_BarkMask, sampler_BarkMask, uvA), SHRUB_BARK_SAMPLE(_BarkMask, sampler_BarkMask, uvB), (half)ws);
+                #undef SHRUB_BARK_SAMPLE
             #if defined(_SHRUB_DRYWOOD)
                 // --- joint fillets (Task 3e): the parent's bark flows up the child's base (UV3 = the parent's U, V there,
                 // the weight 1 at the crease .. 0 half a fillet up), a narrow height blend (the parent's plates win where
@@ -2233,18 +2395,30 @@ Shader "MarchingCubes/Shrub"
                 bool fOn = i.fillet.z > 0.0 && abs(i.fillet.w) > 1e-4 && fwidth(i.fillet.x) < 0.25 * abs(i.fillet.w);
                 [branch] if (fOn)
                 {
-                    half3 fAlb = SAMPLE_TEXTURE2D_GRAD(_BarkAlbedo, sampler_BarkAlbedo, fA, fGx, fGy).rgb;
-                    half3 fTn = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_BarkNormal, sampler_BarkNormal, fA, fGx, fGy), _BarkNormalScale);
-                    half4 fMask = SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, fA, fGx, fGy);
-                    fR = smoothstep(-0.2, 0.2, 2.0 * i.fillet.z - 1.0 + 0.6 * ((float)fMask.b - (float)mask.b)) * saturate(10.0 * i.fillet.z);
                     float fs = i.fillet.w < 0.0 ? -1.0 : 1.0;
                     float3 fn0 = normalize(i.normalWS);
                     float3 ft = cross(i.filletAxis.xyz, fn0);
                     ft = dot(ft, ft) > 1e-8 ? normalize(ft) * fs : normalize(i.tangentWS.xyz);
                     float3 fb = cross(fn0, ft) * fs;
+                    // Task 7i fix round 1 (I2): the parent's bark on the collar takes the same parallax shift (the world
+                    // shift in the parent's U / V frame), so its plates continue the trunk's across the crease
+                    fA += float2(dot(pomWS, ft), dot(pomWS, fb)) / max(_BarkTile, 1e-3);
+                    half3 fAlb = SAMPLE_TEXTURE2D_GRAD(_BarkAlbedo, sampler_BarkAlbedo, fA, fGx, fGy).rgb;
+                    half3 fTn = UnpackNormalScale(SAMPLE_TEXTURE2D_GRAD(_BarkNormal, sampler_BarkNormal, fA, fGx, fGy), _BarkNormalScale);
+                    half4 fMask = SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkMask, fA, fGx, fGy);
+                    // Task 7i: the height contrast and edge softness per species (_ShrubJointBark; 0 = the Task 3e 0.6 / 0.2)
+                    float jbH = _ShrubJointBark.x > 0.0 ? _ShrubJointBark.x : 0.6;
+                    float jbS = _ShrubJointBark.y > 0.0 ? _ShrubJointBark.y : 0.2;
+                    fR = smoothstep(-jbS, jbS, 2.0 * i.fillet.z - 1.0 + jbH * ((float)fMask.b - (float)mask.b)) * saturate(10.0 * i.fillet.z);
                     fN = normalize(ft * fTn.x + fb * fTn.y + fn0 * fTn.z);
                     alb = lerp(alb, fAlb, (half)fR);
                     mask = lerp(mask, fMask, (half)fR);
+                    // the furrow cavity and shadow of the bark that shows: the parent's from its own height where it paints
+                    float hP = (float)fMask.b;
+                    float cavP = lerp(1.0, saturate(0.15 + 1.1 * hP), pomWv * _ShrubBarkPom2.x);
+                    float shP = 1.0 - _ShrubBarkPom2.x * pomWv * saturate(1.0 - 1.2 * hP);
+                    pomCav = lerp(pomCav, cavP, fR);
+                    pomShadow = lerp(pomShadow, shP, fR);
                 }
                 // --- tree dry wood: bare where d + 0.3 (bark height - 0.5) >= 0.5 (the edge follows the bark plates),
                 // the callus lip (0.15 <= d < 0.5) below it; the dry set in the bark's UV0 (its grain follows the twist)
@@ -2305,6 +2479,10 @@ Shader "MarchingCubes/Shrub"
                 half cav = lerp(0.55h, 1.0h, saturate((dMask.b - 0.4h) * 2.0h));
                 half3 dryAlb = ShrubDryColour(i.dry.y, 0.25 * _ShrubDryLook.x * saturate(1.0 - (float)gc)) * (gc * cav);
                 albedo = lerp(albedo, dryAlb, (half)wDry);
+                // dark holes (olive fix round 1): UV1.w at ShrubOlive.DarkMark (0.40 +- 0.05; knot-hole sockets, cavity
+                // floors) darkens by _ShrubDryWood.w, independent of the bark height; w 0 (every other species) = no change
+                half holeDark = (half)(_ShrubDryWood.w * saturate(1.0 - abs(i.dry.x - 0.40) * 20.0));
+                albedo *= 1.0h - holeDark;
             #elif defined(_SHRUB_TUBE)
                 // far wood: a dead strand segment (a jin, a dead apex) in the tree's deadwood tint (no dry textures; the
                 // area-mean of the mesh bark's dry wood), its dry share blended
@@ -2316,12 +2494,17 @@ Shader "MarchingCubes/Shrub"
                 float rough = max(0.6, (float)mask.r);
             #if defined(_SHRUB_DRYWOOD)
                 occ = lerp(occ, dMask.g * (half)i.volNAo.w, (half)wDry);
+                occ *= (half)lerp(pomCav, 1.0, wDry);   // the parallax furrows' cavity (bark only; 1 when the relief is off)
+                occ *= 1.0h - holeDark;                  // a hole sees no sky and gives no highlight
                 rough = lerp(lerp(rough, max(rough, 0.8), lip), max(0.6, (float)dMask.r), wDry);
             #endif
                 half ndl = (half)dot(n, Ld);
                 half diffuse = max(saturate((ndl + _Wrap * 0.5h) / (1.0h + _Wrap * 0.5h)), _AmbientFloor);
                 half3 sun = L.color * (L.shadowAttenuation * diffuse);
                 float spec = ShrubSpec(n, Ld, V, rough, 0.035, specVar) * _BarkSpecular * L.shadowAttenuation * occ;
+            #if defined(_SHRUB_DRYWOOD)
+                sun *= (half)pomShadow; spec *= pomShadow;   // the furrows shade themselves (1 when the relief is off)
+            #endif
                 rgb = albedo * (sun * lerp(0.7h, 1.0h, occ) + SampleSH((half3)n) * occ) + (half3)(L.color * spec);
                 SkyWetFilm(rain, rgb, posWS, n, nG, Ld, L.color * (L.shadowAttenuation * occ), occ, specVar);
             #else
@@ -2719,7 +2902,7 @@ Shader "MarchingCubes/Shrub"
 
             TEXTURE2D(_BarkNormal); SAMPLER(sampler_BarkNormal);
         #if defined(_SHRUB_DRYWOOD)
-            TEXTURE2D(_BarkMask);    // the dry edge follows the bark height; read with sampler_BarkNormal, as the dry set
+            // _BarkMask (HLSLINCLUDE, Task 7i): the dry edge follows the bark height; read with sampler_BarkNormal, as the dry set
             TEXTURE2D(_DryNormal);
         #endif
 
@@ -2836,7 +3019,9 @@ Shader "MarchingCubes/Shrub"
                     float hF = (float)SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkNormal, fA, fGx, fGy).b;
                     float hO = lerp((float)SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkNormal, fUvA, oGx, oGy).b,
                                     (float)SAMPLE_TEXTURE2D_GRAD(_BarkMask, sampler_BarkNormal, fUvB, oGx, oGy).b, fWs);
-                    float fR = smoothstep(-0.2, 0.2, 2.0 * i.fillet.z - 1.0 + 0.6 * (hF - hO)) * saturate(10.0 * i.fillet.z);
+                    float jbH = _ShrubJointBark.x > 0.0 ? _ShrubJointBark.x : 0.6;   // Task 7i: = Forward
+                    float jbS = _ShrubJointBark.y > 0.0 ? _ShrubJointBark.y : 0.2;
+                    float fR = smoothstep(-jbS, jbS, 2.0 * i.fillet.z - 1.0 + jbH * (hF - hO)) * saturate(10.0 * i.fillet.z);
                     float fs = i.fillet.w < 0.0 ? -1.0 : 1.0;
                     float3 ft = cross(i.filletAxis.xyz, nG);
                     ft = dot(ft, ft) > 1e-8 ? normalize(ft) * fs : tG;

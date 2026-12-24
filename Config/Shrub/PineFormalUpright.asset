@@ -123,6 +123,18 @@ MonoBehaviour:
     deadApexKeep: {x: 0.75, y: 0.9}
     jointFillet: 1
     jointBlend: 0.8
+    jointBarkBand: 1.5
+    prunedKnotChance: 0.7
+    prunedKnotSize: {x: 0.6, y: 1}
+    prunedKnotHeight: 0.4
+    prunedKnotHealed: 0.4
+    prunedBurlShare: 0.05
+    prunedBurlSize: 2
+    prunedBurlHeight: 0.18
+    prunedKnotMaxLevel: 1
+    ringOptimizeAngle: 8
+    ringOptimizeTolerance: 0.03
+    ringOptimizeMaxGapRadii: 2
     clumpCards: 1
     clumpCardSize: {x: 0.9, y: 1.2}
     clumpCoverage: 1.5
@@ -158,6 +170,16 @@ MonoBehaviour:
   dryTileMetres: 0.5
   dryTint: {r: 0.8, g: 0.78, b: 0.74, a: 1}
   dryTintJitter: 1
+  barkDisplace: 0.12
+  barkHeightMean: 0.6459
+  barkDisplaceFade: {x: 3, y: 8}
+  barkDisplaceMinRadius: 0.06
+  barkParallax: 0.035
+  barkParallaxFade: {x: 2, y: 5}
+  barkParallaxSteps: 12
+  barkParallaxShadow: 0.75
+  jointBarkHeight: 1
+  jointBarkSoftness: 0.15
   leafTop: {r: 0.11, g: 0.22, b: 0.12, a: 1}
   leafUnder: {r: 0.24, g: 0.33, b: 0.22, a: 1}
   leafAutumn: {r: 0.52, g: 0.42, b: 0.18, a: 1}
