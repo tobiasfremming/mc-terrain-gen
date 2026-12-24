@@ -153,6 +153,15 @@ MonoBehaviour:
     crownPuffiness: 0.35
     crownNormalLocal: 0
     crownLobeRadius: 2.5
+    cloudClumps: 1
+    cloudShell: 0.72
+    cloudTilt: 28
+    cloudUpBias: 0.2
+    cloudUnderside: 0.6
+    cloudInnerDark: 0.7
+    cloudUnderDark: 0.7
+    cloudSunShadow: 0.85
+    cloudRim: 0.35
   barkTileMetres: 1
   barkTint: {r: 0.86, g: 0.82, b: 0.78, a: 1}
   youngBarkTint: {r: 0.62, g: 0.56, b: 0.46, a: 1}

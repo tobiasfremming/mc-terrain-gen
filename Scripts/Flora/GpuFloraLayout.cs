@@ -39,7 +39,7 @@ public static class GpuFloraLayout
 
     // Crown radius (half the built width W, metres, at instance scale 1) of each species' variantSeeds[k] as shipped, from
     // the offline harness (`run_shrub.py --species <asset> --only build`, column W, 2026-12-23 look round 1): oak 13/25/12/28,
-    // calm oak 6/1, formal 9/14, informal 13/15, slanting 4/12, windswept 15/8, literati 13/7, ancient 2/4, high crown 5/7 (Task 7h). W is the largest horizontal extent, so a leaning
+    // calm oak 6/1, formal 9/14, informal 13/15, slanting 4/12, windswept 15/8, literati 13/7, ancient 2/4, high crown 7/8 (Task 7h). W is the largest horizontal extent, so a leaning
     // tree's crown reads a little wider than this on its lee side. A changed seed or grammar needs these refreshed.
     public static readonly float[][] TreeCrownRadii =
     {
@@ -51,7 +51,7 @@ public static class GpuFloraLayout
         new[] { 5.0f, 5.9f },
         new[] { 6.0f, 4.4f },
         new[] { 6.0f, 6.3f },
-        new[] { 5.3f, 6.5f },
+        new[] { 6.5f, 6.0f },
     };
     public static float TreeCrownRadius(int species, int variant) { var r = TreeCrownRadii[species]; return r[variant % r.Length]; }
 

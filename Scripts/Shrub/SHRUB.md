@@ -412,6 +412,37 @@ For the fire / wood-breaking tool (another session's consumer is written against
   (1 - calm) of the way from the pad's frame, and flutter (1 - calm) as much. The bark, tubes and the wind sim are untouched
   (the user liked the pines' sway). Pines 0.35, oaks 0.
 
+## Cloud clumps (GPU trees plan 2026-12-23, Task 7j; PineHighCrown, then OakTree)
+
+- **Why:** fronds lining the limbs leave each clump a thin see-through layer; a cloud needs its VOLUME filled (the user:
+  "there is none of that cloudy texture"). Option (c) of the plan, built with ONE card kind: frond / twig cards placed
+  as a skin of tufts plus inner tufts. Records, passes and draws are unchanged.
+- **Field** (`cloudClumps`, A/B `ShrubBuild.CloudClumpsEnabled`): with the oak's merged crown, its `ShrubCrownField`;
+  otherwise `BuildCloudField` = every clump pad's ellipsoid, the vertical radius raised to `cloudThickness` x its mean
+  horizontal radius, all x `cloudInflate / CloudIsoShare` (a lone blob's iso sits at 0.5745 of its radii), weight 1,
+  x `crownNoise` (billows). Pads closer than about their size merge into one mass; separate limbs keep sky between them.
+  `cloudInflate` / `cloudThickness` only shape this per-pad field: the merged crown (the oak) ignores them (not in its asset).
+- **Tufts** (`PlaceCloudTufts`, stream seed + 0xC10D0000): skin tufts until their opaque area reaches the field's area x
+  `frondCoverage` (underside thinned by `cloudUnderside`); `cloudShell` of all tufts are skin, the rest inner. A skin tuft
+  has its middle 0.05-0.35 m under a surface point; its spine runs along the surface (`cloudUpBias` up the slope) and
+  rises `cloudTilt` x0.6-1.4 out of it; its face is the surface normal, rolled +-min(`frondRoll`, 30 deg). An inner tuft
+  sits 0.5-1.6 m in and tilts twice as steeply. Each is tied to its nearest pad twig point (t quantised first) and rides
+  it; a tuft farther than `MaxCrownOffset` - 0.05 from any twig is dropped (no floaters). Over `maxFrondCards` the tufts
+  grow (<= `FrondMaxGrow`), then the cover drops.
+- **Baked clump AO** (hash bits 10-15, `ShrubLeafShapes.CloudAo`): (1 - `cloudInnerDark` x depth / 1.2 m) x
+  (1 - `cloudUnderDark` x (1 - e^(-above / 1 m))), depth = the middle's distance to the skin, above = the foliage straight
+  above it (the clump's own underside, lower clumps under higher ones). Droop stays in bits 4-9, the atlas cell in 0-3.
+  A cloud build that falls back (no clump surface) writes a neutral `CloudFallbackAo` 0.6 there, not full light.
+- **Shader** (`_ShrubCloud`, `ShrubLook.CloudVector`; TREELEAF only, outside the cbuffer): x 1 = the frond vertex
+  (`ShrubFrondVertex`) and the ShrubSystem prep (`ShrubPrepFrond`) take the baked AO as the card's AO. Forward, frond /
+  twig cards only: the sun term is x lerp(1 - `cloudSunShadow`, 1, ao) x (1 + `cloudRim` x sat(volN . L) x ao^2)
+  (the clump's own shadow + a lit rim on the sun side) instead of x lerp(0.6, 1, ao). Shading only: no position changes.
+  The light through the blade is x lerp(0.15, 1, ao) / lerp(0.6, 1, ao) too, so dark inner tufts don't glow back-lit.
+  The crown normals then shade each clump round its lobe centre (PineHighCrown `crownLobeRadius` 2.6: one per clump).
+- **Checks:** `ShrubClumps.Check` treats cloud builds like the merged crown (cover over `CrownArea` x the skin share,
+  floaters); the harness CLUMPS row prints `crown cover ... floaters`. Tests (UNRUN): `Cloud_HighCrownFillsClumps` (and
+  >= 85 % of tufts face out of their lobe centre), `Twig_OakSpraysAlongTwigs` (oak: >= 65 % face out, AO in 0.05-1, dark + lit).
+
 ## Bark tubes (`barkMode = Tubes`, keyword `_SHRUB_TUBE`)
 
 - **Strands** (`ShrubBuild.BuildTubes`, after the LOD0 sweep): every axis chain cut into runs of <= 4 consecutive segments.

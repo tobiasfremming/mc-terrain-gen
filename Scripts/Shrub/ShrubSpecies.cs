@@ -165,6 +165,10 @@ public static class ShrubLeafShapes
     // merged-crown cards (Task 7c): the crown AO in hash bits 4-9 (0..1)
     public static uint CrownAoBits(float ao) => (uint)Mathf.RoundToInt(Mathf.Clamp01(ao) * 63f);
     public static float CrownAo(uint hash16) => ((hash16 >> 4) & 63u) * (1f / 63f);
+    // Task 7j cloud clumps: the baked clump AO of a frond / twig card in hash bits 10-15 (0..1; the shader's
+    // (hash >> 10) & 63 with _ShrubCloud.x on)
+    public static uint CloudAoBits(float ao) => (uint)Mathf.RoundToInt(Mathf.Clamp01(ao) * 63f);
+    public static float CloudAo(uint hash16) => ((hash16 >> 10) & 63u) * (1f / 63f);
 }
 
 // The build knobs. A plain serializable class (not on the ScriptableObject
@@ -638,6 +642,32 @@ public class ShrubBuildSettings
     [Tooltip("Crown lobes: the mean-shift kernel radius, metres, over the merged crown's blobs (the oak) or, without a merged crown, over the leaf volumes themselves (one centre per foliage clump: PineHighCrown); each pad's leaves turn away from its lobe's centre. 0 = one centre for the whole crown (the crown box's).")]
     public float crownLobeRadius = 0f;
 
+    // Task 7j (option (c) of the plan, one card kind): cloudy crown clumps. The frond / twig cards fill each foliage
+    // clump's volume instead of lining the twigs, so a clump reads as one solid, billowing mass at 15-40 m. Off by default.
+    [Header("Cloud clumps (off: cloudClumps false; Task 7j, PineHighCrown, then the oak)")]
+    [Tooltip("Cloudy clumps: with frondCards (or twigCards) the cards fill a lumpy volume round each clump of pads (a metaball field of the pads, inflated and thickened, x crownNoise; with the oak's merged crown, its crown field): a shell of tufts lying along the surface, tilted out, plus inner tufts (cloudShell), each tied to its nearest pad twig. Each card carries a baked AO (depth into the clump x the foliage above it) that the shader uses for dark insides and undersides, with a lit rim on the sun side. Uses the frond length / coverage (per m^2 of clump surface) / fill / droop / fold / roll / budget knobs. Off = the cards along the twigs.")]
+    public bool cloudClumps = false;
+    [Tooltip("Clump size: the field's surface round a lone pad sits at about this x the pad's radii (neighbouring pads merge into one mass). Not used with the merged crown (crownField: the oak), whose own field is the clump surface.")]
+    [Range(0.4f, 1.6f)] public float cloudInflate = 0.9f;
+    [Tooltip("Clump thickness: a pad's vertical radius in the field is at least this x its mean horizontal radius (pads are flat; clouds are not). Not used with the merged crown (crownField: the oak), whose own field is the clump surface.")]
+    [Range(0.1f, 1.5f)] public float cloudThickness = 0.75f;
+    [Tooltip("Share of the tufts on the clump's skin (the rest sit 0.5-1.6 m inside, dark, so a gap in the skin shows a dark inside, not sky).")]
+    [Range(0.3f, 1f)] public float cloudShell = 0.72f;
+    [Tooltip("How far a skin tuft rises out of the surface, degrees (0 = lying flat on it like a shingle; the silhouette bristles more as it rises).")]
+    [Range(0f, 80f)] public float cloudTilt = 28f;
+    [Tooltip("Skin tufts point this much up along the surface (pine shoots turn up), 0..1.")]
+    [Range(0f, 1f)] public float cloudUpBias = 0.35f;
+    [Tooltip("Tuft density on the clump's underside relative to its top (x this facing straight down).")]
+    [Range(0f, 1f)] public float cloudUnderside = 0.6f;
+    [Tooltip("Baked AO: darkening of a tuft 1.2 m or more deep in its clump, 0..1.")]
+    [Range(0f, 1f)] public float cloudInnerDark = 0.65f;
+    [Tooltip("Baked AO: darkening under foliage (the clump itself above a tuft, or a clump higher up), 0..1, saturating past ~2.5 m of foliage above.")]
+    [Range(0f, 1f)] public float cloudUnderDark = 0.55f;
+    [Tooltip("Shader: how much the baked AO dims the direct sun as well as the sky light, 0..1 (1 = the inside and the underside are in the clump's own shadow).")]
+    [Range(0f, 1f)] public float cloudSunShadow = 0.85f;
+    [Tooltip("Shader: the lit rim, the extra sun on the clump's skin where its clump normal faces the sun, 0..1.")]
+    [Range(0f, 1f)] public float cloudRim = 0.35f;
+
     [Header("Foliage wind (off: foliageWindCalm 0; Task 7h, pines)")]
     [Tooltip("Calmer foliage: share of the twig's own wind turn (beyond its pad's branch) the leaves, cards and fronds no longer follow, and of the leaf flutter, 0..1. The trunk, the limbs and the bark move exactly as before; the card bases stay on their twigs.")]
     [Range(0f, 1f)] public float foliageWindCalm = 0f;
@@ -687,6 +717,7 @@ public static class ShrubLook
             if (sp.needleCard != null) m.SetTexture(kNeedleCard, sp.needleCard);
             m.SetVector(kCrown, CrownVector(sp, false));
             m.SetVector(kCrownNormal, CrownNormalVector(sp));
+            m.SetVector(kCloud, CloudVector(sp));   // Task 7j
         }
         if (!sp.UsesDryWood) return;
         m.SetTexture(kDryAlbedo, sp.dryAlbedo);
@@ -732,6 +763,15 @@ public static class ShrubLook
         : new Vector4(Mathf.Clamp01(sp.build.crownNormalBlend), Mathf.Clamp01(sp.build.crownPuffiness), Mathf.Clamp01(sp.build.crownNormalLocal),
                       Mathf.Clamp01(sp.build.foliageWindCalm));
     static readonly int kCrownNormal = Shader.PropertyToID("_ShrubCrownNormal");
+
+    // _ShrubCloud (Task 7j; leaf and card blocks, the ShrubSystem cull): x 1 = cloud clumps (the frond / twig cards' AO is
+    // the baked clump AO in hash bits 10-15), y how much that AO dims the sun, z the sun-side rim, w 0. 0 = off.
+    public static bool UsesCloud(ShrubSpecies sp) =>
+        sp != null && sp.build != null && sp.build.cloudClumps && ShrubBuild.CloudClumpsEnabled && (UsesFronds(sp) || UsesTwigs(sp));
+    public static Vector4 CloudVector(ShrubSpecies sp) =>
+        !UsesCloud(sp) ? Vector4.zero
+        : new Vector4(1f, Mathf.Clamp01(sp.build.cloudSunShadow), Mathf.Clamp01(sp.build.cloudRim), 0f);
+    static readonly int kCloud = Shader.PropertyToID("_ShrubCloud");
 
     // Task 7c fix 6: the leaf / card kind the BUILD chose (ShrubData.LeafOffsets / CardKind; the build can fall back from
     // the merged crown to plain clump cards), over what SetTree / SetClump read from the species. Call after them.

@@ -116,13 +116,13 @@ MonoBehaviour:
 
     #define TUP 1
 
-    #define CB 0.55
+    #define CB 0.64
 
     #define WE 2
 
-    #define WMIN 2
+    #define WMIN 1
 
-    #define WMAX 4
+    #define WMAX 2
 
     #define AZC 0
 
@@ -130,31 +130,31 @@ MonoBehaviour:
 
     #define AZH 2
 
-    #define STUB 0.4
+    #define STUB 0.12
 
-    #define BW 0.42
+    #define BW 0.45
 
-    #define BL 0.22
+    #define BL 0.26
 
-    #define BLT 0.12
+    #define BLT 0.14
 
-    #define CONE 0.35
+    #define CONE 0.15
 
-    #define LA0 72
+    #define LA0 58
 
-    #define LA1 40
+    #define LA1 35
 
     #define BK 14
 
     #define BBD 30
 
-    #define SAG 4
+    #define SAG 3
 
     #define UPT 12
 
-    #define LP 0.9
+    #define LP 0.95
 
-    #define PR 2.1
+    #define PR 2.6
 
     #define APX 10
 
@@ -174,15 +174,15 @@ MonoBehaviour:
 
     #define IL1 1.35
 
-    #define WSK 0.15
+    #define WSK 0
 
-    #define LONE 0.3
+    #define LONE 0
 
-    #define AZJ 0.8
+    #define AZJ 0.9
 
-    #define WSP 0.35
+    #define WSP 0.3
 
-    #define SV0 0.75
+    #define SV0 1
 
     #define TKB 0
 

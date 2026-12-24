@@ -15,8 +15,8 @@ MonoBehaviour:
   grammar: {fileID: 11400000, guid: 6d598e29f2f290a4bf2150ea65f81f4f, type: 2}
   iterationsOverride: 60
   variantSeeds:
-  - 5
   - 7
+  - 8
   build:
     heightRange: {x: 16, y: 28}
     ringSidesByLevel:
@@ -133,7 +133,7 @@ MonoBehaviour:
     maxClumpCards: 1500
     frondCards: 1
     frondLength: {x: 0.7, y: 0.9}
-    frondCoverage: 2.3
+    frondCoverage: 2.6
     frondFill: 0.274
     frondDroop: 0.12
     frondYoungDroop: 0
@@ -142,10 +142,21 @@ MonoBehaviour:
     frondFan: {x: 10, y: 25}
     frondRoll: 10
     frondLevel: 0.5
-    maxFrondCards: 4400
-    crownNormalBlend: 0.75
+    maxFrondCards: 4700
+    crownNormalBlend: 0.8
     crownPuffiness: 0.3
-    crownLobeRadius: 2.2
+    crownLobeRadius: 2.6
+    cloudClumps: 1
+    cloudInflate: 0.8
+    cloudThickness: 0.75
+    cloudShell: 0.72
+    cloudTilt: 28
+    cloudUpBias: 0.35
+    cloudUnderside: 0.6
+    cloudInnerDark: 0.7
+    cloudUnderDark: 0.7
+    cloudSunShadow: 0.85
+    cloudRim: 0.35
     foliageWindCalm: 0.35
   barkTileMetres: 1.2
   barkTint: {r: 0.88, g: 0.76, b: 0.66, a: 1}
@@ -160,12 +171,12 @@ MonoBehaviour:
   dryTileMetres: 0.5
   dryTint: {r: 0.8, g: 0.78, b: 0.74, a: 1}
   dryTintJitter: 1
-  leafTop: {r: 0.11, g: 0.22, b: 0.12, a: 1}
-  leafUnder: {r: 0.24, g: 0.33, b: 0.22, a: 1}
+  leafTop: {r: 0.05, g: 0.11, b: 0.08, a: 1}
+  leafUnder: {r: 0.1, g: 0.17, b: 0.13, a: 1}
   leafAutumn: {r: 0.52, g: 0.42, b: 0.18, a: 1}
   yellowingFraction: 0.06
   damageFraction: 0
-  translucency: 0.3
+  translucency: 0.15
   leafShape: 2
   needleCard: {fileID: 2800000, guid: 29cc44a22c8ce3becd65643ec6b8a0ed, type: 3}
   cardAspect: 0.45

@@ -54,6 +54,8 @@ public static class ShrubBuild
     public static bool CrownFieldEnabled = true;
     // Task 7h A/B: the oak's leafy-twig cards (off = the merged crown's round cards)
     public static bool TwigCardsEnabled = true;
+    // Task 7j cloud clumps A/B: false = the cards along the twigs whatever the species' cloudClumps. Read at build time only.
+    public static bool CloudClumpsEnabled = true;
     // the twig cards are built and drawn: ShrubLook.UsesTwigs and HideTwigBark (fix round 1: twig bark only hides when
     // the sprays that carry the twig are there - not with the clump-card A/B off, nor when fronds take over)
     public static bool TwigsDrawn(ShrubBuildSettings s) =>
@@ -753,11 +755,30 @@ public static class ShrubBuild
         // or the merged crown's cards (oak) instead
         List<ShrubLeaf> clumpCards = null;
         ShrubCardKind cardKind = ShrubCardKind.None;
-        float cardCover = 0f, frondGrown = 0f;
+        float cardCover = 0f, frondGrown = 0f, cloudArea = 0f;
+        bool cloud = false;
         if (clump)
         {
             clumpCards = new List<ShrubLeaf>(4096);
-            if (s.frondCards && FrondCardsEnabled)
+            bool fronds = s.frondCards && FrondCardsEnabled, twigs = !fronds && s.twigCards && TwigCardsEnabled;
+            if ((fronds || twigs) && s.cloudClumps && CloudClumpsEnabled)
+            {
+                // Task 7j: the cards fill each clump's volume (the merged crown's field when there is one: its loose leaves
+                // sit on that same surface; else the pads' cloud field), on their own stream
+                cardKind = fronds ? ShrubCardKind.Frond : ShrubCardKind.Twig;
+                if (fronds) frondGrown = FrondGrown(s, rawTop);
+                ShrubCrownField cf = crown ? crownField : BuildCloudField(V, s, seed);
+                TwigIndex ti = crown ? twigIndex : new TwigIndex(V, P, W, tw);
+                if (cf.SurfaceVoxels > 0 && ti.seg.Count > 0)
+                {
+                    PlaceCloudTufts(cf, ti, V, s, P, W, newIdx, seed, FrondTreeDroop(s, rawTop), clumpCards, out float coverScale);
+                    cloud = clumpCards.Count > 0;
+                    cardCover = s.frondCoverage * coverScale;
+                    cloudArea = cf.Area;
+                }
+            }
+            if (cloud) { }
+            else if (fronds)
             {
                 cardKind = ShrubCardKind.Frond;
                 FrondBudget(V, s, out float lenScale, out float coverScale);
@@ -767,7 +788,7 @@ public static class ShrubBuild
                     if (V[v].clump) PlaceFrondCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, lenScale, coverScale, droop, frondGrown, false);
                 cardCover = s.frondCoverage * coverScale;
             }
-            else if (s.twigCards && TwigCardsEnabled)
+            else if (twigs)
             {
                 // Task 7h: leafy-twig cards on the pads' own twigs (the frond placement, along the growth direction);
                 // the merged crown's loose leaves above stay
@@ -792,6 +813,15 @@ public static class ShrubBuild
                     if (V[v].clump) PlaceClumpCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, sideScale, coverScale);
                 cardCover = s.clumpCoverage * coverScale;
             }
+            // Task 7j: cloud clumps asked for but not built (no clump surface): the shader still reads hash bits 10-15 as
+            // the AO, so the twig-lined cards carry a neutral CloudFallbackAo there (mid shade, not full light)
+            if (!cloud && (fronds || twigs) && s.cloudClumps && CloudClumpsEnabled)
+                for (int k = 0; k < clumpCards.Count; k++)
+                {
+                    ShrubLeaf c = clumpCards[k];
+                    c.rollHash = (c.rollHash & ~(63u << 26)) | (ShrubLeafShapes.CloudAoBits(CloudFallbackAo) << 26);
+                    clumpCards[k] = c;
+                }
         }
         times.leaves += Stopwatch.GetTimestamp() - tick;
 
@@ -844,7 +874,8 @@ public static class ShrubBuild
             data.CardCoverTarget = cardCover;
             data.FrondGrown = frondGrown;
             data.LeafOffsets = crown;
-            data.CrownArea = crown ? crownField.Area : 0f;
+            data.CrownArea = cloud ? cloudArea : crown ? crownField.Area : 0f;
+            data.CloudClumps = cloud;
             data.Crown = cardKind == ShrubCardKind.Clump ? VolumesBox(vols) : CardsBox(vols, data.Cards, leaves, segs, crown);
         }
         // Task 7h crown normals: the centre per volume (the lobe's, or the crown box's); null when off (older digests stand)
@@ -1922,6 +1953,125 @@ public static class ShrubBuild
                 rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(up, nb) / (2f * Mathf.PI), 16) | (h16 << 16),
             });
             acc += side * side * fill;
+        }
+    }
+
+    // ---- Task 7j cloud clumps (option (c), one card kind): tufts filling each foliage clump's volume ---------------------
+    // The pads' cloud field: every clump pad's ellipsoid, its vertical radius raised to cloudThickness x its mean horizontal
+    // radius, all x cloudInflate / CloudIsoShare (a lone blob's iso surface sits at CloudIsoShare of its radii), weight 1,
+    // x crownNoise (ShrubCrownField's noise: bumps, billows); stream seed ^ 0xC10D0F1E. Pads closer than about their size
+    // merge into one mass; separate limbs stay separate masses with sky between them.
+    public const float CloudIsoShare = 0.5745f;   // (1 - d^2)^3 = ShrubCrownField.Iso at weight 1
+    public const float CloudFallbackAo = 0.6f;    // the baked AO of twig-lined cards when a cloud build falls back (no clump surface)
+    public const float CloudMaxRoll = 30f;        // degrees: a tuft's roll off the surface (frondRoll, capped: the skin faces out)
+    static ShrubCrownField BuildCloudField(List<WVolume> V, ShrubBuildSettings s, uint seed)
+    {
+        var blobs = new List<ShrubCrownField.Blob>();
+        float k = Mathf.Clamp(s.cloudInflate, 0.4f, 1.6f) / CloudIsoShare, thick = Mathf.Clamp(s.cloudThickness, 0.1f, 1.5f);
+        foreach (WVolume vol in V)
+        {
+            if (!vol.clump) continue;
+            float rh = 0.5f * (vol.radii.x + vol.radii.z);
+            var r = new Vector3(vol.radii.x, Mathf.Max(vol.radii.y, thick * rh), vol.radii.z) * k;
+            blobs.Add(new ShrubCrownField.Blob { centre = vol.centre, rot = vol.rot, radii = r, weight = 1f });
+        }
+        return ShrubCrownField.Build(blobs, Mathf.Clamp01(s.crownNoise), seed ^ 0xC10D0F1Eu);
+    }
+
+    // Tufts in the clump field (stream seed + 0xC10D0000), frond / twig cards (ShrubFrondVertex's record, unchanged):
+    //   count   skin tufts until their opaque area (L^2 x FrondAspect x frondFill) reaches the field's surface area x
+    //           frondCoverage (the underside thinned by cloudUnderside); a cloudShell share of all tufts are skin, the rest
+    //           inner; over maxFrondCards the tufts grow (up to FrondMaxGrow), then the cover drops (as FrondBudget)
+    //   skin    the card's middle 0.05-0.35 m under a uniform surface point; its spine runs along the surface (a random
+    //           tangent, cloudUpBias up the slope) and rises cloudTilt (x0.6-1.4) out of it; its face = the surface normal
+    //           (rolled +-frondRoll, at most CloudMaxRoll): a shingle that bristles at the silhouette
+    //   inner   the middle 0.5-1.6 m inward (kept inside the field), tilted twice as steeply
+    //   tie     the nearest pad twig point to the card's base (t quantised first); rejected if farther than
+    //           ShrubClumps.MaxCrownOffset (no floaters); the card rides that twig's frame (and its volume) in the wind
+    //   AO      baked in hash bits 10-15: (1 - cloudInnerDark x depth / 1.2 m) x (1 - cloudUnderDark x (1 - e^(-above / 1 m)))
+    //           with depth = the middle's distance to the surface along the normal and above = the foliage straight above it
+    //           (both marched in the field); droop in bits 4-9 as every frond's
+    static void PlaceCloudTufts(ShrubCrownField cf, TwigIndex ti, List<WVolume> V, ShrubBuildSettings s, List<Vector3> P,
+                                List<WSeg> W, int[] newIdx, uint seed, float droop, List<ShrubLeaf> cards, out float coverScale)
+    {
+        coverScale = 1f;
+        var rng = new LRandom(seed, 0xC10D0000u);
+        float lo = Mathf.Max(0.05f, Mathf.Min(s.frondLength.x, s.frondLength.y)), hi = Mathf.Max(lo, Mathf.Max(s.frondLength.x, s.frondLength.y));
+        float fill = Mathf.Clamp(s.frondFill, 0.1f, 1f), asp = ShrubLeafShapes.FrondAspect;
+        float shell = Mathf.Clamp(s.cloudShell, 0.3f, 1f);
+        float area = cf.Area, cov = Mathf.Max(0f, s.frondCoverage);
+        float meanL2 = (lo * lo + lo * hi + hi * hi) / 3f;
+        float want = area * cov / (fill * asp * meanL2) / shell;   // all tufts at the base length
+        float lenScale = 1f;
+        if (s.maxFrondCards > 0 && want > s.maxFrondCards)
+        {
+            lenScale = Mathf.Min(Mathf.Sqrt(want / s.maxFrondCards), FrondMaxGrow);
+            coverScale = Mathf.Min(1f, s.maxFrondCards * lenScale * lenScale / want);
+        }
+        int cap = s.maxFrondCards > 0 ? Mathf.Min(s.maxFrondCards, 8192) : 8192;
+        float target = area * cov * coverScale, acc = 0f;
+        float under0 = Mathf.Clamp01(s.cloudUnderside), tilt0 = Mathf.Clamp(s.cloudTilt, 0f, 80f) * Mathf.Deg2Rad;
+        float upBias = Mathf.Clamp01(s.cloudUpBias), rollMax = Mathf.Min(Mathf.Abs(s.frondRoll), CloudMaxRoll) * Mathf.Deg2Rad, fold = Mathf.Clamp(s.frondFold, 0f, 0.5f);
+        float innerDark = Mathf.Clamp01(s.cloudInnerDark), underDark = Mathf.Clamp01(s.cloudUnderDark);
+        float rank0 = Hash01(Hash(seed, 0xC10DC10Du));
+        int guard = 0;
+        while (acc < target && cards.Count < cap && guard++ < 400000)
+        {
+            bool inner = rng.NextFloat() >= shell;
+            float L = rng.Range(lo, hi) * lenScale;
+            float pick = rng.NextFloat(), tiltR = rng.Range(0.6f, 1.4f), dr = rng.Range(0.6f, 1.4f), rollR = rng.Range(-1f, 1f);
+            float dIn = inner ? rng.Range(0.5f, 1.6f) : rng.Range(0.05f, 0.35f);
+            var r3 = new Vector3(rng.Range(-1f, 1f), rng.Range(-1f, 1f), rng.Range(-1f, 1f));
+            if (!cf.SurfacePoint(ref rng, out Vector3 sp, out Vector3 fn)) continue;
+            Vector3 nb = cf.CrownNormal(sp);
+            float keep = Mathf.Lerp(under0, 1f, Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((nb.y + 0.7f) / 0.7f)));
+            if (pick >= keep) continue;
+            // the card's middle under the skin (an inner one stays inside the field: halved toward the skin until it is)
+            Vector3 mid = sp - fn * dIn;
+            for (int it = 0; it < 4 && cf.Sample(mid) < ShrubCrownField.Iso; it++) { dIn *= 0.5f; mid = sp - fn * dIn; }
+            Vector3 n = (fn + nb).sqrMagnitude > 1e-8f ? (fn + nb).normalized : fn;
+            Vector3 upT = Vector3.up - n * Vector3.Dot(Vector3.up, n);
+            Vector3 T = r3 - n * Vector3.Dot(r3, n);
+            if (T.sqrMagnitude < 1e-6f) ShrubPack.RollFrame(n, out T, out _);
+            T = T.normalized + upT * upBias;
+            T -= n * Vector3.Dot(T, n);
+            if (T.sqrMagnitude < 1e-8f) ShrubPack.RollFrame(n, out T, out _);
+            T.Normalize();
+            float th = Mathf.Min(tilt0 * tiltR * (inner ? 2f : 1f), 80f * Mathf.Deg2Rad);
+            Vector3 A = (T * Mathf.Cos(th) + n * Mathf.Sin(th)).normalized;
+            Vector3 N = n - A * Vector3.Dot(n, A);
+            N = N.sqrMagnitude > 1e-8f ? N.normalized : T;
+            float ra = rollR * rollMax;
+            Vector3 Xr = Vector3.Cross(N, A);
+            N = (N * Mathf.Cos(ra) + Xr * Mathf.Sin(ra)).normalized;
+            Vector3 basePos = mid - A * (0.5f * L);
+            if (!ti.Nearest(basePos, out int wseg, out float t, out int v)) break;
+            uint tq = ShrubPack.Unorm(t, 12);
+            Vector3 anchor = Vector3.LerpUnclamped(P[W[wseg].from], P[W[wseg].to], tq / 4095f);
+            float off = (basePos - anchor).magnitude;
+            if (off > ShrubClumps.MaxCrownOffset - 0.05f) continue;
+            // the baked AO: depth to the skin along the normal, foliage straight above (0.1 m / 0.25 m steps)
+            float depth = 0f;
+            while (depth < 2.5f && cf.Sample(mid + fn * depth) >= ShrubCrownField.Iso) depth += 0.1f;
+            float above = 0f;
+            for (float y = 0.25f; y <= 8f; y += 0.25f) if (cf.Sample(mid + Vector3.up * y) >= ShrubCrownField.Iso) above += 0.25f;
+            float ao = (1f - innerDark * Mathf.Clamp01(depth / 1.2f)) * (1f - underDark * (1f - Mathf.Exp(-above / 1.0f)));
+            uint dq = ShrubLeafShapes.FrondDroopBits(droop * dr);
+            float dDec = ShrubLeafShapes.FrondDroop(dq << 4);
+            float extra = fold * asp * L + Mathf.Abs(dDec) * L;
+            uint hsh = Hash(seed, 0xC10D0000u + (uint)cards.Count);
+            uint h16 = ((hsh >> 16) & 0xFu) | (dq << 4) | (ShrubLeafShapes.CloudAoBits(ao) << 10);
+            float rank = (cards.Count * 0.61803399f + rank0) % 1f;
+            cards.Add(new ShrubLeaf
+            {
+                volumeRank = ((uint)v & 0xFFFFu) | (ShrubPack.Unorm(rank, 16) << 16),
+                segmentT = ((uint)newIdx[wseg] & 0xFFFFFu) | (tq << 20),
+                localPos = basePos - V[v].attach,
+                sizePetiole = ShrubPack.FloatToHalfUp(off + L * ShrubLeafShapes.FrondReach) | ((uint)ShrubPack.FloatToHalfUp(extra) << 16),
+                tipOct = ShrubPack.OctEncode(A),
+                rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(A, N) / (2f * Mathf.PI), 16) | (h16 << 16),
+            });
+            if (!inner) acc += L * L * asp * fill;
         }
     }
 

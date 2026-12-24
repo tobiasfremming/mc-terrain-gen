@@ -348,7 +348,7 @@ public sealed class ShrubSystem : IDisposable
         kClumpC = Shader.PropertyToID("_ShrubClump"), kLeafLod = Shader.PropertyToID("_ShrubLeafLod"),
         kShadowLeaf = Shader.PropertyToID("_ShrubShadowLeaf"), kVolStateRO = Shader.PropertyToID("_VolStateRO"),
         kPadBounds = Shader.PropertyToID("_PadBounds"), kPadFlags = Shader.PropertyToID("_ShrubPadFlags"),
-        kLobes = Shader.PropertyToID("_ShrubLobes"), kCrownNormalC = Shader.PropertyToID("_ShrubCrownNormal"),
+        kLobes = Shader.PropertyToID("_ShrubLobes"), kCrownNormalC = Shader.PropertyToID("_ShrubCrownNormal"), kCloudC = Shader.PropertyToID("_ShrubCloud"),
         kDrawn = Shader.PropertyToID("_ShrubDrawn"), kLeafPrepOn = Shader.PropertyToID("_ShrubLeafPrep"),
         kBillboardMax = Shader.PropertyToID("_BillboardMax"), kInnerShade = Shader.PropertyToID("_InnerShade"),
         // driven trees (Task 7f)
@@ -1406,6 +1406,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, k, kCuts, _cuts);   // Task 7f: leaves / cards / fronds outside a cut range are not kept
         cmd.SetComputeBufferParam(cs, k, kLobes, _lobes);   // Task 7h crown normals (read only with _ShrubCrownNormal on)
         cmd.SetComputeVectorParam(cs, kCrownNormalC, ShrubLook.CrownNormalVector(_species));
+        cmd.SetComputeVectorParam(cs, kCloudC, ShrubLook.CloudVector(_species));   // Task 7j
         cmd.DispatchCompute(cs, k, _dispatchArgs, 0);
     }
 

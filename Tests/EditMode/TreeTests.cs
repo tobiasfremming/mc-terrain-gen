@@ -1045,7 +1045,26 @@ namespace TerrainGen.Tests
                     Vector3 o = ShrubClumps.RestCentre(d, c), out0 = o - d.Volumes[c.Volume].Centre;
                     if (Vector3.Dot(c.Tip, out0) < 0f) down++;
                 }
-                Assert.That(down, Is.LessThan(0.25f * d.Cards.Length), $"sprays grow out of their pad, not into it ({down} of {d.Cards.Length})");
+                // Task 7j: with cloud clumps the sprays fill the merged crown's volume (tied to the nearest twig of any pad,
+                // facing out of the crown, not out of their own pad): the cover / floater checks above hold them instead
+                if (!d.CloudClumps)
+                    Assert.That(down, Is.LessThan(0.25f * d.Cards.Length), $"sprays grow out of their pad, not into it ({down} of {d.Cards.Length})");
+                else
+                {
+                    // the oak's cloud sprays face out of their crown lobe, and their baked AO spans dark insides to a lit skin
+                    float outward = CloudFacingOut(d);
+                    Assert.That(outward, Is.GreaterThanOrEqualTo(0.65f), $"cloud sprays face out of their lobe ({outward:P0})");
+                    int dark = 0, lit = 0;
+                    foreach (ShrubLeaf c in d.Cards)
+                    {
+                        float ao = ShrubLeafShapes.CloudAo(c.Hash16);
+                        Assert.That(ao, Is.InRange(0.05f, 1f), "a baked AO in range (never black)");
+                        if (ao < 0.5f) dark++;
+                        if (ao > 0.85f) lit++;
+                    }
+                    Assert.That(dark, Is.GreaterThan(d.Cards.Length / 20), $"dark insides ({dark} of {d.Cards.Length})");
+                    Assert.That(lit, Is.GreaterThan(d.Cards.Length / 25), $"a lit skin ({lit} of {d.Cards.Length})");
+                }
             }
             finally { ReleaseMeshes(d); }
         }
@@ -1141,15 +1160,83 @@ namespace TerrainGen.Tests
                     if (Mathf.Atan2(A.y - ShrubLeafShapes.FrondDroop(c.Hash16), new Vector2(A.x, A.z).magnitude) * Mathf.Rad2Deg > 0.5f) up++;
                 }
                 ys.Sort();
-                Assert.That(lowest / h, Is.GreaterThan(0.35f), $"a clean bole (lowest frond {lowest:F1} m of {h:F1} m)");
-                Assert.That(ys[ys.Count / 10] / h, Is.GreaterThan(0.45f), "the crown mass high (10th-percentile frond height)");
+                Assert.That(lowest / h, Is.GreaterThanOrEqualTo(0.48f), $"a clean bole, about half the height (lowest frond {lowest:F1} m of {h:F1} m)");
+                Assert.That((h - lowest) / h, Is.InRange(0.38f, 0.55f), "the crown 40-50 % of the height");
                 float r0 = d.Segments[0].axisRadius0.w;
                 Assert.That(h / r0, Is.InRange(38f, 60f), "a sturdy bole: base radius ~ H/50 (the user's reference)");
                 Assert.That(d.VolumeLobes, Is.Not.Null, "per-clump crown-normal centres");
                 Assert.That(w, Is.GreaterThan(0.25f * h), "a large crown");
-                Assert.That(up, Is.LessThanOrEqualTo(0.05f * d.Cards.Length), $"fronds point up ({up} of {d.Cards.Length})");
+                // Task 7j: cloud-clump tufts rise out of the clump's skin on purpose (Cloud_HighCrownFillsClumps)
+                if (!d.CloudClumps)
+                    Assert.That(up, Is.LessThanOrEqualTo(0.05f * d.Cards.Length), $"fronds point up ({up} of {d.Cards.Length})");
             }
             finally { ReleaseMeshes(d); }
+        }
+
+        // Task 7j: the share of cloud tufts whose card face (rest normal) points away from their clump's centre (the
+        // volume's crown-normal lobe) at the card's middle: skin tufts lie along the surface, facing out
+        static float CloudFacingOut(ShrubData d)
+        {
+            Assert.That(d.VolumeLobes, Is.Not.Null, "clump centres (crown normals on)");
+            int n = 0, outward = 0;
+            foreach (ShrubLeaf c in d.Cards)
+            {
+                Vector3 mid = ShrubClumps.RestCentre(d, c) + c.Tip * (0.5f * ShrubClumps.FrondLength(d, c));
+                Vector4 lobe = d.VolumeLobes[c.Volume];
+                Vector3 r = mid - new Vector3(lobe.x, lobe.y, lobe.z);
+                if (r.sqrMagnitude < 1e-6f) continue;
+                n++;
+                if (Vector3.Dot(c.Normal, r) > 0f) outward++;
+            }
+            return n > 0 ? (float)outward / n : 0f;
+        }
+
+        // Task 7j cloud clumps ("there is none of that cloudy texture"): PineHighCrown's fronds fill its clumps' volume -
+        // the build says so, the clump checks pass over the clump surface (cover, cull sphere, on a twig of its own volume,
+        // no floaters), the baked AO spans dark insides / undersides to a lit skin, and the A/B off builds the twig-lined
+        // fronds with the shader's cloud vector 0 (the baked bits then unread). One seed.
+        [Test]
+        public void Cloud_HighCrownFillsClumps()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(HighCrownPath);
+            Assert.That(sp, Is.Not.Null, HighCrownPath);
+            Assert.That(sp.build.cloudClumps, Is.True, "PineHighCrown has cloud clumps on");
+            bool was = ShrubBuild.CloudClumpsEnabled;
+            ShrubData d = null, off = null;
+            try
+            {
+                ShrubBuild.CloudClumpsEnabled = true;
+                d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                Assert.That(d.CloudClumps, Is.True, "built as cloud clumps");
+                Assert.That(d.CardKind, Is.EqualTo(ShrubCardKind.Frond));
+                Assert.That(d.CrownArea, Is.GreaterThan(0f), "the clump field's surface area");
+                string fail = ShrubClumps.Check(d, sp.build, out var st);
+                Assert.That(fail, Is.Null, st.ToString());
+                Assert.That(st.floaters, Is.EqualTo(0), "no tuft farther than MaxCrownOffset from its twig");
+                int dark = 0, lit = 0;
+                foreach (ShrubLeaf c in d.Cards)
+                {
+                    float ao = ShrubLeafShapes.CloudAo(c.Hash16);
+                    if (ao < 0.4f) dark++;
+                    if (ao > 0.85f) lit++;
+                }
+                Assert.That(dark, Is.GreaterThan(d.Cards.Length / 10), $"dark insides / undersides ({dark} of {d.Cards.Length})");
+                Assert.That(lit, Is.GreaterThan(d.Cards.Length / 25), $"a lit skin on top ({lit} of {d.Cards.Length})");
+                float outward = CloudFacingOut(d);
+                Assert.That(outward, Is.GreaterThanOrEqualTo(0.85f), $"tufts face out of their clump centre ({outward:P0})");
+                Assert.That(ShrubLook.CloudVector(sp).x, Is.EqualTo(1f), "the shader reads the baked AO");
+                ShrubBuild.CloudClumpsEnabled = false;
+                off = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                Assert.That(off.CloudClumps, Is.False, "A/B off: the fronds along the twigs");
+                Assert.That(off.CardKind, Is.EqualTo(ShrubCardKind.Frond));
+                Assert.That(ShrubLook.CloudVector(sp), Is.EqualTo(Vector4.zero), "A/B off: the shader's old AO");
+            }
+            finally
+            {
+                ShrubBuild.CloudClumpsEnabled = was;
+                if (d != null) ReleaseMeshes(d);
+                if (off != null) ReleaseMeshes(off);
+            }
         }
 
         // "thinner towards the end, the branch part in 2 where the second part is just dead and broken": the trunk tapers

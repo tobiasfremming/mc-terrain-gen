@@ -115,7 +115,7 @@ TREE_NAMES = ["Oak", "Oak calm", "Pine formal upright", "Pine informal upright",
               "Pine literati", "Pine ancient", "Pine high crown"]
 OAK_SPECIES = 2
 TREE_COUNTS = [3, 2, 2, 2, 1, 1, 2, 2, 2]
-TREE_CROWN = [[9.5, 9.0, 10.5, 15.6], [10.8, 7.3], [6.7, 7.0], [5.0, 5.7], [8.0, 7.0], [5.0, 5.9], [6.0, 4.4], [6.0, 6.3], [5.3, 6.5]]
+TREE_CROWN = [[9.5, 9.0, 10.5, 15.6], [10.8, 7.3], [6.7, 7.0], [5.0, 5.7], [8.0, 7.0], [5.0, 5.9], [6.0, 4.4], [6.0, 6.3], [6.5, 6.0]]
 FIELD_HALF = 64.0
 TREE_SCALE = (0.75, 1.3)
 TREE_SPACING = 0.6

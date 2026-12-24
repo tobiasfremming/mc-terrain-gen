@@ -149,8 +149,9 @@ public static class ShrubClumps
         public int cards, volumes, outside, offTwig, nan, floaters;
         public float minCover, meanCover, worstOut, farCover, minFarPad, need, maxOffset;
         public ShrubCardKind kind;
+        public bool cloud;   // Task 7j: cloud clumps (the crown-style cover row)
         public override string ToString() =>
-            $"{kind} cards {cards} on {volumes} volumes | " + (kind == ShrubCardKind.Crown
+            $"{kind} cards {cards} on {volumes} volumes | " + (kind == ShrubCardKind.Crown || cloud
                 ? $"crown cover {meanCover:F2} (>= {need:F2}) max offset {maxOffset:F2} m floaters {floaters}"
                 : $"pad cover min {minCover:F2} mean {meanCover:F2} (>= {need:F2})")
             + $" | outside cull {outside} worst {worstOut * 1000f:F2} mm | off its twigs {offTwig} | NaN {nan} | far cover (keep {ShrubTreeScale.CardKeepFar}) x{farCover:F3}, worst pad x{minFarPad:F2}";
@@ -160,13 +161,14 @@ public static class ShrubClumps
     // corners and edge middles, at grow 1 and the far grow, flat and turned fully toward an eye off the crown.
     public static string Check(ShrubData d, ShrubBuildSettings s, out Stats st)
     {
-        st = new Stats { cards = d.Cards.Length, volumes = d.Volumes.Length, minCover = float.MaxValue, minFarPad = float.MaxValue, kind = d.CardKind };
+        st = new Stats { cards = d.Cards.Length, volumes = d.Volumes.Length, minCover = float.MaxValue, minFarPad = float.MaxValue, kind = d.CardKind, cloud = d.CloudClumps };
         if (d.Cards.Length == 0) return "no cards";
         string fail = null;
-        if (d.CardKind == ShrubCardKind.Crown)
+        if (d.CardKind == ShrubCardKind.Crown || d.CloudClumps)
         {
-            // Task 7c merged crown: the cover over the whole crown surface; no floating card
-            float a = 0f, fill = Mathf.Clamp(s.clumpCardFill, 0.1f, 1f);
+            // Task 7c merged crown: the cover over the whole crown surface; no floating card. Task 7j cloud clumps: the same
+            // over the clump field's surface, with the frond fill, the skin's expected share (cloudShell) of the tufts
+            float a = 0f, fill = Mathf.Clamp(d.CloudClumps ? s.frondFill : s.clumpCardFill, 0.1f, 1f);
             foreach (var c in d.Cards)
             {
                 a += CardArea(d, c) * fill;
@@ -174,6 +176,7 @@ public static class ShrubClumps
                 st.maxOffset = Math.Max(st.maxOffset, off);
                 if (off > MaxCrownOffset) st.floaters++;
             }
+            if (d.CloudClumps) a *= Mathf.Clamp(s.cloudShell, 0.3f, 1f);
             st.meanCover = st.minCover = a / Math.Max(1e-6f, d.CrownArea);
             st.need = MinCrownShare * d.CardCoverTarget;
             if (st.meanCover < st.need) fail ??= $"the crown covered x{st.meanCover:F2} < {st.need:F2}";

@@ -186,6 +186,7 @@ float4 _ShrubPrep;         // x kind (= _ShrubTreeLeaf.x: 0 lobed, 1 needle card
                            // rest offsets (= _ShrubCrown.x), z 1 = merged-crown cards (= _ShrubCrown.y), w unused
 float4 _ShrubCrownNormal;  // Task 7h (= ShrubLook.CrownNormalVector): x crown normal blend, y puffiness (the shader's), z local, w foliage calm
 StructuredBuffer<float4> _ShrubLobes;   // Task 7h: the crown-normal centre per packed volume (w 0 = none)
+float4 _ShrubCloud;        // Task 7j (= ShrubLook.CloudVector): x 1 = fronds / twig cards take the baked clump AO (hash bits 10-15)
 float4 _ShrubPrepLook;     // x _BillboardMax, y _InnerShade (the leaf material's)
 float4 _ShrubClump;        // = Shrub.shader's: x facing near, y facing far, z underside AO, w crown blend
 float4 _ShrubShade;        // = Shrub.shader's: x far-shading start (m), y end, z billboard start, w end
@@ -985,6 +986,7 @@ ShrubPrepOut ShrubPrepFrond(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shr
         o.volN = nMass;
         o.ao = lerp(1.0 - _ShrubPrepLook.y, 1.0, smoothstep(0.15, 1.0, lenLoc)) * lerp(0.6, 1.0, smoothstep(0.35, 1.0, lenCl))
              * lerp(_ShrubClump.z, 1.0, saturate(0.5 + 0.5 * nMass.y));
+        if (_ShrubCloud.x > 0.5) o.ao = (float)((hash >> 10) & 63u) * (1.0 / 63.0);   // Task 7j: the baked clump AO
     }
     return o;
 }

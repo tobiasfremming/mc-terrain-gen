@@ -122,6 +122,12 @@ public sealed class ShrubData
     // (ShrubBuild.CrownLobes: a mean shift over the crown field's blobs, kernel crownLobeRadius), or the crown box's
     // centre (no lobes: the pines). Shading only: no record or position reads it.
     public Vector4[] VolumeLobes;
+    // Task 7j cloud clumps (ShrubBuildSettings.cloudClumps): the frond / twig cards fill each foliage clump's VOLUME (a
+    // metaball field over the pads, ShrubBuild.BuildCloudField) instead of lining the twigs: a shell of tufts lying along
+    // the surface + inner tufts, each tied to its nearest twig point (localPos may sit off the twig, up to
+    // ShrubClumps.MaxCrownOffset). Hash bits 10-15 = the baked clump AO (depth into the clump x what lies above it; the
+    // shader reads it with _ShrubCloud.x on). CrownArea = the clump field's surface area. False = the old placement.
+    public bool CloudClumps;
 }
 
 // Task 7h: Twig = the oak's leafy-twig cards (frond geometry along the real twigs, cut to the spray outline in the

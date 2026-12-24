@@ -233,6 +233,9 @@ Shader "MarchingCubes/Shrub"
         // (toward the pad's attach point), w foliage wind calm; the crown-normal centre per volume (ShrubData.VolumeLobes)
         float4 _ShrubCrownNormal;
         StructuredBuffer<float4> _ShrubLobes;
+        // Task 7j cloud clumps (ShrubLook.SetTree; 0 = off): x 1 = a frond / twig card's AO is its baked clump AO (hash bits
+        // 10-15: depth into its clump x the foliage above it), y how much that AO dims the sun, z the sun-side rim
+        float4 _ShrubCloud;
     #endif
 
     #if defined(_SHRUB_INSTANCED)
@@ -985,6 +988,7 @@ Shader "MarchingCubes/Shrub"
             float ao = lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc)))
                      * lerp(0.6, 1.0, smoothstep(0.35, 1.0, length(cl)))
                      * lerp(_ShrubClump.z, 1.0, saturate(0.5 + 0.5 * nMass.y));
+            if (_ShrubCloud.x > 0.5) ao = (float)((hash >> 10) & 63u) * (1.0 / 63.0);   // Task 7j: the baked clump AO
 
             ShrubV o = (ShrubV)0;
             precise float3 pw = ShrubToWorld(p, prev);
@@ -2395,7 +2399,21 @@ Shader "MarchingCubes/Shrub"
                 float smooth = top ? (float)_LeafGloss * (1.0 - 0.6 * (float)yellowAmt) : 0.2;
                 float rough = lerp(1.0 - smooth, 0.65, far);
                 float spec = top ? ShrubSpec(n, Ld, V, rough, 0.04, specVar) * _LeafSpecular * L.shadowAttenuation * occ : 0.0;
+            #if defined(_SHRUB_TREELEAF)
+                // Task 7j cloud clumps (frond / twig cards): the baked clump AO also shades the sun (the clump's own shadow:
+                // dark insides and undersides), and the skin facing the sun gets a lit rim (the clump normal . L x skin);
+                // the light through the blade too (its 0.6 floor would make dark inner tufts glow back-lit): lerp(0.15, 1, ao)
+                half sunOcc = lerp(0.6h, 1.0h, occ);
+                if (_ShrubCloud.x > 0.5 && _ShrubTreeLeaf.x > 2.5)
+                {
+                    sunOcc = (half)(lerp(1.0 - _ShrubCloud.y, 1.0, (float)occ)
+                                    * (1.0 + _ShrubCloud.z * saturate(dot(normalize(i.volNAo.xyz), Ld)) * (float)(occ * occ)));
+                    trans *= lerp(0.15h, 1.0h, occ) / lerp(0.6h, 1.0h, occ);
+                }
+                rgb = albedo * (sun * sunOcc + SampleSH((half3)n) * occ) + L.color * trans + (half3)(L.color * spec);
+            #else
                 rgb = albedo * (sun * lerp(0.6h, 1.0h, occ) + SampleSH((half3)n) * occ) + L.color * trans + (half3)(L.color * spec);
+            #endif
                 SkyWetFilm(rain, rgb, posWS, n, nGeoV, Ld, L.color * (L.shadowAttenuation * occ), 0.8 * occ, specVar);
             #endif
                 if (_ShrubDebug > 0.5) rgb = ShrubDebugColour(i.dbg.y, i.dbg.x) * (0.35h + 0.65h * (half)saturate(dot(normalize(i.normalWS), Ld) * 0.5 + 0.5));

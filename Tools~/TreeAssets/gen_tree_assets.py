@@ -231,6 +231,11 @@ _calm['build'].update(
     knotsPerMetre=0.3, knotScarsPerMetre=0.15, sinew=0.4, ridgeDepth=0.08, buttressFlare=0.45,
     shariChance=0.05, brokenChance=0.05, jinChance=0.03)
 SPECIES['OakTreeCalm'] = _calm
+# Task 7j (the oak step, after PineHighCrown): cloud clumps on the merged crown - the twig cards fill its volume (a skin
+# of sprays along the surface + inner sprays), each with the baked clump AO; OakTree only (OakTreeCalm keeps the 7h cards)
+CLOUD = dict(cloudClumps=True, cloudShell=0.72, cloudTilt=28, cloudUnderside=0.6,
+             cloudInnerDark=0.7, cloudUnderDark=0.7, cloudSunShadow=0.85, cloudRim=0.35)
+SPECIES['OakTree']['build'].update(CLOUD, cloudUpBias=0.2)   # cloudInflate / cloudThickness: unused on the merged crown
 
 
 
@@ -497,23 +502,28 @@ for _name, _entry in (
     # large irregular high crown of long level-to-drooping limbs (CONE 0.35: a dome, not a cone; skipped whorls, lone
     # branches, uneven azimuths), a slightly flattened top; mature fronds level or drooping (frondYoungDroop 0).
     pine('HighCrown',
-         # the user's reference (a mature Scots pine, 2026-12-24): a thick straight bole (base radius ~H/50; TW 0.7 -> 1.05),
-         # clean for ~half the height, a slight lean, a few dead stubs; then 4-6 big billowing CLUMPS stacked into one
-         # cumulus crown ~0.4 H wide: few limbs (whorls every other node, 2-4, rising LA0 72 .. LA1 40, BL 0.22 so the
-         # crown stays narrow), each limb a clump - side shoots on nearly every segment (LP 0.9) ending in big pads
-         # (PR 2.1) that the fronds fill. Crown normals per clump (crownLobeRadius 2.2: the leaf volumes mean-shifted).
-         dict(R0=1, AGE0=0.3, AGE1=1, S0=0.8, S1=0.6, HT=22, TN0=20, TN1=23, TW=1.05, TT=0.94, TK=4, TUP=1.0, CB=0.55, WE=2,
-              WMIN=2, WMAX=4, AZC=0, AZS=360, AZH=2, STUB=0.4, BW=0.42, BL=0.22, BLT=0.12, CONE=0.35, LA0=72, LA1=40,
-              BK=14, BBD=30, SAG=4, UPT=12, LP=0.9, PR=2.1, APX=10, APD=0, BAL=0, AZB=180, LTP=0.88, LSEG=1.0,
-              IL0=0.7, IL1=1.35, WSK=0.15, LONE=0.3, AZJ=0.8, WSP=0.35, SV0=0.75),
-         [5, 7],                       # eight-seed check: the narrowest crowns (W 0.39 / 0.48 H), clean boles p10 56 / 52 %
-         species=dict(iterationsOverride=60),   # the template's 52 passes cover 21 trunk internodes; 23 need 56
+         # the user's reference (a mature Scots pine, 2026-12-24): a thick straight bole (base radius ~H/50; TW 1.05)
+         # clean for ~half the height with 1-3 short dead stubs (STUB 0.12, no self-pruned stubs: SV0 1), then 4-6
+         # BILLOWING CLUMPS: few limbs (a whorl every other node of 1-2, no lone branches between), each rising (LA0 58 ..
+         # LA1 35) and ending in one big rounded mass - side shoots on nearly every segment (LP 0.95) into big pads (PR 2.6)
+         # the fronds fill; dark gaps between the clumps. Crown base CB 0.64 so even the lowest limb's droop stays above
+         # half the height; CONE 0.15 keeps the upper-middle widest. Crown normals per clump (crownLobeRadius 1.8).
+         dict(R0=1, AGE0=0.3, AGE1=1, S0=0.8, S1=0.6, HT=22, TN0=20, TN1=23, TW=1.05, TT=0.94, TK=4, TUP=1.0, CB=0.64, WE=2,
+              WMIN=1, WMAX=2, AZC=0, AZS=360, AZH=2, STUB=0.12, BW=0.45, BL=0.26, BLT=0.14, CONE=0.15, LA0=58, LA1=35,
+              BK=14, BBD=30, SAG=3, UPT=12, LP=0.95, PR=2.6, APX=10, APD=0, BAL=0, AZB=180, LTP=0.88, LSEG=1.0,
+              IL0=0.7, IL1=1.35, WSK=0.0, LONE=0.0, AZJ=0.9, WSP=0.3, SV0=1.0),
+         [7, 8],                       # eight-seed check: the fewest, biggest clumps (44 / 38 pads), bole 52 / 50 %, W 0.48 / 0.44 H
+         species=dict(iterationsOverride=60,    # the template's 52 passes cover 21 trunk internodes; 23 need 56
+                      # a pine, not a broadleaf: darker, bluer needles than the other pines, little light through them
+                      leafTop=C(0.05, 0.11, 0.08), leafUnder=C(0.10, 0.17, 0.13), translucency=0.15),
          build=dict(heightRange=V(16, 28), gnarlTwistTurnsPerMetre=0.05, gnarlNoise=0.12, shariChance=0.15,
                     brokenChance=0.25, jinChance=0.2, deadApexChance=0.05,
                     frondDroop=0.12, frondYoungDroop=0.0, frondYoungShare=0.15,
-                    frondCoverage=2.3,              # the clumps read solid (pines 1.6)
-                    maxFrondCards=4400,
-                    crownNormalBlend=0.75, crownPuffiness=0.3, crownLobeRadius=2.2)),
+                    frondCoverage=2.6,              # the clumps read solid (pines 1.6)
+                    maxFrondCards=4700,             # ~40 big clumps: within the earlier HighCrown cost
+                    # Task 7j: one shading centre per clump (1.8 -> 2.6 m) and cloud clumps: the fronds fill each clump's
+                    # volume (the user: "there is none of that cloudy texture")
+                    crownNormalBlend=0.8, crownPuffiness=0.3, crownLobeRadius=2.6, **CLOUD, cloudInflate=0.8, cloudThickness=0.75, cloudUpBias=0.35)),
 ):
     SPECIES[_name] = _entry
 
