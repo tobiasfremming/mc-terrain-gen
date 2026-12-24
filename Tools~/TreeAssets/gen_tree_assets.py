@@ -113,7 +113,8 @@ SPECIES = {
             maxLeaves=26000,                # Task 7c: >= leavesOverClumps (the hybrid's near leaves); was 13000
             leavesPerSquareMetre=60,
             minLeavesPerVolume=12,
-            bladeLength=V(0.12, 0.2),       # stylized: a real 7-12 cm leaf left the crown bare (fix round 1)
+            bladeLength=V(0.22, 0.32),      # Task 7l (the user: "very small leaves floating around"): 0.12-0.2 -> 0.22-0.32,
+                                            # read as leaves at 10-40 m (fix round 1: a real 7-12 cm leaf left the crown bare)
             petioleLength=V(0.003, 0.008),
             leafSpread=V(40, 75),
             faceOutward=0.45,
@@ -189,7 +190,8 @@ SPECIES = {
             clumpCoverage=1.9,              # Task 7c (the user: "a bit more coverage"): 1.6 -> 1.9 on the merged crown
             clumpCardFill=0.38,             # gen_cluster_atlas.py: Cluster_Oak.png alpha >= 0.5 share of a card
             clumpUnderside=0.5,
-            leavesOverClumps=24000,         # Task 7c hybrid: many real leaves near (thinned 15-50 m), the cards beyond
+            leavesOverClumps=10000,         # Task 7l: 24000 -> 10000 with the bigger blades (leaf vertices not up); Task 7c hybrid:
+                                            # many real leaves near (thinned 15-50 m), the cards beyond
             maxClumpCards=3000,             # the big crowns get bigger cards (x1.5 a side), then a thinner cover
             # Task 7c (design §3 option B): one merged irregular crown - pads x 0.8 + a blob per twig end, x noise; the
             # cards and the loose leaves on its surface, lit by its blurred normal
@@ -197,6 +199,7 @@ SPECIES = {
             crownTwigBlob=V(0.55, 1.15),
             crownNoise=0.75,
             crownLeafBand=V(-0.25, 0.1),
+            crownLeafReach=True,            # Task 7l (controller ruling): loose leaves pulled in to petiole + blade of their twig
             # Task 7h (SpeedTree's methods; the user: "the circular fans look bad"): leafy-twig cards along the real
             # pad twigs instead of the crown's round cards (the frond placement and geometry, the near rows cut to the
             # spray's outline; Twig_Oak.png), the crown's loose leaves kept; crown normals from each pad's crown lobe
@@ -769,6 +772,45 @@ SPECIES['OliveTree'] = dict(
         crownNoise=0.85,
         crownLeafBand=V(-0.2, 0.1),
     ),
+)
+# Task 7l (the user 2026-12-24: "the olive trees use the old disk fan technique which looks bad"): the oak's 7h/7j path -
+# olive sprays (Twig_Olive.png, gen_twig_atlas.py --species olive) fill the merged crown's volume as cloud tufts with the
+# baked clump AO; the round Cluster_Olive.png cards (the "disk fans") are no longer built (twig cards replace the crown's
+# cards). Olive: smaller, more open masses than the oak (shorter sprays, an open spray atlas, one shading centre per
+# smaller lobe), lighter insides (a silvery tree, not a dark ball).
+SPECIES['OliveTree']['species'].update(
+    clusterCard=tex('Textures/Shrub/Twig_Olive.png'),
+    clumpFacing=V(0.0, 0.45),               # twig cards keep their direction near; toward the eye far out (the oak's)
+)
+SPECIES['OliveTree']['build'].update(
+    twigCards=True,
+    twigOutward=0.7,
+    twigHideBark=True,
+    twigLodPixelScale=1.8,
+    frondLength=V(0.6, 0.85),               # smaller masses than the oak's 0.8-1.1
+    frondCoverage=2.0,                      # open: sky through the masses (oak 2.6)
+    frondFill=0.16,                         # gen_twig_atlas.py --species olive: Twig_Olive.png mean fill 0.163
+    frondDroop=0.1,                         # olive shoots hang a little at the tip
+    frondYoungDroop=0.04,
+    frondYoungShare=0.25,
+    frondFold=0.1,
+    frondFan=V(15, 40),
+    frondRoll=80,
+    frondLevel=0.0,
+    maxFrondCards=2800,
+    crownNormalBlend=0.75,
+    crownPuffiness=0.35,
+    crownNormalLocal=0.0,
+    crownLobeRadius=1.8,                    # smaller lobes than the oak's 2.5: each mass lit on its own
+)
+SPECIES['OliveTree']['build'].update(
+    CLOUD, cloudUpBias=0.2,
+    # look round 1 (the merged crown fused every pad into one dense ball): the pads' own cloud field instead - lone pads
+    # at 0.7 of their radii, flattish (0.6), so the clumps stay separate masses with sky between (PineHighCrown's path);
+    # the loose leaves then sit on the pads (0.9-1.12 r), fewer (the sprays carry the look); lighter insides and undersides
+    crownLeafReach=True,                    # Task 7l ruling; a no-op while crownField is off (the pads' leaves sit on their twigs)
+    crownField=False, cloudInflate=0.7, cloudThickness=0.6, cloudInnerDark=0.55, cloudUnderDark=0.6,
+    leavesOverClumps=8000, maxFrondCards=2400,
 )
 
 

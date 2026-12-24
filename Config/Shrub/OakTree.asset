@@ -48,7 +48,7 @@ MonoBehaviour:
     maxLeaves: 26000
     leavesPerSquareMetre: 60
     minLeavesPerVolume: 12
-    bladeLength: {x: 0.12, y: 0.2}
+    bladeLength: {x: 0.22, y: 0.32}
     petioleLength: {x: 0.003, y: 0.008}
     leafSpread: {x: 40, y: 75}
     faceOutward: 0.45
@@ -143,7 +143,7 @@ MonoBehaviour:
     clumpCoverage: 1.9
     clumpCardFill: 0.38
     clumpUnderside: 0.5
-    leavesOverClumps: 24000
+    leavesOverClumps: 10000
     maxClumpCards: 3000
     frondLength: {x: 0.8, y: 1.1}
     frondCoverage: 2.6
@@ -160,6 +160,7 @@ MonoBehaviour:
     crownTwigBlob: {x: 0.55, y: 1.15}
     crownNoise: 0.75
     crownLeafBand: {x: -0.25, y: 0.1}
+    crownLeafReach: 1
     twigCards: 1
     twigOutward: 0.7
     twigHideBark: 1

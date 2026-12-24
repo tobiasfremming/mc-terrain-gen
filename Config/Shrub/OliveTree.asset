@@ -182,12 +182,43 @@ MonoBehaviour:
     clumpCoverage: 1.9
     clumpCardFill: 0.3
     clumpUnderside: 0.5
-    leavesOverClumps: 20000
+    leavesOverClumps: 8000
     maxClumpCards: 2400
-    crownField: 1
+    frondLength: {x: 0.6, y: 0.85}
+    frondCoverage: 2
+    frondFill: 0.16
+    frondDroop: 0.1
+    frondYoungDroop: 0.04
+    frondYoungShare: 0.25
+    frondFold: 0.1
+    frondFan: {x: 15, y: 40}
+    frondRoll: 80
+    frondLevel: 0
+    maxFrondCards: 2400
+    crownField: 0
     crownTwigBlob: {x: 0.3, y: 0.6}
     crownNoise: 0.85
     crownLeafBand: {x: -0.2, y: 0.1}
+    crownLeafReach: 1
+    twigCards: 1
+    twigOutward: 0.7
+    twigHideBark: 1
+    twigLodPixelScale: 1.8
+    crownNormalBlend: 0.75
+    crownPuffiness: 0.35
+    crownNormalLocal: 0
+    crownLobeRadius: 1.8
+    cloudClumps: 1
+    cloudInflate: 0.7
+    cloudThickness: 0.6
+    cloudShell: 0.72
+    cloudTilt: 28
+    cloudUpBias: 0.2
+    cloudUnderside: 0.6
+    cloudInnerDark: 0.55
+    cloudUnderDark: 0.6
+    cloudSunShadow: 0.85
+    cloudRim: 0.35
   barkTileMetres: 0.8
   barkTint: {r: 0.62, g: 0.61, b: 0.58, a: 1}
   youngBarkTint: {r: 0.86, g: 0.86, b: 0.82, a: 1}
@@ -222,7 +253,7 @@ MonoBehaviour:
   bladeWidthRatio: 0.36
   teethPerSide: 0
   leafShape: 3
-  clusterCard: {fileID: 2800000, guid: ec01045243929dc64bff24cf45080cc4, type: 3}
-  clumpFacing: {x: 0.2, y: 0.7}
+  clusterCard: {fileID: 2800000, guid: 96b98fa51b292da9e1d06fb645122513, type: 3}
+  clumpFacing: {x: 0, y: 0.45}
   clumpUnderAo: 0.5
   clumpCrownBlend: 0.35

@@ -758,6 +758,8 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float crownNoise = 0.75f;
     [Tooltip("Loose leaves on the crown: the band they sit in round the surface, metres (- inside, + outside).")]
     public Vector2 crownLeafBand = new Vector2(-0.25f, 0.1f);
+    [Tooltip("Task 7l: loose leaves stay on their twig - a crown leaf farther from its twig point than its petiole + blade (+ ShrubBuild.CrownLeafReachSlack) is pulled in to that reach; one that then lies deeper inside the crown than crownLeafBand's inner edge (hidden) is dropped. Off = the Task 7c rest offsets (up to ~1 m: leaves floating off the hidden twigs), bit for bit.")]
+    public bool crownLeafReach = false;
 
     // Task 7h (SpeedTree Modeler 10 methods, the leaf mesh generator and lighting pages; methods only, no SpeedTree asset):
     // leafy-twig cards for the oak, crown normals for every tree, calmer foliage. Every knob defaults off.

@@ -18,7 +18,7 @@ using UnityEngine.Rendering;
 //   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look (click to lock, Esc frees),
 //   0 / Home overview, 1-9 jump to a group (Flowers, Weeds, Straws, Hanging-head straws, Cereal stands, Mixed meadow,
 //   Shrubs, Oaks, Pines), Tab next group, L labels, F1 stats (GPU ms), F2 freeze cull, H Hi-Z occlusion, J shrubs and
-//   trees, K shrub debug, F3 shrub path, O oaks, P pines (A/B for GPU ms), V olives (Task 13; Shift+V on / off), T thatch, M mixed plot, G gust particles,
+//   trees, K shrub debug, F3 shrub path, O oaks, P pines (A/B for GPU ms), V olives (Task 13; Shift+V on / off), T thatch, M mixed plot, G gust particles, U lab light,
 //   R rebuild every bed from the current assets, Shift+B cut a big limb off the nearest oak (again: undo; Task 7f),
 //   N write a note on the plant in view (GpuFloraLab.Notes.cs; notes land in Captures/PlantNotes/notes.txt)
 public partial class GpuFloraLab : MonoBehaviour
@@ -87,6 +87,14 @@ public partial class GpuFloraLab : MonoBehaviour
     public float groveWindAzimuthDeg = 0f;
     [Tooltip("Metres: tree labels (and tree notes) within this distance of the camera.")]
     public float treeLabelDistance = 90f;
+
+    [Header("Lab light (U): softer shade under the crowns, Play only")]
+    [Tooltip("U toggles. On: the sun's shadows lighter and a sky fill added to the ambient, so trunks and the ground under the crowns stay readable. Restored when Play ends; the scene file is untouched.")]
+    public bool labLight = true;
+    [Tooltip("Sun shadow strength while the lab light is on (the scene's light has 1).")]
+    [Range(0f, 1f)] public float labShadowStrength = 0.6f;
+    [Tooltip("Extra ambient (linear colour) added to the scene's ambient probe while the lab light is on.")]
+    public Color labAmbientFill = new Color(0.16f, 0.17f, 0.18f, 1f);
 
     [Header("Labels (L) and HUD (F1)")]
     public bool showLabels = true;
@@ -568,6 +576,8 @@ public partial class GpuFloraLab : MonoBehaviour
         UpdateViewKeys();
         if (KeyDown(KeyCode.L)) showLabels = !showLabels;
         if (KeyDown(KeyCode.F1)) showStats = !showStats;
+        if (KeyDown(KeyCode.U)) labLight = !labLight;
+        ApplyLabLight();
         if (settings == null || settings.compute == null || settings.material == null) return;
         if (KeyDown(KeyCode.F2)) ToggleFreezeCull();
         if (KeyDown(KeyCode.H)) SetOcclusion(!_occlusion);
@@ -1234,8 +1244,45 @@ public partial class GpuFloraLab : MonoBehaviour
     }
 
     // ---- teardown ----
+    // ---- lab light (U): a lighter sun shadow + an ambient fill, applied while on, restored when off / Play ends ----
+    bool _labLightApplied, _labLightSaved;
+    Light _labSun;
+    float _labSunStrength;
+    UnityEngine.Rendering.SphericalHarmonicsL2 _labProbe;
+    float _labAppliedStrength; Color _labAppliedFill;
+
+    void ApplyLabLight()
+    {
+        bool want = labLight;
+        if (want && _labLightApplied && _labAppliedStrength == labShadowStrength && _labAppliedFill == labAmbientFill) return;
+        if (!want && !_labLightApplied) return;
+        RestoreLabLight();
+        if (!want) return;
+        _labSun = RenderSettings.sun;
+        if (_labSun == null)
+            foreach (var l in FindObjectsByType<Light>(FindObjectsSortMode.None))
+                if (l.type == LightType.Directional) { _labSun = l; break; }
+        _labProbe = RenderSettings.ambientProbe;
+        _labLightSaved = true;
+        if (_labSun != null) { _labSunStrength = _labSun.shadowStrength; _labSun.shadowStrength = labShadowStrength; }
+        var probe = _labProbe;
+        probe.AddAmbientLight(labAmbientFill);
+        RenderSettings.ambientProbe = probe;
+        _labLightApplied = true;
+        _labAppliedStrength = labShadowStrength; _labAppliedFill = labAmbientFill;
+    }
+
+    void RestoreLabLight()
+    {
+        if (!_labLightSaved) return;
+        if (_labSun != null) _labSun.shadowStrength = _labSunStrength;
+        RenderSettings.ambientProbe = _labProbe;
+        _labLightSaved = false; _labLightApplied = false;
+    }
+
     void OnDisable()
     {
+        RestoreLabLight();
         NotesDisable();
         _perf?.Dispose(); _perf = null;
         ReleaseFreezeCull();
@@ -1311,7 +1358,7 @@ public partial class GpuFloraLab : MonoBehaviour
                 Label(TreeLabelPos(t), TreeName(t) + NoteSuffix(TreeNoteKey(t)), treeLabelDistance, _labelStyle, _shadowStyle);
         }
         DrawNotes();
-        string keys = "0 overview  1-9 groups  Tab next  L labels  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  V olives (Shift+V on/off)  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
+        string keys = "0 overview  1-9 groups  Tab next  L labels  U lab light  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  V olives (Shift+V on/off)  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
         if (!showStats)
         {
             GUI.Label(new Rect(10, Screen.height - 26, Screen.width - 20, 22), keys, _shadowStyle);

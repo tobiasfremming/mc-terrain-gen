@@ -2099,6 +2099,11 @@ public static class ShrubBuild
         }
     }
 
+    // Task 7l crownLeafReach: the slack over petiole + blade a pulled-in crown leaf may sit from its twig point, metres;
+    // and the last build's (pulled, dropped) counts (report only; [ThreadStatic]: BuildMany runs builds on workers)
+    public const float CrownLeafReachSlack = 0.02f;
+    [System.ThreadStatic] public static (int pulled, int dropped) CrownLeafReachLast;
+
     // Loose leaves on the merged crown (the hybrid near layer; stream seed + 0xC20D0000): count leaves in the
     // crownLeafBand round the surface (outside included: a ragged edge), each tied to its nearest twig point and riding a
     // fixed rest offset from it (ShrubData.LeafOffsets); the tip runs along the surface, drooping a little; the face toward
@@ -2113,6 +2118,8 @@ public static class ShrubBuild
         float bLo = Mathf.Min(s.crownLeafBand.x, s.crownLeafBand.y), bHi = Mathf.Max(s.crownLeafBand.x, s.crownLeafBand.y);
         float jit = Mathf.Tan(Mathf.Clamp(s.faceJitter, 0f, 80f) * Mathf.Deg2Rad);
         int placed = 0, guard = 0;
+        CrownLeafReachLast = default;
+        int reachPulled = 0, reachDropped = 0;
         while (placed < count && guard++ < count * 4 + 64)
         {
             float u = rng.Range(bLo, bHi), droop = rng.Range(0f, 0.3f), lenR = rng.NextFloat(), pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
@@ -2121,6 +2128,23 @@ public static class ShrubBuild
             if (!cf.SurfacePoint(ref rng, out Vector3 sp, out Vector3 fn)) continue;
             Vector3 b = sp + fn * u;
             if (!ti.Nearest(b, out int wseg, out float t, out int v)) break;
+            float len = Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, lenR);
+            if (s.crownLeafReach)
+            {
+                // Task 7l: pull the base in to petiole + blade (+ slack) of its twig point (t quantised as CrownLeaf's);
+                // drop it if that buries it deeper inside the crown than the band's inner edge
+                Vector3 anchor = Vector3.LerpUnclamped(P[W[wseg].from], P[W[wseg].to], ShrubPack.Unorm(t, 12) / 4095f);
+                Vector3 d = b - anchor;
+                float off = d.magnitude, reach = pet + len + CrownLeafReachSlack;
+                if (off > reach)
+                {
+                    b = anchor + d * (reach / off);
+                    float depth = 0f;
+                    while (depth <= -bLo + 0.05f && cf.Sample(b + fn * depth) >= ShrubCrownField.Iso) depth += 0.05f;
+                    if (depth > -bLo) { reachDropped++; continue; }
+                    reachPulled++;
+                }
+            }
             Vector3 nb = cf.CrownNormal(sp);
             Vector3 tan = r3 - nb * Vector3.Dot(r3, nb);
             if (tan.sqrMagnitude < 1e-6f) ShrubPack.RollFrame(nb, out tan, out _);
@@ -2129,9 +2153,10 @@ public static class ShrubBuild
             Vector3 nrm = n0 - tip * Vector3.Dot(n0, tip);
             if (nrm.sqrMagnitude < 1e-8f) ShrubPack.RollFrame(tip, out _, out nrm);
             nrm.Normalize();
-            per[v].Add(CrownLeaf(V[v], wseg, t, b, tip, nrm, Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, lenR), pet, P, W, newIdx));
+            per[v].Add(CrownLeaf(V[v], wseg, t, b, tip, nrm, len, pet, P, W, newIdx));
             placed++;
         }
+        CrownLeafReachLast = (reachPulled, reachDropped);
         int minPer = Mathf.Max(1, s.minLeavesPerVolume);
         for (int v = 0; v < V.Count; v++)
         {

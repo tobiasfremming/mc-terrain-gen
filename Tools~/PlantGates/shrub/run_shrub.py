@@ -100,7 +100,8 @@ for name, rsp, dll in (('build', 'h.rsp', 'harness'), ('wind', 'w.rsp', 'wind'))
         '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"},"rollForward":"Major"}}')
     args = ['dotnet', os.path.join(OUT, dll + '.dll'), g] + ([OUT] if a.dump and name == 'build' else [])
     r = subprocess.run(args, cwd=OUT, capture_output=True, text=True)
-    print('==', name); print(r.stdout[-60000:]); print(r.stderr[-3000:])
+    # Task 7l: stdout tail -60000 -> -400000 (it cut seed 1 off a 14-seed hazel run once LEAFREACH added a line per seed)
+    print('==', name); print(r.stdout[-400000:]); print(r.stderr[-3000:])
     rc |= r.returncode
 if a.dump and not a.only == 'wind':
     seeds = a.plot_seeds.split(',') if a.plot_seeds else variant_seeds

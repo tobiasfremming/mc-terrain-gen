@@ -22,7 +22,7 @@ public static class Program {
       float rawH = skel.Nodes.Max(n => n.Position.y);
       ShrubRingOpt.Last = default;
       var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape);
-      var wf = ShrubForces.Last; var wr = ShrubRingOpt.Last;
+      var wf = ShrubForces.Last; var wr = ShrubRingOpt.Last; var lreach = ShrubBuild.CrownLeafReachLast;
       int stems = d.Segments.Count(x => x.parent < 0);
       var bg = d.BarkGeometry;
       Vector3 vc = Vector3.zero; foreach (var v in d.Volumes) vc += v.Centre; vc /= Math.Max(1, d.Volumes.Length);
@@ -36,6 +36,12 @@ public static class Program {
         bool same = d.Segments.SequenceEqual(d2.Segments) && d.Leaves.SequenceEqual(d2.Leaves) && d.Parts.SequenceEqual(d2.Parts) && d.Cards.SequenceEqual(d2.Cards) && d.Volumes.SequenceEqual(d2.Volumes) && d.BarkGeometry.Positions.SequenceEqual(d2.BarkGeometry.Positions) && d.BarkGeometry.Indices.SequenceEqual(d2.BarkGeometry.Indices);
         Console.WriteLine("     deterministic " + same + "  bytes seg " + d.Segments.Length*80 + " leaves " + d.Leaves.Length*32 + " vols " + d.Volumes.Length*80 + " leafSize " + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeaf>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegment>() + "/" + System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeafVolume>()); }
       Console.WriteLine("     digest " + Digest(d).ToString("X16"));
+      // Task 7l: loose leaves beyond their reach (base farther from its twig point than blade + the species' longest
+      // petiole, and + CrownLeafReachSlack), their count and area (sum of blade^2), and crownLeafReach's pulls / drops
+      { int beyond = 0, beyondSlack = 0; double area = 0;
+        foreach (var L in d.Leaves) { float dist = (d.Volumes[L.Volume].AttachPoint + L.localPos - d.Segments[L.Segment].PointAt(L.T)).magnitude;
+          float r = L.BladeLength + s.petioleLength.y; if (dist > r) beyond++; if (dist > r + ShrubBuild.CrownLeafReachSlack) beyondSlack++; area += (double)L.BladeLength * L.BladeLength; }
+        Console.WriteLine($"     LEAFREACH loose leaves {d.Leaves.Length} area(sum L^2) {area:F1} m^2 | beyond blade + petiole {beyond} ({100.0 * beyond / Math.Max(1, d.Leaves.Length):F1} %), beyond + {ShrubBuild.CrownLeafReachSlack} m slack {beyondSlack} | crownLeafReach {s.crownLeafReach} pulled {lreach.pulled} dropped {lreach.dropped}"); }
       // Task 7i: geometry forces / collision and adaptive rings of this build (0 when off)
       Console.WriteLine($"     WOOD7I forces turned {wf.turned} cut {wf.cut} collide {wf.collisions} stopped {wf.stopped} lobes {wf.lobes} max turn {wf.maxTurnDeg:F1} deg | rings LOD0+1 {wr.rings} candidates {wr.candidates} removed {wr.removed} | ends touching another limb {NearEnds(d)}");
       if (Environment.GetEnvironmentVariable("SHRUB_MESHDUMP") is string md && md.Length > 0 && seed == vseeds[0]) MeshDump(d, s, skel, seed, md);

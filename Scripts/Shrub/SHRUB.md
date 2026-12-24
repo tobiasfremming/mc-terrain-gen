@@ -443,6 +443,24 @@ For the fire / wood-breaking tool (another session's consumer is written against
   floaters); the harness CLUMPS row prints `crown cover ... floaters`. Tests (UNRUN): `Cloud_HighCrownFillsClumps` (and
   >= 85 % of tufts face out of their lobe centre), `Twig_OakSpraysAlongTwigs` (oak: >= 65 % face out, AO in 0.05-1, dark + lit).
 
+## Olive cloud crown, loose leaves on their twigs (GPU trees plan 2026-12-23, Task 7l)
+
+- **The olive is on the cloud path.** OliveTree uses twigCards + cloudClumps with its own spray atlas,
+  `Textures/Shrub/Twig_Olive.png`. Bake it with `Tools~/ShrubTextures/gen_twig_atlas.py --species olive`.
+  - Each cell is an olive spray: opposite lanceolate leaves, about a third of them turned over (the silver underside); fill 0.163.
+  - The round Cluster_Olive.png cards (the "disk fans") are no longer built. The atlas stays on disk, unused.
+  - crownField is off for the olive. The tufts fill the pads' own cloud field (cloudInflate 0.7, cloudThickness 0.6), as on
+    PineHighCrown, so the clumps stay separate masses with sky between them.
+- **`crownLeafReach`** (a ShrubBuildSettings bool; default off = the Task 7c rest offsets, bit for bit). On the merged crown,
+  a loose leaf farther from its twig point than petiole + blade + `ShrubBuild.CrownLeafReachSlack` (0.02 m) is pulled in
+  to that reach.
+  - If the pull leaves it deeper inside the crown than `crownLeafBand`'s inner edge, it is dropped and re-drawn (the
+    placement loop's guard allows count x 4 tries).
+  - It is on for OakTree, OakTreeCalm and OliveTree. On the olive it is a no-op while crownField is off: those leaves
+    already sit on their twigs.
+  - The harness `LEAFREACH` row reports the leaves beyond reach, their count and area (sum of L^2), and the pulls and drops.
+- **The oak's loose leaves** (OakTree, OakTreeCalm): bladeLength 0.12-0.2 -> 0.22-0.32 m, leavesOverClumps 24000 -> 10000.
+
 ## Bark tubes (`barkMode = Tubes`, keyword `_SHRUB_TUBE`)
 
 - **Strands** (`ShrubBuild.BuildTubes`, after the LOD0 sweep): every axis chain cut into runs of <= 4 consecutive segments.
