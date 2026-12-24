@@ -808,6 +808,15 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float cloudSunShadow = 0.85f;
     [Tooltip("Shader: the lit rim, the extra sun on the clump's skin where its clump normal faces the sun, 0..1.")]
     [Range(0f, 1f)] public float cloudRim = 0.35f;
+    // Task 7m (the user: "the cloudy crown on the pine is too round and it doesn't read as pine"; traced from a Scots pine
+    // photo, Tools~/TreeTrace): layered, flat-bottomed, ragged pine masses. All off by default (every other species is
+    // bit for bit the build before). The pads' cloud field only (not the merged crown).
+    [Tooltip("Flat-bottomed clumps: each pad's blob in the cloud field is turned to world up (its heading kept, the limb's pitch and roll dropped) and its underside squashed to (1 - this) x its upper half: a flat underside under a domed top, the layered shelves of an old pine. 0 = off (the pad's own frame, round).")]
+    [Range(0f, 0.9f)] public float cloudFlatBase = 0f;
+    [Tooltip("Ragged rims: this share of the skin tufts round a clump's rim (where its surface faces sideways) stand out of the surface (up to ~70 deg) and reach past the outline, up to 1.4 x as long: sprays poking out, not a smooth shell. 0 = off.")]
+    [Range(0f, 1f)] public float cloudRagged = 0f;
+    [Tooltip("Layered clumps: horizontal sky gaps cut through the cloud field at seeded heights about this far apart (metres; each gap ~0.35 x this thick, tilted and broken up by noise, so it never slices the whole crown at once): the masses above each gap get a flat underside and stand apart as layers. 0 = off.")]
+    public float cloudLayerGap = 0f;
 
     [Header("Foliage wind (off: foliageWindCalm 0; Task 7h, pines)")]
     [Tooltip("Calmer foliage: share of the twig's own wind turn (beyond its pad's branch) the leaves, cards and fronds no longer follow, and of the leaf flutter, 0..1. The trunk, the limbs and the bark move exactly as before; the card bases stay on their twigs.")]

@@ -116,13 +116,13 @@ MonoBehaviour:
 
     #define TUP 1
 
-    #define CB 0.64
+    #define CB 0.5
 
     #define WE 2
 
     #define WMIN 1
 
-    #define WMAX 2
+    #define WMAX 3
 
     #define AZC 0
 

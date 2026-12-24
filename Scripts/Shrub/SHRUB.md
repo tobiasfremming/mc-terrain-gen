@@ -461,6 +461,31 @@ For the fire / wood-breaking tool (another session's consumer is written against
   - The harness `LEAFREACH` row reports the leaves beyond reach, their count and area (sum of L^2), and the pulls and drops.
 - **The oak's loose leaves** (OakTree, OakTreeCalm): bladeLength 0.12-0.2 -> 0.22-0.32 m, leavesOverClumps 24000 -> 10000.
 
+## Layered pine masses, traced from a photo (GPU trees plan 2026-12-23, Task 7m; PineHighCrown)
+
+- **Why:** the 7j cloud crown read as round, smooth broadleaf balls (the user: "too round and it doesn't read as pine").
+  A Scots pine photo was traced (`Tools~/TreeTrace/trace.py`, target `targets/pine_highcrown.json`, overlay
+  `targets/pine_highcrown_overlay.png`) and PineHighCrown scored and tuned against its measures (`score.py`). The aim is
+  the photo's character, every seed different, not one seed copying its outline.
+- **Three knobs, all off by default** (the pads' cloud field only; the merged crown, i.e. the oak, never reads the first and the last):
+  - `cloudFlatBase` (0..0.9): each pad's blob is turned to world up (its heading kept, the limb's pitch and roll dropped).
+    Its underside is squashed to (1 - this) x its upper half (`ShrubCrownField.Blob.under`). The result is a flat underside under a domed top.
+  - `cloudLayerGap` (m): seeded horizontal sky gaps about this far apart cut through the cloud field
+    (`ShrubCrownField.LayerGaps`, a multiplier after the noise).
+    - Each gap's top is a plane tilted up to 6 deg: the mass above it gets a flat underside.
+    - Its bottom hangs 0.35 x gap lower, minus billows: the mass below keeps a lumpy top.
+    - A 2D noise opens each gap over only about 60 % of the crown, so it never slices the whole crown.
+  - `cloudRagged` (0..1): this share of the rim tufts (the surface facing sideways) rise toward `CloudRaggedTilt` (70 deg)
+    and grow up to 1.4 x as long, their middle just outside the skin: sprays poking past the outline.
+    - The choice is hashed, so it makes no extra random draws.
+- **Dark undersides** come from the existing baked AO (`cloudUnderDark`: the foliage above a tuft). A flat shelf has
+  the whole mass above its underside.
+- **Tools:**
+  - `render_side.py` draws a harness dump like the photo (orthographic, level, white background, box-filtered to the
+    photo's pixel height). It is an OFFLINE APPROXIMATION of the Unity look.
+  - `score.py` = render -> trace -> a weighted distance to the target (terms and weights in its docstring).
+  - The harness's `SHRUB_DUMPONLY=1,2,3` (with a dump folder) builds and dumps only those seeds: the fast tuning loop.
+
 ## Bark tubes (`barkMode = Tubes`, keyword `_SHRUB_TUBE`)
 
 - **Strands** (`ShrubBuild.BuildTubes`, after the LOD0 sweep): every axis chain cut into runs of <= 4 consecutive segments.

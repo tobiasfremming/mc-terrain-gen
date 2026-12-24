@@ -20,7 +20,9 @@ public sealed class ShrubCrownField
     public const float PadShrink = 0.8f, PadWeight = 0.9f;
     const float NoiseCellA = 2.2f, NoiseCellB = 0.9f;
 
-    public struct Blob { public Vector3 centre; public Quaternion rot; public Vector3 radii; public float weight; }
+    // under (Task 7m, cloudFlatBase): > 0 = the blob's vertical radius below its centre (its local -y) is under x radii.y:
+    // a flat underside. 0 = a plain ellipsoid (every older field).
+    public struct Blob { public Vector3 centre; public Quaternion rot; public Vector3 radii; public float weight; public float under; }
 
     Vector3 _lo; int _nx, _ny, _nz; float[] _f;
     Vector3 _blo; int _bx, _by, _bz; float[] _fb;
@@ -29,7 +31,8 @@ public sealed class ShrubCrownField
     public float Area { get; private set; }            // the iso surface's area estimate, m^2 (exposed voxel faces / 1.5)
     public int SurfaceVoxels => _surface.Count;
 
-    public static ShrubCrownField Build(List<Blob> blobs, float noise, uint seed)
+    // mul (Task 7m, cloudLayerGap): the field x mul(p) after the noise (null = none: every older field)
+    public static ShrubCrownField Build(List<Blob> blobs, float noise, uint seed, Func<Vector3, float> mul = null)
     {
         var cf = new ShrubCrownField();
         if (blobs == null || blobs.Count == 0) return cf;
@@ -50,13 +53,15 @@ public sealed class ShrubCrownField
             int z0 = Mathf.Max(0, Mathf.FloorToInt((b.centre.z - e.z - lo.z) / Cell)), z1 = Mathf.Min(nz - 1, Mathf.CeilToInt((b.centre.z + e.z - lo.z) / Cell));
             Quaternion inv = new Quaternion(-b.rot.x, -b.rot.y, -b.rot.z, b.rot.w);
             Vector3 ir = new Vector3(1f / Mathf.Max(b.radii.x, 1e-3f), 1f / Mathf.Max(b.radii.y, 1e-3f), 1f / Mathf.Max(b.radii.z, 1e-3f));
+            float irDown = b.under > 0f ? ir.y / Mathf.Max(b.under, 0.05f) : ir.y;
             for (int z = z0; z <= z1; z++)
                 for (int y = y0; y <= y1; y++)
                     for (int x = x0; x <= x1; x++)
                     {
                         Vector3 p = lo + new Vector3(x, y, z) * Cell;
                         Vector3 l = inv * (p - b.centre);
-                        float d2 = l.x * l.x * ir.x * ir.x + l.y * l.y * ir.y * ir.y + l.z * l.z * ir.z * ir.z;
+                        float iy = l.y < 0f ? irDown : ir.y;
+                        float d2 = l.x * l.x * ir.x * ir.x + l.y * l.y * iy * iy + l.z * l.z * ir.z * ir.z;
                         if (d2 >= 1f) continue;
                         float k = 1f - d2;
                         f[(z * ny + y) * nx + x] += b.weight * k * k * k;
@@ -77,10 +82,57 @@ public sealed class ShrubCrownField
                         f[i] *= Mathf.Max(0f, 1f + noise * n);
                     }
         }
+        if (mul != null)
+            for (int z = 0; z < nz; z++)
+                for (int y = 0; y < ny; y++)
+                    for (int x = 0; x < nx; x++)
+                    {
+                        int i = (z * ny + y) * nx + x;
+                        if (f[i] <= 0f) continue;
+                        f[i] *= Mathf.Max(0f, mul(lo + new Vector3(x, y, z) * Cell));
+                    }
         cf.FindSurface();
         cf.BuildBlur();
         return cf;
     }
+
+    // Task 7m (cloudLayerGap): horizontal sky gaps through a crown spanning heights lo..hi, about `gap` metres apart (the
+    // first 0.5-1 gap above lo, then x0.75-1.25 each), seeded. A gap's top is a plane (tilted up to 6 deg toward a seeded
+    // azimuth): the mass above it gets a flat underside. Its bottom hangs 0.35 x gap lower, minus billows (value noise,
+    // 1.8 m cells, up to 0.25 x gap) so the mass below keeps a lumpy top. A gap is open only where a 2D value noise (3 m
+    // cells) is above -0.25 (about 60 % of the crown), so it breaks up and never slices the whole crown at once. Returns
+    // the field multiplier: 1 - 0.97 x (inside a gap, smoothed over 0.15 m at each edge) x open.
+    public static Func<Vector3, float> LayerGaps(float lo, float hi, float gap, uint seed)
+    {
+        var hs = new List<float>(); var tilt = new List<Vector2>();
+        float h = lo + gap * (0.5f + 0.5f * Hash01(seed, 1u));
+        for (uint k = 0; h < hi - 0.3f * gap && k < 64; k++)
+        {
+            hs.Add(h);
+            float a = 2f * Mathf.PI * Hash01(seed, 100u + k), t = Mathf.Tan(6f * Mathf.Deg2Rad) * Hash01(seed, 200u + k);
+            tilt.Add(new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * t);
+            h += gap * (0.75f + 0.5f * Hash01(seed, 300u + k));
+        }
+        float thick = 0.35f * gap, billow = 0.25f * gap, soft = 0.15f;
+        uint sb = ShrubCore.Hash(seed, 0x6A9B1u), so = ShrubCore.Hash(seed, 0x6A9B2u);
+        return p =>
+        {
+            float m = 1f;
+            for (int k = 0; k < hs.Count; k++)
+            {
+                float top = hs[k] + tilt[k].x * p.x + tilt[k].y * p.z;
+                if (p.y > top + soft || p.y < top - thick - billow - soft) continue;
+                float open = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((ValueNoise(new Vector3(p.x / 3f, 7.31f * k, p.z / 3f), so) + 0.25f) / 0.2f));
+                if (open <= 0f) continue;
+                float bot = top - thick - billow * (0.5f + 0.5f * ValueNoise(p / 1.8f, sb));
+                float inside = Mathf.Clamp01((top + soft - p.y) / (2f * soft)) * Mathf.Clamp01((p.y - bot + soft) / (2f * soft));
+                m *= 1f - 0.97f * inside * open;
+            }
+            return m;
+        };
+    }
+
+    static float Hash01(uint seed, uint k) => (ShrubCore.Hash(seed, k) >> 8) * (1f / 16777216f);
 
     static Vector3 Extent(in Blob b)
     {

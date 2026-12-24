@@ -582,8 +582,10 @@ for _name, _entry in (
          # LA1 35) and ending in one big rounded mass - side shoots on nearly every segment (LP 0.95) into big pads (PR 2.6)
          # the fronds fill; dark gaps between the clumps. Crown base CB 0.64 so even the lowest limb's droop stays above
          # half the height; CONE 0.15 keeps the upper-middle widest. Crown normals per clump (crownLobeRadius 1.8).
-         dict(R0=1, AGE0=0.3, AGE1=1, S0=0.8, S1=0.6, HT=22, TN0=20, TN1=23, TW=1.05, TT=0.94, TK=4, TUP=1.0, CB=0.64, WE=2,
-              WMIN=1, WMAX=2, AZC=0, AZS=360, AZH=2, STUB=0.12, BW=0.45, BL=0.26, BLT=0.14, CONE=0.15, LA0=58, LA1=35,
+         # Task 7m (traced from the photo, Tools~/TreeTrace, tuned against score.py): crown base CB 0.64 -> 0.5 (the trace's
+         # crown starts at 0.37 H: the lowest shelves hang below the base), whorls of 1-3 limbs (WMAX 2 -> 3: more shelves)
+         dict(R0=1, AGE0=0.3, AGE1=1, S0=0.8, S1=0.6, HT=22, TN0=20, TN1=23, TW=1.05, TT=0.94, TK=4, TUP=1.0, CB=0.5, WE=2,
+              WMIN=1, WMAX=3, AZC=0, AZS=360, AZH=2, STUB=0.12, BW=0.45, BL=0.26, BLT=0.14, CONE=0.15, LA0=58, LA1=35,
               BK=14, BBD=30, SAG=3, UPT=12, LP=0.95, PR=2.6, APX=10, APD=0, BAL=0, AZB=180, LTP=0.88, LSEG=1.0,
               IL0=0.7, IL1=1.35, WSK=0.0, LONE=0.0, AZJ=0.9, WSP=0.3, SV0=1.0),
          [7, 8],                       # eight-seed check: the fewest, biggest clumps (44 / 38 pads), bole 52 / 50 %, W 0.48 / 0.44 H
@@ -594,10 +596,14 @@ for _name, _entry in (
                     brokenChance=0.25, jinChance=0.2, deadApexChance=0.05,
                     frondDroop=0.12, frondYoungDroop=0.0, frondYoungShare=0.15,
                     frondCoverage=2.6,              # the clumps read solid (pines 1.6)
-                    maxFrondCards=4700,             # ~40 big clumps: within the earlier HighCrown cost
+                    maxFrondCards=4400,             # Task 7m: 4700 -> 4400 (the extra limbs' bark; 15 m stays under the oak)
+                    leavesOverClumps=400,           # Task 7m: 1200 -> 400 (loose needles stood above the flat shelves)
                     # Task 7j: one shading centre per clump (1.8 -> 2.6 m) and cloud clumps: the fronds fill each clump's
                     # volume (the user: "there is none of that cloudy texture")
-                    crownNormalBlend=0.8, crownPuffiness=0.3, crownLobeRadius=2.6, **CLOUD, cloudInflate=0.8, cloudThickness=0.75, cloudUpBias=0.35)),
+                    crownNormalBlend=0.8, crownPuffiness=0.3, crownLobeRadius=2.6, **CLOUD, cloudUpBias=0.35,
+                    # Task 7m (the user: "too round and it doesn't read as pine"): layered, flat-bottomed, ragged masses -
+                    # coordinate descent on the trace score (seeds 1-4, views 0/90): 0.995 -> 0.724
+                    cloudInflate=0.95, cloudThickness=1.0, cloudFlatBase=0.7, cloudLayerGap=4, cloudRagged=0.5)),
 ):
     SPECIES[_name] = _entry
 

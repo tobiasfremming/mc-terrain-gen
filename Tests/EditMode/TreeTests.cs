@@ -1303,8 +1303,10 @@ namespace TerrainGen.Tests
                     if (Mathf.Atan2(A.y - ShrubLeafShapes.FrondDroop(c.Hash16), new Vector2(A.x, A.z).magnitude) * Mathf.Rad2Deg > 0.5f) up++;
                 }
                 ys.Sort();
-                Assert.That(lowest / h, Is.GreaterThanOrEqualTo(0.48f), $"a clean bole, about half the height (lowest frond {lowest:F1} m of {h:F1} m)");
-                Assert.That((h - lowest) / h, Is.InRange(0.38f, 0.55f), "the crown 40-50 % of the height");
+                // Task 7m: the traced photo's crown starts at 0.37 H (its lowest shelves hang below the crown base; offline,
+                // seed 7: lowest frond 0.37 H, crown 0.63 H) - was >= 0.48 and 0.38-0.55 (the 7h reading of the reference)
+                Assert.That(lowest / h, Is.GreaterThanOrEqualTo(0.33f), $"a clean bole, over a third of the height (lowest frond {lowest:F1} m of {h:F1} m)");
+                Assert.That((h - lowest) / h, Is.InRange(0.45f, 0.68f), "the crown about half to two thirds of the height");
                 float r0 = d.Segments[0].axisRadius0.w;
                 Assert.That(h / r0, Is.InRange(38f, 60f), "a sturdy bole: base radius ~ H/50 (the user's reference)");
                 Assert.That(d.VolumeLobes, Is.Not.Null, "per-clump crown-normal centres");
@@ -1366,7 +1368,10 @@ namespace TerrainGen.Tests
                 Assert.That(dark, Is.GreaterThan(d.Cards.Length / 10), $"dark insides / undersides ({dark} of {d.Cards.Length})");
                 Assert.That(lit, Is.GreaterThan(d.Cards.Length / 25), $"a lit skin on top ({lit} of {d.Cards.Length})");
                 float outward = CloudFacingOut(d);
-                Assert.That(outward, Is.GreaterThanOrEqualTo(0.85f), $"tufts face out of their clump centre ({outward:P0})");
+                // Task 7m: the layer gaps' flat undersides and the ragged rim sprays face away from the lobe centre less often
+                // (offline, seed 7: 82 %; 94 % before); 0.85 still holds for a round cloud build
+                float wantOut = sp.build.cloudLayerGap > 0f || sp.build.cloudRagged > 0f ? 0.75f : 0.85f;
+                Assert.That(outward, Is.GreaterThanOrEqualTo(wantOut), $"tufts face out of their clump centre ({outward:P0})");
                 Assert.That(ShrubLook.CloudVector(sp).x, Is.EqualTo(1f), "the shader reads the baked AO");
                 ShrubBuild.CloudClumpsEnabled = false;
                 off = ShrubBuild.Build(sp, sp.variantSeeds[0]);

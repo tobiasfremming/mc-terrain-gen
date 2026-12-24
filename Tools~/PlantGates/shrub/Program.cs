@@ -12,6 +12,16 @@ public static class Program {
     // default build (ShrubBuild.ShellCoreEnabled false since 2026-12-22). WindProg runs the default build.
     ShrubBuild.ShellCoreEnabled = true;
     uint[] vseeds = Species.VariantSeeds();
+    // Task 7m: SHRUB_DUMPONLY=1,2,3 (with a dump folder) builds and dumps only those seeds, printing the TREECOST7D row: the
+    // fast loop of the trace tuning (Tools~/TreeTrace); no checks, no determinism, no digests
+    if (Environment.GetEnvironmentVariable("SHRUB_DUMPONLY") is string dumpOnly && dumpOnly.Length > 0 && args.Length > 1) {
+      foreach (string t in dumpOnly.Split(',')) { uint seed = uint.Parse(t);
+        var skel = TurtleInterpreter.Build(new LSystemRewriter().Rewrite(g, Species.Iterations(g), seed, 0u), ShrubBuild.Turtle);
+        var d = ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape);
+        Console.WriteLine($"seed {seed} H {d.Height:F2} W {d.Width:F2} cards {d.Cards.Length} leaves {d.Leaves.Length}"); TreeCost7d(d, s);
+        Dump(d, args[1] + "/dump_" + seed + ".txt"); }
+      return 0;
+    }
     var seeds = new List<uint>(); for (uint i = 1; i <= 8; i++) seeds.Add(i); foreach (uint v in vseeds) if (!seeds.Contains(v)) seeds.Add(v);
     ulong firstDigest = 0;
     Console.WriteLine("seed  rawH  fit  H    W    stems gSeg tSeg vols leaves bVerts bTris maxLvl maxDepth stray lean minY trunc  leafVolMin/Max");

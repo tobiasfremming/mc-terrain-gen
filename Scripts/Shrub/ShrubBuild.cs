@@ -1985,21 +1985,51 @@ public static class ShrubBuild
     // radius, all x cloudInflate / CloudIsoShare (a lone blob's iso surface sits at CloudIsoShare of its radii), weight 1,
     // x crownNoise (ShrubCrownField's noise: bumps, billows); stream seed ^ 0xC10D0F1E. Pads closer than about their size
     // merge into one mass; separate limbs stay separate masses with sky between them.
+    // Task 7m (traced from a Scots pine photo, Tools~/TreeTrace; all off by default): cloudFlatBase turns each pad's blob
+    // to world up (heading kept) and squashes its underside to (1 - cloudFlatBase) x its upper half - flat-bottomed,
+    // domed shelves; cloudLayerGap cuts seeded, tilted, broken horizontal sky gaps through the field
+    // (ShrubCrownField.LayerGaps) so the masses stand apart as layers, each with a flat underside.
     public const float CloudIsoShare = 0.5745f;   // (1 - d^2)^3 = ShrubCrownField.Iso at weight 1
     public const float CloudFallbackAo = 0.6f;    // the baked AO of twig-lined cards when a cloud build falls back (no clump surface)
     public const float CloudMaxRoll = 30f;        // degrees: a tuft's roll off the surface (frondRoll, capped: the skin faces out)
+    public const float CloudRaggedTilt = 70f;     // degrees: Task 7m cloudRagged, the rise a rim spray is pulled toward (x0.85)
     static ShrubCrownField BuildCloudField(List<WVolume> V, ShrubBuildSettings s, uint seed)
     {
         var blobs = new List<ShrubCrownField.Blob>();
         float k = Mathf.Clamp(s.cloudInflate, 0.4f, 1.6f) / CloudIsoShare, thick = Mathf.Clamp(s.cloudThickness, 0.1f, 1.5f);
+        float flat = Mathf.Clamp(s.cloudFlatBase, 0f, 0.9f);
+        float yLo = float.MaxValue, yHi = float.MinValue;
         foreach (WVolume vol in V)
         {
             if (!vol.clump) continue;
             float rh = 0.5f * (vol.radii.x + vol.radii.z);
             var r = new Vector3(vol.radii.x, Mathf.Max(vol.radii.y, thick * rh), vol.radii.z) * k;
-            blobs.Add(new ShrubCrownField.Blob { centre = vol.centre, rot = vol.rot, radii = r, weight = 1f });
+            if (flat > 0f)
+            {
+                // Task 7m cloudFlatBase: the pad's heading kept, turned to world up; the underside squashed
+                blobs.Add(new ShrubCrownField.Blob { centre = vol.centre, rot = YawOnly(vol.rot), radii = r, weight = 1f, under = 1f - flat });
+                yLo = Mathf.Min(yLo, vol.centre.y - r.y * (1f - flat)); yHi = Mathf.Max(yHi, vol.centre.y + r.y);
+            }
+            else
+            {
+                blobs.Add(new ShrubCrownField.Blob { centre = vol.centre, rot = vol.rot, radii = r, weight = 1f });
+                yLo = Mathf.Min(yLo, vol.centre.y - r.y); yHi = Mathf.Max(yHi, vol.centre.y + r.y);
+            }
         }
-        return ShrubCrownField.Build(blobs, Mathf.Clamp01(s.crownNoise), seed ^ 0xC10D0F1Eu);
+        System.Func<Vector3, float> gaps = s.cloudLayerGap > 0f && blobs.Count > 0
+            ? ShrubCrownField.LayerGaps(yLo, yHi, Mathf.Max(0.5f, s.cloudLayerGap), seed ^ 0x1A7E2u) : null;
+        return ShrubCrownField.Build(blobs, Mathf.Clamp01(s.crownNoise), seed ^ 0xC10D0F1Eu, gaps);
+    }
+
+    // Task 7m: a rotation's heading only (its forward projected on the ground; its right when it points straight up/down)
+    static Quaternion YawOnly(Quaternion q)
+    {
+        Vector3 f = q * Vector3.forward;
+        Vector2 h = new Vector2(f.x, f.z);
+        if (h.sqrMagnitude < 1e-6f) { Vector3 rgt = q * Vector3.right; h = new Vector2(-rgt.z, rgt.x); }
+        if (h.sqrMagnitude < 1e-12f) return Quaternion.identity;
+        float yaw = Mathf.Atan2(h.x, h.y);
+        return new Quaternion(0f, Mathf.Sin(0.5f * yaw), 0f, Mathf.Cos(0.5f * yaw));
     }
 
     // Tufts in the clump field (stream seed + 0xC10D0000), frond / twig cards (ShrubFrondVertex's record, unchanged):
@@ -2015,6 +2045,9 @@ public static class ShrubBuild
     //   AO      baked in hash bits 10-15: (1 - cloudInnerDark x depth / 1.2 m) x (1 - cloudUnderDark x (1 - e^(-above / 1 m)))
     //           with depth = the middle's distance to the surface along the normal and above = the foliage straight above it
     //           (both marched in the field); droop in bits 4-9 as every frond's
+    //   ragged  Task 7m cloudRagged (0 = off, no draw changes): a skin tuft on the rim (|normal.y| < 0.75, full below 0.25)
+    //           is, with chance cloudRagged x rim (hashed, no extra draws), pulled to rise CloudRaggedTilt x 0.85 out of the
+    //           surface, up to 1.4 x as long, its middle 0.1 L outside the skin: a spray poking past the outline
     static void PlaceCloudTufts(ShrubCrownField cf, TwigIndex ti, List<WVolume> V, ShrubBuildSettings s, List<Vector3> P,
                                 List<WSeg> W, int[] newIdx, uint seed, float droop, List<ShrubLeaf> cards, out float coverScale)
     {
@@ -2037,6 +2070,7 @@ public static class ShrubBuild
         float under0 = Mathf.Clamp01(s.cloudUnderside), tilt0 = Mathf.Clamp(s.cloudTilt, 0f, 80f) * Mathf.Deg2Rad;
         float upBias = Mathf.Clamp01(s.cloudUpBias), rollMax = Mathf.Min(Mathf.Abs(s.frondRoll), CloudMaxRoll) * Mathf.Deg2Rad, fold = Mathf.Clamp(s.frondFold, 0f, 0.5f);
         float innerDark = Mathf.Clamp01(s.cloudInnerDark), underDark = Mathf.Clamp01(s.cloudUnderDark);
+        float rag = Mathf.Clamp01(s.cloudRagged);
         float rank0 = Hash01(Hash(seed, 0xC10DC10Du));
         int guard = 0;
         while (acc < target && cards.Count < cap && guard++ < 400000)
@@ -2062,6 +2096,17 @@ public static class ShrubBuild
             if (T.sqrMagnitude < 1e-8f) ShrubPack.RollFrame(n, out T, out _);
             T.Normalize();
             float th = Mathf.Min(tilt0 * tiltR * (inner ? 2f : 1f), 80f * Mathf.Deg2Rad);
+            if (rag > 0f && !inner)
+            {
+                // Task 7m cloudRagged: a rim tuft (the surface facing sideways) stands out and reaches past the outline
+                float rim = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((0.75f - Mathf.Abs(n.y)) / 0.5f));
+                if (Hash01(Hash(seed, 0xC10DA000u + (uint)guard)) < rag * rim)
+                {
+                    th = Mathf.Lerp(th, CloudRaggedTilt * Mathf.Deg2Rad, 0.85f);
+                    L *= 1f + 0.4f * Hash01(Hash(seed, 0xC10DB000u + (uint)guard));
+                    mid = sp + fn * (0.1f * L);
+                }
+            }
             Vector3 A = (T * Mathf.Cos(th) + n * Mathf.Sin(th)).normalized;
             Vector3 N = n - A * Vector3.Dot(n, A);
             N = N.sqrMagnitude > 1e-8f ? N.normalized : T;
