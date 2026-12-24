@@ -112,10 +112,10 @@ def shrubs():
 
 # ---- the grove (GPU trees plan 2026-12-23, Task 11; GpuFloraLayout.AddStand) ----
 TREE_NAMES = ["Oak", "Oak calm", "Pine formal upright", "Pine informal upright", "Pine slanting", "Pine windswept",
-              "Pine literati", "Pine ancient"]
+              "Pine literati", "Pine ancient", "Pine high crown"]
 OAK_SPECIES = 2
-TREE_COUNTS = [3, 2, 2, 2, 1, 1, 2, 2]
-TREE_CROWN = [[9.5, 9.0, 10.5, 15.6], [10.8, 7.3], [6.7, 7.0], [5.0, 5.7], [8.0, 7.0], [5.0, 5.9], [6.0, 4.4], [6.0, 6.3]]
+TREE_COUNTS = [3, 2, 2, 2, 1, 1, 2, 2, 2]
+TREE_CROWN = [[9.5, 9.0, 10.5, 15.6], [10.8, 7.3], [6.7, 7.0], [5.0, 5.7], [8.0, 7.0], [5.0, 5.9], [6.0, 4.4], [6.0, 6.3], [5.3, 6.5]]
 FIELD_HALF = 64.0
 TREE_SCALE = (0.75, 1.3)
 TREE_SPACING = 0.6
@@ -229,7 +229,7 @@ def main(png):
         ax.plot([x], [z], marker="o", color="r", ms=5, zorder=7); ax.text(x + 0.6, z - 1.2, str(k), color="r", fontsize=8, zorder=7)
     ax.plot([path_x(-47)], [-47], marker="^", color="r", ms=10, zorder=7); ax.text(path_x(-47) + 1, -47, "start view (0)", fontsize=8, color="r")
     # the grove: crown discs (radius x scale) and trunks, the 8 / 9 views
-    tcol = ["#3d6b2a", "#6b8a3a", "#1f4d3a", "#2a5c45", "#356b4f", "#4a7a5a", "#5d6e3a", "#6e5a3a"]
+    tcol = ["#3d6b2a", "#6b8a3a", "#1f4d3a", "#2a5c45", "#356b4f", "#4a7a5a", "#5d6e3a", "#6e5a3a", "#2f5a2a"]
     for t in ts:
         r = crown(t["sp"], t["v"]) * t["sc"]
         ax.add_patch(plt.Circle((t["x"], t["z"]), r, fc=tcol[t["sp"]], ec="k", lw=0.4, alpha=0.35, zorder=4))

@@ -189,12 +189,34 @@ SPECIES = {
             crownTwigBlob=V(0.55, 1.15),
             crownNoise=0.75,
             crownLeafBand=V(-0.25, 0.1),
+            # Task 7h (SpeedTree's methods; the user: "the circular fans look bad"): leafy-twig cards along the real
+            # pad twigs instead of the crown's round cards (the frond placement and geometry, the near rows cut to the
+            # spray's outline; Twig_Oak.png), the crown's loose leaves kept; crown normals from each pad's crown lobe
+            twigCards=True,
+            twigOutward=0.7,                # look round: 0.35 -> 0.7: sprays radiate out of the pad every way (a ball, not a sheet)
+            twigHideBark=True,
+            twigLodPixelScale=1.8,          # the big sprays take the mid mesh beyond ~25 m (cost <= +25 % at 50 m)              # controller look round: no bare twig web past the sprays (they carry their twig)
+            frondLength=V(0.8, 1.1),        # look rounds: 0.55-0.75 -> 0.7-0.95 -> 0.8-1.1 (each lobe a filled mass)
+            frondCoverage=2.6,              # look rounds: 1.3 -> 1.7 -> 2.6 (the user: "a bit more coverage", merged volumes)
+            frondFill=0.30,                 # gen_twig_atlas.py: Twig_Oak.png alpha >= 0.5 share of a cell
+            frondDroop=0.08,                # sprays arch and hang a little at the tip
+            frondYoungDroop=0.04,
+            frondYoungShare=0.25,
+            frondFold=0.1,
+            frondFan=V(15, 40),             # alternate sprays fan wider than the tidy pine tiers
+            frondRoll=80,                   # oak sprays are never one plane (look round: 35 -> 80, faces all round the spine)
+            frondLevel=0.0,
+            maxFrondCards=3200,             # controller cap (seed 28 and the other big crowns): cost <= +25 % at 50 m
+            crownNormalBlend=0.75,
+            crownPuffiness=0.35,
+            crownNormalLocal=0.0,
+            crownLobeRadius=2.5,
         ),
     ),
 }
 SPECIES['OakTree']['species'].update(
-    clusterCard=tex('Textures/Shrub/Cluster_Oak.png'),
-    clumpFacing=V(0.2, 0.7),                # tangent-plane near, 70 % camera-facing far
+    clusterCard=tex('Textures/Shrub/Twig_Oak.png'),   # Task 7h: leafy-twig sprays (was Cluster_Oak.png, the round fans)
+    clumpFacing=V(0.0, 0.45),               # Task 7h: twig cards keep their direction near; toward the eye far out (fill)
     clumpUnderAo=0.5,
     clumpCrownBlend=0.35,
 )
@@ -300,6 +322,11 @@ PINE_BUILD = dict(
     windFrequencyByLevel=V(0.45, 0.6, 0.8, 1.0),
     windTurbulenceByLevel=V(0.5, 0.7, 1.0, 1.2),
     windLeafGain=1.0,
+    # Task 7h: crown normals from the crown's centre; the foliage (not the trunk and limbs: the user liked their sway)
+    # follows its twigs' own wind turn and flutters 35 % less
+    crownNormalBlend=0.6,
+    crownPuffiness=0.25,
+    foliageWindCalm=0.35,
     # sections: pine bark plates = many shallow sharp ridges on the trunk
     ridgeCount=V(6, 8),
     ridgeDepth=0.05,
@@ -465,6 +492,28 @@ for _name, _entry in (
                     shariLifelines=4, lifelineWidth=V(0.12, 0.2),
                     brokenChance=0.5, brokenPerTree=V(1, 2), jinChance=0.8, jinPerTree=V(1, 3), jinKeep=V(0.3, 0.7),
                     deadApexChance=0.0, deadApexKeep=V(0.8, 0.93))),   # Task 7c: the living leader carries the crown (the snag is the dead fork)
+    # HighCrown (Task 7h, the user: "very few branches low, and have all its branches quite high, making a large crown"):
+    # a tall Scots pine - a clean bole to ~60 % of its height (crown base CB 0.84) with a few short dead stubs, then a
+    # large irregular high crown of long level-to-drooping limbs (CONE 0.35: a dome, not a cone; skipped whorls, lone
+    # branches, uneven azimuths), a slightly flattened top; mature fronds level or drooping (frondYoungDroop 0).
+    pine('HighCrown',
+         # the user's reference (a mature Scots pine, 2026-12-24): a thick straight bole (base radius ~H/50; TW 0.7 -> 1.05),
+         # clean for ~half the height, a slight lean, a few dead stubs; then 4-6 big billowing CLUMPS stacked into one
+         # cumulus crown ~0.4 H wide: few limbs (whorls every other node, 2-4, rising LA0 72 .. LA1 40, BL 0.22 so the
+         # crown stays narrow), each limb a clump - side shoots on nearly every segment (LP 0.9) ending in big pads
+         # (PR 2.1) that the fronds fill. Crown normals per clump (crownLobeRadius 2.2: the leaf volumes mean-shifted).
+         dict(R0=1, AGE0=0.3, AGE1=1, S0=0.8, S1=0.6, HT=22, TN0=20, TN1=23, TW=1.05, TT=0.94, TK=4, TUP=1.0, CB=0.55, WE=2,
+              WMIN=2, WMAX=4, AZC=0, AZS=360, AZH=2, STUB=0.4, BW=0.42, BL=0.22, BLT=0.12, CONE=0.35, LA0=72, LA1=40,
+              BK=14, BBD=30, SAG=4, UPT=12, LP=0.9, PR=2.1, APX=10, APD=0, BAL=0, AZB=180, LTP=0.88, LSEG=1.0,
+              IL0=0.7, IL1=1.35, WSK=0.15, LONE=0.3, AZJ=0.8, WSP=0.35, SV0=0.75),
+         [5, 7],                       # eight-seed check: the narrowest crowns (W 0.39 / 0.48 H), clean boles p10 56 / 52 %
+         species=dict(iterationsOverride=60),   # the template's 52 passes cover 21 trunk internodes; 23 need 56
+         build=dict(heightRange=V(16, 28), gnarlTwistTurnsPerMetre=0.05, gnarlNoise=0.12, shariChance=0.15,
+                    brokenChance=0.25, jinChance=0.2, deadApexChance=0.05,
+                    frondDroop=0.12, frondYoungDroop=0.0, frondYoungShare=0.15,
+                    frondCoverage=2.3,              # the clumps read solid (pines 1.6)
+                    maxFrondCards=4400,
+                    crownNormalBlend=0.75, crownPuffiness=0.3, crownLobeRadius=2.2)),
 ):
     SPECIES[_name] = _entry
 

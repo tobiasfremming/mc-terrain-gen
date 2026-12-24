@@ -238,7 +238,8 @@ public static class ShrubSystemCpu
     // ReleaseSeconds later (dead: at once); then the free slots go to the nearest unslotted in-range instances, in slot
     // order, with age 0.
     public static void AssignWindSlots(Vector3 eye, IReadOnlyList<Vector3> positions, IReadOnlyList<bool> alive, float windDistance,
-                                       int pool, int[] slotOf, int[] instanceOfSlot, float[] slotAge, float[] slotLeave, float dt)
+                                       int pool, int[] slotOf, int[] instanceOfSlot, float[] slotAge, float[] slotLeave, float dt,
+                                       bool[] pinned = null)
     {
         int n = positions.Count;
         float r2 = windDistance * windDistance;
@@ -253,6 +254,8 @@ public static class ShrubSystemCpu
             int i = instanceOfSlot[s];
             if (i < 0) continue;
             bool owned = s < pool && i < n && alive[i] && slotOf[i] == s;
+            // pinned (a driven instance, GPU trees Task 7f; ShrubDrivenBook): kept whatever the distance, never ramped out
+            if (owned && pinned != null && s < pinned.Length && pinned[s]) { slotAge[s] += dt; slotLeave[s] = -1f; continue; }
             if (owned)
             {
                 float d2 = (positions[i] - eye).sqrMagnitude;

@@ -153,6 +153,7 @@ public class ShrubRenderer : MonoBehaviour
     ShrubData _shared;              // SetShared: used instead of a build while species / seed are the ones it was built for
     ShrubSpecies _sharedSpecies;
     GraphicsBuffer _segments, _depthStart, _segState, _segFrames, _volumes, _volState, _leaves, _visible, _counters, _args, _leafIndices;
+    GraphicsBuffer _lobes;   // Task 7h: the crown-normal centre per volume (ShrubData.VolumeLobes; zeros = none)
     GraphicsBuffer _statsCounters;   // the stats camera's copy of _counters (same size), read by ReadCounts
     // berries and flowers (partMaterial + ShrubData.Parts): their records, visible lists (near | far | shadow, as the
     // leaves'), 17 counter words + the same-size args (CopyBuffer), the card index buffer, the stats copy
@@ -193,7 +194,7 @@ public class ShrubRenderer : MonoBehaviour
         kSegments = Shader.PropertyToID("_Segments"), kDepthStart = Shader.PropertyToID("_DepthStart"),
         kSegState = Shader.PropertyToID("_SegState"), kSegFrames = Shader.PropertyToID("_SegFrames"),
         kSegFramesRO = Shader.PropertyToID("_SegFramesRO"),
-        kVolumes = Shader.PropertyToID("_Volumes"), kVolState = Shader.PropertyToID("_VolState"),
+        kVolumes = Shader.PropertyToID("_Volumes"), kVolState = Shader.PropertyToID("_VolState"), kLobes = Shader.PropertyToID("_ShrubLobes"),
         kLeaves = Shader.PropertyToID("_Leaves"), kVisible = Shader.PropertyToID("_VisibleLeaves"),
         kCounters = Shader.PropertyToID("_LeafCounters"),
         kSegCount = Shader.PropertyToID("_SegCount"), kDepthCount = Shader.PropertyToID("_DepthCount"),
@@ -336,6 +337,8 @@ public class ShrubRenderer : MonoBehaviour
 
         _volumes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, nv, ShrubLeafVolume.Stride);
         _volumes.SetData(_data.Volumes.Length > 0 ? _data.Volumes : new ShrubLeafVolume[1]);
+        _lobes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, nv, 16);
+        _lobes.SetData(ShrubLeafLod.PackLobes(new[] { _data }));
         _volState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, nv, VolStateStride);
         _volState.SetData(new Vector4[nv * 6]);
         _leaves = new GraphicsBuffer(GraphicsBuffer.Target.Structured, nl, ShrubLeaf.Stride);
@@ -417,7 +420,7 @@ public class ShrubRenderer : MonoBehaviour
     {
         _countsGen++; _countsPending = false; _countsCache = null;
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
-        R(ref _segments); R(ref _depthStart); R(ref _segState); R(ref _segFrames); R(ref _volumes); R(ref _volState);
+        R(ref _segments); R(ref _depthStart); R(ref _segState); R(ref _segFrames); R(ref _volumes); R(ref _lobes); R(ref _volState);
         R(ref _leaves); R(ref _visible); R(ref _counters); R(ref _args); R(ref _leafIndices); R(ref _statsCounters);
         R(ref _parts); R(ref _partVisible); R(ref _partCounters); R(ref _partArgs); R(ref _partIndices); R(ref _statsPartCounters);
         R(ref _cores); R(ref _coreBind); R(ref _coreVisible); R(ref _coreCounters); R(ref _coreArgs); R(ref _coreIndices);
@@ -854,6 +857,7 @@ public class ShrubRenderer : MonoBehaviour
         m.SetBuffer(kVolumes, _volumes);
         m.SetBuffer(kVolState, _volState);
         m.SetBuffer(kLeaves, _leaves);
+        m.SetBuffer(kLobes, _lobes);   // Task 7h crown normals (tree leaves only read it)
         m.SetBuffer(kVisible, _visible);
         m.SetInteger(kShrubLeafCount, _data.Leaves.Length);
         m.SetMatrix(kO2W, o2w);

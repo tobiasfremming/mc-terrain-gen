@@ -52,6 +52,12 @@ public static class ShrubBuild
     // Task 7c A/B: frond cards on the pines (off = the 7b clump cards), the merged crown on the oak (off = cards per pad)
     public static bool FrondCardsEnabled = true;
     public static bool CrownFieldEnabled = true;
+    // Task 7h A/B: the oak's leafy-twig cards (off = the merged crown's round cards)
+    public static bool TwigCardsEnabled = true;
+    // the twig cards are built and drawn: ShrubLook.UsesTwigs and HideTwigBark (fix round 1: twig bark only hides when
+    // the sprays that carry the twig are there - not with the clump-card A/B off, nor when fronds take over)
+    public static bool TwigsDrawn(ShrubBuildSettings s) =>
+        s != null && s.clumpCards && s.twigCards && !(s.frondCards && FrondCardsEnabled) && ClumpCardsEnabled && TwigCardsEnabled;
 
     // Trunk sections A/B (GPU trees plan 2026-12-23, Task 2; ShrubTrunk): false sweeps every ring round (the old
     // arithmetic) whatever the species' ridge / buttress / fork-swell knobs. Read at build time only.
@@ -758,7 +764,18 @@ public static class ShrubBuild
                 frondGrown = FrondGrown(s, rawTop);
                 float droop = FrondTreeDroop(s, rawTop);
                 for (int v = 0; v < V.Count; v++)
-                    if (V[v].clump) PlaceFrondCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, lenScale, coverScale, droop, frondGrown);
+                    if (V[v].clump) PlaceFrondCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, lenScale, coverScale, droop, frondGrown, false);
+                cardCover = s.frondCoverage * coverScale;
+            }
+            else if (s.twigCards && TwigCardsEnabled)
+            {
+                // Task 7h: leafy-twig cards on the pads' own twigs (the frond placement, along the growth direction);
+                // the merged crown's loose leaves above stay
+                cardKind = ShrubCardKind.Twig;
+                FrondBudget(V, s, out float lenScale, out float coverScale);
+                float droop = FrondTreeDroop(s, rawTop);
+                for (int v = 0; v < V.Count; v++)
+                    if (V[v].clump) PlaceFrondCards(V[v], v, s, P, W, tw, newIdx, seed, clumpCards, lenScale, coverScale, droop, 1f, true);
                 cardCover = s.frondCoverage * coverScale;
             }
             else if (crown)
@@ -830,6 +847,10 @@ public static class ShrubBuild
             data.CrownArea = crown ? crownField.Area : 0f;
             data.Crown = cardKind == ShrubCardKind.Clump ? VolumesBox(vols) : CardsBox(vols, data.Cards, leaves, segs, crown);
         }
+        // Task 7h crown normals: the centre per volume (the lobe's, or the crown box's); null when off (older digests stand)
+        if (s.crownNormalBlend > 0f || s.crownPuffiness > 0f)
+            data.VolumeLobes = CrownLobes(V, P, W, tw, s, seed, s.crownLobeRadius > 0f, crown,
+                                          clumpCards != null ? data.Crown.center : VolumesBox(vols).center);
         if (breaks)
         {
             var bt = new List<int>(); var ja = new List<int>();
@@ -1618,7 +1639,7 @@ public static class ShrubBuild
 
     static void PlaceFrondCards(in WVolume vol, int volIndex, ShrubBuildSettings s, List<Vector3> P, List<WSeg> W,
                                 List<WTwig> tw, int[] newIdx, uint seed, List<ShrubLeaf> cards, float lenScale, float coverScale, float droop,
-                                float grown)
+                                float grown, bool twigCard)
     {
         var rng = new LRandom(seed, 0xF20D0000u + (uint)volIndex);
         float L0 = FrondBaseLength(vol, s) * lenScale;
@@ -1658,9 +1679,16 @@ public static class ShrubBuild
                 Vector3 d = (b - a).sqrMagnitude > 1e-12f ? (b - a).normalized : fwd0;
                 // along: the twig flattened into the pad plane (FrondPitchKeep of its pitch kept), fanned in-plane
                 Vector3 A = d - planeUp * (Vector3.Dot(d, planeUp) * (1f - FrondPitchKeep));
+                if (twigCard)
+                {
+                    // Task 7h leafy-twig card: along the twig's own growth direction (its pitch kept), turned twigOutward
+                    // toward outward from the pad's centre; its face plane holds the world up as far as it can (below)
+                    Vector3 o = anchor - vol.centre;
+                    A = d + (o.sqrMagnitude > 1e-8f ? o.normalized : Vector3.zero) * Mathf.Clamp01(s.twigOutward);
+                }
                 // Task 7c fix 1: a grown tree's fronds keep only DOWNWARD pitch (the spine never rises; the sag then hangs
                 // the tip): the rise fades out with the growth
-                if (A.y > 0f) A.y *= 1f - grown;
+                if (A.y > 0f && !twigCard) A.y *= 1f - grown;
                 if (A.sqrMagnitude < 1e-8f) A = fwd0 - planeUp * Vector3.Dot(fwd0, planeUp);
                 if (A.sqrMagnitude < 1e-8f) ShrubPack.RollFrame(planeUp, out A, out _);
                 A.Normalize();
@@ -1669,7 +1697,8 @@ public static class ShrubBuild
                 Vector3 X0 = Vector3.Cross(planeUp, A).normalized;
                 A = (A * Mathf.Cos(fan) + X0 * Mathf.Sin(fan)).normalized;
                 // the card normal: the plane's up, rolled about the spine
-                Vector3 N = planeUp - A * Vector3.Dot(planeUp, A);
+                Vector3 nUp = twigCard ? Vector3.up : planeUp;
+                Vector3 N = nUp - A * Vector3.Dot(nUp, A);
                 N = N.sqrMagnitude > 1e-8f ? N.normalized : X0;
                 float ra = rollR * rollMax;
                 Vector3 Xr = Vector3.Cross(N, A);
@@ -1698,7 +1727,49 @@ public static class ShrubBuild
     // ---- the merged crown (Task 7c, oak; design §3 option B): cards and loose leaves on ShrubCrownField's surface ------
     // The field: every clump pad (x PadShrink) + a lumpy blob at every volume twig's end (crownTwigBlob radius, squashed
     // 0.6-0.9 in y, jittered 0.25 m, weight 0.8-1.1; stream seed + 0xC20E0000).
-    static ShrubCrownField BuildCrownField(List<WVolume> V, List<Vector3> P, List<WSeg> W, List<WTwig> tw, ShrubBuildSettings s, uint seed)
+    static ShrubCrownField BuildCrownField(List<WVolume> V, List<Vector3> P, List<WSeg> W, List<WTwig> tw, ShrubBuildSettings s, uint seed) =>
+        ShrubCrownField.Build(CrownBlobs(V, P, W, tw, s, seed), Mathf.Clamp01(s.crownNoise), seed);
+
+    // Task 7h crown normals: per volume the centre its leaves turn away from. Lobes (the merged crown): from the pad's
+    // centre, 4 mean-shift steps over the crown field's blobs (weight x the blob's volume, Gaussian kernel of
+    // crownLobeRadius m): the centre of the lobe of the crown the pad sits in. Otherwise every volume gets `crown`.
+    static Vector4[] CrownLobes(List<WVolume> V, List<Vector3> P, List<WSeg> W, List<WTwig> tw, ShrubBuildSettings s, uint seed,
+                                bool lobes, bool mergedCrown, Vector3 crown)
+    {
+        var o = new Vector4[V.Count];
+        for (int v = 0; v < V.Count; v++) o[v] = new Vector4(crown.x, crown.y, crown.z, 1f);
+        if (!lobes) return o;
+        // the merged crown's blobs, or (no crown field: the pines' clumps) the leaf volumes themselves, so each foliage
+        // clump of nearby pads shades round its own centre (the controller's "one lobe centre per clump")
+        List<ShrubCrownField.Blob> blobs = mergedCrown ? CrownBlobs(V, P, W, tw, s, seed) : VolumeBlobs(V);
+        float k = -0.5f / (s.crownLobeRadius * s.crownLobeRadius);
+        for (int v = 0; v < V.Count; v++)
+        {
+            Vector3 c = V[v].centre;
+            for (int it = 0; it < 4; it++)
+            {
+                Vector3 sum = Vector3.zero; float ws = 0f;
+                foreach (var b in blobs)
+                {
+                    float w = b.weight * b.radii.x * b.radii.y * b.radii.z * Mathf.Exp(k * (b.centre - c).sqrMagnitude);
+                    sum += b.centre * w; ws += w;
+                }
+                if (ws > 1e-12f) c = sum / ws;
+            }
+            o[v] = new Vector4(c.x, c.y, c.z, 1f);
+        }
+        return o;
+    }
+
+    static List<ShrubCrownField.Blob> VolumeBlobs(List<WVolume> V)
+    {
+        var blobs = new List<ShrubCrownField.Blob>(V.Count);
+        foreach (var v in V) blobs.Add(new ShrubCrownField.Blob { centre = v.centre, rot = Quaternion.identity, radii = v.radii, weight = 1f });
+        return blobs;
+    }
+
+    // the crown field's blobs (stream seed + 0xC20E0000; BuildCrownField's, unchanged)
+    static List<ShrubCrownField.Blob> CrownBlobs(List<WVolume> V, List<Vector3> P, List<WSeg> W, List<WTwig> tw, ShrubBuildSettings s, uint seed)
     {
         var blobs = new List<ShrubCrownField.Blob>();
         var rng = new LRandom(seed, 0xC20E0000u);
@@ -1716,7 +1787,7 @@ public static class ShrubBuild
                 blobs.Add(new ShrubCrownField.Blob { centre = end + jit, rot = Quaternion.identity, radii = new Vector3(r, r * sq, r), weight = rng.Range(0.8f, 1.1f) });
             }
         }
-        return ShrubCrownField.Build(blobs, Mathf.Clamp01(s.crownNoise), seed);
+        return blobs;
     }
 
     // every clump volume's twig segments (working index, volume): the cards' and leaves' nearest-twig search, on a
@@ -2128,7 +2199,10 @@ public static class ShrubBuild
         public float twistTurn;         // TwistRings' bound per ring (share of half a lobe period); 0 = ShrubGnarl.AliasTurn
 
         public static BarkLod Full(ShrubBuildSettings s) => new BarkLod { ringScale = 1f, collars = true, writeSides = true, thorns = true, splitSidesPerStrand = 8, smooth = true,
-                                                                       twistTurn = ShrubGnarl.NearTwistTurn };   // look round 1: no twist bands up close
+                                                                       twistTurn = ShrubGnarl.NearTwistTurn,   // look round 1: no twist bands up close
+                                                                       dropVolumeTwigs = HideTwigBark(s) };
+        // Task 7h look round: twig-card species draw no bark on the leaf volumes' twigs (the sprays carry their own)
+        public static bool HideTwigBark(ShrubBuildSettings s) => s != null && s.twigHideBark && TwigsDrawn(s);
         // LOD1's per-segment ring cap on a twisted species (see Mid).
         public const int MidTwistRings = 6;
         // ~1/3 of LOD0's triangles (ShrubBuildTests.Build_BarkLodsShrink: < 1/2)
@@ -2138,7 +2212,7 @@ public static class ShrubBuild
             sides = s != null && s.ringSidesLod1 != null && s.ringSidesLod1.Length > 0 ? s.ringSidesLod1 : new[] { 6, 5, 3, 3, 3 }, ringScale = 2.5f, maxRings = 2,
             // GPU trees Task 8 fix round 1: only the twist's extra rings get the higher cap (TwistRings, lobed twisted
             // sections), so LOD1's turn per ring stays under half a lobe period on a tree; no twist / round: unchanged
-            twistMaxRings = MidTwistRings, dropSideVolumeTwigs = true, straightBelowRadius = 0.006f,
+            twistMaxRings = MidTwistRings, dropSideVolumeTwigs = true, dropVolumeTwigs = HideTwigBark(s), straightBelowRadius = 0.006f,
             smooth = true,
             splitSidesPerStrand = 4,   // a split stem keeps its strands as a full flute at mid distance
         };

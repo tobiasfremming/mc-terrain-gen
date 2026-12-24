@@ -130,10 +130,29 @@ MonoBehaviour:
     clumpUnderside: 0.5
     leavesOverClumps: 24000
     maxClumpCards: 3000
+    frondLength: {x: 0.8, y: 1.1}
+    frondCoverage: 2.6
+    frondFill: 0.3
+    frondDroop: 0.08
+    frondYoungDroop: 0.04
+    frondYoungShare: 0.25
+    frondFold: 0.1
+    frondFan: {x: 15, y: 40}
+    frondRoll: 80
+    frondLevel: 0
+    maxFrondCards: 3200
     crownField: 1
     crownTwigBlob: {x: 0.55, y: 1.15}
     crownNoise: 0.75
     crownLeafBand: {x: -0.25, y: 0.1}
+    twigCards: 1
+    twigOutward: 0.7
+    twigHideBark: 1
+    twigLodPixelScale: 1.8
+    crownNormalBlend: 0.75
+    crownPuffiness: 0.35
+    crownNormalLocal: 0
+    crownLobeRadius: 2.5
   barkTileMetres: 1
   barkTint: {r: 0.86, g: 0.82, b: 0.78, a: 1}
   youngBarkTint: {r: 0.62, g: 0.56, b: 0.46, a: 1}
@@ -158,7 +177,7 @@ MonoBehaviour:
   leafShape: 1
   lobesPerSide: 4
   lobeDepth: 0.6
-  clusterCard: {fileID: 2800000, guid: 629c8d5607e5b349a928b916111ee409, type: 3}
-  clumpFacing: {x: 0.2, y: 0.7}
+  clusterCard: {fileID: 2800000, guid: bff4ca122fb22a5d4362300b6013ec39, type: 3}
+  clumpFacing: {x: 0, y: 0.45}
   clumpUnderAo: 0.5
   clumpCrownBlend: 0.35

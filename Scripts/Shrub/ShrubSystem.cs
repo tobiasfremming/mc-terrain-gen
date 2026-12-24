@@ -130,7 +130,8 @@ public struct ShrubSystemStats
 //                              (DispatchIndirect, y = listed instance), CSFinalize, CopyBuffer the draw / mesh args (and
 //                              the stats copy for the stats camera); then the draws: Graphics.RenderMeshIndirect per
 //                              (variant, LOD) camera list (casts) and shadow-only list (ShadowsOnly), leaves near / far /
-//                              shadow with RenderPrimitivesIndexedIndirect.
+//                              shadow with RenderPrimitivesIndexedIndirect. Instances holding a cut record (Task 7f fix
+//                              round 2) go to a second set of mesh lists, drawn with the _SHRUB_CUT bark variant.
 // The old per-shrub ShrubRenderer stays as the F3 baseline (ShrubWind.compute untouched). Instances do not move.
 // World-scale hooks (comments only): a far-instance list in CSInstanceCull (impostors), GPU-side slot assignment when
 // instance counts outgrow the CPU pass, the per-camera CPU list estimate in DrawBark (O(instances)).
@@ -192,9 +193,11 @@ public sealed class ShrubSystem : IDisposable
     readonly ShrubSpecies _species;
     readonly ComputeShader _cs;
     readonly Material _barkMat, _leafMat, _tubeMat;
+    Material _barkCutMat;   // _barkMat + _SHRUB_CUT (fix round 2): the bark lists of instances holding a cut record
     readonly ShrubSystemSettings _settings;
     readonly int _kStep, _kClear, _kInstCull, _kLeafCull, _kFinalize, _kTubeCull;
     readonly int _kPadArgs = -1, _kPadCull = -1, _kLeafCullTree = -1;   // Task 7d (-1: an old compute without them)
+    readonly int _kFramePrev = -1;   // Task 7f fix round 1
 
     // variants (CPU)
     readonly List<ShrubData> _variants = new List<ShrubData>();
@@ -219,6 +222,15 @@ public sealed class ShrubSystem : IDisposable
     bool[] _slotReset;
     uint[] _windSlotData;
     bool _windFrozen, _freezeNext;
+    // driven trees (Task 7f): pinned slots, cut records, pieces (ShrubDrivenBook); per slot: the driven pose was uploaded
+    // (the instance draws the slot only from then), the driven world box (centre w 1, extents; _ShrubSlotBox)
+    readonly ShrubDrivenBook _book;
+    bool[] _slotPosed;
+    bool[] _slotBoxPending;   // released: the box is cleared (and the slot drawn) at the Step that resets it, not before
+    Vector4[] _slotBoxData;
+    GraphicsBuffer _cuts, _slotBox, _segNext, _segRings;
+    uint[] _rangeScratch = new uint[0];   // SetSegStart's packed ranges (grown once to the segment stride)
+    bool _poseWarned;
     // GPU
     GraphicsBuffer _variantBuf, _segments, _depthStart, _segVolume, _volumes, _leaves, _segState, _segFrames, _volState;
     GraphicsBuffer _instanceBuf, _windSlots, _listed, _partList, _leafIndices, _tubes;
@@ -251,6 +263,7 @@ public sealed class ShrubSystem : IDisposable
     // tree leaves drawn fast (Task 7d): the drawn-leaf record pool (leaves, then cards), per (listed instance, volume) pad
     // flags, the pads' bounds (leaves, cards: ShrubLeafLod.PackPadBounds); the mid LOD list's offset in _partList
     GraphicsBuffer _drawn, _padFlags, _padBoundsLeaf, _padBoundsCard;
+    GraphicsBuffer _lobes;   // Task 7h: the crown-normal centre per packed volume (ShrubLeafLod.PackLobes; w 0 = none)
     int _offMid, _drawnLeafCap, _drawnCardCap, _drawnFor;
     bool _cullLod, _cullQuadShadow, _statsQuadShadow, _poolWarned;   // the toggles the last cull used (draws, stats)
     bool _prepCulled, _statsHadPrep;   // this camera's cull wrote records; the stats camera's last one did
@@ -335,8 +348,13 @@ public sealed class ShrubSystem : IDisposable
         kClumpC = Shader.PropertyToID("_ShrubClump"), kLeafLod = Shader.PropertyToID("_ShrubLeafLod"),
         kShadowLeaf = Shader.PropertyToID("_ShrubShadowLeaf"), kVolStateRO = Shader.PropertyToID("_VolStateRO"),
         kPadBounds = Shader.PropertyToID("_PadBounds"), kPadFlags = Shader.PropertyToID("_ShrubPadFlags"),
+        kLobes = Shader.PropertyToID("_ShrubLobes"), kCrownNormalC = Shader.PropertyToID("_ShrubCrownNormal"),
         kDrawn = Shader.PropertyToID("_ShrubDrawn"), kLeafPrepOn = Shader.PropertyToID("_ShrubLeafPrep"),
-        kBillboardMax = Shader.PropertyToID("_BillboardMax"), kInnerShade = Shader.PropertyToID("_InnerShade");
+        kBillboardMax = Shader.PropertyToID("_BillboardMax"), kInnerShade = Shader.PropertyToID("_InnerShade"),
+        // driven trees (Task 7f)
+        kCuts = Shader.PropertyToID("_ShrubCuts"), kSlotBox = Shader.PropertyToID("_ShrubSlotBox"),
+        kFramePrev = Shader.PropertyToID("_FramePrev"), kSegNext = Shader.PropertyToID("_ShrubSegNext"),
+        kSegRings = Shader.PropertyToID("_ShrubSegRings"), kBarkLodIndex = Shader.PropertyToID("_ShrubBarkLodIndex");
 
     // tube: Materials/ShrubTube.mat (_SHRUB_TUBE); may be null (barkMode Tubes then draws the mesh bark).
     public ShrubSystem(ShrubSpecies species, ComputeShader compute, Material barkInstanced, Material leafInstanced, Material tube,
@@ -374,6 +392,7 @@ public sealed class ShrubSystem : IDisposable
                 _kPadCull = _cs.FindKernel("CSPadCull");
                 _kLeafCullTree = _cs.FindKernel("CSLeafCullTree");
             }
+            if (_cs.HasKernel("CSFramePrev")) _kFramePrev = _cs.FindKernel("CSFramePrev");
         }
         int cap = Mathf.Clamp(_settings.instanceCapacity, 1, 65535);
         _slotOf = new int[cap];
@@ -387,6 +406,10 @@ public sealed class ShrubSystem : IDisposable
         for (int s = 0; s < pool; s++) _slotLeave[s] = -1f;
         _slotReset = new bool[pool];
         _windSlotData = new uint[pool * 4];
+        _book = new ShrubDrivenBook(cap, pool, 1);
+        _slotPosed = new bool[pool];
+        _slotBoxPending = new bool[pool];
+        _slotBoxData = new Vector4[pool * 2];
         RenderPipelineManager.beginCameraRendering += OnBeginCamera;
     }
 
@@ -471,6 +494,14 @@ public sealed class ShrubSystem : IDisposable
     public void RemoveInstance(int id)
     {
         if (_disposed || id < 0 || id >= _instances.Count || !_alive[id]) return;
+        // driven trees (Task 7f): its pinned slot, cut record and piece links go with it
+        int ds = _book.Unpin(id, _slotOf);
+        if (ds >= 0) { _slotPosed[ds] = false; SetSlotBox(ds, false, default); }
+        {
+            int ws = _slotOf[id];   // a released slot whose box was still pending
+            if (ws >= 0 && ws < _slotBoxPending.Length && _slotBoxPending[ws]) { _slotBoxPending[ws] = false; SetSlotBox(ws, false, default); }
+        }
+        _book.Forget(id);
         _alive[id] = false;
         var r = _instances[id];
         r.flags = 0u;
@@ -486,6 +517,245 @@ public sealed class ShrubSystem : IDisposable
     }
 
     public void SetWindDistance(float m) => _settings.windDistance = Mathf.Max(0f, m);
+
+    // ---- driven trees (GPU trees plan 2026-12-23, Task 7f: the fire / wood-breaking tool) ---------------------------
+    // Agreed with the wind/sky session (their consumer is written against these names). CPU bookkeeping in ShrubDrivenBook
+    // (ShrubDriven.cs, harness-tested); the GPU side here, in ShrubSystem.compute and in Shrub.shader's tree bark.
+    //   SetDriven / ReleaseDriven  pin / unpin the instance's wind slot (CSStep then leaves it to UploadPose)
+    //   UploadPose                 the tool's frames + volume states into that slot, and its world box (cull, Hi-Z, shadow)
+    //   ReserveCut / SetSegRange / SetSegStart / ClearCut  a cut record per instance (not per slot): one packed range
+    //                              per local segment (PackRange); bark clamps t into it, leaves / cards / fronds outside it
+    //                              are not kept, tube strands with every segment hidden are dropped
+    //   AddPiece / RemovePiece     the fallen part: a second instance of the same variant, at the same transform
+    //   Frames                     the frame buffer an instance is drawn with now
+    // Not covered (known gaps): impostors ignore cuts; ShrubRenderer has none of this; the old leaf path (leafPrep off,
+    // F5) ignores leaf cuts; tubes are dropped per whole strand only.
+    public const int CutPool = ShrubDrivenBook.CutPool;
+
+    // Pins a wind slot for the instance: its own, a free one, or (fix round 1) the slot of the unpinned instance farthest
+    // from the wind eye, which drops to the rest pose. The allocator keeps it with the instance at any distance and CSStep
+    // no longer steps it. A newly taken slot draws the rest pose until the first UploadPose. False only when every slot is
+    // pinned (or the instance is unknown).
+    public bool SetDriven(int instance)
+    {
+        if (_disposed || !Alive(instance)) return false;
+        int before = _slotOf[instance];
+        Camera cam = WindCamera();
+        Vector3 eye = cam != null ? PlantCullFreeze.CullEye(cam, cam.transform.position) : _positions[instance];
+        int s = _book.Pin(instance, _slotOf, _instanceOfSlot, _positions, eye, out int evicted);
+        if (s < 0) return false;
+        if (evicted >= 0)
+        {
+            // fix round 1 (review B): the farthest swaying instance gave up its slot; it draws the rest pose from now
+            var e = _instances[evicted]; e.windSlot = ShrubInstance.RestPose; _instances[evicted] = e;
+            if (_instanceBuf != null) { _one[0] = e; _instanceBuf.SetData(_one, 0, evicted, 1); } else _dirty.Add(evicted);
+        }
+        _slotLeave[s] = -1f;
+        if (_slotBoxPending[s]) { _slotBoxPending[s] = false; SetSlotBox(s, false, default); }   // re-driven before the reset Step
+        if (before != s)
+        {
+            _slotAge[s] = 0f;
+            _slotPosed[s] = false;   // the slot's frames are a previous occupant's: rest until UploadPose
+        }
+        else
+        {
+            // its live wind frames: the tool takes over from them, held still (Prev = now: no motion-vector smear)
+            _slotPosed[s] = _instances[instance].windSlot == (uint)s;
+            if (_slotPosed[s]) FreezePrev(s, instance);
+        }
+        return true;
+    }
+
+    // Unpins the instance's slot: it goes back to the wind from rest (the slot's reset flag is set; the wind ramps in, or
+    // out and the slot is freed when the instance is past the wind distance). keepCut false also clears its cut.
+    public void ReleaseDriven(int instance, bool keepCut)
+    {
+        if (_disposed || !Alive(instance)) return;
+        int s = _book.Unpin(instance, _slotOf);
+        if (s >= 0)
+        {
+            _slotReset[s] = true;
+            _slotAge[s] = 0f;
+            _slotLeave[s] = -1f;
+            _slotPosed[s] = false;
+            // fix round 1: the box, the instance's slot and the bark-LOD centre change together at the Step that resets
+            // the slot to rest (until then the slot still holds the driven pose, which the driven box covers)
+            _slotBoxPending[s] = true;
+        }
+        if (!keepCut) ClearCut(instance);
+    }
+
+    // The driven pose: frames[0..frameCount) = the variant's local segments 0.., vols[0..volCount) its volumes (caller-owned
+    // arrays, copied by sub-range SetData: no allocation). Prev fields = last frame's (motion vectors; a still pose: = now).
+    // aabb (world) replaces the instance box for the cull, Hi-Z, shadow lists and the bark LOD while driven. Ignored (one
+    // warning) when the instance is not driven; counts are clamped to the variant's.
+    public void UploadPose(int instance, ShrubSegFrame[] frames, int frameCount, ShrubVolState[] vols, int volCount, Bounds aabb)
+    {
+        if (_disposed || !Alive(instance)) return;
+        int s = _slotOf[instance];
+        if (!_book.Pinned(s))
+        {
+            if (!_poseWarned) { _poseWarned = true; Debug.LogWarning("ShrubSystem.UploadPose: instance " + instance + " is not driven (SetDriven first)"); }
+            return;
+        }
+        if (!EnsureGpu() || _segFrames == null) return;
+        var d = _variants[(int)_instances[instance].variant];
+        int nf = Mathf.Min(Mathf.Min(frameCount, frames != null ? frames.Length : 0), Mathf.Min(d.Segments.Length, _packed.segStride));
+        int nv = Mathf.Min(Mathf.Min(volCount, vols != null ? vols.Length : 0), Mathf.Min(d.Volumes != null ? d.Volumes.Length : 0, _packed.volStride));
+        if (nf > 0) _segFrames.SetData(frames, 0, s * _packed.segStride, nf);
+        if (nv > 0) _volState.SetData(vols, 0, s * _packed.volStride, nv);
+        SetSlotBox(s, true, aabb);
+        _boxCentre[instance] = aabb.center;
+        _allBounds.Encapsulate(aabb);
+        if (!_slotPosed[s] || _instances[instance].windSlot != (uint)s)
+        {
+            _slotPosed[s] = true;
+            var r = _instances[instance]; r.windSlot = (uint)s; _instances[instance] = r;
+            _one[0] = r;
+            _instanceBuf.SetData(_one, 0, instance, 1);   // now: this frame's cull already draws the pose
+        }
+    }
+
+    // A cut record for the instance (its own if it has one), every range (0, 1). False when the pool (CutPool) is full.
+    public bool ReserveCut(int instance)
+    {
+        if (_disposed || !Alive(instance)) return false;
+        if (_cuts == null || _variantsDirty) EnsureGpu();   // the records' stride is the packed variants' (first Tick)
+        bool had = _book.CutOf(instance) >= 0;
+        if (!_book.ReserveCut(instance, out int rec)) return false;
+        if (!had)
+        {
+            UploadCut(rec, _book.SegStride);
+            SetInstanceCut(instance, rec);
+        }
+        return true;
+    }
+
+    // packed[0..count) = the ranges of the variant's local segments 0.. (PackRange); the rest keep theirs. False without
+    // a cut record (ReserveCut) or when count is past the segment stride. No allocation (sub-range SetData).
+    public bool SetSegRange(int instance, uint[] packed, int count)
+    {
+        if (_disposed || !Alive(instance)) return false;
+        if (_cuts == null || _variantsDirty) EnsureGpu();
+        if (!_book.SetRanges(instance, packed, count, out int rec)) return false;
+        UploadCut(rec, count);
+        return true;
+    }
+
+    // SetSegRange with (start[i], 1) per segment.
+    public bool SetSegStart(int instance, float[] start)
+    {
+        if (start == null) return false;
+        if (_rangeScratch.Length < start.Length) _rangeScratch = new uint[Mathf.Max(start.Length, _book.SegStride)];
+        for (int i = 0; i < start.Length; i++) _rangeScratch[i] = PackRange(start[i], 1f);
+        return SetSegRange(instance, _rangeScratch, start.Length);
+    }
+
+    // Frees the instance's cut record (it draws whole again).
+    public void ClearCut(int instance)
+    {
+        if (_disposed || !Alive(instance)) return;
+        int rec = _book.ClearCut(instance);
+        if (rec < 0) return;
+        UploadCut(rec, _book.SegStride);
+        SetInstanceCut(instance, -1);
+    }
+
+    // The range word (fix round 2): from 12 bits | to 12 bits | run 8 bits (ShrubCut: q 0..4094 = q / 4096, 4095 = 1;
+    // run 0 at the axis start, +1 after every gap). PackRange(start, end) = run 0.
+    public static uint PackRange(float start, float end, int run = 0) => ShrubCut.PackRange(start, end, run);
+
+    // The fallen part of instance: a new instance of the same variant at the same position, rotation and scale (same
+    // ground grid), with its own cut record (set its inverse range, SetDriven + UploadPose it). At most
+    // ShrubDrivenBook.MaxPiecesPerSource per source. The new id, or -1 (limit, instance or cut pool full, capacity).
+    public int AddPiece(int instance)
+    {
+        if (_disposed || !Alive(instance) || !_book.CanAddPiece(instance)) return -1;
+        var r = _instances[instance];
+        var rot = new Quaternion(r.rotation.x, r.rotation.y, r.rotation.z, r.rotation.w);
+        int id = AddInstance((int)r.variant, _positions[instance], rot, r.posScale.w);
+        if (id < 0) return -1;
+        if (_groundLift > 0f && _groundData != null)
+            Array.Copy(_groundData, instance * ShrubGround.Grid.Float4s, _groundData, id * ShrubGround.Grid.Float4s, ShrubGround.Grid.Float4s);
+        if (!ReserveCut(id)) { RemoveInstance(id); return -1; }
+        _book.AddPiece(instance, id);
+        return id;
+    }
+
+    // Frees a piece (AddPiece): its instance, its driven slot and its cut record, also when its source was removed first
+    // (an orphan; fix round 1). Not a piece: nothing.
+    public void RemovePiece(int piece)
+    {
+        if (_disposed || !_book.IsPiece(piece) || !Alive(piece)) return;
+        RemoveInstance(piece);
+    }
+
+    // The segment-frame buffer (ShrubSegFrame, 96 B) the instance is drawn with right now and its first frame (local
+    // segment k at first + k): its wind slot or its posed driven slot. Rest pose: null, first = -1. Valid only until the
+    // next Tick or variant rebuild (slots move, the pool is reallocated on a repack). ReserveCut, SetSegRange,
+    // SetSegStart, UploadPose and AddPiece may run EnsureGpu, which repacks when a variant was added since the last
+    // pack: call Frames again after any of them. A repack does not keep a driven pose: Frames returns null for a driven
+    // instance after it, until the next UploadPose (the instance draws the rest pose meanwhile).
+    public GraphicsBuffer Frames(int instance, out int first)
+    {
+        first = -1;
+        if (_disposed || !Alive(instance) || _segFrames == null) return null;
+        uint w = _instances[instance].windSlot;
+        if (w == ShrubInstance.RestPose) return null;
+        first = (int)w * _packed.segStride;
+        return _segFrames;
+    }
+
+    public bool IsDriven(int instance) => Alive(instance) && _book.IsDriven(instance, _slotOf);
+    public int PieceSource(int instance) => _book.SourceOf(instance);
+
+    bool Alive(int instance) => instance >= 0 && instance < _instances.Count && _alive[instance];
+
+    Bounds RestBox(int instance)
+    {
+        var r = _instances[instance];
+        return ShrubSystemCpu.InstanceBounds(_variantRest[(int)r.variant], _positions[instance],
+            new Quaternion(r.rotation.x, r.rotation.y, r.rotation.z, r.rotation.w), r.posScale.w);
+    }
+
+    // the slot's frames and volume winds: Prev = now (CSFramePrev, dispatched now; the slot is no longer stepped)
+    void FreezePrev(int s, int instance)
+    {
+        if (_kFramePrev < 0 || _segFrames == null || _volState == null) return;
+        var d = _variants[(int)_instances[instance].variant];
+        int nseg = Mathf.Min(d.Segments.Length, _packed.segStride), nvol = Mathf.Min(d.Volumes != null ? d.Volumes.Length : 0, _packed.volStride);
+        _cs.SetInt(kSegStride, _packed.segStride);
+        _cs.SetInt(kVolStride, _packed.volStride);
+        _cs.SetInts(kFramePrev, Set4(_i4FramePrev, s, nseg, nvol, 0));
+        _cs.SetBuffer(_kFramePrev, kSegFrames, _segFrames);
+        _cs.SetBuffer(_kFramePrev, kVolState, _volState);
+        _cs.Dispatch(_kFramePrev, Mathf.Max(1, (Mathf.Max(nseg, nvol) + 63) / 64), 1, 1);
+    }
+    readonly int[] _i4FramePrev = new int[4];
+
+    void SetSlotBox(int s, bool on, Bounds b)
+    {
+        _slotBoxData[2 * s] = on ? new Vector4(b.center.x, b.center.y, b.center.z, 1f) : Vector4.zero;
+        _slotBoxData[2 * s + 1] = on ? new Vector4(b.extents.x, b.extents.y, b.extents.z, 0f) : Vector4.zero;
+        _slotBox?.SetData(_slotBoxData, 2 * s, 2 * s, 2);
+    }
+
+    void UploadCut(int rec, int count)
+    {
+        if (_cuts == null || rec < 0) return;   // before the first Tick: RebuildVariantBuffers uploads every record
+        int stride = _book.SegStride;
+        if (_cuts.count != _book.Ranges.Length) return;   // a repack is pending (it uploads all)
+        _cuts.SetData(_book.Ranges, rec * stride, rec * stride, Mathf.Clamp(count, 0, stride));
+    }
+
+    void SetInstanceCut(int instance, int rec)
+    {
+        var r = _instances[instance];
+        r.flags = ShrubCut.FlagsWithCut(r.flags, rec);
+        _instances[instance] = r;
+        if (_instanceBuf != null) { _one[0] = r; _instanceBuf.SetData(_one, 0, instance, 1); }
+        else _dirty.Add(instance);
+    }
 
     // World-keyed (review fix 2): the position quantised to 1 cm (+ the variant), never the insertion order, so a
     // shrub keeps its leaf LOD dither whatever order a scatter or a stream adds it in.
@@ -514,6 +784,8 @@ public sealed class ShrubSystem : IDisposable
             _instanceBuf.SetData(new ShrubInstance[cap]);
             _listed = new GraphicsBuffer(GraphicsBuffer.Target.Structured, cap, 8);
             _windSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _instanceOfSlot.Length, 16);
+            _slotBox = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _slotBoxData.Length, 16);   // Task 7f
+            _slotBox.SetData(_slotBoxData);
             // the tip clamp's ground grids (a 5-float4 stub when the species has none: bound, never read)
             int groundN = _groundLift > 0f ? cap * ShrubGround.Grid.Float4s : ShrubGround.Grid.Float4s;
             _groundBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, groundN, 16);
@@ -551,14 +823,14 @@ public sealed class ShrubSystem : IDisposable
     {
         _variantsDirty = false;
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
-        R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves);
+        R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves); R(ref _lobes);
         R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _partList); R(ref _tubes);
         R(ref _meshCounters); R(ref _meshArgs); R(ref _meshInit); R(ref _statsMesh);
         R(ref _parts); R(ref _partVariantBuf); R(ref _berryList); R(ref _partCounters); R(ref _partArgs); R(ref _partDispatch);
         R(ref _partIndices); R(ref _statsPartCounters);
         R(ref _cores); R(ref _coreBind); R(ref _coreVariantBuf); R(ref _coreList); R(ref _coreCounters); R(ref _coreArgs); R(ref _coreIndices);
         R(ref _cards); R(ref _cardVariantBuf); R(ref _cardList); R(ref _cardCounters); R(ref _cardArgs); R(ref _statsCardCounters);
-        R(ref _drawn); R(ref _padFlags); R(ref _padBoundsLeaf); R(ref _padBoundsCard);
+        R(ref _drawn); R(ref _padFlags); R(ref _padBoundsLeaf); R(ref _padBoundsCard); R(ref _cuts); R(ref _segNext); R(ref _segRings);
         _statsGen++; _statsPending = false;
 
         _packed = ShrubSystemCpu.Pack(_variants);
@@ -583,6 +855,8 @@ public sealed class ShrubSystem : IDisposable
         _segVolume.SetData(sv);
         _volumes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.volumes.Length), ShrubLeafVolume.Stride);
         if (p.volumes.Length > 0) _volumes.SetData(p.volumes);
+        _lobes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.volumes.Length), 16);
+        _lobes.SetData(ShrubLeafLod.PackLobes(_variants));
         _leaves = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.leaves.Length), ShrubLeaf.Stride);
         if (p.leaves.Length > 0) _leaves.SetData(p.leaves);
         _tubes = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, p.tubes.Length), ShrubTube.Stride);
@@ -648,11 +922,42 @@ public sealed class ShrubSystem : IDisposable
         _segFrames.SetData(new Vector4[pool * p.segStride * 6]);
         _volState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pool * p.volStride, VolStateStride);
         _volState.SetData(new Vector4[pool * p.volStride * 6]);
+        // cut records (Task 7f): the book's ranges at this stride (bound for every bark draw and the tree culls)
+        _book.Restride(p.segStride);
+        _cuts = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _book.Ranges.Length, 4);
+        _cuts.SetData(_book.Ranges);
+        // the next segment on each axis (fix round 1: the cut bark's neighbour walk), variant-local, per packed segment
+        var next = new uint[Mathf.Max(1, p.segments.Length)];
+        for (int k = 0; k < _variants.Count; k++)
+        {
+            var nk = ShrubCut.NextOnAxis(_variants[k].Segments);
+            Array.Copy(nk, 0, next, p.variants[k].firstSegment, nk.Length);
+        }
+        _segNext = new GraphicsBuffer(GraphicsBuffer.Target.Structured, next.Length, 4);
+        _segNext.SetData(next);
+        // per packed segment x 3 bark LODs: the ring spans of the LOD mesh drawn (fix round 3: the crack-joint rule)
+        var rings = new Vector2[Mathf.Max(1, p.segments.Length * BarkLods)];
+        for (int k = 0; k < _variants.Count; k++)
+        {
+            var d = _variants[k]; int nk = d.Segments.Length, f = p.variants[k].firstSegment;
+            for (int lod = 0; lod < BarkLods; lod++)
+            {
+                // the geometry of the mesh BarkMesh draws for this LOD
+                ShrubBarkGeometry g = lod > 0 && d.BarkLods != null && lod - 1 < d.BarkLods.Length && d.BarkLods[lod - 1] != null
+                                      && d.BarkLodGeometry != null && lod - 1 < d.BarkLodGeometry.Length ? d.BarkLodGeometry[lod - 1] : d.BarkGeometry;
+                var r = ShrubCut.RingSpans(g, nk);
+                for (int j = 0; j < nk; j++) rings[(f + j) * BarkLods + lod] = r[j];
+            }
+        }
+        _segRings = new GraphicsBuffer(GraphicsBuffer.Target.Structured, rings.Length, 8);
+        _segRings.SetData(rings);
 
         // part lists: leaf near | far | shadow | tube bins 0-2 | tube shadow | mesh-bark lists
         int leafCap = Mathf.Max(1, _settings.leafListCapacity), tubeCap = Mathf.Max(0, _settings.tubeListCapacity);
         int barkCap = Mathf.Max(1, _settings.barkListCapacity);
-        _meshLists = _variants.Count * BarkLods * 2;
+        // (variant, LOD, camera / shadow-only) lists, then the same again for the instances holding a cut record (Task
+        // 7f fix round 2: drawn with the _SHRUB_CUT bark variant; CSInstanceCull adds _MeshWords / 10 for them)
+        _meshLists = _variants.Count * BarkLods * 2 * 2;
         _offNear = 0; _offFar = leafCap; _offShadow = 2 * leafCap; _offTube = 3 * leafCap; _offBark = _offTube + 4 * tubeCap;
         // tree leaves (Task 7d): + the mid LOD list after the mesh-bark lists, the record pool, pad flags and bounds
         bool prep = TreeLeafSpecies && _kLeafCullTree >= 0;
@@ -674,10 +979,10 @@ public sealed class ShrubSystem : IDisposable
         int words = _meshLists * DrawWords;
         var init = new uint[words];
         _meshVerts = new int[_meshLists];
-        for (int v = 0; v < _variants.Count; v++)
+        for (int v = 0; v < 2 * _variants.Count; v++)
             for (int lod = 0; lod < BarkLods; lod++)
             {
-                Mesh m = BarkMesh(v, lod);
+                Mesh m = BarkMesh(v % _variants.Count, lod);
                 for (int kind = 0; kind < 2; kind++)
                 {
                     int list = MeshList(v, lod, kind == 1);
@@ -699,15 +1004,24 @@ public sealed class ShrubSystem : IDisposable
         _listUsed = new bool[_meshLists];
         _listUsedStats = new bool[_meshLists];
 
-        // every slot restarts from rest (the strides may have changed)
+        // every slot restarts from rest (the strides may have changed). A driven instance keeps its pinned slot but draws
+        // the rest pose until its next UploadPose (the pools were zeroed).
         for (int i = 0; i < _instances.Count; i++)
         {
             if (_slotOf[i] < 0) continue;
-            _slotOf[i] = -1;
+            // a driven pose is NOT kept (agreed with the consumer): Frames returns null for the driven instance until its
+            // next UploadPose, which is the tool's signal to upload again
+            int ps = _slotOf[i];
+            if (_book.Pinned(ps)) _slotPosed[ps] = false;
+            else _slotOf[i] = -1;
             var r = _instances[i]; r.windSlot = ShrubInstance.RestPose; _instances[i] = r;
             _dirty.Add(i);
         }
-        for (int s = 0; s < _instanceOfSlot.Length; s++) { _instanceOfSlot[s] = -1; _slotAge[s] = 0f; _slotLeave[s] = -1f; _slotReset[s] = false; }
+        for (int s = 0; s < _instanceOfSlot.Length; s++)
+        {
+            _slotAge[s] = 0f; _slotLeave[s] = -1f; _slotReset[s] = false;
+            if (!_book.Pinned(s)) _instanceOfSlot[s] = -1;
+        }
     }
 
     static int MeshList(int variant, int lod, bool shadowOnly) => (variant * BarkLods + lod) * 2 + (shadowOnly ? 1 : 0);
@@ -729,6 +1043,15 @@ public sealed class ShrubSystem : IDisposable
             var r = _instances[i];
             var b = ShrubSystemCpu.InstanceBounds(_variantRest[(int)r.variant], _positions[i],
                 new Quaternion(r.rotation.x, r.rotation.y, r.rotation.z, r.rotation.w), r.posScale.w);
+            if (!any) { _allBounds = b; any = true; } else _allBounds.Encapsulate(b);
+        }
+        // driven poses (Task 7f fix round 1): their boxes, not only the rest ones, or worldBounds could cull the draw
+        for (int s = 0; s < _slotBoxData.Length / 2; s++)
+        {
+            Vector4 c = _slotBoxData[2 * s];
+            if (!(c.w > 0.5f)) continue;
+            Vector4 e = _slotBoxData[2 * s + 1];
+            var b = new Bounds(new Vector3(c.x, c.y, c.z), 2f * new Vector3(e.x, e.y, e.z));
             if (!any) { _allBounds = b; any = true; } else _allBounds.Encapsulate(b);
         }
         if (!any) _allBounds = new Bounds(Vector3.zero, Vector3.one);
@@ -782,7 +1105,7 @@ public sealed class ShrubSystem : IDisposable
         int n = _instances.Count;
         Array.Copy(_slotOf, _slotOfBefore, n);
         ShrubSystemCpu.AssignWindSlots(eye, _positions, _alive, _settings.windDistance, _instanceOfSlot.Length,
-                                       _slotOf, _instanceOfSlot, _slotAge, _slotLeave, Mathf.Max(0f, dt));
+                                       _slotOf, _instanceOfSlot, _slotAge, _slotLeave, Mathf.Max(0f, dt), _book.PinnedSlots);
         for (int i = 0; i < n; i++)
         {
             int s = _slotOf[i];
@@ -806,10 +1129,22 @@ public sealed class ShrubSystem : IDisposable
         for (int s = 0; s < _instanceOfSlot.Length; s++)
         {
             int i = _instanceOfSlot[s];
-            if (i < 0) continue;
+            if (i < 0 || _book.Pinned(s)) continue;   // a driven slot (Task 7f) holds the tool's pose: not stepped
+            if (_slotBoxPending[s])
+            {
+                // released (Task 7f fix round 1): this step resets the slot to rest; the rest box and the slot binding
+                // go to the GPU now, before the dispatch (CSStep reads the instance's windSlot)
+                _slotBoxPending[s] = false;
+                SetSlotBox(s, false, default);
+                var r = _instances[i];
+                if (r.windSlot != (uint)s) { r.windSlot = (uint)s; _instances[i] = r; _one[0] = r; _instanceBuf.SetData(_one, 0, i, 1); }
+                _boxCentre[i] = RestBox(i).center;
+                _boundsDirty = true;
+                _slotReset[s] = true;
+            }
             float ramp = ShrubSystemCpu.SlotRamp(_slotAge[s], _slotLeave[s]);   // in over 1 s, out over 1 s before release
             _windSlotData[4 * active + 0] = (uint)i;
-            _windSlotData[4 * active + 1] = _slotReset[s] ? 1u : 0u;
+            _windSlotData[4 * active + 1] = _slotReset[s] ? ShrubDrivenBook.SlotReset : 0u;   // flags (SlotDriven: never listed)
             _windSlotData[4 * active + 2] = (uint)BitConverter.SingleToInt32Bits(ramp);
             _windSlotData[4 * active + 3] = 0u;
             _slotReset[s] = false;
@@ -1025,7 +1360,7 @@ public sealed class ShrubSystem : IDisposable
         BuiltKinds(out bool leafOffsets, out ShrubCardKind cardKind);
         Vector4 tl = ShrubLook.TreeLeafVector(_species);
         // = the card blocks' _ShrubTreeLeaf.x: SetBuilt's kind, or SetClump's when the builds report none (fix 6)
-        float kind = cards ? (cardKind == ShrubCardKind.Frond || (cardKind == ShrubCardKind.None && ShrubLook.UsesFronds(_species)) ? 3f : 2f) : tl.x;
+        float kind = cards ? (ShrubCardKinds.FrondLike(cardKind) || (cardKind == ShrubCardKind.None && (ShrubLook.UsesFronds(_species) || ShrubLook.UsesTwigs(_species))) ? 3f : 2f) : tl.x;
         cmd.SetComputeVectorParam(cs, kPrep, new Vector4(kind, !cards && leafOffsets ? 1f : 0f, cards && cardKind == ShrubCardKind.Crown ? 1f : 0f, 0f));
         cmd.SetComputeVectorParam(cs, kPrepLook, new Vector4(_leafMat.HasProperty(kBillboardMax) ? _leafMat.GetFloat(kBillboardMax) : 0.75f,
                                                              _leafMat.HasProperty(kInnerShade) ? _leafMat.GetFloat(kInnerShade) : 0.5f, 0f, 0f));
@@ -1033,7 +1368,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeVectorParam(cs, kShade, ShadeParams());
         cmd.SetComputeVectorParam(cs, kWindSwayTime, Shader.GetGlobalVector(kWindSwayTime));
         float focal = ShrubLeafLod.FocalPixels(cam != null && !cam.orthographic ? cam.fieldOfView : 60f, cam != null ? cam.pixelHeight : 1080);
-        Vector2 px = _settings.leafLodPixels;
+        Vector2 px = ShrubLeafLod.CardLodPixels(_settings.leafLodPixels, _species != null ? _species.build : null, cards ? cardKind : ShrubCardKind.None);
         cmd.SetComputeVectorParam(cs, kLeafLod, leafLod ? new Vector4(focal, px.x, Mathf.Min(px.y, px.x), 0f) : Vector4.zero);
         bool cheap = cheapLeafShadows && !cards;
         cmd.SetComputeVectorParam(cs, kShadowLeaf, new Vector4(cheap ? Mathf.Clamp(_settings.shadowLeafKeep, 0.1f, 1f) : 1f,
@@ -1068,6 +1403,9 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, k, kListed, _listed);
         cmd.SetComputeBufferParam(cs, k, kPadFlags, _padFlags);
         cmd.SetComputeBufferParam(cs, k, kDrawn, _drawn);
+        cmd.SetComputeBufferParam(cs, k, kCuts, _cuts);   // Task 7f: leaves / cards / fronds outside a cut range are not kept
+        cmd.SetComputeBufferParam(cs, k, kLobes, _lobes);   // Task 7h crown normals (read only with _ShrubCrownNormal on)
+        cmd.SetComputeVectorParam(cs, kCrownNormalC, ShrubLook.CrownNormalVector(_species));
         cmd.DispatchCompute(cs, k, _dispatchArgs, 0);
     }
 
@@ -1167,6 +1505,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, _kInstCull, kMeshCounters, _meshCounters);
         cmd.SetComputeBufferParam(cs, _kInstCull, kPartList, _partList);
         cmd.SetComputeBufferParam(cs, _kInstCull, kListed, _listed);
+        cmd.SetComputeBufferParam(cs, _kInstCull, kSlotBox, _slotBox);   // driven boxes (Task 7f)
         cmd.DispatchCompute(cs, _kInstCull, (_instances.Count + 63) / 64, 1, 1);
         if (prep && (leaves || cardsOn))
         {
@@ -1215,6 +1554,7 @@ public sealed class ShrubSystem : IDisposable
             cmd.SetComputeBufferParam(cs, _kTubeCull, kCounters, _counters);
             cmd.SetComputeBufferParam(cs, _kTubeCull, kPartList, _partList);
             cmd.SetComputeBufferParam(cs, _kTubeCull, kListed, _listed);
+            cmd.SetComputeBufferParam(cs, _kTubeCull, kCuts, _cuts);   // Task 7f
             cmd.DispatchCompute(cs, _kTubeCull, _dispatchArgs, 3 * 4);   // byte offset of word 3
         }
 
@@ -1418,9 +1758,13 @@ public sealed class ShrubSystem : IDisposable
         m.SetBuffer(kVolumes, _volumes);
         m.SetBuffer(kVolState, _volState);
         m.SetBuffer(kLeaves, _leaves);
+        m.SetBuffer(kLobes, _lobes);   // Task 7h (tree leaves' per-vertex path; the prep path reads it in the cull)
         m.SetBuffer(kShVariants, _variantBuf);
         m.SetBuffer(kShInstances, _instanceBuf);
         m.SetBuffer(kPartList, _partList);
+        m.SetBuffer(kCuts, _cuts);   // tree bark (Task 7f; read only by _SHRUB_DRYWOOD + _SHRUB_INSTANCED)
+        m.SetBuffer(kSegNext, _segNext);
+        m.SetBuffer(kSegRings, _segRings);
         m.SetInteger(kShSegStride, _packed.segStride);
         m.SetInteger(kShVolStride, _packed.volStride);
         m.SetVector(kEye, eye);
@@ -1520,7 +1864,7 @@ public sealed class ShrubSystem : IDisposable
         {
             if (d == null) continue;
             leafOffsets |= d.LeafOffsets;
-            if (d.CardKind == ShrubCardKind.Frond || (d.CardKind == ShrubCardKind.Crown && kind != ShrubCardKind.Frond)
+            if (ShrubCardKinds.FrondLike(d.CardKind) || (d.CardKind == ShrubCardKind.Crown && !ShrubCardKinds.FrondLike(kind))
                 || (d.CardKind == ShrubCardKind.Clump && kind == ShrubCardKind.None)) kind = d.CardKind;
         }
     }
@@ -1654,12 +1998,15 @@ public sealed class ShrubSystem : IDisposable
             if (!_alive[i]) continue;
             int v = (int)_instances[i].variant;
             if (v >= _packed.variants.Length) continue;   // added since the last pack (uploaded with the next Tick)
+            bool cutI = ShrubCut.RecordOf(_instances[i].flags) >= 0;
+            if (cutI) v += _variants.Count;   // the cut lists (fix round 2)
             float d = Vector3.Distance(_boxCentre[i], eye);
             // the GPU picks from its own float distance: near a band edge (CPU vs GPU rounding, review fix 4) the
             // neighbouring LOD's lists are drawn too (an empty list is a no-op draw; a missing one would lose the shrub)
             for (int k = -1; k <= 1; k++)
             {
                 LodPick(d + k * LodEdgeEpsilon, lp, out int a, out int b);
+                if (cutI) { a = Mathf.Min(a, 1); if (b > 1) b = -1; }   // a cut instance: LOD1 at the coarsest (= CSInstanceCull)
                 _listUsed[MeshList(v, a, false)] = true;
                 if (b >= 0) _listUsed[MeshList(v, b, false)] = true;
                 if (cast) _listUsed[MeshList(v, a, true)] = true;
@@ -1671,16 +2018,36 @@ public sealed class ShrubSystem : IDisposable
             if (!_listUsed[list]) continue;
             int v = list / (BarkLods * 2), lod = (list / 2) % BarkLods;
             bool shadowOnly = (list & 1) != 0;
-            Mesh mesh = BarkMesh(v, lod);
+            bool cutList = v >= _variants.Count;
+            Mesh mesh = BarkMesh(v % _variants.Count, lod);
             if (mesh == null) continue;
+            rp.material = cutList ? CutBarkMaterial() : _barkMat;
             var mpb = _mpbBark[list] ??= new MaterialPropertyBlock();
             SetCommon(mpb, eye);
             ShrubLook.SetTree(mpb, _species);   // tree dry wood (nothing unless the species uses it; hue per instance hash)
             mpb.SetInteger(kShListOffset, _offBark + list * barkCap);
+            mpb.SetInteger(kBarkLodIndex, lod);   // the cut variant's ring spans (fix round 3)
             rp.matProps = mpb;
             rp.shadowCastingMode = shadowOnly ? ShadowCastingMode.ShadowsOnly : cast ? ShadowCastingMode.On : ShadowCastingMode.Off;
             Graphics.RenderMeshIndirect(rp, mesh, _meshArgs, 1, list);
         }
+    }
+
+    // The cut bark material asset (fix round 3: Materials/TreeBarkInstancedCut.mat, _SHRUB_DRYWOOD + _SHRUB_INSTANCED +
+    // _SHRUB_CUT). Its only job is to keep the cut variant in a player build (shader_feature_local: a build keeps the
+    // keyword sets of the materials it includes, so the scene or asset that makes this system must reference it, as
+    // GpuFloraLab.treeBarkCutMaterial does). Set before the first cut draws; its properties are not used (the copy takes
+    // the bark material's). Null: the copy is made from the bark material (fine in the Editor, stripped in a build).
+    public Material CutBarkTemplate { get; set; }
+
+    // The cut bark material (fix round 2): _barkMat's properties + _SHRUB_CUT, refreshed whenever it is drawn (only frames
+    // with a cut instance in view). Created on first use, from CutBarkTemplate when set.
+    Material CutBarkMaterial()
+    {
+        if (_barkCutMat == null) _barkCutMat = new Material(CutBarkTemplate != null ? CutBarkTemplate : _barkMat) { name = _barkMat.name + " (cut)", hideFlags = HideFlags.DontSave };
+        _barkCutMat.CopyPropertiesFromMaterial(_barkMat);
+        if (!_barkCutMat.IsKeywordEnabled("_SHRUB_CUT")) _barkCutMat.EnableKeyword("_SHRUB_CUT");
+        return _barkCutMat;
     }
 
     // Tube bins 0-2 (camera lists; they do not cast: the swept shadow list does) and the tube shadow list, one indirect
@@ -1841,7 +2208,8 @@ public sealed class ShrubSystem : IDisposable
         RenderPipelineManager.beginCameraRendering -= OnBeginCamera;
         _statsGen++;
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
-        R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves);
+        if (_barkCutMat != null) { if (Application.isPlaying) UnityEngine.Object.Destroy(_barkCutMat); else UnityEngine.Object.DestroyImmediate(_barkCutMat); _barkCutMat = null; }
+        R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves); R(ref _lobes);
         R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _instanceBuf); R(ref _windSlots); R(ref _listed); R(ref _groundBuf);
         R(ref _partList); R(ref _leafIndices); R(ref _tubes); R(ref _counters);
         for (int b = 0; b < _tubeIdx.Length; b++) R(ref _tubeIdx[b]);
@@ -1851,7 +2219,7 @@ public sealed class ShrubSystem : IDisposable
         R(ref _partIndices); R(ref _statsPartCounters);
         R(ref _cores); R(ref _coreBind); R(ref _coreVariantBuf); R(ref _coreList); R(ref _coreCounters); R(ref _coreArgs); R(ref _coreIndices);
         R(ref _cards); R(ref _cardVariantBuf); R(ref _cardList); R(ref _cardCounters); R(ref _cardArgs); R(ref _statsCardCounters);
-        R(ref _drawn); R(ref _padFlags); R(ref _padBoundsLeaf); R(ref _padBoundsCard);
+        R(ref _drawn); R(ref _padFlags); R(ref _padBoundsLeaf); R(ref _padBoundsCard); R(ref _cuts); R(ref _slotBox); R(ref _segNext); R(ref _segRings);
         _windCmd?.Release(); _windCmd = null;
         _cullCmd?.Release(); _cullCmd = null;
         foreach (var d in _variants)

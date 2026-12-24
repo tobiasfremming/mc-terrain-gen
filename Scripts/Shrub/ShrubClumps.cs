@@ -30,7 +30,7 @@ public static class ShrubClumps
     // a card's own (unthinned, ungrown) area, m^2, whatever its kind
     public static float CardArea(ShrubData d, in ShrubLeaf c)
     {
-        if (d.CardKind == ShrubCardKind.Frond) { float L = FrondLength(d, c); return ShrubLeafShapes.FrondAspect * L * L; }
+        if (ShrubCardKinds.FrondLike(d.CardKind)) { float L = FrondLength(d, c); return ShrubLeafShapes.FrondAspect * L * L; }
         float h = HalfSize(d, c);
         return 4f * h * h;
     }
@@ -109,7 +109,7 @@ public static class ShrubClumps
     {
         int nv = d.Volumes.Length;
         var area = new float[nv];
-        if (d.CardKind == ShrubCardKind.Frond)
+        if (ShrubCardKinds.FrondLike(d.CardKind))
         {
             // Task 7c: opaque frond area per pad over its plane area (pi rx rz), cards only (the build's own measure)
             float ff = Mathf.Clamp(s.frondFill, 0.1f, 1f);
@@ -185,7 +185,7 @@ public static class ShrubClumps
             float sum = 0f;
             for (int v = 0; v < cov.Length; v++) { st.minCover = Math.Min(st.minCover, cov[v]); sum += cov[v]; }
             st.meanCover = sum / Math.Max(1, cov.Length);
-            st.need = d.CardKind == ShrubCardKind.Frond ? MinFrondShare * d.CardCoverTarget : MinPadCoverage;
+            st.need = ShrubCardKinds.FrondLike(d.CardKind) ? MinFrondShare * d.CardCoverTarget : MinPadCoverage;
             if (st.minCover < st.need) fail ??= $"a pad covered x{st.minCover:F2} < {st.need:F2}";
         }
 
@@ -200,7 +200,7 @@ public static class ShrubClumps
         for (int k = 0; k < 180; k++) { float tt = k * dt; ShrubWindModel.Step(d, wind, x => new Vector4(30f * (0.7f + 0.3f * Mathf.Sin(tt * 3f + x.x)), 0f, 9f * Mathf.Cos(tt * 2.3f), 1f), dt, tt, false); }
         float farGrow = ShrubTreeScale.Grow(ShrubTreeScale.CardKeepFar);
         Vector3 eye = d.Crown.center + new Vector3(30f, 2f, 10f);
-        bool frond = d.CardKind == ShrubCardKind.Frond;
+        bool frond = ShrubCardKinds.FrondLike(d.CardKind);
         float fold = Mathf.Clamp(s.frondFold, 0f, 0.5f), hw = 0.5f * ShrubLeafShapes.FrondAspect;
         float[] xs = frond ? new[] { -hw, 0f, hw } : new[] { -0.5f, 0f, 0.5f }, ys = frond ? new[] { 0f, 0.5f, 1f } : new[] { -0.5f, 0f, 0.5f };
         foreach (var state in new[] { null, wind })

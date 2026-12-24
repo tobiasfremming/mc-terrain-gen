@@ -7,7 +7,9 @@
 // ShrubCommon.hlsl (both paths move together) or this file (this path only).
 //
 // CSStep          ONE GROUP PER ACTIVE WIND SLOT (groups run in parallel; today's barriers stay inside a group).
-//                 _WindSlots[g] = (instance, reset, asuint(ramp), 0); the state lives at slot x _SegStride + local
+//                 _WindSlots[g] = (instance, flags, asuint(ramp), 0): flags SHRUB_SLOT_RESET (start from rest) |
+//                 SHRUB_SLOT_DRIVEN (Task 7f: the frames are the driving tool's, ShrubSystem.UploadPose; the group writes
+//                 nothing; ShrubSystem does not list driven slots either); the state lives at slot x _SegStride + local
 //                 segment (springs, frames) and slot x _VolStride + local volume; the wind is x ramp (a new slot starts
 //                 from rest and fades the wind in over 1 s). Instances without a slot draw the rest pose (no state).
 //                 _ShrubGroundLift > 0 (ground-aware tips, tipClearance > 0; bramble plan 2026-12-22 Task 2): each composed
@@ -62,6 +64,7 @@
 #pragma kernel CSPadArgs
 #pragma kernel CSPadCull
 #pragma kernel CSLeafCullTree
+#pragma kernel CSFramePrev
 
 #define MC_AA_NO_DERIVATIVES
 #define WIND_NO_BASE   // its textures are bound by hand
@@ -105,11 +108,16 @@ StructuredBuffer<float2> _SegVolume;          // per packed segment: x its local
 StructuredBuffer<ShrubLeafVolume> _Volumes;
 StructuredBuffer<ShrubLeaf> _Leaves;
 StructuredBuffer<ShrubTube> _Tubes;
-StructuredBuffer<uint4> _WindSlots;           // per CSStep group: (instance, reset, asuint(ramp), 0)
+StructuredBuffer<uint4> _WindSlots;           // per CSStep group: (instance, flags SHRUB_SLOT_*, asuint(ramp), 0)
 RWStructuredBuffer<ShrubSegState> _SegState;  // wind pool: slot x _SegStride + local segment
 RWStructuredBuffer<ShrubSegFrame> _SegFrames;
 RWStructuredBuffer<ShrubVolState> _VolState;  // slot x _VolStride + local volume
 StructuredBuffer<ShrubSegFrame> _SegFramesRO; // the cull's read-only view of the frames
+// Driven trees (GPU trees plan Task 7f; ShrubSystem.cs): the cut records (ShrubDrivenBook.CutPool x _SegStride packed
+// ranges; read by CSLeafCullTree and CSTubeCull) and per wind slot 2 float4 (centre, w 1 while driven; extents): the
+// driven pose's world box, which replaces the instance box in CSInstanceCull.
+StructuredBuffer<uint> _ShrubCuts;
+StructuredBuffer<float4> _ShrubSlotBox;
 StructuredBuffer<float4> _InstanceGround;     // per instance 5 float4 (ShrubGround.Grid: rect, 4 rows); read only when _ShrubGroundLift > 0
 
 RWStructuredBuffer<uint> _ShrubCounters;      // SHRUB_COUNTER_WORDS
@@ -176,6 +184,8 @@ uint4 _LeafIndexCounts2;   // x mid LOD indices, y mid start index, z shadow ind
 uint4 _ShrubDrawnCaps;     // x first record of this cull's pool range, y its capacity, z the mid list's offset in _ShrubPartList
 float4 _ShrubPrep;         // x kind (= _ShrubTreeLeaf.x: 0 lobed, 1 needle card, 2 clump card, 3 frond), y 1 = leaves ride
                            // rest offsets (= _ShrubCrown.x), z 1 = merged-crown cards (= _ShrubCrown.y), w unused
+float4 _ShrubCrownNormal;  // Task 7h (= ShrubLook.CrownNormalVector): x crown normal blend, y puffiness (the shader's), z local, w foliage calm
+StructuredBuffer<float4> _ShrubLobes;   // Task 7h: the crown-normal centre per packed volume (w 0 = none)
 float4 _ShrubPrepLook;     // x _BillboardMax, y _InnerShade (the leaf material's)
 float4 _ShrubClump;        // = Shrub.shader's: x facing near, y facing far, z underside AO, w crown blend
 float4 _ShrubShade;        // = Shrub.shader's: x far-shading start (m), y end, z billboard start, w end
@@ -322,13 +332,14 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     ShrubInstance inst = _Instances[ws.x];
     ShrubVariant v = _Variants[inst.variant];
     uint slot = inst.windSlot;
-    bool live = slot != SHRUB_REST_POSE;   // the same for the whole group; no early return (barriers below)
+    // the same for the whole group; no early return (barriers below). A driven slot's frames are the tool's (Task 7f).
+    bool live = slot != SHRUB_REST_POSE && (ws.y & SHRUB_SLOT_DRIVEN) == 0u;
     uint segN = live ? (uint)v.segmentCount : 0u;
     uint volN = live ? (uint)v.volumeCount : 0u;
     uint sb = live ? slot * _SegStride : 0u, vb = live ? slot * _VolStride : 0u;
     uint fs = (uint)v.firstSegment, fv = (uint)v.firstVolume;
     float dt = _Step.x;
-    bool reset = ws.y != 0u;
+    bool reset = (ws.y & SHRUB_SLOT_RESET) != 0u;
     float ramp = saturate(asfloat(ws.z));
     float time = _Step.w;
 
@@ -454,6 +465,31 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 }
 
+// Task 7f fix round 1 (ShrubSystem.SetDriven on an instance that keeps its own wind slot): the slot's last wind frames
+// become a still pose, Prev = now (no motion-vector smear until the tool's first UploadPose). One thread per local
+// segment / volume of slot _FramePrev.x (x slot, y segments, z volumes).
+uint4 _FramePrev;
+
+[numthreads(64, 1, 1)]
+void CSFramePrev(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i < _FramePrev.y)
+    {
+        uint k = _FramePrev.x * _SegStride + i;
+        ShrubSegFrame f = _SegFrames[k];
+        f.q0Prev = f.q0; f.q1Prev = f.q1; f.pivotPrev = f.pivot;
+        _SegFrames[k] = f;
+    }
+    if (i < _FramePrev.z)
+    {
+        uint k = _FramePrev.x * _VolStride + i;
+        ShrubVolState vs = _VolState[k];
+        vs.windPrev = vs.wind;
+        _VolState[k] = vs;
+    }
+}
+
 // ---- cull ----------------------------------------------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void CSShrubClear(uint3 id : SV_DispatchThreadID)
@@ -502,9 +538,11 @@ void ShrubBarkLodPick(float d, out uint a, out int b, out float f)
 // fade entry: bits 16.. mode (0 none, 1 keep where dither < f, 2 keep where dither >= f), 0..15 f (unorm16)
 uint ShrubPackFade(float f, uint mode) { return (mode << 16) | (uint)round(saturate(f) * 65535.0); }
 
-void ShrubAppendBark(uint variant, uint lod, uint shadowOnly, uint instance, uint fade)
+// cut 1: the instance holds a cut record (Task 7f fix round 2): its lists are the second half of the mesh lists
+// (_MeshWords / 10 = the plain lists' count), drawn with the _SHRUB_CUT bark variant
+void ShrubAppendBark(uint variant, uint lod, uint shadowOnly, uint instance, uint fade, uint cut)
 {
-    uint list = (variant * SHRUB_BARK_LODS + lod) * 2u + shadowOnly;
+    uint list = (variant * SHRUB_BARK_LODS + lod) * 2u + shadowOnly + cut * (_MeshWords / 10u);
     uint slot;
     InterlockedAdd(_ShrubMeshCounters[list * 5u + 1u], 1u, slot);
     if (slot < _ShrubCaps.z) _ShrubPartList[_ShrubListOffsets.w + list * _ShrubCaps.z + slot] = uint2(instance, fade);
@@ -520,6 +558,12 @@ void CSInstanceCull(uint3 id : SV_DispatchThreadID)
     ShrubVariant v = _Variants[inst.variant];
     float3 c, e;
     ShrubInstanceBox(inst, v, c, e);
+    // a driven pose (Task 7f): the tool's world box (cull, Hi-Z, shadow sweep, LOD distance)
+    if (inst.windSlot != SHRUB_REST_POSE)
+    {
+        float4 dc = _ShrubSlotBox[inst.windSlot * 2u];
+        if (dc.w > 0.5) { c = dc.xyz; e = _ShrubSlotBox[inst.windSlot * 2u + 1u].xyz; }
+    }
     float dist = distance(c, _ShrubEye.xyz);
     uint tmp;
     bool cam = ShrubInFrustumBox(c, e);
@@ -545,12 +589,16 @@ void CSInstanceCull(uint3 id : SV_DispatchThreadID)
     // shadow-only list by distance
     uint a; int b; float f;
     ShrubBarkLodPick(dist, a, b, f);
+    uint cutL = ShrubInstanceCut(inst) != 0u ? 1u : 0u;
+    // a cut instance is never drawn coarser than LOD1 (fix round 3, controller ruling: LOD2's one ring per segment
+    // cannot draw a short stub broken at both ends); = ShrubSystem.DrawBark's estimate
+    if (cutL != 0u) { a = min(a, 1u); if (b > 1) b = -1; }
     if (cam)
     {
-        ShrubAppendBark(inst.variant, a, 0u, i, b < 0 ? 0u : ShrubPackFade(f, 1u));
-        if (b >= 0) ShrubAppendBark(inst.variant, (uint)b, 0u, i, ShrubPackFade(f, 2u));
+        ShrubAppendBark(inst.variant, a, 0u, i, b < 0 ? 0u : ShrubPackFade(f, 1u), cutL);
+        if (b >= 0) ShrubAppendBark(inst.variant, (uint)b, 0u, i, ShrubPackFade(f, 2u), cutL);
     }
-    else ShrubAppendBark(inst.variant, a, 1u, i, 0u);
+    else ShrubAppendBark(inst.variant, a, 1u, i, 0u, cutL);
     // World-scale hook (not built): instances past the bark LOD 2 range would go to a "far" list here (impostors).
 }
 
@@ -628,6 +676,19 @@ void CSTubeCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     ShrubTube tb = _Tubes[(uint)v.firstTube + ti];
     uint count = (tb.flags >> 6) & 7u;
     uint fs = (uint)v.firstSegment;
+    // a cut (Task 7f): a strand whose segments are all hidden is dropped (partial ranges are not clamped on tubes)
+    uint cutRec = ShrubInstanceCut(inst);
+    if (cutRec != 0u)
+    {
+        bool anyKept = false;
+        [unroll] for (uint kc = 0u; kc < 4u; kc++)
+        {
+            if (kc >= count) break;
+            float2 cr = ShrubCutDecode(_ShrubCuts[(cutRec - 1u) * _SegStride + ShrubTubeSegment(tb, kc)]);
+            anyKept = anyKept || cr.x < cr.y;
+        }
+        if (!anyKept) return;
+    }
 
     // the moved centreline: every segment's moved pivot (= the previous one's moved end) and the last one's moved end
     float3 lo = 1e30, hi = -1e30;
@@ -715,7 +776,21 @@ struct ShrubPrepOut
     float ao;
     float debug;
     float droop;   // frond sag (hash bits 4-9)
+    float3 restP;  // Task 7h: the rest point the crown normal is taken at (this frame only)
+    float4 qm;     // Task 7h: the pad's wind rotation (this frame only)
 };
+
+// Task 7h calmer foliage (= Shrub.shader ShrubBuildVertex): the frame at t pulled back toward the pad's branch frame (its
+// attach segment at the attach t, this or last frame) by the calm; the base stays the moved twig point
+float4 ShrubPrepCalm(ShrubInstance inst, ShrubVariant v, ShrubLeafVolume vol, float4 qt, bool prev)
+{
+    if (_ShrubCrownNormal.w <= 0.0) return qt;
+    uint as = (uint)vol.attachSegment;
+    ShrubSegment asg = _Segments[(uint)v.firstSegment + as];
+    ShrubSegFrame fa = ShrubSlotFrameRO(inst.windSlot, as, asg);
+    float4 qa = prev ? ShrubFrameAt(fa.q0Prev, fa.q1Prev, vol.radii.w) : ShrubFrameAt(fa.q0, fa.q1, vol.radii.w);
+    return ShrubFrameAt(qa, qt, 1.0 - _ShrubCrownNormal.w);
+}
 
 // The volume's ellipsoid now (Shrub.shader's leaf path): it rides on its attach segment + half its own deformation.
 void ShrubPrepVolume(ShrubInstance inst, ShrubVariant v, ShrubLeafVolume vol, ShrubVolState vs, out float4 qa, out float4 dq,
@@ -743,7 +818,7 @@ ShrubPrepOut ShrubPrepLeaf(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shru
     float3 pivot = prev ? f.pivotPrev.xyz : f.pivot.xyz;
     float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
     float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
-    float4 qt = ShrubFrameAt(q0, q1, t);
+    float4 qt = ShrubPrepCalm(inst, v, vol, ShrubFrameAt(q0, q1, t), prev);
     // the merged crown's leaves ride their rest offset from the twig point
     if (_ShrubPrep.y > 0.5)
     {
@@ -774,6 +849,7 @@ ShrubPrepOut ShrubPrepLeaf(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shru
     float osc = lerp(sin(6.2831853 * f1 * tau + ph), sin(6.2831853 * f2 * tau + 2.0 * ph), gust);
     float flap = sin(6.2831853 * ShrubSnapHz(f1 * 1.31) * tau + 3.0 * ph);
     float amp = min((0.03 * saturate(U) + 0.26 * ShrubLean(U) + 0.3 * gust * sqrt(ShrubLean(U))) * (0.35 + 0.65 * sLeaf), 0.6);
+    amp *= 1.0 - _ShrubCrownNormal.w;   // Task 7h calmer foliage: less flutter
     float3 Tb = ShrubQRotate(qb, T), Nb = ShrubQRotate(qb, N);
     float3 Xb = normalize(cross(Nb, Tb));
     float4 qf = ShrubQMul(ShrubQFromRotVec(Tb * (amp * osc)), ShrubQFromRotVec(Xb * (0.55 * amp * flap)));
@@ -800,6 +876,8 @@ ShrubPrepOut ShrubPrepLeaf(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shru
         float3 loc = ShrubQRotate(float4(-qv.xyz, qv.w), base - centreNow) / max(vol.radii.xyz, 1e-3);
         o.volN = ShrubQRotate(qv, normalize(loc / max(vol.radii.xyz, 1e-3) + 1e-6));
         o.ao = lerp(1.0 - _ShrubPrepLook.y, 1.0, smoothstep(0.15, 1.0, length(loc)));
+        o.qm = ShrubQMul(dq, qa);
+        o.restP = _ShrubPrep.y > 0.5 ? vol.attachPoint.xyz + l.localPos : restBase;
     }
     return o;
 }
@@ -834,7 +912,7 @@ ShrubPrepOut ShrubPrepClump(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shr
     float3 pivot = prev ? f.pivotPrev.xyz : f.pivot.xyz;
     float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
     float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
-    float4 qt = ShrubFrameAt(q0, q1, t);
+    float4 qt = ShrubPrepCalm(inst, v, vol, ShrubFrameAt(q0, q1, t), prev);
     float reach = f16tof32(l.sizePetiole & 0xFFFFu);
     float3 restC = vol.attachPoint.xyz + l.localPos;
     float3 off = restC - restBase;
@@ -854,6 +932,7 @@ ShrubPrepOut ShrubPrepClump(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shr
     {
         float4 qm; float3 volN, crownN; float lenLoc, lenCl;
         ShrubPrepMass(inst, v, vol, vs, restC, qm, volN, crownN, lenLoc, lenCl);
+        o.qm = qm; o.restP = restC;
         bool merged = _ShrubPrep.z > 0.5;
         float3 nRest = merged ? n0 : normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6);
         float3 nMass = ShrubQRotate(qm, nRest);
@@ -879,7 +958,7 @@ ShrubPrepOut ShrubPrepFrond(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shr
     float3 pivot = prev ? f.pivotPrev.xyz : f.pivot.xyz;
     float3 restBase = s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t);
     float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
-    float4 qt = ShrubFrameAt(q0, q1, t);
+    float4 qt = ShrubPrepCalm(inst, v, vol, ShrubFrameAt(q0, q1, t), prev);
     float reach = f16tof32(l.sizePetiole & 0xFFFFu);
     float3 restB = vol.attachPoint.xyz + l.localPos;
     float3 off = restB - restBase;
@@ -901,6 +980,7 @@ ShrubPrepOut ShrubPrepFrond(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shr
     {
         float4 qm; float3 volN, crownN; float lenLoc, lenCl;
         ShrubPrepMass(inst, v, vol, vs, restB + a0r * (0.5 * L), qm, volN, crownN, lenLoc, lenCl);
+        o.qm = qm; o.restP = restB + a0r * (0.5 * L);
         float3 nMass = ShrubQRotate(qm, normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6));
         o.volN = nMass;
         o.ao = lerp(1.0 - _ShrubPrepLook.y, 1.0, smoothstep(0.15, 1.0, lenLoc)) * lerp(0.6, 1.0, smoothstep(0.35, 1.0, lenCl))
@@ -1030,6 +1110,9 @@ void CSLeafCullTree(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // the leaf's sphere now: its moved twig point and everything the blade can reach from it (as CSLeafCull)
     uint seg = l.segmentT & 0xFFFFFu;
     float t = (l.segmentT >> 20) * (1.0 / 4095.0);
+    // a cut (Task 7f): kept only when its t is inside its segment's range (every pass reads this cull's records)
+    uint cutRec = ShrubInstanceCut(inst);
+    if (cutRec != 0u && !ShrubCutKeeps(ShrubCutDecode(_ShrubCuts[(cutRec - 1u) * _SegStride + seg]), t)) return;
     ShrubSegment s = _Segments[(uint)v.firstSegment + seg];
     ShrubSegFrame f = ShrubSlotFrameRO(inst.windSlot, seg, s);
     float3 baseObj = ShrubMovePoint(f.q0, f.q1, f.pivot.xyz, s, t, s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t));
@@ -1075,6 +1158,9 @@ void CSLeafCullTree(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint kind = (uint)(_ShrubPrep.x + 0.5);
     ShrubVolState vs = ShrubSlotVolStateRO(inst.windSlot, vi);
     ShrubPrepOut pc = ShrubPrep(kind, inst, v, l, s, f, vol, vs, dist, false);
+    // Task 7h crown normal (SpeedTree global lighting), once for every pass: the record's mass normal
+    if (_ShrubCrownNormal.x > 0.0)
+        pc.volN = ShrubCrownBlendN(pc.volN, pc.restP, _ShrubLobes[(uint)v.firstVolume + vi], vol.attachPoint.xyz, pc.qm, _ShrubCrownNormal);
     ShrubPrepOut pp = ShrubPrep(kind, inst, v, l, s, f, vol, vs, dist, true);
     uint hash = l.rollHash >> 16;
     float far = smoothstep(_ShrubShade.x, _ShrubShade.y, dist);

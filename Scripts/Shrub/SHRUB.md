@@ -322,6 +322,96 @@ reserved far list in CSInstanceCull for impostors; GPU-side wind-slot assignment
 pool is full or instance counts outgrow the CPU pass (a full pool leaves in-range instances at rest until a slot frees, >=
 `ReleaseSeconds` after one leaves); the per-camera CPU list estimate in DrawBark is O(instances).
 
+## Driven trees hook (GPU trees plan 2026-12-23, Task 7f; ShrubSystem only)
+
+For the fire / wood-breaking tool (another session's consumer is written against these names). CPU book in
+`ShrubDriven.cs` (`ShrubDrivenBook`, `ShrubCut`, the public `ShrubSegFrame` / `ShrubVolState`, 96 B each).
+
+- `SetDriven(i)` pins i's wind slot: its own, a free one, or the slot of the unpinned instance farthest from the wind eye
+  (that one drops to the rest pose); false only when every slot is pinned. The allocator keeps a
+  pinned slot at any distance; `Step` does not list it and CSStep also skips a slot flagged `SHRUB_SLOT_DRIVEN`.
+  `ReleaseDriven(i, keepCut)` unpins and sets the slot's reset flag (back to the wind from rest).
+- `UploadPose(i, frames, n, vols, m, aabb)`: sub-range SetData into the slot (no allocation); the world `aabb` replaces
+  the instance box in CSInstanceCull (`_ShrubSlotBox`) and the CPU bark-LOD estimate. A newly taken slot draws the rest
+  pose until the first UploadPose. A variant repack drops a driven pose: `Frames` returns null for the driven
+  instance until its next UploadPose (the tool's signal to upload again).
+- Cuts: `ReserveCut` / `SetSegRange(i, packed, count)` / `SetSegStart` / `ClearCut`, `PackRange(start, end, run = 0)`.
+  The range word (fix round 2, agreed with the consumer):
+
+  | bits | field | value |
+  |---|---|---|
+  | 0-11 | from | q 0..4094 = q / 4096, 4095 = 1 (exact in float on CPU and GPU) |
+  | 12-23 | to | the same |
+  | 24-31 | run | 0 at the axis start, +1 after every gap (the consumer fills it) |
+
+  (0, 1, run 0) = `ShrubCut.Whole` = 0x00FFF000; from >= to hidden. Kept: t in [from, to) (to 1 keeps t = 1); the run
+  plays no part in the keep test. 64 records x segStride per system, per instance (ShrubInstance.flags bits 8-15 =
+  record + 1), so they work on the rest pose, a wind slot or a driven slot and survive slot loss.
+  Bark: an instance holding a cut record is drawn from its own bark lists (CSInstanceCull: the second half of the mesh
+  lists) with the `_SHRUB_CUT` variant (`_SHRUB_DRYWOOD` + `_SHRUB_INSTANCED` + `_SHRUB_CUT`); every other tree keeps
+  the plain bark variant, with no discard (early-Z). In the cut variant's vertex function (every pass, `precise`;
+  `ShrubCut.BarkVertex` is the harness mirror) t is clamped into the range: a clamped vertex lands on the cut plane
+  within the ring radius there; a hidden segment's vertex is rebuilt on the nearest kept segment of its axis (4 steps
+  forward at its range start, else back at its range end; `_ShrubSegNext`), else NaN, so the joint ring and the LODs'
+  skipped rings leave no hole; caps (UV0.z 0 / UV0.w <= -1) are hidden on a stub; a fillet vertex drops its blend when
+  its other segment's t is cut. Bridges: each vertex carries (run, axisStart) of the segment it ends on, interpolated
+  and flat; the pixel shader (ShrubCutClip, every pass) clips where the run varies over the triangle while the axis
+  does not, so a triangle spanning a gap (a cracked limb on its fibres, pieces 1 and 3 in one instance) is gone, while
+  a joint triangle (two axes) is kept. A sliver within 2.5e-4 of a run step of the provoking vertex survives (2.7 mm
+  on a 10.9 m bridge). Leaves / cards / fronds: CSLeafCullTree (7d record path). Tubes: a strand is dropped when all
+  its segments are hidden.
+  Crack joints (fix round 3): when two neighbouring segments of an axis are both kept on different runs (a cracked
+  limb on its fibres), the joint ring (the first segment's t 1 ring, shared by both) can be on one side only. So
+  either it moves to the second segment's range start and the ring before it slides to the first segment's range
+  end, or it stays and the second segment's first ring slides back to its range start - whichever slide is shorter
+  (`ShrubCut.CrackJoint`; ring spans per segment x LOD in `_ShrubSegRings`, `ShrubCut.RingSpans`; the draw's LOD in
+  `_ShrubBarkLodIndex`). Neither side loses kept wood; one ring moves to the cut (up to one ring spacing). With
+  neither slide possible (an axis start with no inner ring against a one-ring segment), the side that loses less
+  keeps the joint ring.
+  Fix round 4 (`ShrubCut.MoveOk`): when the first segment has its end ring only, the ring before the joint ring is
+  the previous segment's end ring, and it slides only while that segment is kept whole to its end on the same run.
+  Otherwise the joint ring stays: either the previous segment is hidden (its ring is rebuilt at this segment's range
+  start), or there is a second crack just before it (that ring is the other joint's ring and goes onto this
+  segment). When both sides of a crack have one ring each (pine at LOD0/1), the joint ring can serve only one of
+  them, and the smaller side's kept length is lost (harness ONERING bound: 0.9 cm on pine 9). A moved ring takes its
+  bark V (UV0.y, metres along the stem) from its new t (`ShrubCut.BarkAlongShift` = shader `cutDV`), so the bark
+  texture keeps its scale beside a cut.
+  Player builds: `_SHRUB_CUT` is a shader_feature_local, so a build keeps it only if an included material uses it:
+  `Materials/TreeBarkInstancedCut.mat`, referenced by `GpuFloraLab.treeBarkCutMaterial` and handed to the system as
+  `ShrubSystem.CutBarkTemplate` (the run-time copy takes the bark material's properties). Any other owner of a tree
+  ShrubSystem must reference it the same way.
+- `AddPiece(i)` (same variant + transform, own cut record, at most 2 per source), `RemovePiece(p)`. Piece lifetime: a
+  piece lives until RemovePiece (or RemoveInstance); removing its source first orphans it (it stays, drawn, and its
+  source's count is freed) and RemovePiece still frees it, with its slot and cut record.
+  `Frames(i, out first)` (valid until the next Tick / rebuild).
+- Gaps: impostors, ShrubRenderer, the old leaf path (F5 off) and partial tube strands ignore cuts; end caps are the tool's.
+- GpuFloraLab Shift+B: cut the nearest oak's biggest limb + a driven piece 4 m out (again: undo).
+
+## Leafy-twig cards, crown normals, foliage calm (GPU trees plan 2026-12-23, Task 7h; SpeedTree's methods, no SpeedTree asset)
+
+- **Twig cards** (`twigCards`, `ShrubCardKind.Twig`, A/B `ShrubBuild.TwigCardsEnabled`): the oak's cards are leafy twig
+  sprays on the pads' real twigs, placed by the frond code (`PlaceFrondCards(..., twigCard: true)`: the twig's own
+  growth direction, its pitch kept, turned `twigOutward` away from the pad centre; the face holds world up as far as it
+  can). Every frond knob (`frondLength / Coverage / Fill / Droop / Fold / Fan / Roll`, `maxFrondCards`) drives them, and
+  `ShrubClumps.Check` runs its frond checks on them (`ShrubCardKinds.FrondLike`). The shader draws them as fronds
+  (kind 3); with `_ShrubCrown.w = 1` the near rows (vertex ids < 32) narrow to the spray's outline
+  (`ShrubTwigOutline`: 24 % less card area than the full quad). The far and LOD quads stay full, so the far cover holds.
+  The crown's loose leaves stay over them. Atlas: `Textures/Shrub/Twig_Oak.png` (`Tools~/ShrubTextures/gen_twig_atlas.py`).
+- **Crown normals** (`crownNormalBlend`, `crownPuffiness`, `crownNormalLocal`, `crownLobeRadius`; `_ShrubCrownNormal`):
+  SpeedTree's "Parent Puffiness" plus its "Anchor Shift > Puffiness". Each leaf or card's mass normal is blended toward
+  (rest point - centre) and puffed by its card-local offset. The centre per volume is `ShrubData.VolumeLobes`, a side buffer
+  `_ShrubLobes` (float4, w = 1): with `crownLobeRadius > 0` and the merged crown, the pad centre mean-shifted 4 steps
+  over the crown's blobs; otherwise the crown's centre. It is shading only (positions never change; every pass computes
+  it in the vertex, or in CSLeafCullTree for the prep) and both faces share it. The fragment floors `vb` at the blend.
+- **Look round (controller + user):** `twigHideBark` drops the leaf volumes' own twigs from bark LOD0/LOD1 (as LOD2
+  already did; the sprays carry their twig, so no bare twig web past the foliage); `twigLodPixelScale` (oak 1.8) raises
+  the twig cards' leaf-LOD pixel thresholds (`ShrubLeafLod.CardLodPixels`, the system and the harness alike) so the big
+  sprays take the mid mesh beyond ~25 m. Without a merged crown, `crownLobeRadius > 0` mean-shifts over the leaf
+  volumes themselves: one crown-normal centre per foliage clump (PineHighCrown).
+- **Foliage calm** (`foliageWindCalm`, `_ShrubCrownNormal.w`): the leaves and cards follow their twig's wind turn only
+  (1 - calm) of the way from the pad's frame, and flutter (1 - calm) as much. The bark, tubes and the wind sim are untouched
+  (the user liked the pines' sway). Pines 0.35, oaks 0.
+
 ## Bark tubes (`barkMode = Tubes`, keyword `_SHRUB_TUBE`)
 
 - **Strands** (`ShrubBuild.BuildTubes`, after the LOD0 sweep): every axis chain cut into runs of <= 4 consecutive segments.

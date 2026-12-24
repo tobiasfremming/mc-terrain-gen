@@ -9,6 +9,7 @@ for si, sd in enumerate(seeds):
     S=[];V=[];L=[];P=[];C=[]
     for line in open(sys.argv[1] + '/dump_' + sd + '.txt'):
         p=line.split(); k=p[0]; f=list(map(float,p[1:]))
+        if k in 'FO': continue   # Task 7h dump lines (frond / twig cards, crown-normal centres)
         (S if k=='S' else V if k=='V' else P if k=='P' else C if k=='C' else L).append(f)
     for row,(ia,ib,name) in enumerate([(0,1,'side x-y'),(0,2,'top x-z')]):
         ax = axes[row][si]

@@ -266,5 +266,95 @@ namespace TerrainGen.Tests
             for (int k = 0; k <= 20; k++)
                 Assert.That(ShrubSystemCpu.WindRamp(ShrubSystemCpu.WindRampInverse(k / 20f)), Is.EqualTo(k / 20f).Within(1e-5f), "inverse " + k);
         }
+        // ---- driven trees (GPU trees plan 2026-12-23, Task 7f; ShrubDriven.cs). UNRUN: written offline, the harness runs
+        // the same checks (Program.cs Driven). ----
+        [Test]
+        public void Driven_PoseRecordsAndUnchangedStrides()
+        {
+            Assert.That(Marshal.SizeOf<ShrubSegFrame>(), Is.EqualTo(ShrubSegFrame.Stride).And.EqualTo(96));
+            Assert.That(Marshal.SizeOf<ShrubVolState>(), Is.EqualTo(ShrubVolState.Stride).And.EqualTo(96));
+            Assert.That((int)Marshal.OffsetOf<ShrubSegFrame>("pivot"), Is.EqualTo(32));
+            Assert.That((int)Marshal.OffsetOf<ShrubSegFrame>("q0Prev"), Is.EqualTo(48));
+            Assert.That((int)Marshal.OffsetOf<ShrubSegFrame>("pivotPrev"), Is.EqualTo(80));
+            Assert.That((int)Marshal.OffsetOf<ShrubVolState>("attach"), Is.EqualTo(32));
+            Assert.That((int)Marshal.OffsetOf<ShrubVolState>("windPrev"), Is.EqualTo(80));
+            Assert.That(Marshal.SizeOf<ShrubLeaf>(), Is.EqualTo(32));
+            Assert.That(Marshal.SizeOf<ShrubSegment>(), Is.EqualTo(80));
+            Assert.That(Marshal.SizeOf<ShrubTube>(), Is.EqualTo(32));
+        }
+
+        [Test]
+        public void Driven_PinTakesTheFarthestUnpinnedFalseWhenAllPinned()
+        {
+            var book = new ShrubDrivenBook(4, 2, 8);
+            var slotOf = new[] { -1, -1, -1, -1 };
+            var inst = new[] { -1, -1 };
+            var pos = new[] { new Vector3(500f, 0f, 0f), Vector3.zero, new Vector3(2f, 0f, 0f), new Vector3(900f, 0f, 0f) };
+            Assert.That(book.Pin(0, slotOf, inst, pos, Vector3.zero, out int e0), Is.EqualTo(0)); Assert.That(e0, Is.EqualTo(-1));
+            inst[1] = 3; slotOf[3] = 1;                       // the wind gave slot 1 to instance 3 (swaying)
+            Assert.That(book.Pin(1, slotOf, inst, pos, Vector3.zero, out int e1), Is.EqualTo(1), "a full pool gives up an unpinned slot");
+            Assert.That(e1, Is.EqualTo(3)); Assert.That(slotOf[3], Is.EqualTo(-1)); Assert.That(inst[1], Is.EqualTo(1));
+            Assert.That(book.Pin(2, slotOf, inst, pos, Vector3.zero, out int e2), Is.EqualTo(-1), "every slot pinned: false");
+            Assert.That(e2, Is.EqualTo(-1)); Assert.That(inst[0], Is.EqualTo(0)); Assert.That(inst[1], Is.EqualTo(1));
+            // the allocator keeps a pinned slot at any distance
+            var alive = new[] { true, true, true, true };
+            ShrubSystemCpu.AssignWindSlots(Vector3.zero, pos, alive, 20f, 2, slotOf, inst, new float[2], new[] { -1f, -1f }, 5f, book.PinnedSlots);
+            Assert.That(slotOf[0], Is.EqualTo(0)); Assert.That(slotOf[1], Is.EqualTo(1));
+            Assert.That(book.Unpin(0, slotOf), Is.EqualTo(0));
+            Assert.That(book.Pinned(0), Is.False);
+        }
+
+        [Test]
+        public void Driven_CutPoolFullAndRanges()
+        {
+            var book = new ShrubDrivenBook(ShrubDrivenBook.CutPool + 1, 1, 4);
+            Assert.That(book.SetRanges(0, new uint[4], 4, out _), Is.False, "no record yet");
+            for (int i = 0; i < ShrubDrivenBook.CutPool; i++) Assert.That(book.ReserveCut(i, out _), Is.True);
+            Assert.That(book.ReserveCut(ShrubDrivenBook.CutPool, out _), Is.False, "pool full");
+            Assert.That(book.SetRanges(ShrubDrivenBook.CutPool, new uint[4], 4, out _), Is.False);
+            Assert.That(book.SetRanges(0, new uint[5], 5, out _), Is.False, "past the stride");
+            book.ClearCut(7);
+            Assert.That(book.ReserveCut(ShrubDrivenBook.CutPool, out int r), Is.True);
+            Assert.That(r, Is.EqualTo(7));
+        }
+
+        [Test]
+        public void Driven_PackRangeRoundTrips()
+        {
+            // the word (fix round 2): from bits 0-11 | to bits 12-23 | run bits 24-31; q 0..4094 = q / 4096, 4095 = 1
+            Assert.That(ShrubSystem.PackRange(0f, 1f), Is.EqualTo(ShrubCut.Whole));
+            Assert.That(ShrubCut.Whole, Is.EqualTo(0x00FFF000u));
+            Assert.That(ShrubSystem.PackRange(0.5f, 1f, 3), Is.EqualTo(2048u | 4095u << 12 | 3u << 24));
+            Assert.That(ShrubSystem.PackRange(0f, 0.25f, 255), Is.EqualTo(1024u << 12 | 255u << 24));
+            foreach (float a in new[] { 0f, 0.25f, 0.35f, 0.5f, 0.999f, 1f })
+                foreach (float b in new[] { 0f, 0.125f, 0.6f, 1f })
+                    foreach (int run in new[] { 0, 1, 255 })
+                    {
+                        uint w = ShrubSystem.PackRange(a, b, run);
+                        ShrubCut.UnpackRange(w, out float s, out float e);
+                        Assert.That(s, Is.EqualTo(a).Within(1f / 8192f + 1e-7f)); Assert.That(e, Is.EqualTo(b).Within(1f / 8192f + 1e-7f));
+                        Assert.That(ShrubCut.RunOf(w), Is.EqualTo(run));
+                        Assert.That(ShrubCut.PackRange(s, e, ShrubCut.RunOf(w)), Is.EqualTo(w), "exact on a second trip");
+                        Assert.That(ShrubCut.Keeps(w, 0.3f), Is.EqualTo(ShrubCut.Keeps(ShrubSystem.PackRange(a, b), 0.3f)), "the run plays no part");
+                    }
+            Assert.That(ShrubCut.Keeps(ShrubSystem.PackRange(0.5f, 0.5f), 0.5f), Is.False, "start >= end: hidden");
+        }
+
+        [Test]
+        public void Driven_PieceLimitAndForget()
+        {
+            var book = new ShrubDrivenBook(8, 2, 4);
+            Assert.That(book.CanAddPiece(0), Is.True); book.AddPiece(0, 1); book.ReserveCut(1, out _);
+            Assert.That(book.CanAddPiece(0), Is.True); book.AddPiece(0, 2); book.ReserveCut(2, out _);
+            Assert.That(book.CanAddPiece(0), Is.False, "at most two");
+            book.Forget(1);
+            Assert.That(book.SourceOf(1), Is.EqualTo(-1)); Assert.That(book.CutOf(1), Is.EqualTo(-1));
+            Assert.That(book.CanAddPiece(0), Is.True);
+            Assert.That(book.CutsUsed, Is.EqualTo(1));
+            book.Forget(0);   // the source goes first (fix round 1): piece 2 is an orphan, still a piece
+            Assert.That(book.SourceOf(2), Is.EqualTo(-1)); Assert.That(book.IsPiece(2), Is.True);
+            book.Forget(2);
+            Assert.That(book.IsPiece(2), Is.False); Assert.That(book.CutsUsed, Is.Zero);
+        }
     }
 }

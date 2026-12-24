@@ -1043,6 +1043,37 @@ public static class ShrubJoint
             $"joints {joints} | skirted {skirtJoints} unskirted {unskirted} (LOD0+1) | restored columns {restoredCols} | sibling pushes skipped {siblingPushSkipped} | no emergence {noEmergence} | open ends {openEnd} | sunk parent {sunk} (uncovered {sunkUncovered}) | parent bark blends {parentBlend} | moved LOD0 {moved0} LOD1 {moved1} | skirt verts {skirt} (flips {skirtFlips}) | LOD1 skirt vs LOD0 {lodSkirt:F3} r | max push {maxPush * 1000f:F1} mm = {maxPushR:F2} rc, push gradient {maxGrad:F2} | folds {folds} | inside-a-tube {outside} | changed-away {notZero} | buried rings {buried} poke {poke} | LOD1 vs LOD0 {lodOn:F3} r (fillet off {lodOff:F3} r) | 30 m/s flips {windFlips} (rigid {windFlipsRigid}), stretch {stretch:F2} (rigid {stretchRigid:F2}) | LOD0 tris {trisOff0} -> {tris0} ({100f * (tris0 - trisOff0) / Math.Max(1, trisOff0):+0.0;-0.0} %), LOD1 {trisOff1} -> {tris1} ({100f * (tris1 - trisOff1) / Math.Max(1, trisOff1):+0.0;-0.0} %)";
     }
 
+    // The TreeTests Fillet_* conditions on one tree's Stats, here so that the tests and the harness FILLET line judge with
+    // the same code. The skirt counts (skirtJoints, unskirted, restoredCols, ...) come from the build: only the
+    // Check(build, out st) overload fills them, so a test must build through it.
+    internal static readonly (string name, Func<Stats, bool> ok)[] Gates =
+    {
+        ("NoFolds", st => st.folds == 0 && st.skirtFlips == 0 && st.maxGrad <= GradLimit + 1e-3f),
+        ("SkirtLands", st => st.skirt > 0 && st.skirtJoints > 0),
+        ("NoBarkBlendOnParent", st => st.parentBlend == 0),
+        ("SunkOnlyUnderSkirts", st => st.sunkUncovered == 0),
+        ("OutsideBothTubes", st => st.outside == 0 && st.maxPush > 0f),
+        ("ZeroAwayFromJoints", st => st.notZero == 0),
+        ("NoBuriedChildRings", st => st.buried == 0 && st.poke == 0 && st.openEnd == 0),
+        ("LodsAgree", st => st.lodOn <= st.lodOff + LodAgreeTol),
+        ("CostBounded", st => st.tris0 <= 1.25f * st.trisOff0 && st.tris1 <= 1.25f * st.trisOff1),
+    };
+
+    internal static Func<Stats, bool> Gate(string name)
+    {
+        foreach (var g in Gates) if (g.name == name) return g.ok;
+        throw new ArgumentException("no fillet gate " + name, nameof(name));
+    }
+
+    // the gates a tree fails ("" = none; joints == 0 fails them all, as TreeTests' OnEveryTree does)
+    internal static string FailedGates(in Stats st)
+    {
+        if (st.joints == 0) return "no fillet joints";
+        var bad = new List<string>();
+        foreach (var g in Gates) if (!g.ok(st)) bad.Add(g.name);
+        return string.Join(", ", bad);
+    }
+
     internal static string Check(Func<ShrubData> build, out Stats st)
     {
         st = default;

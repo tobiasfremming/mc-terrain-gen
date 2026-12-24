@@ -26,4 +26,5 @@ WindProg.cs
 ../../../Scripts/Shrub/ShrubClumps.cs
 ../../../Scripts/Shrub/ShrubCrownField.cs
 ../../../Scripts/Shrub/ShrubLeafLod.cs
+../../../Scripts/Shrub/ShrubDriven.cs
 /nologo /target:exe /out:out/wind.dll /langversion:9 /nowarn:CS0618,CS0649

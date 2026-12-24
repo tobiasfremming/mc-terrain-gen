@@ -615,6 +615,32 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float crownNoise = 0.75f;
     [Tooltip("Loose leaves on the crown: the band they sit in round the surface, metres (- inside, + outside).")]
     public Vector2 crownLeafBand = new Vector2(-0.25f, 0.1f);
+
+    // Task 7h (SpeedTree Modeler 10 methods, the leaf mesh generator and lighting pages; methods only, no SpeedTree asset):
+    // leafy-twig cards for the oak, crown normals for every tree, calmer foliage. Every knob defaults off.
+    [Header("Leafy-twig cards (off: twigCards false; Task 7h, oak)")]
+    [Tooltip("Leafy-twig cards: the pad twigs carry frond-shaped cards of a baked twig spray (lobed leaves along a twig; the clusterCard atlas, base at v 0), laid along the twig's own growth direction (pitch kept, not levelled), drawn as a small mesh cut to the spray's outline (the shader narrows the near rows), bent by the frond droop and fold. Uses the frond knobs (length, coverage, fill, droop, fold, fan, roll, budget). Needs clumpCards; with crownField the merged crown's loose leaves stay (the cards replace only the crown's round cards). Off = the old cards. Ignored when frondCards is on.")]
+    public bool twigCards = false;
+    [Tooltip("How far each twig card turns from its twig's direction toward outward from its pad's centre, 0..1 (sprays reach out of the crown).")]
+    [Range(0f, 1f)] public float twigOutward = 0.35f;
+    [Tooltip("Task 7h look round: with twig cards, the leaf volumes' own thin twigs get no bark at LOD0 / LOD1 (as LOD2 already): the sprays carry their twig in the atlas, so no bare twig web pokes past the foliage. The twigs stay as wind segments.")]
+    public bool twigHideBark = false;
+    [Tooltip("Task 7h look round: the twig cards' leaf-LOD pixel thresholds x this (>= 1): the big sprays drop to the cheap mid mesh sooner.")]
+    [Range(1f, 4f)] public float twigLodPixelScale = 1f;
+
+    [Header("Crown normals (off: crownNormalBlend 0 and crownPuffiness 0; Task 7h)")]
+    [Tooltip("SpeedTree global lighting: the leaves' and cards' shading normal blends toward the vector from the crown centre (or the nearest crown lobe's centre, crownLobeRadius) to the leaf, 0..1. Shading only: positions never change, and every pass reads one normal.")]
+    [Range(0f, 1f)] public float crownNormalBlend = 0f;
+    [Tooltip("SpeedTree Anchor Shift > Puffiness: the normal is also spherized round each card's / leaf's own centre (puffy cards), 0..1.")]
+    [Range(0f, 1f)] public float crownPuffiness = 0f;
+    [Tooltip("SpeedTree Parent Puffiness: the centre moves from the crown / lobe centre toward the leaf's pad attach point on its parent branch, 0..1 (local, per branch).")]
+    [Range(0f, 1f)] public float crownNormalLocal = 0f;
+    [Tooltip("Crown lobes: the mean-shift kernel radius, metres, over the merged crown's blobs (the oak) or, without a merged crown, over the leaf volumes themselves (one centre per foliage clump: PineHighCrown); each pad's leaves turn away from its lobe's centre. 0 = one centre for the whole crown (the crown box's).")]
+    public float crownLobeRadius = 0f;
+
+    [Header("Foliage wind (off: foliageWindCalm 0; Task 7h, pines)")]
+    [Tooltip("Calmer foliage: share of the twig's own wind turn (beyond its pad's branch) the leaves, cards and fronds no longer follow, and of the leaf flutter, 0..1. The trunk, the limbs and the bark move exactly as before; the card bases stay on their twigs.")]
+    [Range(0f, 1f)] public float foliageWindCalm = 0f;
 }
 
 // The species' look knobs that both shrub paths (ShrubRenderer, ShrubSystem) put on their property blocks beyond the
@@ -660,6 +686,7 @@ public static class ShrubLook
             m.SetVector(kTreeLeaf, TreeLeafVector(sp));
             if (sp.needleCard != null) m.SetTexture(kNeedleCard, sp.needleCard);
             m.SetVector(kCrown, CrownVector(sp, false));
+            m.SetVector(kCrownNormal, CrownNormalVector(sp));
         }
         if (!sp.UsesDryWood) return;
         m.SetTexture(kDryAlbedo, sp.dryAlbedo);
@@ -681,6 +708,9 @@ public static class ShrubLook
     // builds the same kind)
     public static bool UsesFronds(ShrubSpecies sp) =>
         sp != null && sp.build != null && sp.build.clumpCards && sp.build.frondCards && ShrubBuild.ClumpCardsEnabled && ShrubBuild.FrondCardsEnabled;
+    // Task 7h: the oak's leafy-twig cards (frond geometry, shader kind 3 with the outline cut _ShrubCrown.w 1)
+    public static bool UsesTwigs(ShrubSpecies sp) =>
+        sp != null && ShrubBuild.TwigsDrawn(sp.build);
     public static bool UsesCrownField(ShrubSpecies sp) =>
         sp != null && sp.build != null && sp.build.clumpCards && sp.build.crownField && !sp.build.frondCards
         && ShrubBuild.ClumpCardsEnabled && ShrubBuild.CrownFieldEnabled && !(ShrubBuild.ShellCoreEnabled && sp.build.shellInner > 0f);
@@ -690,9 +720,18 @@ public static class ShrubLook
     public static Vector4 CrownVector(ShrubSpecies sp, bool cards)
     {
         bool crown = UsesCrownField(sp);
-        return new Vector4(!cards && crown ? 1f : 0f, cards && crown ? 1f : 0f,
-                           cards && UsesFronds(sp) ? Mathf.Clamp(sp.build.frondFold, 0f, 0.5f) : 0f, 0f);
+        bool twigs = UsesTwigs(sp);
+        return new Vector4(!cards && crown ? 1f : 0f, cards && crown && !twigs ? 1f : 0f,
+                           cards && (UsesFronds(sp) || twigs) ? Mathf.Clamp(sp.build.frondFold, 0f, 0.5f) : 0f, cards && twigs ? 1f : 0f);
     }
+
+    // _ShrubCrownNormal (Task 7h; leaf and card blocks, the ShrubSystem cull): x crown normal blend, y puffiness, z local
+    // (toward the pad's attach point), w foliage wind calm. 0 = the old shading and foliage motion.
+    public static Vector4 CrownNormalVector(ShrubSpecies sp) =>
+        sp == null || sp.build == null ? Vector4.zero
+        : new Vector4(Mathf.Clamp01(sp.build.crownNormalBlend), Mathf.Clamp01(sp.build.crownPuffiness), Mathf.Clamp01(sp.build.crownNormalLocal),
+                      Mathf.Clamp01(sp.build.foliageWindCalm));
+    static readonly int kCrownNormal = Shader.PropertyToID("_ShrubCrownNormal");
 
     // Task 7c fix 6: the leaf / card kind the BUILD chose (ShrubData.LeafOffsets / CardKind; the build can fall back from
     // the merged crown to plain clump cards), over what SetTree / SetClump read from the species. Call after them.
@@ -701,10 +740,10 @@ public static class ShrubLook
         if (sp == null || !sp.UsesTreeLeaf) return;
         float fold = sp.build != null ? Mathf.Clamp(sp.build.frondFold, 0f, 0.5f) : 0f;
         m.SetVector(kCrown, new Vector4(!cards && leafOffsets ? 1f : 0f, cards && kind == ShrubCardKind.Crown ? 1f : 0f,
-                                        cards && kind == ShrubCardKind.Frond ? fold : 0f, 0f));
+                                        cards && ShrubCardKinds.FrondLike(kind) ? fold : 0f, cards && kind == ShrubCardKind.Twig ? 1f : 0f));
         if (!cards || kind == ShrubCardKind.None) return;
         Vector4 tl = TreeLeafVector(sp);
-        tl.x = kind == ShrubCardKind.Frond ? 3f : 2f;
+        tl.x = ShrubCardKinds.FrondLike(kind) ? 3f : 2f;
         m.SetVector(kTreeLeaf, tl);
     }
 
@@ -715,7 +754,7 @@ public static class ShrubLook
     {
         if (sp == null) return;
         Vector4 tl = TreeLeafVector(sp);
-        tl.x = UsesFronds(sp) ? 3f : 2f;   // Task 7c: 3 = frond cards (the clusterCard is the frond atlas)
+        tl.x = UsesFronds(sp) || UsesTwigs(sp) ? 3f : 2f;   // Task 7c: 3 = frond cards (the clusterCard is the frond atlas); 7h: twig cards too
         m.SetVector(kTreeLeaf, tl);
         m.SetVector(kCrown, CrownVector(sp, true));
         if (sp.clusterCard != null) m.SetTexture(kClusterCard, sp.clusterCard);

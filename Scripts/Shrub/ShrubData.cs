@@ -117,9 +117,22 @@ public sealed class ShrubData
     // Task 7c fix 1 (frond cards): how grown the tree is for its fronds (ShrubBuild.FrondGrown: 0 young, tips up .. 1 grown:
     // pads levelled, no rising spine, droop); 0 without fronds
     public float FrondGrown;
+    // Task 7h crown normals (ShrubBuildSettings.crownNormalBlend / crownPuffiness > 0, else null): per volume the centre
+    // its leaves' and cards' shading normals turn away from (object rest space; w 1): the merged crown's lobe centre
+    // (ShrubBuild.CrownLobes: a mean shift over the crown field's blobs, kernel crownLobeRadius), or the crown box's
+    // centre (no lobes: the pines). Shading only: no record or position reads it.
+    public Vector4[] VolumeLobes;
 }
 
-public enum ShrubCardKind { None, Clump, Frond, Crown }
+// Task 7h: Twig = the oak's leafy-twig cards (frond geometry along the real twigs, cut to the spray outline in the
+// shader; the merged crown's loose leaves stay). Appended: the older kinds keep their values.
+public enum ShrubCardKind { None, Clump, Frond, Crown, Twig }
+
+public static class ShrubCardKinds
+{
+    // frond geometry (ShrubFrondVertex, shader kind 3): the pines' fronds and the oak's twig cards
+    public static bool FrondLike(ShrubCardKind k) => k == ShrubCardKind.Frond || k == ShrubCardKind.Twig;
+}
 
 // The volume core (shrub shell-core plan 2026-12-22; Shrub.shader _SHRUB_CORE is the GPU side, keep them in step).
 // One record per shell volume (a ShrubLeaf, so both CSLeafCull kernels cull a core buffer bound as _Leaves; the only

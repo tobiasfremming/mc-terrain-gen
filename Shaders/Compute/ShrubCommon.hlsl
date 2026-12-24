@@ -94,7 +94,7 @@ struct ShrubInstance
     uint variant;
     uint windSlot;       // 0xFFFFFFFF = rest pose
     uint hash;
-    uint flags;          // bit 0 alive
+    uint flags;          // bit 0 alive, bits 8-15 cut record + 1 (0 none; ShrubSystem cuts, GPU trees Task 7f)
 };
 
 // One berry or flower (bramble plan 2026-12-22 Task 3; mirror ShrubData.cs ShrubPart, CPU mirror ShrubWindModel.PartBase /
@@ -127,6 +127,21 @@ struct ShrubTube
 };
 
 #define SHRUB_REST_POSE 0xFFFFFFFFu
+
+// ---- cuts (GPU trees plan Task 7f; mirror ShrubDriven.cs ShrubCut) ----------------------------------------------------------
+// A cut record = one packed range word per local segment (fix round 2, agreed with the consumer):
+//   bits 0-11 from, 12-23 to (q 0..4094 = q / 4096, 4095 = 1: exact in float on both sides), 24-31 run (0 at the axis
+//   start, +1 after every gap; filled by the consumer, read only by the _SHRUB_CUT bark: ShrubCutClip).
+// Default (0, 1, run 0) = 0x00FFF000. Kept: t in [from, to) (to 1 keeps t = 1); hidden when from >= to. The instance names
+// its record in flags bits 8-15 (record + 1, 0 none).
+// Functions only: the buffers are declared where they are read (ShrubSystem.compute, Shrub.shader tree bark).
+#define SHRUB_SLOT_RESET 1u    // _WindSlots word 1 bits (ShrubDrivenBook.SlotReset / SlotDriven)
+#define SHRUB_SLOT_DRIVEN 2u
+uint ShrubInstanceCut(ShrubInstance inst) { return (inst.flags >> 8) & 0xFFu; }
+float ShrubCutQ(uint q) { return q >= 4095u ? 1.0 : (float)q * (1.0 / 4096.0); }
+float2 ShrubCutDecode(uint packed) { return float2(ShrubCutQ(packed & 0xFFFu), ShrubCutQ((packed >> 12) & 0xFFFu)); }
+uint ShrubCutRun(uint packed) { return packed >> 24; }
+bool ShrubCutKeeps(float2 r, float t) { return r.x < r.y && t >= r.x && (t < r.y || r.y >= 1.0); }
 
 // ---- wind model constants (mirror: Scripts/Shrub/ShrubWindModel.cs) ------------------------------------------------------------------
 // Per branch level 0 stem, 1 branch, 2 twig, 3 volume leader, 4 volume side twig.
@@ -643,5 +658,25 @@ float3 ShrubLeafShape(float2 p, float fold, float cup, float arch)
     float dzdy = (p.y > 0.0 && p.y < 1.0) ? (-cup * 2.0 * p.x * p.x - 2.0 * arch * y) : 0.0;
     return float3(z, dzdx, dzdy);
 }
+
+// ---- Task 7h (GPU trees plan): SpeedTree Modeler 10's leaf lighting methods, tree leaves / cards only (Shrub.shader
+// _SHRUB_TREELEAF and ShrubSystem.compute CSLeafCullTree; nothing else calls these, so no other variant changes).
+// Crown normal (global lighting / Parent Puffiness: "line up with the vector that goes from the anchor through the
+// vertex"): the mass normal blends by cn.x toward the direction from the volume's centre (ShrubData.VolumeLobes: the
+// crown lobe's or the crown box's; cn.z moves it toward the pad's attach point on its branch) to the leaf's REST point,
+// turned by the pad's wind rotation qm (the frame the old mass normal is turned by). lobe.w 0 or cn.x 0: unchanged.
+float3 ShrubCrownBlendN(float3 volN, float3 restP, float4 lobe, float3 attach, float4 qm, float4 cn)
+{
+    if (cn.x <= 0.0 || lobe.w < 0.5) return volN;
+    float3 d = restP - lerp(lobe.xyz, attach, cn.z);
+    d = dot(d, d) > 1e-10 ? normalize(d) : float3(0.0, 1.0, 0.0);
+    return normalize(lerp(volN, ShrubQRotate(qm, d), cn.x) + 1e-6);
+}
+// Puffiness (Anchor Shift > Puffiness: "sphere-izes the normals around the center of the mesh"): r = the corner's offset
+// from the card's / leaf's own centre in half-sizes (|r| ~1 at an edge), puff = cn.y.
+float3 ShrubPuffN(float3 n, float3 r, float puff) { return puff > 0.0 ? normalize(n + r * puff) : n; }
+// The leafy-twig card's outline (_ShrubCrown.w 1): the near rows' half-width share (y 0 base .. 1 tip; 1 = the full
+// frond width). = gen_twig_atlas.py OUTLINE (the atlas is cut to it).
+float ShrubTwigOutline(float y) { return 0.3 + 0.7 * pow(saturate(sin(3.14159265 * saturate(y))), 0.6); }
 
 #endif

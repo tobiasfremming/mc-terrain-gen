@@ -23,9 +23,10 @@ SHADERS = {
     # _SHRUB_CORE (the volume core, shrub shell-core plan 2026-12-22) and its instanced form. _SHRUB_DRYWOOD (tree bark:
     # dry wood + callus by UV1.w, GPU trees plan 2026-12-23 Task 6) and its instanced form report only; so do
     # _SHRUB_TREELEAF (tree leaves: lobed oak blades, needle cards; Task 7) and its instanced form.
+    # _SHRUB_CUT (Task 7f fix round 2: cut tree bark - range clamp, neighbour walk, bridge clip; cut instances only) reports only.
     'Shrub': dict(variants=['', '_SHRUB_LEAF', '_SHRUB_INSTANCED', '_SHRUB_LEAF,_SHRUB_INSTANCED', '_SHRUB_TUBE',
                             '_SHRUB_PART', '_SHRUB_PART,_SHRUB_INSTANCED', '_SHRUB_CORE', '_SHRUB_CORE,_SHRUB_INSTANCED',
-                            '_SHRUB_DRYWOOD', '_SHRUB_DRYWOOD,_SHRUB_INSTANCED',
+                            '_SHRUB_DRYWOOD', '_SHRUB_DRYWOOD,_SHRUB_INSTANCED', '_SHRUB_DRYWOOD,_SHRUB_INSTANCED,_SHRUB_CUT',
                             '_SHRUB_TREELEAF', '_SHRUB_TREELEAF,_SHRUB_INSTANCED'],
                   identical=['', '_SHRUB_LEAF']),
 }

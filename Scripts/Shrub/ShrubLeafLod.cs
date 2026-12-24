@@ -21,6 +21,10 @@ public static class ShrubLeafLod
 {
     public const float NearPixels = 24f, MidPixels = 10f;   // ShrubSystemSettings.leafLodPixels defaults (near 40 -> 24: fix round 1)
     public const float ShadowKeep = 0.35f, ShadowGrowCap = 3f;
+    // Task 7h look round: twig cards are big (0.8-1.4 m) and would stay on the 18-vertex near mesh far out; their species'
+    // twigLodPixelScale raises both pixel thresholds (the near outline mesh only where it reads)
+    public static Vector2 CardLodPixels(Vector2 px, ShrubBuildSettings s, ShrubCardKind kind) =>
+        kind == ShrubCardKind.Twig && s != null ? px * Mathf.Max(1f, s.twigLodPixelScale) : px;
     public const int NearVertices = 18, OldFarVertices = 10, MidVertices = 6, QuadVertices = 4;
     public const int NearIndexCount = 63, FarIndexCount = 30, MidIndexCount = 12, QuadIndexCount = 6;
     public const int MidIndexStart = NearIndexCount + FarIndexCount, QuadIndexStart = MidIndexStart + MidIndexCount;
@@ -137,6 +141,23 @@ public static class ShrubLeafLod
         }
         for (int v = 0; v < vols.Length; v++) r[v] = new Vector2(x[v] * PadSlack + PadMargin, y[v]);
         return r;
+    }
+
+    // Task 7h: the crown-normal centres (ShrubData.VolumeLobes; w 0 = none: the shader keeps the old normal), per volume,
+    // concatenated as ShrubSystemCpu.Pack lays out the volumes.
+    public static Vector4[] PackLobes(System.Collections.Generic.IReadOnlyList<ShrubData> variants)
+    {
+        int n = 0;
+        foreach (var d in variants) n += d?.Volumes?.Length ?? 0;
+        var all = new Vector4[Math.Max(1, n)];
+        int o = 0;
+        foreach (var d in variants)
+        {
+            if (d == null) continue;
+            if (d.VolumeLobes != null) Array.Copy(d.VolumeLobes, 0, all, o, Math.Min(d.VolumeLobes.Length, d.Volumes.Length));
+            o += d.Volumes.Length;
+        }
+        return all;
     }
 
     // Concatenated as ShrubSystemCpu.Pack lays out the volumes.

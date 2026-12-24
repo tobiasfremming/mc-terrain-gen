@@ -153,6 +153,9 @@ MonoBehaviour:
     frondRoll: 10
     frondLevel: 0.5
     maxFrondCards: 2400
+    crownNormalBlend: 0.6
+    crownPuffiness: 0.25
+    foliageWindCalm: 0.35
   barkTileMetres: 1.2
   barkTint: {r: 0.88, g: 0.76, b: 0.66, a: 1}
   youngBarkTint: {r: 0.78, g: 0.52, b: 0.32, a: 1}

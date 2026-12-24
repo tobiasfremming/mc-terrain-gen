@@ -229,6 +229,10 @@ Shader "MarchingCubes/Shrub"
         #define SHRUB_FROND_ASPECT 0.5   // = ShrubLeafShapes.FrondAspect (frond width / length)
         #define SHRUB_FROND_REACH 1.0307764   // = ShrubLeafShapes.FrondReach
         #define SHRUB_CLUMP_TEXELS 512.0 // atlas texels across a card (one cell)
+        // Task 7h (ShrubLook.SetTree; 0 = the old shading and foliage motion): x crown normal blend, y puffiness, z local
+        // (toward the pad's attach point), w foliage wind calm; the crown-normal centre per volume (ShrubData.VolumeLobes)
+        float4 _ShrubCrownNormal;
+        StructuredBuffer<float4> _ShrubLobes;
     #endif
 
     #if defined(_SHRUB_INSTANCED)
@@ -257,6 +261,71 @@ Shader "MarchingCubes/Shrub"
             ShrubVolState vs = (ShrubVolState)0;
             if (s_ShrubInst.windSlot != SHRUB_REST_POSE) vs = _VolState[s_ShrubInst.windSlot * _ShrubVolStride + localVolume];
             return vs;
+        }
+    #endif
+    #if defined(_SHRUB_DRYWOOD) && defined(_SHRUB_INSTANCED) && defined(_SHRUB_CUT)
+        // Cuts (GPU trees plan Task 7f; ShrubSystem.ReserveCut / SetSegRange): ShrubDrivenBook.CutPool records x
+        // _ShrubSegStride packed ranges (ShrubCommon.hlsl ShrubCutDecode); the instance's record in flags bits 8-15.
+        // Only the _SHRUB_CUT bark variant reads them (fix round 2): ShrubSystem draws the instances that hold a cut record
+        // in their own bark lists with it; every other tree keeps the plain bark variant (no discard: early-Z).
+        #define SHRUB_CUT_ON 1
+        StructuredBuffer<uint> _ShrubCuts;
+        StructuredBuffer<uint> _ShrubSegNext;   // per packed segment: the next local segment on its axis (0xFFFFFFFF none)
+        // fix round 3 (the crack joint): per packed segment x 3 bark LODs (ShrubCut.RingSpans): x the smallest ring t > 0,
+        // y the largest t < 0.9999 (-1 none); this draw's LOD (ShrubSystem.DrawBark, per list)
+        StructuredBuffer<float2> _ShrubSegRings;
+        uint _ShrubBarkLodIndex;
+        // = ShrubCut.CrackJoint: segment k and the next on its axis both kept on different runs: 1 the joint ring (k's t 1)
+        // goes to j's range start and the ring before it slides to k's range end, 2 it stays and j's first ring slides back
+        // to j's range start, 3 / 4 move / keep without a slide (neither is possible), 0 not a crack joint
+        uint ShrubCrackJoint(uint cb, uint fsc, uint k)
+        {
+            uint j = _ShrubSegNext[fsc + k];
+            if (j == 0xFFFFFFFFu) return 0u;
+            uint wk = _ShrubCuts[cb + k], wj = _ShrubCuts[cb + j];
+            float2 rk = ShrubCutDecode(wk), rj = ShrubCutDecode(wj);
+            if (!(rk.x < rk.y) || !(rj.x < rj.y) || ShrubCutRun(wk) == ShrubCutRun(wj)) return 0u;
+            precise float tp = _ShrubSegRings[(fsc + k) * 3u + _ShrubBarkLodIndex].y;
+            precise float tf = _ShrubSegRings[(fsc + j) * 3u + _ShrubBarkLodIndex].x;
+            precise float lk = _Segments[fsc + k].pivotLength.w;
+            precise float lj = _Segments[fsc + j].pivotLength.w;
+            // = ShrubCut.MoveOk (fix round 4): P must be able to slide to k's range end; with k's end ring only, P is the
+            // previous segment's end ring - only while that segment is kept whole to its end on k's run
+            bool mOk = true;
+            [branch] if (!(tp > 0.0))
+            {
+                if ((uint)_Segments[fsc + k].axisStart == k) mOk = false;
+                else if (tp < 0.0)
+                {
+                    int pk = _Segments[fsc + k].parent;
+                    if (pk < 0) mOk = false;
+                    else
+                    {
+                        uint wp = _ShrubCuts[cb + (uint)pk];
+                        float2 rp = ShrubCutDecode(wp);
+                        mOk = rp.x < rp.y && rp.y >= 1.0 && ShrubCutRun(wp) == ShrubCutRun(wk);
+                    }
+                }
+            }
+            bool sOk = tf < 0.9999;
+            precise float slideM = max(0.0, rk.y - max(tp, 0.0)) * lk;
+            precise float slideS = max(0.0, tf - rj.x) * lj;
+            if (sOk && (!mOk || slideS < slideM)) return 2u;
+            if (mOk) return 1u;
+            precise float lossM = max(0.0, rk.y - max(tp, rk.x)) * lk;
+            precise float lossS = max(0.0, min(tf, rj.y) - rj.x) * lj;
+            return lossM < lossS ? 3u : 4u;
+        }
+        // A triangle that spans a gap (fix round 2): its vertices end on two runs of one axis (a cracked limb hanging on
+        // its fibres, or pieces 1 and 3 in one instance). The run and the axis come twice, interpolated and flat (the
+        // provoking vertex): where the run varies while the axis does not, the pixel is clipped. A triangle that joins two
+        // axes on purpose (a joint) varies in the axis too and is kept. = ShrubCut.BridgeClipped (the harness mirror).
+        #define SHRUB_CUT_RUN_EPS 2.5e-4    // runs are 0..255: interpolation noise < 1e-4
+        #define SHRUB_CUT_AXIS_EPS 4e-3     // axis ids are local segment ids (< 4096): noise < 1e-3, a joint differs by >= 1
+        void ShrubCutClip(float2 r, float2 f)
+        {
+            float dr = abs(r.x - f.x), da = abs(r.y - f.y);
+            clip(dr > SHRUB_CUT_RUN_EPS && da < SHRUB_CUT_AXIS_EPS ? -1.0 : 1.0);
         }
     #endif
     #if defined(_SHRUB_TREELEAF) && defined(_SHRUB_INSTANCED)
@@ -329,6 +398,9 @@ Shader "MarchingCubes/Shrub"
         #if defined(_SHRUB_DRYWOOD)
             float4 fillet;       // joint fillets: the parent's bark U, V (m), weight, +-girth (UV3); 0 elsewhere
             float4 filletAxis;   // joint fillets: xyz the parent segment's moved axis (world): its bark's tangent frame; w its level
+        #endif
+        #if defined(SHRUB_CUT_ON)
+            float2 cutRun;       // cut bark: x the run of the segment the vertex ends on, y that segment's axis (local id)
         #endif
         };
 
@@ -515,10 +587,113 @@ Shader "MarchingCubes/Shrub"
         #else
             ShrubSegment s = _Segments[seg];
         #endif
+        #if defined(SHRUB_CUT_ON)
+            // a cut (Task 7f), here so every pass (depth priming: DepthOnly / DepthNormals / Forward / ShadowCaster /
+            // MotionVectors) builds the same position (= ShrubCut.BarkVertex, the harness's mirror):
+            // - t is clamped into the segment's range; a clamped vertex is laid on the cut plane at tc with its radial
+            //   offset capped at the ring radius there (fix round 1: the folded rings - taper, collar, gnarl, fillet
+            //   skirts - stay inside the limb's cross-section; the consumer draws the end cap);
+            // - a vertex of a hidden segment is rebuilt on the nearest kept segment of its axis (fix round 1, review A: a
+            //   joint has one ring, owned by the segment before it, and the LODs skip rings): up to 4 steps forward (at
+            //   its range start) else 4 back (at its range end); none: NaN (the rasteriser drops its triangles);
+            // - a tip / broken-end cap (UV0.z 0, UV0.w <= -1) is hidden on a stub (range end < 1);
+            // - a fillet vertex rides its other segment only while its t on it is kept (else its own frame).
+            precise float3 posOS = v.positionOS;
+            bool cutHidden = false;
+            float filletW = v.uv2.z;
+            float2 cutRun = float2(0.0, (float)s.axisStart);
+            float cutDV = 0.0;   // fix round 4: the bark V shift of a moved vertex (= ShrubCut.BarkAlongShift)
+            uint cutRec = ShrubInstanceCut(s_ShrubInst);
+            [branch] if (cutRec != 0u)
+            {
+                uint cb = (cutRec - 1u) * _ShrubSegStride;
+                uint fsc = (uint)s_ShrubVar.firstSegment;
+                float2 cr = ShrubCutDecode(_ShrubCuts[cb + seg]);
+                uint sn = seg;
+                float tn = t;
+                [branch] if (!(cr.x < cr.y))
+                {
+                    cutHidden = true;
+                    uint j = seg;
+                    [unroll] for (uint kf = 0u; kf < 4u; kf++)
+                    {
+                        uint nx = _ShrubSegNext[fsc + j];
+                        if (nx == 0xFFFFFFFFu) break;
+                        j = nx;
+                        float2 rj = ShrubCutDecode(_ShrubCuts[cb + j]);
+                        if (rj.x < rj.y) { cutHidden = false; sn = j; tn = 0.0; cr = rj; break; }
+                    }
+                    if (cutHidden)
+                    {
+                        j = seg;
+                        [unroll] for (uint kb = 0u; kb < 4u; kb++)
+                        {
+                            int pj = _Segments[fsc + j].parent;
+                            if (pj < 0 || _Segments[fsc + (uint)pj].axisStart != s.axisStart) break;
+                            j = (uint)pj;
+                            float2 rj = ShrubCutDecode(_ShrubCuts[cb + j]);
+                            if (rj.x < rj.y) { cutHidden = false; sn = j; tn = 1.0; cr = rj; break; }
+                        }
+                    }
+                }
+                else
+                {
+                    // the crack joint (fix round 3; = ShrubCut.BarkVertex with rings): a kept segment next to a kept
+                    // segment of another run - the joint ring (V), the ring before it (P) or the ring after it (N)
+                    bool cjDone = false;
+                    float2 rg = _ShrubSegRings[(fsc + seg) * 3u + _ShrubBarkLodIndex];
+                    [branch] if (t >= 0.9999)
+                    {
+                        uint dj = ShrubCrackJoint(cb, fsc, seg);
+                        uint nx = _ShrubSegNext[fsc + seg];
+                        if (dj == 1u || dj == 3u) { sn = nx; tn = 0.0; cr = ShrubCutDecode(_ShrubCuts[cb + nx]); }
+                        if (dj != 0u) cjDone = true;
+                        else if (cr.y >= 1.0 && nx != 0xFFFFFFFFu && _ShrubSegRings[(fsc + nx) * 3u + _ShrubBarkLodIndex].y < 0.0
+                                 && ShrubCrackJoint(cb, fsc, nx) == 1u)
+                        {   // P = this end ring (the next segment has no ring before its own end ring): onto it, at its range end
+                            sn = nx; cr = ShrubCutDecode(_ShrubCuts[cb + nx]); tn = cr.y; cjDone = true;
+                        }
+                    }
+                    [branch] if (!cjDone && t == rg.x && t < 0.9999)
+                    {
+                        int pk = s.parent;
+                        if (pk >= 0 && _Segments[fsc + (uint)pk].axisStart == s.axisStart && ShrubCrackJoint(cb, fsc, (uint)pk) == 2u)
+                        { tn = cr.x; cjDone = true; }   // N: back to this segment's range start
+                    }
+                    [branch] if (!cjDone && t == rg.y && ShrubCrackJoint(cb, fsc, seg) == 1u) tn = cr.y;   // P: to the range end
+                }
+                precise float tc = clamp(tn, cr.x, cr.y);
+                [branch] if (!cutHidden && (sn != seg || tc != t))
+                {
+                    ShrubSegment sd = _Segments[fsc + sn];
+                    precise float3 axd = sd.axisRadius0.xyz;
+                    precise float3 d = v.positionOS - (s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t));
+                    precise float3 radial = d - axd * dot(d, axd);
+                    precise float rr = length(radial);
+                    precise float ring = sd.axisRadius0.w + (sd.sideRadius1.w - sd.axisRadius0.w) * tc;
+                    precise float k = rr > ring ? ring / rr : 1.0;
+                    posOS = sd.pivotLength.xyz + axd * (sd.pivotLength.w * tc) + radial * k;
+                    cutDV = (sd.wind.y + tc * sd.pivotLength.w) - (s.wind.y + t * s.pivotLength.w);
+                    s = sd;
+                }
+                seg = sn;
+                t = tc;
+                cutRun = float2((float)ShrubCutRun(_ShrubCuts[cb + sn]), (float)s.axisStart);
+                if (cr.y < 1.0 && (v.uv0.z == 0.0 || v.uv0.w < -0.5)) cutHidden = true;
+                if (filletW > 0.0 && !ShrubCutKeeps(ShrubCutDecode(_ShrubCuts[cb + (uint)(v.uv2.x + 0.5)]), v.uv2.y)) filletW = 0.0;
+            }
+            #define SHRUB_BARK_POS_OS posOS
+            #define SHRUB_FILLET_W filletW
+        #elif defined(_SHRUB_DRYWOOD)
+            #define SHRUB_BARK_POS_OS v.positionOS
+            #define SHRUB_FILLET_W v.uv2.z
+        #else
+            #define SHRUB_BARK_POS_OS v.positionOS
+        #endif
             float4 q0, q1; float3 pivot;
             ShrubFrame(seg, prev, q0, q1, pivot);
             precise float4 q = ShrubFrameAt(q0, q1, t);
-            precise float3 p = pivot + ShrubQRotate(q, v.positionOS - s.pivotLength.xyz);
+            precise float3 p = pivot + ShrubQRotate(q, SHRUB_BARK_POS_OS - s.pivotLength.xyz);
         #if defined(_SHRUB_DRYWOOD)
             // joint fillets (Task 3e, ShrubJoint.MoveVertex on the CPU): a vertex near a fork also rides the other segment
             // of the joint (UV2: id, t, weight; 0 elsewhere): its point lerps between the two frames' points (the crotch
@@ -526,7 +701,7 @@ Shader "MarchingCubes/Shrub"
             // Every pass builds its position here: the same [precise] chain in each.
             float4 qN = q;
             float3 axF = float3(0.0, 1.0, 0.0);
-            [branch] if (v.uv2.z > 0.0)
+            [branch] if (SHRUB_FILLET_W > 0.0)
             {
                 uint segB = (uint)(v.uv2.x + 0.5);
             #if defined(_SHRUB_INSTANCED)
@@ -537,8 +712,8 @@ Shader "MarchingCubes/Shrub"
                 float4 b0, b1; float3 pivB;
                 ShrubFrame(segB, prev, b0, b1, pivB);
                 precise float4 qB = ShrubFrameAt(b0, b1, v.uv2.y);
-                precise float3 pB = pivB + ShrubQRotate(qB, v.positionOS - sB.pivotLength.xyz);
-                precise float wB = v.uv2.z;
+                precise float3 pB = pivB + ShrubQRotate(qB, SHRUB_BARK_POS_OS - sB.pivotLength.xyz);
+                precise float wB = SHRUB_FILLET_W;
                 p = p + (pB - p) * wB;
                 qN = ShrubQNlerp(q, qB, saturate(wB));
                 axF = ShrubQRotate(qB, sB.axisRadius0.xyz);
@@ -547,6 +722,12 @@ Shader "MarchingCubes/Shrub"
             ShrubV o;
             precise float3 pw = ShrubToWorld(p, prev);
             o.posWS = pw;
+        #if defined(SHRUB_CUT_ON)
+            if (cutHidden) o.posWS = asfloat(0x7FC00000u).xxx;   // a hidden segment (Task 7f cut): NaN, culled
+            o.cutRun = cutRun;
+        #endif
+        #undef SHRUB_BARK_POS_OS
+        #undef SHRUB_FILLET_W
         #if defined(_SHRUB_DRYWOOD)
             o.normalWS = ShrubToWorldDir(ShrubQRotate(qN, v.normalOS));
             o.tangentWS = float4(ShrubToWorldDir(ShrubQRotate(qN, v.tangentOS.xyz)), v.tangentOS.w);
@@ -561,6 +742,9 @@ Shader "MarchingCubes/Shrub"
             // [0, girth] on every ring, also with bark that follows the twist; the level goes by o.level (dbg.y)
             float lowU = v.uv0.w < -0.5 ? -1.0 - v.uv0.w : v.uv0.w;
             o.uv = float4(v.uv0.xyz, v.uv0.x - lowU);
+        #if defined(SHRUB_CUT_ON)
+            o.uv.y += cutDV;   // a ring slid / clamped to a cut keeps the bark texture at its true scale (colour only)
+        #endif
         #else
             o.uv = float4(v.uv0.xyz, v.uv1.z);
         #endif
@@ -643,6 +827,16 @@ Shader "MarchingCubes/Shrub"
     #endif
 
     #if defined(_SHRUB_TREELEAF)
+        // Task 7h: the crown-normal centre of a leaf's / card's volume (ShrubSystem: the packed table, + the variant's first)
+        float4 ShrubLobeOf(ShrubLeaf l)
+        {
+        #if defined(_SHRUB_INSTANCED)
+            return _ShrubLobes[(uint)s_ShrubVar.firstVolume + (l.volumeRank & 0xFFFFu)];
+        #else
+            return _ShrubLobes[l.volumeRank & 0xFFFFu];
+        #endif
+        }
+
         // A clump card (shape 2): the centre = the moved twig point + the rest offset turned by the segment's frame at t;
         // half-size h = (reach - |offset|) / sqrt 2, x the grow about the centre; bent back along its normal by
         // bend x 2 (x^2 + y^2) (the corner's sag at the corners); so every point stays within (reach + bend) x grow of the
@@ -702,6 +896,7 @@ Shader "MarchingCubes/Shrub"
             bool merged = _ShrubCrown.y > 0.5;
             float3 nRest = merged ? n0 : normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6);
             float3 nMass = ShrubQRotate(ShrubQMul(dq, qa), nRest);
+            nMass = ShrubCrownBlendN(nMass, restC, ShrubLobeOf(l), vol.attachPoint.xyz, ShrubQMul(dq, qa), _ShrubCrownNormal);   // Task 7h
             // AO: depth in the pad x depth in the crown x the underside (merged: the baked crown AO x the underside)
             float aoMass = merged ? (float)((hash >> 4) & 63u) * (1.0 / 63.0)
                                   : lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc))) * lerp(0.6, 1.0, smoothstep(0.35, 1.0, length(cl)));
@@ -713,7 +908,7 @@ Shader "MarchingCubes/Shrub"
             o.normalWS = ShrubToWorldDir(N);
             o.tangentWS = float4(ShrubToWorldDir(Y), 1.0);
             o.uv = float4(xy, 0.0, smoothstep(_ShrubShade.x, _ShrubShade.y, dist));
-            o.volN = ShrubToWorldDir(nMass);
+            o.volN = ShrubToWorldDir(ShrubPuffN(nMass, X * (2.0 * xy.x) + Y * (2.0 * xy.y), _ShrubCrownNormal.y));
             o.ao = ao;
             o.hash = hash;
             o.debug = length(vs.rot.xyz);
@@ -763,6 +958,8 @@ Shader "MarchingCubes/Shrub"
             precise float3 X = cross(N, A);
 
             float2 xy = ShrubCardVertexXY(vid, SHRUB_FROND_ASPECT);   // x in +-aspect / 2, y in 0..1 (base .. tip)
+            // Task 7h leafy-twig card: the near rows narrowed to the spray's outline (the far strip stays the full card)
+            if (_ShrubCrown.w > 0.5 && vid < 32u) xy.x *= ShrubTwigOutline(xy.y);
             float W = SHRUB_FROND_ASPECT * L;
             precise float3 p = b + A * (xy.y * L) + X * (xy.x * L) - N * (_ShrubCrown.z * W * abs(xy.x) * (2.0 / SHRUB_FROND_ASPECT))
                              - float3(0.0, 1.0, 0.0) * (droop * L * xy.y * xy.y);
@@ -784,6 +981,7 @@ Shader "MarchingCubes/Shrub"
             float3 cl = (restM - cc) / ce;
             float3 crownN = normalize(cl / ce + 1e-6);
             float3 nMass = ShrubQRotate(ShrubQMul(dq, qa), normalize(lerp(volN, crownN, _ShrubClump.w) + 1e-6));
+            nMass = ShrubCrownBlendN(nMass, restM, ShrubLobeOf(l), vol.attachPoint.xyz, ShrubQMul(dq, qa), _ShrubCrownNormal);   // Task 7h
             float ao = lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc)))
                      * lerp(0.6, 1.0, smoothstep(0.35, 1.0, length(cl)))
                      * lerp(_ShrubClump.z, 1.0, saturate(0.5 + 0.5 * nMass.y));
@@ -795,7 +993,7 @@ Shader "MarchingCubes/Shrub"
             o.tangentWS = float4(ShrubToWorldDir(A), 1.0);
             // the atlas cell's p in [-0.5, 0.5]^2 (ShrubLeafSurface's clump branch): x over the width, y base .. tip
             o.uv = float4(xy.x * (1.0 / SHRUB_FROND_ASPECT), xy.y - 0.5, 0.0, smoothstep(_ShrubShade.x, _ShrubShade.y, dist));
-            o.volN = ShrubToWorldDir(nMass);
+            o.volN = ShrubToWorldDir(ShrubPuffN(nMass, X * (xy.x * (2.0 / SHRUB_FROND_ASPECT)) + A * (2.0 * xy.y - 1.0), _ShrubCrownNormal.y));
             o.ao = ao;
             o.hash = hash;
             o.debug = length(vs.rot.xyz);
@@ -848,6 +1046,8 @@ Shader "MarchingCubes/Shrub"
             float petFrac = kind <= 1u ? s0 / max(L, 1e-4) : 0.0;   // the needle card keeps the leaf's (its uv.z)
             float2 xy = v.vid >= 48u ? ShrubLodVertexXY(v.vid, card, petFrac, _WidthRatio, aspect)
                       : card ? ShrubCardVertexXY(v.vid, aspect) : ShrubLeafVertexXY(v.vid, petFrac, _WidthRatio);
+            // Task 7h leafy-twig card: the near rows narrowed to the spray's outline (= ShrubFrondVertex)
+            if (kind == 3u && _ShrubCrown.w > 0.5 && v.vid < 32u) xy.x *= ShrubTwigOutline(xy.y);
             float far = (float)(r.b.w >> 24) * (1.0 / 255.0);
             // one placement for every shape, selected (no branches: the passes' position code stays one expression)
             float2 q = kind == 2u ? xy - float2(0.0, 0.5) : xy;   // clump cards: centred (ShrubClumpVertex)
@@ -869,7 +1069,9 @@ Shader "MarchingCubes/Shrub"
             o.normalWS = N;
             o.tangentWS = float4(T, 1.0);
             o.uv = uv;
-            o.volN = normalize(ShrubOctDecode(r.b.z));
+            // the record's mass normal (Task 7h: crown-blended in the cull), puffed round the card's / leaf's own centre
+            float hwP = kind == 2u ? 0.5 : card ? 0.5 * aspect : 0.5 * _WidthRatio;
+            o.volN = ShrubPuffN(normalize(ShrubOctDecode(r.b.z)), X * (q.x / hwP) + T * (kind == 2u ? 2.0 * q.y : 2.0 * q.y - 1.0), _ShrubCrownNormal.y);
             o.ao = (float)((r.b.w >> 16) & 0xFFu) * (1.0 / 255.0);
             o.hash = hash;
             o.debug = f16tof32(r.c.x >> 16);
@@ -933,6 +1135,14 @@ Shader "MarchingCubes/Shrub"
             precise float3 base = ShrubMovePoint(q0, q1, pivot, s, t, restBase);
             precise float4 qt = ShrubFrameAt(q0, q1, t);
         #if defined(_SHRUB_TREELEAF)
+            // Task 7h calmer foliage: the leaf / card turns with its twig only 1 - calm of the twig's own turn beyond the
+            // pad's branch frame (its attach segment at the attach t); its base stays the moved twig point
+            [branch] if (_ShrubCrownNormal.w > 0.0)
+            {
+                float4 c0, c1; float3 cp;
+                ShrubFrame((uint)vol.attachSegment, prev, c0, c1, cp);
+                qt = ShrubFrameAt(ShrubFrameAt(c0, c1, vol.radii.w), qt, 1.0 - _ShrubCrownNormal.w);
+            }
             ShrubV oClump = (ShrubV)0;
             bool clumpCard = _ShrubTreeLeaf.x > 1.5;
             [branch] if (clumpCard)
@@ -986,6 +1196,9 @@ Shader "MarchingCubes/Shrub"
             float osc = lerp(sin(6.2831853 * f1 * tau + ph), sin(6.2831853 * f2 * tau + 2.0 * ph), gust);
             float flap = sin(6.2831853 * ShrubSnapHz(f1 * 1.31) * tau + 3.0 * ph);
             float amp = min((0.03 * saturate(U) + 0.26 * ShrubLean(U) + 0.3 * gust * sqrt(ShrubLean(U))) * (0.35 + 0.65 * sLeaf), 0.6);
+        #if defined(_SHRUB_TREELEAF)
+            amp *= 1.0 - _ShrubCrownNormal.w;   // Task 7h calmer foliage: less flutter
+        #endif
             precise float3 Tb = ShrubQRotate(qb, T), Nb = ShrubQRotate(qb, N);
             precise float3 Xb = normalize(cross(Nb, Tb));
             precise float4 qf = ShrubQMul(ShrubQFromRotVec(Tb * (amp * osc)), ShrubQFromRotVec(Xb * (0.55 * amp * flap)));
@@ -1038,6 +1251,12 @@ Shader "MarchingCubes/Shrub"
             o.normalWS = ShrubToWorldDir(N);
             o.tangentWS = float4(ShrubToWorldDir(T), 1.0);
             o.uv = float4(xy, petFrac, smoothstep(_ShrubShade.x, _ShrubShade.y, dist));
+        #if defined(_SHRUB_TREELEAF)
+            // Task 7h crown normal (from the rest petiole base; the pad's wind rotation) and puffiness round the blade's middle
+            float3 restPL = _ShrubCrown.x > 0.5 ? vol.attachPoint.xyz + l.localPos : restBase;
+            volN = ShrubCrownBlendN(volN, restPL, ShrubLobeOf(l), vol.attachPoint.xyz, ShrubQMul(dq, qa), _ShrubCrownNormal);
+            volN = ShrubPuffN(volN, X * (xy.x / (0.5 * (_ShrubTreeLeaf.x > 0.5 ? _ShrubTreeLeaf.w : _WidthRatio))) + T * (2.0 * xy.y - 1.0), _ShrubCrownNormal.y);
+        #endif
             o.volN = ShrubToWorldDir(volN);
             o.ao = lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc)));
             o.hash = hash;
@@ -1763,6 +1982,7 @@ Shader "MarchingCubes/Shrub"
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
+            #pragma shader_feature_local _ _SHRUB_CUT
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
@@ -1809,6 +2029,10 @@ Shader "MarchingCubes/Shrub"
                 float4 fillet : TEXCOORD9;      // joint fillets: the parent's bark U, V, weight, +-girth
                 float4 filletAxis : TEXCOORD10; // joint fillets: the parent's axis (its bark's tangent frame), w its level
             #endif
+            #if defined(SHRUB_CUT_ON)
+                float2 cutRun : TEXCOORD14;                      // the run test (ShrubCutClip): interpolated
+                nointerpolation float2 cutRunFlat : TEXCOORD15;  // and flat
+            #endif
             };
 
             Varyings Vert(ShrubVIn v)
@@ -1832,6 +2056,10 @@ Shader "MarchingCubes/Shrub"
             #endif
             #if defined(SHRUB_DRY)
                 o.dry = b.dry;
+            #endif
+            #if defined(SHRUB_CUT_ON)
+                o.cutRun = b.cutRun;
+                o.cutRunFlat = b.cutRun;
             #endif
                 return o;
             }
@@ -1964,6 +2192,9 @@ Shader "MarchingCubes/Shrub"
                 ShrubLodClip(i.positionCS);
             #if defined(_SHRUB_INSTANCED)
                 ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
+            #if defined(SHRUB_CUT_ON)
+                ShrubCutClip(i.cutRun, i.cutRunFlat);
             #endif
                 float3 posWS = i.posFog.xyz;
                 float3 V = normalize(_WorldSpaceCameraPos - posWS);
@@ -2108,6 +2339,7 @@ Shader "MarchingCubes/Shrub"
                 bool card = _ShrubTreeLeaf.x > 0.5;
                 if (card) vb = max(vb, 0.6);   // a needle spray is lit as a tuft, mostly by the pad's (volume's) normal
                 if (_ShrubTreeLeaf.x > 1.5) vb = max(vb, SHRUB_CLUMP_VB);   // a clump card: by the mass normal
+                vb = max(vb, (float)_ShrubCrownNormal.x);   // Task 7h: the crown normal's blend (both faces: the same normal)
             #endif
                 float3 n = normalize(lerp(nFace, normalize(i.volNAo.xyz), vb));
                 float specVar = MC_NormalVariance(n);
@@ -2186,6 +2418,7 @@ Shader "MarchingCubes/Shrub"
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
+            #pragma shader_feature_local _ _SHRUB_CUT
             #pragma vertex ShadowVert
             #pragma fragment ShadowFrag
             #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
@@ -2310,6 +2543,10 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 nointerpolation float2 lodFade : TEXCOORD2;
             #endif
+            #if defined(SHRUB_CUT_ON)
+                float2 cutRun : TEXCOORD14;                      // the run test (ShrubCutClip): interpolated
+                nointerpolation float2 cutRunFlat : TEXCOORD15;  // and flat
+            #endif
             };
 
             Varyings ShadowVert(ShrubVIn v)
@@ -2338,6 +2575,10 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 o.lodFade = b.lodFade;
             #endif
+            #if defined(SHRUB_CUT_ON)
+                o.cutRun = b.cutRun;
+                o.cutRunFlat = b.cutRun;
+            #endif
                 return o;
             }
 
@@ -2347,6 +2588,9 @@ Shader "MarchingCubes/Shrub"
                 ShrubLodClip(i.positionCS);
             #if defined(_SHRUB_INSTANCED)
                 ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
+            #if defined(SHRUB_CUT_ON)
+                ShrubCutClip(i.cutRun, i.cutRunFlat);
             #endif
             #if defined(_SHRUB_LEAF)
                 clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);
@@ -2368,6 +2612,7 @@ Shader "MarchingCubes/Shrub"
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
+            #pragma shader_feature_local _ _SHRUB_CUT
             #pragma vertex DepthVert
             #pragma fragment DepthFrag
 
@@ -2396,6 +2641,10 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 nointerpolation float2 lodFade : TEXCOORD2;
             #endif
+            #if defined(SHRUB_CUT_ON)
+                float2 cutRun : TEXCOORD14;                      // the run test (ShrubCutClip): interpolated
+                nointerpolation float2 cutRunFlat : TEXCOORD15;  // and flat
+            #endif
             };
 
             Varyings DepthVert(ShrubVIn v)
@@ -2408,6 +2657,10 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 o.lodFade = b.lodFade;
             #endif
+            #if defined(SHRUB_CUT_ON)
+                o.cutRun = b.cutRun;
+                o.cutRunFlat = b.cutRun;
+            #endif
                 return o;
             }
 
@@ -2416,6 +2669,9 @@ Shader "MarchingCubes/Shrub"
                 ShrubLodClip(i.positionCS);
             #if defined(_SHRUB_INSTANCED)
                 ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
+            #if defined(SHRUB_CUT_ON)
+                ShrubCutClip(i.cutRun, i.cutRunFlat);
             #endif
             #if defined(_SHRUB_LEAF)
                 clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);
@@ -2437,6 +2693,7 @@ Shader "MarchingCubes/Shrub"
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
+            #pragma shader_feature_local _ _SHRUB_CUT
             #pragma vertex DepthNormalsVert
             #pragma fragment DepthNormalsFrag
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
@@ -2483,6 +2740,10 @@ Shader "MarchingCubes/Shrub"
                 float4 fillet : TEXCOORD8;      // joint fillets (as Forward)
                 float4 filletAxis : TEXCOORD9;
             #endif
+            #if defined(SHRUB_CUT_ON)
+                float2 cutRun : TEXCOORD14;                      // the run test (ShrubCutClip): interpolated
+                nointerpolation float2 cutRunFlat : TEXCOORD15;  // and flat
+            #endif
             };
 
             Varyings DepthNormalsVert(ShrubVIn v)
@@ -2504,6 +2765,10 @@ Shader "MarchingCubes/Shrub"
                 o.fillet = b.fillet;
                 o.filletAxis = b.filletAxis;
             #endif
+            #if defined(SHRUB_CUT_ON)
+                o.cutRun = b.cutRun;
+                o.cutRunFlat = b.cutRun;
+            #endif
                 return o;
             }
 
@@ -2512,6 +2777,9 @@ Shader "MarchingCubes/Shrub"
                 ShrubLodClip(i.positionCS);
             #if defined(_SHRUB_INSTANCED)
                 ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
+            #if defined(SHRUB_CUT_ON)
+                ShrubCutClip(i.cutRun, i.cutRunFlat);
             #endif
                 float3 nG = normalize(i.normalWS);
             #if !defined(_SHRUB_LEAF)
@@ -2572,6 +2840,7 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_TREELEAF)
                 if (_ShrubTreeLeaf.x > 0.5) vb = max(vb, 0.6);   // as Forward
                 if (_ShrubTreeLeaf.x > 1.5) vb = max(vb, SHRUB_CLUMP_VB);
+                vb = max(vb, (float)_ShrubCrownNormal.x);   // as Forward
             #endif
                 return MC_DepthNormalsOut(normalize(lerp(top ? nTop : -nTop, normalize(i.volN), vb)));
             #endif
@@ -2595,6 +2864,7 @@ Shader "MarchingCubes/Shrub"
             #pragma target 4.5
             #pragma shader_feature_local _ _SHRUB_LEAF _SHRUB_TUBE _SHRUB_PART _SHRUB_CORE _SHRUB_DRYWOOD _SHRUB_TREELEAF
             #pragma shader_feature_local _ _SHRUB_INSTANCED
+            #pragma shader_feature_local _ _SHRUB_CUT
             #pragma vertex MotionVert
             #pragma fragment MotionFrag
 
@@ -2646,6 +2916,10 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 nointerpolation float2 lodFade : TEXCOORD4;
             #endif
+            #if defined(SHRUB_CUT_ON)
+                float2 cutRun : TEXCOORD14;                      // the run test (ShrubCutClip): interpolated
+                nointerpolation float2 cutRunFlat : TEXCOORD15;  // and flat
+            #endif
             };
 
             Varyings MotionVert(ShrubVIn v)
@@ -2661,6 +2935,10 @@ Shader "MarchingCubes/Shrub"
             #if defined(_SHRUB_INSTANCED)
                 o.lodFade = b.lodFade;
             #endif
+            #if defined(SHRUB_CUT_ON)
+                o.cutRun = b.cutRun;
+                o.cutRunFlat = b.cutRun;
+            #endif
                 return o;
             }
 
@@ -2669,6 +2947,9 @@ Shader "MarchingCubes/Shrub"
                 ShrubLodClip(i.positionCS);
             #if defined(_SHRUB_INSTANCED)
                 ShrubLodClipFade(i.positionCS, i.lodFade);
+            #endif
+            #if defined(SHRUB_CUT_ON)
+                ShrubCutClip(i.cutRun, i.cutRunFlat);
             #endif
             #if defined(_SHRUB_LEAF)
                 clip(ShrubLeafSurface(i.uv.xy, i.uv.z, i.hash, ShrubLeafFootprint(i.uv.xy)).cov);

@@ -32,7 +32,7 @@ public static class Program {
       Console.WriteLine("     digest " + Digest(d).ToString("X16"));
       TubeVerts(d);
       TreeCost(d);
-      TreeCost7d(d);
+      TreeCost7d(d, s);
       Habit(d);
       Trunk(d, s);
       Gnarl(d, s, skel, seed);
@@ -42,6 +42,9 @@ public static class Program {
       if (s.shellInner > 0f) CoreModel(d, s, skel, seed);
       if (seed == vseeds[0]) TubeChecks(d, s);
       if (seed == vseeds[0]) Fillet(s, skel, seed);
+      if (seed == vseeds[0]) Driven(d, seed);
+      if (seed == vseeds[0]) CutHoles(d, seed);
+      if (seed == (Array.IndexOf(vseeds, 25u) >= 0 ? 25u : vseeds[0])) Bridges(d, seed);
       if (args.Length > 1) Dump(d, args[1] + "/dump_" + seed + ".txt");
       if (seed == vseeds[0]) firstDigest = Digest(d);
     }
@@ -116,9 +119,426 @@ public static class Program {
   // cards): old = every camera-kept caster x 10 (the far strip), new = loose leaves of rank < keep x ShadowKeep x 4 and the
   // cards x 4. Pads: the volumes' pre-cull spheres (PadBounds x + y x grow) against the leaves' own (the cull's work).
   const float UrpShadowDistance = 50f;
-  static void TreeCost7d(ShrubData d) {
+  // Task 7f (GPU trees plan): the driven trees hook's CPU half (ShrubDriven.cs) - record sizes, PackRange, the book
+  // (pin never steals, cut pool full, piece limit, removal frees everything) and the cut on one tree: the biggest level-1
+  // limb cut at 0.35 of its first segment; the standing instance (0, b) / descendants hidden keeps exactly the leaves and
+  // cards whose t is inside (independent count), the piece's inverse range keeps exactly the complement.
+  static void Driven(ShrubData d, uint seed) {
+    var fails = new List<string>();
+    void Ok(bool c, string m) { if (!c) fails.Add(m); }
+    Ok(System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegFrame>() == 96 && ShrubSegFrame.Stride == 96, "ShrubSegFrame size");
+    Ok(System.Runtime.InteropServices.Marshal.SizeOf<ShrubVolState>() == 96 && ShrubVolState.Stride == 96, "ShrubVolState size");
+    Ok((int)System.Runtime.InteropServices.Marshal.OffsetOf<ShrubSegFrame>("pivot") == 32 && (int)System.Runtime.InteropServices.Marshal.OffsetOf<ShrubSegFrame>("q0Prev") == 48
+       && (int)System.Runtime.InteropServices.Marshal.OffsetOf<ShrubSegFrame>("pivotPrev") == 80, "ShrubSegFrame layout");
+    Ok((int)System.Runtime.InteropServices.Marshal.OffsetOf<ShrubVolState>("attach") == 32 && (int)System.Runtime.InteropServices.Marshal.OffsetOf<ShrubVolState>("wind") == 64
+       && (int)System.Runtime.InteropServices.Marshal.OffsetOf<ShrubVolState>("windPrev") == 80, "ShrubVolState layout");
+    Ok(System.Runtime.InteropServices.Marshal.SizeOf<ShrubLeaf>() == 32 && System.Runtime.InteropServices.Marshal.SizeOf<ShrubSegment>() == 80
+       && System.Runtime.InteropServices.Marshal.SizeOf<ShrubTube>() == 32, "records unchanged");
+    // PackRange (fix round 2): from bits 0-11 | to bits 12-23 | run bits 24-31; q 0..4094 = q / 4096, 4095 = 1. Every word
+    // round-trips exactly (all from x to x run); floats go to the nearest 1/4096; the run never moves from / to.
+    Ok(ShrubCut.PackRange(0f, 1f) == ShrubCut.Whole && ShrubCut.Whole == 0x00FFF000u && ShrubCut.PackRange(0f, 1f, 0) == ShrubCut.Whole, "PackRange(0, 1) = 0x00FFF000");
+    Ok(ShrubCut.PackRange(0.5f, 1f, 3) == (2048u | 4095u << 12 | 3u << 24) && ShrubCut.PackRange(0f, 0.25f, 255) == (1024u << 12 | 255u << 24)
+       && ShrubCut.PackRange(0f, 1f, 999) >> 24 == 255u && ShrubCut.PackRange(0f, 1f, -2) >> 24 == 0u, "bit layout");
+    int packBad = 0;
+    for (uint qf = 0; qf <= 4095u; qf++)
+      for (uint qt = 0; qt <= 4095u; qt += 7u)
+        foreach (int run in new[] { 0, 1, 2, 77, 255 }) {
+          uint w = qf | qt << 12 | (uint)run << 24;
+          ShrubCut.UnpackRange(w, out float s0, out float e0);
+          if (ShrubCut.PackRange(s0, e0, ShrubCut.RunOf(w)) != w || ShrubCut.RunOf(w) != run) packBad++;
+          if (ShrubCut.Keeps(w, 0.3f) != ShrubCut.Keeps(w & 0xFFFFFFu, 0.3f)) packBad++;   // the run plays no part in the keep test
+        }
+    for (int k = 0; k <= 1000; k++) {
+      float a = k / 1000f; ShrubCut.UnpackRange(ShrubCut.PackRange(a, 1f - a, k & 255), out float s0, out float e0);
+      if (Math.Abs(s0 - a) > 1f / 8192f + 1e-7f || Math.Abs(e0 - (1f - a)) > 1f / 8192f + 1e-7f) packBad++;
+    }
+    Ok(packBad == 0, "PackRange round trip (all words, runs) x" + packBad);
+    Ok(!ShrubCut.Keeps(ShrubCut.PackRange(0.4f, 0.4f), 0.4f) && !ShrubCut.Keeps(ShrubCut.Hidden, 0f) && ShrubCut.Keeps(ShrubCut.Whole, 1f), "hidden / whole");
+    // the book: pool of 2 slots, 6 instances
+    var book = new ShrubDrivenBook(ShrubDrivenBook.CutPool + 2, 2, d.Segments.Length);
+    var slotOf = new int[ShrubDrivenBook.CutPool + 2]; for (int i = 0; i < slotOf.Length; i++) slotOf[i] = -1;
+    var inst = new[] { -1, 5 }; slotOf[5] = 1;   // the wind holds slot 1 for instance 5
+    var pos = new List<Vector3>(); for (int i = 0; i < slotOf.Length; i++) pos.Add(new Vector3(i, 0f, 0f));
+    Ok(book.Pin(0, slotOf, inst, pos, Vector3.zero, out int ev0) == 0 && ev0 < 0, "pin a free slot");
+    Ok(book.Pin(5, slotOf, inst, pos, Vector3.zero, out int ev5) == 1 && ev5 < 0 && book.PinnedCount == 2, "pin its own slot");
+    // fix round 1 (review B): a full pool gives up the farthest unpinned slot; false only when every slot is pinned
+    {
+      var b3 = new ShrubDrivenBook(16, 3, 4);
+      var so = new int[16]; for (int i = 0; i < 16; i++) so[i] = -1;
+      var io = new[] { 0, 7, 4 }; so[0] = 0; so[7] = 1; so[4] = 2;
+      b3.Pin(0, so, io, pos, Vector3.zero, out _);
+      Ok(b3.Pin(9, so, io, pos, Vector3.zero, out int e1) == 1 && e1 == 7 && so[7] == -1 && so[9] == 1, "steals the farthest (7 m)");
+      Ok(b3.Pin(10, so, io, pos, Vector3.zero, out int e2) == 2 && e2 == 4 && so[4] == -1, "then the next farthest");
+      Ok(b3.Pin(11, so, io, pos, Vector3.zero, out int e3) == -1 && e3 < 0 && so[11] == -1 && io[0] == 0 && io[1] == 9 && io[2] == 10, "every slot pinned: false, nothing moved");
+    }
+    Ok(book.Unpin(0, slotOf) == 0 && !book.Pinned(0) && slotOf[0] == 0, "unpin keeps the slot");
+    Ok(!book.SetRanges(3, new uint[1], 1, out _), "SetRanges without a record: false");
+    for (int i = 0; i < ShrubDrivenBook.CutPool; i++) Ok(book.ReserveCut(i, out _), "reserve " + i);
+    Ok(!book.ReserveCut(ShrubDrivenBook.CutPool, out _) && !book.SetRanges(ShrubDrivenBook.CutPool, new uint[1], 1, out _), "cut pool full: false");
+    for (int i = 0; i < ShrubDrivenBook.CutPool; i++) book.ClearCut(i);
+    Ok(book.CutsUsed == 0, "cuts cleared");
+    // pieces of source 0: at most two; removing one (ShrubSystem.RemoveInstance: Unpin + Forget) frees its slot pin and record
+    int src = 0, p1 = 10, p2 = 11;
+    Ok(book.CanAddPiece(src), "piece 1 allowed"); book.AddPiece(src, p1); book.ReserveCut(p1, out _);
+    Ok(book.CanAddPiece(src), "piece 2 allowed"); book.AddPiece(src, p2); book.ReserveCut(p2, out _);
+    Ok(!book.CanAddPiece(src) && book.PieceCount(src) == 2, "a third piece: refused");
+    book.Unpin(5, slotOf); inst[1] = p1; slotOf[p1] = 1; slotOf[5] = -1;
+    Ok(book.Pin(p1, slotOf, inst, pos, Vector3.zero, out _) == 1, "piece driven");
+    book.Unpin(p1, slotOf); book.Forget(p1);
+    Ok(book.PinnedCount == 0 && book.CutOf(p1) < 0 && book.SourceOf(p1) < 0 && book.CutsUsed == 1 && book.PieceCount(src) == 1 && book.CanAddPiece(src), "RemovePiece frees slot pin, record, link");
+    book.Forget(src);
+    Ok(book.SourceOf(p2) < 0, "a removed source orphans its pieces");
+    // fix round 1: an orphan is still a piece (RemovePiece frees it: ShrubSystem tests IsPiece)
+    Ok(book.IsPiece(p2) && book.CutOf(p2) >= 0, "an orphan stays a piece");
+    book.Forget(p2);
+    Ok(!book.IsPiece(p2) && book.CutOf(p2) < 0 && book.CutsUsed == 0, "removing an orphan frees its record");
+
+    // the cut on this tree
+    var segs = d.Segments; int n = segs.Length, limb = -1, most = 0;
+    var under = new int[n];
+    for (int j = n - 1; j >= 0; j--) { under[j] += 1; if (segs[j].parent >= 0) under[segs[j].parent] += under[j]; }
+    for (int j = 0; j < n; j++) if (segs[j].level == 1 && segs[j].axisStart == j && under[j] > most) { most = under[j]; limb = j; }
+    int leafKept = 0, cardKept = 0, mismatch = 0, notComplement = 0, onLimb = 0;
+    float b = 0.35f;
+    if (limb >= 0) {
+      var inLimb = new bool[n];
+      for (int j = 0; j < n; j++) inLimb[j] = j == limb || (segs[j].parent >= 0 && inLimb[segs[j].parent]);
+      var stand = new uint[n]; var fall = new uint[n];
+      for (int j = 0; j < n; j++) {
+        stand[j] = j == limb ? ShrubCut.PackRange(0f, b) : inLimb[j] ? ShrubCut.Hidden : ShrubCut.Whole;
+        fall[j] = j == limb ? ShrubCut.PackRange(b, 1f) : inLimb[j] ? ShrubCut.Whole : ShrubCut.Hidden;
+      }
+      var cb = new ShrubDrivenBook(2, 1, n);
+      cb.ReserveCut(0, out int r0); cb.SetRanges(0, stand, n, out _);
+      cb.ReserveCut(1, out int r1); cb.SetRanges(1, fall, n, out _);
+      float bh = ShrubCut.Dequantize(ShrubCut.Quantize(b));
+      void Test(ShrubLeaf[] ls, ref int kept) {
+        if (ls == null) return;
+        foreach (var l in ls) {
+          int sg = (int)(l.segmentT & 0xFFFFFu); float t = (l.segmentT >> 20) * (1f / 4095f);
+          bool ks = ShrubCut.Keeps(cb.Ranges[r0 * n + sg], t), kf = ShrubCut.Keeps(cb.Ranges[r1 * n + sg], t);
+          bool expect = sg == limb ? t < bh : !inLimb[sg];   // independent of the packing: the limb's own rule
+          if (sg == limb) onLimb++;
+          if (ks != expect) mismatch++;
+          if (ks == kf) notComplement++;
+          if (ks) kept++;
+        }
+      }
+      Test(d.Leaves, ref leafKept);
+      Test(d.Cards, ref cardKept);
+    }
+    else fails.Add("no level-1 limb");
+    // a partial range where the leaves are: the segment holding the most leaves + cards, (0, 0.5) on one instance and
+    // (0.5, 1) on the other (the limb's first segment above is often bare)
+    int pSeg = -1, pOn = 0, pKept = 0, pMis = 0, pNotC = 0;
+    {
+      var cnt = new int[n];
+      foreach (var l in d.Leaves ?? new ShrubLeaf[0]) cnt[l.segmentT & 0xFFFFFu]++;
+      foreach (var l in d.Cards ?? new ShrubLeaf[0]) cnt[l.segmentT & 0xFFFFFu]++;
+      for (int j = 0; j < n; j++) if (pSeg < 0 || cnt[j] > cnt[pSeg]) pSeg = j;
+      var lo = new uint[n]; var hi = new uint[n];
+      for (int j = 0; j < n; j++) { lo[j] = j == pSeg ? ShrubCut.PackRange(0f, 0.5f) : ShrubCut.Whole; hi[j] = j == pSeg ? ShrubCut.PackRange(0.5f, 1f) : ShrubCut.Hidden; }
+      foreach (var ls in new[] { d.Leaves, d.Cards }) {
+        if (ls == null) continue;
+        foreach (var l in ls) {
+          int sg = (int)(l.segmentT & 0xFFFFFu); float t = (l.segmentT >> 20) * (1f / 4095f);
+          bool kl = ShrubCut.Keeps(lo[sg], t), kh = ShrubCut.Keeps(hi[sg], t);
+          bool expect = sg != pSeg || t < 0.5f;
+          if (sg == pSeg) { pOn++; if (kl) pKept++; }
+          if (kl != expect) pMis++;
+          if (kl == kh) pNotC++;
+        }
+      }
+    }
+    Console.WriteLine($"CUT seed {seed}: partial on seg {pSeg} (0, 0.5): {pKept}/{pOn} of its leaves + cards kept | mismatches {pMis} | complement {pNotC == 0}");
+    Ok(pMis == 0 && pNotC == 0 && pOn > 0 && pKept > 0 && pKept < pOn, "partial range");
+    Ok(mismatch == 0, "cut keeps the wrong leaves x" + mismatch);
+    // fix round 1: the bark skirt at the lab's cut (limb's first segment at 0.35, both sides): every clamped vertex of
+    // that segment (rings, collar, fillet / skirt / buried) on the cut plane and within the ring radius there
+    // (ShrubCut.CutBarkPoint = Shrub.shader); "before" = the round-0 slide (radial kept)
+    if (limb >= 0 && d.BarkGeometry != null && d.BarkGeometry.Uv1 != null) {
+      var bg = d.BarkGeometry; var sl = segs[limb];
+      int clamped = 0, fillet = 0; float worstOld = 0f, worstNew = 0f, worstPlane = 0f;
+      var nextAx = ShrubCut.NextOnAxis(segs);
+      var one = new uint[n];
+      foreach (uint rng in new[] { ShrubCut.PackRange(0f, b), ShrubCut.PackRange(b, 1f) })
+        for (int vi = 0; vi < bg.Positions.Length; vi++) {
+          if ((int)(bg.Uv1[vi].x + 0.5f) != limb) continue;
+          float t = bg.Uv1[vi].y;
+          for (int j = 0; j < n; j++) one[j] = ShrubCut.Whole;
+          one[limb] = rng;
+          if (!ShrubCut.BarkVertex(segs, nextAx, one, 0, bg.Positions[vi], bg.Uv0[vi], limb, t, out _, out float tc, out Vector3 pn)) continue;
+          if (tc == t) continue;
+          clamped++;
+          if (bg.Uv2 != null && bg.Uv2[vi].z > 0f) fillet++;
+          float ring = sl.axisRadius0.w + (sl.sideRadius1.w - sl.axisRadius0.w) * tc;
+          Vector3 c = sl.PointAt(tc), ax = sl.Axis;
+          Vector3 dOld = bg.Positions[vi] - sl.PointAt(t);
+          worstOld = Math.Max(worstOld, (dOld - ax * Vector3.Dot(dOld, ax)).magnitude / ring);
+          Vector3 dn = pn - c;
+          worstNew = Math.Max(worstNew, (dn - ax * Vector3.Dot(dn, ax)).magnitude / ring);
+          worstPlane = Math.Max(worstPlane, Math.Abs(Vector3.Dot(dn, ax)));
+        }
+      Console.WriteLine($"CUT seed {seed}: skirt at seg {limb} t {b:F2}: {clamped} clamped bark vertices ({fillet} fillet) | radial / ring radius at tc: before {worstOld:F3}, now {worstNew:F4} | off the cut plane {worstPlane * 1000f:F3} mm");
+      Ok(clamped > 0 && worstNew <= 1.0001f && worstPlane < 1e-4f, "bark skirt past the cross-section");
+    }
+    Ok(notComplement == 0, "inverse range not the complement x" + notComplement);
+    Console.WriteLine($"CUT seed {seed}: limb seg {limb} ({most} segs) at {b:F2} | leaves kept {leafKept}/{(d.Leaves != null ? d.Leaves.Length : 0)}, cards kept {cardKept}/{(d.Cards != null ? d.Cards.Length : 0)}, on the cut segment {onLimb} | mismatches {mismatch} | complement {notComplement == 0} | book+pack {(fails.Count == 0 ? "ok" : "FAIL")}");
+    foreach (var f in fails) Console.WriteLine("     CUT FAIL " + f);
+  }
+
+  // Task 7f fix round 1 (the consumer's review A): bark kept across a cut, per LOD. For sampled segments k of wood
+  // > 2 cm radius that continue an axis: the piece side (k (0.05, 1), its subtree whole, the rest hidden) and the stub
+  // side (k (0, 0.95), its subtree hidden, the rest whole). A triangle is kept when its three vertices are (the
+  // ShrubCut.BarkVertex rule = Shrub.shader); each kept triangle touching k covers [min, max] of its vertices' t on k
+  // (the next segment on the axis = 1, the previous = 0). Hole = the part of k's range no kept triangle covers (cm).
+  // "before" = round 0 (a hidden segment's vertex is NaN, no neighbour walk, caps kept).
+  static void CutHoles(ShrubData d, uint seed) {
+    var segs = d.Segments; int n = segs.Length;
+    var next = ShrubCut.NextOnAxis(segs);
+    var cand = new List<int>();
+    for (int k = 0; k < n; k++) { int p = segs[k].parent; if (p >= 0 && segs[p].axisStart == segs[k].axisStart && segs[k].axisRadius0.w > 0.02f) cand.Add(k); }
+    int step = Math.Max(1, cand.Count / 120);
+    var samples = new List<int>(); for (int i = 0; i < cand.Count; i += step) samples.Add(cand[i]);
+    var geos = new List<ShrubBarkGeometry> { d.BarkGeometry }; if (d.BarkLodGeometry != null) geos.AddRange(d.BarkLodGeometry);
+    var ranges = new uint[n]; var inSub = new bool[n];
+    bool allOk = true;
+    for (int lod = 0; lod < geos.Count && lod < 3; lod++) {
+      var g = geos[lod];
+      // triangles per segment (any vertex's)
+      var triOf = new List<int>[n]; for (int j = 0; j < n; j++) triOf[j] = new List<int>();
+      for (int tri = 0; tri < g.Indices.Length / 3; tri++) {
+        int a0 = (int)(g.Uv1[g.Indices[3 * tri]].x + 0.5f), a1 = (int)(g.Uv1[g.Indices[3 * tri + 1]].x + 0.5f), a2 = (int)(g.Uv1[g.Indices[3 * tri + 2]].x + 0.5f);
+        triOf[a0].Add(tri); if (a1 != a0) triOf[a1].Add(tri); if (a2 != a0 && a2 != a1) triOf[a2].Add(tri);
+      }
+      foreach (bool piece in new[] { true, false }) {
+        var holesNew = new List<float>(); var holesOld = new List<float>(); int goneNew = 0, goneOld = 0;
+        foreach (int k in samples) {
+          for (int j = 0; j < n; j++) inSub[j] = j == k || (segs[j].parent >= 0 && inSub[segs[j].parent]);
+          for (int j = 0; j < n; j++) ranges[j] = j == k ? (piece ? ShrubCut.PackRange(0.05f, 1f) : ShrubCut.PackRange(0f, 0.95f))
+                                                        : piece ? (inSub[j] ? ShrubCut.Whole : ShrubCut.Hidden) : (inSub[j] ? ShrubCut.Hidden : ShrubCut.Whole);
+          ShrubCut.UnpackRange(ranges[k], out float lo, out float hi);
+          int prev = segs[k].parent; uint nx = next[k];
+          // the window: k and up to 5 segments each way on its axis
+          var win = new HashSet<int> { k };
+          { int j = k; for (int st = 0; st < 5; st++) { uint q = next[j]; if (q == ShrubCut.NoSegment) break; j = (int)q; win.Add(j); } }
+          { int j = k; for (int st = 0; st < 5; st++) { int q = segs[j].parent; if (q < 0 || segs[q].axisStart != segs[k].axisStart) break; j = q; win.Add(j); } }
+          var tris = new HashSet<int>(); foreach (int j in win) foreach (int tri in triOf[j]) tris.Add(tri);
+          for (int pass = 0; pass < 2; pass++) {
+            bool newRule = pass == 0;
+            var iv = new List<(float, float)>();
+            foreach (int tri in tris) {
+              float mn = 2f, mx = -1f; bool ok = true, touches = false;
+              for (int c = 0; c < 3 && ok; c++) {
+                int vi = (int)g.Indices[3 * tri + c];
+                int sg = (int)(g.Uv1[vi].x + 0.5f); float t = g.Uv1[vi].y;
+                int so; float to;
+                if (newRule) { if (!ShrubCut.BarkVertex(segs, next, ranges, 0, g.Positions[vi], g.Uv0[vi], sg, t, out so, out to, out _)) { ok = false; break; } }
+                else { if (!ShrubCut.ClampT(ranges[sg], t, out to)) { ok = false; break; } so = sg; }
+                float u;
+                if (so == k) { u = to; touches = true; } else if (nx != ShrubCut.NoSegment && so == (int)nx) u = 1f; else if (so == prev) u = 0f; else { ok = false; break; }
+                mn = Math.Min(mn, u); mx = Math.Max(mx, u);
+              }
+              if (ok && touches && mx > mn) iv.Add((mn, mx));
+            }
+            iv.Sort();
+            float covered = 0f, cur = lo;
+            foreach (var (a, bb) in iv) { float a2 = Math.Max(a, cur), b2 = Math.Min(bb, hi); if (b2 > a2) { covered += b2 - a2; cur = b2; } }
+            float hole = (hi - lo - covered) * segs[k].Length * 100f;
+            if (newRule) { holesNew.Add(hole); if (covered <= 1e-6f) goneNew++; } else { holesOld.Add(hole); if (covered <= 1e-6f) goneOld++; }
+          }
+        }
+        string Q(List<float> h) { if (h.Count == 0) return "-"; h.Sort(); return $"{h[h.Count / 2]:F1}/{h[(int)(0.9f * (h.Count - 1))]:F1}/{h[h.Count - 1]:F1}"; }
+        float worstNew = holesNew.Count > 0 ? holesNew.Max() : 0f;
+        Console.WriteLine($"CUTHOLE seed {seed} LOD{lod} {(piece ? "piece (0.05,1)" : "stub (0,0.95)")}: {samples.Count} cuts | hole cm median/90%/max before {Q(holesOld)} ({goneOld} gone), now {Q(holesNew)} ({goneNew} gone)");
+        if (worstNew > 0.05f || goneNew > 0) allOk = false;
+      }
+    }
+    Console.WriteLine("CUTHOLE seed " + seed + ": " + (allOk ? "no hole" : "HOLE"));
+  }
+
+  // Task 7f fix round 2 (the consumer's test of aa3aecfd): one instance showing both sides of a gap. Per sampled axis
+  // (>= 8 segments, > 2 cm): a crack (seg m (0, 0.45) run 0 | m+1 (0.3, 1) run 1), a splinter (m hidden between run 0
+  // and run 1) and alternating pieces (pieces 1 and 3 of four: runs 1 and 2); side branches follow their attach point
+  // (whole, run 0 = their own axis, or hidden). Each bark vertex goes through ShrubCut.BarkVertex (= the _SHRUB_CUT
+  // vertex); a triangle with all three vertices finite is drawn, then ShrubCut.BridgeClipped (= ShrubCutClip) at its
+  // centroid and six inside points (down to 1 % from a corner). Bridge = one axis, two runs: drawn before (aa3aecfd), must be clipped now. Joint
+  // triangles (two axes, two runs) are counted apart and must be kept.
+  static List<(float, float)> Merge(List<(float, float)> l) {
+    var r = new List<(float, float)>(); var s = new List<(float, float)>(l); s.Sort();
+    foreach (var (a, b) in s) { if (r.Count > 0 && a <= r[r.Count - 1].Item2) r[r.Count - 1] = (r[r.Count - 1].Item1, Math.Max(r[r.Count - 1].Item2, b)); else r.Add((a, b)); }
+    return r;
+  }
+  static List<(float, float)> Inter2(List<(float, float)> a, List<(float, float)> b) {
+    var r = new List<(float, float)>();
+    foreach (var x in a) foreach (var y in b) { float lo = Math.Max(x.Item1, y.Item1), hi = Math.Min(x.Item2, y.Item2); if (hi > lo) r.Add((lo, hi)); }
+    return Merge(r);
+  }
+  static float Inter(List<(float, float)> a, List<(float, float)> b) { float t = 0f; foreach (var x in Inter2(a, b)) t += x.Item2 - x.Item1; return t; }
+
+  static void Bridges(ShrubData d, uint seed) {
+    var segs = d.Segments; int n = segs.Length;
+    var next = ShrubCut.NextOnAxis(segs);
+    var chains = new List<List<int>>();
+    for (int a = 0; a < n; a++) {
+      if (segs[a].axisStart != a || segs[a].axisRadius0.w <= 0.02f) continue;
+      var c = new List<int> { a }; int j = a;
+      while (next[j] != ShrubCut.NoSegment) { j = (int)next[j]; c.Add(j); }
+      if (c.Count >= 8) chains.Add(c);
+    }
+    int stepC = Math.Max(1, chains.Count / 24);
+    var geos = new List<ShrubBarkGeometry> { d.BarkGeometry }; if (d.BarkLodGeometry != null) geos.AddRange(d.BarkLodGeometry);
+    var ranges = new uint[n]; var wholeRanges = new uint[n]; for (int j = 0; j < n; j++) wholeRanges[j] = ShrubCut.Whole; var chainPos = new int[n]; var attachSeg = new int[n]; var attachT = new float[n];
+    string[] names = { "crack (0,0.45)|(0.3,1)", "splinter (seg hidden)", "pieces 1+3 of 4",
+                       "one-ring k, hidden before | crack (0,0.15)|(0.05,1)", "two cracks around one-ring k (0,0.6)|(0.2,0.35)|(0.05,1)" };
+    // inside points (every vertex weighted): on the edge joining two vertices of the provoking run the run does not vary
+    // (that edge is the sliver's base: the clip leaves a strip within 2.5e-4 of a run step of it)
+    var bc = new[] { new Vector3(1f / 3f, 1f / 3f, 1f / 3f), new Vector3(0.6f, 0.2f, 0.2f), new Vector3(0.2f, 0.6f, 0.2f), new Vector3(0.2f, 0.2f, 0.6f),
+                     new Vector3(0.98f, 0.01f, 0.01f), new Vector3(0.01f, 0.98f, 0.01f), new Vector3(0.01f, 0.01f, 0.98f) };
+    bool allOk = true, covOk = true;
+    for (int lod = 0; lod < geos.Count && lod < 3; lod++) {
+      var g = geos[lod]; int nv = g.Positions.Length, nt = g.Indices.Length / 3;
+      var ok = new bool[nv]; var run = new int[nv]; var ax = new int[nv]; var pos = new Vector3[nv]; var so = new int[nv]; var to = new float[nv];
+      var rings = ShrubCut.RingSpans(g, n);
+      for (int cs = 0; cs < 5; cs++) {
+        int found = 0, jOne = 0; float bound = 0f; float vMin0 = 1e9f, vMax0 = 0f, vMinB = 1e9f, vMaxB = 0f, vMinN = 1e9f, vMaxN = 0f;
+        long kept = 0, bridges = 0, bridgesKept = 0, joint = 0, jointClipped = 0; float longest = 0f; int axes = 0;
+        var miss = new float[2]; var missRel = new float[2]; var worstAt = new string[] { "", "" }; var lost = new int[2]; float maxSlide = 0f; int segsMeasured = 0;
+        for (int ci = 0; ci < chains.Count; ci += stepC) {
+          var c = chains[ci]; int L = c.Count; axes++;
+          for (int j = 0; j < n; j++) chainPos[j] = -1;
+          for (int k = 0; k < L; k++) chainPos[c[k]] = k;
+          // per segment: the chain segment it hangs from (-1 none) and the t there
+          for (int j = 0; j < n; j++) {
+            attachSeg[j] = -1;
+            if (chainPos[j] >= 0) continue;
+            int p = segs[j].parent;
+            if (p < 0) continue;
+            if (chainPos[p] >= 0 && segs[j].axisStart == j) { attachSeg[j] = p; attachT[j] = segs[j].wind.w; }
+            else if (attachSeg[p] >= 0) { attachSeg[j] = attachSeg[p]; attachT[j] = attachT[p]; }
+          }
+          int m = L / 2, q1 = L / 4, q2 = L / 2, q3 = 3 * L / 4;
+          if (cs >= 3) {   // fix round 4: k = a segment with its end ring only at this LOD (rings y < 0), nearest the middle
+            m = -1;
+            for (int dd = 0; dd < L && m < 0; dd++) foreach (int cand in new[] { L / 2 + dd, L / 2 - dd - 1 })
+              if (m < 0 && cand >= 2 && cand < L - 2 && rings[c[cand]].y < 0f) m = cand;
+            if (m < 0) continue;
+            found++;
+            if (rings[c[m + 1]].y < 0f) {   // j has its end ring only too: no slide possible (CrackJoint 3 / 4), the
+              jOne++;                       // smaller side is lost: the bound = min of k's and j's kept lengths
+              float rk = 0.15f, rj = 0.95f;   // kept: (0,0.15) or (0.2,0.35) on k, (0.05,1) on j
+              bound = Math.Max(bound, Math.Min(rk * segs[c[m]].pivotLength.w, rj * segs[c[m + 1]].pivotLength.w));
+            }
+          }
+          for (int k = 0; k < L; k++) {
+            uint r;
+            if (cs == 0) r = k < m ? ShrubCut.Whole : k == m ? ShrubCut.PackRange(0f, 0.45f, 0) : k == m + 1 ? ShrubCut.PackRange(0.3f, 1f, 1) : ShrubCut.PackRange(0f, 1f, 1);
+            else if (cs == 1) r = k < m ? ShrubCut.Whole : k == m ? ShrubCut.Hidden : ShrubCut.PackRange(0f, 1f, 1);
+            else if (cs == 3) r = k < m - 1 ? ShrubCut.Whole : k == m - 1 ? ShrubCut.Hidden : k == m ? ShrubCut.PackRange(0f, 0.15f, 1)
+                                : k == m + 1 ? ShrubCut.PackRange(0.05f, 1f, 2) : ShrubCut.PackRange(0f, 1f, 2);
+            else if (cs == 4) r = k < m - 1 ? ShrubCut.Whole : k == m - 1 ? ShrubCut.PackRange(0f, 0.6f, 0) : k == m ? ShrubCut.PackRange(0.2f, 0.35f, 1)
+                                : k == m + 1 ? ShrubCut.PackRange(0.05f, 1f, 2) : ShrubCut.PackRange(0f, 1f, 2);
+            else r = k < q1 ? ShrubCut.Hidden : k == q1 ? ShrubCut.PackRange(0.5f, 1f, 1) : k < q2 ? ShrubCut.PackRange(0f, 1f, 1)
+                   : k == q2 ? ShrubCut.PackRange(0f, 0.5f, 1) : k < q3 ? ShrubCut.Hidden : k == q3 ? ShrubCut.PackRange(0.5f, 1f, 2) : ShrubCut.PackRange(0f, 1f, 2);
+            ranges[c[k]] = r;
+          }
+          for (int j = 0; j < n; j++) if (chainPos[j] < 0)
+            ranges[j] = attachSeg[j] < 0 || ShrubCut.Keeps(ranges[attachSeg[j]], attachT[j]) ? ShrubCut.Whole : ShrubCut.Hidden;
+          // -1 = the uncut tree (the control: what this measure sees drawn without a cut), 0 = fix round 2 (no
+          // crack-joint rule), 1 = now. Missing = the part of the kept range the control draws that the cut does not.
+          var covW = new List<(float, float)>[L];
+          for (int pass = -1; pass < 2; pass++) {
+          bool now = pass == 1;
+          var rgs = pass < 0 ? wholeRanges : ranges;
+          for (int vi = 0; vi < nv; vi++) {
+            int sg = (int)(g.Uv1[vi].x + 0.5f);
+            ok[vi] = ShrubCut.BarkVertex(segs, next, rgs, 0, now ? rings : null, g.Positions[vi], g.Uv0[vi], sg, g.Uv1[vi].y, out so[vi], out to[vi], out pos[vi], out run[vi]);
+            ax[vi] = segs[so[vi]].axisStart;
+            if (now && ok[vi] && so[vi] == sg && pass >= 0) {   // a ring slid along its own segment beyond the plain clamp
+              ShrubCut.UnpackRange(ranges[sg], out float rs0, out float re0); float tcl = Math.Clamp(g.Uv1[vi].y, rs0, re0);
+              maxSlide = Math.Max(maxSlide, Math.Abs(to[vi] - tcl) * segs[sg].pivotLength.w);
+            }
+          }
+          // COVERAGE: per kept chain segment, the part of its range drawn (union over drawn, unclipped triangles of the
+          // chain; a vertex past / before the segment counts as its t 1 / 0)
+          var cov = new List<(float, float)>[L]; for (int k = 0; k < L; k++) cov[k] = new List<(float, float)>();
+          for (int tri = 0; tri < nt; tri++) {
+            int i0 = (int)g.Indices[3 * tri], i1 = (int)g.Indices[3 * tri + 1], i2 = (int)g.Indices[3 * tri + 2];
+            if (!ok[i0] || !ok[i1] || !ok[i2]) continue;
+            // off the chain: before it (-1) - only for the axis start, whose base joins the parent's bark (the fillet
+            // triangles go to the parent axis' segments); elsewhere a side branch's skirt, not this axis' wood
+            int c0 = chainPos[so[i0]], c1 = chainPos[so[i1]], c2 = chainPos[so[i2]];
+            if ((c0 < 0 || c1 < 0 || c2 < 0) && Math.Max(c0, Math.Max(c1, c2)) != 0) continue;
+            if (ShrubCut.BridgeClipped(new Vector3(run[i0], run[i1], run[i2]), new Vector3(ax[i0], ax[i1], ax[i2]), bc[0])) continue;
+            // bark V scale (fix round 4): |dV| / along-stem distance on chain edges touching a moved vertex (the uncut
+            // control: every edge); before = V unchanged (fix round 3), now = V + ShrubCut.BarkAlongShift
+            foreach (var (ea, eb) in new[] { (i0, i1), (i1, i2), (i2, i0) }) {
+              if (chainPos[so[ea]] < 0 || chainPos[so[eb]] < 0) continue;
+              bool moved(int vi) => so[vi] != (int)(g.Uv1[vi].x + 0.5f) || to[vi] != g.Uv1[vi].y;
+              if (pass >= 0 && !moved(ea) && !moved(eb)) continue;
+              float A(int vi) => segs[so[vi]].wind.y + to[vi] * segs[so[vi]].pivotLength.w;
+              float dA = Math.Abs(A(ea) - A(eb)); if (dA < 0.01f) continue;
+              float dV0 = Math.Abs(g.Uv0[ea].y - g.Uv0[eb].y) / dA;
+              float S(int vi) => ShrubCut.BarkAlongShift(segs, (int)(g.Uv1[vi].x + 0.5f), g.Uv1[vi].y, so[vi], to[vi]);
+              float dV1 = Math.Abs(g.Uv0[ea].y + S(ea) - g.Uv0[eb].y - S(eb)) / dA;
+              if (pass < 0) { vMin0 = Math.Min(vMin0, dV0); vMax0 = Math.Max(vMax0, dV0); }
+              else if (now) { vMinB = Math.Min(vMinB, dV0); vMaxB = Math.Max(vMaxB, dV0); vMinN = Math.Min(vMinN, dV1); vMaxN = Math.Max(vMaxN, dV1); }
+            }
+            int lo = Math.Min(c0, Math.Min(c1, c2)), hi = Math.Max(c0, Math.Max(c1, c2));
+            for (int k = Math.Max(lo, 0); k <= hi; k++) {
+              float U(int ck, int vi) => ck > k ? 1f : ck < k ? 0f : to[vi];
+              float u0 = U(c0, i0), u1 = U(c1, i1), u2 = U(c2, i2);
+              float mn = Math.Min(u0, Math.Min(u1, u2)), mx = Math.Max(u0, Math.Max(u1, u2));
+              if (mx > mn) cov[k].Add((mn, mx));
+            }
+          }
+          if (pass < 0) { for (int k = 0; k < L; k++) covW[k] = Merge(cov[k]); continue; }
+          for (int k = 0; k < L; k++) {
+            ShrubCut.UnpackRange(ranges[c[k]], out float rs1, out float re1);
+            if (!(rs1 < re1)) continue;
+            if (now) segsMeasured++;
+            var cm = Merge(cov[k]);
+            float want = Inter(covW[k], new List<(float, float)> { (rs1, re1) });
+            float covered = Inter(Inter2(cm, covW[k]), new List<(float, float)> { (rs1, re1) });
+            float lenK = segs[c[k]].pivotLength.w, missing = Math.Max(0f, want - covered) * lenK;
+            // relative to the ring spacing there (this LOD: the segment's longest ring interval, as t)
+            float spacing = Math.Max(1f - Math.Max(rings[c[k]].y, 0f), rings[c[k]].x) * lenK;
+            if (missing > miss[pass]) worstAt[pass] = $" at axis pos {k}/{L} ({ShrubCut.RunOf(ranges[c[k]])}: {rs1:F3}..{re1:F3}, drawn {covered:F3}, rings {rings[c[k]].x:F3}/{rings[c[k]].y:F3})";
+            miss[pass] = Math.Max(miss[pass], missing);
+            if (spacing > 1e-6f) missRel[pass] = Math.Max(missRel[pass], missing / spacing);
+            if (covered <= 1e-6f) lost[pass]++;
+          }
+          if (!now) continue;
+          for (int tri = 0; tri < nt; tri++) {
+            int i0 = (int)g.Indices[3 * tri], i1 = (int)g.Indices[3 * tri + 1], i2 = (int)g.Indices[3 * tri + 2];
+            if (!ok[i0] || !ok[i1] || !ok[i2]) continue;
+            kept++;
+            if (run[i0] == run[i1] && run[i1] == run[i2]) continue;
+            var rv = new Vector3(run[i0], run[i1], run[i2]); var av = new Vector3(ax[i0], ax[i1], ax[i2]);
+            bool anyDrawn = false, allDrawn = true;
+            foreach (var b in bc) { bool clipped = ShrubCut.BridgeClipped(rv, av, b); anyDrawn |= !clipped; allDrawn &= !clipped; }
+            if (ax[i0] == ax[i1] && ax[i1] == ax[i2]) {
+              bridges++; if (anyDrawn) bridgesKept++;
+              longest = Math.Max(longest, Math.Max((pos[i0] - pos[i1]).magnitude, Math.Max((pos[i1] - pos[i2]).magnitude, (pos[i2] - pos[i0]).magnitude)));
+            } else { joint++; if (!allDrawn) jointClipped++; }
+          }
+          }
+        }
+        if (cs >= 3) Console.WriteLine($"ONERING seed {seed} LOD{lod} {names[cs]}: k found on {found} of {axes} axes (next segment one-ring too: {jOne}{(jOne > 0 ? $", bound {bound * 100f:F1} cm = the smaller side's kept length" : "")})");
+        if (vMinN < 1e8f) Console.WriteLine($"BARKV seed {seed} LOD{lod} {names[cs]}: |dV| / along on edges at moved rings: uncut {vMin0:F2}..{vMax0:F2} | before {vMinB:F2}..{vMaxB:F2} -> now {vMinN:F2}..{vMaxN:F2}");
+        Console.WriteLine($"BRIDGE seed {seed} LOD{lod} {names[cs]}: {axes} axes | drawn tris {kept} | bridges before {bridges} (longest edge {longest:F2} m at rest) -> drawn now {bridgesKept} | joint tris across runs {joint} (clipped {jointClipped})");
+        Console.WriteLine($"COVERAGE seed {seed} LOD{lod}{(lod > 1 ? " (not drawn for cut instances: LOD1 at the coarsest)" : "")} {names[cs]}: {segsMeasured} kept segments | worst missing before {miss[0] * 100f:F1} cm ({missRel[0]:F2} ring spacings, {lost[0]} segments lost{worstAt[0]}) -> now {miss[1] * 100f:F1} cm ({missRel[1]:F2}, {lost[1]} lost{worstAt[1]}) | max ring slide {maxSlide * 100f:F1} cm");
+        if (bridgesKept > 0 || jointClipped > 0) allOk = false;
+        if (miss[1] > 0.005f + bound && lod <= 1) covOk = false;   // cut instances draw LOD0 / LOD1 only (CSInstanceCull)
+      }
+    }
+    Console.WriteLine("BRIDGE seed " + seed + ": " + (allOk ? "no bridge" : "BRIDGE LEFT"));
+    Console.WriteLine("COVERAGE seed " + seed + ": " + (covOk ? "no kept wood missing (> 5 mm, beyond the ONERING bound where both sides of a crack have one ring) at the LODs a cut instance draws (0, 1)" : "WOOD MISSING"));
+  }
+
+  static void TreeCost7d(ShrubData d, ShrubBuildSettings s) {
     float focal = ShrubLeafLod.FocalPixels(60f, 1080);
-    var px = new Vector2(ShrubLeafLod.NearPixels, ShrubLeafLod.MidPixels);
+    var px = ShrubLeafLod.CardLodPixels(new Vector2(ShrubLeafLod.NearPixels, ShrubLeafLod.MidPixels), s, d.CardKind);
     float[] Ds = { 15f, 50f, 100f };
     bool clumps = d.Cards.Length > 0;
     var tot = new float[3]; var oldS = new float[3]; var newS = new float[3];
@@ -218,7 +638,7 @@ public static class Program {
   static void Clumps(ShrubData d, ShrubBuildSettings s) {
     string fail = ShrubClumps.Check(d, s, out var st);
     float hMin = 1e9f, hMax = 0f, bMax = 0f, reach = 0f; var cells = new int[8];
-    bool frond = d.CardKind == ShrubCardKind.Frond;   // Task 7c: "side" = a frond's length
+    bool frond = ShrubCardKinds.FrondLike(d.CardKind);   // Task 7c: "side" = a frond's length
     foreach (var c in d.Cards) { float h = frond ? 0.5f * ShrubClumps.FrondLength(d, c) : ShrubClumps.HalfSize(d, c); hMin = Math.Min(hMin, h); hMax = Math.Max(hMax, h); bMax = Math.Max(bMax, c.PetioleLength); reach = Math.Max(reach, c.BladeLength); cells[c.Hash16 & 7]++; }
     Console.WriteLine($"     CLUMPS {(fail == null ? "ok" : "FAIL " + fail)} | {st} | {(frond ? "length" : "side")} {2f * hMin:F2}-{2f * hMax:F2} m {(frond ? "extra" : "bend")} <= {bMax:F3} m reach <= {reach:F2} m | cells {string.Join("/", cells)} | loose leaves {d.Leaves.Length}");
     if (frond && d.Cards.Length > 0)
@@ -321,7 +741,7 @@ public static class Program {
     Console.WriteLine($"     TUBETEST rings {rings} (sunk {sunk}) worst centre {wc * 1000f:F4} mm radius {wr * 1000f:F4} mm at {at} | joints {joints} bad {bad} order {order} (wind moved them up to {moved * 100f:F1} cm) | leaf base {wl * 1000f:F3} mm | NaN {nanT}");
   }
 
-  // GPU trees Task 3e (2026-12-23): joint fillets (ShrubJoint.Check = TreeTests Fillet_*) on the first variant seed: the
+  // GPU trees Task 3e (2026-12-23): joint fillets (ShrubJoint.Check + ShrubJoint.Gates = TreeTests Fillet_*) on the first variant seed: the
   // build with fillets, without the offset (rings + streams only) and with ShrubJoint off; LOD0 / LOD1 triangle deltas.
   static void Fillet(ShrubBuildSettings s, LSkeleton skel, uint seed) {
     if (!ShrubJoint.Active(s)) { Console.WriteLine("     fillet: off"); return; }
@@ -330,7 +750,8 @@ public static class Program {
     ShrubJoint.Stats st;
     try { fail = ShrubJoint.Check(() => ShrubBuild.BuildFromSkeleton(skel, s, seed, false, null, Species.LeafShape), out st); }
     finally { ShrubBuild.ShellCoreEnabled = sc; }
-    Console.WriteLine($"     FILLET {(fail == null ? "ok" : "FAIL " + fail)} | {st}");
+    string gates = ShrubJoint.FailedGates(st);   // = TreeTests Fillet_* (ShrubJoint.Gates, the same Check(build) path)
+    Console.WriteLine($"     FILLET {(fail == null ? "ok" : "FAIL " + fail)} | gates {(gates.Length == 0 ? "ok" : "FAIL " + gates)} | {st}");
   }
 
   // GPU trees Task 2 (2026-12-23): trunk sections on the first stem (segment 0's axis): its level-0 ring sides per bark LOD,
@@ -499,6 +920,7 @@ public static class Program {
     Arr(d.Segments); Arr(d.DepthStart); Arr(d.Volumes); Arr(d.Leaves); Arr(d.Tubes); Arr(d.Parts); G(d.BarkGeometry); foreach (var g in d.BarkLodGeometry) G(g);
     if (d.Cores.Length > 0) { Arr(d.Cores); Arr(d.CoreBind); }   // shell + core (2026-12-22): only when built, so older digests stand
     if (d.Cards.Length > 0) Arr(d.Cards);   // clump cards (GPU trees Task 7b): likewise
+    if (d.VolumeLobes != null) Arr(d.VolumeLobes);   // Task 7h crown-normal centres: only when built (crown normals on)
     return h;
   }
 
@@ -682,7 +1104,12 @@ public static class Program {
       sb.AppendLine($"P {b0.x} {b0.y} {b0.z} {c.x} {c.y} {c.z} {p.Radius} {p.Kind} {p.Ripeness}"); }
     // clump cards: rest centre, up, normal, half-size, bend, hash (atlas cell = hash & 7, mirror bit 3), rank, volume
     foreach (var c in d.Cards) { var o = ShrubClumps.RestCentre(d, c); var u = c.Tip; var n = c.Normal;
-      sb.AppendLine($"K {o.x} {o.y} {o.z} {u.x} {u.y} {u.z} {n.x} {n.y} {n.z} {ShrubClumps.HalfSize(d, c)} {c.PetioleLength} {c.Hash16} {c.Rank} {c.Volume}"); }
+      sb.AppendLine($"K {o.x} {o.y} {o.z} {u.x} {u.y} {u.z} {n.x} {n.y} {n.z} {ShrubClumps.HalfSize(d, c)} {c.PetioleLength} {c.Hash16} {c.Rank} {c.Volume}");
+      // Task 7h: frond / twig cards as drawn: base, spine, normal, length, droop (frond lengths), kind (2 frond, 4 twig)
+      if (ShrubCardKinds.FrondLike(d.CardKind))
+        sb.AppendLine($"F {o.x} {o.y} {o.z} {u.x} {u.y} {u.z} {n.x} {n.y} {n.z} {ShrubClumps.FrondLength(d, c)} {ShrubLeafShapes.FrondDroop(c.Hash16)} {(int)d.CardKind} {c.Hash16} {c.Volume}"); }
+    // Task 7h: the crown-normal centre per volume
+    if (d.VolumeLobes != null) foreach (var q in d.VolumeLobes) sb.AppendLine($"O {q.x} {q.y} {q.z} {q.w}");
     System.IO.File.WriteAllText(path, sb.ToString());
   }
   static void Check(ShrubData d, ShrubBuildSettings s, LSkeleton skel, uint seed) {

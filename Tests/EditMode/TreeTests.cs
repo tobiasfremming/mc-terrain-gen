@@ -712,27 +712,19 @@ namespace TerrainGen.Tests
             if (FilletCache.TryGetValue(i, out var c)) { fail = c.fail; return c.st; }
             ShrubSpecies sp = Species(i);
             Assert.That(sp.build.jointFillet, Is.True, GrovePaths[i] + " has joint fillets on");
-            bool en = ShrubJoint.Enabled, off = ShrubJoint.OffsetEnabled;
-            ShrubData on = null, flat = null, none = null;
-            try
-            {
-                ShrubJoint.Enabled = true; ShrubJoint.OffsetEnabled = true; on = ShrubBuild.Build(sp, sp.variantSeeds[0]);
-                ShrubJoint.OffsetEnabled = false; flat = ShrubBuild.Build(sp, sp.variantSeeds[0]);
-                ShrubJoint.Enabled = false; ShrubJoint.OffsetEnabled = true; none = ShrubBuild.Build(sp, sp.variantSeeds[0]);
-                ShrubJoint.Enabled = en; ShrubJoint.OffsetEnabled = off;
-                fail = ShrubJoint.Check(on, flat, none, out ShrubJoint.Stats st);
-                FilletCache[i] = (fail, st);
-                return st;
-            }
-            finally
-            {
-                ShrubJoint.Enabled = en; ShrubJoint.OffsetEnabled = off;
-                ReleaseMeshes(on); ReleaseMeshes(flat); ReleaseMeshes(none);
-            }
+            // the harness FILLET line's path: ShrubJoint.Check(build, out st) sets the switches, builds three times and
+            // takes the skirt counts (skirtJoints, unskirted, ...) from the first build; the 3-build overload leaves them 0.
+            // BuildMaths = ShrubBuild.Build without the meshes (Check reads the geometry only: nothing to release).
+            ShrubBuild.BuildJob job = ShrubBuild.Job(sp, sp.variantSeeds[0]);
+            fail = ShrubJoint.Check(() => ShrubBuild.BuildMaths(in job), out ShrubJoint.Stats st);
+            FilletCache[i] = (fail, st);
+            return st;
         }
 
-        static void OnEveryTree(System.Func<ShrubJoint.Stats, bool> ok)
+        // one ShrubJoint.Gates condition on every grove tree (the harness FILLET line prints the same gates)
+        static void OnEveryTree(string gate)
         {
+            System.Func<ShrubJoint.Stats, bool> ok = ShrubJoint.Gate(gate);
             for (int i = 0; i < GrovePaths.Length; i++)
             {
                 ShrubJoint.Stats st = Fillet(i, out string fail);
@@ -744,43 +736,43 @@ namespace TerrainGen.Tests
         // the push never flips a triangle, differs between neighbours by <= GradLimit x their distance, and the skirt
         // triangles are wound with their vertex normals
         [Test]
-        public void Fillet_NoFolds() => OnEveryTree(st => st.folds == 0 && st.skirtFlips == 0 && st.maxGrad <= ShrubJoint.GradLimit + 1e-3f);
+        public void Fillet_NoFolds() => OnEveryTree("NoFolds");
 
         // the child's buried rings land on the parent (the skirt) at some forks of every tree (not at every one: a joint
         // whose child never leaves its parent, or whose slots all fail, stays the plain pushed fillet, as on PineLiterati)
         [Test]
-        public void Fillet_SkirtLands() => OnEveryTree(st => st.skirt > 0 && st.skirtJoints > 0);
+        public void Fillet_SkirtLands() => OnEveryTree("SkirtLands");
 
         // no parent-side vertex carries a bark blend weight (UV3.z > 0 only on child vertices at a crease and on skirts;
         // a sunk parent vertex is marked UV3.z = SunkMark < 0, so no triangle interpolates a blend onto the parent)
         [Test]
-        public void Fillet_NoBarkBlendOnParent() => OnEveryTree(st => st.parentBlend == 0);
+        public void Fillet_NoBarkBlendOnParent() => OnEveryTree("NoBarkBlendOnParent");
 
         // every parent vertex sunk under a skirt has a skirt triangle over it (none under a restored column: no dent)
         [Test]
-        public void Fillet_SunkOnlyUnderSkirts() => OnEveryTree(st => st.sunkUncovered == 0);
+        public void Fillet_SunkOnlyUnderSkirts() => OnEveryTree("SunkOnlyUnderSkirts");
 
         // a pushed vertex moves out of its own tube and ends outside the other one
         [Test]
-        public void Fillet_OutsideBothTubes() => OnEveryTree(st => st.outside == 0 && st.maxPush > 0f);
+        public void Fillet_OutsideBothTubes() => OnEveryTree("OutsideBothTubes");
 
         // rings away from every joint: bit-identical to ShrubJoint off (positions, normals, tangents, UV0, UV1)
         [Test]
-        public void Fillet_ZeroAwayFromJoints() => OnEveryTree(st => st.notZero == 0);
+        public void Fillet_ZeroAwayFromJoints() => OnEveryTree("ZeroAwayFromJoints");
 
         // a child keeps at most ShrubJoint.SkirtRings rings wholly inside its parent (the skirt's), a sunk ring never pokes
         // out (LOD0 and LOD1), and its first ring never stands out of the parent with the skirts on (no open end)
         [Test]
-        public void Fillet_NoBuriedChildRings() => OnEveryTree(st => st.buried == 0 && st.poke == 0 && st.openEnd == 0);
+        public void Fillet_NoBuriedChildRings() => OnEveryTree("NoBuriedChildRings");
 
         // LOD1's fillet vertices (outside the other tube) lie on LOD0 as closely as the fillet-off build's LOD1 does in the
         // same zones (+ LodAgreeTol radii of the surface landed on)
         [Test]
-        public void Fillet_LodsAgree() => OnEveryTree(st => st.lodOn <= st.lodOff + ShrubJoint.LodAgreeTol);
+        public void Fillet_LodsAgree() => OnEveryTree("LodsAgree");
 
         // the extra rings cost at most +25 % LOD0 / LOD1 triangles (brief estimate +10..20 %)
         [Test]
-        public void Fillet_CostBounded() => OnEveryTree(st => st.tris0 <= 1.25f * st.trisOff0 && st.tris1 <= 1.25f * st.trisOff1);
+        public void Fillet_CostBounded() => OnEveryTree("CostBounded");
 
         // off (jointFillet false: the shrubs): no fillet streams on any LOD
         [Test]
@@ -984,7 +976,7 @@ namespace TerrainGen.Tests
         public void Crown_OakMergedNoFloaters()
         {
             Assert.That(OnClumps(0, out var st), Is.Null, st.ToString());
-            Assert.That(st.kind, Is.EqualTo(ShrubCardKind.Crown), "the oak's cards are on the merged crown");
+            Assert.That(st.kind, Is.EqualTo(ShrubCardKind.Twig), "the oak's cards are leafy twigs (Task 7h; were the crown's round cards)");
             ShrubSpecies sp = Species(0);
             ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
             try
@@ -996,6 +988,166 @@ namespace TerrainGen.Tests
                     float off = (d.Volumes[l.Volume].AttachPoint + l.localPos - d.Segments[l.Segment].PointAt(l.T)).magnitude;
                     Assert.That(off, Is.LessThanOrEqualTo(l.PetioleLength + 1e-3f), "a crown leaf's offset inside its petiole slot (the cull sphere)");
                 }
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
+        // fix round 1: the oak's volume twigs lose their bark only while the sprays that carry them are drawn (the clump
+        // A/B off brings the twigs back, so the leaves never float); with the sprays on, the bark shrinks
+        [Test]
+        public void Twig_BarkHiddenOnlyWithSprays()
+        {
+            ShrubSpecies sp = Species(0);
+            Assert.That(sp.build.twigHideBark, Is.True);
+            bool was = ShrubBuild.ClumpCardsEnabled, hide = sp.build.twigHideBark;
+            ShrubData a = null, b = null, c = null, e = null;
+            try
+            {
+                a = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                sp.build.twigHideBark = false;
+                b = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                Assert.That(a.BarkGeometry.Positions.Length, Is.LessThan(b.BarkGeometry.Positions.Length), "sprays on: the volume twigs' bark is gone");
+                ShrubBuild.ClumpCardsEnabled = false;
+                Assert.That(ShrubLook.UsesTwigs(sp), Is.False);
+                c = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                sp.build.twigHideBark = true;
+                e = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                Assert.That(e.Cards.Length, Is.EqualTo(0), "no sprays with the A/B off");
+                Assert.That(e.BarkGeometry.Positions.Length, Is.EqualTo(c.BarkGeometry.Positions.Length), "no sprays: the twigs keep their bark");
+            }
+            finally { ShrubBuild.ClumpCardsEnabled = was; sp.build.twigHideBark = hide; ReleaseMeshes(a); ReleaseMeshes(b); ReleaseMeshes(c); ReleaseMeshes(e); }
+        }
+
+        // ---- Task 7h: SpeedTree's methods (leafy-twig cards, crown normals), the high-crown pine, calmer pine foliage. One seed each.
+
+        const string HighCrownPath = "Assets/TerrainGen/Config/Shrub/PineHighCrown.asset";
+
+        // leafy-twig cards: the oak's cards are twig sprays along its real pad twigs (ShrubClumps.Check's frond branch:
+        // on their twigs, inside the cull, pad cover), the shader cuts them to the spray outline, the crown's loose leaves stay
+        [Test]
+        public void Twig_OakSpraysAlongTwigs()
+        {
+            ShrubSpecies sp = Species(0);
+            Assert.That(ShrubLook.UsesTwigs(sp), Is.True, "the oak draws twig cards");
+            Vector4 cr = ShrubLook.CrownVector(sp, true);
+            Assert.That(cr.w, Is.EqualTo(1f), "_ShrubCrown.w = the twig outline");
+            Assert.That(cr.y, Is.EqualTo(0f), "not the crown's round cards");
+            Assert.That(OnClumps(0, out var st), Is.Null, st.ToString());
+            Assert.That(ShrubCardKinds.FrondLike(st.kind), Is.True, "twig cards take the frond checks");
+            Assert.That(st.cards, Is.InRange(1000, sp.build.maxFrondCards + 50), "the oak's twig cards");
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+            try
+            {
+                Assert.That(d.Leaves.Length, Is.GreaterThan(20000), "the near leaves stay over the sprays");
+                int down = 0;
+                foreach (ShrubLeaf c in d.Cards)
+                {
+                    Vector3 o = ShrubClumps.RestCentre(d, c), out0 = o - d.Volumes[c.Volume].Centre;
+                    if (Vector3.Dot(c.Tip, out0) < 0f) down++;
+                }
+                Assert.That(down, Is.LessThan(0.25f * d.Cards.Length), $"sprays grow out of their pad, not into it ({down} of {d.Cards.Length})");
+            }
+            finally { ReleaseMeshes(d); }
+        }
+
+        // crown normals are shading only: a centre per volume when on, none when off, and every position identical
+        [Test]
+        public void CrownNormal_ShadingOnly()
+        {
+            ShrubSpecies sp = Species(0);
+            Vector4 cn = ShrubLook.CrownNormalVector(sp);
+            Assert.That(cn.x, Is.EqualTo(sp.build.crownNormalBlend));
+            Assert.That(cn.y, Is.EqualTo(sp.build.crownPuffiness));
+            Assert.That(cn.x, Is.InRange(0.3f, 1f), "the oak blends toward its crown lobes");
+            float blend = sp.build.crownNormalBlend, puff = sp.build.crownPuffiness;
+            ShrubData on = null, off = null;
+            try
+            {
+                on = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                sp.build.crownNormalBlend = 0f; sp.build.crownPuffiness = 0f;
+                off = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                Assert.That(on.VolumeLobes, Is.Not.Null, "lobe centres built");
+                Assert.That(on.VolumeLobes.Length, Is.EqualTo(on.Volumes.Length), "one centre per volume");
+                Bounds b = new Bounds(on.Volumes[0].Centre, Vector3.zero);
+                foreach (var v in on.Volumes) b.Encapsulate(v.Centre);
+                b.Expand(2f * sp.build.crownLobeRadius + 1f);
+                foreach (Vector4 q in on.VolumeLobes) { Assert.That(q.w, Is.EqualTo(1f), "valid"); Assert.That(b.Contains(q), Is.True, "a lobe centre in the crown"); }
+                Assert.That(off.VolumeLobes, Is.Null, "no centres when off");
+                Assert.That(off.Leaves.Length, Is.EqualTo(on.Leaves.Length));
+                Assert.That(off.Cards.Length, Is.EqualTo(on.Cards.Length));
+                for (int i = 0; i < on.Leaves.Length; i++) Assert.That(off.Leaves[i].localPos, Is.EqualTo(on.Leaves[i].localPos), "leaf " + i + " moved");
+                for (int i = 0; i < on.Cards.Length; i++) Assert.That(off.Cards[i].localPos, Is.EqualTo(on.Cards[i].localPos), "card " + i + " moved");
+                Assert.That(off.Segments.Length, Is.EqualTo(on.Segments.Length), "same wood");
+            }
+            finally { sp.build.crownNormalBlend = blend; sp.build.crownPuffiness = puff; ReleaseMeshes(on); ReleaseMeshes(off); }
+        }
+
+        // the user: "i liked the sway in the pines, it is the foliage that moved a bit too much": the pines' foliage calm
+        // (30-40 %) rides _ShrubCrownNormal.w only; the bark / tube wind response is the same with it on or off
+        [Test]
+        public void FoliageCalm_PineBarkWindUnchanged()
+        {
+            ShrubSpecies sp = Species(Formal);
+            Assert.That(sp.build.foliageWindCalm, Is.InRange(0.3f, 0.4f), "the pines' foliage calms 30-40 %");
+            Assert.That(ShrubLook.CrownNormalVector(sp).w, Is.EqualTo(sp.build.foliageWindCalm));
+            Assert.That(Species(0).build.foliageWindCalm, Is.EqualTo(0f), "the oaks keep their foliage wind");
+            float calm = sp.build.foliageWindCalm;
+            ShrubData on = null, off = null;
+            try
+            {
+                ShrubWindResponse.From(sp.build).Uniforms(out Vector4 b1, out Vector4 h1, out Vector4 t1, out Vector4 r1);
+                on = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                sp.build.foliageWindCalm = 0f;
+                ShrubWindResponse.From(sp.build).Uniforms(out Vector4 b0, out Vector4 h0, out Vector4 t0, out Vector4 r0);
+                off = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+                // the bark / wind sim inputs: the same uniforms, the same segments (the wind frames) and bark mesh
+                Assert.That(b1, Is.EqualTo(b0)); Assert.That(h1, Is.EqualTo(h0)); Assert.That(t1, Is.EqualTo(t0)); Assert.That(r1, Is.EqualTo(r0));
+                CollectionAssert.AreEqual(off.Segments, on.Segments, "the wind segments");
+                CollectionAssert.AreEqual(off.BarkGeometry.Positions, on.BarkGeometry.Positions, "the bark mesh");
+                CollectionAssert.AreEqual(off.Leaves, on.Leaves, "the leaves (calm is a draw-time knob)");
+                Assert.That(ShrubLook.CrownNormalVector(sp).w, Is.EqualTo(0f), "off reaches the shader as 0");
+            }
+            finally { sp.build.foliageWindCalm = calm; ReleaseMeshes(on); ReleaseMeshes(off); }
+            // the leaf paths read it (the tree-leaf vertex and the prep), the bark paths never: ID-FXC holds the bark
+            // variants identical; here the source of the two consumers
+            string shader = System.IO.File.ReadAllText("Assets/TerrainGen/Shaders/Shrub.shader");
+            string prep = System.IO.File.ReadAllText("Assets/TerrainGen/Shaders/Compute/ShrubSystem.compute");
+            StringAssert.Contains("amp *= 1.0 - _ShrubCrownNormal.w", shader, "the leaf flutter calms");
+            StringAssert.Contains("1.0 - _ShrubCrownNormal.w)", shader, "the leaf frame follows its twig less");
+            StringAssert.Contains("amp *= 1.0 - _ShrubCrownNormal.w", prep, "the prep's leaf flutter calms");
+        }
+
+        // the high-crown pine (the user's Scots pine reference): a sturdy clean bole, the crown mass in the upper half, every
+        // frond level or drooping (a mature tree's), crown normals per clump
+        [Test]
+        public void HighCrown_BareBoleLevelFronds()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>(HighCrownPath);
+            Assert.That(sp, Is.Not.Null, HighCrownPath);
+            Assert.That(sp.grammar != null && sp.grammar.IsValid, Is.True, "grammar parses");
+            Assert.That(ShrubBuild.FrondTreeDroop(sp.build, sp.build.heightRange.x), Is.GreaterThanOrEqualTo(0f), "even the smallest one's fronds level or drooping");
+            ShrubData d = ShrubBuild.Build(sp, sp.variantSeeds[0]);
+            try
+            {
+                Assert.That(d.CardKind, Is.EqualTo(ShrubCardKind.Frond));
+                float h = 0f, lowest = float.MaxValue, w = 0f;
+                foreach (var g in d.Segments) h = Mathf.Max(h, Mathf.Max(g.PointAt(0f).y, g.PointAt(1f).y));
+                int up = 0; var ys = new List<float>();
+                foreach (ShrubLeaf c in d.Cards)
+                {
+                    Vector3 o = ShrubClumps.RestCentre(d, c);
+                    lowest = Mathf.Min(lowest, o.y); w = Mathf.Max(w, new Vector2(o.x, o.z).magnitude); ys.Add(o.y);
+                    Vector3 A = c.Tip;
+                    if (Mathf.Atan2(A.y - ShrubLeafShapes.FrondDroop(c.Hash16), new Vector2(A.x, A.z).magnitude) * Mathf.Rad2Deg > 0.5f) up++;
+                }
+                ys.Sort();
+                Assert.That(lowest / h, Is.GreaterThan(0.35f), $"a clean bole (lowest frond {lowest:F1} m of {h:F1} m)");
+                Assert.That(ys[ys.Count / 10] / h, Is.GreaterThan(0.45f), "the crown mass high (10th-percentile frond height)");
+                float r0 = d.Segments[0].axisRadius0.w;
+                Assert.That(h / r0, Is.InRange(38f, 60f), "a sturdy bole: base radius ~ H/50 (the user's reference)");
+                Assert.That(d.VolumeLobes, Is.Not.Null, "per-clump crown-normal centres");
+                Assert.That(w, Is.GreaterThan(0.25f * h), "a large crown");
+                Assert.That(up, Is.LessThanOrEqualTo(0.05f * d.Cards.Length), $"fronds point up ({up} of {d.Cards.Length})");
             }
             finally { ReleaseMeshes(d); }
         }
@@ -1338,7 +1490,7 @@ namespace TerrainGen.Tests
 
         // the bark follows the wood, LOD0 and LOD1: on every twisted ring of a deformed stem segment slot 0's U is
         // -twist x girth / 2 pi (a material line advances by the twist x girth / 2 pi), the slots keep their spacing,
-        // the seam vertex is slot 0 + girth exactly, UV0.w = slot 0's shift, UV0.y / .z are the rest build's
+        // the seam vertex is slot 0 + girth (to float rounding), UV0.w = slot 0's shift, UV0.y / .z are the rest build's
         public static string BarkFollows(ShrubData d, ShrubData rest, ShrubBuildSettings s, uint seed)
         {
             ShrubGnarl.Field f = ShrubGnarl.Prepare(d.Segments, Continuations(d), s, seed);
@@ -1360,7 +1512,9 @@ namespace TerrainGen.Tests
                     if (theta == 0f) continue;
                     tested++;
                     worstTurns = Mathf.Max(worstTurns, -theta / (2f * Mathf.PI));
-                    if (g.Uv0[i + sides].x != x0 + z) return $"LOD{l} ring at vertex {i}: seam U {g.Uv0[i + sides].x} != slot 0 + girth {x0 + z}";
+                    // the build stores (float)(slot 0 + girth); Mono may evaluate x0 + z wider than float, so an exact != fails
+                    // on ~90 % of the rings in the Editor by one ulp. The tolerance is RingRuns' IsSeam one.
+                    if (Mathf.Abs(g.Uv0[i + sides].x - (x0 + z)) > 1e-5f * (z + Mathf.Abs(x0))) return $"LOD{l} ring at vertex {i}: seam U {g.Uv0[i + sides].x:R} != slot 0 + girth {x0 + z:R}";
                     // the grain shift: the turns integrated against the rest girth (+ the axis' constant lift, >= 0)
                     float want = ShrubGnarl.GrainShiftAt(in f, d.Segments, si, g.Uv1[i].y, Vector3.Dot(h.Positions[i] - c, T));
                     int axis = d.Segments[si].axisStart;

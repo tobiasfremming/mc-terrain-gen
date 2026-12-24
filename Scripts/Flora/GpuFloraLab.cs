@@ -8,7 +8,7 @@ using UnityEngine.Rendering;
 // weeds, straws, hanging-head straws and cereal stands in raised soil beds along a meandering path, a mixed-meadow plot
 // with every GrassLab layer together, and a shrub row (six hazel seeds, four bramble seeds). The ground is GrassLab's:
 // rolling tiles with the main grass (none on beds and paths) and the thatch (none on beds). Round the garden, a grove (GPU
-// trees plan 2026-12-23, Task 11): four oaks west, eight pines of the five styles east, each species through its own
+// trees plan 2026-12-23, Task 11): four oaks west, the pines of seven styles east (HighCrown: Task 7h), each species through its own
 // ShrubSystem / ShrubRenderer set with tree-scale settings (ShrubSystemSettings.TreeScale()).
 //
 // A bed is its own GrassSystem over its own soil mesh, drawn from a runtime copy of its layer's GrassSettings
@@ -19,7 +19,7 @@ using UnityEngine.Rendering;
 //   0 / Home overview, 1-9 jump to a group (Flowers, Weeds, Straws, Hanging-head straws, Cereal stands, Mixed meadow,
 //   Shrubs, Oaks, Pines), Tab next group, L labels, F1 stats (GPU ms), F2 freeze cull, H Hi-Z occlusion, J shrubs and
 //   trees, K shrub debug, F3 shrub path, O oaks, P pines (A/B for GPU ms), T thatch, M mixed plot, G gust particles,
-//   R rebuild every bed from the current assets,
+//   R rebuild every bed from the current assets, Shift+B cut a big limb off the nearest oak (again: undo; Task 7f),
 //   N write a note on the plant in view (GpuFloraLab.Notes.cs; notes land in Captures/PlantNotes/notes.txt)
 public partial class GpuFloraLab : MonoBehaviour
 {
@@ -71,9 +71,11 @@ public partial class GpuFloraLab : MonoBehaviour
     public ShrubSpecies oakSpecies;
     [Tooltip("The calmer, straighter oak (look round 1): stands with the oaks (O).")]
     public ShrubSpecies oakCalmSpecies;
-    [Tooltip("The six pine styles in GpuFloraLayout.TreeNames order: FormalUpright, InformalUpright, Slanting, Windswept, Literati, Ancient.")]
+    [Tooltip("The seven pine styles in GpuFloraLayout.TreeNames order: FormalUpright, InformalUpright, Slanting, Windswept, Literati, Ancient, HighCrown (Task 7h).")]
     public ShrubSpecies[] pineSpecies = new ShrubSpecies[GpuFloraLayout.TreeSpeciesCount - GpuFloraLayout.OakSpeciesCount];
     public Material treeBarkMaterial, treeLeafMaterial, treeBarkInstancedMaterial, treeLeafInstancedMaterial;
+    // Task 7f fix round 3: the cut tree bark variant (_SHRUB_CUT), referenced so a player build keeps it (ShrubSystem.CutBarkTemplate)
+    public Material treeBarkCutMaterial;
     [Tooltip("The tree systems' settings (and, via ShrubRenderer.ApplySettings, the tree renderers'). Trees only: never the hazel / bramble.")]
     public ShrubSystemSettings treeSystemSettings = ShrubSystemSettings.TreeScale();
     public bool oaksDrawn = true, pinesDrawn = true;
@@ -242,7 +244,7 @@ public partial class GpuFloraLab : MonoBehaviour
         shrubTubeMaterial = Load(shrubTubeMaterial, "Materials/ShrubTube.mat");
         oakSpecies = Load(oakSpecies, "Config/Shrub/OakTree.asset");
         oakCalmSpecies = Load(oakCalmSpecies, "Config/Shrub/OakTreeCalm.asset");
-        string[] pines = { "PineFormalUpright", "PineInformalUpright", "PineSlanting", "PineWindswept", "PineLiterati", "PineAncient" };
+        string[] pines = { "PineFormalUpright", "PineInformalUpright", "PineSlanting", "PineWindswept", "PineLiterati", "PineAncient", "PineHighCrown" };
         if (pineSpecies == null || pineSpecies.Length != pines.Length)
         {
             var old = pineSpecies;
@@ -254,6 +256,7 @@ public partial class GpuFloraLab : MonoBehaviour
         treeLeafMaterial = Load(treeLeafMaterial, "Materials/TreeLeaf.mat");
         treeBarkInstancedMaterial = Load(treeBarkInstancedMaterial, "Materials/TreeBarkInstanced.mat");
         treeLeafInstancedMaterial = Load(treeLeafInstancedMaterial, "Materials/TreeLeafInstanced.mat");
+        treeBarkCutMaterial = Load(treeBarkCutMaterial, "Materials/TreeBarkInstancedCut.mat");
 #endif
     }
 
@@ -884,6 +887,8 @@ public partial class GpuFloraLab : MonoBehaviour
         public uint seed;
         public Vector3 pos;
         public ShrubRenderer sr;
+        public int inst = -1, variant = -1;   // its ShrubSystem instance and variant (system path; Task 7f cut key)
+        public Quaternion rot = Quaternion.identity;
     }
     readonly List<TreeRun> _trees = new();
     readonly ShrubSystem[] _treeSystems = new ShrubSystem[GpuFloraLayout.TreeSpeciesCount];
@@ -990,6 +995,7 @@ public partial class GpuFloraLab : MonoBehaviour
                     if (sys == null)
                     {
                         sys = new ShrubSystem(TreeSpecies(si), shrubSystemCompute, treeBarkInstancedMaterial, treeLeafInstancedMaterial, shrubTubeMaterial, treeSystemSettings);
+                        sys.CutBarkTemplate = treeBarkCutMaterial;
                         sys.statsCamera = _cam;
                         sys.debugView = _shrubDebug;
                         sys.occlusionCulling = _occlusion;
@@ -1015,7 +1021,12 @@ public partial class GpuFloraLab : MonoBehaviour
         {
             ShrubData d = j >= 0 ? built[j] : null;
             if (d == null) { Debug.LogWarning($"GpuFloraLab: {GpuFloraLayout.TreeNames[run.tree.species]} seed {run.seed} not placed (its build failed, see the exception above)", this); continue; }
-            if (system && j >= 0 && variantOf[j] >= 0) _treeSystems[run.tree.species].AddInstance(variantOf[j], run.pos, rot, run.tree.scale);
+            if (system && j >= 0 && variantOf[j] >= 0)
+            {
+                run.variant = variantOf[j];
+                run.rot = rot;
+                run.inst = _treeSystems[run.tree.species].AddInstance(variantOf[j], run.pos, rot, run.tree.scale);
+            }
             if (renderers)
             {
                 var t = run.tree;
@@ -1143,6 +1154,7 @@ public partial class GpuFloraLab : MonoBehaviour
         if (_treeRoot != null) Destroy(_treeRoot);
         _treeRoot = null;
         _trees.Clear();
+        _cutRun = null; _cutPiece = -1;   // the systems go with them (Task 7f cut key)
         for (int i = 0; i < _treeSystems.Length; i++) { _treeSystems[i]?.Dispose(); _treeSystems[i] = null; }
         foreach (var d in _groveBuilds)   // builds no system owns (Task 7e): their renderers are gone with _treeRoot
         {
@@ -1177,6 +1189,7 @@ public partial class GpuFloraLab : MonoBehaviour
         if (KeyDown(KeyCode.F6)) treeLeafLod = !treeLeafLod;
         if (KeyDown(KeyCode.F7)) treePadCull = !treePadCull;
         if (KeyDown(KeyCode.F8)) treeCheapShadows = !treeCheapShadows;
+        UpdateCutKey();   // Shift+B: cut a limb off the nearest oak (Task 7f, GpuFloraLab.Cut.cs)
         foreach (var t in _treeSystems)
             if (t != null) { t.leafPrep = treeLeafPrep; t.leafLod = treeLeafLod; t.padCull = treePadCull; t.cheapLeafShadows = treeCheapShadows; }
         if (KeyDown(KeyCode.K))
