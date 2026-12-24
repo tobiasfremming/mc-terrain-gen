@@ -54,6 +54,17 @@ public static class WindComposer
         return Mathf.Lerp(c[4 + k], c[4 + ((k + 1) & 7)], a - (int)a);
     }
 
+    // What ridges, slopes and hollows make of the wind v: more where the ground it comes over is lower, less where it is higher
+    // open: the wind shelter has left; both together keep at least the floor
+    static Vector2 Relief(Vector2 v, ReadOnlySpan<float> c, float open, WindParams p)
+    {
+        float speed = v.magnitude; if (p.reliefWind <= 0f || speed < 1e-4f) return v;
+        float a = Mathf.Atan2(-v.y, -v.x) * (4f / Mathf.PI); if (a < 0f) a += 8f; int k = (int)a & 7;
+        float to = speed * Mathf.Clamp(Mathf.Exp(p.reliefWind * Mathf.Lerp(c[24 + k], c[24 + ((k + 1) & 7)], a - (int)a)), Mathf.Max(p.reliefRange.x, Mathf.Min(1f, p.shelterFloor / Mathf.Max(open, 1e-3f))), Mathf.Max(1f, p.reliefRange.y));
+        if (to > speed) to = p.reliefMost > 0f ? speed + p.reliefMost * (float)Math.Tanh((to - speed) / p.reliefMost) : speed;
+        return v * (to / speed);
+    }
+
     static Vector2 Valley(Vector2 v, float c2, float s2, WindParams p)
     {
         float s = Mathf.Sqrt(c2 * c2 + s2 * s2);
@@ -94,6 +105,7 @@ public static class WindComposer
         open = Mathf.Max(p.shelterFloor, open);
         near = CapSpeedUp(near, world.magnitude + regionEddy.magnitude, p.totalSpeedUp);
         near = (near + localEddy) * open;
+        if (hasLocal && (terms & WindTerms.Shelter) != 0) near = Relief(near, local, open, p);
         o.shelter = 1f - open;
 
         // --- heat: sea breeze over the region, slope wind on the local ground; both drown in a strong wind

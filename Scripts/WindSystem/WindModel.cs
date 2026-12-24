@@ -8,6 +8,15 @@ public interface IWindTerrain
     float Height(double mx, double mz, float filter);
 }
 
+// The wind of the years at one place, 10 m up: what shapes a tree and decides what grows there.
+public struct LongWind
+{
+    public float strong, mean;      // m/s: the windiest tenth or so of the time; all of it
+    public Vector2 toward;          // where the strong winds push, map x east / z north. Its length is how steady that is: 0 from everywhere .. 1 always the same way
+    public float Steady => Mathf.Min(1f, toward.magnitude);
+    public float Degrees => Mathf.Atan2(toward.y, toward.x) * Mathf.Rad2Deg;   // from east toward north, as ShrubSpecies.windDirDeg
+}
+
 public enum WindLayer { World, Region, Local }
 
 // The layered wind: world -> region -> local. Unity-free maths, any thread; WindSystem runs it in the game, the Wind Maps window in the
@@ -164,7 +173,7 @@ public sealed class WindModel
         for (int i = 0; i < ground.Length; i++) mean += ground[i] - broad[i];
         mean /= N * N;   // the terrain's own base height is not an obstacle
         for (int i = 0; i < broad.Length; i++) broad[i] += mean;
-        var t = new WindTerrainTile(x0, z0, cell, ground, broad, p.layerDepth.z, p);
+        var t = new WindTerrainTile(x0, z0, cell, ground, broad, p.layerDepth.z, p, true);
         t.exposureBake = () => BakeExposure(t);
         return t;
     }
@@ -212,7 +221,7 @@ public sealed class WindModel
     // The terrain's part of a sample: it does not depend on the wind or the time. False: no local cell.
     internal bool Cells(double mx, double mz, Span<float> r, Span<float> l, bool mayBake, WindLayer deepest)
     {
-        if (deepest == WindLayer.World || !region.Sample(mx, mz, r, mayBake))
+        if (deepest == WindLayer.World || !region.Sample(mx, mz, r.Slice(0, WindTerrainTile.Shared), mayBake))
         {
             r.Clear(); r[0] = 1f; r[3] = 1f; r[17] = 1e9f; r[20] = Roughness(mx, mz); r[22] = 1f;
             r[16] = Mathf.Max(0f, MapElevation(mx, mz));
@@ -253,52 +262,69 @@ public sealed class WindModel
     // asks or in what order. Blocks while the tile bakes the first time.
     public Vector2 LongTermWind(double mx, double mz) => local.Exposure(mx, mz);
 
+    // The same with its direction
+    public LongWind LongTerm(double mx, double mz) { var e = local.Exposure(mx, mz); return new LongWind { strong = e.x, mean = e.y, toward = new Vector2(e.z, e.w) }; }
+
+    // The same from the 250 m layer alone: for maps of the whole world, where the local tiles would take minutes. It misses small ridges and hollows
+    public LongWind LongTermBroad(double mx, double mz)
+    {
+        Span<float> r = stackalloc float[WindTerrainTile.Stride], speed = stackalloc float[kSeasons * kDirections]; region.Sample(mx, mz, r.Slice(0, WindTerrainTile.Shared), true);
+        var e = Years(mx, mz, r, default, speed, new WindEnv()); return new LongWind { strong = e.x, mean = e.y, toward = new Vector2(e.z, e.w) };
+    }
+
     // Four seasons x eight storm directions. The storm wind is its climate by latitude, not the storms of this seed: their
     // tracks would print stripes into the forests.
     float[] BakeExposure(WindTerrainTile t)
     {
         const int n = N / 2;
-        var o = new float[n * n * 2];
+        var o = new float[n * n * 4];
         Span<float> r = stackalloc float[WindTerrainTile.Stride];
         Span<float> l = stackalloc float[WindTerrainTile.Stride];
         Span<float> speed = stackalloc float[kSeasons * kDirections];
-        const WindTerms terms = WindTerms.TerrainFlow | WindTerms.Shelter | WindTerms.Valley | WindTerms.Roughness;
         var env = new WindEnv();
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++)
             {
                 double mx = t.x0 + (i + 0.5) * t.cell * 2.0, mz = t.z0 + (j + 0.5) * t.cell * 2.0;
-                region.Sample(mx, mz, r, true);
+                region.Sample(mx, mz, r.Slice(0, WindTerrainTile.Shared), true);
                 l.Clear();
                 t.Add(mx, mz, 1f, l);
-                var uv = frame.UV(mx, mz);
-                float lat = Mathf.Abs(frame.Latitude(mz));
-                float storm = p.climateStormWind * Mathf.Lerp(0.35f, 1f, WindTerrainTile.Smooth(0.12f, 0.45f, lat));
-                float mean = 0f;
-                for (int a = 0; a < kSeasons; a++)
-                {
-                    Vector2 b = climate.Value[a].Wind(uv);
-                    for (int d = 0; d < kDirections; d++)
-                    {
-                        float ang = (d + 0.5f * (a & 1)) * (2f * Mathf.PI / kDirections);
-                        var w = b + new Vector2(Mathf.Cos(ang), Mathf.Sin(ang)) * storm;
-                        float v = WindComposer.Compose(w, 0f, env, r, l, 10f, p, terms).Speed;
-                        speed[a * kDirections + d] = v;
-                        mean += v;
-                    }
-                }
-                // the four windiest of the 32
-                float strong = 0f;
-                for (int k = 0; k < 4; k++)
-                {
-                    int best = 0;
-                    for (int q = 1; q < speed.Length; q++) if (speed[q] > speed[best]) best = q;
-                    strong += speed[best]; speed[best] = -1f;
-                }
-                o[(j * n + i) * 2] = strong / 4f;
-                o[(j * n + i) * 2 + 1] = mean / (kSeasons * kDirections);
+                var e = Years(mx, mz, r, l, speed, env); int c = (j * n + i) * 4; o[c] = e.x; o[c + 1] = e.y; o[c + 2] = e.z; o[c + 3] = e.w;
             }
         return o;
+    }
+
+    // The wind of the years over one cell: strong, mean, toward x and z. speed: room for the 32 winds
+    Vector4 Years(double mx, double mz, ReadOnlySpan<float> r, ReadOnlySpan<float> l, Span<float> speed, WindEnv env)
+    {
+        const WindTerms terms = WindTerms.TerrainFlow | WindTerms.Shelter | WindTerms.Valley | WindTerms.Roughness;
+        var uv = frame.UV(mx, mz);
+        float lat = Mathf.Abs(frame.Latitude(mz));
+        float storm = p.climateStormWind * Mathf.Lerp(0.35f, 1f, WindTerrainTile.Smooth(0.12f, 0.45f, lat));
+        float mean = 0f, force = 0f; Vector2 push = default;
+        for (int a = 0; a < kSeasons; a++)
+        {
+            Vector2 b = climate.Value[a].Wind(uv);
+            for (int d = 0; d < kDirections; d++)
+            {
+                float ang = (d + 0.5f * (a & 1)) * (2f * Mathf.PI / kDirections);
+                var w = b + new Vector2(Mathf.Cos(ang), Mathf.Sin(ang)) * storm;
+                var h = WindComposer.Compose(w, 0f, env, r, l, 10f, p, terms).Horizontal; float v = h.magnitude;
+                push += h * v; force += v * v;      // a wind bends a tree with the square of its speed
+                speed[a * kDirections + d] = v;
+                mean += v;
+            }
+        }
+        // the four windiest of the 32
+        float strong = 0f;
+        for (int k = 0; k < 4; k++)
+        {
+            int best = 0;
+            for (int q = 1; q < speed.Length; q++) if (speed[q] > speed[best]) best = q;
+            strong += speed[best]; speed[best] = -1f;
+        }
+        strong /= 4f; mean /= kSeasons * kDirections;
+        return force > 1e-6f ? new Vector4(strong, mean, push.x / force, push.y / force) : new Vector4(strong, mean, 0f, 0f);
     }
 
     // 0..1: how well a plant that stands up to maxWind m/s grows here.

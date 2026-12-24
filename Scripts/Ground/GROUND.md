@@ -6,6 +6,7 @@ carries it off and how well it holds against erosion. A ground can have its own 
 A **land** (`LandType`, `Config/Land/`) is a landform made by a generator: dunes, a canyon, mountains. It says which ground is steep, which between and which level. One ground lies on many
 lands and one land has up to three grounds. The generator, the look and the plants stay in the land's `Biome`, which points back at the land (`Biome.land`).
 
+- `GroundType.soil`: how deep it is (usual, most), how well it holds water and how rich it is, for plants. What the place makes of it: `Scripts/Site/SITE.md`.
 - `LandType.Shares(upness, height)` gives how much of each ground lies at a place. Its limits are the terrain shader's own (`SandTerrain.mat`, the `Pick...` functions), without the noise the
   shader wanders its borders with. `GroundAssetTests.TheSlopesAreTheShaders` fails when the two part.
 - `MCChunkManager.PrintAt(p)` is how deep a foot sinks in there, `GroundAt(p)` the ground itself. A biome without a land uses its old `hardness`.

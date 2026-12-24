@@ -19,6 +19,10 @@ public class GroundType : ScriptableObject
     [Range(5f, 90f), Tooltip("Degrees. The steepest slope it can lie at.")]
     public float steepest = 34f;
 
+    [Header("For plants")]
+    [Tooltip("What roots find in it. The place changes it further: Scripts/Site/SITE.md")]
+    public SoilTraits soil = new SoilTraits(0.5f, 1.5f, 0.5f, 0.4f);
+
     [Header("Look")]
     [Tooltip("The family of loose rocks that belongs to it.")]
     public RockStyle rocks;

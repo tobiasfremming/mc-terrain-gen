@@ -31,6 +31,9 @@ Pressure view of the Region and Local maps shows the level's own highs and lows.
 - The gust under a thunderstorm (`WindModel.StormGust`): up to `stormGust` (7 m/s) along the wind that blows, less in shelter, gone a kilometre up; from `WeatherMap.gust`, so nothing without thunder.
 - Gust fronts (`WindSettings.frontScale`, `frontStrength`; `WindFront` in WindField.compute): ~140 m swells and lulls that carry the
   gusts, only with a WindSystem. Fine noise stops speeding up past `globalSpeed` (`WindField.DriftCap`).
+- `Model.LongTerm(mx, mz)`: what plants need in one answer: `strong`, `mean`, `toward` (where the strong winds push; its length is how steady that is, 0..1),
+  `Degrees` for `ShrubSpecies.windDirDeg`. Ridges and windward slopes get more of it, closed hollows and lee slopes less (`reliefWind`, `reliefRange`).
+  The wind that blows near the ground does the same (at most `reliefMost` m/s more), so grass, sand, snow and plants agree. 0 switches it off. `WorldWindGround` gives it the saved world's own ground.
 - `Model.LongTermWind(mx, mz)`: x strong, y mean wind over the years, 10 m up. Independent of today's weather and of who asks first. Any thread;
   blocks while its tile bakes. `Model.Suitability(...)` turns it into 0..1.
 - Plants: `PlantSpecies.maxWind` (0 = off, the default) and `windSoftness`; read by `PlantScatter` on flat worlds with a WindSystem.

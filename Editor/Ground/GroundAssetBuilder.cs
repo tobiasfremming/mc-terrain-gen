@@ -23,6 +23,21 @@ public static class GroundAssetBuilder
         G("PebbleRock", "Pebble rock", 0.9f, "Slab", 90f, 0xE0567A, 0f), G("Sulfur", "Sulfur", 0.4f, null, 45f, 0xE9F02A, 0f),
     };
 
+    public static readonly Dictionary<string, SoilTraits> Soils = new Dictionary<string, SoilTraits>
+    {
+        { "Sand", new SoilTraits(2f, 6f, 0.15f, 0.08f) },
+        { "Sandstone", new SoilTraits(0.05f, 0.4f, 0.3f, 0.12f) },
+        { "Dolomite", new SoilTraits(0.05f, 0.4f, 0.25f, 0.2f) },
+        { "Granite", new SoilTraits(0.04f, 0.35f, 0.3f, 0.12f) },
+        { "DesertRock", new SoilTraits(0.08f, 0.5f, 0.2f, 0.1f) },
+        { "Scree", new SoilTraits(0.2f, 0.8f, 0.2f, 0.2f) },
+        { "Soil", new SoilTraits(0.8f, 2.5f, 0.75f, 0.65f) },
+        { "Turf", new SoilTraits(0.5f, 2f, 0.85f, 0.8f) },
+        { "Ice", new SoilTraits(0f, 0f, 0f, 0f) },
+        { "Sulfur", new SoilTraits(0.3f, 1f, 0.4f, 0.03f) },
+        { "PebbleRock", new SoilTraits(0.05f, 0.4f, 0.2f, 0.1f) },
+    };
+
     static readonly Vector2 kAll = new Vector2(-2f, -1f), kTint = new Vector2(0.839f, 0.934f);    // flat ground on every slope; the shader's _SlopeEnd and _SlopeStart (33 and 21 degrees)
 
     public static readonly Land[] Lands =
@@ -63,7 +78,7 @@ public static class GroundAssetBuilder
         foreach (var g in Grounds)
         {
             string path = kGround + "/" + g.name + ".asset"; if (System.IO.File.Exists(path)) continue;
-            var o = ScriptableObject.CreateInstance<GroundType>(); o.displayName = g.show; o.hardness = g.hard; o.footprint = g.print; o.liveWater = g.wash; o.steepest = g.steepest; o.mapColour = g.map;
+            var o = ScriptableObject.CreateInstance<GroundType>(); o.displayName = g.show; o.hardness = g.hard; o.footprint = g.print; o.liveWater = g.wash; o.steepest = g.steepest; o.mapColour = g.map; o.soil = Soils[g.name];
             if (g.rocks != null) { o.rocks = AssetDatabase.LoadAssetAtPath<RockStyle>(kConfig + "Rocks/Styles/" + g.rocks + ".asset"); if (o.rocks == null) log.Add("no rock style " + g.rocks + " for " + g.name); }
             AssetDatabase.CreateAsset(o, path); log.Add("made " + path);
         }

@@ -96,6 +96,14 @@ public class WindParams
     [Tooltip("Share of the speed a valley-crossing wind keeps.")]
     [Range(0f, 1f)] public float valleyKeep = 0.6f;
 
+    [Header("Small ground (every wind near the ground, local layer)")]
+    [Tooltip("How much more wind ridges and windward slopes get, and how much less closed hollows and lee slopes. 0: off.")]
+    [Range(0f, 10f)] public float reliefWind = 5f;
+    [Tooltip("Least and most of the wind a hollow or a ridge can make of it.")]
+    public Vector2 reliefRange = new Vector2(0.4f, 1.6f);
+    [Tooltip("The most a ridge adds, m/s: storms are strong enough.")]
+    [Min(0f)] public float reliefMost = 6f;
+
     [Header("Heat")]
     [Tooltip("Strongest sea / land breeze, m/s.")]
     public float coastWind = 4f;

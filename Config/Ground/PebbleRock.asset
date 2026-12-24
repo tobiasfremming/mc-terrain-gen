@@ -18,5 +18,9 @@ MonoBehaviour:
   liveWater: -1
   slowErosion: -1
   steepest: 90
+  soil:
+    depth: {x: 0.05, y: 0.4}
+    holds: 0.2
+    rich: 0.1
   rocks: {fileID: 11400000, guid: 16693a781024e04449c7132aafaa2aa6, type: 2}
   mapColour: {r: 0.8784, g: 0.3373, b: 0.4784, a: 1}

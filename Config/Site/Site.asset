@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2a1ef975b4254bccbb00b53afd2ff12d, type: 3}
+  m_Name: Site
+  m_EditorClassIdentifier: TerrainGen.Runtime::SiteSettings
+  numbers:
+    rainAnHour: 0.7
+    seepReach: 130
+    seepRise: 9
+    saltReach: 220
+    depthNoise: 0.45
+    desert: 0.31
+    meadow: 0.52
+    dunes: 0.55
+  grounds:
+  - {fileID: 11400000, guid: ca0fe809ab3ad6426d5903b5e1bf9d66, type: 2}
+  - {fileID: 11400000, guid: eaa745b6630c63c3cf66cdfff37e9612, type: 2}
+  - {fileID: 11400000, guid: 72d31c1905da7781025396ae3f79dc3e, type: 2}
+  - {fileID: 11400000, guid: b42bc14b85b5148294a4df5c77311d57, type: 2}
+  - {fileID: 11400000, guid: 986ab167b756bd1507e2d1fe42a5696d, type: 2}
+  - {fileID: 11400000, guid: 534dec78818ba5eb1c69d06288d2bdf9, type: 2}
+  - {fileID: 11400000, guid: bbca6335a6c2ded90d415eac04b0f4b7, type: 2}
+  - {fileID: 11400000, guid: dd94cc403c2bec0fb3f8fc7a19a73bf4, type: 2}
+  - {fileID: 11400000, guid: 14c8ebc863acd97db45007175cf2ac49, type: 2}
+  - {fileID: 11400000, guid: b85a7a97a877f956231626d81a100af9, type: 2}

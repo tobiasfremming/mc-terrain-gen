@@ -46,6 +46,7 @@ public sealed class GroundLabPanel : MonoBehaviour
         GUILayout.BeginHorizontal(); if (GUILayout.Button("< B")) Step(-1); if (GUILayout.Button("another place")) GroundLab.OtherPlace(); if (GUILayout.Button("N >")) Step(1); GUILayout.EndHorizontal();
         Grounds(g);
         GUILayout.Space(6f); Drag(g, "hardness", "hardness"); Own(g, "footprint", "footprints", g.Print); Own(g, "liveWater", "washed away by water", g.Wash); Own(g, "slowErosion", "holds against erosion", g.Resist); Drag(g, "steepest", "steepest it lies");
+        GUILayout.Label("For plants (Marching Cubes / Site Maps shows the world with it, once saved):"); Drag(g, "soil.depth.x", "soil depth, usual (m)"); Drag(g, "soil.depth.y", "soil depth, most (m)"); Drag(g, "soil.holds", "holds water"); Drag(g, "soil.rich", "rich soil");
         GUILayout.Label("Water digging here comes later."); Rocks();
         GUILayout.Space(6f); GUILayout.Label("Its lands, from above:"); foreach (var l in GroundLab.LandsOf(g)) if (GUILayout.Button(l.displayName)) GroundLab.OpenLand(l);
         GUILayout.Label("Its lands, on the ground:"); foreach (var l in GroundLab.LandsOf(g)) { GUI.enabled = l != _lab.Land; if (GUILayout.Button(l.displayName)) GroundLab.Open(g, l); GUI.enabled = true; }

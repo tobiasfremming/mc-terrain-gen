@@ -2,14 +2,15 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 
-// What a square of ground does to any wind: baked once, read for every wind afterwards. Channels of a cell (stride 24):
+// What a square of ground does to any wind: baked once, read for every wind afterwards. Channels of a cell (stride 32):
 //   0-3 flow east.x, east.z, north.x, north.z    4-11 shelter 0..1 for wind FROM direction k * 45 deg (0 = from the east, ccw)
 //   12-13 valley axis as a double angle x strength    14-15 ground gradient (rise / run)    16 ground, m
 //   17 signed distance to the coast, m (land > 0)     18-19 direction inland    20 roughness 0..1 (-1 = sea)
 //   21 ruggedness 0..1    22 sun exposure 0..1    23 spare
+//   24-31 how far the cell stands above (+) or below (-) the ground toward direction k * 45 deg, as a slope; only the local layer has and reads these
 public sealed class WindTerrainTile
 {
-    public const int N = 128, Stride = 24;
+    public const int N = 128, Stride = 32, Shared = 24;     // Shared: the channels every layer has
 
     public readonly double x0, z0;   // map metres of the south-west corner
     public readonly float cell;
@@ -18,12 +19,12 @@ public sealed class WindTerrainTile
     internal long used;              // last use, for eviction
 
     public Func<float[]> exposureBake;
-    float[] exposure;                // N/2 x N/2 x (strong, mean)
+    float[] exposure;                // N/2 x N/2 x (strong, mean, toward x, toward z)
     readonly object exposureLock = new object();
     public float[] Exposure { get { lock (exposureLock) return exposure ??= exposureBake(); } }
 
     // ground: full height; broad: the part the layer above already handled. Both N*N, metres.
-    public WindTerrainTile(double x0, double z0, float cell, float[] ground, float[] broad, float depth, WindParams p)
+    public WindTerrainTile(double x0, double z0, float cell, float[] ground, float[] broad, float depth, WindParams p, bool small = false)      // small: the layer that sees small ground
     {
         this.x0 = x0; this.z0 = z0; this.cell = cell;
         var rise = new float[N * N];
@@ -58,6 +59,7 @@ public sealed class WindTerrainTile
                 data[o + 21] = Mathf.Clamp01(1.5f * Mathf.Sqrt(rx * rx + rz * rz));
                 data[o + 22] = 1f - sun / 8f;
             }
+        if (small) for (int j = 0; j < N; j++) for (int i = 0; i < N; i++) for (int k = 0; k < 8; k++) data[(j * N + i) * Stride + 24 + k] = Above(ground, i, j, k);
     }
 
     float Diff(float[] a, int i, int j, int di, int dj)
@@ -80,6 +82,21 @@ public sealed class WindTerrainTile
             if (slope > best) best = slope;
         }
         return best;
+    }
+
+    static readonly int[] kUpwind = { 2, 4, 8 }, kUpwindX = Steps(Mathf.Cos), kUpwindZ = Steps(Mathf.Sin);
+    static int[] Steps(Func<float, float> f) { var o = new int[24]; for (int k = 0; k < 8; k++) for (int q = 0; q < 3; q++) o[k * 3 + q] = Mathf.RoundToInt(f(k * Mathf.PI / 4f) * (2 << q)); return o; }
+
+    // The mean over the nearest few hundred metres (64, 128 and 256 m on the local layer)
+    float Above(float[] ground, int i, int j, int k)
+    {
+        float here = ground[j * N + i], sum = 0f; int n = 0;
+        for (int q = 0; q < kUpwind.Length; q++)
+        {
+            int s = kUpwind[q], x = i + kUpwindX[k * 3 + q], z = j + kUpwindZ[k * 3 + q]; if (x < 0 || z < 0 || x >= N || z >= N) break;
+            sum += (here - ground[z * N + x]) / (s * cell); n++;
+        }
+        return n > 0 ? sum / n : 0f;
     }
 
     // Curvature of the smoothed ground: a valley is hollow one way (across) and flatter the other (its axis).
@@ -107,23 +124,23 @@ public sealed class WindTerrainTile
         return t * t * (3f - 2f * t);
     }
 
-    // Adds weight * the bilinear cell at (mx, mz) to dst.
+    // Adds weight * the bilinear cell at (mx, mz) to dst, as many channels as dst has.
     public void Add(double mx, double mz, float weight, Span<float> dst)
     {
         Locate(mx, mz, cell, N, out int i, out int j, out float fx, out float fz);
         int o = (j * N + i) * Stride;
         float a = weight * (1f - fx) * (1f - fz), b = weight * fx * (1f - fz), c = weight * (1f - fx) * fz, d = weight * fx * fz;
         int up = N * Stride;
-        for (int k = 0; k < Stride; k++)
+        for (int k = 0; k < dst.Length; k++)
             dst[k] += a * data[o + k] + b * data[o + Stride + k] + c * data[o + up + k] + d * data[o + up + Stride + k];
     }
 
-    public Vector2 ExposureAt(double mx, double mz)
+    public Vector4 ExposureAt(double mx, double mz)
     {
         var e = Exposure;
         const int n = N / 2;
         Locate(mx, mz, cell * 2f, n, out int i, out int j, out float fx, out float fz);
-        Vector2 At(int c) => new Vector2(e[c * 2], e[c * 2 + 1]);
+        Vector4 At(int c) => new Vector4(e[c * 4], e[c * 4 + 1], e[c * 4 + 2], e[c * 4 + 3]);
         int o = j * n + i;
         return (At(o) * (1f - fx) + At(o + 1) * fx) * (1f - fz) + (At(o + n) * (1f - fx) + At(o + n + 1) * fx) * fz;
     }
@@ -219,7 +236,7 @@ public sealed class WindTileCache
     }
 
     // x strong wind, y mean wind (m/s) over the years.
-    public Vector2 Exposure(double mx, double mz)
+    public Vector4 Exposure(double mx, double mz)
     {
         Corner(mx, mz, out int kx, out int kz, out float wx, out float wz);
         return Get(kx - 1, kz - 1, true).ExposureAt(mx, mz) * ((1f - wx) * (1f - wz)) + Get(kx, kz - 1, true).ExposureAt(mx, mz) * (wx * (1f - wz))
