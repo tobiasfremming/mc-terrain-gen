@@ -73,6 +73,8 @@ def species_files(path):
     seeds = [str(x) for x in (sp.get('variantSeeds') or [11, 23, 37, 41, 59, 73])]
     os.environ['SHRUB_WIDTH'] = str(sp.get('bladeWidthRatio', 0.82))   # the fullness model's leaf width (shell + core plan)
     os.environ['SHRUB_LEAFSHAPE'] = str(sp.get('leafShape', 0))          # 0 Blade, 1 Lobed, 2 NeedleCard (cards: no petiole)
+    os.environ['SHRUB_SNOWBENDS'] = str(sp.get('snowBends', 1))         # Task 7k: ShrubSnowDroop bends (WindProg SNOW rows)
+    os.environ['SHRUB_SNOWHOLDS'] = str(sp.get('snowHolds', 14))        # Task 7k fix 1: kg/m2 held (far poses, SNOW25 rows)
     return b, seeds, asset_by_guid(sp['grammar']['guid'])
 
 ap = argparse.ArgumentParser()

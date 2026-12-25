@@ -7,7 +7,7 @@
 // ShrubCommon.hlsl (both paths move together) or this file (this path only).
 //
 // CSStep          ONE GROUP PER ACTIVE WIND SLOT (groups run in parallel; today's barriers stay inside a group).
-//                 _WindSlots[g] = (instance, flags, asuint(ramp), 0): flags SHRUB_SLOT_RESET (start from rest) |
+//                 _WindSlots[g] = (instance, flags, asuint(ramp), asuint(draw)): flags SHRUB_SLOT_RESET (start from rest) |
 //                 SHRUB_SLOT_DRIVEN (Task 7f: the frames are the driving tool's, ShrubSystem.UploadPose; the group writes
 //                 nothing; ShrubSystem does not list driven slots either); the state lives at slot x _SegStride + local
 //                 segment (springs, frames) and slot x _VolStride + local volume; the wind is x ramp (a new slot starts
@@ -15,6 +15,19 @@
 //                 _ShrubGroundLift > 0 (ground-aware tips, tipClearance > 0; bramble plan 2026-12-22 Task 2): each composed
 //                 segment is turned up so its drawn centreline stays on or above the instance's ground grid (_InstanceGround, 5
 //                 float4 per instance, object space) + lift (ShrubGroundLiftQ1); 0 for the hazel's system.
+//                 Snow (GPU trees plan Task 7k part 1): the instance's load (_ShrubSnow x, < 0 = the global SHRUB_TREE_SNOW =
+//                 _TreeSnow) eases into each segment's state (extra.x, its rate extra.y: critically damped, fix round 1; rises
+//                 over SHRUB_SNOW_EASE s, falls over SHRUB_SNOW_RELEASE s) and adds
+//                 ShrubSnowDroopLocal (the frozen ShrubSnowDroopAngle / Turn, relative to the sprout frame q0, so children
+//                 inherit and bends add along a limb) to the wind spring's target: a load change eases in, a drop springs
+//                 back. A load-0 tree skips it (one record read per group). Driven slots: none (their pose carries it).
+//                 Fix round 1: the droop is the far pose's (ShrubSnowFarLoad, scale 1, object -y) at ramp 0 and the exact
+//                 one at ramp 1, so a slot eases from / to what a slotless tree draws; a reset seeds the eased load and
+//                 the springs at the droop (from the far pose, or from the driven pose still in the slot's frames when
+//                 SHRUB_SLOT_FROMPOSE: a hand-back, which also takes the exact droop unramped): no jump.
+// CSSnowPose      fix round 1: one group per variant; the drooped rest poses (levels 1..3 at _ShrubSnowFar.x x k / 3,
+//                 scale 1, no wind: CSStep's settled droop, parents first) into _ShrubSnowPoseRW. Run by ShrubSystem only
+//                 when a tree has snow and the holds or bends changed.
 // CSShrubClear    the counters: 7 draws x 5 args words + 8 stats words, the 6 dispatch words, the mesh-bark args.
 // CSInstanceCull  one thread per instance: its box (ShrubSystemCpu.InstanceBounds: rest AABB x transform + the wind
 //                 reach) against the frustum, the grass's Hi-Z pyramid (box test, margin _ShrubHiZParams.y) and the
@@ -65,12 +78,14 @@
 #pragma kernel CSPadCull
 #pragma kernel CSLeafCullTree
 #pragma kernel CSFramePrev
+#pragma kernel CSSnowPose
 
 #define MC_AA_NO_DERIVATIVES
 #define WIND_NO_BASE   // its textures are bound by hand
 #include "WindCommon.hlsl"
 #include "ShrubCommon.hlsl"
 #include "ShrubLeafPrep.hlsl"
+#include "ShrubSnowDroop.hlsl"
 
 #define SHRUB_GROUP 256
 #define SHRUB_MAX_BENDERS 8
@@ -108,7 +123,7 @@ StructuredBuffer<float2> _SegVolume;          // per packed segment: x its local
 StructuredBuffer<ShrubLeafVolume> _Volumes;
 StructuredBuffer<ShrubLeaf> _Leaves;
 StructuredBuffer<ShrubTube> _Tubes;
-StructuredBuffer<uint4> _WindSlots;           // per CSStep group: (instance, flags SHRUB_SLOT_*, asuint(ramp), 0)
+StructuredBuffer<uint4> _WindSlots;           // per CSStep group: (instance, flags SHRUB_SLOT_*, asuint(ramp), asuint(draw): snow fix round 2, the frames' weight against the far pose)
 RWStructuredBuffer<ShrubSegState> _SegState;  // wind pool: slot x _SegStride + local segment
 RWStructuredBuffer<ShrubSegFrame> _SegFrames;
 RWStructuredBuffer<ShrubVolState> _VolState;  // slot x _VolStride + local volume
@@ -158,7 +173,72 @@ float4 _ShrubCoreCull;     // shell + core (2026-12-22): x, y takeover band (m, 
 float4 _ShrubWindBend;     // bend x (1 + this) for levels 0, 1, 2, 3+
 float4 _ShrubWindHz;       // spring Hz and buffeting Hz x (1 + this), the same levels
 float4 _ShrubWindTurb;     // buffeting amplitude x (1 + this), the same levels
-float4 _ShrubWindResp;     // x damping, y leaf volume deformation: x (1 + this); z, w unused
+float4 _ShrubWindResp;     // x damping, y leaf volume deformation: x (1 + this); z, w snow (Task 7k, below)
+// snow (Task 7k part 1; ShrubSnowBook): per instance (kg/m2, < 0 = the global; y 1 = the pose carries the load, read by
+// the look in part 2); the global (= the Shader global _TreeSnow, the weather session's: read on the CPU, never set by
+// us) and the species' bends (ShrubSpecies.snowBends) ride in _ShrubWindResp's spare lanes, so the $Globals layout (and
+// every other kernel's binary) is unchanged
+StructuredBuffer<float4> _ShrubSnow;   // fix round 2: + z the far load eased by ShrubSnowBook (< 0 = on the global), w its rate
+#define SHRUB_TREE_SNOW _ShrubWindResp.z
+#define SHRUB_SNOW_BENDS _ShrubWindResp.w
+#define SHRUB_SNOW_EASE 0.8      // s to 63 %: a rising load eases in
+#define SHRUB_SNOW_RELEASE 1.0   // s to 63 %: a falling one (fix round 1: 0.3 rang 5+ swings on the pines at 25 kg/m2)
+#define SHRUB_SNOW_OMEGA 2.146   // critically damped (fix round 1): omega = this / the time above (= ShrubWindModel)
+
+// One exact step of the critically damped ease of (eased, rate) toward load (= ShrubWindModel.SnowEaseStep): it starts
+// and lands with no kink, so a sudden drop does not kick the underdamped wind springs into ringing.
+void ShrubSnowEase(inout float eased, inout float rate, float load, float h)
+{
+    float w = SHRUB_SNOW_OMEGA / (load > eased ? SHRUB_SNOW_EASE : SHRUB_SNOW_RELEASE);
+    float e0 = eased - load, c = rate + w * e0, ex = exp(-w * h);
+    eased = load + (e0 + c * h) * ex;
+    rate = (rate - w * c * h) * ex;
+    if (eased < 0.0) { eased = 0.0; rate = max(0.0, rate); }
+    if (abs(load - eased) < 1e-3 && abs(rate) < 1e-2) { eased = load; rate = 0.0; }   // lands (a tree that shed stops paying)
+}
+#define SHRUB_SLOT_FROMPOSE 4u   // _WindSlots word 1 (fix round 1): a hand-back still ramping in (ShrubSystem._slotFromPose)
+// Far trees (fix round 1): the drooped rest poses, 3 float4 (q0, q1, pivot) per (level 1..4, global segment): levels
+// 1..3 at holds x k / 3, level 4 at the global; _ShrubSnowFar = (x the species' holds, 0 = off: no tree has snow; y the
+// global load the 4th level was built at; z the total segment count; w the cull boxes' droop pad, m at scale 1 - in
+// CSSnowPose's dispatch: the first level to build). Off: nothing here is read.
+StructuredBuffer<float4> _ShrubSnowPose;
+RWStructuredBuffer<float4> _ShrubSnowPoseRW;
+float4 _ShrubSnowFar;
+static uint s_farLower, s_farUpper, s_farFirst;
+static float s_farT;
+static bool s_farOn;
+
+// The slotless pose of instance i (once per thread, before ShrubSlotFrameRO / ShrubFarFrame)
+void ShrubFarBind(uint i, ShrubInstance inst, ShrubVariant v)
+{
+    s_farOn = false; s_farLower = 0u; s_farUpper = 0u; s_farT = 0.0; s_farFirst = (uint)v.firstSegment;
+    [branch] if (_ShrubSnowFar.x > 0.0)
+    {
+        s_farOn = ShrubSnowFarBindRec(_ShrubSnow[i], _ShrubSnowFar.y, _ShrubSnowFar.x, s_farLower, s_farUpper, s_farT);
+    }
+}
+
+void ShrubFarRead(uint level, uint gseg, inout float4 q0, inout float4 q1, inout float3 pivot)
+{
+    uint k = ((level - 1u) * (uint)_ShrubSnowFar.z + gseg) * 3u;
+    q0 = _ShrubSnowPose[k]; q1 = _ShrubSnowPose[k + 1u]; pivot = _ShrubSnowPose[k + 2u].xyz;
+}
+
+// f = the rest frame of local segment seg on entry; the bound instance's drooped rest pose on return (Prev = now)
+void ShrubFarFrame(uint seg, inout ShrubSegFrame f)
+{
+    [branch] if (!s_farOn) return;
+    uint g = s_farFirst + seg;
+    float4 a0 = f.q0, a1 = f.q1, b0, b1;
+    float3 ap = f.pivot.xyz, bp;
+    if (s_farLower > 0u) ShrubFarRead(s_farLower, g, a0, a1, ap);
+    b0 = a0; b1 = a1; bp = ap;
+    if (s_farT > 0.0) ShrubFarRead(s_farUpper, g, b0, b1, bp);
+    f.q0 = ShrubSnowQBlend(a0, b0, s_farT);
+    f.q1 = ShrubSnowQBlend(a1, b1, s_farT);
+    f.pivot = float4(lerp(ap, bp, s_farT), 0.0);
+    f.q0Prev = f.q0; f.q1Prev = f.q1; f.pivotPrev = f.pivot;
+}
 
 
 ShrubGroundGrid ShrubInstanceGround(uint instance)
@@ -281,13 +361,15 @@ float ShrubShadowSweep(ShrubInstance inst, ShrubVariant v)
     return min(30.0, (top + 1.0) / max(0.15, -_ShrubSun.y));
 }
 
-// A segment's frames: the slot's state, or the rest pose (identity, rest pivot) for an instance without a slot.
+// A segment's frames: the slot's state, or the rest pose (identity, rest pivot) for an instance without a slot - the
+// drooped rest pose when it has snow (fix round 1; ShrubFarBind first).
 ShrubSegFrame ShrubSlotFrameRO(uint slot, uint localSeg, ShrubSegment s)
 {
     ShrubSegFrame f;
     f.q0 = float4(0.0, 0.0, 0.0, 1.0); f.q1 = f.q0; f.pivot = float4(s.pivotLength.xyz, 0.0);
     f.q0Prev = f.q0; f.q1Prev = f.q0; f.pivotPrev = f.pivot;
     if (slot != SHRUB_REST_POSE) f = _SegFramesRO[slot * _SegStride + localSeg];
+    else ShrubFarFrame(localSeg, f);
     return f;
 }
 
@@ -325,6 +407,29 @@ float3 FramePoint(ShrubSegFrame f, ShrubSegment s, float t)
     return ShrubMovePoint(f.q0, f.q1, f.pivot.xyz, s, t, s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t));
 }
 
+// The slot's droop target for an eased load (fix round 1): at w 0 the far pose's own turn of the segment against its
+// sprout frame (rotvec of conj(q0) x q1 of the blended drooped rest pose: what the tree draws without a slot, so the
+// slot composes that same pose), at w 1 the exact droop (the instance's scale and rotation). No far pose (off, or no
+// load): from no droop, as part 1. ShrubFarBind first.
+float3 ShrubSlotDroop(float eased, ShrubInstance inst, float4 q0s, ShrubSegment s, uint localSeg, float w)
+{
+    float3 full = ShrubSnowDroopLocal(eased, SHRUB_SNOW_BENDS, inst.posScale.w, inst.rotation, q0s, s.axisRadius0.xyz, s.axisRadius0.w, s.pivotLength.w, (uint)max(s.level, 0));
+    float3 far = full;
+    [branch] if (w < 1.0)
+    {
+        far = 0.0;
+        [branch] if (s_farOn)
+        {
+            ShrubSegFrame f;
+            f.q0 = float4(0.0, 0.0, 0.0, 1.0); f.q1 = f.q0; f.pivot = float4(s.pivotLength.xyz, 0.0);
+            f.q0Prev = f.q0; f.q1Prev = f.q0; f.pivotPrev = f.pivot;
+            ShrubFarFrame(localSeg, f);
+            far = ShrubSnowRotVec(ShrubQMul(float4(-f.q0.xyz, f.q0.w), f.q1));
+        }
+    }
+    return lerp(far, full, saturate(w));
+}
+
 [numthreads(SHRUB_GROUP, 1, 1)]
 void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
@@ -343,13 +448,49 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     bool reset = (ws.y & SHRUB_SLOT_RESET) != 0u;
     float ramp = saturate(asfloat(ws.z));
     float time = _Step.w;
+    // snow (Task 7k): the instance's load, once per group; bends 0 or no load = no droop work below
+    float snowLoad = 0.0;
+    float2 seedLoad = 0.0;   // fix round 2: a fresh slot's start (eased load, rate): the far tree's, or the hand-back's
+    if (live && SHRUB_SNOW_BENDS > 0.0)
+    {
+        float4 sn = _ShrubSnow[ws.x];
+        snowLoad = max(0.0, sn.x < 0.0 ? SHRUB_TREE_SNOW : sn.x);
+        seedLoad = ShrubSnowSeedOf(sn, snowLoad);
+        seedLoad.x = max(0.0, seedLoad.x);
+    }
+    // fix round 1: a hand-back (the slot's frames are the driven pose: seed from them, the droop unramped); else the far
+    // pose (ramp 0) blends to the exact droop (ramp 1)
+    bool fromPose = (ws.y & SHRUB_SLOT_FROMPOSE) != 0u;
+    if (fromPose) seedLoad = float2(snowLoad, 0.0);
+    bool seed = reset && seedLoad.x > 0.0;
+    // fix round 2: a fresh slot's frames ease from the far pose the tree drew to its own over ~0.5 s, and back before it
+    // is freed (ShrubSystem._slotDraw; 1 = the slot's own): the far pose blends two levels by chord, the slot composes
+    // turns, so they differ by up to ~0.3 m on a big pine between two levels
+    float drawW = saturate(asfloat(ws.w));
+    ShrubFarBind(ws.x, inst, v);
 
     // --- 1: segment springs
     for (uint i = tid; i < segN; i += SHRUB_GROUP)
     {
         ShrubSegment s = _Segments[fs + i];
         ShrubSegState st = _SegState[sb + i];
-        if (reset) { st.rot = 0.0; st.vel = 0.0; st.extra = 0.0; }
+        if (reset)
+        {
+            st.rot = 0.0; st.vel = 0.0; st.extra = 0.0;
+            [branch] if (seed)
+            {
+                // fix round 1: start loaded and at the droop (no jump to rest and sag back): the sprout frame from the
+                // driven pose still in the frames (hand-back) or from the drooped rest pose the tree drew without a slot
+                ShrubSegFrame f0;
+                f0.q0 = float4(0.0, 0.0, 0.0, 1.0); f0.q1 = f0.q0; f0.pivot = float4(s.pivotLength.xyz, 0.0);
+                f0.q0Prev = f0.q0; f0.q1Prev = f0.q0; f0.pivotPrev = f0.pivot;
+                if (fromPose) f0 = _SegFrames[sb + i]; else ShrubFarFrame(i, f0);
+                float4 q0s = dot(f0.q0, f0.q0) > 0.5 ? f0.q0 : float4(0.0, 0.0, 0.0, 1.0);
+                float3 droop = ShrubSlotDroop(seedLoad.x, inst, q0s, s, i, fromPose ? 1.0 : ramp);
+                st.extra.x = seedLoad.x; st.extra.y = seedLoad.y;
+                st.rot.xyz = ShrubFinite3(droop) ? droop : 0.0;
+            }
+        }
         else if (dt > 0.0)
         {
             float3 midObj = s.pivotLength.xyz + s.axisRadius0.xyz * (0.5 * s.pivotLength.w);
@@ -361,8 +502,21 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float3 tr = TrampleRot(inst, midW, s.axisRadius0.xyz, s.level, q0inv) * ramp;
             float hzS = ShrubRespLevel(_ShrubWindHz, s.level);
             float3 target = ShrubSegmentTarget(s, windObj, w.w * ramp, time, tr, ShrubRespLevel(_ShrubWindBend, s.level), hzS, ShrubRespLevel(_ShrubWindTurb, s.level));
+            // snow droop (Task 7k): one more target, past the wind's SHRUB_MAX_LOCAL by its own size
+            float maxLocal = SHRUB_MAX_LOCAL;
+            [branch] if (snowLoad > 0.0 || st.extra.x > 0.0)
+            {
+                float eased = st.extra.x, rate = st.extra.y;
+                ShrubSnowEase(eased, rate, snowLoad, min(dt, SHRUB_MAX_DT));
+                st.extra.x = eased; st.extra.y = rate;
+                float4 q0s = dot(q0, q0) > 0.5 ? q0 : float4(0.0, 0.0, 0.0, 1.0);
+                float3 droop = ShrubSlotDroop(eased, inst, q0s, s, i, fromPose ? 1.0 : ramp);
+                if (!ShrubFinite3(droop)) droop = 0.0;
+                target += droop;
+                maxLocal += length(droop);
+            }
             float3 rot = st.rot.xyz, vel = st.vel.xyz;
-            ShrubSpringStep(rot, vel, target, ShrubSegmentHz(s.level, s.wind.z) * hzS, kShrubZeta[clamp(s.level, 0, 4)] * (1.0 + _ShrubWindResp.x), dt, SHRUB_MAX_LOCAL);
+            ShrubSpringStep(rot, vel, target, ShrubSegmentHz(s.level, s.wind.z) * hzS, kShrubZeta[clamp(s.level, 0, 4)] * (1.0 + _ShrubWindResp.x), dt, maxLocal);
             st.rot.xyz = rot;
             st.vel.xyz = vel;
         }
@@ -386,6 +540,15 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         ShrubSegment asg = _Segments[fs + as];
         float3 attachRest = asg.pivotLength.xyz + asg.axisRadius0.xyz * (asg.pivotLength.w * vol.radii.w);
         float3 attachNow = reset ? attachRest : FramePoint(_SegFrames[sb + as], asg, vol.radii.w);
+        [branch] if (seed)
+        {
+            // fix round 1: the seeded pose's attach point (else the first step reads a jump as a whip)
+            ShrubSegFrame fa;
+            fa.q0 = float4(0.0, 0.0, 0.0, 1.0); fa.q1 = fa.q0; fa.pivot = float4(asg.pivotLength.xyz, 0.0);
+            fa.q0Prev = fa.q0; fa.q1Prev = fa.q0; fa.pivotPrev = fa.pivot;
+            if (fromPose) fa = _SegFrames[sb + as]; else ShrubFarFrame(as, fa);
+            attachNow = FramePoint(fa, asg, vol.radii.w);
+        }
         float4 w = WindSample(ShrubInstancePoint(inst, vol.centreRadius.xyz));
         float4 windObj = float4(ShrubInstanceToObjectDir(inst, w.xyz) * (_Step.z * ramp), w.w * ramp);
         if (reset || vs.attach.w < 0.5)
@@ -455,9 +618,20 @@ void CSStep(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 if (_ShrubGroundLift > 0.0) q1 = ShrubGroundLiftQ1(q0, q1, pivot, s, ground, float3(st.rot.w, st.vel.w, st.extra.z));
                 ShrubSegFrame f;
                 f.q0 = q0; f.q1 = q1; f.pivot = float4(pivot, 0.0);
+                [branch] if (drawW < 1.0 && s_farOn && !fromPose)
+                {
+                    // fix round 2 (drawW above): toward the far pose; children compose from this blended frame
+                    ShrubSegFrame ff;
+                    ff.q0 = float4(0.0, 0.0, 0.0, 1.0); ff.q1 = ff.q0; ff.pivot = float4(s.pivotLength.xyz, 0.0);
+                    ff.q0Prev = ff.q0; ff.q1Prev = ff.q0; ff.pivotPrev = ff.pivot;
+                    ShrubFarFrame(j, ff);
+                    f.q0 = ShrubSnowQBlend(ff.q0, f.q0, drawW);
+                    f.q1 = ShrubSnowQBlend(ff.q1, f.q1, drawW);
+                    f.pivot = float4(lerp(ff.pivot.xyz, f.pivot.xyz, drawW), 0.0);
+                }
                 bool fresh = reset || old.q1.w == 0.0 && dot(old.q1.xyz, old.q1.xyz) == 0.0;
-                f.q0Prev = fresh ? q0 : old.q0;
-                f.q1Prev = fresh ? q1 : old.q1;
+                f.q0Prev = fresh ? f.q0 : old.q0;
+                f.q1Prev = fresh ? f.q1 : old.q1;
                 f.pivotPrev = fresh ? f.pivot : old.pivot;
                 _SegFrames[sb + j] = f;
             }
@@ -488,6 +662,52 @@ void CSFramePrev(uint3 id : SV_DispatchThreadID)
         ShrubVolState vs = _VolState[k];
         vs.windPrev = vs.wind;
         _VolState[k] = vs;
+    }
+}
+
+// Fix round 1: the drooped rest poses of variant gid.x (levels _ShrubSnowFar.w..4: 1..3 at holds x k / 3, 4 at the
+// global _ShrubSnowFar.y; = ShrubWindModel.SnowPoses). Each
+// segment's droop from its sprout frame, parents first: one pass reaches the fixed point CSStep's springs settle to.
+[numthreads(SHRUB_GROUP, 1, 1)]
+void CSSnowPose(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    ShrubVariant v = _Variants[gid.x];
+    uint fs = (uint)v.firstSegment, total = (uint)_ShrubSnowFar.z;
+    uint depthEntries = (uint)v.depthCount;
+    for (uint lv = max(1u, (uint)_ShrubSnowFar.w); lv <= SHRUB_SNOW_POSE_STORED; lv++)
+    {
+        float load = lv == SHRUB_SNOW_POSE_GLOBAL ? _ShrubSnowFar.y : _ShrubSnowFar.x * (float)lv / (float)SHRUB_SNOW_POSE_LEVELS;
+        uint base = (lv - 1u) * total;
+        for (uint d = 0; d + 1u < _MaxDepthEntries; d++)
+        {
+            if (d + 1u < depthEntries)
+            {
+                uint a = (uint)_DepthStart[v.firstDepth + d], b = (uint)_DepthStart[v.firstDepth + d + 1u];
+                for (uint j = a + gtid.x; j < b; j += SHRUB_GROUP)
+                {
+                    ShrubSegment s = _Segments[fs + j];
+                    float4 q0 = float4(0.0, 0.0, 0.0, 1.0);
+                    float3 pivot = s.pivotLength.xyz;
+                    if (s.parent >= 0)
+                    {
+                        uint pk = (base + fs + (uint)s.parent) * 3u;
+                        ShrubSegFrame pf;
+                        pf.q0 = _ShrubSnowPoseRW[pk]; pf.q1 = _ShrubSnowPoseRW[pk + 1u]; pf.pivot = _ShrubSnowPoseRW[pk + 2u];
+                        pf.q0Prev = pf.q0; pf.q1Prev = pf.q1; pf.pivotPrev = pf.pivot;
+                        ShrubSegment ps = _Segments[fs + (uint)s.parent];
+                        q0 = ShrubFrameAt(pf.q0, pf.q1, s.wind.w);
+                        pivot = FramePoint(pf, ps, s.wind.w);
+                    }
+                    float3 droop = ShrubSnowDroopLocal(load, SHRUB_SNOW_BENDS, 1.0, float4(0.0, 0.0, 0.0, 1.0), q0, s.axisRadius0.xyz, s.axisRadius0.w, s.pivotLength.w, (uint)max(s.level, 0));
+                    if (!ShrubFinite3(droop)) droop = 0.0;
+                    uint k = (base + fs + j) * 3u;
+                    _ShrubSnowPoseRW[k] = q0;
+                    _ShrubSnowPoseRW[k + 1u] = ShrubQMul(q0, ShrubQFromRotVec(ShrubLocalRotation(droop, 0.0, 0.0)));
+                    _ShrubSnowPoseRW[k + 2u] = float4(pivot, 0.0);
+                }
+            }
+            DeviceMemoryBarrierWithGroupSync();
+        }
     }
 }
 
@@ -559,6 +779,9 @@ void CSInstanceCull(uint3 id : SV_DispatchThreadID)
     ShrubVariant v = _Variants[inst.variant];
     float3 c, e;
     ShrubInstanceBox(inst, v, c, e);
+    // fix round 1: a tree with snow hangs lower (its drooped rest pose, or its slot's droop): the box grows by the pad
+    float4 snr = _ShrubSnow[i];
+    [branch] if (_ShrubSnowFar.x > 0.0 && (ShrubSnowLoadOf(snr.xy, _ShrubSnowFar.y, 0.0) > 0.0 || snr.z > 0.0)) e += _ShrubSnowFar.w * inst.posScale.w;   // + the eased far load (fix round 2)
     // a driven pose (Task 7f): the tool's world box (cull, Hi-Z, shadow sweep, LOD distance)
     if (inst.windSlot != SHRUB_REST_POSE)
     {
@@ -609,6 +832,7 @@ void CSLeafCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint2 listed = _ShrubListedInstances[gid.y];
     ShrubInstance inst = _Instances[listed.x];
     ShrubVariant v = _Variants[inst.variant];
+    ShrubFarBind(listed.x, inst, v);   // fix round 1: a slotless tree's drooped rest pose (ShrubSlotFrameRO)
     uint li = gid.x * 64u + gtid.x;
     if (li >= (uint)v.leafCount) return;
     ShrubLeaf l = _Leaves[(uint)v.firstLeaf + li];
@@ -672,6 +896,7 @@ void CSTubeCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint2 listed = _ShrubListedInstances[gid.y];
     ShrubInstance inst = _Instances[listed.x];
     ShrubVariant v = _Variants[inst.variant];
+    ShrubFarBind(listed.x, inst, v);   // fix round 1: a slotless tree's drooped rest pose (ShrubSlotFrameRO)
     uint ti = gid.x * 64u + gtid.x;
     if (ti >= (uint)v.tubeCount) return;
     ShrubTube tb = _Tubes[(uint)v.firstTube + ti];
@@ -1059,6 +1284,7 @@ void CSPadCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint2 listed = _ShrubListedInstances[gid.y];
     ShrubInstance inst = _Instances[listed.x];
     ShrubVariant v = _Variants[inst.variant];
+    ShrubFarBind(listed.x, inst, v);   // fix round 1: a slotless tree's drooped rest pose (ShrubSlotFrameRO)
     uint vi = gid.x * 64u + gtid.x;
     if (vi >= (uint)v.volumeCount) return;
     ShrubLeafVolume vol = _Volumes[(uint)v.firstVolume + vi];
@@ -1094,6 +1320,7 @@ void CSLeafCullTree(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint2 listed = _ShrubListedInstances[gid.y];
     ShrubInstance inst = _Instances[listed.x];
     ShrubVariant v = _Variants[inst.variant];
+    ShrubFarBind(listed.x, inst, v);   // fix round 1: a slotless tree's drooped rest pose (ShrubSlotFrameRO)
     uint li = gid.x * 64u + gtid.x;
     if (li >= (uint)v.leafCount) return;
     ShrubLeaf l = _Leaves[(uint)v.firstLeaf + li];

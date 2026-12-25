@@ -207,3 +207,5 @@ MonoBehaviour:
   clumpFacing: {x: 0, y: 0.45}
   clumpUnderAo: 0.5
   clumpCrownBlend: 0.35
+  snowBends: 0.55
+  snowHolds: 24

@@ -144,6 +144,7 @@ Shader "MarchingCubes/Shrub"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Compute/WindCommon.hlsl"
         #include "Compute/ShrubCommon.hlsl"
+        #include "Compute/ShrubSnowDroop.hlsl"   // Task 7k fix round 1: the far trees' drooped rest poses (pure functions)
         #include "AntiAliasing.hlsl"
 
         CBUFFER_START(UnityPerMaterial)
@@ -263,10 +264,32 @@ Shader "MarchingCubes/Shrub"
         static ShrubInstance s_ShrubInst;
         static ShrubVariant s_ShrubVar;
 
+        // Far trees under snow (GPU trees plan Task 7k fix round 1; = ShrubSystem.compute's ShrubFarBind / ShrubFarFrame):
+        // a slotless instance draws its variant's drooped rest pose: level 4 of _ShrubSnowPose (built at the global) for a
+        // tree on the global, else the two stored levels around its own load, eased (fix round 2: ShrubSnowBook).
+        // _ShrubSnowFar.x 0 (no tree has snow, or a material without it) = off: nothing below is read.
+        StructuredBuffer<float4> _ShrubSnow;   // fix round 2: z the eased far load (< 0 = on the global), w its rate
+        StructuredBuffer<float4> _ShrubSnowPose;
+        float4 _ShrubSnowFar;   // x holds (0 = off), y the global the 4th level was built at, z total segments, w (the cull's pad)
+        static uint s_ShrubFarLower, s_ShrubFarUpper;
+        static float s_ShrubFarT;
+        static bool s_ShrubFarOn;
+
         void ShrubBindInstance(uint instance)
         {
             s_ShrubInst = _ShrubInstances[instance];
             s_ShrubVar = _ShrubVariants[s_ShrubInst.variant];
+            s_ShrubFarOn = false; s_ShrubFarLower = 0u; s_ShrubFarUpper = 0u; s_ShrubFarT = 0.0;
+            [branch] if (_ShrubSnowFar.x > 0.0 && s_ShrubInst.windSlot == SHRUB_REST_POSE)
+            {
+                s_ShrubFarOn = ShrubSnowFarBindRec(_ShrubSnow[instance], _ShrubSnowFar.y, _ShrubSnowFar.x, s_ShrubFarLower, s_ShrubFarUpper, s_ShrubFarT);
+            }
+        }
+
+        void ShrubFarRead(uint level, uint gseg, inout float4 q0, inout float4 q1, inout float3 pivot)
+        {
+            uint k = ((level - 1u) * (uint)_ShrubSnowFar.z + gseg) * 3u;
+            q0 = _ShrubSnowPose[k]; q1 = _ShrubSnowPose[k + 1u]; pivot = _ShrubSnowPose[k + 2u].xyz;
         }
 
         // A volume's state from the slot, or at rest (no deformation, no wind) for an instance without one.
@@ -436,6 +459,21 @@ Shader "MarchingCubes/Shrub"
             f.q0 = float4(0.0, 0.0, 0.0, 1.0); f.q1 = f.q0; f.q0Prev = f.q0; f.q1Prev = f.q0;
             f.pivot = float4(_Segments[(uint)s_ShrubVar.firstSegment + seg].pivotLength.xyz, 0.0); f.pivotPrev = f.pivot;
             if (s_ShrubInst.windSlot != SHRUB_REST_POSE) f = _SegFrames[s_ShrubInst.windSlot * _ShrubSegStride + seg];
+            else
+            {
+                [branch] if (s_ShrubFarOn)
+                {
+                    uint g = (uint)s_ShrubVar.firstSegment + seg;
+                    float4 l0 = f.q0, l1 = f.q1, u0, u1;
+                    float3 lp = f.pivot.xyz, up;
+                    if (s_ShrubFarLower > 0u) ShrubFarRead(s_ShrubFarLower, g, l0, l1, lp);
+                    u0 = l0; u1 = l1; up = lp;
+                    if (s_ShrubFarT > 0.0) ShrubFarRead(s_ShrubFarUpper, g, u0, u1, up);
+                    f.q0 = ShrubSnowQBlend(l0, u0, s_ShrubFarT); f.q1 = ShrubSnowQBlend(l1, u1, s_ShrubFarT);
+                    f.pivot = float4(lerp(lp, up, s_ShrubFarT), 0.0);
+                    f.q0Prev = f.q0; f.q1Prev = f.q1; f.pivotPrev = f.pivot;
+                }
+            }
             precise float4 a0 = prev ? f.q0Prev : f.q0;
             precise float4 a1 = prev ? f.q1Prev : f.q1;
             precise float3 ap = prev ? f.pivotPrev.xyz : f.pivot.xyz;

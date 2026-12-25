@@ -11,11 +11,12 @@ For each seed x view: render_side.py (white background, level orthographic camer
   outline       1 - IoU of the normalised silhouettes (the better of      0.25    1.5
                 as-is / mirrored: every seed leans its own way)
   masses        |ln((n + 1) / (n_t + 1))|                                 0.5     1.0
-  flatness      area-weighted mass underside flatness                    0.5     1.0
+  flatness      main-mass underside flatness (REPORT ONLY: noise at       0.5     0
+                240 px - fix round 1)
   ragged        area-weighted outline / hull perimeter                   0.4     1.0
   sky           sky share inside the crown hull                          0.1     1.0
-  crown_start   crown bottom / H                                         0.1     1.0
-  asym          |foliage right - left| / all                             0.1     0.5
+  crown_start   MAIN crown bottom / H (fix round 1)                      0.1     1.0
+  asym          |foliage right - left of the trunk base| / all           0.1     0.5
   offset        area-weighted |mass centre - trunk| / H                  0.05    0.5
   wide          area-weighted mass width / height                        0.5     0.5
 
@@ -29,7 +30,7 @@ sys.path.insert(0, HERE)
 import trace as tt  # noqa: E402
 
 TERMS = [  # name, scale, weight
-    ('outline', 0.25, 1.5), ('masses', 0.5, 1.0), ('flatness', 0.5, 1.0), ('ragged', 0.4, 1.0), ('sky', 0.1, 1.0),
+    ('outline', 0.25, 1.5), ('masses', 0.5, 1.0), ('flatness', 0.5, 0.0), ('ragged', 0.4, 1.0), ('sky', 0.1, 1.0),
     ('crown_start', 0.1, 1.0), ('asym', 0.1, 0.5), ('offset', 0.05, 0.5), ('wide', 0.5, 0.5)]
 
 

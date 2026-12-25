@@ -163,6 +163,8 @@ public sealed class ShrubSystem : IDisposable
     public int debugView;
     [Tooltip("The camera whose cull the stats come from, and whose eye picks the wind slots. Empty: stats from whichever camera culled last, slots from Camera.main.")]
     public Camera statsCamera;
+    // EditMode tests (Task 7k fix round 1): Tick steps the springs with its dt outside play mode too (default: dt 0 there)
+    [NonSerialized] public bool stepWhenNotPlaying;
     [Tooltip("Copy and read back the stats (two small CopyBuffers per frame + a readback twice a second). Off: no stats cost; Stats keeps its last value. GrassLab turns it on while the F1 HUD shows.")]
     public bool collectStats = true;
     // Berries and flowers (bramble plan 2026-12-22 Task 3): Materials/ShrubPartInstanced.mat (_SHRUB_PART + _SHRUB_INSTANCED).
@@ -198,6 +200,7 @@ public sealed class ShrubSystem : IDisposable
     readonly int _kStep, _kClear, _kInstCull, _kLeafCull, _kFinalize, _kTubeCull;
     readonly int _kPadArgs = -1, _kPadCull = -1, _kLeafCullTree = -1;   // Task 7d (-1: an old compute without them)
     readonly int _kFramePrev = -1;   // Task 7f fix round 1
+    readonly int _kSnowPose = -1;    // Task 7k fix round 1 (CSSnowPose)
 
     // variants (CPU)
     readonly List<ShrubData> _variants = new List<ShrubData>();
@@ -231,6 +234,21 @@ public sealed class ShrubSystem : IDisposable
     GraphicsBuffer _cuts, _slotBox, _segNext, _segRings;
     uint[] _rangeScratch = new uint[0];   // SetSegStart's packed ranges (grown once to the segment stride)
     bool _poseWarned;
+    // snow (Task 7k part 1): per-instance loads (ShrubSnowBook) and their GPU records (_ShrubSnow, float4 per instance
+    // since fix round 2: + the eased far load)
+    readonly ShrubSnowBook _snow;
+    GraphicsBuffer _snowBuf;
+    // fix round 1: per slot, a hand-back still ramping in (SHRUB_SLOT_FROMPOSE); the far trees' drooped rest poses
+    // (CSSnowPose: 3 levels x the total segments x 3 float4; a 3-float4 stub until a tree has snow) with the holds / bends
+    // they were built for; this frame's _ShrubSnowFar; the cull boxes' droop pad (m at scale 1) and the load it was made for
+    bool[] _slotFromPose;
+    // fix round 2: per slot, its frames' weight against the far pose the tree drew (0 -> 1 over SlotDrawSeconds after it
+    // is taken, back to 0 before it is freed; _WindSlots word 3, CSStep's drawW)
+    float[] _slotDraw;
+    GraphicsBuffer _snowPoseBuf;
+    bool _snowPosesBuilt;
+    float _snowPoseHolds = -1f, _snowPoseBends = -1f, _snowPoseGlobal = -1f, _snowPadLoad, _snowPad;
+    Vector4 _snowFar;
     // GPU
     GraphicsBuffer _variantBuf, _segments, _depthStart, _segVolume, _volumes, _leaves, _segState, _segFrames, _volState;
     GraphicsBuffer _instanceBuf, _windSlots, _listed, _partList, _leafIndices, _tubes;
@@ -318,6 +336,9 @@ public sealed class ShrubSystem : IDisposable
         kInstanceGround = Shader.PropertyToID("_InstanceGround"), kGroundLift = Shader.PropertyToID("_ShrubGroundLift"),
         kWindBend = Shader.PropertyToID("_ShrubWindBend"), kWindHz = Shader.PropertyToID("_ShrubWindHz"),
         kWindTurb = Shader.PropertyToID("_ShrubWindTurb"), kWindResp = Shader.PropertyToID("_ShrubWindResp"),
+        kSnow = Shader.PropertyToID("_ShrubSnow"), kTreeSnow = Shader.PropertyToID("_TreeSnow"),   // Task 7k
+        kSnowPose = Shader.PropertyToID("_ShrubSnowPose"), kSnowPoseRW = Shader.PropertyToID("_ShrubSnowPoseRW"),
+        kSnowFar = Shader.PropertyToID("_ShrubSnowFar"),   // Task 7k fix round 1
         kHiZ = Shader.PropertyToID("_ShrubHiZ"), kHiZViewProj = Shader.PropertyToID("_ShrubHiZViewProj"),
         kHiZSize = Shader.PropertyToID("_ShrubHiZSize"), kHiZMips = Shader.PropertyToID("_ShrubHiZMips"),
         kHiZParams = Shader.PropertyToID("_ShrubHiZParams"), kHiZCamFwd = Shader.PropertyToID("_ShrubHiZCamFwd"),
@@ -393,6 +414,7 @@ public sealed class ShrubSystem : IDisposable
                 _kLeafCullTree = _cs.FindKernel("CSLeafCullTree");
             }
             if (_cs.HasKernel("CSFramePrev")) _kFramePrev = _cs.FindKernel("CSFramePrev");
+            if (_cs.HasKernel("CSSnowPose")) _kSnowPose = _cs.FindKernel("CSSnowPose");
         }
         int cap = Mathf.Clamp(_settings.instanceCapacity, 1, 65535);
         _slotOf = new int[cap];
@@ -407,7 +429,10 @@ public sealed class ShrubSystem : IDisposable
         _slotReset = new bool[pool];
         _windSlotData = new uint[pool * 4];
         _book = new ShrubDrivenBook(cap, pool, 1);
+        _snow = new ShrubSnowBook(cap);
         _slotPosed = new bool[pool];
+        _slotFromPose = new bool[pool];
+        _slotDraw = new float[pool];
         _slotBoxPending = new bool[pool];
         _slotBoxData = new Vector4[pool * 2];
         RenderPipelineManager.beginCameraRendering += OnBeginCamera;
@@ -485,6 +510,7 @@ public sealed class ShrubSystem : IDisposable
             ShrubGround.InstanceGrid(_variants[variant], worldGround, pos, rot, scale).CopyTo(_groundData, id * ShrubGround.Grid.Float4s);
         }
         _slotOf[id] = -1;
+        _snow.Reset(id);   // Task 7k: a new instance (or a reused id) reads the global snow
         _aliveCount++;
         _dirty.Add(id);
         _boundsDirty = true;
@@ -502,6 +528,7 @@ public sealed class ShrubSystem : IDisposable
             if (ws >= 0 && ws < _slotBoxPending.Length && _slotBoxPending[ws]) { _slotBoxPending[ws] = false; SetSlotBox(ws, false, default); }
         }
         _book.Forget(id);
+        _snow.Reset(id);
         _alive[id] = false;
         var r = _instances[id];
         r.flags = 0u;
@@ -563,6 +590,7 @@ public sealed class ShrubSystem : IDisposable
             _slotPosed[s] = _instances[instance].windSlot == (uint)s;
             if (_slotPosed[s]) FreezePrev(s, instance);
         }
+        _snow.Refresh(instance, PoseCarries(instance));   // Task 7k: only a posed slot carries a load (fix round 1)
         return true;
     }
 
@@ -577,12 +605,15 @@ public sealed class ShrubSystem : IDisposable
             _slotReset[s] = true;
             _slotAge[s] = 0f;
             _slotLeave[s] = -1f;
+            _slotFromPose[s] = _slotPosed[s];   // Task 7k fix round 1: the driven pose is in the frames: seed from it
+            _slotDraw[s] = _slotPosed[s] ? 1f : 0f;   // fix round 2: a hand-back starts from its pose, not the far one
             _slotPosed[s] = false;
             // fix round 1: the box, the instance's slot and the bark-LOD centre change together at the Step that resets
             // the slot to rest (until then the slot still holds the driven pose, which the driven box covers)
             _slotBoxPending[s] = true;
         }
         if (!keepCut) ClearCut(instance);
+        _snow.Refresh(instance, false);   // Task 7k: back in the wind, no pose carries the load (fix round 1)
     }
 
     // The driven pose: frames[0..frameCount) = the variant's local segments 0.., vols[0..volCount) its volumes (caller-owned
@@ -614,6 +645,7 @@ public sealed class ShrubSystem : IDisposable
             _one[0] = r;
             _instanceBuf.SetData(_one, 0, instance, 1);   // now: this frame's cull already draws the pose
         }
+        _snow.Refresh(instance, true);   // Task 7k fix round 1: posed now, so the pose may carry the load
     }
 
     // A cut record for the instance (its own if it has one), every range (0, 1). False when the pool (CutPool) is full.
@@ -679,6 +711,7 @@ public sealed class ShrubSystem : IDisposable
             Array.Copy(_groundData, instance * ShrubGround.Grid.Float4s, _groundData, id * ShrubGround.Grid.Float4s, ShrubGround.Grid.Float4s);
         if (!ReserveCut(id)) { RemoveInstance(id); return -1; }
         _book.AddPiece(instance, id);
+        _snow.Copy(instance, id, false);   // Task 7k: the piece keeps its source's snow; no pose yet (fix round 1)
         return id;
     }
 
@@ -709,7 +742,147 @@ public sealed class ShrubSystem : IDisposable
     public bool IsDriven(int instance) => Alive(instance) && _book.IsDriven(instance, _slotOf);
     public int PieceSource(int instance) => _book.SourceOf(instance);
 
+    // ---- snow on trees (GPU trees plan Task 7k part 1; agreed with the weather session, SNOW_RULES.md) ----------------
+    // SetSnow           the instance's load, kg/m2 of crown from above (what the plant holds, already limited by the
+    //                   caller); negative = the global shader float _TreeSnow (the weather session sets it; this class only
+    //                   reads it). Every instance starts at the global. Standing instances and pieces (AddPiece) alike; a
+    //                   piece starts with its source's value. Unknown / removed ids and non-finite values are ignored.
+    //                   Call on change (it is free when the value is the same); uploaded once per Tick.
+    // SetSnowFromPose   on: while the instance is driven (SetDriven) or a piece, each segment's load is its uploaded
+    //                   frame's pivotPrev.w (0 is a valid load: a limb that has shed), in place of SetSnow's. The record
+    //                   layout is unchanged. Off (default): SetSnow's.
+    // Undriven trees droop by ShrubSnowDroop in CSStep (one more wind-spring target, eased in, springs back); driven
+    // instances get no droop from here (their pose carries it). ShrubSpecies.snowBends is the species' bends.
+    public const float SnowGlobal = ShrubSnowBook.Global;
+
+    public void SetSnow(int instance, float kgPerM2)
+    {
+        if (_disposed || !Alive(instance)) return;
+        _snow.Set(instance, kgPerM2);
+    }
+
+    public void SetSnowFromPose(int instance, bool on)
+    {
+        if (_disposed || !Alive(instance)) return;
+        _snow.SetFromPose(instance, on, PoseCarries(instance));
+    }
+
+    // As set (kg/m2, or SnowGlobal) / as asked; the GPU record (x load, y 1 = the pose carries it now).
+    public float SnowOf(int instance) => Alive(instance) ? _snow.Load(instance) : SnowGlobal;
+    public bool SnowFromPose(int instance) => Alive(instance) && _snow.FromPose(instance);
+    public Vector2 SnowRecord(int instance) => Alive(instance) ? (Vector2)_snow.Records[instance] : new Vector2(SnowGlobal, 0f);
+    // fix round 2: the whole GPU record (z the far load as eased, < 0 = settled on the global; w its rate)
+    public Vector4 SnowFarRecord(int instance) => Alive(instance) ? _snow.Records[instance] : ShrubSnowBook.Default;
+    public int SnowEasing => _snow.Easing;   // far loads still easing (tests / stats)
+
+    void UploadSnow()
+    {
+        if (_snowBuf == null || _snow.Dirty.Count == 0) return;
+        if (_snow.Dirty.Count > 64) _snowBuf.SetData(_snow.Records);
+        else foreach (int i in _snow.Dirty) _snowBuf.SetData(_snow.Records, i, i, 1);
+        _snow.ClearDirty();
+    }
+
     bool Alive(int instance) => instance >= 0 && instance < _instances.Count && _alive[instance];
+
+    // Task 7k fix round 1: the instance's frames are its driven pose (pinned and uploaded): only then can its pose carry
+    // the load. A newly taken slot holds the previous occupant's frames until the first UploadPose; a piece whose
+    // SetDriven failed has no frames.
+    bool PoseCarries(int instance)
+    {
+        if (!Alive(instance)) return false;
+        int s = _slotOf[instance];
+        return s >= 0 && _book.Pinned(s) && _slotPosed[s];
+    }
+
+    // ---- far trees under snow (Task 7k fix round 1) -------------------------------------------------------------------
+    // A tree without a wind slot draws its variant's drooped rest pose (CSSnowPose: levels 1..3 at holds x 1/3, 2/3, 1 and
+    // level 4 at the global, scale 1, object -y down; Shrub.shader / ShrubSlotFrameRO: a tree on the global draws level 4,
+    // one with its own load blends the two stored levels around its eased far load, fix round 2). Built on the GPU once a tree has snow; all four
+    // rebuilt when the species' holds or bends change (> 1 %) or the variants are repacked, level 4 alone when the global
+    // moves by more than SnowPoseGlobalStep kg/m2 (one small dispatch); the cull pad (the largest drooped end shift, CPU
+    // ShrubWindModel.SnowPoseShift at 2 x the heaviest load seen) when that load grows past 10 %. No snow anywhere (the
+    // global and every record 0): _ShrubSnowFar.x = 0, nothing is built or read.
+    public const float SnowPoseGlobalStep = 0.05f;   // kg/m2 (~1 cm at a 25 kg pine's tips): what a slot may start off by
+    public const uint SlotFromPose = 4u;   // = SHRUB_SLOT_FROMPOSE (_WindSlots word 1)
+    float SnowBends => _species != null ? Mathf.Clamp01(_species.snowBends) : 0f;
+    float SnowHolds => _species != null ? Mathf.Max(0f, _species.snowHolds) : 0f;
+
+    // The global _TreeSnow as this species takes it (ShrubSnowDroop.GlobalLoad; bare 0 for now), kg/m2.
+    public float GlobalSnowLoad
+    {
+        get
+        {
+            float raw = Shader.GetGlobalFloat(kTreeSnow);
+            return raw > 0f && raw < 1e6f ? ShrubSnowDroop.GlobalLoad(raw, SnowHolds, 0f) : 0f;   // unset / NaN / absurd = 0
+        }
+    }
+
+    // _ShrubSnowFar for this frame: x holds (0 = off), y the capped global, z total segments, w the cull pad (m at scale 1).
+    Vector4 SnowFar()
+    {
+        float holds = SnowHolds, bends = SnowBends, global = GlobalSnowLoad;
+        bool on = bends > 0f && holds > 0f && (global > 0f || _snow.Loaded > 0) && _kSnowPose >= 0 && _segments != null
+                  && _variantBuf != null && _snowPoseBuf != null && EnsureSnowPoses(holds, bends, global);
+        _snowFar = new Vector4(on ? holds : 0f, on ? _snowPoseGlobal : 0f, on ? _segments.count : 0f, on ? _snowPad : 0f);
+        return _snowFar;
+    }
+
+    // = CSStep's s_farOn for instance i this frame (ShrubSnowFarBindRec on its record and _ShrubSnowFar)
+    bool SlotFarOn(int i) => _snowFar.x > 0f && i >= 0 && i < _snow.Capacity
+                             && ShrubSnowDroop.FarBindRec(_snow.Records[i], _snowFar.y, _snowFar.x, out _, out _, out _);
+
+    public bool SnowPosesBuilt => _snowPosesBuilt;   // tests / stats
+    public GraphicsBuffer SnowPoses => _snowPosesBuilt ? _snowPoseBuf : null;   // 3 float4 per (level, segment); tests
+    public float SnowPad => _snowPad;
+    public int SnowPoseBytes => _snowPosesBuilt && _snowPoseBuf != null ? _snowPoseBuf.count * 16 : 0;
+
+    bool EnsureSnowPoses(float holds, float bends, float global)
+    {
+        int total = _segments.count;
+        int need = Mathf.Max(3, ShrubSnowDroop.PoseStored * total * 3);
+        bool rebuild = !_snowPosesBuilt || _snowPoseBuf.count != need
+                       || Mathf.Abs(holds - _snowPoseHolds) > 0.01f * Mathf.Max(1f, _snowPoseHolds) || Mathf.Abs(bends - _snowPoseBends) > 0.01f;
+        bool globalOnly = !rebuild && Mathf.Abs(global - _snowPoseGlobal) > SnowPoseGlobalStep;
+        if (rebuild || globalOnly)
+        {
+            if (_snowPoseBuf.count != need) { _snowPoseBuf.Release(); _snowPoseBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, need, 16); }
+            int maxDepth = 0;
+            foreach (var v in _packed.variants) maxDepth = Mathf.Max(maxDepth, v.depthCount);
+            var cmd = _snowCmd ??= new CommandBuffer { name = "ShrubSystem snow poses" };
+            cmd.Clear();
+            cmd.SetComputeIntParam(_cs, kMaxDepth, maxDepth);
+            cmd.SetComputeVectorParam(_cs, kWindResp, new Vector4(0f, 0f, 0f, bends));   // SHRUB_SNOW_BENDS
+            // w: the first level to build (4 = the global level alone)
+            cmd.SetComputeVectorParam(_cs, kSnowFar, new Vector4(holds, global, total, globalOnly ? ShrubSnowDroop.PoseGlobal : 1f));
+            cmd.SetComputeBufferParam(_cs, _kSnowPose, kVariants, _variantBuf);
+            cmd.SetComputeBufferParam(_cs, _kSnowPose, kSegments, _segments);
+            cmd.SetComputeBufferParam(_cs, _kSnowPose, kDepthStart, _depthStart);
+            cmd.SetComputeBufferParam(_cs, _kSnowPose, kSnowPoseRW, _snowPoseBuf);
+            cmd.DispatchCompute(_cs, _kSnowPose, _packed.variants.Length, 1, 1);   // one group per variant
+            Graphics.ExecuteCommandBuffer(cmd);
+            _snowPosesBuilt = true;
+            _snowPoseHolds = holds; _snowPoseBends = bends; _snowPoseGlobal = global;
+            SnowPoseBuilds++;
+        }
+        float padLoad = 2f * Mathf.Max(holds, Mathf.Max(_snow.MaxLoadSet, global));
+        if (rebuild || padLoad > _snowPadLoad * 1.1f)
+        {
+            float pad = 0f;
+            foreach (var d in _variants) pad = Mathf.Max(pad, ShrubWindModel.SnowPoseShift(d, padLoad, bends));
+            if (pad != _snowPad) _boundsDirty = true;
+            _snowPad = pad; _snowPadLoad = padLoad;
+        }
+        return true;
+    }
+    CommandBuffer _snowCmd;
+    public int SnowPoseBuilds { get; private set; }
+
+    void BindSnow(CommandBuffer cmd, int k)
+    {
+        cmd.SetComputeBufferParam(_cs, k, kSnow, _snowBuf);
+        cmd.SetComputeBufferParam(_cs, k, kSnowPose, _snowPoseBuf);
+    }
 
     Bounds RestBox(int instance)
     {
@@ -786,6 +959,11 @@ public sealed class ShrubSystem : IDisposable
             _windSlots = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _instanceOfSlot.Length, 16);
             _slotBox = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _slotBoxData.Length, 16);   // Task 7f
             _slotBox.SetData(_slotBoxData);
+            _snowBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _snow.Capacity, 16);   // Task 7k (float4: fix round 2)
+            _snowBuf.SetData(_snow.Records);
+            _snow.ClearDirty();
+            _snowPoseBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3, 16);   // fix round 1: a stub until snow
+            _snowPoseBuf.SetData(new Vector4[3]);
             // the tip clamp's ground grids (a 5-float4 stub when the species has none: bound, never read)
             int groundN = _groundLift > 0f ? cap * ShrubGround.Grid.Float4s : ShrubGround.Grid.Float4s;
             _groundBuf = new GraphicsBuffer(GraphicsBuffer.Target.Structured, groundN, 16);
@@ -815,12 +993,14 @@ public sealed class ShrubSystem : IDisposable
         if (_variantsDirty) RebuildVariantBuffers();
         if (_boundsDirty) RecomputeBounds();
         UploadDirty();
+        UploadSnow();
         EnsureDrawnPool();
         return _segments != null;
     }
 
     void RebuildVariantBuffers()
     {
+        _snowPosesBuilt = false;   // Task 7k fix round 1: the drooped rest poses follow the variants
         _variantsDirty = false;
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
         R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves); R(ref _lobes);
@@ -1012,14 +1192,14 @@ public sealed class ShrubSystem : IDisposable
             // a driven pose is NOT kept (agreed with the consumer): Frames returns null for the driven instance until its
             // next UploadPose, which is the tool's signal to upload again
             int ps = _slotOf[i];
-            if (_book.Pinned(ps)) _slotPosed[ps] = false;
+            if (_book.Pinned(ps)) { _slotPosed[ps] = false; _snow.Refresh(i, false); }
             else _slotOf[i] = -1;
             var r = _instances[i]; r.windSlot = ShrubInstance.RestPose; _instances[i] = r;
             _dirty.Add(i);
         }
         for (int s = 0; s < _instanceOfSlot.Length; s++)
         {
-            _slotAge[s] = 0f; _slotLeave[s] = -1f; _slotReset[s] = false;
+            _slotAge[s] = 0f; _slotLeave[s] = -1f; _slotReset[s] = false; _slotFromPose[s] = false; _slotDraw[s] = 0f;
             if (!_book.Pinned(s)) _instanceOfSlot[s] = -1;
         }
     }
@@ -1043,6 +1223,7 @@ public sealed class ShrubSystem : IDisposable
             var r = _instances[i];
             var b = ShrubSystemCpu.InstanceBounds(_variantRest[(int)r.variant], _positions[i],
                 new Quaternion(r.rotation.x, r.rotation.y, r.rotation.z, r.rotation.w), r.posScale.w);
+            if (_snowPad > 0f) b.Expand(2f * _snowPad * r.posScale.w);   // Task 7k fix round 1: the droop (= CSInstanceCull)
             if (!any) { _allBounds = b; any = true; } else _allBounds.Encapsulate(b);
         }
         // driven poses (Task 7f fix round 1): their boxes, not only the rest ones, or worldBounds could cull the draw
@@ -1082,12 +1263,16 @@ public sealed class ShrubSystem : IDisposable
         if (_disposed) return;
         if (!drawEnabled) { _freezeNext = true; SegmentsStepped = 0; return; }
         if (!EnsureGpu()) return;
+        // fix round 2: the far trees' own loads ease as the slots' do (by the step's dt; none this frame = land at once)
+        bool stepping = windStep && !_freezeNext && (Application.isPlaying || stepWhenNotPlaying);
+        _snow.Ease(stepping ? Mathf.Min(Mathf.Max(0f, dt), ShrubWindModel.MaxDt) : 0f, GlobalSnowLoad);   // O(easing)
+        SnowFar();   // Task 7k fix round 1: builds the far trees' poses once a tree has snow (also without wind slots)
         // windStep off (key 5): one frozen step (dt = 0: every Prev = now), then none until it is back on; slots stay put
         if (windStep || !_windFrozen || _freezeNext)
         {
             if (windStep) AssignSlots(dt);
             UploadDirty();
-            Step(windStep && !_freezeNext && Application.isPlaying ? dt : 0f);
+            Step(windStep && !_freezeNext && (Application.isPlaying || stepWhenNotPlaying) ? dt : 0f);
             _freezeNext = false;
             _windFrozen = !windStep;
         }
@@ -1119,7 +1304,13 @@ public sealed class ShrubSystem : IDisposable
             r.windSlot = s >= 0 ? (uint)s : ShrubInstance.RestPose;
             _instances[i] = r;
             _dirty.Add(i);
-            if (s >= 0) _slotReset[s] = true;   // a new occupant starts from rest
+            if (s >= 0)
+            {
+                // a new occupant starts from its far pose: the frames ease from it first, then the wind ramps in (snow
+                // fix round 2, ShrubSystemCpu.SlotStartAge)
+                _slotReset[s] = true; _slotFromPose[s] = false; _slotDraw[s] = 0f;
+                _slotAge[s] = ShrubSystemCpu.SlotStartAge(SlotFarOn(i));
+            }
         }
     }
 
@@ -1143,10 +1334,16 @@ public sealed class ShrubSystem : IDisposable
                 _slotReset[s] = true;
             }
             float ramp = ShrubSystemCpu.SlotRamp(_slotAge[s], _slotLeave[s]);   // in over 1 s, out over 1 s before release
+            // snow fix round 2: the frames' ease from the far pose (word 3)
+            _slotDraw[s] = ShrubSystemCpu.SlotDrawStep(_slotDraw[s], _slotLeave[s], dt);
+            float drawW = ShrubSystemCpu.SlotDrawWeight(_slotDraw[s]);
             _windSlotData[4 * active + 0] = (uint)i;
-            _windSlotData[4 * active + 1] = _slotReset[s] ? ShrubDrivenBook.SlotReset : 0u;   // flags (SlotDriven: never listed)
+            _windSlotData[4 * active + 1] = (_slotReset[s] ? ShrubDrivenBook.SlotReset : 0u)   // flags (SlotDriven: never listed)
+                                          | (_slotFromPose[s] ? SlotFromPose : 0u);
+            // a hand-back takes the exact droop until its wind is in (then far / exact blend by the ramp, as any slot)
+            if (_slotFromPose[s] && (ramp >= 1f || _slotLeave[s] >= 0f)) _slotFromPose[s] = false;
             _windSlotData[4 * active + 2] = (uint)BitConverter.SingleToInt32Bits(ramp);
-            _windSlotData[4 * active + 3] = 0u;
+            _windSlotData[4 * active + 3] = (uint)BitConverter.SingleToInt32Bits(drawW);
             _slotReset[s] = false;
             segs += _variants[(int)_instances[i].variant].Segments.Length;
             active++;
@@ -1180,11 +1377,21 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeFloatParam(cs, kGroundLift, _groundLift);
         // and the species' wind response (bramble wind pass 2026-12-22): 0, 0 = the shared constants (the hazel)
         ShrubWindResponse.From(_species != null ? _species.build : null).Uniforms(out Vector4 windBend, out Vector4 windHz, out Vector4 windTurb, out Vector4 windResp);
+        // snow (Task 7k) in the spare lanes: z the global load (the weather session's _TreeSnow, read here), w the bends
+        Vector4 far = SnowFar();
+        // the global, capped by the species' holds (fix round 1); with the far poses on, the one their level 4 was built at
+        // (within SnowPoseGlobalStep of it), so a slot and a far tree on the global agree
+        windResp.z = far.x > 0f ? far.y : GlobalSnowLoad;
+        windResp.w = SnowBends;
+        UploadSnow();
+        cmd.SetComputeVectorParam(cs, kSnowFar, far);
+        cmd.SetComputeBufferParam(cs, _kStep, kSnowPose, _snowPoseBuf);
         cmd.SetComputeVectorParam(cs, kWindBend, windBend);
         cmd.SetComputeVectorParam(cs, kWindHz, windHz);
         cmd.SetComputeVectorParam(cs, kWindTurb, windTurb);
         cmd.SetComputeVectorParam(cs, kWindResp, windResp);
         cmd.SetComputeBufferParam(cs, _kStep, kInstanceGround, _groundBuf);
+        cmd.SetComputeBufferParam(cs, _kStep, kSnow, _snowBuf);
         cmd.SetComputeTextureParam(cs, _kStep, kWindTex, windTex);
         cmd.SetComputeBufferParam(cs, _kStep, kWindSlots, _windSlots);
         cmd.SetComputeBufferParam(cs, _kStep, kInstances, _instanceBuf);
@@ -1383,6 +1590,7 @@ public sealed class ShrubSystem : IDisposable
             cmd.SetComputeBufferParam(cs, _kPadCull, kSegments, _segments);
             cmd.SetComputeBufferParam(cs, _kPadCull, kVolumes, _volumes);
             cmd.SetComputeBufferParam(cs, _kPadCull, kSegFramesRO, _segFrames);
+            BindSnow(cmd, _kPadCull);
             cmd.SetComputeBufferParam(cs, _kPadCull, kCounters, counters);
             cmd.SetComputeBufferParam(cs, _kPadCull, kListed, _listed);
             cmd.SetComputeBufferParam(cs, _kPadCull, kPadBounds, padBounds);
@@ -1397,6 +1605,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, k, kVolumes, _volumes);
         cmd.SetComputeBufferParam(cs, k, kLeaves, records);
         cmd.SetComputeBufferParam(cs, k, kSegFramesRO, _segFrames);
+        BindSnow(cmd, k);
         cmd.SetComputeBufferParam(cs, k, kVolStateRO, _volState);
         cmd.SetComputeBufferParam(cs, k, kCounters, counters);
         cmd.SetComputeBufferParam(cs, k, kPartList, list);
@@ -1477,6 +1686,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeIntParams(cs, kDispatchInit, Set4(_i4Dispatch, leafGroups, tubes ? (p.maxTubes + 63) / 64 : 0, (p.volStride + 63) / 64, 0));
         cmd.SetComputeVectorParam(cs, kBarkLod, BarkLodParams());
         cmd.SetComputeVectorParam(cs, kEye, eye);
+        cmd.SetComputeVectorParam(cs, kSnowFar, SnowFar());   // Task 7k fix round 1 (x 0: off, nothing read)
         cmd.SetComputeVectorParam(cs, kThin, ThinParams());
         cmd.SetComputeVectorArrayParam(cs, kFrustum, _planeVec);
         cmd.SetComputeVectorParam(cs, kSun, new Vector4(sun.x, sun.y, sun.z, leafCast || barkCast ? 1f : 0f));
@@ -1507,6 +1717,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, _kInstCull, kPartList, _partList);
         cmd.SetComputeBufferParam(cs, _kInstCull, kListed, _listed);
         cmd.SetComputeBufferParam(cs, _kInstCull, kSlotBox, _slotBox);   // driven boxes (Task 7f)
+        BindSnow(cmd, _kInstCull);   // Task 7k fix round 1: the droop pad
         cmd.DispatchCompute(cs, _kInstCull, (_instances.Count + 63) / 64, 1, 1);
         if (prep && (leaves || cardsOn))
         {
@@ -1534,6 +1745,7 @@ public sealed class ShrubSystem : IDisposable
             cmd.SetComputeBufferParam(cs, _kLeafCull, kVolumes, _volumes);
             cmd.SetComputeBufferParam(cs, _kLeafCull, kLeaves, _leaves);
             cmd.SetComputeBufferParam(cs, _kLeafCull, kSegFramesRO, _segFrames);
+            BindSnow(cmd, _kLeafCull);
             cmd.SetComputeBufferParam(cs, _kLeafCull, kCounters, _counters);
             cmd.SetComputeBufferParam(cs, _kLeafCull, kPartList, _partList);
             cmd.SetComputeBufferParam(cs, _kLeafCull, kListed, _listed);
@@ -1552,6 +1764,7 @@ public sealed class ShrubSystem : IDisposable
             cmd.SetComputeBufferParam(cs, _kTubeCull, kSegments, _segments);
             cmd.SetComputeBufferParam(cs, _kTubeCull, kTubes, _tubes);
             cmd.SetComputeBufferParam(cs, _kTubeCull, kSegFramesRO, _segFrames);
+            BindSnow(cmd, _kTubeCull);
             cmd.SetComputeBufferParam(cs, _kTubeCull, kCounters, _counters);
             cmd.SetComputeBufferParam(cs, _kTubeCull, kPartList, _partList);
             cmd.SetComputeBufferParam(cs, _kTubeCull, kListed, _listed);
@@ -1602,6 +1815,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, _kLeafCull, kVolumes, _volumes);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kLeaves, _cards);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kSegFramesRO, _segFrames);
+        BindSnow(cmd, _kLeafCull);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kCounters, _cardCounters);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kPartList, _cardList);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kListed, _listed);
@@ -1640,6 +1854,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, _kLeafCull, kVolumes, _volumes);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kLeaves, _cores);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kSegFramesRO, _segFrames);
+        BindSnow(cmd, _kLeafCull);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kCounters, _coreCounters);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kPartList, _coreList);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kListed, _listed);
@@ -1682,6 +1897,7 @@ public sealed class ShrubSystem : IDisposable
         cmd.SetComputeBufferParam(cs, _kLeafCull, kVolumes, _volumes);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kLeaves, _parts);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kSegFramesRO, _segFrames);
+        BindSnow(cmd, _kLeafCull);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kCounters, _partCounters);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kPartList, _berryList);
         cmd.SetComputeBufferParam(cs, _kLeafCull, kListed, _listed);
@@ -1766,6 +1982,9 @@ public sealed class ShrubSystem : IDisposable
         m.SetBuffer(kCuts, _cuts);   // tree bark (Task 7f; read only by _SHRUB_DRYWOOD + _SHRUB_INSTANCED)
         m.SetBuffer(kSegNext, _segNext);
         m.SetBuffer(kSegRings, _segRings);
+        m.SetBuffer(kSnow, _snowBuf);          // Task 7k fix round 1: the far trees' drooped rest poses
+        m.SetBuffer(kSnowPose, _snowPoseBuf);
+        m.SetVector(kSnowFar, _snowFar);
         m.SetInteger(kShSegStride, _packed.segStride);
         m.SetInteger(kShVolStride, _packed.volStride);
         m.SetVector(kEye, eye);
@@ -2211,7 +2430,7 @@ public sealed class ShrubSystem : IDisposable
         void R(ref GraphicsBuffer b) { b?.Release(); b = null; }
         if (_barkCutMat != null) { if (Application.isPlaying) UnityEngine.Object.Destroy(_barkCutMat); else UnityEngine.Object.DestroyImmediate(_barkCutMat); _barkCutMat = null; }
         R(ref _variantBuf); R(ref _segments); R(ref _depthStart); R(ref _segVolume); R(ref _volumes); R(ref _leaves); R(ref _lobes);
-        R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _instanceBuf); R(ref _windSlots); R(ref _listed); R(ref _groundBuf);
+        R(ref _segState); R(ref _segFrames); R(ref _volState); R(ref _instanceBuf); R(ref _windSlots); R(ref _listed); R(ref _groundBuf); R(ref _snowBuf); R(ref _snowPoseBuf);
         R(ref _partList); R(ref _leafIndices); R(ref _tubes); R(ref _counters);
         for (int b = 0; b < _tubeIdx.Length; b++) R(ref _tubeIdx[b]);
         R(ref _args); R(ref _dispatch); R(ref _dispatchArgs);
@@ -2221,7 +2440,7 @@ public sealed class ShrubSystem : IDisposable
         R(ref _cores); R(ref _coreBind); R(ref _coreVariantBuf); R(ref _coreList); R(ref _coreCounters); R(ref _coreArgs); R(ref _coreIndices);
         R(ref _cards); R(ref _cardVariantBuf); R(ref _cardList); R(ref _cardCounters); R(ref _cardArgs); R(ref _statsCardCounters);
         R(ref _drawn); R(ref _padFlags); R(ref _padBoundsLeaf); R(ref _padBoundsCard); R(ref _cuts); R(ref _slotBox); R(ref _segNext); R(ref _segRings);
-        _windCmd?.Release(); _windCmd = null;
+        _windCmd?.Release(); _windCmd = null; _snowCmd?.Release(); _snowCmd = null;
         _cullCmd?.Release(); _cullCmd = null;
         foreach (var d in _variants)
         {

@@ -230,6 +230,8 @@ SPECIES['OakTree']['species'].update(
     clumpFacing=V(0.0, 0.45),               # Task 7h: twig cards keep their direction near; toward the eye far out (fill)
     clumpUnderAo=0.5,
     clumpCrownBlend=0.35,
+    snowBends=0.55,                         # Task 7k: ShrubSnowDroop bends (= the weather session's PlantSnow.Oak)
+    snowHolds=24.0,                         # Task 7k fix 1: kg/m2 the crown holds (caps the global _TreeSnow)
 )
 
 # Task 7i (SpeedTree's wood methods; the user 2026-12-24: "go with all of these"): joint bark blend, close-up bark
@@ -315,6 +317,8 @@ PINE_SPECIES = dict(
     clumpFacing=V(0.0, 0.2),                   # fronds lie in their pad plane: only a little toward the eye far out
     clumpUnderAo=0.4,                          # strong underside darkening
     clumpCrownBlend=0.35,
+    snowBends=0.95,                            # Task 7k: ShrubSnowDroop bends (= the weather session's PlantSnow pine)
+    snowHolds=25.0,                            # Task 7k fix 1: kg/m2 the crown holds (caps the global _TreeSnow)
 )
 
 PINE_BUILD = dict(
@@ -582,9 +586,9 @@ for _name, _entry in (
          # LA1 35) and ending in one big rounded mass - side shoots on nearly every segment (LP 0.95) into big pads (PR 2.6)
          # the fronds fill; dark gaps between the clumps. Crown base CB 0.64 so even the lowest limb's droop stays above
          # half the height; CONE 0.15 keeps the upper-middle widest. Crown normals per clump (crownLobeRadius 1.8).
-         # Task 7m (traced from the photo, Tools~/TreeTrace, tuned against score.py): crown base CB 0.64 -> 0.5 (the trace's
-         # crown starts at 0.37 H: the lowest shelves hang below the base), whorls of 1-3 limbs (WMAX 2 -> 3: more shelves)
-         dict(R0=1, AGE0=0.3, AGE1=1, S0=0.8, S1=0.6, HT=22, TN0=20, TN1=23, TW=1.05, TT=0.94, TK=4, TUP=1.0, CB=0.5, WE=2,
+         # Task 7m (traced from the photo, Tools~/TreeTrace, tuned against score.py): whorls of 1-3 limbs (WMAX 2 -> 3: more
+         # shelves). Fix round 1: CB back to 0.64 - the photo's MAIN crown starts at 0.53 H (its 0.37 H tufts are one low spray)
+         dict(R0=1, AGE0=0.3, AGE1=1, S0=0.8, S1=0.6, HT=22, TN0=20, TN1=23, TW=1.05, TT=0.94, TK=4, TUP=1.0, CB=0.64, WE=2,
               WMIN=1, WMAX=3, AZC=0, AZS=360, AZH=2, STUB=0.12, BW=0.45, BL=0.26, BLT=0.14, CONE=0.15, LA0=58, LA1=35,
               BK=14, BBD=30, SAG=3, UPT=12, LP=0.95, PR=2.6, APX=10, APD=0, BAL=0, AZB=180, LTP=0.88, LSEG=1.0,
               IL0=0.7, IL1=1.35, WSK=0.0, LONE=0.0, AZJ=0.9, WSP=0.3, SV0=1.0),
@@ -602,7 +606,7 @@ for _name, _entry in (
                     # volume (the user: "there is none of that cloudy texture")
                     crownNormalBlend=0.8, crownPuffiness=0.3, crownLobeRadius=2.6, **CLOUD, cloudUpBias=0.35,
                     # Task 7m (the user: "too round and it doesn't read as pine"): layered, flat-bottomed, ragged masses -
-                    # coordinate descent on the trace score (seeds 1-4, views 0/90): 0.995 -> 0.724
+                    # coordinate descent on the trace score (seeds 1-4, views 0/90; fix round 1 scorer): 0.972 -> 0.775
                     cloudInflate=0.95, cloudThickness=1.0, cloudFlatBase=0.7, cloudLayerGap=4, cloudRagged=0.5)),
 ):
     SPECIES[_name] = _entry
@@ -645,6 +649,8 @@ SPECIES['OliveTree'] = dict(
         clumpFacing=V(0.2, 0.7),
         clumpUnderAo=0.5,
         clumpCrownBlend=0.35,
+        snowBends=0.3,                         # Task 7k: ShrubSnowDroop bends (= the weather session's PlantSnow olive)
+        snowHolds=18.0,                        # Task 7k fix 1: kg/m2 the crown holds (caps the global _TreeSnow)
         callusDarken=0.3,                      # round 4: the lip creases read dark
         holeDarken=0.65,                       # fix round 1: knot-hole sockets and cavity floors (DarkMark) 65 % darker, whatever the bark height
         # Task 7i bark (round 4): close-up displacement + parallax on the oak's fissured set (olive bark: finer, shallower

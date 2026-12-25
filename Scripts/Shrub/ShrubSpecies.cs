@@ -152,6 +152,13 @@ public class ShrubSpecies : ScriptableObject
     [Range(0f, 1f)] public float clumpUnderAo = 0.5f;
     [Tooltip("Clump cards: share of the crown's ellipsoid normal mixed into the pad normal (the mass reads as one crown).")]
     [Range(0f, 1f)] public float clumpCrownBlend = 0.35f;
+    // GPU trees plan Task 7k (snow on trees): ShrubSnowDroop's bends for this species' undriven trees (ShrubSystem's CSStep).
+    // The weather session's PlantSnow.bends is its copy of the same number: change both together.
+    [Header("Snow (Task 7k)")]
+    [Tooltip("How far the limbs give under snow, 0 stiff .. 1 limp (ShrubSnowDroop's bends): pine 0.95, oak 0.55, olive 0.3, hazel / bramble 1. Thick limbs stay stiff whatever this is (r^3).")]
+    [Range(0f, 1f)] public float snowBends = 1f;
+    [Tooltip("kg/m2 of crown the species holds (fix round 1): caps the global _TreeSnow (ShrubSnowDroop.GlobalLoad) and is the heaviest of the far trees' drooped rest poses. Pine 25, oak 24, olive 18, hazel / bramble 14. SetSnow values are not capped.")]
+    [Min(0f)] public float snowHolds = 14f;
     public bool UsesTreeLeaf => leafShape != ShrubLeafShape.Blade;
 
     void OnValidate()

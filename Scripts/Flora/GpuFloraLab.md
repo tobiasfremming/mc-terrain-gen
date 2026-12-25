@@ -21,6 +21,7 @@ Open the scene and press Play. The camera starts flying over the garden (the ove
 | J / K / F3 | shrubs and trees on/off, shrub debug view, shrub path (renderers -> system mesh -> system tubes; trees follow) |
 | O / P | oaks / pines on/off (A/B a tree set for GPU ms in F1) |
 | T / M / G | thatch, mixed-meadow plot, gust particles |
+| Y | lab snow on the trees (`labSnow`, Task 7k): off / 0 / 4 / 12 / 25 kg/m2 per tree instance (ShrubSystem.SetSnow, system path); off = the global `_TreeSnow` |
 | R | rebuild every bed and the plot from the current assets (inspector edits of a layer asset show up) |
 | N | write a note on the plant in view (also: the "note" button under a label while the cursor is free, Esc) |
 

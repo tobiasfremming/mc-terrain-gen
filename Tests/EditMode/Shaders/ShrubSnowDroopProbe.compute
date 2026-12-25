@@ -1,0 +1,44 @@
+// Test probe for ShrubSnowTests.Twins_HlslMatchesCSharp (GPU trees plan Task 7k): the HLSL twins of ShrubSnowDroop.cs
+// (ShrubSnowDroopAngle, ShrubSnowDroopTurn, and ShrubSystem's ShrubSnowDroopLocal / ShrubSnowLoadOf) on a list of cases.
+#pragma kernel CSMain
+#pragma kernel CSHang
+
+#include "Assets/TerrainGen/Shaders/Compute/ShrubSnowDroop.hlsl"
+
+// per case, 5 float4: (load, bends, radius, length) | (restDir, level) | (dirAfterParent, scale) | instRot | q0
+StructuredBuffer<float4> _ProbeIn;
+// per case, 3 float4: (Angle, Turn(dirAfterParent, restDir, Angle)) | (Local, LoadOf(case)) | (Turn(dirAfterParent, restDir, length), 0)
+RWStructuredBuffer<float4> _ProbeOut;
+uint _ProbeCount;
+
+[numthreads(64, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ProbeCount) return;
+    uint i = id.x * 5u;
+    float4 a = _ProbeIn[i], b = _ProbeIn[i + 1u], c = _ProbeIn[i + 2u], qi = _ProbeIn[i + 3u], q0 = _ProbeIn[i + 4u];
+    uint level = (uint)b.w;
+    float ang = ShrubSnowDroopAngle(a.x, a.y, a.z, a.w, level, b.xyz);
+    float3 turned = ShrubSnowDroopTurn(c.xyz, b.xyz, ang);
+    float3 loc = ShrubSnowDroopLocal(a.x, a.y, c.w, qi, q0, b.xyz, a.z, a.w, level);
+    // LoadOf: rec = (load - 10, bends > 0.5), tree snow = 7, pose load = radius x 100
+    float lo = ShrubSnowLoadOf(float2(a.x - 10.0, a.y > 0.5 ? 1.0 : 0.0), 7.0, a.z * 100.0);
+    float3 big = ShrubSnowDroopTurn(c.xyz, b.xyz, a.w);
+    uint o = id.x * 3u;
+    _ProbeOut[o] = float4(ang, turned);
+    _ProbeOut[o + 1u] = float4(loc, lo);
+    _ProbeOut[o + 2u] = float4(big, 0.0);
+}
+
+// fix round 2: ShrubSnowDroopHang (the soft hang limit) on a list of (e, angle) cases -> e2
+StructuredBuffer<float2> _HangIn;
+RWStructuredBuffer<float> _HangOut;
+uint _HangCount;
+
+[numthreads(64, 1, 1)]
+void CSHang(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _HangCount) return;
+    float2 c = _HangIn[id.x];
+    _HangOut[id.x] = ShrubSnowDroopHang(c.x, c.y);
+}

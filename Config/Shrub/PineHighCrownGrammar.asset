@@ -116,7 +116,7 @@ MonoBehaviour:
 
     #define TUP 1
 
-    #define CB 0.5
+    #define CB 0.64
 
     #define WE 2
 

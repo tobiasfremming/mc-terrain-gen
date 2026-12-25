@@ -308,6 +308,34 @@ public static class ShrubSystemCpu
         cand.Clear();
     }
 
+    // Snow fix round 2: a slot's frames' weight against the far pose its tree drew (CSStep's drawW; only read while the
+    // tree has a far pose). The far pose blends two stored levels by chord and the slot composes turns, so a slot taken
+    // between two levels starts up to ~0.3 m (a big pine) off its far pose: it eases from the far pose to its own over
+    // SlotDrawSeconds, and back over the same time before it is freed (SlotDrawOutAt after its instance left; the wind is
+    // ramped out by then). draw = the linear state (0..1), stepped once per Step; the weight is its smoothstep. CSStep
+    // applies it only while the tree has a far pose (s_farOn) and the slot is not a hand-back.
+    public const float SlotDrawSeconds = 0.5f, SlotDrawOutAt = ReleaseSeconds - SlotDrawSeconds - 0.1f;
+
+    public static float SlotDrawStep(float draw, float leave, float dt)
+    {
+        float target = leave >= SlotDrawOutAt ? 0f : 1f;
+        float step = Math.Max(0f, dt) / SlotDrawSeconds;
+        return target > draw ? Math.Min(target, draw + step) : Math.Max(target, draw - step);
+    }
+
+    public static float SlotDrawWeight(float draw)
+    {
+        float t = Math.Min(1f, Math.Max(0f, draw));
+        return t * t * (3f - 2f * t);
+    }
+
+    // While its frames ease in from the far pose, a slot's wind ramp (which also moves its droop target from the far
+    // pose's turns to the exact droop) waits: a slot taken by a tree with a far pose starts at age -SlotDrawSeconds
+    // (WindRamp is 0 below 0), so the frames first ease the chord difference alone, then the ramp runs as for any slot.
+    // Ramping both at once reveals the slot's motion faster than the ramp moves it (the harness's FAREDGE rows: twice the
+    // per-frame move at scale 1.3). Every other slot starts at age 0, as before.
+    public static float SlotStartAge(bool farOn) => farOn ? -SlotDrawSeconds : 0f;
+
     // The wind scale of a slot: ramped in by its age, ramped out once its instance left (0 after RampOutSeconds).
     public static float SlotRamp(float age, float leave) =>
         WindRamp(age) * (leave < 0f ? 1f : 1f - WindRamp(leave / RampOutSeconds));

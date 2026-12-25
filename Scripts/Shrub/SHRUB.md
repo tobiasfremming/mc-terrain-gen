@@ -387,6 +387,76 @@ For the fire / wood-breaking tool (another session's consumer is written against
 - Gaps: impostors, ShrubRenderer, the old leaf path (F5 off) and partial tube strands ignore cuts; end caps are the tool's.
 - GpuFloraLab Shift+B: cut the nearest oak's biggest limb + a driven piece 4 m out (again: undo).
 
+## Snow on trees, part 1: load + droop (GPU trees plan 2026-12-23, Task 7k; ShrubSystem only)
+
+Agreed with the weather / wood session (their spec: `docs/research/snow-refs/SNOW_RULES.md` in the main repo, "What we
+give you"). The snow LOOK (ridges, clumps, tint) is part 2, not built yet.
+
+- The formula: `ShrubSnowDroop.cs` + `Shaders/Compute/ShrubSnowDroop.hlsl` (frozen twins, shared with the weather
+  session's rods: `Angle`, `Turn`, `SnowDroopK` 1.5e-6, floor radius 0.035 m, cap 1.2 rad; do not change one side
+  alone). Fix round 2 (the one agreed change, with the weather session): `Turn`'s hard clamp at straight down became a
+  soft hang limit, `Hang(e, angle)` / `ShrubSnowDroopHang`: the elevation e - angle eases by tanh into
+  -`SnowDroopHangLimit` (1.22 rad, ~70 deg) over the last `SnowDroopHangKnee` (0.35 rad); a segment already hanging lower
+  keeps its own elevation; angle 0 gives e exactly, it never lifts, the tanh argument is clamped to 10 in both twins.
+  At 25 kg/m2 HighCrown's twigs folded in to the trunk went 129 -> 0 (WindProg SNOW25). Built on them for us: `Local` (the droop as a rotation vector in a segment's rest frame, relative to its
+  sprout frame q0) and `LoadOf` (which load a segment reads), with HLSL twins of the same names.
+- `ShrubSystem.SetSnow(i, kg)` (kg/m2 of crown from above; negative = the global shader float `_TreeSnow`, which the
+  weather session sets and ShrubSystem only reads; every instance starts at the global) and
+  `SetSnowFromPose(i, on)` (while i is driven or a piece AND posed - fix round 1: a slot that has had its first
+  `UploadPose` - each segment's load is its uploaded frame's `pivotPrev.w`).
+  `SnowOf`, `SnowFromPose`, `SnowRecord` read back (`SnowFarRecord`: the whole record). Pieces start with their
+  source's snow. CPU book: `ShrubSnowBook` (ShrubDriven.cs). GPU: `_ShrubSnow`, one float4 per instance (x load, y 1 =
+  the pose carries it now; fix round 2: z the far load eased toward x or the global by `ShrubSnowBook.Ease` each Tick,
+  the slots' own ease, < 0 = settled on the global; w its rate; a new instance takes its first value at once, no step
+  this frame lands it at once);
+  ShrubInstance and every other record are unchanged. The global load and the bends ride in `_ShrubWindResp.zw` (its
+  spare lanes), so no other kernel's binary changed.
+- Bends: `ShrubSpecies.snowBends` (pine 0.95, oak 0.55, olive 0.3, hazel / bramble 1). The weather session's
+  `PlantSnow.bends` is its copy of the same number: change both together.
+- Holds (fix round 1): `ShrubSpecies.snowHolds`, kg/m2 (pine 25, oak 24, olive 18, hazel / bramble 14). Only the
+  global is capped: `ShrubSnowDroop.GlobalLoad(common, holds, bare) = min(common x lerp(1, 0.4, bare), holds x
+  lerp(1, 0.25, bare))`, bare 0 for now (`ShrubSystem.GlobalSnowLoad`). SetSnow values and per-pose loads are not.
+- Undriven trees (CSStep, `ShrubWindModel.Step(..., snow)` is the CPU mirror): per segment, the instance load eases
+  into `ShrubSegState.extra.x` (critically damped, its rate in `extra.y`: 63 % in 0.8 s rising, 1.0 s falling - fix
+  round 1: the old first-order 0.3 s release rang 5-11 swings on the pines at 25 kg/m2), and the droop is added to the
+  wind spring's target (`ShrubSlotDroop`: the far pose's own turn of the segment at ramp 0, `ShrubSnowDroopLocal` of the
+  eased load at ramp 1); the state's clamp grows by its size. q0 is the segment's
+  last composed sprout frame, so the parent's droop (and wind) carries it: children inherit, bends add along a limb,
+  and Turn's soft hang limit keeps each segment's own turn above ~70 deg down. Leaves, cards and tufts ride the segment
+  frames as before. Load 0 (or bends 0): the step is the old one bit for bit, and a tree pays one record read per group.
+- Driven instances: no droop from us (CSStep does not step a driven slot; the tool's pose carries it). Hand-back (fix
+  round 1, `ReleaseDriven` of a posed slot): the slot is flagged `SHRUB_SLOT_FROMPOSE` until its wind is in; the reset
+  seeds the eased load and the springs at the exact droop from the driven pose still in its frames, unramped: no jump
+  to rest and sag back.
+- Far trees (fix round 1): an instance without a wind slot draws its variant's drooped rest pose. `CSSnowPose` (one
+  group per variant) stores levels 1..3 at holds x 1/3, 2/3, 1 (level 0 = rest) and level 4 at the global load, scale
+  1, no wind, the object's -y as down (one pose fits every yaw; a tilted instance droops along its own -y, and its slot
+  eases that to world down over its 1 s ramp), in `_ShrubSnowPose` (3 float4 per level and segment). `ShrubFrame`
+  (Shrub.shader: every pass, shadows and LODs) and `ShrubSlotFrameRO` (the culls' leaf / tube / pad paths): a tree on
+  the global draws level 4 (exact), one with its own SetSnow load blends the two stored levels around its eased far
+  load z (fix round 2: the global level takes its place among the fixed ones by load, so an ease back to the global
+  lands exactly on level 4; `ShrubSnowFarBindRec` / `ShrubSnowFarPick`). **Far drawing clamps a per-instance load to
+  holds** (`ShrubSnowFarLoad`): a SetSnow above the species' holds draws as holds until the tree has a slot, whose
+  exact droop takes the full load. Level 4 is rebuilt alone when the global moves by more than
+  `ShrubSystem.SnowPoseGlobalStep` (0.05 kg/m2); slots then read that same built global. A new slot seeds from that
+  pose (its eased load and rate from the record's z, w) and its droop target is the far pose's turn at ramp 0 (so it
+  composes the same pose), the exact droop at ramp 1; it ramps back to it before it is freed. Fix round 2: a slot's
+  composed frames are also blended with the far pose by `_WindSlots` word 3 (`ShrubSystem._slotDraw`,
+  `ShrubSystemCpu.SlotDrawStep / SlotDrawWeight`): 0 -> 1 over `SlotDrawSeconds` (0.5 s) after it is taken, its wind
+  ramp waiting meanwhile (`SlotStartAge` -0.5 s), and back to 0 before it is freed; so between two levels (the far
+  pose blends by chord, the slot composes turns: up to ~0.3 m apart on a big pine) it starts and ends exactly at the
+  far pose. The cull box
+  (CSInstanceCull, `RecomputeBounds`) grows by `_ShrubSnowFar.w` x scale for a tree with snow (its load or its eased far load; the largest drooped end
+  shift at 2 x the heaviest load seen, CPU `ShrubWindModel.SnowPoseShift`). Built when a tree first has snow; rebuilt only
+  (all four levels) when holds or bends change (> 1 %) or the variants are repacked; the pad when the heaviest load
+  grows > 10 %. No snow
+  anywhere: `_ShrubSnowFar.x` = 0, a 48-byte stub, nothing read. CPU twins: `ShrubWindModel.SnowPose / SnowPoses /
+  SnowFarPose`. Between two stored levels the blend lerps pivots, so a drooping limb's chord is a little short; the
+  draw blend above hides that at a slot's start and end (the harness's FAREDGE row: first / out 0, the per-frame move no
+  larger than without it; FARSET: a far tree's SetSnow eases, a slot taken mid-ease starts at its far pose).
+- ShrubRenderer (F3 path) and ShrubWind.compute (frozen) have no snow.
+- GpuFloraLab Y: `labSnow` off / 0 / 4 / 12 / 25 kg/m2 on every tree instance (system path).
+
 ## Leafy-twig cards, crown normals, foliage calm (GPU trees plan 2026-12-23, Task 7h; SpeedTree's methods, no SpeedTree asset)
 
 - **Twig cards** (`twigCards`, `ShrubCardKind.Twig`, A/B `ShrubBuild.TwigCardsEnabled`): the oak's cards are leafy twig

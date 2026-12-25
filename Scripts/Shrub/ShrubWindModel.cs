@@ -87,6 +87,128 @@ public static class ShrubWindModel
         public bool[] volInit;
         public Frame[] frames;
         public Vector3[] groundLifts;   // the clamp's floor lifts per segment (spare state slots on the GPU), set at a reset
+        public float[] snowEased;       // Task 7k: the eased snow load per segment (ShrubSegState.extra.x on the GPU)
+        public float[] snowRate;        // fix round 1: its rate, kg/m2/s (extra.y): the ease is second order
+    }
+
+    // Snow on an undriven tree (GPU trees plan Task 7k part 1; CSStep's droop): the instance's load (kg/m2, >= 0: already
+    // resolved from SetSnow / the global), the species' bends, the instance's scale and rotation (object -> world, x y z w)
+    // and the slot's ramp. Null = no snow (the Step is the one before 7k, bit for bit).
+    // Fix round 1: farPose = the pose the tree drew without a slot (SnowFarPose; null: the rest pose, part 1): the droop
+    // target is each segment's turn in it at ramp 0 and the exact droop at ramp 1 (CSStep's ShrubSlotDroop), and a plain
+    // reset seeds from it; fromPose = a hand-back (SHRUB_SLOT_FROMPOSE: a reset seeds from the frames in the state, the
+    // driven pose; the droop unramped).
+    // Fix round 2: seedEased / seedRate = the far tree's eased load and rate a plain reset starts from (ShrubSnowDroop.SeedOf;
+    // seedEased < 0: the load); draw = the slot's frames' weight against the far pose (CSStep's drawW, 1 = its own).
+    public sealed class Snow
+    {
+        public float load, bends, scale = 1f, ramp = 1f;
+        public float seedEased = -1f, seedRate, draw = 1f;
+        public bool fromPose;
+        public Frame[] farPose;
+        public Vector4 rotation = new Vector4(0f, 0f, 0f, 1f);
+    }
+
+    // = CSStep's ShrubSlotDroop (j = the segment)
+    public static Vector3 SlotDroop(Snow snow, float eased, Vector4 q0s, in ShrubSegment s, int j, float w)
+    {
+        Vector3 full = ShrubSnowDroop.Local(eased, snow.bends, snow.scale, snow.rotation, q0s, s.Axis, s.axisRadius0.w, s.pivotLength.w, Math.Max(s.level, 0));
+        if (w >= 1f) return full;
+        Vector3 far = Vector3.zero;
+        if (snow.farPose != null)
+        {
+            Frame f = snow.farPose[j];
+            far = ShrubSnowDroop.RotVec(QMul(new Vector4(-f.q0.x, -f.q0.y, -f.q0.z, f.q0.w), f.q1));
+        }
+        float t = Mathf.Clamp01(w);
+        return far + (full - far) * t;
+    }
+
+    // ---- far trees' drooped rest poses (Task 7k fix round 1) -------------------------------------------------------
+    // CPU twin of CSSnowPose: one variant's settled droop at load (scale 1, no wind, the object's -y down), parents first.
+    public static Frame[] SnowPose(ShrubData d, float load, float bends)
+    {
+        var segs = d.Segments;
+        int n = segs.Length;
+        var f = new Frame[n];
+        for (int j = 0; j < n; j++)
+        {
+            var s = segs[j];
+            Vector4 q0 = QIdentity;
+            Vector3 pivot = s.Pivot;
+            if (s.parent >= 0)
+            {
+                Frame pf = f[s.parent];
+                var ps = segs[s.parent];
+                q0 = QNlerp(pf.q0, pf.q1, s.wind.w);
+                pivot = MovePoint(pf, ps, s.wind.w, ps.PointAt(s.wind.w));
+            }
+            Vector3 droop = ShrubSnowDroop.Local(load, bends, 1f, QIdentity, q0, s.Axis, s.axisRadius0.w, s.pivotLength.w, Math.Max(s.level, 0));
+            if (!Finite(droop)) droop = Vector3.zero;
+            Vector4 q1 = QMul(q0, QFromRotVec(LocalRotation(droop, Vector3.zero, 0f)));
+            f[j] = new Frame { q0 = q0, q1 = q1, pivot = pivot, q0Prev = q0, q1Prev = q1, pivotPrev = pivot };
+        }
+        return f;
+    }
+
+    // Levels 1..PoseStored (index 0..): 1..3 at holds x k / 3, 4 at the global (= ShrubSystem's buffer).
+    public static Frame[][] SnowPoses(ShrubData d, float holds, float bends, float global)
+    {
+        var l = new Frame[ShrubSnowDroop.PoseStored][];
+        for (int k = 1; k <= ShrubSnowDroop.PoseLevels; k++) l[k - 1] = SnowPose(d, holds * k / ShrubSnowDroop.PoseLevels, bends);
+        l[ShrubSnowDroop.PoseGlobal - 1] = SnowPose(d, Math.Max(0f, global), bends);
+        return l;
+    }
+
+    // What a slotless instance with record rec draws (Shrub.shader's ShrubFrame / ShrubSlotFrameRO; rec.x < 0 = on the
+    // global: level 4 whole; else the two fixed levels around its load). globalBuilt = the global level's load.
+    // Fix round 2: rec is the whole record (z the eased far load, < 0 = on the global); null when it draws the rest pose
+    // (CSStep's s_farOn false: no far target, no far seed, no draw blend).
+    public static Frame[] SnowFarPose(ShrubData d, Frame[][] levels, Vector4 rec, float holds, float globalBuilt)
+    {
+        var segs = d.Segments;
+        bool on = ShrubSnowDroop.FarBindRec(rec, globalBuilt, holds, out int lo, out int up, out float t);
+        if (!on) return null;
+        var f = new Frame[segs.Length];
+        for (int j = 0; j < segs.Length; j++)
+        {
+            Vector3 p = segs[j].Pivot;
+            Frame a = lo > 0 ? levels[lo - 1][j] : new Frame { q0 = QIdentity, q1 = QIdentity, pivot = p };
+            Frame b = t > 0f ? levels[up - 1][j] : a;
+            Vector4 q0 = ShrubSnowDroop.QBlend(a.q0, b.q0, t), q1 = ShrubSnowDroop.QBlend(a.q1, b.q1, t);
+            Vector3 pv = Vector3.LerpUnclamped(a.pivot, b.pivot, t);
+            f[j] = new Frame { q0 = q0, q1 = q1, pivot = pv, q0Prev = q0, q1Prev = q1, pivotPrev = pv };
+        }
+        return f;
+    }
+
+    // The largest shift of a segment end in the drooped pose at load (m at scale 1): ShrubSystem's cull pad.
+    public static float SnowPoseShift(ShrubData d, float load, float bends)
+    {
+        if (d == null || d.Segments == null || !(load > 0f) || !(bends > 0f)) return 0f;
+        var f = SnowPose(d, load, bends);
+        float m = 0f;
+        for (int j = 0; j < f.Length; j++)
+        {
+            var s = d.Segments[j];
+            m = Math.Max(m, (MovePoint(f[j], s, 1f, s.End) - s.End).magnitude);
+        }
+        return m;
+    }
+    // s to 63 % (= SHRUB_SNOW_EASE / _RELEASE): a rising / falling load eases in / out. Fix round 1: critically damped
+    // (second order, the load's rate in the state: it starts and lands with no kink, so the underdamped wind springs are
+    // not kicked into ringing when a tree sheds its snow at once); omega = SnowEaseOmega / that time.
+    public const float SnowEase = 0.8f, SnowRelease = 1.0f, SnowEaseOmega = 2.146f;
+
+    // = CSStep's ShrubSnowEase: one exact step of the critically damped ease of (eased, rate) toward load.
+    public static void SnowEaseStep(ref float eased, ref float rate, float load, float h)
+    {
+        float w = SnowEaseOmega / (load > eased ? SnowEase : SnowRelease);
+        float e0 = eased - load, c = rate + w * e0, ex = (float)Math.Exp(-w * h);
+        eased = load + (e0 + c * h) * ex;
+        rate = (rate - w * c * h) * ex;
+        if (eased < 0f) { eased = 0f; rate = Math.Max(0f, rate); }   // a load never goes negative
+        if (Math.Abs(load - eased) < 1e-3f && Math.Abs(rate) < 1e-2f) { eased = load; rate = 0f; }   // lands
     }
 
     // ---- quaternions --------------------------------------------------------------------------------------------
@@ -365,7 +487,7 @@ public static class ShrubWindModel
     // rotation vector (null: none). ground + groundLift > 0: the ground-aware tip clamp (GroundLift after each compose;
     // = the _ShrubGroundLift uniform of both computes, 0.5 x tipClearance; off for the hazel).
     public static void Step(ShrubData d, State st, Func<Vector3, Vector4> windAt, float dt, float time, bool reset,
-                            Func<int, Vector3> trampleAt = null, ShrubGround.Grid ground = null, float groundLift = 0f)
+                            Func<int, Vector3> trampleAt = null, ShrubGround.Grid ground = null, float groundLift = 0f, Snow snow = null)
     {
         bool clamp = ground != null && groundLift > 0f;
         ShrubWindResponse resp = d.Wind;   // the species' response (identity for the hazel)
@@ -376,10 +498,31 @@ public static class ShrubWindModel
         }
         var segs = d.Segments;
         int n = segs.Length;
+        if (st.snowEased == null || st.snowEased.Length != n) st.snowEased = new float[n];
+        if (st.snowRate == null || st.snowRate.Length != n) st.snowRate = new float[n];
+        float snowLoad = snow != null && snow.bends > 0f ? Math.Max(0f, snow.load) : 0f;
+        // = CSStep's seedLoad (fix round 2): a plain reset starts from the far tree's eased load and rate
+        float seedLoad = snowLoad, seedRate = 0f;
+        if (snow != null && snow.bends > 0f && !snow.fromPose && snow.seedEased >= 0f) { seedLoad = snow.seedEased; seedRate = snow.seedRate; }
+        bool far = snow != null && snow.farPose != null && !snow.fromPose;
+        float draw = snow != null ? Mathf.Clamp01(snow.draw) : 1f;
         // 1: springs
         for (int i = 0; i < n; i++)
         {
-            if (reset) { st.rot[i] = Vector3.zero; st.vel[i] = Vector3.zero; continue; }
+            if (reset)
+            {
+                st.rot[i] = Vector3.zero; st.vel[i] = Vector3.zero; st.snowEased[i] = 0f; st.snowRate[i] = 0f;
+                if (seedLoad > 0f)
+                {
+                    // = CSStep's seed (fix round 1): loaded and at the droop from the driven pose (hand-back) or the far pose
+                    Vector4 q0r = snow.fromPose ? st.frames[i].q0 : snow.farPose != null ? snow.farPose[i].q0 : QIdentity;
+                    if (!(Vector4.Dot(q0r, q0r) > 0.5f)) q0r = QIdentity;
+                    Vector3 sd = SlotDroop(snow, seedLoad, q0r, segs[i], i, snow.fromPose ? 1f : snow.ramp);
+                    st.snowEased[i] = seedLoad; st.snowRate[i] = seedRate;
+                    st.rot[i] = Finite(sd) ? sd : Vector3.zero;
+                }
+                continue;
+            }
             if (!(dt > 0f)) continue;
             var s = segs[i];
             Vector4 w = windAt(s.PointAt(0.5f));
@@ -388,7 +531,20 @@ public static class ShrubWindModel
             Vector4 q0inv = Vector4.Dot(q0, q0) > 0.5f ? new Vector4(-q0.x, -q0.y, -q0.z, q0.w) : QIdentity;
             Vector3 tr = trampleAt != null ? QRotate(q0inv, trampleAt(i)) : Vector3.zero;
             Vector3 target = SegmentTarget(s, QRotate(q0inv, new Vector3(w.x, w.y, w.z)), w.w, time, tr, resp);
-            SpringStep(ref st.rot[i], ref st.vel[i], target, SegmentHz(s.level, s.wind.z) * resp.FrequencyAt(Mathf.Clamp(s.level, 0, 4)), Zeta[Mathf.Clamp(s.level, 0, 4)] * resp.damping, dt, MaxLocal);
+            float maxLocal = MaxLocal;
+            if (snowLoad > 0f || st.snowEased[i] > 0f)
+            {
+                // = CSStep: the eased load, then ShrubSnowDroop.Local relative to the sprout frame q0 (last step's)
+                float eased = st.snowEased[i], rate = st.snowRate[i];
+                SnowEaseStep(ref eased, ref rate, snowLoad, Math.Min(dt, MaxDt));
+                st.snowEased[i] = eased; st.snowRate[i] = rate;
+                Vector4 q0s = Vector4.Dot(q0, q0) > 0.5f ? q0 : QIdentity;
+                Vector3 droop = SlotDroop(snow, eased, q0s, s, i, snow.fromPose ? 1f : snow.ramp);
+                if (!Finite(droop)) droop = Vector3.zero;
+                target += droop;
+                maxLocal += droop.magnitude;
+            }
+            SpringStep(ref st.rot[i], ref st.vel[i], target, SegmentHz(s.level, s.wind.z) * resp.FrequencyAt(Mathf.Clamp(s.level, 0, 4)), Zeta[Mathf.Clamp(s.level, 0, 4)] * resp.damping, dt, maxLocal);
         }
         // 2: volumes, from last step's frames
         for (int v = 0; v < d.Volumes.Length; v++)
@@ -396,6 +552,8 @@ public static class ShrubWindModel
             var vol = d.Volumes[v];
             int a = vol.attachSegment;
             Vector3 attachNow = MovePoint(st.frames[a], segs[a], vol.radii.w, segs[a].PointAt(vol.radii.w));
+            if (reset && seedLoad > 0f && !snow.fromPose && snow.farPose != null)   // = CSStep's seed (fix round 1)
+                attachNow = MovePoint(snow.farPose[a], segs[a], vol.radii.w, segs[a].PointAt(vol.radii.w));
             Vector4 w = windAt(vol.Centre);
             if (reset || !st.volInit[v])
             {
@@ -431,6 +589,14 @@ public static class ShrubWindModel
             Vector3 volRot = st.segVolume[j] >= 0 ? st.volRot[st.segVolume[j]] * resp.leafGain : Vector3.zero;
             Vector4 q1 = QMul(q0, QFromRotVec(LocalRotation(st.rot[j], volRot, st.segDist[j])));
             if (clamp) q1 = GroundLift(q0, q1, pivot, s, ground, st.groundLifts[j]);
+            if (far && draw < 1f)
+            {
+                // = CSStep (fix round 2): toward the far pose; children compose from this blended frame
+                Frame ff = snow.farPose[j];
+                q0 = ShrubSnowDroop.QBlend(ff.q0, q0, draw);
+                q1 = ShrubSnowDroop.QBlend(ff.q1, q1, draw);
+                pivot = Vector3.LerpUnclamped(ff.pivot, pivot, draw);
+            }
             st.frames[j] = new Frame
             {
                 q0 = q0, q1 = q1, pivot = pivot,

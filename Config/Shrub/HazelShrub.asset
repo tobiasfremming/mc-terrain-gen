@@ -83,3 +83,4 @@ MonoBehaviour:
   translucency: 0.55
   bladeWidthRatio: 0.82
   teethPerSide: 14
+  snowHolds: 14

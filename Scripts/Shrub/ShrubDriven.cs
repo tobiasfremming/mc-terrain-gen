@@ -463,3 +463,156 @@ public sealed class ShrubDrivenBook
         _pieceCount[instance] = 0;
     }
 }
+
+// Snow per instance (GPU trees plan Task 7k part 1; agreed with the weather session, SNOW_RULES.md "What we give you"):
+// the CPU half of ShrubSystem.SetSnow / SetSnowFromPose, harness-tested like ShrubDrivenBook. One GPU record per instance
+// (_ShrubSnow, float4, 16 B since fix round 2; ShrubInstance is unchanged):
+//   x  kg/m2 of crown from above; < 0 (Global, the default and every new or removed instance) = the global _TreeSnow
+//   y  1 = the pose carries the load: the segment frame's pivotPrev.w is that segment's load (ShrubSnowDroop.LoadOf). Set
+//      only while asked for (SetFromPose) AND the instance carries a pose (driven or a piece: the caller passes it to
+//      Refresh), because CSStep writes pivotPrev.w = 0 for trees in the wind.
+//   z  fix round 2: the load a tree WITHOUT a slot draws (its far pose), eased toward x (or the global) as the slots ease
+//      theirs (ShrubWindModel.SnowEaseStep: 0.8 s rising, 1.0 s falling, critically damped), so a far tree does not snap
+//      when SetSnow changes; < 0 = settled on the global (the far pose's level 4). A new instance takes its value at once.
+//   w  z's rate (kg/m2/s): a slot taken while it eases starts from (z, w).
+// Who reads it: CSStep (the undriven droop: x; a fresh slot's seed: z, w; a driven slot is not stepped), the far pose
+// lookups and the cull pad (z), and, in part 2, the snow look (y).
+public sealed class ShrubSnowBook
+{
+    public const float Global = -1f;
+    readonly float[] _load;
+    readonly bool[] _fromPose;
+    readonly Vector4[] _records;
+    readonly System.Collections.Generic.List<int> _dirty = new System.Collections.Generic.List<int>();
+    readonly bool[] _isDirty;
+    // fix round 2: the far loads still easing (z toward x or the global), the instances not drawn yet (their first value
+    // is taken at once), and the global as of the last Ease (kg/m2, the species' capped GlobalSnowLoad)
+    readonly System.Collections.Generic.List<int> _easing = new System.Collections.Generic.List<int>();
+    readonly System.Collections.Generic.List<int> _freshList = new System.Collections.Generic.List<int>();
+    readonly bool[] _isEasing, _fresh;
+    bool _allFresh = true;   // until the first Ease (then only _freshList)
+    float _global;
+
+    public ShrubSnowBook(int instanceCapacity)
+    {
+        int n = Math.Max(1, instanceCapacity);
+        _load = new float[n]; _fromPose = new bool[n]; _records = new Vector4[n]; _isDirty = new bool[n];
+        _isEasing = new bool[n]; _fresh = new bool[n];
+        for (int i = 0; i < n; i++) { _load[i] = Global; _records[i] = Default; _fresh[i] = true; }
+    }
+
+    public static readonly Vector4 Default = new Vector4(Global, 0f, Global, 0f);
+    public int Capacity => _load.Length;
+    public Vector4[] Records => _records;                       // the GPU buffer's contents (index = instance)
+    public System.Collections.Generic.List<int> Dirty => _dirty;   // records changed since ClearDirty
+    // fix round 1: how many records hold a load > 0 (x, or the eased far load z: the far poses' "any snow"), and the
+    // largest load ever set (the cull boxes' droop pad; it only grows)
+    public int Loaded { get; private set; }
+    public float MaxLoadSet { get; private set; }
+    public int Easing => _easing.Count;                         // fix round 2: far loads still easing (0 = no work)
+    public bool Valid(int i) => i >= 0 && i < _load.Length;
+    public float Load(int i) => Valid(i) ? _load[i] : Global;  // as set: kg/m2, or Global
+    public bool FromPose(int i) => Valid(i) && _fromPose[i];   // as asked (the record's y also needs a pose)
+
+    // kg/m2 (>= 0), or < 0 = the global. Not finite: ignored. False when nothing changed (or an unknown id).
+    public bool Set(int i, float kgPerM2)
+    {
+        if (!Valid(i) || float.IsNaN(kgPerM2) || float.IsInfinity(kgPerM2)) return false;
+        float v = kgPerM2 < 0f ? Global : kgPerM2;
+        if (_load[i] == v) return false;
+        _load[i] = v;
+        Vector4 r = _records[i];
+        if (_fresh[i]) { r.z = v; r.w = 0f; }                   // not drawn yet: no ease
+        else
+        {
+            if (r.z < 0f) { r.z = _global; r.w = 0f; }          // was settled on the global: ease from where it drew
+            if (!_isEasing[i]) { _isEasing[i] = true; _easing.Add(i); }
+        }
+        return Write(i, _fromPose[i] && _records[i].y > 0.5f, r.z, r.w);
+    }
+
+    // carriesPose: the instance is driven or a piece now.
+    public bool SetFromPose(int i, bool on, bool carriesPose)
+    {
+        if (!Valid(i)) return false;
+        _fromPose[i] = on;
+        return Write(i, on && carriesPose, _records[i].z, _records[i].w);
+    }
+
+    // The instance's pose state changed (SetDriven, ReleaseDriven, AddPiece): the record's y follows.
+    public bool Refresh(int i, bool carriesPose) => Valid(i) && Write(i, _fromPose[i] && carriesPose, _records[i].z, _records[i].w);
+
+    // A new or removed instance: the global, no pose load, nothing easing; its next value is taken at once.
+    public bool Reset(int i)
+    {
+        if (!Valid(i)) return false;
+        _load[i] = Global; _fromPose[i] = false; MarkFresh(i, true);
+        if (_isEasing[i]) { _isEasing[i] = false; _easing.Remove(i); }
+        return Write(i, false, Global, 0f);
+    }
+
+    // A piece takes its source's snow (no jump when it is cut off), its eased far load included.
+    public bool Copy(int from, int to, bool carriesPose)
+    {
+        if (!Valid(from) || !Valid(to)) return false;
+        _load[to] = _load[from]; _fromPose[to] = _fromPose[from]; MarkFresh(to, _fresh[from]);
+        bool easing = _isEasing[from];
+        if (easing && !_isEasing[to]) { _isEasing[to] = true; _easing.Add(to); }
+        if (!easing && _isEasing[to]) { _isEasing[to] = false; _easing.Remove(to); }
+        return Write(to, _fromPose[to] && carriesPose, _records[from].z, _records[from].w);
+    }
+
+    // Fix round 2, once per ShrubSystem.Tick: the instances are drawn from now on (fresh off), the easing far loads step
+    // toward their target (x, or the global when x < 0: landing on it, z goes back to < 0) by the slots' own ease; h <= 0
+    // (no step this frame: wind frozen, Edit mode) lands them at once. Free when nothing eases.
+    public void Ease(float h, float global)
+    {
+        _global = global > 0f && global < 1e6f ? global : 0f;
+        if (_allFresh) { Array.Clear(_fresh, 0, _fresh.Length); _allFresh = false; }
+        foreach (int i in _freshList) _fresh[i] = false;
+        _freshList.Clear();
+        for (int k = _easing.Count - 1; k >= 0; k--)
+        {
+            int i = _easing[k];
+            Vector4 r = _records[i];
+            bool onGlobal = _load[i] < 0f;
+            float target = onGlobal ? _global : _load[i];
+            float z = Math.Max(0f, r.z), w = r.w;
+            if (h > 0f) ShrubWindModel.SnowEaseStep(ref z, ref w, target, h);
+            else { z = target; w = 0f; }
+            bool landed = z == target && w == 0f;
+            if (landed && onGlobal) z = Global;
+            if (landed) { _isEasing[i] = false; _easing[k] = _easing[_easing.Count - 1]; _easing.RemoveAt(_easing.Count - 1); }
+            Write(i, r.y > 0.5f, z, w);
+        }
+    }
+
+    // What CSStep reads for an undriven instance (kg/m2 >= 0).
+    public float Effective(int i, float treeSnow) => Valid(i) ? ShrubSnowDroop.LoadOf(new Vector2(_records[i].x, 0f), treeSnow, 0f) : 0f;
+
+    public void ClearDirty()
+    {
+        foreach (int i in _dirty) _isDirty[i] = false;
+        _dirty.Clear();
+    }
+
+    void MarkFresh(int i, bool on)
+    {
+        if (on && !_fresh[i] && !_allFresh) _freshList.Add(i);
+        if (on || !_allFresh) _fresh[i] = on;
+    }
+
+    static bool Holds(Vector4 r) => r.x > 0f || r.z > 0f;
+
+    bool Write(int i, bool pose, float z, float w)
+    {
+        var r = new Vector4(_load[i], pose ? 1f : 0f, z, w);
+        Vector4 o = _records[i];
+        if (o.x == r.x && o.y == r.y && o.z == r.z && o.w == r.w) return false;   // exact (Vector4 == is approximate)
+        Loaded += (Holds(r) ? 1 : 0) - (Holds(o) ? 1 : 0);
+        if (r.x > MaxLoadSet) MaxLoadSet = r.x;
+        _records[i] = r;
+        if (!_isDirty[i]) { _isDirty[i] = true; _dirty.Add(i); }
+        return true;
+    }
+}

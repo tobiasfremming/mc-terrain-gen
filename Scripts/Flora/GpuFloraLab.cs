@@ -19,6 +19,7 @@ using UnityEngine.Rendering;
 //   0 / Home overview, 1-9 jump to a group (Flowers, Weeds, Straws, Hanging-head straws, Cereal stands, Mixed meadow,
 //   Shrubs, Oaks, Pines), Tab next group, L labels, F1 stats (GPU ms), F2 freeze cull, H Hi-Z occlusion, J shrubs and
 //   trees, K shrub debug, F3 shrub path, O oaks, P pines (A/B for GPU ms), V olives (Task 13; Shift+V on / off), T thatch, M mixed plot, G gust particles, U lab light,
+//   Y lab snow on the trees (Task 7k: off / 0 / 4 / 12 / 25 kg/m2, ShrubSystem.SetSnow per tree instance; system path),
 //   R rebuild every bed from the current assets, Shift+B cut a big limb off the nearest oak (again: undo; Task 7f),
 //   N write a note on the plant in view (GpuFloraLab.Notes.cs; notes land in Captures/PlantNotes/notes.txt)
 public partial class GpuFloraLab : MonoBehaviour
@@ -95,6 +96,10 @@ public partial class GpuFloraLab : MonoBehaviour
     [Range(0f, 1f)] public float labShadowStrength = 0.6f;
     [Tooltip("Extra ambient (linear colour) added to the scene's ambient probe while the lab light is on.")]
     public Color labAmbientFill = new Color(0.16f, 0.17f, 0.18f, 1f);
+
+    [Header("Lab snow (Y): the trees' snow load, system path (Task 7k)")]
+    [Tooltip("kg/m2 of crown from above on every tree instance of the lab (ShrubSystem.SetSnow); -1 = off (each tree reads the global _TreeSnow, the weather session's, 0 without it). Y cycles off / 0 / 4 / 12 / 25. Undriven trees droop by ShrubSnowDroop (thin twigs most, thick limbs hardly) and spring back when it drops.")]
+    public float labSnow = -1f;
 
     [Header("Labels (L) and HUD (F1)")]
     public bool showLabels = true;
@@ -578,6 +583,8 @@ public partial class GpuFloraLab : MonoBehaviour
         if (KeyDown(KeyCode.F1)) showStats = !showStats;
         if (KeyDown(KeyCode.U)) labLight = !labLight;
         ApplyLabLight();
+        if (KeyDown(KeyCode.Y)) labSnow = NextLabSnow(labSnow);
+        ApplyLabSnow();
         if (settings == null || settings.compute == null || settings.material == null) return;
         if (KeyDown(KeyCode.F2)) ToggleFreezeCull();
         if (KeyDown(KeyCode.H)) SetOcclusion(!_occlusion);
@@ -1243,6 +1250,32 @@ public partial class GpuFloraLab : MonoBehaviour
         }
     }
 
+    // ---- lab snow (Y; Task 7k): every tree instance's load, every frame (SetSnow is free when unchanged; a rebuilt grove
+    // or a new piece picks it up at once) ----
+    static readonly float[] LabSnowSteps = { -1f, 0f, 4f, 12f, 25f };
+
+    // the next step after now (an Inspector value between steps goes to the next one up; past 25: off)
+    static float NextLabSnow(float now)
+    {
+        float v = now < 0f ? -1f : now;
+        foreach (float step in LabSnowSteps) if (step > v + 1e-3f) return step;
+        return LabSnowSteps[0];
+    }
+
+    void ApplyLabSnow()
+    {
+        float kg = labSnow < 0f ? ShrubSystem.SnowGlobal : labSnow;
+        foreach (var t in _trees)
+        {
+            if (t.inst < 0) continue;
+            var sys = _treeSystems[t.tree.species];
+            sys?.SetSnow(t.inst, kg);
+        }
+        if (_cutPiece >= 0 && _cutRun != null) _treeSystems[_cutRun.tree.species]?.SetSnow(_cutPiece, kg);
+    }
+
+    string LabSnowText => labSnow < 0f ? "off" : labSnow.ToString("0.#") + " kg/m2";
+
     // ---- teardown ----
     // ---- lab light (U): a lighter sun shadow + an ambient fill, applied while on, restored when off / Play ends ----
     bool _labLightApplied, _labLightSaved;
@@ -1358,7 +1391,7 @@ public partial class GpuFloraLab : MonoBehaviour
                 Label(TreeLabelPos(t), TreeName(t) + NoteSuffix(TreeNoteKey(t)), treeLabelDistance, _labelStyle, _shadowStyle);
         }
         DrawNotes();
-        string keys = "0 overview  1-9 groups  Tab next  L labels  U lab light  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  V olives (Shift+V on/off)  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
+        string keys = $"0 overview  1-9 groups  Tab next  L labels  U lab light  Y snow {LabSnowText}  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  V olives (Shift+V on/off)  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
         if (!showStats)
         {
             GUI.Label(new Rect(10, Screen.height - 26, Screen.width - 20, 22), keys, _shadowStyle);

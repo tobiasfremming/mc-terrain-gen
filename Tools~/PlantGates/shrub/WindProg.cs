@@ -6,6 +6,14 @@ public static class WindProg {
     var s = Species.Build();
     uint[] vs = Species.VariantSeeds();
     var seeds = new List<uint>(vs); foreach (uint x in new uint[] { 1, 4 }) if (!seeds.Contains(x)) seeds.Add(x);
+    // Task 7k: SHRUB_SNOWONLY=1 builds the first variant seed only and prints the SNOW rows (the fast loop)
+    if (Environment.GetEnvironmentVariable("SHRUB_SNOWONLY") == "1") {
+      var skel0 = TurtleInterpreter.Build(new LSystemRewriter().Rewrite(g, Species.Iterations(g), vs[0], 0u), ShrubBuild.Turtle);
+      var d0 = ShrubBuild.BuildFromSkeleton(skel0, s, vs[0], false, null, Species.LeafShape);
+      if (Environment.GetEnvironmentVariable("SHRUB_SNOWFIXONLY") != "1") Snow(d0, vs[0]);
+      SnowFix(d0, vs[0]);
+      return 0;
+    }
     foreach (uint seed in seeds) {
       var rw = new LSystemRewriter(); var word = rw.Rewrite(g, Species.Iterations(g), seed, 0u);
       var skel = TurtleInterpreter.Build(word, ShrubBuild.Turtle);
@@ -17,9 +25,310 @@ public static class WindProg {
       bool sub = d.BarkLodGeometry.All(G => G.Uv1.All(u => ids0.Contains((int)Math.Round(u.x))));
       bool stems = d.BarkLodGeometry.All(G => { var ids = new HashSet<int>(G.Uv1.Select(u => (int)Math.Round(u.x))); return d.Segments.Select((x,i)=> (x,i)).Where(p=>p.x.level==0).All(p=>ids.Contains(p.i)); });
       Console.WriteLine($"seed {seed}: tris {t0} / {t1} ({t1*1f/t0:F2}) / {t2} ({t2*1f/t0:F2})  verts {v0}/{v1}/{v2} ids {idsOk} subset {sub} stems {stems}  segs {d.Segments.Length} leaves {d.Leaves.Length}");
-      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); if (s.tipClearance > 0f) Console.WriteLine("   TIPLIFT: tips end tipClearance above the ground (not buried): see TIPREST / TIPGROUND"); else TipLift(d); if (s.rootCaneTips && s.tipClearance > 0f) GroundTips(skel, s, seed); WindEq(d); WindResp(d, s); if (d.Parts.Length > 0) PartRun(d, s); if (d.Cores.Length > 0) CoreRun(d, s); PadRun(d); }
+      if (Array.IndexOf(vs, seed) >= 0 && Array.IndexOf(vs, seed) < 3) Wind(d); if (seed == vs[0]) { LeafRun(d); if (s.tipClearance > 0f) Console.WriteLine("   TIPLIFT: tips end tipClearance above the ground (not buried): see TIPREST / TIPGROUND"); else TipLift(d); if (s.rootCaneTips && s.tipClearance > 0f) GroundTips(skel, s, seed); WindEq(d); WindResp(d, s); if (d.Parts.Length > 0) PartRun(d, s); if (d.Cores.Length > 0) CoreRun(d, s); PadRun(d); Snow(d, seed); SnowFix(d, seed); }
     }
     return 0;
+  }
+  // Task 7k (snow on trees, part 1): the undriven droop of CSStep through its CPU mirror (ShrubWindModel.Step + Snow), no
+  // wind, the species' snowBends (SHRUB_SNOWBENDS, run_shrub.py), scale 1 / upright. Per load: 10 s to settle, then
+  //   local    the largest per-segment turn against the sprout frame (<= ShrubSnowDroop.SnowDroopMaxAngle + overshoot)
+  //   curled   segments turned past straight down by their own droop: the drawn direction's horizontal part reversed
+  //            against its dirAfterParent's (the frozen Turn's plane; the gate). carried (info): reversed against its REST
+  //            heading, which the rules allow when a parent hangs past 90 deg from where it grew (a side twig on a hanging limb)
+  //   by r0    the mean drop of the segment's direction below rest (deg) for r0 < 1.5 cm / 1.5-5 cm / > 5 cm (level >= 1)
+  //   settle   the settled spring vs the pure chain (each segment's local = ShrubSnowDroop.Local exactly, no spring: what
+  //            the frozen rules give, and so what a driven tree's pose would carry): worst / median angle (deg)
+  //   back     load to 0 for 3 s after: the largest leftover droop and the largest rebound above rest (deg)
+  // load 0: every frame bit for bit the no-snow step (identical True).
+  static void Snow(ShrubData d, uint seed) {
+    float bends = float.TryParse(Environment.GetEnvironmentVariable("SHRUB_SNOWBENDS"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float bb) ? bb : 1f;
+    var segs = d.Segments; int n = segs.Length; float dt = 1f / 60f;
+    Func<Vector3, Vector4> calm = p => Vector4.zero;
+    Vector3 Dir(Vector4 q, in ShrubSegment sg) => ShrubWindModel.QRotate(q, sg.Axis).normalized;
+    float Deg(Vector3 a, Vector3 b) => Mathf.Acos(Mathf.Clamp(Vector3.Dot(a.normalized, b.normalized), -1f, 1f)) * Mathf.Rad2Deg;
+    float Elev(Vector3 v) => Mathf.Asin(Mathf.Clamp(v.normalized.y, -1f, 1f)) * Mathf.Rad2Deg;
+    bool allOk = true;
+    foreach (float load in new[] { 0f, 12f, 32f }) {
+      var snow = new ShrubWindModel.Snow { load = load, bends = bends };
+      var st = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, st, calm, dt, 0f, true, null, null, 0f, snow);
+      var plain = load == 0f ? ShrubWindModel.CreateState(d) : null; if (plain != null) ShrubWindModel.Step(d, plain, calm, dt, 0f, true);
+      bool same = true;
+      for (int k = 0; k < 600; k++) {
+        float t = k * dt;
+        // a light breeze in the load-0 identity run (the wind path must not change either); still air for the droop rows
+        Func<Vector3, Vector4> w = load == 0f ? (p => new Vector4(8f * (0.7f + 0.3f * Mathf.Sin(3f * t + p.x)), 0f, 3f * Mathf.Cos(2.3f * t), 0.5f)) : calm;
+        ShrubWindModel.Step(d, st, w, dt, t, false, null, null, 0f, snow);
+        if (plain != null) {
+          ShrubWindModel.Step(d, plain, w, dt, t, false);
+          for (int i = 0; i < n; i++) { var a = st.frames[i]; var b = plain.frames[i];
+            if (!(a.q1.x == b.q1.x && a.q1.y == b.q1.y && a.q1.z == b.q1.z && a.q1.w == b.q1.w && a.pivot.x == b.pivot.x && a.pivot.y == b.pivot.y && a.pivot.z == b.pivot.z
+                  && a.q0Prev.x == b.q0Prev.x && a.q0Prev.w == b.q0Prev.w && st.rot[i].x == plain.rot[i].x && st.rot[i].y == plain.rot[i].y && st.rot[i].z == plain.rot[i].z)) same = false; }
+        }
+      }
+      if (load == 0f) { Console.WriteLine($"   SNOW seed {seed} load 0: frames == the no-snow step (wind on, 10 s): identical {same}"); allOk &= same; continue; }
+      // the pure chain (parents first: the array is in chain order)
+      var pq0 = new Vector4[n]; var pq1 = new Vector4[n]; float pureMaxLocal = 0f;
+      for (int j = 0; j < n; j++) {
+        var sg = segs[j];
+        Vector4 q0 = sg.parent < 0 ? ShrubWindModel.QIdentity : ShrubWindModel.QNlerp(pq0[sg.parent], pq1[sg.parent], sg.wind.w);
+        Vector3 loc = ShrubSnowDroop.Local(load, bends, 1f, ShrubWindModel.QIdentity, q0, sg.Axis, sg.axisRadius0.w, sg.pivotLength.w, Math.Max(sg.level, 0));
+        pureMaxLocal = Math.Max(pureMaxLocal, loc.magnitude);
+        pq0[j] = q0; pq1[j] = ShrubWindModel.QMul(q0, ShrubWindModel.QFromRotVec(loc));
+      }
+      float maxLocal = 0f, worstSettle = 0f; int curled = 0, carried = 0, nan = 0; var settle = new List<float>();
+      double[] dropSum = new double[3]; int[] dropN = new int[3]; float tipDrop = 0f;
+      for (int j = 0; j < n; j++) {
+        var sg = segs[j]; var f = st.frames[j];
+        if (float.IsNaN(f.q1.x + f.q1.y + f.q1.z + f.q1.w + f.pivot.x + f.pivot.y + f.pivot.z)) { nan++; continue; }
+        Vector3 rest = sg.Axis.normalized, now = Dir(f.q1, sg), after = Dir(f.q0, sg);
+        maxLocal = Math.Max(maxLocal, Deg(after, now) * Mathf.Deg2Rad);
+        Vector2 hr = new Vector2(rest.x, rest.z), hn = new Vector2(now.x, now.z), ha = new Vector2(after.x, after.z);
+        if (ha.sqrMagnitude > 1e-6f && now.y < 0f && Vector2.Dot(ha, hn) < -1e-4f) curled++;
+        if (hr.sqrMagnitude > 1e-6f && now.y < 0f && Vector2.Dot(hr, hn) < -1e-4f) carried++;
+        float sd = Deg(now, Dir(pq1[j], sg)); settle.Add(sd); worstSettle = Math.Max(worstSettle, sd);
+        if (sg.level >= 1) { float r = sg.axisRadius0.w; int c = r < 0.015f ? 0 : r < 0.05f ? 1 : 2; dropSum[c] += Elev(rest) - Elev(now); dropN[c]++; }
+        tipDrop = Math.Max(tipDrop, (ShrubWindModel.MovePoint(f, sg, 1f, sg.End) - sg.End).y * -1f);
+      }
+      settle.Sort();
+      float med = settle.Count > 0 ? settle[settle.Count / 2] : 0f;
+      // spring back
+      var back = new ShrubWindModel.Snow { load = 0f, bends = bends };
+      float rebound = 0f, left = 0f;
+      for (int k = 0; k < 180; k++) {
+        ShrubWindModel.Step(d, st, calm, dt, 10f + k * dt, false, null, null, 0f, back);
+        for (int j = 0; j < n; j++) { var sg = segs[j]; if (sg.level < 1) continue; float e = Elev(Dir(st.frames[j].q1, sg)) - Elev(sg.Axis); rebound = Math.Max(rebound, e); if (k == 179) left = Math.Max(left, -e); }
+      }
+      float A(int c) => dropN[c] > 0 ? (float)(dropSum[c] / dropN[c]) : float.NaN;
+      bool ordered = !(A(0) < A(1)) && !(A(1) < A(2));   // thin droop at least as much as thicker (NaN bins skipped)
+      bool bounded = maxLocal <= ShrubSnowDroop.SnowDroopMaxAngle + 0.15f && pureMaxLocal <= ShrubSnowDroop.SnowDroopMaxAngle + 1e-4f;
+      bool ok = nan == 0 && curled == 0 && bounded && ordered;
+      allOk &= ok;
+      Console.WriteLine($"   SNOW seed {seed} load {load} bends {bends:F2}: local max {maxLocal:F3} rad (pure chain {pureMaxLocal:F3}, cap {ShrubSnowDroop.SnowDroopMaxAngle}) | curled {curled} (carried {carried}) | NaN {nan} | drop by r0 <1.5cm {A(0):F1} / 1.5-5cm {A(1):F1} / >5cm {A(2):F1} deg (n {dropN[0]}/{dropN[1]}/{dropN[2]}) | tip drop max {tipDrop:F2} m | settle vs pure chain worst {worstSettle:F2} median {med:F3} deg | back after 3 s: left {left:F2}, rebound {rebound:F2} deg | {(ok ? "ok" : "FAIL")}");
+    }
+    Console.WriteLine($"   SNOW seed {seed}: " + (allOk ? "ok" : "FAIL"));
+  }
+  // Task 7k fix round 1, through the CPU mirror (ShrubWindModel.Step + Snow, holds on = the far poses):
+  //   HANDBACK  settle at holds, then a hand-back reset (frames kept = the driven pose, SHRUB_SLOT_FROMPOSE, ramp 0):
+  //             the first frame's largest direction change (deg) and end shift (m), then the largest drift over 2 s while
+  //             the wind ramps in; "old" = part 1's reset (zeroed, ramp 0) for contrast
+  //   FAREDGE   a fresh slot (reset, ramp 0) seeded from the far pose the tree drew (SnowFarPose: a per-instance load
+  //             blends the two stored levels around it; "global" = a tree on the global, level 4 built at it, here half
+  //             the holds): first frame vs far (m), the largest per-frame end move over its whole life (in 4 s, ramp out,
+  //             released at ReleaseSeconds; fix round 2: the frames ease from / back to the far pose, SlotDrawStep),
+  //             exact vs far once in (what the ease covers: scale / tilt), and its last frame vs far (the release edge)
+  //   FARSET    fix round 2: a far tree's own load changed at once eases (ShrubSnowBook), and a slot taken mid-ease
+  //   SNOW25    settled at 25 kg/m2 (the pines' holds): the finest-level twigs' elevation (mean / lowest), how many pass
+  //             70 deg below level, how many lie along their parent (< 8 deg) or fold in toward the trunk, end points'
+  //             nearest-neighbour spacing drooped vs rest; then a sudden full drop to 0: the worst segment's own swings
+  //             (its elevation against its sprout frame; extrema past rest beyond 0.5 deg) and first / second overshoot
+  //             (deg), and how far anything rises above its rest elevation while carried by its parents
+  static void SnowFix(ShrubData d, uint seed) {
+    var inv = System.Globalization.CultureInfo.InvariantCulture; var fl = System.Globalization.NumberStyles.Float;
+    float bends = float.TryParse(Environment.GetEnvironmentVariable("SHRUB_SNOWBENDS"), fl, inv, out float bb) ? bb : 1f;
+    float holds = float.TryParse(Environment.GetEnvironmentVariable("SHRUB_SNOWHOLDS"), fl, inv, out float hh) ? hh : 14f;
+    var segs = d.Segments; int n = segs.Length; float dt = 1f / 60f;
+    Func<Vector3, Vector4> calm = p => Vector4.zero;
+    Vector3 Dir(Vector4 q, in ShrubSegment sg) => ShrubWindModel.QRotate(q, sg.Axis).normalized;
+    float Elev(Vector3 v) => Mathf.Asin(Mathf.Clamp(v.normalized.y, -1f, 1f)) * Mathf.Rad2Deg;
+    Vector3 EndOf(ShrubWindModel.Frame f, int j) => ShrubWindModel.MovePoint(f, segs[j], 1f, segs[j].End);
+    float MaxShift(ShrubWindModel.Frame[] a, ShrubWindModel.Frame[] b, float sc) { float m = 0f; for (int j = 0; j < n; j++) m = Math.Max(m, (EndOf(a[j], j) - EndOf(b[j], j)).magnitude * sc); return m; }
+    float MaxTurn(ShrubWindModel.Frame[] a, ShrubWindModel.Frame[] b) { float m = 0f; for (int j = 0; j < n; j++) m = Math.Max(m, Vector3.Angle(Dir(a[j].q1, segs[j]), Dir(b[j].q1, segs[j]))); return m; }
+    ShrubWindModel.State Settled(ShrubWindModel.Snow sn, int frames) {
+      var st = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, st, calm, dt, 0f, true, null, null, 0f, sn);
+      for (int k = 0; k < frames; k++) ShrubWindModel.Step(d, st, calm, dt, k * dt, false, null, null, 0f, sn);
+      return st;
+    }
+    // HANDBACK
+    {
+      var on = new ShrubWindModel.Snow { load = holds, bends = bends };
+      var st = Settled(on, 600); var before = (ShrubWindModel.Frame[])st.frames.Clone();
+      var old = Settled(on, 600);
+      var back = new ShrubWindModel.Snow { load = holds, bends = bends, fromPose = true, ramp = 0f };
+      ShrubWindModel.Step(d, st, calm, dt, 10f, true, null, null, 0f, back);
+      float turn = MaxTurn(before, st.frames), shift = MaxShift(before, st.frames, 1f), drift = 0f;
+      for (int k = 1; k <= 120; k++) { back.ramp = Math.Min(1f, k / 60f); if (back.ramp >= 1f) back.fromPose = false; ShrubWindModel.Step(d, st, calm, dt, 10f + k * dt, false, null, null, 0f, back); drift = Math.Max(drift, MaxShift(before, st.frames, 1f)); }
+      var partOne = new ShrubWindModel.Snow { load = holds, bends = bends, ramp = 0f };   // part 1: zeroed, holds off, ramped
+      ShrubWindModel.Step(d, old, calm, dt, 10f, true, null, null, 0f, partOne);
+      float oldTurn = MaxTurn(before, old.frames), oldShift = MaxShift(before, old.frames, 1f);
+      bool ok = turn < 0.5f && shift < 0.01f && drift < 0.02f;
+      Console.WriteLine($"   HANDBACK seed {seed} load {holds} bends {bends:F2}: first frame turn {turn:F3} deg, end shift {shift:F4} m | drift over 2 s {drift:F4} m | old (part 1) first frame {oldTurn:F1} deg, {oldShift:F3} m | {(ok ? "ok" : "FAIL")}");
+    }
+    // FAREDGE (fix round 2: the slot's life as ShrubSystem runs it - AssignWindSlots' age / leave, SlotRamp, SlotDrawStep -
+    // so a fresh slot starts at its far pose (draw 0) and eases to its own frames over SlotDrawSeconds, and eases back
+    // before it is freed at ReleaseSeconds after leaving; "out" = its last stepped frame vs the far pose drawn next)
+    {
+      float gl = 0.5f * holds;   // the global sits between two fixed levels on purpose (level 4 is built at it)
+      var levels = ShrubWindModel.SnowPoses(d, holds, bends, gl);
+      var sb = new System.Text.StringBuilder();
+      bool ok = true;
+      foreach (float sc in new[] { 0.75f, 1f, 1.3f })
+        foreach (float frac in new[] { 1f / 3f, 0.5f, 0.8f, 1f, -1f }) {
+          bool onGlobal = frac < 0f;
+          float L = onGlobal ? gl : holds * frac;
+          var far = ShrubWindModel.SnowFarPose(d, levels, onGlobal ? ShrubSnowBook.Default : new Vector4(L, 0f, L, 0f), holds, gl);
+          (float first, float outGap, float step, float inGap) Life(bool blend) {
+            var sn = new ShrubWindModel.Snow { load = L, bends = bends, scale = sc, ramp = 0f, farPose = far };
+            float age = blend ? ShrubSystemCpu.SlotStartAge(true) : 0f, leave = -1f, draw = 0f;
+            draw = ShrubSystemCpu.SlotDrawStep(draw, leave, dt); sn.draw = blend ? ShrubSystemCpu.SlotDrawWeight(draw) : 1f;
+            var st = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, st, calm, dt, 0f, true, null, null, 0f, sn);
+            float first = MaxShift(st.frames, far, sc), step = 0f, inGap = 0f;
+            var prev = (ShrubWindModel.Frame[])st.frames.Clone();
+            int k = 1;
+            for (; k <= 240; k++) {   // 4 s in range
+              age += dt; draw = ShrubSystemCpu.SlotDrawStep(draw, leave, dt); sn.draw = blend ? ShrubSystemCpu.SlotDrawWeight(draw) : 1f;
+              sn.ramp = ShrubSystemCpu.SlotRamp(age, leave);
+              ShrubWindModel.Step(d, st, calm, dt, k * dt, false, null, null, 0f, sn);
+              { float m = MaxShift(prev, st.frames, sc); if (m > step) { step = m; if (Environment.GetEnvironmentVariable("SHRUB_SNOWDIAG") == "1") Console.WriteLine($"   DIAG blend {blend} s{sc} L{L} in k {k} step {m:F3} ramp {sn.ramp:F3} draw {sn.draw:F3}"); } }
+              prev = (ShrubWindModel.Frame[])st.frames.Clone();
+            }
+            inGap = MaxShift(st.frames, far, sc);
+            leave = 0f;   // left the range: ramps out, freed ReleaseSeconds later (that frame is not stepped)
+            for (; ; k++) {
+              draw = ShrubSystemCpu.SlotDrawStep(draw, leave, dt); sn.draw = blend ? ShrubSystemCpu.SlotDrawWeight(draw) : 1f;
+              sn.ramp = ShrubSystemCpu.SlotRamp(age, leave);
+              ShrubWindModel.Step(d, st, calm, dt, k * dt, false, null, null, 0f, sn);
+              { float m = MaxShift(prev, st.frames, sc); if (m > step) { step = m; if (Environment.GetEnvironmentVariable("SHRUB_SNOWDIAG") == "1") Console.WriteLine($"   DIAG blend {blend} s{sc} L{L} out leave {leave:F2} step {m:F3} ramp {sn.ramp:F3} draw {sn.draw:F3}"); } }
+              prev = (ShrubWindModel.Frame[])st.frames.Clone();
+              leave += dt; if (leave >= ShrubSystemCpu.ReleaseSeconds) break;
+            }
+            return (first, MaxShift(st.frames, far, sc), step, inGap);
+          }
+          var (first, outGap, step, inGap) = Life(true);
+          var (first0, out0, step0, _) = Life(false);   // round 1: no draw blend
+          // starts and ends at the far pose; no faster than the ramp alone moves it (the wind ramp's smoothstep; the
+          // exact droop differs from the far pose by the tree's scale)
+          ok &= first < 0.005f && outGap < 0.005f && step < 1.15f * step0 + 0.005f;
+          sb.Append($" s{sc:F2} {(onGlobal ? "global " : "")}{L:F1}kg: first {first:F3} out {outGap:F3} step {step:F3} exact-far {inGap:F2} m (no blend: {first0:F3} / {out0:F3} / {step0:F3});");
+        }
+      Console.WriteLine($"   FAREDGE seed {seed} holds {holds} bends {bends:F2}:{sb} | {(ok ? "ok" : "FAIL")}");
+    }
+    // FARSET (fix round 2): a far tree's own load set at once (ShrubSnowBook: z eases toward it, 0.8 s up / 1.0 s down);
+    // per change: the largest per-frame end move of the far pose it draws (scale 1) against the old snap (the whole
+    // change in one frame), seconds to land, and the record's z after (< 0 = back on the global). Then a slot taken 0.3 s
+    // into an ease (seeded from z, w; draw 0 -> 1): first frame vs the far pose, the largest per-frame move over 1 s.
+    {
+      float gl = 0.5f * holds;
+      var levels = ShrubWindModel.SnowPoses(d, holds, bends, gl);
+      var sb = new System.Text.StringBuilder();
+      bool ok = true;
+      foreach (var (from, to) in new[] { (-1f, holds), (holds, 0f), (0f, 0.4f * holds), (holds, -1f) }) {
+        var book = new ShrubSnowBook(1);
+        book.Set(0, from); book.Ease(dt, gl);   // drawn from now on, settled at `from`
+        for (int k = 0; k < 600 && book.Easing > 0; k++) book.Ease(dt, gl);
+        var a0 = ShrubWindModel.SnowFarPose(d, levels, book.Records[0], holds, gl);
+        book.Set(0, to);
+        var aEnd = ShrubWindModel.SnowFarPose(d, levels, new Vector4(to, 0f, to < 0f ? -1f : to, 0f), holds, gl);
+        var restF = ShrubWindModel.CreateState(d).frames;
+        float snap = MaxShift(a0 ?? restF, aEnd ?? restF, 1f), worst = 0f; int frames = 0;
+        var pf = a0 ?? restF;
+        for (; frames < 600 && book.Easing > 0; frames++) {
+          book.Ease(dt, gl);
+          var f = ShrubWindModel.SnowFarPose(d, levels, book.Records[0], holds, gl) ?? restF;
+          worst = Math.Max(worst, MaxShift(pf, f, 1f)); pf = f;
+        }
+        float endGap = MaxShift(pf, aEnd ?? restF, 1f);
+        // the ease's own speed: critically damped, peak ~0.8 x the change per second (1.3 % a frame at 60 Hz)
+        ok &= worst < 0.03f * snap + 1e-3f && endGap < 1e-4f && book.Easing == 0 && (to >= 0f || book.Records[0].z < 0f);
+        sb.Append($" {(from < 0f ? "global" : from.ToString("F1"))} -> {(to < 0f ? "global" : to.ToString("F1"))}: step {worst:F3} (snap {snap:F3}) m, lands {frames * dt:F2} s, z {book.Records[0].z:F1};");
+      }
+      // a slot taken mid-ease
+      {
+        var book = new ShrubSnowBook(1);
+        book.Set(0, 0f); book.Ease(dt, gl); book.Set(0, holds);
+        for (int k = 0; k < 18; k++) book.Ease(dt, gl);
+        var far = ShrubWindModel.SnowFarPose(d, levels, book.Records[0], holds, gl);
+        var sn = new ShrubWindModel.Snow { load = holds, bends = bends, ramp = 0f, farPose = far, seedEased = book.Records[0].z, seedRate = book.Records[0].w };
+        float age = ShrubSystemCpu.SlotStartAge(far != null), draw = ShrubSystemCpu.SlotDrawStep(0f, -1f, dt); sn.draw = ShrubSystemCpu.SlotDrawWeight(draw);
+        var st = ShrubWindModel.CreateState(d); ShrubWindModel.Step(d, st, calm, dt, 0f, true, null, null, 0f, sn);
+        float first = MaxShift(st.frames, far, 1f), step = 0f; var prev = (ShrubWindModel.Frame[])st.frames.Clone();
+        for (int k = 1; k <= 60; k++) {
+          book.Ease(dt, gl); sn.farPose = ShrubWindModel.SnowFarPose(d, levels, book.Records[0], holds, gl);
+          age += dt;
+          draw = ShrubSystemCpu.SlotDrawStep(draw, -1f, dt); sn.draw = ShrubSystemCpu.SlotDrawWeight(draw);
+          sn.ramp = ShrubSystemCpu.SlotRamp(age, -1f);
+          ShrubWindModel.Step(d, st, calm, dt, k * dt, false, null, null, 0f, sn);
+          step = Math.Max(step, MaxShift(prev, st.frames, 1f)); prev = (ShrubWindModel.Frame[])st.frames.Clone();
+        }
+        // baseline: a slot settled at 0 whose SetSnow jumps to holds (the slots' own ease, part 1 / round 1)
+        var bs = new ShrubWindModel.Snow { load = 0f, bends = bends };
+        var bst = Settled(bs, 120); bs.load = holds;
+        float bstep = 0f; var bprev = (ShrubWindModel.Frame[])bst.frames.Clone();
+        for (int k = 1; k <= 60; k++) { ShrubWindModel.Step(d, bst, calm, dt, k * dt, false, null, null, 0f, bs); bstep = Math.Max(bstep, MaxShift(bprev, bst.frames, 1f)); bprev = (ShrubWindModel.Frame[])bst.frames.Clone(); }
+        ok &= first < 0.005f && step < 1.25f * bstep + 1e-3f;
+        sb.Append($" slot mid-ease (z {sn.seedEased:F1}): first {first:F3} step {step:F3} m (a slotted tree's own 0 -> {holds:F0}: {bstep:F3});");
+      }
+      Console.WriteLine($"   FARSET seed {seed} holds {holds} bends {bends:F2}:{sb} | {(ok ? "ok" : "FAIL")}");
+    }
+    // SNOW25
+    {
+      var sn = new ShrubWindModel.Snow { load = 25f, bends = bends };
+      var st = Settled(sn, 600);
+      int maxLv = 0; foreach (var sg in segs) maxLv = Math.Max(maxLv, sg.level);
+      int twigLv = Math.Max(1, maxLv);
+      var twigs = new List<int>(); for (int j = 0; j < n; j++) if (segs[j].level == twigLv) twigs.Add(j);
+      double sum = 0; float low = 90f; int past70 = 0, along = 0, foldIn = 0, inward = 0, turnedIn = 0, nearTrunk = 0;
+      foreach (int j in twigs) {
+        Vector3 now = Dir(st.frames[j].q1, segs[j]); float e = Elev(now); sum += e; low = Math.Min(low, e); if (e < -70f) past70++;
+        int pj = segs[j].parent;
+        if (pj >= 0 && Vector3.Angle(now, Dir(st.frames[pj].q1, segs[pj])) < 8f) along++;
+        Vector3 b = st.frames[j].pivot, en = EndOf(st.frames[j], j);
+        if (e < -70f && new Vector2(en.x, en.z).magnitude < new Vector2(b.x, b.z).magnitude) foldIn++;
+        // fix round 2: the same fold without the 70 deg gate (the soft hang limit keeps twigs above it): hanging below 45 deg
+        // and its end nearer the trunk axis than its base
+        bool inNow = new Vector2(en.x, en.z).magnitude < new Vector2(b.x, b.z).magnitude;
+        if (e < -45f && inNow) inward++;
+        // of those, the ones that did not point in at rest (the droop turned them in), and ends brought within 0.3 m of
+        // the trunk axis that were outside it at rest
+        Vector3 rb = segs[j].Pivot, re = segs[j].End;
+        bool inRest = new Vector2(re.x, re.z).magnitude < new Vector2(rb.x, rb.z).magnitude;
+        if (e < -45f && inNow && !inRest) turnedIn++;
+        if (new Vector2(en.x, en.z).magnitude < 0.3f && new Vector2(re.x, re.z).magnitude >= 0.3f) nearTrunk++;
+      }
+      float NN(Func<int, Vector3> at) {
+        if (twigs.Count < 2) return float.NaN;
+        var grid = new Dictionary<(int, int, int), List<Vector3>>(); float c = 0.25f;
+        foreach (int j in twigs) { var p = at(j); var key = ((int)Mathf.Floor(p.x / c), (int)Mathf.Floor(p.y / c), (int)Mathf.Floor(p.z / c)); if (!grid.TryGetValue(key, out var l)) grid[key] = l = new List<Vector3>(); l.Add(p); }
+        var all = new List<float>();
+        foreach (int j in twigs) { var p = at(j); float best = float.MaxValue; int gx = (int)Mathf.Floor(p.x / c), gy = (int)Mathf.Floor(p.y / c), gz = (int)Mathf.Floor(p.z / c);
+          for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++) if (grid.TryGetValue((gx + x, gy + y, gz + z), out var l)) foreach (var q in l) { float dd = (q - p).sqrMagnitude; if (dd > 1e-12f && dd < best) best = dd; }
+          if (best < float.MaxValue) all.Add(Mathf.Sqrt(best)); }
+        all.Sort(); return all.Count > 0 ? all[all.Count / 2] : float.NaN;
+      }
+      var restF = ShrubWindModel.CreateState(d).frames;
+      float nnRest = NN(j => EndOf(restF[j], j)), nnNow = NN(j => EndOf(st.frames[j], j));
+      // sudden full drop
+      var drop = new ShrubWindModel.Snow { load = 0f, bends = bends };
+      // a segment's OWN swing: its direction's elevation against its sprout frame's carry of it (rest 0, drooped < 0, an
+      // overshoot > 0); the absolute elevation above rest also moves with the parents (a twig on a hanging limb's underside
+      // points up and sweeps higher while the limb comes back: carried, not a swing), reported as "carried peak"
+      int T = 240; var dev = new float[T, n]; float carriedPeak = 0f;
+      for (int k = 0; k < T; k++) { ShrubWindModel.Step(d, st, calm, dt, 10f + k * dt, false, null, null, 0f, drop);
+        for (int j = 0; j < n; j++) { if (segs[j].level < 1) { dev[k, j] = 0f; continue; }
+          dev[k, j] = Elev(Dir(st.frames[j].q1, segs[j])) - Elev(Dir(st.frames[j].q0, segs[j]));
+          carriedPeak = Math.Max(carriedPeak, Elev(Dir(st.frames[j].q1, segs[j])) - Elev(segs[j].Axis)); } }
+      int worstJ = -1; float worstUp = 0f; for (int j = 0; j < n; j++) for (int k = 0; k < T; k++) if (dev[k, j] > worstUp) { worstUp = dev[k, j]; worstJ = j; }
+      int Swings(int j, out float a1, out float a2) {
+        a1 = a2 = 0f; if (j < 0) return 0;
+        int c = 0; bool started = false; float ext = 0f; int sign = 0;
+        for (int k = 0; k < T; k++) { float v = dev[k, j];
+          if (!started) { if (v > 0.5f) { started = true; sign = 1; ext = v; } continue; }
+          if (sign > 0) { if (v > ext) ext = v; else if (v < ext - 0.5f && v < -0.5f) { c++; if (c == 1) a1 = ext; else if (c == 2) a2 = ext; sign = -1; ext = v; } }
+          else { if (v < ext) ext = v; else if (v > ext + 0.5f && v > 0.5f) { c++; if (c == 1) a1 = ext; else if (c == 2) a2 = ext; sign = 1; ext = v; } }
+        }
+        if (started && Math.Abs(ext) > 0.5f) { c++; if (c == 1) a1 = ext; else if (c == 2) a2 = ext; }
+        return c;
+      }
+      int sw = Swings(worstJ, out float o1, out float o2);
+      if (Environment.GetEnvironmentVariable("SHRUB_SNOWDIAG") == "1" && worstJ >= 0) {
+        int kMax = 0; for (int k = 0; k < T; k++) if (dev[k, worstJ] > dev[kMax, worstJ]) kMax = k;
+        var wsg = segs[worstJ]; int pj = wsg.parent;
+        Console.WriteLine($"   DIAG worst {worstJ} lv {wsg.level} r0 {wsg.axisRadius0.w:F4} len {wsg.pivotLength.w:F3} restElev {Elev(wsg.Axis):F1} droopedElev(t0) {dev[0, worstJ] + Elev(wsg.Axis):F1} max dev {dev[kMax, worstJ]:F1} at {kMax * dt:F2}s parent {pj} parentDev@max {(pj >= 0 ? dev[kMax, pj] : 0f):F1} rot@end {st.rot[worstJ].magnitude:F3}");
+        string tr = ""; for (int k = 0; k < T; k += 12) tr += $" {dev[k, worstJ]:F0}"; Console.WriteLine("   DIAG trace(0.2s):" + tr);
+        string tp = ""; if (pj >= 0) for (int k = 0; k < T; k += 12) tp += $" {dev[k, pj]:F0}"; Console.WriteLine("   DIAG parent trace:" + tp);
+      }
+      int many = 0; for (int j = 0; j < n; j++) if (Swings(j, out _, out _) > 2) many++;
+      Console.WriteLine($"   SNOW25 seed {seed} bends {bends:F2} holds {holds}: twigs (level {twigLv}) {twigs.Count}: elevation mean {(twigs.Count > 0 ? sum / twigs.Count : double.NaN):F1} lowest {low:F1} deg | past 70 deg down {past70} ({(twigs.Count > 0 ? 100f * past70 / twigs.Count : 0f):F1} %) | along parent (<8 deg) {along} | folded in to the trunk {foldIn} (below 45 deg: {inward}, of them not in at rest {turnedIn}; ends brought within 0.3 m of the trunk axis {nearTrunk}) | end spacing median rest {nnRest:F3} -> {nnNow:F3} m | drop 25 -> 0 (own swing against the sprout frame): worst segment {worstJ} (level {(worstJ >= 0 ? segs[worstJ].level : -1)}) swings {sw} (1st {o1:F2}, 2nd {o2:F2} deg); segments with > 2 swings {many}/{n} | carried peak above rest {carriedPeak:F1} deg");
+    }
   }
   // Task 7d: the pad pre-cull's spheres hold the leaves in the wind - after 3 s of a gusting 30 m/s, every leaf's (and
   // card's) moved twig point stays within PadBounds.x of its pad's moved attach point (CSPadCull's sphere centre)
