@@ -177,3 +177,49 @@ public static class ShrubLeafLod
         return all;
     }
 }
+
+// The baked shade of a leafy-shoot crown (ShrubBuildSettings.leafCrownShade): the leaves are counted in a 48^3 grid, the
+// count spreads downward, and a leaf under much foliage is dark. Times a tone per spray and per shoot, so the crown reads as
+// layered masses and not as noise. Into hash bits 10-15 (rollHash 26-31), where the clump cards keep theirs.
+// Method and numbers: ProcThreeTree canopyDensity / shadeCanopy (MIT, Scripts/TreeGen/THIRD_PARTY.md).
+public static class ShrubLeafShade
+{
+    const int N = 48, Layer = N * N;
+
+    public static float Read(uint rollHash) => (rollHash >> 26) * (1f / 63f);
+
+    static int Cell(float v, float h, float shift) => Mathf.Clamp(Mathf.FloorToInt((v / h + shift) * N / 1.7f), 0, N - 1);
+
+    public static void Bake(ShrubLeaf[] leaves, ShrubLeafVolume[] vols, uint seed)
+    {
+        float height = 0.1f;
+        foreach (ShrubLeaf l in leaves) height = Mathf.Max(height, vols[l.Volume].AttachPoint.y + l.localPos.y);
+        var grid = new float[N * Layer];
+        var cell = new int[leaves.Length];
+        for (int i = 0; i < leaves.Length; i++)
+        {
+            ShrubLeaf l = leaves[i];
+            Vector3 p = vols[l.Volume].AttachPoint + l.localPos;
+            cell[i] = Cell(p.x, height, 0.85f) + N * Cell(p.z, height, 0.85f) + Layer * Cell(p.y, height, 0.08f);
+            float size = l.BladeLength * 10f / height;
+            grid[cell[i]] += size * size * 0.48f;
+        }
+        for (int y = N - 2; y >= 0; y--)
+            for (int z = 1; z < N - 1; z++)
+                for (int x = 1; x < N - 1; x++)
+                {
+                    int i = x + z * N + y * Layer, j = i + Layer;
+                    grid[i] += 0.86f * (grid[j] * 0.4f + 0.15f * (grid[j - 1] + grid[j + 1] + grid[j - N] + grid[j + N]));
+                }
+        for (int i = 0; i < leaves.Length; i++)
+        {
+            ShrubLeaf l = leaves[i];
+            float open = 0.18f + 0.82f * (float)System.Math.Exp(-grid[cell[i]] * 1.28f);
+            float spray = 0.72f + 0.28f * Tone(vols[l.Volume].hash), shoot = 0.8f + 0.2f * Tone(seed ^ (l.segmentT & 0xFFFFFu) * 0x9E3779B1u);
+            l.rollHash = (l.rollHash & 0x03FFFFFFu) | (ShrubPack.Unorm((0.48f + 0.52f * open) * spray * shoot, 6) << 26);
+            leaves[i] = l;
+        }
+    }
+
+    static float Tone(uint h) => (ShrubCore.Hash(h, 0x70E5u) >> 8) * (1f / 16777216f);
+}

@@ -149,6 +149,7 @@ namespace LSystems
                     case '|': Turn(ref state, Vector3.up, 180f); break;
 
                     case '$': RollHorizontal(ref state); break;
+                    case '~': StandUpright(ref state, hasParam ? p0 : 1f); break;
 
                     case '[':
                         stack.Push(state);
@@ -250,6 +251,19 @@ namespace LSystems
         {
             if (degrees == 0f) return;
             state.Rotation *= Quaternion.AngleAxis(degrees, localAxis);
+        }
+
+        // '~': swing the heading toward world up by the shortest way (share 1 = all the way), so what follows is aimed in the
+        // world's frame whatever the stem leans. The shortest way keeps the roll: branches already spread round the stem
+        // stay spread.
+        static void StandUpright(ref State state, float share)
+        {
+            Vector3 fwd = state.Rotation * Vector3.forward;
+            Vector3 axis = Vector3.Cross(fwd, Vector3.up);
+            float s = axis.magnitude;
+            if (s < 1e-5f) return;   // already upright, or upside down with no shortest way
+            float degrees = Mathf.Atan2(s, fwd.y) * Mathf.Rad2Deg * Mathf.Clamp01(share);
+            state.Rotation = Quaternion.AngleAxis(degrees, axis / s) * state.Rotation;
         }
 
         // "$" in the book: keep the heading, spin about it until the turtle's

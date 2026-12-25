@@ -493,6 +493,12 @@ public static class ShrubBuild
             vol.clump = clump && !vol.core;
             AddVolumeTwigs(ref vol, ref rng, s, P, W, contChild, tw, vol.core ? s.shellTwigReach : vol.clump ? ClumpTwigReach : 0f);
             vol.twigCount = tw.Count - vol.twigStart;
+            if (s.leavesPerTwigMetre > 0f && !clump)
+            {
+                float shoots = 0f;
+                for (int j = vol.twigStart; j < tw.Count; j++) shoots += tw[j].length;
+                vol.wantLeaves = Mathf.Max(s.minLeavesPerVolume, Mathf.RoundToInt(shoots * s.leavesPerTwigMetre));
+            }
             V.Add(vol);
         }
 
@@ -775,6 +781,7 @@ public static class ShrubBuild
             }
             li += leafCount[v];
         }
+        if (s.leafCrownShade > 0f && !clump) ShrubLeafShade.Bake(leaves, vols, seed);
         // clump cards (Task 7b), each volume on its own random stream (nothing above moves); Task 7c: frond cards (pines)
         // or the merged crown's cards (oak) instead
         List<ShrubLeaf> clumpCards = null;
@@ -1112,7 +1119,7 @@ public static class ShrubBuild
             Vector3 startLocal = Conjugate(vol.rot) * (start - vol.centre);
             float side = (j % 2 == 0) ? 1f : -1f;
             var local = new Vector3(side * rng.Range(0.45f, 0.85f) * rad.x,
-                                    rng.Range(-0.3f, 0.25f) * rad.y,
+                                    rng.Range(-0.3f, 0.25f) * rad.y * (s.leavesPerTwigMetre > 0f ? 2.6f : 1f),   // leafy shoots stand every way, not in a pad
                                     Mathf.Clamp(startLocal.z + rng.Range(0.15f, 0.55f) * rad.z, -0.5f * rad.z, 0.8f * rad.z));
             float qn = new Vector3(local.x / rad.x, local.y / rad.y, local.z / rad.z).magnitude;
             if (qn > 0.85f) local *= 0.85f / qn;
@@ -1261,13 +1268,20 @@ public static class ShrubBuild
         Quaternion inv = Conjugate(vol.rot);
         float volHash01 = Hash01(vol.hash);
         int li = first, jInVol = 0;
+        bool spiral = s.leavesPerTwigMetre > 0f && !cards && !vol.clump && !vol.core;
         for (int j = 0; j < nt; j++)
         {
             WTwig twig = tw[vol.twigStart + j];
             int m = per[j];
             float sign = rng.NextFloat() < 0.5f ? -1f : 1f;
+            float phase = spiral ? rng.Range(0f, 2f * Mathf.PI) : 0f;
             for (int q = 0; q < m; q++, jInVol++, li++)
             {
+                if (spiral)
+                {
+                    leaves[li] = SpiralLeaf(vol, volIndex, twig, q, m, phase, (jInVol * 0.61803399f + volHash01) % 1f, ref rng, s, P, W, newIdx, Hash(seed, 0x1EAFu + (uint)li));
+                    continue;
+                }
                 bool terminal = q == m - 1;
                 float f = terminal ? 0.97f : 0.15f + 0.8f * (q + 0.5f + rng.Range(-0.25f, 0.25f)) / Mathf.Max(1, m - 1 + 0.5f);
                 if (f0 != null) f = ShellF(f, f0[j], 0.15f);
@@ -1337,6 +1351,35 @@ public static class ShrubBuild
                 };
             }
         }
+    }
+
+    // Leafy shoots (ShrubBuildSettings.leavesPerTwigMetre): leaf q of m on its twig, a golden angle round from the last, a
+    // little up and along the shoot, its face toward the sky but rolled up to 55 degrees either way. The numbers are
+    // ProcThreeTree's spray() (MIT, Scripts/TreeGen/THIRD_PARTY.md).
+    static ShrubLeaf SpiralLeaf(in WVolume vol, int volIndex, in WTwig twig, int q, int m, float phase, float rank, ref LRandom rng,
+                                ShrubBuildSettings s, List<Vector3> P, List<WSeg> W, int[] newIdx, uint h)
+    {
+        float f = 0.045f + 0.955f * (q + rng.NextFloat()) / m;
+        LocateOnTwig(twig, f * twig.length, P, W, out int seg, out float t);
+        Vector3 a = P[W[seg].from], b = P[W[seg].to];
+        Vector3 tdir = (b - a).sqrMagnitude > 1e-12f ? (b - a).normalized : vol.rot * Vector3.forward;
+        float az = q * 2.39996f + phase + rng.Range(-0.45f, 0.45f);
+        Vector3 tip = (new Vector3((float)Math.Cos(az), rng.Range(-0.74f, 0.74f) + 0.27f, (float)Math.Sin(az)) + tdir * 0.47f).normalized;
+        Vector3 nrm = Vector3.up - tip * tip.y;
+        if (nrm.sqrMagnitude < 1e-6f) ShrubPack.RollFrame(tip, out _, out nrm);
+        nrm.Normalize();
+        float roll = rng.Range(-0.97f, 0.97f);
+        nrm = nrm * (float)Math.Cos(roll) + Vector3.Cross(tip, nrm) * (float)Math.Sin(roll);
+        float len = Mathf.Lerp(s.bladeLength.x, s.bladeLength.y, rng.NextFloat()), pet = rng.Range(s.petioleLength.x, s.petioleLength.y);
+        return new ShrubLeaf
+        {
+            volumeRank = ((uint)volIndex & 0xFFFFu) | (ShrubPack.Unorm(rank, 16) << 16),
+            segmentT = ((uint)newIdx[seg] & 0xFFFFFu) | (ShrubPack.Unorm(t, 12) << 20),
+            localPos = Vector3.LerpUnclamped(a, b, t) - vol.attach,
+            sizePetiole = ShrubPack.FloatToHalf(len) | ((uint)ShrubPack.FloatToHalf(pet) << 16),
+            tipOct = ShrubPack.OctEncode(tip),
+            rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(tip, nrm) / (2f * Mathf.PI), 16) | (h & 0xFFFF0000u),
+        };
     }
 
     // Compound leaves (ShrubBuildSettings.leafletsPerLeaf > 1, the bramble): the volume's leaf budget is spent as palmate

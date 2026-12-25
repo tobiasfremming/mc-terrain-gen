@@ -1381,6 +1381,9 @@ Shader "MarchingCubes/Shrub"
         #endif
             o.volN = ShrubToWorldDir(volN);
             o.ao = lerp(1.0 - _InnerShade, 1.0, smoothstep(0.15, 1.0, length(loc)));
+        #if defined(_SHRUB_TREELEAF)
+            if (_ShrubCloud.x > 1.5) o.ao = (float)((hash >> 10) & 63u) * (1.0 / 63.0);   // leafy shoots: the baked crown shade (ShrubLeafShade)
+        #endif
             o.hash = hash;
             o.debug = length(vs.rot.xyz) * sLeaf + amp * 0.5;
             o.level = 5.0;
@@ -2603,6 +2606,9 @@ Shader "MarchingCubes/Shrub"
             #endif
                 albedo = lerp(albedo, (top ? _LeafTop.rgb : _LeafUnder.rgb) * 1.05h, (half)(far * 0.5));
 
+            #if defined(_SHRUB_TREELEAF)
+                if (_ShrubCloud.x > 1.5) albedo *= (half3)lerp(float3(0.9, 0.9, 0.9), float3(1.75, 1.45, 1.15), 0.04 + 0.4 * h1 * h1);   // some leaves young and yellow-green
+            #endif
                 SkyWet rain = SkyWetEven(posWS, nGeoV);
                 SkyWetAlbedo(rain, 0.25, albedo);
                 rain.film *= 1.0 - 0.6 * far;
@@ -2625,7 +2631,8 @@ Shader "MarchingCubes/Shrub"
                 // dark insides and undersides), and the skin facing the sun gets a lit rim (the clump normal . L x skin);
                 // the light through the blade too (its 0.6 floor would make dark inner tufts glow back-lit): lerp(0.15, 1, ao)
                 half sunOcc = lerp(0.6h, 1.0h, occ);
-                if (_ShrubCloud.x > 0.5 && _ShrubTreeLeaf.x > 2.5)
+                if (_ShrubCloud.x > 1.5) sunOcc = (half)lerp(1.0 - _ShrubCloud.y, 1.0, (float)occ);   // leafy shoots: the baked shade is the colour's own depth
+                else if (_ShrubCloud.x > 0.5 && _ShrubTreeLeaf.x > 2.5)
                 {
                     sunOcc = (half)(lerp(1.0 - _ShrubCloud.y, 1.0, (float)occ)
                                     * (1.0 + _ShrubCloud.z * saturate(dot(normalize(i.volNAo.xyz), Ld)) * (float)(occ * occ)));

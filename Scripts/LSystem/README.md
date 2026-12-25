@@ -53,6 +53,7 @@ Plants*. Grammars from the book and the literature paste in and run.
 
 #define R 1.456              // constant, folded at parse time; may use earlier defines
 #axiom: A(1)                 // the starting word (required)
+#curve reach 0.6 1 0.8 0.2   // values evenly spaced over 0..1, called as reach(t); rows split by |, reach(row, t)
 #ignore: + - [ ]             // symbols context matching looks straight through
 #iterations: 5               // default derivation depth; the caller may override
 
@@ -81,7 +82,7 @@ multi-line rules work as long as the break falls inside a branch. (There is no
 line-continuation character: `\` is already the roll-left turtle symbol.)
 
 **`#` `(` `)` `,` `:` `<` `>` cannot be module symbols.** Everything else can,
-including `+ - * / \ & ^ | ! " $ [ ]`.
+including `+ - * / \ & ^ | ! " $ ~ [ ]`.
 
 ### Expressions
 
@@ -111,6 +112,7 @@ when it has none.
 | `\(a)` `/(a)` | roll left / right, about the heading |
 | `\|` | turn 180 degrees |
 | `$` | roll upright: keep the heading, put the turtle's up as close to world up as it can go |
+| `~(s)` | swing the heading toward world up by the shortest way, share s of the angle (default 1 = all of it) |
 | `[` `]` | push / pop turtle state |
 | `!(w)` | set width; bare `!` multiplies by `widthFactor` |
 | `"(s)` | set step length; bare `"` multiplies by `lengthFactor` |

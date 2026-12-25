@@ -45,6 +45,13 @@ namespace LSystems
             return Fold(e);
         }
 
+        // name(t) or name(row, t) of a #curve: folds like any other call.
+        public static LExpr Curve(LCurveTable table, LExpr row, LExpr t)
+        {
+            var e = new LCurve(table, row, t);
+            return (row == null || row.IsConstant) && t.IsConstant ? Fold(e) : e;
+        }
+
         static LExpr Fold(LExpr e)
         {
             var rng = new LRandom(0);
@@ -182,6 +189,38 @@ namespace LSystems
                 case LFunc.Step: return a >= b ? 1f : 0f;
                 default: return 0f;
             }
+        }
+    }
+
+    // A #curve: rows of evenly spaced values over t = 0..1, read piecewise linearly. A grammar's way to say "this long
+    // at this height" or "bent this far at this point of the limb" without a chain of conditions. Read-only once built.
+    public sealed class LCurveTable
+    {
+        readonly float[][] _rows;
+        public LCurveTable(float[][] rows) { _rows = rows; }
+        public int Rows => _rows.Length;
+
+        // row is floored and clamped, t clamped to 0..1: authored text must never read out of range.
+        public float Eval(float row, float t)
+        {
+            int r = row > 0f ? (int)Math.Min(row, _rows.Length - 1) : 0;
+            float[] v = _rows[r];
+            if (v.Length == 1) return v[0];
+            float x = (t > 0f ? (t < 1f ? t : 1f) : 0f) * (v.Length - 1);
+            int i = Math.Min((int)x, v.Length - 2);
+            return v[i] + (v[i + 1] - v[i]) * (x - i);
+        }
+    }
+
+    sealed class LCurve : LExpr
+    {
+        readonly LCurveTable _table;
+        readonly LExpr _row, _t;
+        public LCurve(LCurveTable table, LExpr row, LExpr t) { _table = table; _row = row; _t = t; }
+        public override float Eval(float[] args, ref LRandom rng)
+        {
+            float row = _row != null ? _row.Eval(args, ref rng) : 0f;
+            return _table.Eval(row, _t.Eval(args, ref rng));
         }
     }
 

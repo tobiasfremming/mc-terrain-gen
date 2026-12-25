@@ -283,6 +283,14 @@ public class ShrubBuildSettings
     [Tooltip("Random tilt of the leaf face, degrees.")]
     public float faceJitter = 22f;
 
+    // The tree generator's crowns (Scripts/TreeGen; the way ProcThreeTree clothes a shoot). Off by default: older species
+    // build bit for bit as before. Not with clumpCards.
+    [Header("Leafy shoots (off: 0)")]
+    [Tooltip("Leaves per metre of volume twig, spiralling round it (golden angle) and turned every way, instead of leavesPerSquareMetre and two flat rows. maxLeaves still caps them. 0 = off.")]
+    public float leavesPerTwigMetre = 0f;
+    [Tooltip("Baked shade per leaf: how much foliage lies above and round it, times a tone per spray and per shoot. The shader dims sky and sun by it (this much, 0..1). 0 = off.")]
+    [Range(0f, 1f)] public float leafCrownShade = 0f;
+
     // Bramble (2026-12-22). Every knob below defaults to OFF, so a species asset without them (the hazel) builds
     // exactly as before.
     [Header("Compound leaves (off: 1, 1)")]
@@ -983,8 +991,10 @@ public static class ShrubLook
     // the baked clump AO in hash bits 10-15), y how much that AO dims the sun, z the sun-side rim, w 0. 0 = off.
     public static bool UsesCloud(ShrubSpecies sp) =>
         sp != null && sp.build != null && sp.build.cloudClumps && ShrubBuild.CloudClumpsEnabled && (UsesFronds(sp) || UsesTwigs(sp));
+    // x 2 = leafy shoots: the loose leaves carry the baked shade there (ShrubBuildSettings.leafCrownShade), y its sun dimming
     public static Vector4 CloudVector(ShrubSpecies sp) =>
-        !UsesCloud(sp) ? Vector4.zero
+        sp != null && sp.build != null && sp.build.leafCrownShade > 0f && !sp.build.clumpCards ? new Vector4(2f, Mathf.Clamp01(sp.build.leafCrownShade), 0f, 0f)
+        : !UsesCloud(sp) ? Vector4.zero
         : new Vector4(1f, Mathf.Clamp01(sp.build.cloudSunShadow), Mathf.Clamp01(sp.build.cloudRim), 0f);
     static readonly int kCloud = Shader.PropertyToID("_ShrubCloud");
 

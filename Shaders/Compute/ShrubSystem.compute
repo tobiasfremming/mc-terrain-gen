@@ -1102,6 +1102,7 @@ ShrubPrepOut ShrubPrepLeaf(ShrubInstance inst, ShrubVariant v, ShrubLeaf l, Shru
         float3 loc = ShrubQRotate(float4(-qv.xyz, qv.w), base - centreNow) / max(vol.radii.xyz, 1e-3);
         o.volN = ShrubQRotate(qv, normalize(loc / max(vol.radii.xyz, 1e-3) + 1e-6));
         o.ao = lerp(1.0 - _ShrubPrepLook.y, 1.0, smoothstep(0.15, 1.0, length(loc)));
+        if (_ShrubCloud.x > 1.5) o.ao = (float)((l.rollHash >> 26) & 63u) * (1.0 / 63.0);   // leafy shoots: the baked crown shade (ShrubLeafShade)
         o.qm = ShrubQMul(dq, qa);
         o.restP = _ShrubPrep.y > 0.5 ? vol.attachPoint.xyz + l.localPos : restBase;
     }

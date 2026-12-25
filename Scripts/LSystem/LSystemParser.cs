@@ -73,6 +73,7 @@ namespace LSystems
             public IReadOnlyList<LSystemParseError> Errors => _errors;
 
             readonly Dictionary<string, float> _defines = new Dictionary<string, float>();
+            readonly Dictionary<string, LCurveTable> _curves = new Dictionary<string, LCurveTable>();
             readonly HashSet<char> _ignored = new HashSet<char>();
             readonly List<LProduction> _productions = new List<LProduction>();
 
@@ -200,10 +201,46 @@ namespace LSystems
                         break;
                     }
 
+                    case "curve":
+                        ParseCurve(dirLine, dirCol);
+                        break;
+
                     default:
-                        Error(dirLine, dirCol, "unknown directive '#" + name + "' (expected define, axiom, ignore or iterations)");
+                        Error(dirLine, dirCol, "unknown directive '#" + name + "' (expected define, curve, axiom, ignore or iterations)");
                         break;
                 }
+            }
+
+            // "#curve reach 0.6 1 0.8 0.2": evenly spaced values over 0..1, called as reach(t). '|' separates rows, called as
+            // reach(row, t). Plain signed numbers only: "1 -1" is two values, not a subtraction.
+            void ParseCurve(int dirLine, int dirCol)
+            {
+                SkipInlineWhitespace();
+                string curve = ReadIdentifier();
+                if (curve.Length == 0) { Error(dirLine, dirCol, "expected a name after #curve"); return; }
+                if (LFuncTable.TryResolve(curve, out _, out _, out _)) { Error(dirLine, dirCol, "#curve cannot redefine the function '" + curve + "'"); return; }
+                var rows = new List<float[]>();
+                var row = new List<float>();
+                while (true)
+                {
+                    SkipInlineWhitespace();
+                    bool end = AtEnd || Peek == '\n';
+                    if (end || Peek == '|')
+                    {
+                        if (row.Count == 0) { Error(dirLine, dirCol, "#curve " + curve + " has an empty row"); return; }
+                        rows.Add(row.ToArray());
+                        row.Clear();
+                        if (end) break;
+                        Advance();
+                        continue;
+                    }
+                    int col = Column;
+                    bool negative = Peek == '-';
+                    if (negative) Advance();
+                    if (!TryReadNumber(out float v)) { Error(dirLine, col, "#curve " + curve + " takes numbers"); return; }
+                    row.Add(negative ? -v : v);
+                }
+                _curves[curve] = new LCurveTable(rows.ToArray());
             }
 
             // ---- productions -------------------------------------------------
@@ -710,7 +747,13 @@ namespace LSystems
                 SkipInlineWhitespace();
                 if (Peek == '(')
                 {
-                    if (!LFuncTable.TryResolve(id, out LFunc func, out int minArgs, out int maxArgs))
+                    LCurveTable table = null;
+                    if (!LFuncTable.TryResolve(id, out LFunc func, out int minArgs, out int maxArgs) && _curves.TryGetValue(id, out table))
+                    {
+                        minArgs = 1;
+                        maxArgs = 2;
+                    }
+                    else if (maxArgs == 0)
                     {
                         Error(line, col, "unknown function '" + id + "'");
                         return null;
@@ -740,6 +783,7 @@ namespace LSystems
                             " argument(s), got " + args.Count);
                         return null;
                     }
+                    if (table != null) return LExpr.Curve(table, args.Count == 2 ? args[0] : null, args[args.Count - 1]);
                     return LExpr.Call(func, args.ToArray());
                 }
 
