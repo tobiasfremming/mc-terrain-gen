@@ -36,13 +36,14 @@ public sealed class RockShape
     static float U(uint a, uint b, uint c) => (TerrainNoise.Hash(a, b, c) >> 8) * (1f / 16777216f);
     static float D(Vector3 a, Vector3 b) => a.x * b.x + a.y * b.y + a.z * b.z;
 
+    public List<Vector3> touch;      // laid stones: where it lies against its neighbours, the middle of each side; there it is not worn. null: a stone by itself
     public void Box(Vector3 h)
     {
-        v.Clear(); faces.Clear(); planes.Clear(); _dish.Clear(); for (int i = 0; i < 8; i++) v.Add(new Vector3((i & 1) == 0 ? -h.x : h.x, (i & 2) == 0 ? -h.y : h.y, (i & 4) == 0 ? -h.z : h.z));
+        touch = null; v.Clear(); faces.Clear(); planes.Clear(); _dish.Clear(); for (int i = 0; i < 8; i++) v.Add(new Vector3((i & 1) == 0 ? -h.x : h.x, (i & 2) == 0 ? -h.y : h.y, (i & 4) == 0 ? -h.z : h.z));
         void F(int a, int b, int c, int d, Vector3 n, float w) { if (D(Vector3.Cross(v[b] - v[a], v[c] - v[a]), n) < 0f) (b, d) = (d, b); faces.Add(new[] { a, b, c, d }); planes.Add(new Vector4(n.x, n.y, n.z, w)); _dish.Add(0f); }
         F(0, 2, 6, 4, Vector3.left, h.x); F(1, 3, 7, 5, Vector3.right, h.x); F(0, 1, 5, 4, Vector3.down, h.y); F(2, 3, 7, 6, Vector3.up, h.y); F(0, 1, 3, 2, Vector3.back, h.z); F(4, 5, 7, 6, Vector3.forward, h.z);
     }
-    public void From(RockShape o) { v.Clear(); v.AddRange(o.v); faces.Clear(); faces.AddRange(o.faces); planes.Clear(); planes.AddRange(o.planes); _dish.Clear(); _dish.AddRange(o._dish); }
+    public void From(RockShape o) { touch = o.touch; v.Clear(); v.AddRange(o.v); faces.Clear(); faces.AddRange(o.faces); planes.Clear(); planes.AddRange(o.planes); _dish.Clear(); _dish.AddRange(o._dish); }
 
     // How far the solid goes along n
     public float Far(Vector3 n) { float o = -1e9f; foreach (var f in faces) foreach (int i in f) o = Mathf.Max(o, D(n, v[i])); return o; }
@@ -91,7 +92,7 @@ public sealed class RockShape
         float Wide(int a, int b) { uint lo = (uint)Mathf.Min(a, b), hi = (uint)Mathf.Max(a, b); return edge * (0.55f + 1.1f * U(id, lo * 97u + hi, 31u)); }
         for (int f = 0; f < faces.Count; f++)
         {
-            var l = faces[f]; int n = l.Length, o = points.Count; var at = _at[f] = new int[n * parts]; var mid = Vector3.zero; foreach (int i in l) mid += v[i]; mid /= n; Vector3 up = planes[f];
+            var l = faces[f]; int n = l.Length, o = points.Count; var at = _at[f] = new int[n * parts]; var mid = Vector3.zero; foreach (int i in l) mid += v[i]; mid /= n; Vector3 up = planes[f]; bool held = false; if (touch != null) foreach (var q in touch) if (Mathf.Abs(D(up, q) - planes[f].w) < 1e-4f) { bool on = true; foreach (var w in planes) on &= w.x * q.x + w.y * q.y + w.z * q.z < w.w + 1e-4f; if (on) { mid = q; held = true; break; } }
             for (int k = 0; k < n; k++)     // the corners, moved in from both edges
             {
                 int ip = l[(k + n - 1) % n], i = l[k], iq = l[(k + 1) % n]; Vector3 c = v[i], d1 = v[ip] - c, d2 = v[iq] - c; float l1 = d1.magnitude, l2 = d2.magnitude; d1 /= Mathf.Max(l1, 1e-6f); d2 /= Mathf.Max(l2, 1e-6f); float s = Mathf.Max(0.3f, Vector3.Cross(d1, d2).magnitude);
@@ -102,7 +103,7 @@ public sealed class RockShape
                 int a = l[k], b = l[(k + 1) % n]; Vector3 p = points[at[k * parts]], q = points[at[(k + 1) % n * parts]]; var to = Vector3.Cross(up, q - p).normalized; if (D(to, mid - p) < 0f) to = -to; float len = (q - p).magnitude, room = D(mid - p, to); uint lo = (uint)Mathf.Min(a, b), hi = (uint)Mathf.Max(a, b);
                 for (int j = 1; j < parts; j++) { int same = a < b ? j : parts - j; float s = j / (float)parts, r = U(id + lo * 131u, hi, (uint)(same * 8 / parts)), c = Mathf.Min(nick * (0.12f * r + 1.1f * Mathf.Max(0f, r - 0.62f) * 2f * U(id + hi, lo, (uint)f)), Mathf.Min(0.35f * room, 0.3f * len)); at[k * parts + j] = points.Count; points.Add(Vector3.Lerp(p, q, s + 0.24f / parts * (U(id + lo, hi, 77u + (uint)(same * 8 / parts)) - 0.5f) * (a < b ? 1f : -1f)) + to * c); normals.Add(Vector3.zero); }
             }
-            float deep = _dish[f] * dish, size = 0f; foreach (int i in l) size = Mathf.Max(size, (v[i] - mid).magnitude); deep = Mathf.Min(deep + dish * 0.35f * U(id, (uint)f, 41u), 0.14f * size); int m = n * parts, inner = o; if (ring) { inner = points.Count; for (int k = 0; k < m; k++) { var p = Vector3.Lerp(mid, points[at[k]], 0.55f); points.Add(p - up * deep * (0.55f + 0.5f * U(id, (uint)(f * 64 + k * 8 / parts), 43u))); normals.Add(Vector3.zero); } }
+            float deep = _dish[f] * dish, size = 0f; foreach (int i in l) size = Mathf.Max(size, (v[i] - mid).magnitude); deep = Mathf.Min(deep + dish * 0.35f * U(id, (uint)f, 41u), 0.14f * size); if (held) deep = 0f; int m = n * parts, inner = o; if (ring) { inner = points.Count; for (int k = 0; k < m; k++) { var p = Vector3.Lerp(mid, points[at[k]], 0.55f); points.Add(p - up * deep * (0.55f + 0.5f * U(id, (uint)(f * 64 + k * 8 / parts), 43u))); normals.Add(Vector3.zero); } }
             int centre = points.Count; points.Add(mid - up * deep); normals.Add(Vector3.zero); for (int k = o; k < points.Count; k++) points[k] = bend(points[k]);
             for (int k = 0; k < m; k++) { int q = (k + 1) % m; if (ring) { Tri(at[k], at[q], inner + q, true); Tri(at[k], inner + q, inner + k, true); Tri(inner + k, inner + q, centre, true); } else Tri(at[k], at[q], centre, true); } Shade(o, up);
         }

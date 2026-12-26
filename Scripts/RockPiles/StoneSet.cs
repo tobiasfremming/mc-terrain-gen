@@ -12,17 +12,19 @@ public sealed class StoneSet
     [StructLayout(LayoutKind.Sequential)] public struct Corner { public Vector3 p; public uint n; }       // in the stone's own frame, y across its layers
     // at: its middle in the scene. lean: which way it gets deeper into the wall (3 x snorm 8), and how clear of the room behind (8). turn: from its own frame, 4 x snorm 16. tint: roots of the colour, and how deep its middle lies (8). what: shape (10), its own number (8), size (2)
     [StructLayout(LayoutKind.Sequential)] public struct Stone { public Vector3 at; public uint lean, turnA, turnB, tint, what; }
-    public sealed class Look { public Corner[] corners; public uint[] tris; public int each; public float mean; }      // each: corners drawn for a stone; those with fewer triangles end on one spot
+    public sealed class Look { public Corner[] corners; public uint[] tris; public int each; public float mean; public uint[] strips; public int[] runs; public byte[] sort; }      // each: corners drawn for a stone; those with fewer triangles end on one spot. strips: the same as one strip a stone (StoneStrips), as many corners as the last of runs; sort: which of runs is enough for it. Not for the simplest
     public static readonly float[] Sizes = { 1f, 2f, 0.75f };
 
-    public readonly StoneForm kind; public readonly Vector3 cell; public readonly float reach; readonly RockTiles _tiles; readonly Vector3[] _at; readonly Vector3[][] _rough; readonly Vector4[] _bed; readonly Look[] _looks = new Look[Details]; readonly object[] _locks = { new object(), new object(), new object() };
+    public readonly StoneForm kind; public readonly Vector3 cell; public readonly float reach; readonly bool _ragged;       // laid slabs: some stand out further than others, and few places in the face stay empty
+    readonly RockTiles _tiles; readonly Vector3[] _at; readonly Vector3[][] _rough; readonly Vector4[] _bed; readonly Look[] _looks = new Look[Details]; readonly object[] _locks = { new object(), new object(), new object() };
 
     public enum Of { Field, Slab, Paving } static readonly StoneSet[] s_all = new StoneSet[3]; static readonly object s_lock = new object();
     public static StoneSet Get(Of w) { lock (s_lock) return s_all[(int)w] ??= new StoneSet(w); }
     public static StoneSet Known(Of w) { lock (s_lock) return s_all[(int)w]; }       // without making it
     StoneSet(Of w)
     {
-        var p = RockTileParams.Of(w == Of.Field ? StoneForm.Fieldstone : StoneForm.Slab, 5u + (uint)w, w == Of.Field ? 0.36f : w == Of.Slab ? 0.42f : 0.55f); if (w == Of.Paving) p.cell.y = 0.15f; p.repeat = Side; kind = p.kind; cell = p.cell; _tiles = new RockTiles(p); _at = new Vector3[Count]; _rough = new Vector3[Count][]; _bed = new Vector4[Count]; var far = new float[Count];
+        var p = RockTileParams.Of(w == Of.Field ? StoneForm.Fieldstone : StoneForm.Slab, 5u + (uint)w, w == Of.Field ? 0.36f : w == Of.Slab ? 0.42f : 0.55f); if (w == Of.Paving) { p.cell = new Vector3(0.55f, 0.15f, 0.75f * 0.55f); p.fitted = false; p.gap = 0.04f; p.rough = 0.05f; }      // a path has grass between its stones
+        p.repeat = Side; kind = p.kind; _ragged = p.fitted && kind == StoneForm.Slab; cell = p.cell; _tiles = new RockTiles(p); _at = new Vector3[Count]; _rough = new Vector3[Count][]; _bed = new Vector4[Count]; var far = new float[Count];
         Made(0, (i, r, x, y, z) => { _at[i] = r.at - Vector3.Scale(new Vector3(x, y, z), cell); _rough[i] = r.points; _bed[i] = Lay(r.bedX, r.bedY); far[i] = r.reach; }); foreach (float f in far) reach = Mathf.Max(reach, f);
     }
     public bool Has(int detail) => Volatile.Read(ref _looks[detail]) != null;
@@ -35,7 +37,7 @@ public sealed class StoneSet
             var t = new Thread[3]; for (int k = 0; k < t.Length; k++) { t[k] = new Thread(Go) { IsBackground = true, Name = "Stones" }; t[k].Start(); } Go(); foreach (var k in t) k.Join(); if (wrong != null) throw new Exception("stones: " + wrong.Message, wrong);
             int most = 0; long all = 0; foreach (var r in made) { most = Mathf.Max(most, r.triangles.Length); all += r.triangles.Length; } var c = new List<Corner>(); var o = new Look { each = most, mean = all / (float)Count, tris = new uint[Count * most] };
             for (int i = 0; i < Count; i++) { var r = made[i]; uint from = (uint)c.Count; var bz = Vector3.Cross(r.bedX, r.bedY); Vector3 Own(Vector3 v) => new Vector3(Vector3.Dot(v, r.bedX), Vector3.Dot(v, r.bedY), Vector3.Dot(v, bz)); for (int k = 0; k < r.points.Length; k++) c.Add(new Corner { p = Own(r.points[k]), n = Ten(Own(r.normals[k])) }); for (int k = 0; k < most; k++) o.tris[i * most + k] = from + (k < r.triangles.Length ? (uint)r.triangles[k] : 0u); }
-            o.corners = c.ToArray(); Volatile.Write(ref _looks[detail], o); return o;
+            o.corners = c.ToArray(); if (detail > 0) StoneStrips.Lay(o, Count); Volatile.Write(ref _looks[detail], o); return o;
         }
     }
 
@@ -55,8 +57,9 @@ public sealed class StoneSet
             for (int y = from; y <= until; y++)
             {
                 int i = Shape(x + ox, y + oy, z + oz); var at = _at[i] * s + new Vector3(x * c.x, y * c.y, z * c.z); if (mine != null && !mine(at)) continue; float d = inside(at); if (d < 0f && share > 0.45f || d > skin) continue;
-                int n = 1, hit = d > 0f ? 1 : 0; foreach (var p in _rough[i]) { n += 2; if (inside(at + 0.5f * s * p) > 0f) hit++; if (inside(at + 0.92f * s * p) > 0f) hit++; } if (hit < share * n) continue;
-                const float e = 0.04f; var lean = new Vector3(inside(at + Vector3.right * e) - d, inside(at + Vector3.up * e) - d, inside(at + Vector3.forward * e) - d) / e; if (lean.sqrMagnitude > 1f) lean = lean.normalized; float light = clear != null ? Mathf.Clamp01(clear(at - 0.2f * lean)) : 1f; uint id = TerrainNoise.Hash(unchecked((uint)x), unchecked((uint)y), TerrainNoise.Hash(unchecked((uint)z), seed, 9u));
+                int n = 1, hit = d > 0f ? 1 : 0; foreach (var p in _rough[i]) { n += 2; if (inside(at + 0.5f * s * p) > 0f) hit++; if (inside(at + 0.92f * s * p) > 0f) hit++; } if (hit < (_ragged ? share * (0.6f + 0.35f * U((uint)i, 11u)) : share) * n) continue;
+                const float e = 0.04f; var lean = new Vector3(inside(at + Vector3.right * e) - d, inside(at + Vector3.up * e) - d, inside(at + Vector3.forward * e) - d) / e; if (lean.sqrMagnitude > 1f) lean = lean.normalized; if (hit < share * n && inside(at - 1.1f * lean.normalized) > 0f) continue;      // ragged, but not into a door or window: there is wall again on its other side
+                float light = clear != null ? Mathf.Clamp01(clear(at - 0.2f * lean)) : 1f; uint id = TerrainNoise.Hash(unchecked((uint)x), unchecked((uint)y), TerrainNoise.Hash(unchecked((uint)z), seed, 9u));
                 to.Add(Pack(put != null ? put(at) : at, Turned(turn, lean), light, Times(yaw, _bed[i]), WorldVillages.Tint(rock, id), d, (uint)i, (uint)(255f * U(id, 7)), (uint)size));
             }
         }

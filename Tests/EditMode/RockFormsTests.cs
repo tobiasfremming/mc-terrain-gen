@@ -11,6 +11,17 @@ public class RockFormsTests
 
     static bool Large(RockForm.Kind k) => k == RockForm.Kind.Canyon || k == RockForm.Kind.MediHills;      // these lay out a map of themselves first
 
+        // The hills you stand on lost their map as soon as three other landforms had made theirs, and made it again on the main thread: four seconds
+        [Test] public void TheLandformYouStandOnKeepsItsMap()
+        {
+            int keeps = Tabled.Keeps; Tabled.Keeps = 3; try {
+            const System.Reflection.BindingFlags own = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance; var map = typeof(Tabled).GetField("_map", own); var used = typeof(Tabled).GetField("_used", own);
+            var here = new MediHills(11); float h = here.Ground(40f, 60f, 0f); var first = map.GetValue(here); Assert.IsNotNull(first, "it has a map"); var left = new MediHills(12); left.Ground(0f, 0f, 0f); used.SetValue(left, System.Environment.TickCount - 90000);
+            for (int k = 0; k < 3; k++) { new MediHills(20 + k).Ground(0f, 0f, 0f); Assert.AreEqual(h, here.Ground(40f, 60f, 0f)); } Assert.AreSame(first, map.GetValue(here), "in use: kept"); Assert.IsNull(map.GetValue(left), "left long ago: gone"); Assert.AreEqual(new MediHills(12).Ground(5f, 5f, 0f), left.Ground(5f, 5f, 0f), "and the same when made again");
+            used.SetValue(left, System.Environment.TickCount - 90000); used.SetValue(here, System.Environment.TickCount - 1000); here.Ground(1f, 1f, 0f); Assert.IsNull(map.GetValue(left), "goes without a new one being made, too"); Assert.AreSame(first, map.GetValue(here));
+            } finally { Tabled.Keeps = keeps; }
+        }
+
     [Test] public void AtItsEdgeEachIsTheLandAndNoRockIsThere()
     {
         foreach (var k in kKinds) for (int seed = 1; seed < (Large(k) ? 2 : 9); seed++)

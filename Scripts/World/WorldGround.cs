@@ -11,9 +11,10 @@ public sealed class WorldGround
     public readonly SiteModel sites; public readonly double x, z; public readonly float cell;      // the origin, whole metres of the map; m between the finest points
     public const int Cells = 32; const int kSide = Cells + 1, kLevels = 12, kPlaces = 16, kKeep = 6000;
 
-    sealed class Tile { public float[] h, land, top, leaf; public float low, high; public int used; }      // land, top: only where a landform of rock stands: the ground without it, and how high you stand on it (NaN: not asked for yet)
-    sealed class Rock { public Svaberg.Place[] at; public bool any; public int used; }
+    sealed class Tile { public float[] h, land, top, leaf; public float low, high; public int used, main; }      // land, top: only where a landform of rock stands: the ground without it, and how high you stand on it (NaN: not asked for yet)
+    sealed class Rock { public Svaberg.Place[] at; public bool any; public int used, main; }
     readonly ConcurrentDictionary<(int level, int i, int j), Lazy<Tile>> _tiles = new ConcurrentDictionary<(int, int, int), Lazy<Tile>>(); readonly ConcurrentDictionary<(int step, int i, int j), Lazy<Rock>> _rocks = new ConcurrentDictionary<(int, int, int), Lazy<Rock>>();
+    public int keeps = kKeep;      // so many pieces before the oldest third goes
     readonly int _main; int _clock, _clearing; [ThreadStatic] static WorldGround _lastOf; [ThreadStatic] static (int, int, int) _lastKey; [ThreadStatic] static Tile _last;
 
     // Made on the main thread: that one never waits for ground that is not there yet, see Misses
@@ -111,10 +112,36 @@ public sealed class WorldGround
         return low.y > t.high || high.y < t.low;
     }
 
+    // On their own: a lambda costs memory where its variables are declared, so in At each question would, not only the first
+    Lazy<Tile> Add(int level, int i, int j) { var l = _tiles.GetOrAdd((level, i, j), new Lazy<Tile>(() => Make(level, i, j))); Tidy(); return l; }
+    Lazy<Rock> AddRock(int step, int i, int j) { var l = _rocks.GetOrAdd((step, i, j), new Lazy<Rock>(() => MakeRock(step, i, j))); Tidy(); return l; }
     Tile At(int level, int i, int j)
     {
-        var key = (level, i, j); if (_lastOf == this && _lastKey == key) return _last; if (!_tiles.TryGetValue(key, out var l)) { l = _tiles.GetOrAdd(key, new Lazy<Tile>(() => Make(key.level, key.i, key.j))); Tidy(); }
-        var t = l.Value; t.used = Interlocked.Increment(ref _clock); _lastOf = this; _lastKey = key; _last = t; return t;
+        var key = (level, i, j); bool main = Thread.CurrentThread.ManagedThreadId == _main; if (_lastOf == this && _lastKey == key) { int now = _clock; if (_last.used != now) _last.used = now; if (main) _last.main = Environment.TickCount | 1; return _last; }      // still in use: Tidy would take it for old
+        long since = main ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L; if (!_tiles.TryGetValue(key, out var l)) l = Add(level, i, j);
+        var t = l.Value; t.used = Interlocked.Increment(ref _clock); _lastOf = this; _lastKey = key; _last = t; if (main) { t.main = Environment.TickCount | 1; Waited(since, level); if (KeepsAhead) Ahead(level, i, j); } return t;
+    }
+
+    // The main thread stands on this ground and asks for it every frame: what it used in the last minute stays, and the tiles round the one it came to are made ahead of it, by a thread of
+    // their own. Otherwise it had to work them out itself while land was loading: three seconds of standing still each time.
+    public static bool KeepsAhead = true; public static int Waits, LongestWait; public static event Action<string> LongWait;      // waits of the main thread over 50 ms; the longest, ms
+    const int kStays = 60000; readonly object _aheadLock = new object(); (int level, int i, int j) _ahead; bool _aheadNew, _aheadRuns;
+    static bool Stays(int main) => KeepsAhead && main != 0 && Environment.TickCount - main < kStays;
+    static void Waited(long since, int level)
+    {
+        long ms = (System.Diagnostics.Stopwatch.GetTimestamp() - since) * 1000 / System.Diagnostics.Stopwatch.Frequency; if (ms < 50) return; Waits++; LongestWait = Math.Max(LongestWait, (int)ms); LongWait?.Invoke($"ground of level {level}: {ms} ms");
+    }
+    void Ahead(int level, int i, int j)
+    {
+        lock (_aheadLock) { if (_ahead == (level, i, j) && _aheadNew) return; _ahead = (level, i, j); _aheadNew = true; if (_aheadRuns) return; _aheadRuns = true; }
+        new Thread(() =>
+        {
+            while (true)
+            {
+                (int level, int i, int j) at; lock (_aheadLock) { if (!_aheadNew || over) { _aheadRuns = false; return; } at = _ahead; _aheadNew = false; }
+                try { for (int n = 0; n < 9 && !over && !_aheadNew; n++) if (n != 4) At(at.level, at.i + n % 3 - 1, at.j + n / 3 - 1).main = Environment.TickCount | 1; } catch (Exception e) { Debug.LogException(e); }
+            }
+        }) { IsBackground = true, Name = "Ground ahead" }.Start();
     }
 
     Tile Make(int level, int i, int j)
@@ -153,8 +180,8 @@ public sealed class WorldGround
     // What the svaberg is made with, between places some metres from each other
     Svaberg.Place Place(double px, double pz, int step, out bool any)
     {
-        double u = px / step, v = pz / step; int i = (int)Math.Floor(u), j = (int)Math.Floor(v), ti = i >> 4, tj = j >> 4; var key = (step, ti, tj); if (!_rocks.TryGetValue(key, out var l)) { l = _rocks.GetOrAdd(key, new Lazy<Rock>(() => MakeRock(key.step, key.ti, key.tj))); Tidy(); }
-        var r = l.Value; r.used = Interlocked.Increment(ref _clock); any = r.any; if (!any) return default; float fx = (float)(u - i), fz = (float)(v - j); int n = kPlaces + 1, k = (j - tj * kPlaces) * n + i - ti * kPlaces; return SvabergPatch.Mix(SvabergPatch.Mix(r.at[k], r.at[k + 1], fx), SvabergPatch.Mix(r.at[k + n], r.at[k + n + 1], fx), fz);
+        double u = px / step, v = pz / step; int i = (int)Math.Floor(u), j = (int)Math.Floor(v), ti = i >> 4, tj = j >> 4; var key = (step, ti, tj); if (!_rocks.TryGetValue(key, out var l)) l = AddRock(step, ti, tj);
+        var r = l.Value; r.used = Interlocked.Increment(ref _clock); if (Thread.CurrentThread.ManagedThreadId == _main) r.main = Environment.TickCount | 1; any = r.any; if (!any) return default; float fx = (float)(u - i), fz = (float)(v - j); int n = kPlaces + 1, k = (j - tj * kPlaces) * n + i - ti * kPlaces; return SvabergPatch.Mix(SvabergPatch.Mix(r.at[k], r.at[k + 1], fx), SvabergPatch.Mix(r.at[k + n], r.at[k + n + 1], fx), fz);
     }
     Rock MakeRock(int step, int i, int j)
     {
@@ -164,11 +191,11 @@ public sealed class WorldGround
     // Forget what was not asked for in a long time
     void Tidy()
     {
-        if (_tiles.Count + _rocks.Count < kKeep || Interlocked.Exchange(ref _clearing, 1) != 0) return;
+        if (_tiles.Count + _rocks.Count < keeps || Interlocked.Exchange(ref _clearing, 1) != 0) return;
         try
         {
             var ages = new System.Collections.Generic.List<int>(); foreach (var p in _tiles) if (p.Value.IsValueCreated) ages.Add(p.Value.Value.used); foreach (var p in _rocks) if (p.Value.IsValueCreated) ages.Add(p.Value.Value.used); if (ages.Count < 2) return; ages.Sort(); int old = ages[ages.Count / 3];
-            foreach (var p in _tiles) if (p.Value.IsValueCreated && p.Value.Value.used <= old) _tiles.TryRemove(p.Key, out _); foreach (var p in _rocks) if (p.Value.IsValueCreated && p.Value.Value.used <= old) _rocks.TryRemove(p.Key, out _);
+            foreach (var p in _tiles) if (p.Value.IsValueCreated && p.Value.Value.used <= old && !Stays(p.Value.Value.main)) _tiles.TryRemove(p.Key, out _); foreach (var p in _rocks) if (p.Value.IsValueCreated && p.Value.Value.used <= old && !Stays(p.Value.Value.main)) _rocks.TryRemove(p.Key, out _);
         }
         finally { Interlocked.Exchange(ref _clearing, 0); }
     }

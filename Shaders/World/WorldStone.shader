@@ -78,12 +78,16 @@ Shader "MarchingCubes/World Stone"
         Varyings Vert(Attributes v)
         {
             Varyings o;
+            #if defined(_LOOSE) || defined(_LAID)
+            Stone s = Fetch(v); precise float3 q = s.p; precise float4 at = TransformWorldToHClip(q); o.positionWS = q; o.normalWS = s.n; o.positionCS = at; o.stone = s.color; return o;      // fetched once for all of it
+            #else
             precise float3 p = Place(v); precise float4 cs = TransformWorldToHClip(p);
             o.positionWS = p;
             o.normalWS = Facing(v);
             o.positionCS = cs;
             o.stone = Tint(v);
             return o;
+            #endif
         }
         ENDHLSL
 
@@ -118,7 +122,7 @@ Shader "MarchingCubes/World Stone"
             VaryingsLit VertLit(AttributesLit v)
             {
                 #if defined(_LOOSE) || defined(_LAID)
-                Stone s = Fetch(v); Varyings b = Vert(v); VaryingsLit o; o.own = s.own; o.lay = s.turn; o.kind = float2(s.kind, s.number); o.positionCS = b.positionCS; o.positionWS = b.positionWS; o.normalWS = b.normalWS; o.stone = b.stone; return o;
+                Stone s = Fetch(v); precise float3 p = s.p; precise float4 cs = TransformWorldToHClip(p); VaryingsLit o; o.own = s.own; o.lay = s.turn; o.kind = float2(s.kind, s.number); o.positionCS = cs; o.positionWS = p; o.normalWS = s.n; o.stone = s.color; return o;
                 #else
                 Attributes a; a.positionOS = v.positionOS; a.normalOS = v.normalOS; a.color = v.color; Varyings b = Vert(a);
                 VaryingsLit o; o.positionCS = b.positionCS; o.positionWS = b.positionWS; o.normalWS = b.normalWS; o.stone = b.stone; o.own = v.own.xyz; o.lay = v.lay; o.kind = float2(floor(v.own.w), frac(v.own.w)); return o;
@@ -182,7 +186,11 @@ Shader "MarchingCubes/World Stone"
             float3 _LightDirection;
             float4 VertShadow(Attributes v) : SV_POSITION
             {
+                #if defined(_LOOSE) || defined(_LAID)
+                Stone s = Fetch(v); float4 cs = TransformWorldToHClip(ApplyShadowBias(s.p, s.n, _LightDirection));
+                #else
                 float4 cs = TransformWorldToHClip(ApplyShadowBias(Place(v), Facing(v), _LightDirection));
+                #endif
                 return ApplyShadowClamping(cs);
             }
             half4 Frag() : SV_Target { return 0; }

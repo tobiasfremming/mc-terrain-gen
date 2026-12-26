@@ -63,6 +63,9 @@ public class MCChunkManager : MonoBehaviour
     [Header("Streaming")]
     [Tooltip("Max milliseconds per frame spent uploading finished chunk meshes (colliders included). At least one is applied per frame while results are pending.")]
     public float generationBudgetMs = 6f;
+    // Build the 27 chunks round the target in Start, on the main thread, so there is a collider to stand on. A scene whose walker
+    // asks the field itself (WorldScene) needs none and sets this false: there it was a pause of up to 3.5 s.
+    [System.NonSerialized] public bool groundAtStart = true;
     [Tooltip("Background mesh-building threads. 0 = auto (cores - 2, clamped 1..6).")]
     [Range(0, 16)] public int workerThreads = 0;
 
@@ -1195,7 +1198,7 @@ public class MCChunkManager : MonoBehaviour
 
         // Generate the player's immediate surroundings synchronously so there
         // is ground (and a collider) to stand on; the rest streams in.
-        if (_boxesValid && target)
+        if (groundAtStart && _boxesValid && target)
         {
             float s0 = LevelChunkSize(0);
             var c = FloorCoord(target.position, s0);

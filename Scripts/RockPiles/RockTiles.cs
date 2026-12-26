@@ -15,6 +15,7 @@ public sealed class RockTileParams
     [Range(1f, 5f), Tooltip("How long or flat a rock may be, each its own way (the paper's alpha, beta, gamma).")] public float stretch = 1.7f;
     [Range(0f, 1f), Tooltip("0 worn round as in a river .. 1 sharp as fresh from a cliff.")] public float sharp = 0.45f;
     [Range(0f, 0.3f), Tooltip("How much is worn off where they do not touch, share of a rock.")] public float gap = 0.07f;
+    [Tooltip("For laid stones: each side is shared with the neighbour it lies against, so that together they fill the wall and touch, and wear leaves the places where they touch alone (the paper's omega). One rock in a cell.")] public bool fitted;
     [Range(0f, 0.2f), Tooltip("Dents and bumps.")] public float rough = 0.05f;
     [Tooltip("Every other course lies half a rock further on, as a mason lays them. Off for loose piles.")] public bool courses = true;
     [Range(2, 4), Tooltip("Colours of the tiles' corners. More: longer until something repeats.")] public int colours = 3;
@@ -23,8 +24,8 @@ public sealed class RockTileParams
     // A pile of one kind with proportions that suit it. size: metres, about the longest side of a stone
     public static RockTileParams Of(StoneForm kind, uint seed, float size) => kind switch
     {
-        StoneForm.Fieldstone => new RockTileParams { seed = seed, kind = kind, cell = new Vector3(1f, 0.44f, 0.8f) * size, weight = new Vector2(1f, 2f), sharp = 0.7f, rough = 0.07f, gap = 0.05f, stretch = 1.8f },
-        StoneForm.Slab => new RockTileParams { seed = seed, kind = kind, cell = new Vector3(1f, 0.25f, 0.75f) * size, weight = new Vector2(1f, 2f), sharp = 0.8f, rough = 0.05f, gap = 0.04f, stretch = 1.7f },
+        StoneForm.Fieldstone => new RockTileParams { seed = seed, kind = kind, cell = new Vector3(1f, 0.44f, 0.8f) * size, weight = new Vector2(1f, 2f), sharp = 0.7f, rough = 0.05f, gap = 0.02f, stretch = 1.8f, fitted = true },
+        StoneForm.Slab => new RockTileParams { seed = seed, kind = kind, cell = new Vector3(1.15f, 0.18f, 0.85f) * size, weight = new Vector2(1f, 2f), sharp = 0.8f, rough = 0.035f, gap = 0.015f, stretch = 1.7f, fitted = true },
         StoneForm.Scree => new RockTileParams { seed = seed, kind = kind, cell = new Vector3(0.95f, 0.6f, 0.85f) * size, perCell = new Vector2Int(1, 4), weight = new Vector2(1f, 2.6f), sharp = 0.9f, rough = 0.06f, gap = 0.06f, stretch = 2.4f, courses = false },
         StoneForm.Cobble => new RockTileParams { seed = seed, kind = kind, cell = new Vector3(1f, 0.6f, 0.9f) * size, perCell = new Vector2Int(1, 3), weight = new Vector2(1f, 2.2f), sharp = 0.3f, rough = 0.04f, gap = 0.08f, stretch = 2f, courses = false },
         _ => new RockTileParams { seed = seed, kind = kind, cell = new Vector3(1f, 0.8f, 0.95f) * size, weight = new Vector2(1f, 2.6f), sharp = 0.5f, rough = 0.06f, gap = 0.07f, stretch = 1.9f, courses = false },
@@ -57,7 +58,7 @@ public sealed class RockTiles
         {
             uint s = H(h, (uint)i, 2u); var best = Vector3.zero; float most = -1f; for (uint t = 0; t < 8; t++)     // the one of eight that lies furthest from the others
             {
-                var at = new Vector3(U(H(s, t, 3)), U(H(s, t, 4)), U(H(s, t, 5))); if (n == 1) at = Vector3.one * 0.5f + (at - Vector3.one * 0.5f) * 0.72f; float d = 9f; for (int q = 0; q < i; q++) d = Mathf.Min(d, (o[q].at - at).sqrMagnitude); if (i == 0) { best = at; break; } if (d > most) { most = d; best = at; }
+                var at = new Vector3(U(H(s, t, 3)), U(H(s, t, 4)), U(H(s, t, 5))); if (n == 1) { at = Vector3.one * 0.5f + (at - Vector3.one * 0.5f) * (_p.fitted && !Slate ? 0.55f : 0.72f); if (_p.fitted) at.y = 0.5f + (at.y - 0.5f) * (Slate ? 0.3f : 1f - RockLook.Of(_p.kind).bed); } float d = 9f; for (int q = 0; q < i; q++) d = Mathf.Min(d, (o[q].at - at).sqrMagnitude); if (i == 0) { best = at; break; } if (d > most) { most = d; best = at; }
             }
             float a = 6.2832f * U(H(s, 10, 6)), c = 2f * U(H(s, 11, 6)) - 1f, r = Mathf.Sqrt(1f - c * c), b = 6.2832f * U(H(s, 12, 6)); var x = new Vector3(r * Mathf.Cos(a), c, r * Mathf.Sin(a)); var y = Vector3.Cross(x, Mathf.Abs(x.y) < 0.9f ? Vector3.up : Vector3.right).normalized; var z = Vector3.Cross(x, y); var y2 = y * Mathf.Cos(b) + z * Mathf.Sin(b); z = Vector3.Cross(x, y2);
             o[i] = new Seed { at = best, x = x, y = y2, z = z, k = new Vector3(1f, Mathf.Lerp(1f, _p.stretch, U(H(s, 13, 6))), Mathf.Lerp(1f, _p.stretch, U(H(s, 14, 6)))), g = Mathf.Lerp(_p.weight.x, _p.weight.y, U(H(s, 15, 6))), id = s }.Ready();
@@ -75,7 +76,7 @@ public sealed class RockTiles
         var o = new List<Seed>(32); var own = Of(cx, cy, cz); if (i >= own.Length) return o; var at = new Vector3(cx, cy, cz); var me = own[i]; me.at += at + Bond(cy); o.Add(me);
         for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { var l = Of(cx + x, cy + y, cz + z); for (int q = 0; q < l.Length; q++) { if (x == 0 && y == 0 && z == 0 && q == i) continue; var s = l[q]; s.at += at + new Vector3(x, y, z) + Bond(cy + y); if (Meets(me, s, (s.at - me.at).normalized) < 1.5f) o.Add(s); } } return o;       // what lies further off never shapes it
     }
-    Vector3 Bond(int cy) => _p.courses ? ((cy & 1) == 0 ? new Vector3(0.25f, 0f, -0.25f) : new Vector3(-0.25f, 0f, 0.25f)) : Vector3.zero;
+    Vector3 Bond(int cy) => new Vector3(!_p.courses ? 0f : (cy & 1) == 0 ? 0.25f : -0.25f, Slate ? Course(cy) : 0f, !_p.courses ? 0f : (cy & 1) == 0 ? -0.25f : 0.25f);
     public int Rocks(int cx, int cy, int cz) => Of(cx, cy, cz).Length;
 
     // How far the rock reaches along a direction from its seed (in cells) until neighbour j is nearer; huge: never
@@ -103,7 +104,8 @@ public sealed class RockTiles
     // The rock: flat sides where it meets its neighbours, more where it would reach into others, then pieces broken off. RockShape makes the mesh; round kinds are the same solid with its corners worn away
     public Rock Make(int cx, int cy, int cz, int i, int detail)
     {
-        var look = RockLook.Of(_p.kind); var s = Round(cx, cy, cz, i); var me = s[0]; var c = _p.cell; var o = new Rock { at = Vector3.Scale(me.at, c), id = _p.repeat > 0 ? H(me.id, (uint)(Mod(cx, _p.repeat) * 73 + Mod(cy, _p.repeat / 2)), (uint)(Mod(cz, _p.repeat) * 151 + i)) : H(me.id, (uint)(cx * 73 + cy), (uint)(cz * 151 + i)), kind = _p.kind }; var b = t_shape ??= new RockShape(); b.Box(c * 1.4f); float small = Mathf.Min(c.x, Mathf.Min(c.y, c.z));
+        if (_p.fitted) return Fitted(cx, cy, cz, detail);
+        var look = RockLook.Of(_p.kind); var s = Round(cx, cy, cz, i); var me = s[0]; var c = _p.cell; var o = new Rock { at = Vector3.Scale(me.at, c), id = Id(me, cx, cy, cz, i), kind = _p.kind }; var b = t_shape ??= new RockShape(); b.Box(c * 1.4f); float small = Mathf.Min(c.x, Mathf.Min(c.y, c.z));
         var near = t_near ??= new List<(float w, Vector3 n)>(); near.Clear(); for (int j = 1; j < s.Count; j++) { Border(me, s[j], c, look.bed, out var at, out var n); float d = Far(me, at) * 0.999f; bool first = true; for (int q = 1; q < s.Count && first; q++) if (q != j && Far(s[q], at) < d) first = false; if (!first) continue; float w = Vector3.Dot(n, Vector3.Scale(at - me.at, c)); if (w > 0f) near.Add((w * (1f - 0.12f * _p.gap), n)); }
         near.Sort((a, d) => a.w.CompareTo(d.w)); b.snap = 0.05f * small; foreach (var q in near) if (b.Far(q.n) > q.w + 0.10f * small) b.Cut(q.n, q.w);
         for (int pass = 0; pass < 5; pass++)       // corners that still reach far into a neighbour are cut off too
@@ -122,22 +124,45 @@ public sealed class RockTiles
         }); return o;
     }
 
+    // A laid stone. The paper's cells have bent borders, and flat sides laid on those leave a quarter of the wall open. Here all seeds of a wall measure alike and size is taken off the distance instead of dividing it (a power diagram):
+    // then every border is flat, the same polygon for both stones, and nothing is left over. Joints come from wear alone, and wear keeps off the middle of each side, where the two touch
+    Rock Fitted(int cx, int cy, int cz, int detail)
+    {
+        var look = RockLook.Of(_p.kind); var c = _p.cell; var me = Of(cx, cy, cz)[0]; me.at += new Vector3(cx, cy, cz) + Bond(cy); float up = Slate ? 0.9f : 1f + 0.6f * look.bed, own = Big(me), small = Mathf.Min(c.x, Mathf.Min(c.y, c.z)); var b = t_shape ??= new RockShape(); b.Box(c * 1.6f); b.snap = (Slate ? detail < 2 ? 0.10f : 0.05f : 0.012f) * small;
+        var o = new Rock { at = Vector3.Scale(me.at, c), id = Id(me, cx, cy, cz, 0), kind = _p.kind }; var near = t_near ??= new List<(float w, Vector3 n)>(); near.Clear();
+        int rows = Slate ? 2 : 1; for (int z = -2; z <= 2; z++) for (int y = -rows; y <= rows; y++) for (int x = -2; x <= 2; x++)
+        {
+            if (x == 0 && y == 0 && z == 0) continue; var s = Of(cx + x, cy + y, cz + z)[0]; var d = s.at + new Vector3(cx + x, cy + y, cz + z) + Bond(cy + y) - me.at; var n = new Vector3(d.x / c.x, up * d.y / c.y, d.z / c.z); float l = n.magnitude; near.Add((0.5f * (d.x * d.x + up * d.y * d.y + d.z * d.z + own - Big(s)) / l, n / l));
+        }
+        near.Sort((a, d) => a.w.CompareTo(d.w)); foreach (var q in near) if (b.Far(q.n) > q.w + (Slate ? detail < 2 ? 0.14f : 0.10f : 0.012f) * small) b.Cut(q.n, q.w);
+        var touch = t_touch ??= new List<Vector3>(); touch.Clear(); foreach (var f in b.faces) { Vector3 m = default; float all = 0f; for (int k = 2; k < f.Length; k++) { Vector3 p = b.v[f[0]], q = b.v[f[k - 1]], r = b.v[f[k]]; float a = Vector3.Cross(q - p, r - p).magnitude; all += a; m += a * (p + q + r) / 3f; } m /= all; if (all > 0.02f * small * small && (!Slate || Mathf.Abs(m.y) / c.y > 0.6f * new Vector2(m.x / c.x, m.z / c.z).magnitude || U(H(o.id, (uint)touch.Count, 56u)) < 0.35f)) touch.Add(m); } b.touch = touch;
+        Finish(b, look, o, me, detail, _p.sharp, _p.rough, null, _p.gap); return o;
+    }
+    // Courses of laid slabs are not of one height
+    float Course(int cy) => 0.5f * (U(H((uint)(_p.repeat > 0 ? Mod(cy, _p.repeat / 2) : cy), _p.seed, 57u)) - 0.5f);
+    bool Slate => _p.fitted && _p.kind == StoneForm.Slab;       // laid slabs: thick and thin ones mixed, and most of their ends broken freely; they rest on their flat sides
+    [ThreadStatic] static List<Vector3> t_touch;
+    float Big(in Seed s) => 0.22f * Mathf.InverseLerp(_p.weight.x, _p.weight.y, s.g);
+    uint Id(in Seed me, int cx, int cy, int cz, int i) => _p.repeat > 0 ? H(me.id, (uint)(Mod(cx, _p.repeat) * 73 + Mod(cy, _p.repeat / 2)), (uint)(Mod(cz, _p.repeat) * 151 + i)) : H(me.id, (uint)(cx * 73 + cy), (uint)(cz * 151 + i));
+
     static readonly int[] kParts = { 0, 0, 2, 4 };
-    internal static void Finish(RockShape b, RockLook look, Rock o, in Seed me, int detail, float sharp, float rough, Func<Vector3, Vector3> keep)
+    internal static void Finish(RockShape b, RockLook look, Rock o, in Seed me, int detail, float sharp, float rough, Func<Vector3, Vector3> keep, float worn = 0f)
     {
         uint id = o.id; float mean = 0f; int n = 0; foreach (var f in b.faces) foreach (int k in f) { mean += b.v[k].magnitude; n++; } mean *= 0.72f / Mathf.Max(1, n); Vector3 X = me.x, Y = me.y, Z = me.z;
         if (look.bed > 0f) { float t = 6.2832f * U(H(id, 1, 50)); Y = new Vector3(0.10f * (U(H(id, 2, 50)) - 0.5f), 1f, 0.10f * (U(H(id, 3, 50)) - 0.5f)).normalized; X = Vector3.Cross(Y, new Vector3(Mathf.Cos(t), 0f, Mathf.Sin(t))).normalized; Z = Vector3.Cross(X, Y); } o.bedX = X; o.bedY = Y;
-        for (uint k = 0; k < 2; k++) if (U(H(id, k, 53)) < look.ends) { Vector3 end = default; float all = 0f; int m = 0; foreach (var f in b.faces) foreach (int i in f) { var q = b.v[i]; q -= Y * Vector3.Dot(q, Y); float l = q.magnitude; all += l; m++; if (l > end.magnitude) end = q; } float far = end.magnitude; if (far > 1.25f * all / m) b.Cut((end / far + 0.25f * (U(H(id, k, 54)) - 0.5f) * Z).normalized, Mathf.Lerp(0.95f, 1.2f, U(H(id, k, 55))) * all / m, 1f); }
-        int cuts = look.cutsFrom + (int)(U(H(id, 4, 50)) * (look.cutsTo - look.cutsFrom + 0.999f)); for (int k = 0; k < cuts; k++)
+        var held = b.touch; float Least(Vector3 d, float w) { if (held != null) foreach (var q in held) w = Mathf.Max(w, Vector3.Dot(d, q) + 0.03f * mean); return w; }       // nothing is broken off where it touches a neighbour
+        for (uint k = 0; k < 2; k++) if (U(H(id, k, 53)) < look.ends) { Vector3 end = default; float all = 0f; int m = 0; foreach (var f in b.faces) foreach (int i in f) { var q = b.v[i]; q -= Y * Vector3.Dot(q, Y); float l = q.magnitude; all += l; m++; if (l > end.magnitude) end = q; } float far = end.magnitude; if (far > 1.25f * all / m) { var n1 = (end / far + 0.25f * (U(H(id, k, 54)) - 0.5f) * Z).normalized; b.Cut(n1, Least(n1, Mathf.Lerp(0.95f, 1.2f, U(H(id, k, 55))) * all / m), 1f); } }
+        bool slate = held != null && look.layer > 0f; int cuts = look.cutsFrom + (int)(U(H(id, 4, 50)) * (look.cutsTo - look.cutsFrom + 0.999f)); for (int k = 0; k < cuts; k++)
         {
             uint h = H(id, (uint)k, 51u); Vector3 way; if (U(H(h, 1, 1)) < look.joints) { float a = U(H(h, 2, 1)); way = (a < 0.33f ? X : a < 0.67f ? Y : Z) * (U(H(h, 3, 1)) < 0.5f ? 1f : -1f) + 0.55f * new Vector3(U(H(h, 4, 1)) - 0.5f, U(H(h, 5, 1)) - 0.5f, U(H(h, 6, 1)) - 0.5f) * 2f; }
             else { var f = b.faces[(int)(U(H(h, 2, 1)) * b.faces.Count) % b.faces.Count]; int e = (int)(U(H(h, 3, 1)) * f.Length) % f.Length; Vector3 p = b.v[f[e]], q = b.v[f[(e + 1) % f.Length]]; way = Vector3.Lerp(p, q, 0.5f * U(H(h, 4, 1))).normalized + 0.45f * new Vector3(U(H(h, 5, 1)) - 0.5f, U(H(h, 6, 1)) - 0.5f, U(H(h, 7, 1)) - 0.5f); if (look.layer > 0f) way.y *= 0.25f; }        // slabs break across their layers
-            way = way.normalized; float deep = U(H(h, 8, 1)); deep = Mathf.Lerp(look.cutFrom, look.cutTo, deep * deep); b.Cut(way, b.Far(way) * (1f - deep), 1f);
+            way = way.normalized; float deep = U(H(h, 8, 1)); deep = Mathf.Lerp(look.cutFrom, look.cutTo * (slate ? 1.5f : 1f), deep * deep); b.Cut(way, Least(way, b.Far(way) * (1f - deep)), 1f);
         }
         if (!look.Round && keep != null) { for (int v = 0; v < b.v.Count; v++) b.v[v] = keep(b.v[v]); b.Turned(); }
-        o.planes = b.planes.ToArray(); uint seed = id & 0xffff; float f1 = 1.1f / mean, dent = rough * 0.9f; Vector3 Bend(Vector3 p) { var q = p * f1; float a = TerrainNoise.Fbm(q.x + 0.7f * q.z, q.y - 0.6f * q.z, 2, seed), e = TerrainNoise.Fbm(q.z - 0.5f * q.y, q.x + 3f, 2, seed + 5u); p = p * (1f - dent * Mathf.Clamp(0.55f + 1.3f * a + 0.8f * e, 0f, 1.6f)); return look.Round && keep != null ? keep(p) : p; }
+        o.planes = b.planes.ToArray(); uint seed = id & 0xffff; float f1 = 1.1f / mean, dent = rough * 0.9f; Vector3 Bend(Vector3 p) { var q = p * f1; float a = TerrainNoise.Fbm(q.x + 0.7f * q.z, q.y - 0.6f * q.z, 2, seed), e = TerrainNoise.Fbm(q.z - 0.5f * q.y, q.x + 3f, 2, seed + 5u); float t = dent * Mathf.Clamp(0.55f + 1.3f * a + 0.8f * e, 0f, 1.6f); if (held != null) { float r = 1e9f; foreach (var h in held) r = Mathf.Min(r, (p - h).sqrMagnitude); t = (t + worn) * Mathf.Clamp01((Mathf.Sqrt(r) / mean - 0.08f) / 0.45f); } p = p * (1f - t); return look.Round && keep != null ? keep(p) : p; }
         if (look.Round || detail == 0)      // a ball of points, as far as the sides let them: worn round, or so far off that it does not matter
         {
+            if (held != null) { Plain(b, o, worn); return; }
             var ball = RockBall.Of(detail); int m = ball.points.Length; o.points = new Vector3[m]; o.normals = new Vector3[m]; o.triangles = ball.triangles; float power = look.Round ? Mathf.Lerp(look.powerFrom, look.powerTo, U(H(id, 5, 50))) * (0.6f + 0.8f * sharp) : 40f; var pl = o.planes; Vector3 sheet = new Vector3(U(H(id, 6, 50)) - 0.5f, U(H(id, 7, 50)) - 0.3f, U(H(id, 8, 50)) - 0.5f).normalized;
             var far = new float[m]; float touch = 1e9f; for (int v = 0; v < m; v++)
             {
@@ -151,18 +176,26 @@ public sealed class RockTiles
             }
             if (!look.Round) o.planes = null; o.Smooth(ball.triangles); foreach (var p in o.points) o.reach = Mathf.Max(o.reach, p.magnitude); if (look.Round) o.planes = null; return;
         }
-        float edge = look.edge * mean * Mathf.Lerp(1.9f, 0.7f, sharp) * (0.7f + 0.6f * U(H(id, 9, 50))), nick = look.nick * mean, dish = look.dish * mean; b.Clear(); int parts = kParts[detail]; bool ring = detail > 2; float low = -b.Far(-Y), high = b.Far(Y); int layers = look.layer > 0f && detail > 1 ? Mathf.Clamp(Mathf.RoundToInt((high - low) / look.layer * (0.75f + 0.5f * U(H(id, 10, 50)))), 1, 4) : 1;
-        if (layers > 1 && detail == 2) parts = 1;        // sheets are many: plain edges, but for the nearest
+        float edge = look.edge * mean * Mathf.Lerp(1.9f, 0.7f, sharp) * (0.7f + 0.6f * U(H(id, 9, 50))), nick = look.nick * mean, dish = look.dish * mean; b.Clear(); int parts = kParts[detail]; bool ring = detail > 2; float low = -b.Far(-Y), high = b.Far(Y); int layers = look.layer > 0f && detail > 1 ? Mathf.Clamp(Mathf.RoundToInt((high - low) / look.layer * (slate ? 0.75f : 1f) * (0.75f + 0.5f * U(H(id, 10, 50)))), 1, 4) : 1;
+        if ((layers > 1 || slate) && detail == 2) parts = 1;        // sheets are many: plain edges, but for the nearest
         if (layers == 1) b.Mesh(parts, ring, edge, nick, dish, id, Bend);
         else        // a slab split into sheets: each a slice of the stone, drawn in a little to one side or the other
         {
             var l = t_layer ??= new RockShape(); l.snap = 0.004f; int whole = (int)(U(H(id, 11, 50)) * layers) % layers; float from = low; for (int k = 0; k < layers; k++)
             {
-                uint h = H(id, (uint)k, 52u); float to = k == layers - 1 ? high : low + (high - low) * (k + 1 + 0.5f * (U(H(h, 1, 1)) - 0.5f)) / layers, less = k == whole ? 0f : 0.02f + 0.11f * U(H(h, 2, 1)); var aside = X * (U(H(h, 3, 1)) - 0.5f) + Z * (U(H(h, 4, 1)) - 0.5f);
-                l.From(b); if (k > 0) l.Cut(-Y, -from ); if (k < layers - 1) l.Cut(Y, to); if (l.faces.Count > 3) { if (less > 0f) { for (int v = 0; v < l.v.Count; v++) { var p = l.v[v]; float y = Vector3.Dot(p, Y); var flat = p - Y * y; l.v[v] = Y * y + flat * (1f - less) + aside * (less * mean); } l.Turned(); } l.Clear(); l.Mesh(parts, ring, Mathf.Min(edge, 0.22f * (to - from)), nick, dish * 0.5f, h, Bend); b.Append(l); } from = to;
+                uint h = H(id, (uint)k, 52u); float to = k == layers - 1 ? high : low + (high - low) * (k + 1 + (slate ? 0.9f : 0.5f) * (U(H(h, 1, 1)) - 0.5f)) / layers, less = k == whole ? 0f : (0.02f + 0.11f * U(H(h, 2, 1))) * (slate ? 0f : 1f); var aside = X * (U(H(h, 3, 1)) - 0.5f) + Z * (U(H(h, 4, 1)) - 0.5f);
+                l.From(b); if (k > 0) l.Cut(-Y, -from ); if (k < layers - 1) l.Cut(Y, to); if (l.faces.Count > 3) { if (slate && k != whole) for (uint e = 0; e < 2; e++) { float a = 6.2832f * U(H(h, 5, e)); var n2 = X * Mathf.Cos(a) + Z * Mathf.Sin(a); l.Cut(n2, Least(n2, l.Far(n2) * (1f - 0.05f - 0.3f * U(H(h, 6, e)))), 1f); } if (less > 0f) { for (int v = 0; v < l.v.Count; v++) { var p = l.v[v]; float y = Vector3.Dot(p, Y); var flat = p - Y * y; l.v[v] = Y * y + flat * (1f - less) + aside * (less * mean); } l.Turned(); } l.Clear(); l.Mesh(parts, ring, Mathf.Min(edge, 0.22f * (to - from)), nick, dish * 0.5f, h, Bend); b.Append(l); } from = to;
             }
         }
         o.points = b.points.ToArray(); o.normals = b.normals.ToArray(); o.triangles = b.triangles.ToArray(); foreach (var p in o.points) o.reach = Mathf.Max(o.reach, p.magnitude);
+    }
+
+    // A laid stone from far off: the 12 points of the simplest ball laid on its corners, and as big as it is, so that a wall stays closed
+    static void Plain(RockShape b, Rock o, float worn)
+    {
+        var ball = RockBall.Of(0); int m = ball.points.Length; o.points = new Vector3[m]; o.normals = new Vector3[m]; o.triangles = ball.triangles; o.planes = null; Vector3 low = Vector3.one * 1e9f, high = -low; float full = 0f, got = 0f; foreach (var f in b.faces) { foreach (int i in f) { low = Vector3.Min(low, b.v[i]); high = Vector3.Max(high, b.v[i]); } for (int k = 2; k < f.Length; k++) full += Mathf.Abs(Vector3.Dot(b.v[f[0]], Vector3.Cross(b.v[f[k - 1]], b.v[f[k]]))); }
+        var size = high - low; for (int k = 0; k < m; k++) { var u = ball.points[k]; u = new Vector3(u.x / size.x, u.y / size.y, u.z / size.z); float far = -1e9f; foreach (var f in b.faces) foreach (int i in f) { float w = Vector3.Dot(u, b.v[i]); if (w > far) { far = w; o.points[k] = b.v[i]; } } }
+        for (int t = 0; t < ball.triangles.Length; t += 3) got += Vector3.Dot(o.points[ball.triangles[t]], Vector3.Cross(o.points[ball.triangles[t + 1]], o.points[ball.triangles[t + 2]])); float grow = Mathf.Clamp(Mathf.Pow(full / Mathf.Max(got, 1e-9f), 1f / 3f), 1f, 1.15f) * (1f - 0.5f * worn); for (int k = 0; k < m; k++) o.points[k] *= grow; o.Smooth(ball.triangles); foreach (var p in o.points) o.reach = Mathf.Max(o.reach, p.magnitude);
     }
 
     // The rocks of a shape. inside: metres to its surface, above 0 inside. share: how much of a rock has to be in it. skin: metres; what lies deeper is left out, nobody sees it

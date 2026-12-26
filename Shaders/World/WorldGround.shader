@@ -112,7 +112,7 @@ Shader "MarchingCubes/World Ground"
             }
 
             // ---- the landforms of bare rock (Scripts/World/Rock), those nearest to you
-            static int s_kind = -1; static float3 s_in = 0.0; static bool s_shore = false;      // what FormRock found: which landform, where in it
+            static int s_kind = -1; static float3 s_in = 0.0; static bool s_shore = false; static float s_black = 0.0;      // what FormRock found: which landform, where in it
             float4 _RockFormAt[24], _RockFormLevel[24]; float _RockFormCount;       // middle, reach, kind; level, how it leans
             // Bare rock outside all circles is dolomite, but low down it is that of the Mediterranean shores: the mountains stand higher
             int FormKind(int i, float y) { return _RockFormAt[i].z > 1e8 && y < 72.0 ? 0 : (int)(_RockFormAt[i].w + 0.5); }
@@ -135,7 +135,12 @@ Shader "MarchingCubes/World Ground"
                 [branch] if (k == 7) { float up = y / 0.34; float3 of = kCanyon[10].yzw; [unroll] for (int n2 = 9; n2 >= 0; n2--) of = up < kCanyon[n2].x ? kCanyon[n2].yzw : of; c = of * (0.78 + 0.28 * t + 0.16 * w + 0.12 * v); }      // the great canyon: each bed has its own
                 float runs = Noise(float3((q.x + q.y) * 0.22, y * 0.02, (q.x - q.y) * 0.22)), warm = Noise(float3((q.x - q.y) * 0.11, y * 0.035, (q.x + q.y) * 0.11 + 9.0)), wall = saturate(1.35 - 1.6 * N.y);
                 c = lerp(c, kWarm[k].rgb * (0.75 + 0.5 * v), kWarm[k].w * wall * smoothstep(0.5, 0.78, warm)); c = lerp(c, kRuns[k].rgb, kRuns[k].w * wall * smoothstep(0.48, 0.8, runs));
-                if (k <= 1 || k == 9) c = lerp(c, float3(0.13, 0.12, 0.105), 0.8 * saturate(1.6 - 0.7 * p.y));      // wet by the waves
+                // By the sea: black with lichen and algae as far as the waves and their spray reach, uneven and in streaks up the wall; greyer some way above. Brown under water
+                [branch] if ((k <= 1 || k == 9) && p.y < 24.0)
+                {
+                    float up = p.y - 4.2 * runs - 2.0 * w - 1.4 * v, black = 1.0 - smoothstep(-1.5, 3.6, up); c *= lerp(0.64, 1.0, smoothstep(0.0, 15.0, up)); s_black = black;
+                    c = lerp(c, lerp(float3(0.13, 0.12, 0.105), float3(0.085, 0.082, 0.077) * (0.7 + 0.6 * v), smoothstep(-2.5, -0.3, p.y)), 0.68 * black); grows *= 1.0 - black;
+                }
                 [branch] if (k == 11) { grows = smoothstep(0.42, 0.62, grows + 0.9 * (Noise(float3(q.x, y, q.y) * 0.31) - 0.5) + 0.5 * (v - 0.5)); c = lerp(c, lerp(float3(0.33, 0.28, 0.16), float3(0.22, 0.21, 0.10), w) * (0.7 + 0.6 * v), grows); return float4(c, 1.0); }      // dry grass and earth in tufts between the rock, not a veil over it
                 c = lerp(c, kGrows[k] * (0.45 + 0.7 * w + 0.4 * v), grows); return float4(c, k == 4 ? 0.99 : 1.0);      // 0.99: this one has a fine relief
             }
@@ -265,7 +270,7 @@ Shader "MarchingCubes/World Ground"
                 float4 form = 0.0; [branch] if (_RockFormCount > 0.5 && (isRock > 0.0 || wall > 0.0)) { form = FormRock(p, N, saturate(i.open.y), away, isRock); [branch] if (form.a > 0.0 && form.a < 0.995) form.rgb = Stained(form.rgb, p, normalize(i.normalWS), isRock * (1.0 - saturate(i.open.y))); [branch] if (s_kind == 11 && form.a > 0.0) { float bare = smoothstep(0.75, 0.63, normalize(i.normalWS).y + 0.16 * (n - 0.5)); bare = max(bare, saturate(2.0 - 64.0 * abs(i.open.y + 0.0625))); isRock = max(isRock, saturate(2.0 - 64.0 * abs(i.open.y + 0.0625))); isRock *= bare; wall *= bare; } }      // the Mediterranean hills are rock only where they are cliffs: all else is dry grass and earth
                 float layers = lerp(Noise(float3(p.x * 0.05, p.y * 1.1 + 1.5 * n, p.z * 0.05)), Noise(float3(p.x * 0.002, p.y * 0.05 + 0.5 * n, p.z * 0.002)), smoothstep(300.0, 1500.0, away));      // beds in the rock
                 float3 rock = _Rock.rgb * (0.55 + 0.5 * n + 0.3 * layers);
-                rock = lerp(rock, form.rgb, form.a); c = lerp(c, lerp(rock, c, 0.35 * (1.0 - form.a)), wall); c = lerp(c, form.rgb, form.a * isRock);
+                rock = lerp(rock, form.rgb, form.a); c = lerp(c, lerp(rock, c, 0.35 * (1.0 - form.a)), wall); c = lerp(c, form.rgb, form.a * isRock); c *= 1.0 - 0.5 * s_black * (1.0 - isRock);      // last: sand on the foot of a black wall is dark too
                 c *= 1.0 + 0.22 * (Noise(p * 6.1) - 0.5) * saturate(1.0 - away / 60.0);
 
                 float cleft = 1.0; [branch] if (form.a > 0.0 && form.a < 0.995 && _RockReliefOn.z > 0.0 && away > kPlain.x) { float on = smoothstep(kPlain.x, kPlain.y, away) * isRock * (1.0 - 0.7 * saturate(i.open.y)); float4 r = ReliefAt(p, N, away); float3 was = N; N = normalize(N - 1.2 * on * (r.xyz - N * dot(r.xyz, N))); cleft = lerp(1.0, saturate(1.25 * r.w), on); c *= lerp(1.0, lerp(0.35, 1.2, r.w) * clamp(1.0 + 0.9 * (N.y - was.y), 0.55, 1.35), on); }      // what looks up is lighter, what looks down darker, also without sun

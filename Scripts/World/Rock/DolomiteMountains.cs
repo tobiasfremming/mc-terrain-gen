@@ -40,10 +40,12 @@ public sealed class DolomiteMountains
     {
         int i0 = Mathf.Clamp((int)(x0 / _cell) - 1, 0, _w - 1), i1 = Mathf.Clamp((int)(x1 / _cell) + 1, 0, _w - 1), j0 = Mathf.Clamp((int)(z0 / _cell) - 1, 0, _d - 1), j1 = Mathf.Clamp((int)(z1 / _cell) + 1, 0, _d - 1); for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) if (_own[j * _w + i] > 0f) return true; return false;
     }
+    // On its own: in At the lambda would cost memory each time a point is asked for
+    Lazy<Square> Add(int far, int i, int j) { var l = _all.GetOrAdd((far, i, j), new Lazy<Square>(() => new Square(this, far, i, j))); Tidy(); return l; }
     public Square At(double mx, double mz, float spacing, out float x, out float z)
     {
         x = z = 0f; if (Own(mx, mz) <= 0f) return null; int far = spacing >= 64f ? 2 : spacing >= 8f ? 1 : 0; double size = Square.Size(far); int i = (int)Math.Floor(mx / size), j = (int)Math.Floor(mz / size); var key = (far, i, j);
-        if (!_all.TryGetValue(key, out var l)) { l = _all.GetOrAdd(key, new Lazy<Square>(() => new Square(this, key.far, key.i, key.j))); Tidy(); }
+        if (!_all.TryGetValue(key, out var l)) l = Add(key.far, key.i, key.j);
         var o = l.Value; o.used = Interlocked.Increment(ref _clock); x = (float)(mx - o.x); z = (float)(mz - o.z); return o;
     }
     void Tidy()

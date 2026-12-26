@@ -34,6 +34,22 @@ namespace TerrainGen.Tests
             Assert.Less(over / (float)points, 0.02f, "points inside a neighbour"); Assert.Greater(close / (float)rocks, 0.95f, "rocks that touch another");
         }
 
+        // The stones of huts and walls: each lies against its neighbours, over the borders of the tiles too, none goes into another, and little is left open between them
+        [Test]
+        public void LaidStones_Touch_AndLeaveLittleOpen()
+        {
+            foreach (var kind in new[] { StoneForm.Fieldstone, StoneForm.Slab }) foreach (uint seed in new uint[] { 5, 6 })
+            {
+                var p = RockTileParams.Of(kind, seed, 0.4f); var t = new RockTiles(p); var all = new List<RockTiles.Rock>(); var mine = new List<RockTiles.Rock>(); for (int x = -2; x < 5; x++) for (int y = -2; y < 5; y++) for (int z = -2; z < 5; z++) { var r = t.Make(x, y, z, 0, 2); all.Add(r); if (Mathf.Min(x, Mathf.Min(y, z)) >= 0 && Mathf.Max(x, Mathf.Max(y, z)) < 3) mine.Add(r); }
+                int touches = 0; float worst = 0f; foreach (var r in mine)
+                {
+                    int n = 0; foreach (var o in all) { if (o == r || (o.at - r.at).magnitude > o.reach + r.reach) continue; float least = 1f; foreach (var q in r.points) least = Mathf.Min(least, RockShape.Out(o.planes, r.at + q - o.at)); worst = Mathf.Min(worst, least); if (least < 0.002f) n++; } Assert.GreaterOrEqual(n, 3, $"{kind} {seed}: a stone with nothing to lie on"); touches += n;
+                }
+                Assert.Greater(touches / (float)mine.Count, 5f, $"{kind} {seed}: neighbours a stone touches"); Assert.Greater(worst, -0.006f, $"{kind} {seed}: stones in each other");
+                int open = 0, points = 0; for (uint k = 0; k < 4000; k++) { float U(uint a) => (TerrainNoise.Hash(k, a, 3u) >> 8) * (1f / 16777216f); var w = Vector3.Scale(p.cell, new Vector3(3f * U(1), 3f * U(2), 3f * U(3))); points++; bool hit = false; foreach (var o in all) if (RockShape.Out(o.planes, w - o.at) < 0f) { hit = true; break; } if (!hit) open++; } Assert.Less(open / (float)points, 0.12f, $"{kind} {seed}: open between them");
+            }
+        }
+
         [Test]
         public void Tiles_DoNotRepeatInARow()
         {

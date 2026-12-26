@@ -104,6 +104,7 @@ public sealed class WorldFields : IDisposable
                 else { var o = Stonework(j.b.f, j.t.x, j.t.z, j.what == 1, j.b.at); lock (_lock) if (j.t.asked == j.what) { j.t.done = o; j.t.doneLevel = j.what; } }
             }
         }
+        catch (ThreadAbortException) { }      // the Editor reloads the scripts
         catch (Exception e) { _wrong = "fields: " + e.Message; Debug.LogException(e); }
     }
 

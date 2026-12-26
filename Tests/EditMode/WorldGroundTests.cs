@@ -131,6 +131,27 @@ namespace TerrainGen.Tests
             var g = Ground(); var o = WorldGroundPaint.Paint(g, new Color32[GroundMix.Count], new Vector2(-560f, 0f), 128f, 16f, 64); bool sea = false, land = false; foreach (var c in o) { sea |= c.a > 20; land |= c.a == 0; } Assert.IsTrue(sea); Assert.IsTrue(land);
         }
 
+        // Asked millions of times while land loads: what is there already must cost no memory, or cleaning up stops the game
+        [Test] public void AskingForKnownGroundTakesNoMemory()
+        {
+            var g = Ground(); float sum = 0f; void Ask() { for (int k = 0; k < 10000; k++) sum += g.Height(5f + 16f * (k & 1), 5f); } Ask(); long from = System.GC.GetAllocatedBytesForCurrentThread(); Ask(); long took = System.GC.GetAllocatedBytesForCurrentThread() - from;
+            Assert.Less(took / 10000f, 1f, "bytes for each time it was asked, " + sum);
+        }
+
+        // While land is loading, more is worked out than is kept. What you stand on must not go: the main thread would have to make it again, and the game stands still
+        [Test] public void TheGroundYouStandOnIsKept() { Assert.IsTrue(StaysUnder(true)); Assert.IsFalse(StaysUnder(false), "without the rule it is thrown away: or this shows nothing"); }
+        static bool StaysUnder(bool keep)
+        {
+            bool was = WorldGround.KeepsAhead; WorldGround.KeepsAhead = keep;
+            try
+            {
+                var g = Ground(); g.keeps = 60; g.Height(5f, 5f); int next = 0; var all = new Thread[2];
+                for (int k = 0; k < all.Length; k++) { all[k] = new Thread(() => { int n; while ((n = Interlocked.Increment(ref next)) < 200) g.Height(100f + 16f * (n % 14) + 1f, 100f + 16f * (n / 14) + 1f); }) { IsBackground = true }; all[k].Start(); } foreach (var t in all) t.Join();
+                var tiles = (System.Collections.IDictionary)typeof(WorldGround).GetField("_tiles", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(g); return tiles.Contains((0, 0, 0));
+            }
+            finally { WorldGround.KeepsAhead = was; }
+        }
+
         [Test] public void OnlyWhatIsWorkedOutIsKnown()
         {
             var g = Ground(); Assert.IsFalse(g.Known(5f, 5f, out _)); float far = g.Height(5f, 5f, 8f); Assert.IsTrue(g.Known(5f, 5f, out float h)); Assert.AreEqual(far, h); float near = g.Height(5f, 5f); Assert.IsTrue(g.Known(5f, 5f, out h)); Assert.AreEqual(near, h);
