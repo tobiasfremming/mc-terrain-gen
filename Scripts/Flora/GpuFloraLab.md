@@ -22,7 +22,7 @@ Open the scene and press Play. The camera starts flying over the garden (the ove
 | F9 / Shift+F9 | leaf blobs of the beech and the box on/off / their shadows from the blobs or from the leaves |
 | Shift+F3 | far plants as pictures on/off. The path is now `system mesh` from the start (`plantPath`); the renderers of F3 are built when first asked for |
 | O / P | oaks / pines on/off (A/B a tree set for GPU ms in F1) |
-| C / Shift+C | jump to the new trees (north-west), new olives of four ages (north-east), new shrubs (east bush strip), then the plants of `PlantBook` north of the old garden: more trees on both sides, more shrubs along the path, 34 wild flowers (`WildFlowers`), in turn / draw them on, off |
+| C / Shift+C | the areas in turn: cool woods, conifers, blossom and autumn, dry lands, cool / garden / dry shrubs, tropical trees, tropical plants, wild flowers / draw the plants in them on, off |
 | X / Shift+X | the sea side in turn: beach, waterline, pond, then each stand of water plants / water plants on, off |
 | in the water | WASD swim where you look, Space or E up, Q down, Shift faster; walk out where it is shallow; F flies |
 | Shift+O | the old oaks and high-crowned pine (OakTree, PineHighCrown: leaf-cluster cards) or the new (SummerOak, PineHighCrownSprays: separate leaves and needle sprays; default) in the same places; builds the shrubs and trees again (a short wait) |
@@ -91,6 +91,16 @@ sizes and rotations are jittered by a fixed hash and each outline is a ragged ro
 the garden is tidy but not a grid. The main grass is left out of beds and paths (whole 0.5 m cells), the thatch out of
 beds. Ground: GrassLab's rolling tiles (8 x 8 of 16 m = +-64 m since the grove, was 6 x 6; hills 1.2 m), its ground material
 and coverage bake.
+
+### The areas (2026-12-26)
+The generated plants stand by the lands they come from (`GpuFloraLayout.NewStands`), all north of the old garden (z 30 and
+on): cool woods north-west, conifers behind them, blossom and autumn trees north-east, the dry lands north of those (the new
+olives stay by the old ones), and each area's shrubs along the path. The shrubs of the first batch stay in the east bush strip.
+North of z 124.5 begin the **tropics** (z to 192; `tilesNorth` 8): no lawn, a floor of bare soil (`ForestFloor`), so the
+grass still needs no more than its 96 tiles. 41 models: palms, tree ferns, bananas, a traveller's tree, bamboo, monsteras,
+philodendrons, elephant ears, gingers, heliconias, ferns, bromeliads, and the trees over them (kapok, strangler fig, mango,
+breadfruit, rainbow eucalyptus, frangipani, cacao); coconut palms at the north beach. The spots were packed by a tool and written
+down; `GpuFloraLayoutTests` checks them. The Python plan does not know the areas.
 
 ## How a single-kind bed works
 Each bed is its own `GrassSystem` over its own raised soil mesh (rendered with a plain lit soil material; the scatter

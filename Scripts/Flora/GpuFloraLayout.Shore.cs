@@ -29,7 +29,7 @@ public static partial class GpuFloraLayout
     // A labelled place at the waterline. reeds: planted now. Else kept free for the plant it names.
     public struct ShorePlace { public string name; public Vector2 centre; public float halfX, halfZ; public bool reeds, pond; }
 
-    public static int FirstShoreGroup => 16;
+    public static int FirstShoreGroup => WildGroup + 1;
 
     // ---- the ground ----
 

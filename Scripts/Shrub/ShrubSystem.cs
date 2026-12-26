@@ -1653,6 +1653,12 @@ public sealed class ShrubSystem : IDisposable
             Vector3 c = _species.build.coreThinning;
             return new Vector4(c.x, Mathf.Max(c.y, c.x + 0.01f), _settings.lodDistance, Mathf.Clamp(c.z, 0.05f, 1f));
         }
+        // a few large leaves are the plant's shape: most of them stay, and each is simplified as late as its size asks
+        if (_species != null && _species.build != null && _species.build.placedLeaves)
+        {
+            float blade = Mathf.Max(_species.build.bladeLength.x, _species.build.bladeLength.y), from = Mathf.Max(_settings.thinStart, 30f * blade);
+            return new Vector4(from, Mathf.Max(_settings.thinEnd, 2f * from), Mathf.Max(_settings.lodDistance, 35f * blade), Mathf.Max(0.8f, _settings.keepFar));
+        }
         return new Vector4(_settings.thinStart, Mathf.Max(_settings.thinEnd, _settings.thinStart + 0.01f), _settings.lodDistance, _settings.keepFar);
     }
 
@@ -1774,6 +1780,8 @@ public sealed class ShrubSystem : IDisposable
     Vector4 ShadeParams()
     {
         var s = _settings;
+        // a palm frond or a monstera leaf that turned toward the eye would be seen turning
+        if (_species != null && _species.build != null && _species.build.placedLeaves) return new Vector4(s.farShading.x, Mathf.Max(s.farShading.y, s.farShading.x + 0.01f), 1e5f, 2e5f);
         return new Vector4(s.farShading.x, Mathf.Max(s.farShading.y, s.farShading.x + 0.01f), s.billboard.x, Mathf.Max(s.billboard.y, s.billboard.x + 0.01f));
     }
 

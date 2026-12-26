@@ -6,6 +6,7 @@ public sealed class PlantModel
 {
     public string plant, name;
     public TreeRecipe recipe;
+    public FrondRecipe fronds;   // a plant of few, large leaves: this in place of the recipe, which then only holds the look and the height
     public uint[] seeds = { 1, 2 };
     public Action<ShrubBuildSettings> bears;   // flowers and berries: build numbers, any thread
     public Action<ShrubSpecies> wears;         // colours, leaf shape, bark
@@ -13,10 +14,10 @@ public sealed class PlantModel
     public bool needles;   // leaves are sprays of needles: the build lays them along the twig instead of round it
 
     // Its own build numbers over TreeGenerator.Tune's. Any thread
-    public void Tune(ShrubBuildSettings b) { if (recipe.trunk == TreeTrunk.ManyStems) PlantBook.Slender(b); if (recipe.height < 0.9f) { b.maxRingsPerSegment = 1; b.twigsPerVolume = new Vector2Int(2, 3); } bears?.Invoke(b); }
+    public void Tune(ShrubBuildSettings b) { if (fronds != null) { bears?.Invoke(b); FrondGrammar.Tune(b, fronds); return; } if (recipe.trunk == TreeTrunk.ManyStems) PlantBook.Slender(b); if (recipe.height < 0.9f) { b.maxRingsPerSegment = 1; b.twigsPerVolume = new Vector2Int(2, 3); } bears?.Invoke(b); }
     public static void Thin(ShrubBuildSettings b, float share)
     {
-        if (share >= 1f) return; float grow = Mathf.Min(1.7f, 1f / Mathf.Sqrt(share)), twigs = 0.5f * (b.twigsPerVolume.x + b.twigsPerVolume.y);
+        if (share >= 1f || b.placedLeaves) return; float grow = Mathf.Min(1.7f, 1f / Mathf.Sqrt(share)), twigs = 0.5f * (b.twigsPerVolume.x + b.twigsPerVolume.y);
         b.leavesPerTwigMetre *= share; b.bladeLength *= grow; b.maxLeaves = Mathf.CeilToInt(b.maxLeaves * share); b.maxFlowers = Mathf.CeilToInt(b.maxFlowers * share); b.maxBerries = Mathf.CeilToInt(b.maxBerries * share); b.flowerRadius *= Mathf.Min(grow, 1.4f); b.berryRadius *= Mathf.Min(grow, 1.4f);
         if (share < 0.4f && twigs > 2.5f) { b.leavesPerTwigMetre *= twigs / 2.5f; b.twigsPerVolume = new Vector2Int(2, 3); }
     }
@@ -24,21 +25,25 @@ public sealed class PlantModel
     // Metres, as grown at its age
     public float Height => recipe.Grown().height;
 
+    public string Grammar => fronds != null ? FrondGrammar.Compose(fronds) : TreeGrammar.Compose(recipe);
+
     // Main thread; TreeGenerator.Release it. looks: Config/Shrub/New*.asset, the bark and leaves to start from
     // share: of the leaves, for places where very many stand together; the ones left are larger
     public ShrubSpecies Create(ShrubSpecies[] looks, ShrubSpecies otherwise, float share = 1f)
     {
-        var s = TreeGenerator.CreateSpecies(TreeGenerator.Look(looks, recipe.look, otherwise), recipe, name);
+        var look = TreeGenerator.Look(looks, recipe.look, otherwise);
+        var s = TreeGenerator.CreateSpecies(look, Grammar, b => { if (fronds == null) TreeGenerator.Tune(b, recipe); }, name);
         s.variantSeeds = seeds; Tune(s.build); Thin(s.build, share); wears?.Invoke(s); return s;
     }
 }
 
 // Every generated plant by the name of its needs (Config/Site/Plants/<plant>.asset). To add one: a line here, and that file.
-public static class PlantBook
+public static partial class PlantBook   // the hot lands: PlantBook.Tropical.cs
 {
     public static readonly string[] Looks = { "NewOlive", "NewWillow", "NewBirch", "NewAcacia", "NewOleander", "NewRockrose", "NewRosemary", "NewBox", "NewSallow", "SummerOak",
         "NewBeech", "NewCherry", "NewMaple", "NewRowan", "NewAlmond", "NewAspen", "NewAlder", "NewLarch", "NewCypress", "NewStrawberryTree", "NewJacaranda", "NewFlameTree", "NewBlackthorn", "NewHawthorn", "NewElder", "NewDogwood", "NewDwarfBirch", "NewSeaBuckthorn", "NewSagebrush", "NewJuniper",
-        "NewSpruce", "NewBlueSpruce", "NewStonePine", "NewCedar", "NewLime", "NewHorseChestnut", "NewPlane", "NewMagnolia", "NewGinkgo", "NewEucalyptus", "NewPoplar", "NewApple", "NewCitrus", "NewSilkTree", "NewWattle", "NewRedbud", "NewHydrangea", "NewLilac", "NewCamellia", "NewBroom", "NewHolly", "NewViburnum", "NewCotoneaster" };      // one look for each bark
+        "NewSpruce", "NewBlueSpruce", "NewStonePine", "NewCedar", "NewLime", "NewHorseChestnut", "NewPlane", "NewMagnolia", "NewGinkgo", "NewEucalyptus", "NewPoplar", "NewApple", "NewCitrus", "NewSilkTree", "NewWattle", "NewRedbud", "NewHydrangea", "NewLilac", "NewCamellia", "NewBroom", "NewHolly", "NewViburnum", "NewCotoneaster",
+        "NewCoconut", "NewRoyalPalm", "NewFanPalm", "NewTreeFern", "NewKapok", "NewFig", "NewMango", "NewRainbowGum", "NewTraveller", "NewRubberTree", "NewSoftStem" };      // one look for each bark
     public static PlantModel[] Of(string plant) => Array.FindAll(All, m => m.plant == plant);
     public static PlantModel Find(string name) => Array.Find(All, m => m.name == name);
 
@@ -106,7 +111,10 @@ public static class PlantBook
 
     static readonly Color kPale = C(0.30f, 0.38f, 0.22f), kYellow = C(0.85f, 0.68f, 0.18f), kGrey = C(0.62f, 0.60f, 0.57f), kBrown = C(0.50f, 0.40f, 0.32f);
 
-    public static readonly PlantModel[] All =
+    public static readonly PlantModel[] All = Join(Temperate(), Tropical());
+    static PlantModel[] Join(PlantModel[] a, PlantModel[] b) { var o = new PlantModel[a.Length + b.Length]; a.CopyTo(o, 0); b.CopyTo(o, a.Length); return o; }
+
+    static PlantModel[] Temperate() => new[]
     {
         // ---- trees that also have older models (PlantLab mixes them evenly)
         Preset("Oak", "New oak", "Oak", 1, 2).Blobs(0.05f, true, 1.5f, 0.35f), Preset("Oak", "Heavy-limbed oak", "Heavy-limbed oak", 1, 2),

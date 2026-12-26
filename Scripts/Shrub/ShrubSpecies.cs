@@ -161,6 +161,13 @@ public class ShrubSpecies : ScriptableObject
     [Min(0f)] public float snowHolds = 14f;
     public bool UsesTreeLeaf => leafShape != ShrubLeafShape.Blade;
 
+    [Header("Large leaves (Lobed or Lanceolate leaves; off: Common, curl 0)")]
+    [Tooltip("The outline in place of leafShape's: Heart (elephant ear, philodendron), Split (monstera: a heart cut between its veins, small holes at the midrib), Paddle (banana, bird of paradise), Fan (fan palm, papaya; lobesPerSide x 3 leaflets). Heart and Split need a stalk of 0.24 blades: the lobes hang behind its end.")]
+    public ShrubLeafOutline leafOutline = ShrubLeafOutline.Common;
+    [Tooltip("How far the blade bends over from its base to its tip, radians. Any Lobed or Lanceolate leaf.")] [Range(0f, 2f)] public float leafCurl = 0f;
+    [Tooltip("Split: how deep the cuts go. Paddle: how many of the strips are torn apart. Fan: how far down the leaflets are free.")] [Range(0f, 1f)] public float leafCuts = 0f;
+    [Tooltip("How pale the side veins of a large leaf are (1 as on any leaf).")] [Range(0f, 12f)] public float leafVeins = 1f;
+
     void OnValidate()
     {
         if (leafShape == ShrubLeafShape.NeedleCard && build != null && !ShrubLeafShapes.CardFitsCull(build.bladeLength.y, cardAspect))
@@ -172,6 +179,8 @@ public class ShrubSpecies : ScriptableObject
 // Lanceolate (Task 13, olive): the lobed path with _ShrubTreeLeaf.y = 0 - a narrow willow-like blade (cuneate base, acute
 // tip, no lobes, a midrib only) on the same strip and cull sphere.
 public enum ShrubLeafShape { Blade, Lobed, NeedleCard, Lanceolate }
+// _ShrubBig.x of Shrub.shader: append only
+public enum ShrubLeafOutline { Common, Heart, Split, Paddle, Fan }
 
 public static class ShrubLeafShapes
 {
@@ -290,6 +299,11 @@ public class ShrubBuildSettings
     public float leavesPerTwigMetre = 0f;
     [Tooltip("Baked shade per leaf: how much foliage lies above and round it, times a tone per spray and per shoot. The shader dims sky and sun by it (this much, 0..1). 0 = off.")]
     [Range(0f, 1f)] public float leafCrownShade = 0f;
+
+    [Header("Placed leaves (off)")]
+    [Tooltip("Every leaf stands where the grammar puts it (Scripts/TreeGen/FrondGrammar): V(length, roundness, pairs, angle, lift) = one leaf along the turtle, facing its up, or with pairs > 0 that many leaflets on both sides of the piece of stalk before it. No twigs, no leaf budget, metres. W marks a tip that bears the flowers or fruit.")]
+    public bool placedLeaves = false;
+    [Tooltip("Placed leaves: stalk length as a share of the blade.")] [Range(0f, 1f)] public float placedStalk = 0.02f;
 
     // Bramble (2026-12-22). Every knob below defaults to OFF, so a species asset without them (the hazel) builds
     // exactly as before.
@@ -910,6 +924,7 @@ public static class ShrubLook
         if (sp.UsesTreeLeaf)
         {
             m.SetVector(kTreeLeaf, TreeLeafVector(sp));
+            if (sp.leafOutline != ShrubLeafOutline.Common || sp.leafCurl > 0f) m.SetVector(kBig, new Vector4((int)sp.leafOutline, sp.leafCurl, sp.leafCuts, sp.leafVeins));
             if (sp.needleCard != null) m.SetTexture(kNeedleCard, sp.needleCard);
             m.SetVector(kCrown, CrownVector(sp, false));
             m.SetVector(kCrownNormal, CrownNormalVector(sp));
@@ -962,7 +977,7 @@ public static class ShrubLook
         return new Vector4(Mathf.Max(0f, sp.barkDisplace), f0, 1f / (f1 - f0), mip);
     }
 
-    static readonly int kTreeLeaf = Shader.PropertyToID("_ShrubTreeLeaf"), kNeedleCard = Shader.PropertyToID("_NeedleCard"),
+    static readonly int kBig = Shader.PropertyToID("_ShrubBig"), kTreeLeaf = Shader.PropertyToID("_ShrubTreeLeaf"), kNeedleCard = Shader.PropertyToID("_NeedleCard"),
         kClusterCard = Shader.PropertyToID("_ClusterCard"), kClump = Shader.PropertyToID("_ShrubClump"),
         kCrownCentre = Shader.PropertyToID("_ShrubCrownCentre"), kCrownExtents = Shader.PropertyToID("_ShrubCrownExtents"),
         kCrown = Shader.PropertyToID("_ShrubCrown");

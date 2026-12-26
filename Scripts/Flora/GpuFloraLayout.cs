@@ -57,60 +57,99 @@ public static partial class GpuFloraLayout   // the shore, the sea and the pond:
         new[] { 6.5f, 6.0f },
         new[] { 1.8f, 2.5f, 3.2f, 4.0f },          // olive young .. ancient (Task 13 round 4: half the crown width W, seeds 1 6 8 4)
     };
-    // The new plants (key C): grown from the Tree Generator's presets when the lab starts, in the bark and leaves the preset
-    // names (TreeRecipe.look). Species TreeSpeciesCount + i = NewPlants[i], one plant a spot (seeds 1, 2, ..), scale 1.
-    // Stands: 0 the trees on the west side north of the oaks, 1 the olives of four ages east of the old olives, 2 the shrubs
-    // in the east bush strip. Radius: half the width run_treegen.py prints.
+    // The new plants (key C): PlantBook's models (Scripts/TreeGen) and the Tree Generator's presets, grown when the lab starts.
+    // Species TreeSpeciesCount + i = NewPlants[i], one plant a spot (seeds 1, 2, ..), scale 1. They stand by the lands they come
+    // from (NewStands): the cool woods in the north-west with the conifers behind them, blossom and autumn trees north-east,
+    // north of those the dry lands (their olives next to the old ones), each area's shrubs along the path, and north of it all
+    // the tropics on a floor of bare forest soil. Radius: half the width run_treegen.py prints. The spots were packed once by
+    // a tool that asks InBed and OnPath, and written down: GpuFloraLayoutTests checks every one.
     public struct NewPlant { public string name, preset, book; public int stand, seed; public float age, radius; public Vector2[] spots; }
     static NewPlant P(int stand, string name, string preset, float radius, float age, int seed, params Vector2[] spots) =>
         new() { stand = stand, name = name, preset = preset, radius = radius, age = age, seed = seed, spots = spots };
-    // One of PlantBook's models (Scripts/TreeGen), by its name there
-    static NewPlant B(int stand, string book, float radius, float x, float z, string name = null) =>
-        new() { stand = stand, name = name ?? book, book = book, radius = radius, age = 1f, seed = 1, spots = new[] { new Vector2(x, z) } };
+    // One of PlantBook's models, by its name there; at: x, z, x, z, ..
+    static NewPlant B(int stand, string book, float radius, string name, params float[] at)
+    {
+        var spots = new Vector2[at.Length / 2]; for (int i = 0; i < spots.Length; i++) spots[i] = new Vector2(at[2 * i], at[2 * i + 1]);
+        return new() { stand = stand, name = name ?? book, book = book, radius = radius, age = 1f, seed = 1, spots = spots };
+    }
     public static readonly NewPlant[] NewPlants =
     {
-        P(0, "New oak", "Oak", 9.1f, 1f, 1, new Vector2(-36f, 57f)), P(0, "New heavy-limbed oak", "Heavy-limbed oak", 9.8f, 1f, 1, new Vector2(-50f, 55f)),
-        P(0, "New willow", "Willow", 8.9f, 1f, 1, new Vector2(-29f, 45f)), P(0, "New acacia", "Acacia", 6.5f, 1f, 1, new Vector2(-41f, 40f)),
-        P(0, "New birch", "Birch", 4.3f, 1f, 1, new Vector2(-29f, 33.5f)), P(0, "New willow-acacia", "Willow-acacia", 6f, 1f, 1, new Vector2(-57f, 39f)),
-        P(1, "New olive, young", "Olive", 2f, 0.4f, 1, new Vector2(44f, 36f)), P(1, "New olive, grown", "Olive", 3.2f, 1f, 1, new Vector2(50f, 41f)),
-        P(1, "New olive, old", "Olive", 3.5f, 1.5f, 2, new Vector2(57f, 36f)), P(1, "New olive, ancient", "Olive", 3.9f, 2f, 3, new Vector2(53f, 50f)),
-        P(2, "Oleander", "Oleander", 1.6f, 1f, 1, new Vector2(21f, -31f), new Vector2(26f, -28f)), P(2, "Rockrose", "Rockrose", 0.7f, 1f, 1, new Vector2(20.5f, -26f), new Vector2(22.5f, -23.5f)),
-        P(2, "Rosemary", "Rosemary", 0.75f, 1f, 1, new Vector2(26f, -22.5f), new Vector2(23.5f, -20f)), P(2, "Box", "Box", 0.85f, 1f, 1, new Vector2(20.5f, -5.5f), new Vector2(23.5f, -4f)),
-        P(2, "Grey willow", "Grey willow", 2.1f, 1f, 1, new Vector2(21.5f, 1.5f), new Vector2(26.5f, 4.5f)),
-        // north of the old garden: 3 more trees on both sides, 4 more shrubs along the path between them
-        B(3, "Beech", 10.25f, -48f, 99f), B(3, "Copper beech", 9.7f, -37f, 80f), B(3, "Larch", 5.05f, -57f, 82f),
-        B(3, "Larch, golden", 4.55f, -56f, 71f), B(3, "Alder", 4f, -31f, 97f), B(3, "Aspen", 4.1f, -25f, 106f),
-        B(3, "Aspen, yellow", 3.9f, -34f, 107f), B(3, "Rowan", 2.85f, -23f, 88f), B(3, "Birch, golden", 3.3f, -22f, 71f),
-        B(3, "Cherry in blossom", 3.4f, 24f, 68f), B(3, "Cherry, white", 3.5f, 33f, 74f), B(3, "Maple, red", 3f, 23f, 79f),
-        B(3, "Maple, orange", 2.95f, 31f, 85f), B(3, "Almond in blossom", 2.3f, 23f, 90f), B(3, "Strawberry tree", 2.45f, 24f, 100f),
-        B(3, "Jacaranda", 5.25f, 43f, 92f), B(3, "Flame tree", 5.6f, 55f, 102f), B(3, "Cypress", 3.6f, 46f, 72f),
-        B(4, "Hawthorn in blossom", 2.45f, -5.2f, 63.5f), B(4, "Lavender", 0.55f, 4.8f, 63.5f), B(4, "Rockrose, pink", 0.65f, -10.9f, 66.5f),
-        B(4, "Oleander, pink", 1.6f, 11.1f, 66.5f), B(4, "Gorse", 1f, -4.6f, 69.7f), B(4, "Heather, purple", 0.4f, 5.4f, 69.7f),
-        B(4, "Blueberry", 0.3f, -10.4f, 72.7f), B(4, "Rhododendron, pink", 1.7f, 11.6f, 72.7f), B(4, "Barberry, purple", 0.85f, -4.2f, 75.9f),
-        B(4, "Heather, rose", 0.35f, 5.8f, 75.9f), B(4, "Dwarf birch, red", 0.6f, -10f, 78.9f), B(4, "Elder", 2f, 12f, 78.9f),
-        B(4, "Hawthorn", 2.45f, -3.9f, 82.1f), B(4, "Sagebrush", 0.65f, 6.1f, 82.1f), B(4, "Rosemary", 0.7f, -9.9f, 85.1f, "Rosemary in flower"),
-        B(4, "Bougainvillea, magenta", 1.7f, 12.1f, 85.1f), B(4, "Hibiscus, red", 1.35f, -4f, 88.3f), B(4, "Rockrose, white", 0.65f, 6f, 88.3f),
-        B(4, "Dwarf birch, golden", 0.55f, -10.1f, 91.3f), B(4, "Blackthorn in blossom", 1.55f, 11.9f, 91.3f), B(4, "Rhododendron, violet", 1.85f, -4.3f, 94.5f),
-        B(4, "Gorse in full bloom", 0.9f, 5.7f, 94.5f), B(4, "Hibiscus, yellow", 1.25f, -10.5f, 97.5f), B(4, "Oleander, white", 1.6f, 11.5f, 97.5f),
-        B(4, "Bougainvillea, orange", 1.55f, -4.8f, 100.7f), B(4, "Red dogwood", 1.3f, 5.2f, 100.7f), B(4, "Dog rose", 1.35f, -11.1f, 103.7f),
-        B(4, "Sea buckthorn", 1.65f, 10.9f, 103.7f), B(4, "Juniper", 1f, -5.4f, 106.9f),
-        // the second batch, in the places between them: every spot checked against beds, paths and neighbours
-        B(3, "Plane", 10.95f, 18.5f, 107f), B(3, "Eucalyptus", 10.15f, -18.5f, 38f), B(3, "Cedar of Lebanon", 9.1f, -18.5f, 81.5f),
-        B(3, "Lime", 7.45f, -17.5f, 65.5f), B(3, "Horse chestnut", 6.9f, 17.5f, 66f), B(3, "Stone pine", 6.45f, 17f, 76.5f),
-        B(3, "Spruce", 5.6f, -16.5f, 91f), B(3, "Ginkgo, golden", 5.05f, 16.5f, 86.5f), B(3, "Silk tree", 4.6f, 16f, 97f),
-        B(3, "Blue spruce", 3.4f, 15.5f, 59.5f), B(3, "Lombardy poplar", 3.3f, -15f, 74f), B(3, "Magnolia in blossom", 3.05f, 16f, 116f),
-        B(3, "Redbud in blossom", 2.55f, 15.5f, 91.5f), B(3, "Apple tree", 2.35f, 14.5f, 82f), B(3, "Golden wattle", 2.3f, -14.5f, 96f),
-        B(3, "Orange tree", 1.5f, -14f, 87f), B(3, "Lemon tree", 1.4f, 14f, 71f), B(4, "Lilac, violet", 2.05f, 4.5f, 67f),
-        B(4, "Tamarisk", 2.05f, 4.5f, 104.5f), B(4, "Holly", 2f, 5f, 72.5f), B(4, "Lilac, white", 1.9f, -5f, 73f),
-        B(4, "Guelder rose", 1.9f, 5.5f, 85.5f), B(4, "Butterfly bush", 1.7f, 4.5f, 97.5f), B(4, "Camellia, red", 1.6f, 4.5f, 61f),
-        B(4, "Forsythia", 1.55f, -4f, 104f), B(4, "Camellia, white", 1.5f, 5f, 90.5f), B(4, "Myrtle", 1.1f, -2.5f, 86f),
-        B(4, "Broom", 1f, -2.5f, 90.5f), B(4, "Hydrangea, blue", 0.9f, -2.5f, 77f), B(4, "Hydrangea, pink", 0.85f, 3f, 63.5f),
-        B(4, "Azalea, orange", 0.85f, -3f, 98.5f), B(4, "Cotoneaster", 0.75f, -2.5f, 74.5f), B(4, "Azalea, magenta", 0.7f, -2.5f, 79f),
+        // Cool woods
+        P(0, "New oak", "Oak", 9.1f, 1f, 1, new Vector2(-50.4f, 33.6f)), P(0, "New heavy-limbed oak", "Heavy-limbed oak", 9.8f, 1f, 1, new Vector2(-17.6f, 95.1f)),
+        P(0, "New willow", "Willow", 8.9f, 1f, 1, new Vector2(-48f, 59.4f)), P(0, "New birch", "Birch", 4.3f, 1f, 1, new Vector2(-41.9f, 77.7f)), B(0, "Beech", 10.25f, null, -29f, 66.1f),
+        B(0, "Copper beech", 9.7f, null, -30.4f, 47.2f), B(0, "Alder", 4f, null, -58.2f, 82.9f), B(0, "Aspen", 4.1f, null, -45.3f, 96.2f), B(0, "Aspen, yellow", 3.9f, null, -52.1f, 86.7f),
+        B(0, "Rowan", 2.85f, null, -51.6f, 74.2f), B(0, "Birch, golden", 3.3f, null, -34.7f, 35.9f), B(0, "Lime", 7.45f, null, -10f, 75.8f),
+        B(0, "Horse chestnut", 6.9f, null, -34.5f, 99.4f), B(0, "Lombardy poplar", 3.3f, null, -59.3f, 71.6f),
+        // Conifers
+        B(1, "Larch", 5.05f, null, -57.5f, 110.9f), B(1, "Larch, golden", 4.55f, null, -55.1f, 96f), B(1, "Spruce", 5.6f, null, -26.5f, 84.9f), B(1, "Blue spruce", 3.4f, null, -27.4f, 110f),
+        // Blossom and autumn
+        B(2, "Cherry in blossom", 3.4f, null, 31.6f, 75.8f), B(2, "Cherry, white", 3.5f, null, 59.2f, 83.2f), B(2, "Maple, red", 3f, null, 57.3f, 57.6f),
+        B(2, "Maple, orange", 2.95f, null, 25.5f, 61.8f), B(2, "Almond in blossom", 2.3f, null, 18.3f, 74.1f), B(2, "Ginkgo, golden", 5.05f, null, 45.8f, 63f),
+        B(2, "Magnolia in blossom", 3.05f, null, 14.6f, 59.3f), B(2, "Redbud in blossom", 2.55f, null, 15.5f, 81f), B(2, "Apple tree", 2.35f, null, 38.1f, 76.5f),
+        // Dry lands
+        P(3, "New acacia", "Acacia", 6.5f, 1f, 1, new Vector2(21.7f, 119.2f)), P(3, "New willow-acacia", "Willow-acacia", 6f, 1f, 1, new Vector2(42.9f, 109.4f)),
+        P(3, "New olive, young", "Olive", 2f, 0.4f, 1, new Vector2(44f, 36f)), P(3, "New olive, grown", "Olive", 3.2f, 1f, 1, new Vector2(50f, 41f)),
+        P(3, "New olive, old", "Olive", 3.5f, 1.5f, 2, new Vector2(57f, 36f)), P(3, "New olive, ancient", "Olive", 3.9f, 2f, 3, new Vector2(53f, 50f)),
+        B(3, "Strawberry tree", 2.45f, null, 29.6f, 117.8f), B(3, "Cypress", 3.6f, null, 35.3f, 116.3f), B(3, "Plane", 10.95f, null, 8.2f, 91.4f),
+        B(3, "Eucalyptus", 10.15f, null, 28.9f, 106f), B(3, "Cedar of Lebanon", 9.1f, null, 54.4f, 94.9f), B(3, "Stone pine", 6.45f, null, 14.3f, 106.8f),
+        B(3, "Silk tree", 4.6f, null, 51.3f, 113.6f), B(3, "Golden wattle", 2.3f, null, 56.9f, 116f), B(3, "Orange tree", 1.5f, null, 58.3f, 112.2f),
+        B(3, "Lemon tree", 1.4f, null, 44.7f, 103.2f),
+        // Cool shrubs
+        P(4, "Box", "Box", 0.85f, 1f, 1, new Vector2(20.5f, -5.5f), new Vector2(23.5f, -4f)),
+        P(4, "Grey willow", "Grey willow", 2.1f, 1f, 1, new Vector2(21.5f, 1.5f), new Vector2(26.5f, 4.5f)), B(4, "Hawthorn in blossom", 2.45f, null, -4.6f, 84.8f),
+        B(4, "Gorse", 1f, null, -8.7f, 103f), B(4, "Heather, purple", 0.4f, null, -4.1f, 89.6f), B(4, "Blueberry", 0.3f, null, -2f, 79.9f),
+        B(4, "Barberry, purple", 0.85f, null, -7f, 104.7f), B(4, "Heather, rose", 0.35f, null, -6.3f, 66.9f), B(4, "Dwarf birch, red", 0.6f, null, -3.5f, 99.4f),
+        B(4, "Elder", 2f, null, -5f, 92.4f), B(4, "Hawthorn", 2.45f, null, -14.5f, 60.3f), B(4, "Dwarf birch, golden", 0.55f, null, -2.7f, 98.2f),
+        B(4, "Blackthorn in blossom", 1.55f, null, -6.9f, 100.8f), B(4, "Gorse in full bloom", 0.9f, null, -9.7f, 110f), B(4, "Red dogwood", 1.3f, null, -4.2f, 67f),
+        B(4, "Dog rose", 1.35f, null, -7.6f, 88.7f), B(4, "Sea buckthorn", 1.65f, null, -10.6f, 63.6f), B(4, "Juniper", 1f, null, -7.8f, 65.9f), B(4, "Holly", 2f, null, -11.9f, 106.8f),
+        B(4, "Guelder rose", 1.9f, null, -13.7f, 66.6f), B(4, "Broom", 1f, null, -5.1f, 62f), B(4, "Cotoneaster", 0.75f, null, -5.4f, 97f),
+        // Garden shrubs
+        B(5, "Rhododendron, pink", 1.7f, null, 14.8f, 66.7f), B(5, "Rhododendron, violet", 1.85f, null, 7.7f, 68.4f), B(5, "Lilac, violet", 2.05f, null, 14.5f, 71.1f),
+        B(5, "Lilac, white", 1.9f, null, 9.9f, 76.7f), B(5, "Butterfly bush", 1.7f, null, 10.8f, 64.9f), B(5, "Camellia, red", 1.6f, null, 4f, 62.8f),
+        B(5, "Forsythia", 1.55f, null, 13.6f, 76.1f), B(5, "Camellia, white", 1.5f, null, 4.9f, 75.9f), B(5, "Hydrangea, blue", 0.9f, null, 8.2f, 62.5f),
+        B(5, "Hydrangea, pink", 0.85f, null, 7.7f, 72.7f), B(5, "Azalea, orange", 0.85f, null, 11.6f, 70.4f), B(5, "Azalea, magenta", 0.7f, null, 9.3f, 70.8f),
+        // Dry shrubs
+        P(6, "Oleander", "Oleander", 1.6f, 1f, 1, new Vector2(21f, -31f), new Vector2(26f, -28f)),
+        P(6, "Rockrose", "Rockrose", 0.7f, 1f, 1, new Vector2(20.5f, -26f), new Vector2(22.5f, -23.5f)),
+        P(6, "Rosemary", "Rosemary", 0.75f, 1f, 1, new Vector2(26f, -22.5f), new Vector2(23.5f, -20f)), B(6, "Lavender", 0.55f, null, 8.1f, 110f),
+        B(6, "Rockrose, pink", 0.65f, null, 8.4f, 102.9f), B(6, "Oleander, pink", 1.6f, null, 6.6f, 108.6f), B(6, "Sagebrush", 0.65f, null, 7.1f, 102.6f),
+        B(6, "Rosemary", 0.7f, "Rosemary in flower", 2.9f, 104.4f), B(6, "Rockrose, white", 0.65f, null, 5.7f, 102.1f), B(6, "Oleander, white", 1.6f, null, 3.4f, 107.4f),
+        B(6, "Tamarisk", 2.05f, null, 5.8f, 105f), B(6, "Myrtle", 1.1f, null, 3.7f, 102.6f),
+        // Tropical trees
+        B(7, "Jacaranda", 5.25f, null, -45.8f, 134f), B(7, "Flame tree", 5.6f, null, 17.5f, 161.8f),
+        B(7, "Coconut palm", 4.2f, null, 28.3f, 169.8f, 36f, 183f, -35.1f, 177.3f, 57.2f, 174.9f, 49.9f, 187.8f),
+        B(7, "Royal palm", 4f, null, -20.7f, 170.8f, 17.7f, 182.9f, -58.5f, 131.2f, -24.2f, 134.1f),
+        B(7, "Fan palm", 1.75f, null, 28.2f, 144.5f, -59.2f, 158.8f, -27f, 179.4f, 26.5f, 132.5f),
+        B(7, "Tree fern", 2.4f, null, -54.9f, 135.9f, 38f, 136.8f, -49.9f, 182.1f, 8.7f, 168.7f, -38.7f, 159.8f), B(7, "Papaya", 1.35f, null, -46.7f, 165.6f, -25.3f, 139.2f, -8.9f, 145.5f),
+        B(7, "Traveller's tree", 3.6f, null, -32f, 150.2f, -17.6f, 185.5f), B(7, "Bamboo", 2.3f, null, 38.5f, 141.1f, 53.3f, 180.3f, 41.3f, 132.4f, 11.4f, 165.2f),
+        B(7, "Kapok", 10.8f, null, 33.6f, 155.3f), B(7, "Strangler fig", 8.4f, null, 50.1f, 143.9f), B(7, "Mango", 4.4f, null, 32.7f, 131.5f), B(7, "Breadfruit", 4.2f, null, 15.1f, 131.3f),
+        B(7, "Rainbow eucalyptus", 5.6f, null, -28.2f, 158f), B(7, "Frangipani", 2.5f, null, 48.5f, 169.1f, 39.6f, 178.4f), B(7, "Cacao", 2.25f, null, 53.7f, 170.4f, -27.5f, 144.7f),
+        B(7, "Rubber fig, dark", 2.15f, null, 7.7f, 133.2f),
+        // Tropical plants
+        B(8, "Bougainvillea, magenta", 1.7f, null, -18f, 130.5f), B(8, "Hibiscus, red", 1.35f, null, 12.8f, 171.3f), B(8, "Hibiscus, yellow", 1.25f, null, -11.2f, 185f),
+        B(8, "Bougainvillea, orange", 1.55f, null, 8.9f, 139.3f), B(8, "Banana", 3.05f, null, -11.9f, 157.6f, 16.4f, 145.6f, -14.7f, 164.3f),
+        B(8, "Banana, red", 2.25f, null, -8.9f, 136.2f, 5.6f, 146.2f), B(8, "Golden cane palm", 2.3f, null, -17.2f, 147.1f, -7.4f, 130.5f, 22.3f, 138.6f),
+        B(8, "Bird of paradise", 1.3f, null, 8.3f, 180.9f, -7f, 172f, -12.3f, 151.2f), B(8, "Heliconia", 1.4f, null, -5.3f, 166.1f, 6.6f, 151.5f, 11.3f, 152.6f, 8.3f, 160.8f),
+        B(8, "Red ginger", 1f, null, 4.4f, 136.2f, -3.6f, 171.6f, -5.3f, 144.1f, 10.7f, 159f), B(8, "Ti plant, red", 0.75f, null, 8.6f, 153.1f, 5.5f, 173.4f, -10.8f, 138.6f, 12.9f, 149.3f),
+        B(8, "Monstera", 1.4f, null, 6.2f, 176.2f, -12.5f, 182.4f, -3.8f, 156.3f, 11.7f, 155.5f, 9.1f, 174.1f, 4f, 179.9f),
+        B(8, "Monstera, giant", 2.1f, null, -20f, 160.3f, 6.2f, 164.5f, -9f, 169.1f, 5.8f, 155.1f), B(8, "Tree philodendron", 1.4f, null, -4.7f, 135.5f, -4.9f, 177.6f, -5.5f, 162.8f),
+        B(8, "Philodendron, heart-leaved", 0.85f, null, -9.1f, 141.6f, 8.2f, 148.5f, -7f, 155.2f, -6.1f, 184.9f),
+        B(8, "Elephant ear", 1.75f, null, -13.7f, 140.4f, 4.7f, 184.6f, -12.2f, 133.3f), B(8, "Elephant ear, black", 1.2f, null, 12.2f, 184f, 10.7f, 149.9f, -6.3f, 159.2f),
+        B(8, "Giant taro", 2.3f, null, -7.2f, 180.7f, 10.6f, 177.7f, -5.7f, 150.9f), B(8, "Caladium, pink", 0.65f, null, -11.6f, 146f, 4.3f, 160f, 9.4f, 182.6f, -8.6f, 149.6f),
+        B(8, "Caladium, white", 0.65f, null, -9.5f, 165.2f, -3.2f, 161.4f, 2.5f, 186.6f),
+        B(8, "Peace lily", 0.65f, null, -2.2f, 162.3f, -4.1f, 132.1f, 4f, 170.8f, -10f, 152.6f, 4.5f, 157.7f),
+        B(8, "Prayer plant", 0.55f, null, -4f, 145.5f, 10.6f, 172.5f, -7.2f, 186.5f, -5f, 146.1f, 12.5f, 173.4f),
+        B(8, "Bird's nest fern", 0.8f, null, -4.4f, 185.5f, -8.6f, 174.1f, 7.4f, 186.2f, -5.8f, 141.8f, -9.4f, 186.1f),
+        B(8, "Sword fern", 0.95f, null, 3.6f, 129.6f, -10f, 150.6f, -11.8f, 172.2f, -11.5f, 148.7f, 4.1f, 132.8f, 11.6f, 145.2f, -11.1f, 128.7f, 11.4f, 135.8f, -3f, 146.8f),
+        B(8, "Bromeliad, red", 0.57f, null, 3.6f, 141.4f, 10.1f, 142.9f, 10.6f, 147.9f, 4.2f, 169f, -3.6f, 174f, 10.4f, 181.4f), B(8, "Croton, gold", 0.9f, null, -7.5f, 143.5f, -2.7f, 149f),
+        B(8, "Croton, red", 0.85f, null, 10.2f, 129.7f, 7.9f, 129.9f), B(8, "Ixora, scarlet", 0.92f, null, -2.8f, 167.9f, -8.5f, 163.4f),
+        B(8, "Allamanda, yellow", 1.3f, null, 4.3f, 138.8f, 12.3f, 139.4f), B(8, "Coffee", 1.5f, null, -11.2f, 176.7f, -23.1f, 146.6f),
     };
-    public static readonly string[] NewStands = { "New trees", "New olives", "New shrubs", "More trees", "More shrubs", "Wild flowers" };
-    public const int WildGroup = 15;     // Wild flowers' place among the groups
+    // One for each area; the groups 10.. of the plan
+    public static readonly string[] NewStands = { "Cool woods", "Conifers", "Blossom and autumn", "Dry lands", "Cool shrubs", "Garden shrubs", "Dry shrubs", "Tropical trees", "Tropical plants", "Wild flowers" };
+    public const int WildGroup = 19;     // Wild flowers' place among the groups
     public static readonly int NewPlantCount = NewPlants.Length, AllTreeSpecies = TreeSpeciesCount + NewPlantCount;
-    public static bool IsBush(int species) => species >= TreeSpeciesCount && NewPlants[species - TreeSpeciesCount].stand is 2 or 4;
+    public static bool IsBush(int species) => species >= TreeSpeciesCount && NewPlants[species - TreeSpeciesCount].stand is 4 or 5 or 6 or 8;
     public static string TreeName(int species) => species < TreeSpeciesCount ? TreeNames[species] : NewPlants[species - TreeSpeciesCount].name;
     public static float TreeCrownRadius(int species, int variant)
     {
@@ -119,11 +158,15 @@ public static partial class GpuFloraLayout   // the shore, the sea and the pond:
     }
 
     // The ground the grove needs: GpuFloraLab.tilesPerSide 8 x 16 m tiles = +-64 m (the garden itself stays within +-48 m).
-    public const float FieldHalf = 64f, FieldNorth = FieldHalf + 64f;    // north edge: GpuFloraLab.tilesNorth 4 more rows
+    public const float FieldHalf = 64f, FieldNorth = FieldHalf + 128f;    // north edge: GpuFloraLab.tilesNorth 8 more rows
+    // The tropics: from here north no lawn, only bare soil under the plants (GpuFloraLab.BuildTiles). The edge stays inside
+    // one row of tiles: the rows north of it need none of the grass's 96 places.
+    public const float TropicsFrom = 124.5f;
+    public static bool ForestFloor(float x, float z) => z > TropicsFrom + 1.6f * Mathf.Sin(0.11f * x + 0.8f) + 1.8f * (Noise(x * 0.5f, z * 0.5f, 7) - 0.5f);
     public const float TreeScaleMin = 0.75f, TreeScaleMax = 1.3f;
     public const float TreeSpacing = 0.6f;       // trunks >= TreeSpacing x (crown radius a + crown radius b) apart (x scale)
     public const float TreeClearance = 6f;       // metres from every bed, path and cross path
-    public const float BushClearance = 1f;      // the new shrubs (stand 2): their radius + this from every bed and path
+    public const float BushClearance = 1f;      // the new shrubs (IsBush): their radius + this from every bed and path
 
     // A windswept tree's yaw (Task 3d constraint): its downwind side is baked at windDirDeg (object space, degrees from +X
     // toward +Z); turning it by this puts that side on the world wind azimuth windAzDeg (same convention). Unity's +yaw
@@ -177,9 +220,9 @@ public static partial class GpuFloraLayout   // the shore, the sea and the pond:
     public const float SuperN = 3f;                    // superellipse exponent: a rounded rectangle
     public const float Rag2 = 0.06f, Rag3 = 0.04f;     // ragged outline: 2- and 3-lobed waves
 
-    // Paths (thatch only, no tall grass): the main path north-south, on to the beach, then three east-west cross paths, through
+    // Paths (thatch only, no tall grass): the main path north-south, from the beach in the south to the tropics, then three east-west cross paths, through
     // the bushes to the trees.
-    public const float MainZMin = -57f, MainZMax = 123.5f, MainHalf = 1.15f, CrossHalf = 0.85f;
+    public const float MainZMin = -57f, MainZMax = 187.5f, MainHalf = 1.15f, CrossHalf = 0.85f;
     public static readonly Vector3[] Cross = { new(-11.5f, -29f, 29f), new(9.5f, -29f, 29f), new(25f, -28f, 28f) };   // z, xMin, xMax
 
     public static float PathX(float z) => 1.1f * Mathf.Sin(0.085f * z + 0.7f);
@@ -318,12 +361,16 @@ public static partial class GpuFloraLayout   // the shore, the sea and the pond:
         for (int k = 0; k < NewPlantCount; k++)
             for (int v = 0; v < NewPlants[k].spots.Length; v++)
                 p.trees.Add(new Tree { species = TreeSpeciesCount + k, variant = v, pos = NewPlants[k].spots[v], scale = 1f, yawDeg = H01(360 + 3 * k + v, 3) * 360f });
-        p.groups.Add(new Group { name = NewStands[0], centre = new Vector2(-40f, 47f), viewFrom = new Vector2(-14f, 24f), viewHeight = 9f });
-        p.groups.Add(new Group { name = NewStands[1], centre = new Vector2(51f, 41f), viewFrom = new Vector2(39f, 24f), viewHeight = 4f });
-        p.groups.Add(new Group { name = NewStands[2], centre = new Vector2(23.5f, -14f), viewFrom = new Vector2(6f, -26f), viewHeight = 5f });
-        p.groups.Add(new Group { name = NewStands[3], centre = new Vector2(-38f, 86f), viewFrom = new Vector2(-4f, 78f), viewHeight = 9f });
-        p.groups.Add(new Group { name = NewStands[4], centre = new Vector2(0f, 82f), viewFrom = new Vector2(PathX(60f), 60f), viewHeight = 5f });
-        p.groups.Add(new Group { name = NewStands[5], centre = new Vector2(PathX(44f), 44f), viewFrom = new Vector2(PathX(27f), 27f), viewHeight = 4.5f });
+        p.groups.Add(new Group { name = NewStands[0], centre = new Vector2(-36f, 66f), viewFrom = new Vector2(-6f, 50f), viewHeight = 10f });
+        p.groups.Add(new Group { name = NewStands[1], centre = new Vector2(-38f, 106f), viewFrom = new Vector2(-6f, 88f), viewHeight = 9f });
+        p.groups.Add(new Group { name = NewStands[2], centre = new Vector2(32f, 70f), viewFrom = new Vector2(6f, 52f), viewHeight = 8f });
+        p.groups.Add(new Group { name = NewStands[3], centre = new Vector2(34f, 102f), viewFrom = new Vector2(6f, 84f), viewHeight = 9f });
+        p.groups.Add(new Group { name = NewStands[4], centre = new Vector2(-7f, 84f), viewFrom = new Vector2(PathX(56f), 56f), viewHeight = 5f });
+        p.groups.Add(new Group { name = NewStands[5], centre = new Vector2(7f, 72f), viewFrom = new Vector2(PathX(54f), 54f), viewHeight = 5f });
+        p.groups.Add(new Group { name = NewStands[6], centre = new Vector2(7f, 97f), viewFrom = new Vector2(PathX(80f), 80f), viewHeight = 5f });
+        p.groups.Add(new Group { name = NewStands[7], centre = new Vector2(0f, 164f), viewFrom = new Vector2(PathX(128f), 128f), viewHeight = 12f });
+        p.groups.Add(new Group { name = NewStands[8], centre = new Vector2(0f, 150f), viewFrom = new Vector2(PathX(130f), 130f), viewHeight = 3.5f });
+        p.groups.Add(new Group { name = NewStands[9], centre = new Vector2(PathX(44f), 44f), viewFrom = new Vector2(PathX(27f), 27f), viewHeight = 4.5f });
         AddShore(p);
 
         p.overviewFrom = new Vector2(PathX(-47f), -47f);

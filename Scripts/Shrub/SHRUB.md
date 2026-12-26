@@ -340,6 +340,17 @@ Nothing here has run in Unity yet; the numbers are from an offline simulation (1
 - `SetFar(id, on)` + `PlantPictures`: past 8 x its height (55 .. 130 m) a plant is one card with a picture of itself (World's WorldTree.shader) and
   is not touched by the system at all. 8 sides x 2 heights, taken at the start, four a frame.
 
+### Placed, large leaves (2026-12-26; the tropical plants; not yet seen in Unity)
+`ShrubBuildSettings.placedLeaves` (off: every older species builds as before): the grammar says where each leaf stands, in metres.
+`V(length, roundness, pairs, angle, lift)` is one leaf along the turtle with its face to the turtle's up, or with pairs > 0 that many
+leaflets on both sides of the piece of stalk before it. No volume twigs, no leaf budget; `W` marks a tip that bears flowers or fruit.
+`FrondGrammar` (Scripts/TreeGen) writes such grammars from a `FrondRecipe`; `PlantBook.Tropical.cs` holds the plants.
+- Leaf outlines (`leafOutline`, uniform `_ShrubBig`, `ShrubBigSurface`): Heart, Split (monstera), Paddle (banana), Fan. `leafCurl` bends any
+  lobed or narrow leaf along an arc, which never comes farther from the base than the flat leaf, so the cull sphere holds.
+  Heart and Split need a stalk of 0.24 blades or more: the lobes hang behind its end. 0 = the old leaf, to the bit.
+- Few leaves are the plant's shape: 80 % or more stay far away, the coarse strip starts at 35 blade lengths, and they never turn to the eye.
+- Baked shade: `ShrubLeafShade.BakeFew` (a leaf is dark by the leaves right over it).
+
 ### Leaf blobs (2026-12-26; dense trees, and shadows of many shrubs)
 In Unity since 2026-12-26 (beech, box); the user liked them. `ShrubBuildSettings.leafBlobs` (`PlantBook`: `.Blobs(size)`) builds the crown a second time as at most 160 lumpy balls round its leaves
 (`ShrubBlobs`; records, mesh and lists of the volume cores, plus `CoreShape`: radius, baked shade, density, normal per vertex). For crowns one cannot see through;

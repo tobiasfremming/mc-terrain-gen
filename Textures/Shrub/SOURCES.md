@@ -60,3 +60,7 @@ looks that wear them (`Config/Shrub/New*.asset`) keep `barkTint` near white.
 ## Second batch of generated barks (2026-12-26)
 
 Made the same way, from the ProcThreeTree bark generator (MIT): Spruce (Norway Spruce, 1024), BlueSpruce (Blue Spruce, 1024), StonePine (Italian Stone Pine, 1024), Cedar (Cedar of Lebanon, 1024), Lime (Small-leaved Lime, 1024), HorseChestnut (Horse Chestnut, 1024), Plane (Oriental Plane, 1024), Magnolia (Star Magnolia, 1024), Ginkgo (Ginkgo, 1024), Eucalyptus (Tasmanian Blue Gum, 1024), Poplar (Lombardy, 1024), Apple (Apple Tree, 1024), Citrus (Sweet Orange, 1024), SilkTree (Persian Silk Tree, 1024), Wattle (Golden Wattle, 1024), Redbud (Eastern Redbud, 1024), Hydrangea (Bigleaf Hydrangea, 512), Lilac (Common Lilac, 512), Camellia (Japanese Camellia, 512), Broom (Common Broom, 512), Holly (English Holly, 512), Viburnum (Guelder Rose, 512), Cotoneaster (Common Cotoneaster, 512).
+
+## Tropical barks (2026-12-26)
+
+Made the same way, all 1024: Coconut (Coconut Palm), RoyalPalm (Cuban Royal Palm), FanPalm (Windmill Palm), TreeFern (Tasmanian Tree Fern), Kapok, Fig (Moreton Bay Fig), Mango, RainbowGum (Rainbow Eucalyptus), Traveller (Traveller's Tree), RubberTree. `NewSoftStem` (bananas, monsteras, gingers, bamboo) wears Smooth.

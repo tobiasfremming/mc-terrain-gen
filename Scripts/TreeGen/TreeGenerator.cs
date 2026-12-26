@@ -10,16 +10,22 @@ public static class TreeGenerator
     // Main thread. The caller owns the result: Release it when no build or renderer uses it.
     public static ShrubSpecies CreateSpecies(ShrubSpecies template, TreeRecipe recipe, string name = "Generated tree")
     {
+        return CreateSpecies(template, TreeGrammar.Compose(recipe), s => Tune(s, recipe), name);
+    }
+
+    // The same from any grammar text and build numbers (FrondGrammar)
+    public static ShrubSpecies CreateSpecies(ShrubSpecies template, string source, Action<ShrubBuildSettings> tune, string name)
+    {
         if (template == null) throw new ArgumentNullException(nameof(template));
         var grammar = ScriptableObject.CreateInstance<LSystemGrammarAsset>();
         grammar.name = name + " grammar";
-        grammar.source = TreeGrammar.Compose(recipe);
+        grammar.source = source;
         grammar.Invalidate();   // CreateInstance may have validated the default text
         var species = UnityEngine.Object.Instantiate(template);
         species.name = name;
         species.grammar = grammar;
         species.iterationsOverride = -1;
-        Tune(species.build, recipe);
+        tune(species.build);
         grammar.hideFlags = species.hideFlags = HideFlags.DontSave;
         return species;
     }

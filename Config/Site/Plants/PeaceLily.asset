@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: PeaceLily
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Peace lily
+  mapColour: {r: 0.9020, g: 0.9216, b: 0.8667, a: 1}
+  tree: 0
+  low: 0
+  leads: 1
+  standsWind: 25
+  asks:
+    summer: {x: 20, y: 23, z: 31, w: 36}
+    winter: {x: 16, y: 20, z: 29, w: 35}
+    moisture: {x: 0.65, y: 0.77, z: 0.98, w: 1}
+    depth: {x: 0.08, y: 0.25}
+    rich: {x: 0.25, y: 0.5}
+    salt: {x: 0.02, y: 0.1}
+    slope: {x: 30, y: 48}
+    crowds: 0.75
+  form:
+    least: 0.35
+    height: 0.8
+    crown: 0.55
+    casts: 0.5
+    stands: 0.98

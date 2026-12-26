@@ -276,6 +276,7 @@ public static class ShrubBuild
         public int twigStart, twigCount;  // into _twigs
         public int wantLeaves;
         public float sizeT;
+        public int pairs; public float angle, lift;   // placed leaves (ShrubBuildSettings.placedLeaves)
         public bool core;                 // shell + core volume (ShellCore)
         public bool clump;                // clump cards (Task 7b): its loose leaves sit in the band over the cards
     }
@@ -379,6 +380,7 @@ public static class ShrubBuild
             else
             {
                 w.level = w.parent >= 0 ? W[w.parent].level + 1 : 0;
+                if (s.placedLeaves && w.level > 0) w.level = Mathf.Clamp(w.level, 3, 4);   // leaf stalks: green, and as springy as twigs
                 // The turtle's WidthFrom here is the PARENT's width at the node:
                 // taken literally it would make the child a cone. Start from its
                 // own width; the collar does the flare.
@@ -458,9 +460,11 @@ public static class ShrubBuild
         int grammarSegs = W.Count;
 
         // -- leaf volumes and their twigs ----------------------------------------------
+        List<int> bearing = s.placedLeaves ? new List<int>() : null;   // the segments whose tip carries flowers or fruit
         for (int m = 0; m < skel.Markers.Count; m++)
         {
             LSkeletonMarker mk = skel.Markers[m];
+            if (bearing != null && mk.Symbol == 'W' && mk.Node >= 0 && mk.Node < endingAt.Length && endingAt[mk.Node] >= 0) bearing.Add(endingAt[mk.Node]);
             if (mk.Symbol != VolumeSymbol) continue;
             int a = mk.Node >= 0 && mk.Node < endingAt.Length ? endingAt[mk.Node] : -1;
             if (a < 0) continue; // a V with no segment under it: nothing to ride on
@@ -488,6 +492,19 @@ public static class ShrubBuild
                 sizeT = Mathf.Clamp01((r - 0.08f) / 0.18f),
             };
             vol.twigStart = tw.Count;
+            if (s.placedLeaves)
+            {
+                vol.pairs = Mathf.Max(0, Mathf.RoundToInt(skel.GetMarkerParam(mk, 2, 0f)));
+                vol.angle = skel.GetMarkerParam(mk, 3, 55f) * Mathf.Deg2Rad;
+                vol.lift = skel.GetMarkerParam(mk, 4, 0f);
+                Vector3 foot = P[W[a].from];
+                float forth = vol.pairs > 0 ? 0.5f * (attach - foot).magnitude + 0.5f * r * Mathf.Cos(vol.angle) : 0.55f * r, across = vol.pairs > 0 ? r * Mathf.Sin(vol.angle) : 0.45f * r;
+                vol.radii = new Vector3(Mathf.Max(0.02f, across), Mathf.Max(0.02f, 0.3f * r), Mathf.Max(0.02f, forth));
+                vol.centre = vol.pairs > 0 ? 0.5f * (attach + foot) + fwd * (0.5f * r * Mathf.Cos(vol.angle)) : attach + fwd * (0.5f * r);
+                vol.wantLeaves = Mathf.Max(1, 2 * vol.pairs);
+                V.Add(vol);
+                continue;
+            }
             vol.wantLeaves = Mathf.Max(s.minLeavesPerVolume, Mathf.RoundToInt(EllipsoidArea(radii) * s.leavesPerSquareMetre));
             vol.core = shell && vol.wantLeaves >= s.coreMinLeaves;
             vol.clump = clump && !vol.core;
@@ -531,7 +548,7 @@ public static class ShrubBuild
         }
 
         // -- leaf budget ---------------------------------------------------------------------
-        int[] leafCount = AllocateLeaves(V, s, clump ? s.leavesOverClumps : s.maxLeaves);
+        int[] leafCount = s.placedLeaves ? V.ConvertAll(q => q.wantLeaves).ToArray() : AllocateLeaves(V, s, clump ? s.leavesOverClumps : s.maxLeaves);
         // shell volumes: decided on the plain allocation (fix round 1: a core needs enough leaves around it to hide it).
         // A candidate whose plain count reaches coreMinLeaves keeps shellLeafFraction of it, never fewer than
         // coreShellMinLeaves (nor more than the plain count); one below it is no core volume (plain placement, plain count,
@@ -777,11 +794,12 @@ public static class ShrubBuild
             else
             {
                 var rng = new LRandom(seed, 0x1EAF0000u + (uint)v);
-                PlaceLeaves(wv, v, leafCount[v], ref rng, s, P, W, tw, newIdx, seed, leaves, li, leafShape == ShrubLeafShape.NeedleCard);
+                if (s.placedLeaves) PutLeaves(wv, v, leafCount[v], ref rng, s, P, W, newIdx, seed, leaves, li);
+                else PlaceLeaves(wv, v, leafCount[v], ref rng, s, P, W, tw, newIdx, seed, leaves, li, leafShape == ShrubLeafShape.NeedleCard);
             }
             li += leafCount[v];
         }
-        if (s.leafCrownShade > 0f && !clump) ShrubLeafShade.Bake(leaves, vols, seed);
+        if (s.leafCrownShade > 0f && !clump) { if (s.placedLeaves) ShrubLeafShade.BakeFew(leaves, vols); else ShrubLeafShade.Bake(leaves, vols, seed); }
         // clump cards (Task 7b), each volume on its own random stream (nothing above moves); Task 7c: frond cards (pines)
         // or the merged crown's cards (oak) instead
         List<ShrubLeaf> clumpCards = null;
@@ -929,7 +947,9 @@ public static class ShrubBuild
         // each stalk base is put on the bark centreline (ShrubTubeCpu.RingAt = the bark sweep's rings)
         if (s.berryClusterChance > 0f && vols.Length > 0)
         {
-            data.Parts = PlaceParts(data, S, cont, s, seed, groundAt, out int berries, out int flowers);
+            bool[] bears = null;
+            if (bearing != null) { bears = new bool[n]; foreach (int w in bearing) bears[newIdx[w]] = true; }
+            data.Parts = PlaceParts(data, S, cont, s, seed, groundAt, bears, out int berries, out int flowers);
             data.BerryCount = berries;
             data.FlowerCount = flowers;
         }
@@ -987,7 +1007,7 @@ public static class ShrubBuild
     // it by that segment's frame at t, as it moves the bark ring there, so it cannot come off); nothing of an item comes
     // within partGroundClearance of the ground (groundAt; flat y = 0 without it).
     static ShrubPart[] PlaceParts(ShrubData data, WSeg[] S, int[] cont, ShrubBuildSettings s, uint seed,
-                                  Func<float, float, float> groundAt, out int berries, out int flowers)
+                                  Func<float, float, float> groundAt, bool[] bears, out int berries, out int flowers)
     {
         ShrubSegment[] segs = data.Segments;
         ShrubLeafVolume[] vols = data.Volumes;
@@ -999,10 +1019,11 @@ public static class ShrubBuild
         float Ground(Vector3 p) => groundAt != null ? groundAt(p.x, p.z) : 0f;
         var chain = new List<int>();
         float often = s.berryClusterChance; Vector3 mid = Vector3.zero;
-        bool[] outer = s.berriesOnTwigs ? OuterTwigs(S, segs, cont, s, ref often, out mid) : null;
+        bool[] outer = bears == null && s.berriesOnTwigs ? OuterTwigs(S, segs, cont, s, ref often, out mid) : null;   // bears: the tips the grammar named
         for (int i = 0; i < S.Length; i++)
         {
-            if (outer != null) { if (!outer[i]) continue; }
+            if (bears != null) { if (!bears[i]) continue; }
+            else if (outer != null) { if (!outer[i]) continue; }
             else if (S[i].level < 1 || S[i].level > Mathf.Clamp(s.berryMaxLevel, 1, 2) || S[i].volumeTwig || cont[i] >= 0) continue;   // a side-shoot (or spur, berryMaxLevel 2) tip
             if (S[i].dead || S[i].brokenTip) continue;   // Task 5: dead wood and broken ends bear nothing
             var rng = new LRandom(Hash(seed, 0xBE77u + (uint)i), 0xBE77u + (uint)i);
@@ -1406,6 +1427,40 @@ public static class ShrubBuild
             tipOct = ShrubPack.OctEncode(tip),
             rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(tip, nrm) / (2f * Mathf.PI), 16) | (h & 0xFFFF0000u),
         };
+    }
+
+    // The leaves of one V where the grammar put them (ShrubBuildSettings.placedLeaves): one at the end of its stalk, or pairs of
+    // leaflets along the piece of stalk that ends there.
+    static void PutLeaves(in WVolume vol, int volIndex, int count, ref LRandom rng, ShrubBuildSettings s, List<Vector3> P, List<WSeg> W, int[] newIdx, uint seed, ShrubLeaf[] leaves, int first)
+    {
+        WSeg ws = W[vol.attachSeg];
+        Vector3 a = P[ws.from], b = P[ws.to], fwd = vol.rot * Vector3.forward, up = vol.rot * Vector3.up, right = vol.rot * Vector3.right;
+        float start = Hash01(vol.hash);
+        for (int i = 0; i < count; i++)
+        {
+            float t = 1f, len = vol.r;
+            Vector3 tip = fwd;
+            if (vol.pairs > 0)
+            {
+                t = Mathf.Clamp01((i / 2 + 0.5f + rng.Range(-0.12f, 0.12f)) / vol.pairs);
+                float ang = vol.angle * rng.Range(0.94f, 1.06f);
+                tip = (fwd * Mathf.Cos(ang) + right * ((i & 1) == 0 ? Mathf.Sin(ang) : -Mathf.Sin(ang)) + up * (vol.lift + rng.Range(-0.06f, 0.06f))).normalized;
+                len *= rng.Range(0.93f, 1.05f);
+            }
+            Vector3 nrm = up - tip * Vector3.Dot(up, tip);
+            if (nrm.sqrMagnitude < 1e-8f) ShrubPack.RollFrame(tip, out _, out nrm);
+            nrm.Normalize();
+            uint tq = ShrubPack.Unorm(t, 12);
+            leaves[first + i] = new ShrubLeaf
+            {
+                volumeRank = ((uint)volIndex & 0xFFFFu) | (ShrubPack.Unorm((i * 0.61803399f + start) % 1f, 16) << 16),
+                segmentT = ((uint)newIdx[vol.attachSeg] & 0xFFFFFu) | (tq << 20),
+                localPos = Vector3.LerpUnclamped(a, b, tq / 4095f) - vol.attach,
+                sizePetiole = ShrubPack.FloatToHalf(len) | ((uint)ShrubPack.FloatToHalf(len * s.placedStalk) << 16),
+                tipOct = ShrubPack.OctEncode(tip),
+                rollHash = ShrubPack.Unorm(ShrubPack.EncodeRoll(tip, nrm) / (2f * Mathf.PI), 16) | (Hash(seed, 0x1EAFu + (uint)(first + i)) & 0xFFFF0000u),
+            };
+        }
     }
 
     // Compound leaves (ShrubBuildSettings.leafletsPerLeaf > 1, the bramble): the volume's leaf budget is spent as palmate

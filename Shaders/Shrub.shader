@@ -248,6 +248,10 @@ Shader "MarchingCubes/Shrub"
         // Task 7j cloud clumps (ShrubLook.SetTree; 0 = off): x 1 = a frond / twig card's AO is its baked clump AO (hash bits
         // 10-15: depth into its clump x the foliage above it), y how much that AO dims the sun, z the sun-side rim
         float4 _ShrubCloud;
+        // Large leaves (ShrubSpecies.leafOutline; ShrubLook.SetTree; 0 = off): x outline 1 heart / 2 split (monstera) / 3 paddle
+        // (banana) / 4 fan, y how far the blade curls over from base to tip (radians, any lobed or narrow leaf), z how much of it
+        // is cut or torn 0..1, w how pale its veins are over the common leaf's
+        float4 _ShrubBig;
     #endif
 
     #if defined(_SHRUB_INSTANCED)
@@ -887,6 +891,36 @@ Shader "MarchingCubes/Shrub"
             return o;
         }
     #else
+    #if defined(_SHRUB_TREELEAF)
+        // A large leaf on the same ids: even rows as wide as the leaf (its curl needs them), the lowest behind the stalk's end,
+        // where the lobes of a heart hang.
+        float2 ShrubBigVertexXY(uint vid, float petiole, float R)
+        {
+            float y0 = -min(0.24, petiole), hw = 0.52 * R + 0.003;
+            float2 xy = float2(0.0, 1.0);
+            if (vid < 2u) xy = float2(vid == 0u ? -0.02 : 0.02, -petiole);
+            else if (vid < 17u)
+            {
+                uint k = vid - 2u, r = k / 3u, c = k - 3u * r;
+                xy = float2(((float)c - 1.0) * hw, r == 0u ? y0 : 0.2 + 0.235 * ((float)r - 1.0));
+            }
+            else if (vid >= 32u && vid < 41u)
+            {
+                uint k = vid - 32u, r = k / 3u, c = k - 3u * r;
+                xy = float2(((float)c - 1.0) * hw, r == 0u ? -petiole : 0.45 * (float)r);
+            }
+            return xy;
+        }
+        // The curl: a leaf bent along an arc of k radians. x along the stalk's line, y down from it (blade lengths); no point
+        // comes farther from the base than on the flat leaf. A series, so that k = 0 is the flat leaf itself.
+        float2 ShrubCurl(float y, float k)
+        {
+            precise float a = k * max(y, 0.0), a2 = a * a;
+            precise float along = y * (1.0 - a2 * (1.0 / 6.0 - a2 * (1.0 / 120.0 - a2 * (1.0 / 5040.0))));
+            precise float down = y * a * (0.5 - a2 * (1.0 / 24.0 - a2 * (1.0 / 720.0)));
+            return float2(along, down);
+        }
+    #endif
         // Near (vid 0..17): 0, 1 the petiole base; 2 + 3 row + column (5 rows: left edge, midrib, right edge); 17 the tip.
         // Far (vid 32..41): 32 + 3 row + column (3 rows), 41 the tip. Row 0 sits behind the blade base (the lobes).
         float2 ShrubLeafVertexXY(uint vid, float petiole, float R)
@@ -918,6 +952,9 @@ Shader "MarchingCubes/Shrub"
                 }
                 xy = float2(((float)cf - 1.0) * w, y);
             }
+        #if defined(_SHRUB_TREELEAF)
+            xy = _ShrubBig.x > 0.5 ? ShrubBigVertexXY(vid, petiole, R) : xy;   // no early return: the passes must stay alike
+        #endif
             return xy;
         }
 
@@ -1179,8 +1216,9 @@ Shader "MarchingCubes/Shrub"
             precise float z = ShrubLeafShape(q, fold, cup, arch).x;
             // leaf / needle: petiole + blade along T, the fold / cup / arch along N; clump card: sagged back by 2 bend x
             // r^2; frond: the V fold (_ShrubCrown.z frond widths) and the droop (world down x sag x y^2)
-            precise float aT = (kind <= 1u ? s0 : 0.0) + q.y * L;
-            precise float aN = kind == 2u ? -s0 * dot(q, q) : kind == 3u ? -(_ShrubCrown.z * 2.0 * L * abs(q.x)) : z * L;
+            precise float2 curl = ShrubCurl(q.y, kind == 0u ? _ShrubBig.y : 0.0);
+            precise float aT = (kind <= 1u ? s0 : 0.0) + curl.x * L;
+            precise float aN = kind == 2u ? -s0 * dot(q, q) : kind == 3u ? -(_ShrubCrown.z * 2.0 * L * abs(q.x)) : (z - curl.y) * L;
             float3 droop = kind == 3u ? float3(f16tof32(r.c.z & 0xFFFFu), f16tof32(r.c.z >> 16), f16tof32(r.c.w & 0xFFFFu)) : float3(0.0, 0.0, 0.0);
             precise float3 p = base + T * aT + X * (q.x * L) + N * aN - droop * (L * q.y * q.y);
             // an entry whose record the full pool could not hold (CSLeafCullTree): NaN, the rasteriser drops it
@@ -1348,7 +1386,12 @@ Shader "MarchingCubes/Shrub"
             float2 xy = ShrubLeafVertexXY(v.vid, petFrac, _WidthRatio);
         #endif
             precise float z = ShrubLeafShape(float2(xy.x, xy.y), fold, cup, arch).x;
+        #if defined(_SHRUB_TREELEAF)
+            precise float2 curl = ShrubCurl(xy.y, _ShrubTreeLeaf.x > 0.5 ? 0.0 : _ShrubBig.y);
+            precise float3 p = base + T * (pet + curl.x * L) + X * (xy.x * L) + N * ((z - curl.y) * L);
+        #else
             precise float3 p = base + T * (pet + xy.y * L) + X * (xy.x * L) + N * (z * L);
+        #endif
 
             // --- the volume's ellipsoid now (it rides on its attach segment)
         #if defined(_SHRUB_INSTANCED)
@@ -2087,6 +2130,78 @@ Shader "MarchingCubes/Shrub"
     #endif
 
     #if defined(_SHRUB_TREELEAF)
+        // Cuts between the side veins of a large leaf: vein coordinate q (whole numbers lie between two veins), t 0 midrib .. 1 edge.
+        // A cut runs in from the edge to 'inner', round at its end, 'gap' wide there (q units, over f = veins per blade length).
+        float ShrubCut(float ax, float hw, float q, float f, float inner, float gap)
+        {
+            float dq = abs(q - round(q)) / f, t = saturate((ax / max(hw, 1e-3) - inner) / max(1.0 - inner, 0.05));
+            return length(float2(max(inner * hw - ax, 0.0), dq)) - gap * (0.45 + 0.9 * t);
+        }
+
+        // Signed coverage of a large leaf (> 0 inside; blade lengths) and its veins (y side veins, z midrib).
+        float3 ShrubBigSurface(float2 p, float R, float petiole, uint hash, float footprint)
+        {
+            precise float ax = abs(p.x), H = 0.5 * R;
+            float cuts = _ShrubBig.z, h1 = ShrubHash01(hash * 0x2545u + 19u);
+            uint side = p.x >= 0.0 ? 1u : 0u;
+            precise float stalk = (p.y < 0.03 && p.y > -petiole) ? 0.011 - ax : -1.0;
+            precise float cov = -1.0;
+            float vein = 0.0, rib = exp(-(p.x * p.x) / (0.011 * 0.011)) * step(0.0, p.y) * (1.0 - smoothstep(0.7, 0.97, p.y));
+            [branch] if (_ShrubBig.x > 3.5)
+            {
+                // fan: narrow leaflets round the end of the stalk, joined for the first part of their length
+                precise float2 d = p - float2(0.0, 0.45);
+                precise float r = length(d), th = abs(atan2(d.x, d.y));
+                float n = 3.0 * max(_ShrubTreeLeaf.y, 1.0), step1 = 5.4 / n;
+                precise float s = th / step1 + 0.5, k = floor(s), off = (s - k - 0.5) * step1;
+                float hk = ShrubHash01(hash * 31u + (uint)k * 2u + side);
+                precise float ro = H * (1.0 - 0.3 * (k * step1 / 2.7) * (k * step1 / 2.7)) * (0.9 + 0.1 * hk);
+                float inner = lerp(0.75, 0.3, cuts), t = saturate((r / ro - inner) / (1.0 - inner));
+                precise float half1 = 0.5 * step1 * r * (1.0 - t * sqrt(t)) - 0.0015 * step(0.001, t);
+                cov = th > 2.75 ? -1.0 : t <= 0.0 ? 0.02 : min(half1 - abs(off) * r, ro - r);
+                stalk = (p.y < 0.45 && p.y > -petiole) ? 0.008 - ax : -1.0;
+                vein = exp(-(off * off * r * r) / (0.004 * 0.004)) * MC_AADetailFade(footprint, 40.0);
+                rib = 0.0;
+            }
+            else
+            {
+                bool paddle = _ShrubBig.x > 2.5;
+                precise float hw;
+                if (paddle) hw = p.y < 0.0 || p.y > 1.0 ? -1.0 : H * pow(saturate(sin(3.14159265 * pow(saturate(p.y), 0.85))), 0.5) * (1.0 - 0.18 * p.y);
+                else
+                {
+                    // heart: widest a third up, a drawn-out tip, two lobes behind the stalk
+                    precise float v = saturate((p.y + 0.22) / 1.22);
+                    hw = p.y < -0.22 || p.y > 1.0 ? -1.0 : H * pow(saturate(sin(3.14159265 * pow(v, 0.63))), 0.72) * (1.0 - 0.45 * smoothstep(0.62, 0.95, v));
+                }
+                cov = hw - ax;
+                if (!paddle && p.y < 0.0) cov = min(cov, ax + 0.55 * p.y + 0.012);
+                // side veins: paddle many and nearly square to the midrib, heart few and forward
+                float f = paddle ? 16.0 : 6.4, slope = paddle ? 0.22 : 0.42;
+                float q = (p.y - slope * ax + (paddle ? 0.0 : 0.06)) * f, k = round(q);
+                float hk = ShrubHash01(hash * 73u + (uint)(k + 8.0) * 2u + side), hk2 = ShrubHash01(hash * 191u + (uint)(k + 8.0) * 2u + side);
+                float open = MC_AADetailFade(footprint, paddle ? 60.0 : 20.0);
+                [flatten] if (paddle)
+                {
+                    // torn by the wind along the veins, here and there
+                    if (hk < cuts && k > 1.0) cov = min(cov, ShrubCut(ax, H, q, f, 0.06 + 0.5 * hk2, 0.0065 * open));
+                }
+                else if (_ShrubBig.x > 1.5)
+                {
+                    if (k > 0.5 && k < 5.5) cov = min(cov, ShrubCut(ax, hw, q, f, lerp(0.72, 0.14, saturate(cuts + 0.25 * (hk - 0.5))), 0.02 + 0.012 * hk2));
+                    // the small holes beside the midrib, each between two cuts
+                    float qh = q - floor(q) - 0.5;
+                    float kh = floor(q), hh = ShrubHash01(hash * 37u + (uint)(kh + 8.0) * 2u + side);
+                    if (cuts < 0.75 && kh > 0.5 && kh < 4.5 && hh < 0.65)
+                        cov = min(cov, (length(float2((ax - 0.2 * hw) / (0.085 * hw + 0.004), qh / 0.17)) - 1.0) * 0.02);
+                }
+                float qv = q + 0.5, c = saturate(0.5 + 0.5 * cos(6.2831853 * qv));   // a vein in the middle of each strip
+                float c4 = c * c * c * c;
+                vein = c4 * c4 * c4 * MC_AADetailFade(footprint, f) * smoothstep(0.01, 0.04, ax) * step(0.0, cov);
+            }
+            return float3(max(cov, stalk), vein, rib * MC_AADetailFade(footprint, 25.0));
+        }
+
         // Tree leaves: 1 needle card (the texture's alpha at 0.5, u across the card, v along it; its mip from the footprint,
         // no derivatives in the branch, isotropic at the larger texel scale), else lobed (oak: the sinuses cut in, the
         // veins run out to the lobes, one pair per lobe). The same function in every pass (the clip).
@@ -2148,6 +2263,18 @@ Shader "MarchingCubes/Shrub"
                 float dzdx = sh.y - veinDepth * dVdq * (-vs * sx * vf) + ribDepth * (2.0 * p.x / (0.012 * 0.012)) * o.midrib;
                 float dzdy = sh.z - veinDepth * dVdq * vf;
                 o.dz = float3(sh.x, dzdx, dzdy);
+                [branch] if (_ShrubBig.x > 0.5)
+                {
+                    float3 big = ShrubBigSurface(p, _WidthRatio, petFrac, hash, footprint);
+                    o.cov = big.x;
+                    o.vein = min(big.y * _ShrubBig.w, 2.0);
+                    o.midrib = big.z;
+                    float ribX = 2.0 * p.x / (0.011 * 0.011) * 0.006 * big.z;
+                    o.dz = float3(sh.x, sh.y + ribX - 0.12 * sx * (big.y - 0.3), sh.z);
+                }
+                // the curl's slope: the leaf's face turns over with it
+                float turn = min(_ShrubBig.y * saturate(p.y), 1.35);
+                o.dz.z -= tan(turn);
             }
             return o;
         }

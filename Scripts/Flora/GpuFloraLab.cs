@@ -31,8 +31,8 @@ public partial class GpuFloraLab : MonoBehaviour
     [Header("Ground")]
     [Tooltip("8 x 16 m = +-64 m: the garden is within +-48 m, the grove's crowns reach the outer ring (GpuFloraLayout.FieldHalf).")]
     public int tilesPerSide = 8;
-    [Tooltip("More rows of ground to the north, for the plants of PlantBook and the wild flowers (GpuFloraLayout.FieldNorth). The grass has room for 96 tiles in all.")]
-    public int tilesNorth = 4;
+    [Tooltip("More rows of ground to the north, for the plants of PlantBook and the wild flowers (GpuFloraLayout.FieldNorth). The grass has room for 96 tiles in all; tiles without any grass (the tropics' forest floor) need none of it.")]
+    public int tilesNorth = 8;
     public float tileSize = 16f;
     [Tooltip("Grid cells per tile side (32 = 0.5 m): the main grass and thatch skip whole cells on beds and paths, so finer cells follow the bed outlines closer.")]
     public int cellsPerTile = 32;
@@ -365,6 +365,7 @@ public partial class GpuFloraLab : MonoBehaviour
         var thatch = new List<uint>(n * n * 6);
         var shore = new List<uint>();      // all beach or mud: drawn by SeaBed.shader instead of the lawn's ground
         var shoreEdge = new List<uint>();  // partly: SeaBed laid softly over it
+        var soil = new List<uint>();       // the tropics' forest floor
         var cover = new float[(n + 1) * (n + 1)];
         for (int tz = 0; tz < tilesPerSide + tilesNorth; tz++)
             for (int tx = 0; tx < tilesPerSide; tx++)
@@ -379,7 +380,7 @@ public partial class GpuFloraLab : MonoBehaviour
                         verts[z * (n + 1) + x] = new Vert { pos = new Vector3(lx, y, lz), normal = GroundNormal(origin.x + lx, origin.z + lz), color = new Vector4(0f, 0f, 0f, 1f) };
                         minY = Mathf.Min(minY, y); maxY = Mathf.Max(maxY, y);
                     }
-                all.Clear(); grass.Clear(); thatch.Clear(); shore.Clear(); shoreEdge.Clear();
+                all.Clear(); grass.Clear(); thatch.Clear(); shore.Clear(); shoreEdge.Clear(); soil.Clear();
                 float cs = tileSize / n;
                 bool coastal = origin.z < GpuFloraLayout.PondCentre.y + 14f;
                 if (coastal)
@@ -395,6 +396,7 @@ public partial class GpuFloraLab : MonoBehaviour
                             float cx = x0 + cs * (t == 0 ? 1f / 3f : 2f / 3f), cz = z0 + cs * (t == 0 ? 1f / 3f : 2f / 3f);
                             uint i0 = t == 0 ? a : b, i1 = c, i2 = t == 0 ? b : d;
                             float least = coastal ? Mathf.Min(cover[i0], Mathf.Min(cover[i1], cover[i2])) : 0f, most = coastal ? Mathf.Max(cover[i0], Mathf.Max(cover[i1], cover[i2])) : 0f;
+                            if (GpuFloraLayout.ForestFloor(cx, cz)) { soil.Add(i0); soil.Add(i1); soil.Add(i2); continue; }
                             if (least > 0.999f) { shore.Add(i0); shore.Add(i1); shore.Add(i2); continue; }
                             all.Add(i0); all.Add(i1); all.Add(i2);
                             if (most > 0.001f) { shoreEdge.Add(i0); shoreEdge.Add(i1); shoreEdge.Add(i2); if (!GpuFloraLayout.Lawn(cx, cz)) continue; }
@@ -414,6 +416,11 @@ public partial class GpuFloraLab : MonoBehaviour
                 go.AddComponent<MeshRenderer>().sharedMaterial = mat;
                 _tiles.Add(go.transform);
                 AddBedLayer(go.transform, verts, shore, shoreEdge, bounds);
+                if (soil.Count == 0) continue;
+                var floor = new GameObject("Forest floor");
+                floor.transform.SetParent(go.transform, false);
+                floor.AddComponent<MeshFilter>().sharedMesh = MakeMesh("GpuFloraForestFloor", verts, soil, bounds);
+                floor.AddComponent<MeshRenderer>().sharedMaterial = SoilMaterial();
             }
     }
 
@@ -458,15 +465,19 @@ public partial class GpuFloraLab : MonoBehaviour
     // ---- beds: a raised soil mound per bed (rendered; also the bed's scatter mesh without its skirt) ----
     const int kRings = 7, kSectors = 40;
 
+    Material SoilMaterial()
+    {
+        if (_soilMat != null) return _soilMat;
+        _soilMat = new Material(LitShader()) { color = soilColor, name = "GpuFloraSoil" };
+        _soilMat.SetFloat("_Smoothness", 0.04f);
+        return _soilMat;
+    }
+
     void BuildBeds()
     {
         _bedRoot = new GameObject("GpuFloraBeds");
         _bedRoot.transform.SetParent(transform, false);
-        if (_soilMat == null)
-        {
-            _soilMat = new Material(LitShader()) { color = soilColor, name = "GpuFloraSoil" };
-            _soilMat.SetFloat("_Smoothness", 0.04f);
-        }
+        SoilMaterial();
         foreach (var bed in _plan.beds)
         {
             var src = LayerAsset(bed.layer);
@@ -630,6 +641,7 @@ public partial class GpuFloraLab : MonoBehaviour
             _slots.Clear();
             for (int i = 0; i < _tiles.Count; i++)
             {
+                if (_grassMesh[i].GetIndexCount(0) == 0) continue;
                 var s = _sys.Acquire();
                 if (s == null) break;
                 var b = _grassMesh[i].bounds;
@@ -710,7 +722,7 @@ public partial class GpuFloraLab : MonoBehaviour
             float d = Mathf.Sqrt(b.SqrDistance(eye));
             var s = _thatchSlotOf[i];
             if (s != null && d > drop) { _thatchSys.Release(s); _thatchSlotOf[i] = null; dirty = true; continue; }
-            if (s != null || d > keep || budget <= 0) continue;
+            if (s != null || d > keep || budget <= 0 || _thatchMesh[i].GetIndexCount(0) == 0) continue;
             s = _thatchSys.Acquire();
             if (s == null) continue;
             s.bounds = b;
@@ -999,7 +1011,7 @@ public partial class GpuFloraLab : MonoBehaviour
     {
         int i = species - GpuFloraLayout.TreeSpeciesCount; if (i < 0 || GpuFloraLayout.NewPlants[i].book == null) return treeSystemSettings.Copy().ForSize(d.Height);
         var set = treeSystemSettings.Copy().ForSize(d.Height); int many = GpuFloraLayout.NewPlants[i].spots.Length;
-        set.leafListCapacity = Mathf.Clamp(Mathf.NextPowerOfTwo(d.Leaves.Length * many), 4096, Mathf.Max(4096, set.leafListCapacity)); set.partListCapacity = Mathf.Max(256, Mathf.NextPowerOfTwo(d.Parts.Length * many)); set.windPool = Mathf.Min(set.windPool, many + 2);
+        set.leafListCapacity = Mathf.Clamp(Mathf.NextPowerOfTwo(d.Leaves.Length * many), 4096, Mathf.Max(4096, set.leafListCapacity)); set.partListCapacity = Mathf.Max(256, Mathf.NextPowerOfTwo(d.Parts.Length * many)); set.windPool = Mathf.Min(set.windPool, many + 2); set.instanceCapacity = Mathf.Max(256, 4 * many);   // its flags take a word for each instance and leaf volume
         return set;
     }
     ShrubSpecies NewTreeSpecies(int i)

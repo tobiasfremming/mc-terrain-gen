@@ -41,7 +41,7 @@ namespace TerrainGen.Tests
             foreach (var n in WildFlowers.Names) Assert.AreEqual(1, p.beds.FindAll(b => b.name == n && b.group == GpuFloraLayout.WildGroup).Count, n);
             Assert.AreEqual(total + WildFlowers.Names.Length, p.beds.Count);
             Assert.AreEqual("Wild flowers", p.groups[GpuFloraLayout.WildGroup].name);
-            Assert.AreEqual(16, GpuFloraLayout.FirstShoreGroup);   // with the olive stand (Task 13) and the new trees, olives, shrubs
+            Assert.AreEqual(10 + GpuFloraLayout.NewStands.Length, GpuFloraLayout.FirstShoreGroup);
             Assert.AreEqual(GpuFloraLayout.FirstShoreGroup + 3 + p.water.Count, p.groups.Count);   // beach, waterline, pond, then one per stand of water plants
             int hazels = 0, brambles = 0;
             foreach (var s in p.shrubs) if (s.bramble) brambles++; else hazels++;
@@ -124,7 +124,14 @@ namespace TerrainGen.Tests
             foreach (var t in p.trees) if (t.species < n.Length) n[t.species]++; else fresh++;
             int spots = 0; foreach (var q in GpuFloraLayout.NewPlants) spots += q.spots.Length;
             Assert.AreEqual(spots, fresh);
-            Assert.AreEqual("New trees", p.groups[10].name);
+            for (int g = 0; g < GpuFloraLayout.NewStands.Length; g++) Assert.AreEqual(GpuFloraLayout.NewStands[g], p.groups[10 + g].name);
+            // the tropics stand on their own floor, everything else on the lawn; and that floor leaves the grass its 96 tiles
+            foreach (var t in p.trees)
+            {
+                bool hot = t.species >= GpuFloraLayout.TreeSpeciesCount && GpuFloraLayout.NewPlants[t.species - GpuFloraLayout.TreeSpeciesCount].stand is 7 or 8;
+                Assert.AreEqual(hot, GpuFloraLayout.ForestFloor(t.pos.x, t.pos.y), GpuFloraLayout.TreeName(t.species));
+            }
+            for (float x = -64f; x <= 64f; x += 1f) { Assert.IsFalse(GpuFloraLayout.ForestFloor(x, 112f)); Assert.IsTrue(GpuFloraLayout.ForestFloor(x, 128f)); }
             Assert.AreEqual(GpuFloraLayout.NewPlantCount, GpuFloraLayout.NewPlants.Length);
             var named = new HashSet<string>();
             foreach (var n2 in GpuFloraLayout.NewPlants)
