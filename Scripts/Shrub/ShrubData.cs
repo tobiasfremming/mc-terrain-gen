@@ -88,6 +88,9 @@ public sealed class ShrubData
     // Empty without a shell (the hazel / bramble with key 7 off).
     public ShrubLeaf[] Cores = System.Array.Empty<ShrubLeaf>();
     public uint[] CoreBind = System.Array.Empty<uint>();
+    // Leaf blobs (ShrubBlobs): the cores are the whole crown as lumpy balls, not the inside of a shell; 2 words a vertex
+    public bool Blobs;
+    public uint[] CoreShape = System.Array.Empty<uint>();
     // Clump cards (GPU trees plan Task 7b; ShrubBuildSettings.clumpCards, else empty): square leaf-cluster cards on the
     // volumes' ellipsoids, one ShrubLeaf record each (its own list, drawn as _ShrubTreeLeaf.x = 2):
     //   volumeRank  volume | rank (golden ratio per volume: thinned only far out, by the card curve)

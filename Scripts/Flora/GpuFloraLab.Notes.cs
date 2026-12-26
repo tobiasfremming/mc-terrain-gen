@@ -91,6 +91,7 @@ public partial class GpuFloraLab
         for (int g = 0; g < _plan.groups.Count; g++)
             if (_plan.groups[g].name == "Mixed meadow")
                 _noteTargets.Add(new NoteTarget { key = "Mixed meadow", details = "mixed plot, every meadow layer together", anchor = GroupLabelPos(g) });
+        CollectSeaNoteTargets();
     }
 
     string ShrubNoteKey(GpuFloraLayout.Shrub s) => "Shrubs: " + (s.bramble ? "Bramble seed " : "Hazel seed ") + SeedOf(s);
@@ -99,7 +100,7 @@ public partial class GpuFloraLab
     {
         var gr = _plan.groups[g];
         // by name: over the shrub row, among the tree trunks (under the crowns and the per-tree labels), else over the beds
-        float h = gr.name == "Shrubs" ? 5f : gr.name == "Oaks" || gr.name == "Pines" || gr.name == "Olives" ? 2.5f : 3.2f;
+        float h = gr.name == "Shrubs" ? 5f : gr.name == "Oaks" || gr.name == "Pines" || gr.name == "Olives" || gr.name == "New trees" || gr.name == "More trees" || gr.name == "New olives" ? 2.5f : 3.2f;
         return new Vector3(gr.centre.x, GroundHeight(gr.centre.x, gr.centre.y) + h, gr.centre.y);
     }
 
@@ -188,7 +189,7 @@ public partial class GpuFloraLab
         Vector3 p = ct.position, e = ct.eulerAngles;
         float pitch = e.x > 180f ? e.x - 360f : e.x;
         float dist = Vector3.Distance(p, _noteAt.anchor);
-        string path = shrubPath == GrassLab.ShrubPath.Renderers ? "renderers" : shrubPath == GrassLab.ShrubPath.SystemMesh ? "system mesh bark" : "system tubes";
+        string path = plantPath == GrassLab.ShrubPath.Renderers ? "renderers" : plantPath == GrassLab.ShrubPath.SystemMesh ? "system mesh bark" : "system tubes";
         return FormattableString.Invariant(
             $"camera ({p.x:F1}, {p.y:F1}, {p.z:F1}) yaw {e.y:F0} pitch {pitch:F0}, {dist:F1} m from the label; thatch {(thatchEnabled ? "on" : "off")}, occlusion {(_occlusion ? "on" : "off")}, shrub path {path}, oaks {(oaksDrawn ? "on" : "off")}, pines {(pinesDrawn ? "on" : "off")}, olives {(olivesDrawn ? "on" : "off")}, gusts {(_gusts != null && _gusts.enabled ? "on" : "off")}");
     }

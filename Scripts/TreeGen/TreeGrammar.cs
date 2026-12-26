@@ -43,7 +43,7 @@ public static class TreeGrammar
         Def("STEMS", stems);
         Def("STEMW", stems == 1 ? 1f : Mathf.Pow(1f / stems, 0.42f));   // pipe model
         Def("LEAN", r.leanDegrees);
-        Def("KT", 2f + 11f * r.bend * (1f + wild) + 14f * wild * wild);
+        Def("KT", Mathf.Min(2f, 20f * r.bend) + 11f * r.bend * (1f + wild) + 14f * wild * wild);
         Def("UPRIGHT", Mathf.Clamp01(r.aimForLight));
         Def("PER", perNode);
         Def("SPREAD", r.spread);
@@ -193,8 +193,8 @@ M(i,x,w,e,u) : i < BARE -> $
         {
             case TreeTwigs.Weeping:   // the fork rises a little and lets long strands fall
                 return open + "rand(5,35), u) ]\n" +
-                       "G(v,x,w,b,u) -> !(w*0.8) ^(b) F(x*0.4) S(1, u) !(w*0.6) &(rand(5,20)) F(x*0.35) S(-1, u) &(b+rand(35,60)) P(0, w*0.4, min(H*DROOP*rand(0.12,0.42), 0.8*H*(START+(STEM-START)*u)))\n" +
-                       "S(s,u) -> [ +(s*rand(40,100)) &(rand(50,75)) P(0, DIA*0.012, min(H*DROOP*rand(0.12,0.42), 0.8*H*(START+(STEM-START)*u))) ]\n" +
+                       "G(v,x,w,b,u) -> !(w*0.8) ^(b) F(x*0.4) S(1, u) !(w*0.6) &(rand(5,20)) F(x*0.35) S(-1, u) &(b+rand(35,60)) V(H*DROOP*0.03*FOL, 1.5) P(0, w*0.4, min(H*DROOP*rand(0.12,0.42), 0.8*H*(START+(STEM-START)*u)))\n" +
+                       "S(s,u) -> [ +(s*rand(40,100)) &(rand(50,75)) V(H*DROOP*0.03*FOL, 1.5) P(0, DIA*0.012, min(H*DROOP*rand(0.12,0.42), 0.8*H*(START+(STEM-START)*u))) ]\n" +
                        "P(n,w,l) : n < 4 -> !(w*(1-0.2*n)) F(l/4*rand(0.85,1.15)) $ &((82-24*n)*max(0,1-0.35*n)*0.5+rand(-6,6)) V(l*0.13*FOL, 1.5) P(n+1, w, l)\n" +
                        "P(n,w,l) : n >= 4 -> $\n";
             case TreeTwigs.Plates:   // flat, level sprays with air between the layers

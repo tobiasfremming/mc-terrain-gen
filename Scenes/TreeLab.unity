@@ -338,9 +338,23 @@ MonoBehaviour:
   m_Name:
   m_EditorClassIdentifier:
   template: {fileID: 11400000, guid: 586b665519f4f6532632332c3d7da47f, type: 2}
-  barkMaterial: {fileID: 2100000, guid: 5ce6f31336799d83b06676fcf3ec0b56, type: 2}
-  leafMaterial: {fileID: 2100000, guid: 6a1bd681a7fa4678eb49d17851ed728d, type: 2}
-  windCompute: {fileID: 7200000, guid: f2e62b631d8fc6f1ec53a58d83644c28, type: 3}
+  barkMaterial: {fileID: 2100000, guid: 71f255ada48831e7f5781e25594f0d89, type: 2}
+  leafMaterial: {fileID: 2100000, guid: 0c463010d7a431b97b41cf02be6c39c9, type: 2}
+  cutBarkMaterial: {fileID: 2100000, guid: 9928af732e2ec38fe8a3495c50d2e2ac, type: 2}
+  shrubSystem: {fileID: 7200000, guid: bd47b82c375741b59798669cb764a202, type: 3}
+  looks:
+  - {fileID: 11400000, guid: 26ed2bc82bcbc074dd62ace60ab6659b, type: 2}
+  - {fileID: 11400000, guid: 50667bef4c76941c0e624c60de5aae53, type: 2}
+  - {fileID: 11400000, guid: 4cdbdd5aab93d324051958384290c706, type: 2}
+  - {fileID: 11400000, guid: 83951b526abe5262528a8823a9d14a9c, type: 2}
+  - {fileID: 11400000, guid: c4ff532bc09f27926e928236c11c569d, type: 2}
+  - {fileID: 11400000, guid: 5c6b56a67392ac8fef25d5e4b3397134, type: 2}
+  - {fileID: 11400000, guid: b491462eff5689de074765379f05e44a, type: 2}
+  - {fileID: 11400000, guid: 670096360775caa25e7be3aee6c9ec9f, type: 2}
+  - {fileID: 11400000, guid: 229a7199cd28bcc9f666c1ae4d1b2d38, type: 2}
+  compare:
+  - {fileID: 11400000, guid: c3f81a6e2d5749b08e67b4190dfa7352, type: 2}
+  - {fileID: 11400000, guid: 16e9b7204fa84c5d93c2a87f5d0e3b61, type: 2}
   settings: {fileID: 11400000, guid: 729034c9fec24fe492eed9de7cd28066, type: 2}
 --- !u!4 &1240377503
 Transform:

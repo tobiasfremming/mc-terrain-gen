@@ -24,6 +24,14 @@ public static class TreeGenerator
         return species;
     }
 
+    // The species asset a recipe wants its bark, leaves and colours from (TreeRecipe.look), or the other one.
+    public static ShrubSpecies Look(ShrubSpecies[] looks, string name, ShrubSpecies otherwise)
+    {
+        if (looks != null && !string.IsNullOrEmpty(name))
+            foreach (ShrubSpecies s in looks) if (s != null && s.name == name) return s;
+        return otherwise;
+    }
+
     public static void Release(ShrubSpecies species)
     {
         if (species == null) return;
@@ -67,7 +75,12 @@ public static class TreeGenerator
         float g = Mathf.Clamp01(r.gnarl);
         s.gnarlTwistTurnsPerMetre *= g; s.gnarlTwistBark *= g; s.gnarlNoise *= g; s.gnarlHollows *= g; s.ridgeDepth *= 0.3f + 0.7f * g;
         s.buttressFlare *= 0.4f + 0.6f * g; s.lumpAmplitude *= 0.4f + 0.6f * g;
-        if (r.twigs == TreeTwigs.Weeping) s.volumeLift = 0f;   // strands hang
+        if (r.twigs == TreeTwigs.Weeping)
+        {
+            s.volumeLift = 0f;   // strands hang
+            // up to 8 m long: the bend adds up along them, so per metre it has to be small, or a gust lifts them like flags
+            s.windBendByLevel.w = 0.05f; s.windFrequencyByLevel.z = 0.5f; s.windFrequencyByLevel.w = 0.45f; s.windTurbulenceByLevel.z = 0.4f; s.windTurbulenceByLevel.w = 0.35f;
+        }
         if (r.leafyShoots) LeafyShoots(s, r);
     }
 }
@@ -79,14 +92,16 @@ public sealed class TreeBuildTask
     volatile bool _done;
     ShrubData _data;
     Exception _error;
+    Action<ShrubData> _then;
 
     TreeBuildTask(ShrubBuild.BuildJob job) { _job = job; }
 
     public bool Done => _done;
 
-    public static TreeBuildTask Start(ShrubSpecies species, uint seed)
+    // then: more work on the finished build, on the same thread (no Unity objects there).
+    public static TreeBuildTask Start(ShrubSpecies species, uint seed, Action<ShrubData> then = null)
     {
-        var task = new TreeBuildTask(ShrubBuild.Job(species, seed));
+        var task = new TreeBuildTask(ShrubBuild.Job(species, seed)) { _then = then };
         // its own thread, not the pool: long builds on the pool have crashed Mono here (see ShrubBuild.BuildMany)
         new Thread(task.Run, 16 * 1024 * 1024) { IsBackground = true, Priority = System.Threading.ThreadPriority.BelowNormal, Name = "Tree build" }.Start();
         return task;
@@ -94,7 +109,7 @@ public sealed class TreeBuildTask
 
     void Run()
     {
-        try { _data = ShrubBuild.BuildMaths(_job); }
+        try { _data = ShrubBuild.BuildMaths(_job); _then?.Invoke(_data); }
         catch (Exception e) { _error = e; }
         _done = true;   // last: publishes the result
     }

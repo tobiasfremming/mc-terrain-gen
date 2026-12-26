@@ -42,6 +42,7 @@ public static class ShrubSystemCpu
         public ShrubLeaf[] cores;
         public ShrubVariant[] coreVariants;
         public uint[] coreBind;
+        public uint[] coreShape; public bool blobs;   // leaf blobs (ShrubBlobs)
         public int maxCores;
         // Clump cards (GPU trees plan Task 7b): the card records concatenated per variant and a variant table whose
         // firstLeaf / leafCount are the cards' and whose rest box is the variant's crown (ShrubData.Crown: the card
@@ -94,6 +95,7 @@ public static class ShrubSystemCpu
             cores = new ShrubLeaf[nc],
             coreVariants = new ShrubVariant[variants.Count],
             coreBind = new uint[nc * ShrubCore.Vertices],
+            coreShape = new uint[2 * nc * ShrubCore.Vertices],
             maxCores = maxCore,
             cards = new ShrubLeaf[nk],
             cardVariants = new ShrubVariant[variants.Count],
@@ -130,6 +132,7 @@ public static class ShrubSystemCpu
             {
                 Array.Copy(d.Cores, 0, p.cores, oc, cc);
                 Array.Copy(d.CoreBind, 0, p.coreBind, oc * ShrubCore.Vertices, cc * ShrubCore.Vertices);   // segment ids stay variant-local
+                if (d.Blobs) { p.blobs = true; Array.Copy(d.CoreShape, 0, p.coreShape, 2 * oc * ShrubCore.Vertices, d.CoreShape.Length); }
             }
             var cv = p.variants[k];
             cv.firstLeaf = oc; cv.leafCount = cc;
@@ -186,7 +189,7 @@ public static class ShrubSystemCpu
                 Add(d.Segments[si].PointAt(pt.T), (pt.StalkLength + pt.Reach) * LeafGrowMax + LeafPad);
             }
         // volume cores: CSLeafCull's sphere around the attach point (reach, x the far-leaf grow like a leaf's)
-        if (d.Cores != null && d.Segments != null)
+        if (d.Cores != null && d.Segments != null && !d.Blobs)      // (a blob is no wider than its leaves)
             foreach (var c in d.Cores)
             {
                 int si = c.Segment;
@@ -205,6 +208,46 @@ public static class ShrubSystemCpu
             }
         centre = 0.5f * (mn + mx);
         extents = 0.5f * (mx - mn);
+    }
+
+    // ---- occlusion cells: the plant as up to Cells boxes round what is really there (trunk, limbs, leaves), each riding on one
+    // of its segments. CSInstanceCull tests them one by one: the one box of the whole plant, padded for the hardest wind, always
+    // reaches past its neighbours into the open sky. Two float4 a cell: centre, segment (-1: no more); half extents, 0
+    public const int Cells = 32;
+    public static void PackCells(ShrubData d, Vector4[] to, int at)
+    {
+        for (int i = 0; i < Cells; i++) { to[at + 2 * i] = new Vector4(0f, 0f, 0f, -1f); to[at + 2 * i + 1] = Vector4.zero; }
+        if (d == null || d.Segments == null || d.Segments.Length == 0) return;
+        var S = d.Segments; float pad = Math.Max(0f, d.BarkPad), step = Math.Max(0.1f, d.Height / 12f); var it = new List<(Vector3 c, float r, int s)>();
+        bool Ok(int si) => si >= 0 && si < S.Length;
+        for (int i = 0; i < S.Length; i++)
+        {
+            float r = Math.Max(S[i].axisRadius0.w, S[i].sideRadius1.w) + pad; Vector3 a = S[i].Pivot, b = S[i].End; int n = Math.Max(1, (int)Math.Ceiling((b - a).magnitude / step));
+            for (int k = 0; k <= n; k++) it.Add((Vector3.Lerp(a, b, k / (float)n), r, i));
+        }
+        if (d.Leaves != null) foreach (var l in d.Leaves) if (Ok(l.Segment)) it.Add((S[l.Segment].PointAt(l.T), (l.PetioleLength + l.BladeLength) * LeafGrowMax + LeafPad, l.Segment));
+        if (d.LeafOffsets && d.Leaves != null && d.Volumes != null) foreach (var l in d.Leaves) if (Ok(l.Segment) && Ok2(l.Volume)) it.Add((d.Volumes[l.Volume].AttachPoint + l.localPos, l.BladeLength * LeafGrowMax + LeafPad, l.Segment));
+        bool Ok2(int vi) => vi >= 0 && vi < d.Volumes.Length;
+        if (d.Parts != null) foreach (var p in d.Parts) if (Ok(p.Segment)) it.Add((S[p.Segment].PointAt(p.T), (p.StalkLength + p.Reach) * LeafGrowMax + LeafPad, p.Segment));
+        if (d.Cores != null && !d.Blobs) foreach (var c in d.Cores) if (Ok(c.Segment)) it.Add((S[c.Segment].PointAt(c.T), (c.PetioleLength + c.BladeLength) * LeafGrowMax + LeafPad, c.Segment));
+        if (d.Cards != null && d.Volumes != null) foreach (var c in d.Cards) if (Ok(c.Segment) && Ok2(c.Volume))
+        {
+            Vector3 q = d.Volumes[c.Volume].AttachPoint + c.localPos; it.Add((q, (Math.Max(0f, c.BladeLength - (q - S[c.Segment].PointAt(c.T)).magnitude) + c.PetioleLength) * LeafGrowMax + LeafPad, c.Segment));
+        }
+        Vector3 lo = it[0].c, hi = lo; foreach (var q in it) { lo = Vector3.Min(lo, q.c); hi = Vector3.Max(hi, q.c); }
+        Vector3 size = hi - lo + 0.01f * Vector3.one; float edge = (float)Math.Pow(size.x * size.y * size.z / Cells, 1.0 / 3.0); var of = new Dictionary<int, int>(); int K(float v, float o) => Math.Min(999, (int)((v - o) / edge));
+        for (; ; edge *= 1.08f)      // as fine as fits
+        {
+            of.Clear(); foreach (var q in it) { int key = K(q.c.x, lo.x) + 1000 * (K(q.c.y, lo.y) + 1000 * K(q.c.z, lo.z)); if (!of.ContainsKey(key)) { of[key] = of.Count; if (of.Count > Cells) break; } }
+            if (of.Count <= Cells) break;
+        }
+        var mn = new Vector3[of.Count]; var mx = new Vector3[of.Count]; var on = new int[of.Count]; for (int i = 0; i < on.Length; i++) { mn[i] = 1e9f * Vector3.one; mx[i] = -1e9f * Vector3.one; on[i] = -1; }
+        foreach (var q in it)
+        {
+            int c = of[K(q.c.x, lo.x) + 1000 * (K(q.c.y, lo.y) + 1000 * K(q.c.z, lo.z))]; mn[c] = Vector3.Min(mn[c], q.c - q.r * Vector3.one); mx[c] = Vector3.Max(mx[c], q.c + q.r * Vector3.one);
+            if (on[c] < 0 || S[q.s].axisRadius0.w > S[on[c]].axisRadius0.w) on[c] = q.s;      // rides on the thickest wood in it
+        }
+        for (int i = 0; i < on.Length; i++) { Vector3 c = 0.5f * (mn[i] + mx[i]), e = 0.5f * (mx[i] - mn[i]); to[at + 2 * i] = new Vector4(c.x, c.y, c.z, on[i]); to[at + 2 * i + 1] = new Vector4(e.x, e.y, e.z, 0f); }
     }
 
     public static float WindReach(float height) => 0.35f * height + 0.5f;

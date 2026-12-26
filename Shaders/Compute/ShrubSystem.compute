@@ -160,6 +160,8 @@ float4 _ShrubBenderY[SHRUB_MAX_BENDERS];       // x foot height (m), y the heigh
 uint _ShrubBenderCount;
 float4 _ShrubEye;          // xyz eye (world)
 float4 _ShrubThin;         // ShrubKeepFraction
+float4 _ShrubLeafPx;       // tree leaves: x metres (scale 1) at which the mean blade covers leafMinPixels, y the largest grow; x 0 = off
+float4 _ShrubBarkShadow;   // mesh bark: x LODs coarser the shadow is than the picture (0 = the camera draw casts), y nearer than this it is not
 float4 _ShrubFrustum[6];   // world planes (xyz normal pointing in, w distance)
 float4 _ShrubSun;          // xyz the direction shadows fall, w 1 = instances may cast (bark or leaves), 0 none
 float4 _ShrubShadow;       // x shadow distance (m), y 1 = leaves cast, z 1 = bark tubes cast (Task 6)
@@ -168,6 +170,7 @@ float _ShrubWindReach0;    // = ShrubSystemCpu.WindReach: x height + this (0.5)
 float _ShrubWindReachK;    // 0.35
 float _ShrubGroundLift;    // m above the instance's ground no segment end goes (0.5 x tipClearance); 0 = off (the hazel)
 float4 _ShrubCoreCull;     // shell + core (2026-12-22): x, y takeover band (m, y = 0 off), z share of leaf shadow casters dropped (0 off)
+                           // leaf blobs (ShrubBlobs): w > 0 the share of the outer leaves that stay; w < 0 = the blobs' own cull: a camera sees them past -w
 // The species' wind response (bramble wind pass 2026-12-22; ShrubWindResponse.Uniforms): value - 1, so 0 = the shared
 // constants (the hazel). Every dispatcher sets all four (the asset is shared by the species).
 float4 _ShrubWindBend;     // bend x (1 + this) for levels 0, 1, 2, 3+
@@ -324,6 +327,64 @@ bool ShrubHiZOccludedBox(float3 c, float3 e)
     float d = ShrubHiZFarther(ShrubHiZFarther(_ShrubHiZ.Load(int3(o + int2(a.x, a.y), 0)), _ShrubHiZ.Load(int3(o + int2(b.x, a.y), 0)), rev),
                               ShrubHiZFarther(_ShrubHiZ.Load(int3(o + int2(a.x, b.y), 0)), _ShrubHiZ.Load(int3(o + int2(b.x, b.y), 0)), rev), rev);
     return rev ? nearD < d : nearD > d;
+}
+
+// The box on last frame's screen: its rectangle (-1..1) and nearest depth. False: it reaches behind the eye
+bool ShrubHiZRect(float3 c, float3 e, out float2 mn, out float2 mx, out float nearD)
+{
+    bool rev = _ShrubHiZParams.x > 0.5;
+    mn = 1e30; mx = -1e30; nearD = rev ? 0.0 : 1.0;
+    bool front = true;
+    [unroll] for (uint k = 0u; k < 9u; k++)
+    {
+        float3 q = k < 8u ? c + e * float3((k & 1u) != 0u ? 1.0 : -1.0, (k & 2u) != 0u ? 1.0 : -1.0, (k & 4u) != 0u ? 1.0 : -1.0)
+                          : c - _ShrubHiZCamFwd.xyz * (dot(abs(_ShrubHiZCamFwd.xyz), e) + _ShrubHiZParams.y);
+        float4 h = mul(_ShrubHiZViewProj, float4(q, 1.0));
+        front = front && h.w > 1e-4;
+        h /= max(h.w, 1e-4);
+        nearD = rev ? max(nearD, h.z) : min(nearD, h.z);
+        if (k < 8u) { if (_ShrubHiZParams.z > 0.5) h.y = -h.y; mn = min(mn, h.xy); mx = max(mx, h.xy); }
+    }
+    return front && !(rev ? nearD >= 1.0 : nearD <= 0.0);
+}
+
+// The same test as ShrubHiZOccludedBox, but with up to 5 x 5 texels two levels finer: hugs the box on the screen instead of up to twice its size
+bool ShrubHiZOccludedRect(float2 mn, float2 mx, float nearD)
+{
+    if (any(mn < -1.0) || any(mx > 1.0)) return false;
+    bool rev = _ShrubHiZParams.x > 0.5;
+    float2 t0 = max((mn * 0.5 + 0.5) * _ShrubHiZSize.xy - 0.5, 0.0), t1 = min((mx * 0.5 + 0.5) * _ShrubHiZSize.xy + 0.5, _ShrubHiZMips[0].zw - 0.001);
+    float ext = max(t1.x - t0.x, t1.y - t0.y);
+    uint lvl = min((uint)max(ceil(log2(max(ext, 1.0))) - 2.0, 0.0), (uint)_ShrubHiZSize.z - 1u);
+    float4 m = _ShrubHiZMips[lvl];
+    float sc = 1.0 / (float)(1u << lvl);
+    int2 hi = (int2)m.zw - 1, a = clamp((int2)floor(t0 * sc), 0, hi), b = clamp((int2)floor(t1 * sc), 0, hi);
+    if (b.x - a.x > 4 || b.y - a.y > 4) return false;
+    float d = rev ? 1.0 : 0.0;
+    [loop] for (int y = a.y; y <= b.y; y++) [loop] for (int x = a.x; x <= b.x; x++) d = ShrubHiZFarther(d, _ShrubHiZ.Load(int3((int2)m.xy + int2(x, y), 0)), rev);
+    return rev ? nearD < d : nearD > d;
+}
+bool ShrubHiZOccludedFine(float3 c, float3 e)
+{
+    if (_ShrubHiZSize.x <= 0.0) return false;
+    float2 mn, mx; float nearD;
+    return ShrubHiZRect(c, e, mn, mx, nearD) && ShrubHiZOccludedRect(mn, mx, nearD);
+}
+
+// How much of a box may show: the share of 5 x 5 points of last frame's depth in it that lie behind its near side. A wood is full of
+// pinholes, so hardly a tree is wholly hidden (simulated: 13 of 120) but most show less than a tenth: those are drawn coarser
+float ShrubHiZOpen(float2 mn, float2 mx, float nearD, out float area)
+{
+    mn = clamp(mn, -1.0, 1.0); mx = clamp(mx, -1.0, 1.0);
+    area = (mx.x - mn.x) * (mx.y - mn.y);
+    bool rev = _ShrubHiZParams.x > 0.5; float4 m = _ShrubHiZMips[0]; float open = 0.0;
+    [loop] for (uint k = 0u; k < 25u; k++)
+    {
+        float2 p = lerp(mn, mx, (float2(k % 5u, k / 5u) + 0.5) / 5.0) * 0.5 + 0.5;
+        float d = _ShrubHiZ.Load(int3((int2)m.xy + clamp((int2)(p * _ShrubHiZSize.xy), 0, (int2)m.zw - 1), 0));
+        open += (rev ? d <= nearD : d >= nearD) ? 0.04 : 0.0;
+    }
+    return open;
 }
 
 bool ShrubInFrustumBox(float3 c, float3 e)
@@ -769,6 +830,53 @@ void ShrubAppendBark(uint variant, uint lod, uint shadowOnly, uint instance, uin
     if (slot < _ShrubCaps.z) _ShrubPartList[_ShrubListOffsets.w + list * _ShrubCaps.z + slot] = uint2(instance, fade);
 }
 
+// The plant's occlusion cells (ShrubSystemCpu.PackCells), moved with their segments. cam: one of them may be seen; shadow: the shadow
+// of one may fall on something seen (the way it sweeps, in three pieces, is not all off the screen or behind what is there).
+#define SHRUB_CELLS 32u
+StructuredBuffer<float4> _ShrubCells;
+void ShrubCellsSeen(uint i, ShrubInstance inst, ShrubVariant v, float more, bool wantCam, bool wantShadow, out bool cam, out bool shadow, out bool inside, out float share)
+{
+    cam = false; shadow = false; inside = false; share = 1.0;
+    float open = 0.0, all = 0.0;
+    bool hiz = _ShrubHiZSize.x > 0.0;
+    ShrubFarBind(i, inst, v);
+    float sc = inst.posScale.w, sweep = ShrubShadowSweep(inst, v);
+    bool moves = inst.windSlot != SHRUB_REST_POSE;
+    [loop] for (uint k = 0u; k < SHRUB_CELLS; k++)
+    {
+        float4 A = _ShrubCells[(inst.variant * SHRUB_CELLS + k) * 2u];
+        if (A.w < 0.0) break;
+        float3 h = _ShrubCells[(inst.variant * SHRUB_CELLS + k) * 2u + 1u].xyz;
+        ShrubSegment s = _Segments[(uint)v.firstSegment + (uint)A.w];
+        ShrubSegFrame f = ShrubSlotFrameRO(inst.windSlot, (uint)A.w, s);
+        h += moves ? 0.15 + 0.12 * max(h.x, max(h.y, h.z)) : 0.03;      // what rides on thinner wood swings a little further
+        float3 c = ShrubInstancePoint(inst, f.pivot.xyz + ShrubQRotate(f.q0, A.xyz - s.pivotLength.xyz));
+        float3 e = (abs(ShrubInstanceDir(inst, float3(h.x, 0.0, 0.0))) + abs(ShrubInstanceDir(inst, float3(0.0, h.y, 0.0))) + abs(ShrubInstanceDir(inst, float3(0.0, 0.0, h.z)))) * sc + more;
+        if (wantCam && ShrubInFrustumBox(c, e))
+        {
+            inside = true;
+            float2 mn, mx; float nearD, area;
+            if (!hiz) cam = true;
+            else if (!ShrubHiZRect(c, e, mn, mx, nearD)) { cam = true; open += 4.0; all += 4.0; }      // round the eye
+            else
+            {
+                cam = cam || !ShrubHiZOccludedRect(mn, mx, nearD);
+                float o = ShrubHiZOpen(mn, mx, nearD, area); open += o * area; all += area;
+            }
+        }
+        if (wantShadow && !shadow && distance(c, _ShrubEye.xyz) < _ShrubShadow.x + length(e))
+        {
+            float3 part = _ShrubSun.xyz * (sweep / 6.0);      // half of a third
+            [loop] for (uint j = 0u; j < 3u && !shadow; j++)
+            {
+                float3 pc = c + part * (2.0 * j + 1.0), pe = e + abs(part);
+                shadow = ShrubInFrustumBox(pc, pe) && !ShrubHiZOccludedFine(pc, pe);
+            }
+        }
+    }
+    if (cam && all > 0.0) share = open / all;
+}
+
 [numthreads(64, 1, 1)]
 void CSInstanceCull(uint3 id : SV_DispatchThreadID)
 {
@@ -781,7 +889,8 @@ void CSInstanceCull(uint3 id : SV_DispatchThreadID)
     ShrubInstanceBox(inst, v, c, e);
     // fix round 1: a tree with snow hangs lower (its drooped rest pose, or its slot's droop): the box grows by the pad
     float4 snr = _ShrubSnow[i];
-    [branch] if (_ShrubSnowFar.x > 0.0 && (ShrubSnowLoadOf(snr.xy, _ShrubSnowFar.y, 0.0) > 0.0 || snr.z > 0.0)) e += _ShrubSnowFar.w * inst.posScale.w;   // + the eased far load (fix round 2)
+    float more = 0.0;
+    [branch] if (_ShrubSnowFar.x > 0.0 && (ShrubSnowLoadOf(snr.xy, _ShrubSnowFar.y, 0.0) > 0.0 || snr.z > 0.0)) { more = _ShrubSnowFar.w * inst.posScale.w; e += more; }   // + the eased far load (fix round 2)
     // a driven pose (Task 7f): the tool's world box (cull, Hi-Z, shadow sweep, LOD distance)
     if (inst.windSlot != SHRUB_REST_POSE)
     {
@@ -790,15 +899,27 @@ void CSInstanceCull(uint3 id : SV_DispatchThreadID)
     }
     float dist = distance(c, _ShrubEye.xyz);
     uint tmp;
-    bool cam = ShrubInFrustumBox(c, e);
+    bool cam = ShrubInFrustumBox(c, e), driven = inst.windSlot != SHRUB_REST_POSE && _ShrubSlotBox[inst.windSlot * 2u].w > 0.5;
     if (!cam) InterlockedAdd(_ShrubCounters[SHRUB_C_INST_FRUSTUM], 1u, tmp);
-    else if (ShrubHiZOccludedBox(c, e)) { InterlockedAdd(_ShrubCounters[SHRUB_C_INST_OCCLUDED], 1u, tmp); cam = false; }
-    // shadow casters: within the shadow distance and inside the frustum once swept along the light (never Hi-Z)
+    // shadow casters: within the shadow distance and inside the frustum once swept along the light
     bool shadow = false;
     if (_ShrubSun.w > 0.5 && dist < _ShrubShadow.x + length(e))
     {
         float3 hs = _ShrubSun.xyz * (0.5 * ShrubShadowSweep(inst, v));
         shadow = ShrubInFrustumBox(c + hs, e + abs(hs));
+    }
+    // then what is really there, piece by piece (a driven plant may lie anywhere: its box as a whole)
+    float share = 1.0;
+    [branch] if (driven)
+    {
+        if (cam && ShrubHiZOccludedBox(c, e)) { InterlockedAdd(_ShrubCounters[SHRUB_C_INST_OCCLUDED], 1u, tmp); cam = false; }
+    }
+    else if (cam || shadow)
+    {
+        bool seen, casts, inside;
+        ShrubCellsSeen(i, inst, v, more, cam, shadow, seen, casts, inside, share);
+        if (cam && !seen) InterlockedAdd(_ShrubCounters[inside ? SHRUB_C_INST_OCCLUDED : SHRUB_C_INST_FRUSTUM], 1u, tmp);
+        cam = seen; shadow = casts;
     }
     if (!cam && !shadow) return;
     InterlockedAdd(_ShrubCounters[cam ? SHRUB_C_INST_VISIBLE : SHRUB_C_INST_SHADOW], 1u, tmp);
@@ -807,7 +928,7 @@ void CSInstanceCull(uint3 id : SV_DispatchThreadID)
     uint li;
     InterlockedAdd(_ShrubDispatch[1], 1u, li);
     InterlockedAdd(_ShrubDispatch[4], 1u, tmp);
-    if (li < _ShrubCaps.w) _ShrubListedInstances[li] = uint2(i, (cam ? SHRUB_VIS_CAMERA : 0u) | (shadow ? SHRUB_VIS_SHADOW : 0u));
+    if (li < _ShrubCaps.w) _ShrubListedInstances[li] = uint2(i, (cam ? SHRUB_VIS_CAMERA : 0u) | (shadow ? SHRUB_VIS_SHADOW : 0u) | ((uint)(saturate(share) * 255.0 + 0.5) << 8));   // bits 8-15: how much of it shows (ShrubTreeKeep)
 
     // mesh bark: camera lists (both LODs in a cross-fade band, complementary dithers; these draws cast too) or one
     // shadow-only list by distance
@@ -817,13 +938,22 @@ void CSInstanceCull(uint3 id : SV_DispatchThreadID)
     // a cut instance is never drawn coarser than LOD1 (fix round 3, controller ruling: LOD2's one ring per segment
     // cannot draw a short stub broken at both ends); = ShrubSystem.DrawBark's estimate
     if (cutL != 0u) { a = min(a, 1u); if (b > 1) b = -1; }
+    // mostly hidden: one LOD coarser, faded over (= ShrubSystem.DrawBark's estimate)
+    uint shadeA = a;
+    if (_ShrubBarkShadow.z > 0.5 && cam && b < 0 && a < 2u && cutL == 0u && share < 0.3 && dist >= _ShrubBarkShadow.y)
+    {
+        float w = 1.0 - smoothstep(0.15, 0.3, share);
+        if (w > 0.98) a += 1u; else if (w > 0.02) { b = (int)a + 1; f = 1.0 - w; }   // f: the share of a
+    }
     if (cam)
     {
         ShrubAppendBark(inst.variant, a, 0u, i, b < 0 ? 0u : ShrubPackFade(f, 1u), cutL);
         if (b >= 0) ShrubAppendBark(inst.variant, (uint)b, 0u, i, ShrubPackFade(f, 2u), cutL);
     }
-    else ShrubAppendBark(inst.variant, a, 1u, i, 0u, cutL);
-    // World-scale hook (not built): instances past the bark LOD 2 range would go to a "far" list here (impostors).
+    // the shadow from a coarser bark (= ShrubSystem.DrawBark); 0: the camera draws cast themselves
+    uint coarse = _ShrubBarkShadow.x > 0.5 && dist >= _ShrubBarkShadow.y ? min(shadeA + (uint)_ShrubBarkShadow.x, cutL != 0u ? 1u : 2u) : shadeA;
+    if (shadow && (!cam || _ShrubBarkShadow.x > 0.5)) ShrubAppendBark(inst.variant, coarse, 1u, i, 0u, cutL);
+    // far instances never get here: ShrubSystem.SetFar takes their alive bit, PlantPictures draws them
 }
 
 [numthreads(64, 1, 1)]
@@ -843,7 +973,8 @@ void CSLeafCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if (rank >= keep) return;
     // shell + core: the leaves hand over to the core across the takeover band (dithered by rank, no pop)
     // (a volume without a core, attachPoint.w < 0, keeps its leaves: nothing would stand in for them)
-    bool coreCull = _ShrubCoreCull.y > 0.0 && _Volumes[(uint)v.firstVolume + vi].attachPoint.w >= 0.0;
+    if (_ShrubCoreCull.w < 0.0 && ShrubInstanceCut(inst) != 0u) return;   // a broken plant keeps its leaves, and no blobs
+    bool coreCull = _ShrubCoreCull.y > 0.0 && _ShrubCoreCull.w <= 0.0 && _Volumes[(uint)v.firstVolume + vi].attachPoint.w >= 0.0;
     if (coreCull && rank >= keep * (1.0 - smoothstep(_ShrubCoreCull.x, _ShrubCoreCull.y, dist))) return;
 
     // the leaf's sphere now: its moved petiole base (as Shrub.shader) and everything the blade can reach from it
@@ -867,7 +998,7 @@ void CSLeafCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (slot < _ShrubCaps.x) _ShrubPartList[_ShrubListOffsets.z + slot] = uint2(listed.x, li);
         }
     }
-    if ((listed.y & SHRUB_VIS_CAMERA) == 0u) return;
+    if ((listed.y & SHRUB_VIS_CAMERA) == 0u || dist < -_ShrubCoreCull.w) return;
     if (!ShrubInFrustum(c, r)) { InterlockedAdd(_ShrubCounters[SHRUB_C_LEAF_FRUSTUM], 1u, slot); return; }
     if (ShrubHiZOccludedBox(c, float3(r, r, r))) { InterlockedAdd(_ShrubCounters[SHRUB_C_LEAF_OCCLUDED], 1u, slot); return; }
     // near / far by distance, the switch dithered per leaf over +-1.5 m
@@ -1277,6 +1408,16 @@ void CSPadArgs(uint3 id : SV_DispatchThreadID)
 }
 
 // The leaves' (or cards') largest grow for a keep: the camera's, or the shadow casters' (rank < keep x shadow keep)
+float ShrubTreeGrow(float keep) { return min(rsqrt(max(keep, 0.05)), _ShrubLeafPx.x > 0.0 ? _ShrubLeafPx.y : 1.7); }
+// What is kept of a tree's leaves: the thinning by distance, and never so many that a blade is smaller than leafMinPixels:
+// keep x grow^2 = 1, so the crown covers as much with fewer, larger ones
+// listed: _ShrubListedInstances.y. A tree that shows little gets up to 2.7 x larger ones still
+float ShrubTreeKeep(float dist, float scale, uint listed)
+{
+    float show = ((listed >> 8) & 255u) * (1.0 / 255.0), keep = ShrubKeepFraction(dist, _ShrubThin);
+    float near = _ShrubLeafPx.x * scale / (max(dist, 1e-3) * lerp(2.7, 1.0, smoothstep(0.02, 0.4, show)));
+    return _ShrubLeafPx.x > 0.0 ? min(keep, max(near * near, 0.05)) : keep;
+}
 float ShrubShadowGrow(float keep) { return min(rsqrt(max(keep * _ShrubShadowLeaf.x, 0.05)), _ShrubShadowLeaf.y); }
 
 [numthreads(64, 1, 1)]
@@ -1292,7 +1433,7 @@ void CSPadCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 pb = _PadBounds[(uint)v.firstVolume + vi];
     float sc = inst.posScale.w;
     float dist = distance(ShrubInstancePoint(inst, vol.centreRadius.xyz), _ShrubEye.xyz);
-    float keep = ShrubKeepFraction(dist, _ShrubThin);
+    float keep = ShrubTreeKeep(dist, inst.posScale.w, listed.y);
     uint flags = 0u;
     if (keep > 0.0)
     {
@@ -1300,14 +1441,21 @@ void CSPadCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         uint as = (uint)vol.attachSegment;
         ShrubSegment asg = _Segments[(uint)v.firstSegment + as];
         float3 a = ShrubInstancePoint(inst, FramePoint(ShrubSlotFrameRO(inst.windSlot, as, asg), asg, vol.radii.w));
-        float grow = min(rsqrt(max(keep, 0.05)), 1.7);
+        float grow = ShrubTreeGrow(keep);
         float r = (pb.x + pb.y * grow + 0.02) * sc;
-        if ((listed.y & SHRUB_VIS_CAMERA) != 0u && ShrubInFrustum(a, r) && !ShrubHiZOccludedBox(a, float3(r, r, r))) flags |= 1u;
-        if ((listed.y & SHRUB_VIS_SHADOW) != 0u && _ShrubShadow.y > 0.5 && dist < _ShrubShadow.x)
+        if ((listed.y & SHRUB_VIS_CAMERA) != 0u && ShrubInFrustum(a, r) && !ShrubHiZOccludedFine(a, float3(r, r, r))) flags |= 1u;
+        bool blobs = _ShrubCoreCull.w > 0.0 && _ShrubCoreCull.z >= 1.0 && ShrubInstanceCut(inst) == 0u;   // they cast for the leaves
+        if (!blobs && (listed.y & SHRUB_VIS_SHADOW) != 0u && _ShrubShadow.y > 0.5 && dist < _ShrubShadow.x)
         {
             float rs = (pb.x + pb.y * ShrubShadowGrow(keep) + 0.02) * sc;
             float hs = 0.5 * ShrubShadowSweep(inst, v);
-            if (ShrubInFrustum(a + _ShrubSun.xyz * hs, rs + hs)) flags |= 2u;
+            // the shadow's way in three pieces: none on the screen and in front of what is there, no shadow to see
+            float3 part = _ShrubSun.xyz * (hs / 3.0);
+            [loop] for (uint j = 0u; j < 3u; j++)
+            {
+                float3 pc = a + part * (2.0 * j + 1.0), pe = float3(rs, rs, rs) + abs(part);
+                if (ShrubInFrustumBox(pc, pe) && !ShrubHiZOccludedFine(pc, pe)) { flags |= 2u; break; }
+            }
         }
     }
     uint tmp;
@@ -1315,6 +1463,7 @@ void CSPadCull(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     _ShrubPadFlags[gid.y * _VolStride + vi] = flags;
 }
 
+#define SHRUB_BLOB_OUTER 0.6   // baked shade above which a leaf is one of the outside
 [numthreads(64, 1, 1)]
 void CSLeafCullTree(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
@@ -1332,10 +1481,12 @@ void CSLeafCullTree(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float rank = (l.volumeRank >> 16) * (1.0 / 65535.0);
     ShrubLeafVolume vol = _Volumes[(uint)v.firstVolume + vi];
     float dist = distance(ShrubInstancePoint(inst, vol.centreRadius.xyz), _ShrubEye.xyz);
-    float keep = ShrubKeepFraction(dist, _ShrubThin);
+    float keep = ShrubTreeKeep(dist, inst.posScale.w, listed.y);
     if (rank >= keep) return;
-    bool coreCull = _ShrubCoreCull.y > 0.0 && vol.attachPoint.w >= 0.0;   // shell + core, as CSLeafCull
-    if (coreCull && rank >= keep * (1.0 - smoothstep(_ShrubCoreCull.x, _ShrubCoreCull.y, dist))) return;
+    bool coreCull = _ShrubCoreCull.y > 0.0 && vol.attachPoint.w >= 0.0 && !(_ShrubCoreCull.w > 0.0 && ShrubInstanceCut(inst) != 0u);   // shell + core, as CSLeafCull
+    // blobs: some of the leaves on the outside stay (those with little baked shade)
+    float stays = _ShrubCoreCull.w > 0.0 ? _ShrubCoreCull.w * smoothstep(SHRUB_BLOB_OUTER, SHRUB_BLOB_OUTER + 0.1, (l.rollHash >> 26) * (1.0 / 63.0)) : 0.0;
+    if (coreCull && rank >= keep * lerp(1.0, stays, smoothstep(_ShrubCoreCull.x, _ShrubCoreCull.y, dist))) return;
 
     // the leaf's sphere now: its moved twig point and everything the blade can reach from it (as CSLeafCull)
     uint seg = l.segmentT & 0xFFFFFu;
@@ -1346,7 +1497,7 @@ void CSLeafCullTree(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     ShrubSegment s = _Segments[(uint)v.firstSegment + seg];
     ShrubSegFrame f = ShrubSlotFrameRO(inst.windSlot, seg, s);
     float3 baseObj = ShrubMovePoint(f.q0, f.q1, f.pivot.xyz, s, t, s.pivotLength.xyz + s.axisRadius0.xyz * (s.pivotLength.w * t));
-    float grow = min(rsqrt(max(keep, 0.05)), 1.7);
+    float grow = ShrubTreeGrow(keep);
     float reach = f16tof32(l.sizePetiole >> 16) + f16tof32(l.sizePetiole & 0xFFFFu);
     float sc = inst.posScale.w;
     float r = (reach * grow + 0.02) * sc;

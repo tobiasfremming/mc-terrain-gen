@@ -322,6 +322,32 @@ reserved far list in CSInstanceCull for impostors; GPU-side wind-slot assignment
 pool is full or instance counts outgrow the CPU pass (a full pool leaves in-range instances at rest until a slot frees, >=
 `ReleaseSeconds` after one leaves); the per-camera CPU list estimate in DrawBark is O(instances).
 
+### Cheaper with the distance and in a wood (2026-12-26)
+Nothing here has run in Unity yet; the numbers are from an offline simulation (150 trees, 1.7 m eye height, 960 x 540).
+- `ShrubSystemSettings.ForSize(height)` (GpuFloraLab trees, PlantLab, TreeLab; off by default elsewhere): bark LODs at 1.5 x and 4 x the plant's
+  height (at most 24 / 60 m), wind to 5 x (at most 80 m), `leafMinPixels` 2.2 (no blade smaller: fewer, larger ones with the same cover;
+  `_ShrubLeafPx`, `ShrubTreeKeep`), `barkShadowCoarser` 1 (the shadow is drawn from the next coarser bark, past `barkShadowNear`).
+- Occlusion, every ShrubSystem: `ShrubSystemCpu.PackCells` = up to 32 boxes round the wood and leaves of a variant, each riding on a segment;
+  `CSInstanceCull` (`ShrubCellsSeen`) tests them against the frustum and last frame's Hi-Z, and the way of their shadows too. The one box
+  padded by the wind reach (0.35 H + 0.5 m) never was hidden. A driven plant keeps its box.
+- A wood is full of pinholes: of 120 trees in view 13 had no visible pixel (the test itself found none of them), 77 showed under a tenth. So the cull also measures the share that shows
+  (`ShrubHiZOpen`, bits 8-15 of the listed entry): under 0.4 the leaves get up to 2.7 x larger and fewer, under 0.3 the bark one LOD coarser (ForSize only).
+- `AnyInView`: a camera that sees none of a system's plants, nor a shadow of one, culls and draws nothing; unseen, its wind stands still.
+- `SetFar(id, on)` + `PlantPictures`: past 8 x its height (55 .. 130 m) a plant is one card with a picture of itself (World's WorldTree.shader) and
+  is not touched by the system at all. 8 sides x 2 heights, taken at the start, four a frame.
+
+### Leaf blobs (2026-12-26; beech and box)
+Offline only so far. `ShrubBuildSettings.leafBlobs` (`PlantBook`: `.Blobs(size)`) builds the crown a second time as at most 160 lumpy balls round its leaves
+(`ShrubBlobs`; records, mesh and lists of the volume cores, plus `CoreShape`: radius, baked shade, density, normal per vertex). For crowns one cannot see through;
+not for weeping, needle or airy ones.
+- Every vertex rides on the twig of the leaf nearest it, so a blob moves in the wind as its leaves do.
+- Shadow: only the blobs cast (`blobsCast`), at every distance; no leaf does. A blob casts as a disc through its middle, so half of its own leaves stay lit.
+- `blobsSeen` off (the box): only the shadow. A small plant has about 2 000 leaves left at 60 m, fewer triangles than its blobs.
+- Camera: from `blobFrom` 45 to `blobTo` 62 m the blobs come in leaf by leaf and the leaves go by rank; `blobOuterLeaves` of the outer ones stay.
+- Look (`ShrubBlobAt`, `ShrubBlobColour`): leaf shapes cut out of the ball, thinner toward its edge and in sprays, never under 2.5 pixels; coloured by the far leaves' own sums.
+  A change of the leaves' colours in Frag must be made in `ShrubBlobColour` too.
+- A plant with a cut record keeps its leaves and has no blobs. The old renderers (F3) and the far pictures show the leaves.
+
 ## Driven trees hook (GPU trees plan 2026-12-23, Task 7f; ShrubSystem only)
 
 For the fire / wood-breaking tool (another session's consumer is written against these names). CPU book in

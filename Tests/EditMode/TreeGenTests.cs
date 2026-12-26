@@ -68,6 +68,6 @@ public class TreeGenTests
         r.age = 1.5f;
         Assert.AreEqual(TreeGrammar.Compose(r), TreeGrammar.Compose(r));
         Assert.AreEqual(1.5f, r.age);
-        Assert.AreEqual(11f, r.height);
+        Assert.AreEqual(20f, r.height);
     }
 }

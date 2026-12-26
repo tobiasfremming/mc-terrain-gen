@@ -18,9 +18,10 @@ using UnityEngine.Rendering;
 //   WASD move, Shift run, Space jump, F fly (E up / Q down), mouse look (click to lock, Esc frees),
 //   0 / Home overview, 1-9 jump to a group (Flowers, Weeds, Straws, Hanging-head straws, Cereal stands, Mixed meadow,
 //   Shrubs, Oaks, Pines), Tab next group, L labels, F1 stats (GPU ms), F2 freeze cull, H Hi-Z occlusion, J shrubs and
-//   trees, K shrub debug, F3 shrub path, O oaks, P pines (A/B for GPU ms), V olives (Task 13; Shift+V on / off), T thatch, M mixed plot, G gust particles, U lab light,
+//   trees, K shrub debug, F3 shrub path, O oaks (Shift+O the old / new ones), P pines (A/B for GPU ms), V olives (Task 13; Shift+V on / off), C the Tree Generator's trees, olives, shrubs in turn (Shift+C on / off), T thatch, M mixed plot, G gust particles, U lab light,
 //   Y lab snow on the trees (Task 7k: off / 0 / 4 / 12 / 25 kg/m2, ShrubSystem.SetSnow per tree instance; system path),
 //   R rebuild every bed from the current assets, Shift+B cut a big limb off the nearest oak (again: undo; Task 7f),
+//   X the sea and pond views in turn (Shift+X water plants on / off; GpuFloraLab.Sea.cs),
 //   N write a note on the plant in view (GpuFloraLab.Notes.cs; notes land in Captures/PlantNotes/notes.txt)
 public partial class GpuFloraLab : MonoBehaviour
 {
@@ -30,6 +31,8 @@ public partial class GpuFloraLab : MonoBehaviour
     [Header("Ground")]
     [Tooltip("8 x 16 m = +-64 m: the garden is within +-48 m, the grove's crowns reach the outer ring (GpuFloraLayout.FieldHalf).")]
     public int tilesPerSide = 8;
+    [Tooltip("More rows of ground to the north, for the plants of PlantBook and the wild flowers (GpuFloraLayout.FieldNorth). The grass has room for 96 tiles in all.")]
+    public int tilesNorth = 4;
     public float tileSize = 16f;
     [Tooltip("Grid cells per tile side (32 = 0.5 m): the main grass and thatch skip whole cells on beds and paths, so finer cells follow the bed outlines closer.")]
     public int cellsPerTile = 32;
@@ -64,7 +67,8 @@ public partial class GpuFloraLab : MonoBehaviour
     public ComputeShader shrubSystemCompute;
     public Material shrubBarkInstancedMaterial, shrubLeafInstancedMaterial, shrubPartInstancedMaterial, shrubCoreInstancedMaterial, shrubTubeMaterial;
     public bool shrubsEnabled = true;
-    public GrassLab.ShrubPath shrubPath = GrassLab.ShrubPath.Renderers;
+    [Tooltip("How trees and shrubs are drawn: together (SystemMesh; instanced, simpler with the distance) or each by itself (Renderers, the old way, for comparing).")]
+    public GrassLab.ShrubPath plantPath = GrassLab.ShrubPath.SystemMesh;
     public ShrubSystemSettings shrubSystemSettings = new ShrubSystemSettings();
     public float brambleGroundRadius = 1.3f;
 
@@ -72,6 +76,12 @@ public partial class GpuFloraLab : MonoBehaviour
     public ShrubSpecies oakSpecies;
     [Tooltip("The calmer, straighter oak (look round 1): stands with the oaks (O).")]
     public ShrubSpecies oakCalmSpecies;
+    [Tooltip("The same two oaks with separate leaves along every shoot (SummerOak, SummerOakCalm): these stand unless oldOaks is on.")]
+    public ShrubSpecies summerOakSpecies, summerOakCalmSpecies;
+    [Tooltip("The high-crowned pine with separate needle sprays along every shoot (PineHighCrownSprays): stands in PineHighCrown's places unless oldOaks is on.")]
+    public ShrubSpecies newHighPineSpecies;
+    [Tooltip("Shift+O: stand the old oaks and the old high-crowned pine (leaf-cluster cards) in the same places, to compare. Builds the shrubs and trees again (a short wait).")]
+    public bool oldOaks;
     [Tooltip("The seven pine styles in GpuFloraLayout.TreeNames order: FormalUpright, InformalUpright, Slanting, Windswept, Literati, Ancient, HighCrown (Task 7h).")]
     public ShrubSpecies[] pineSpecies = new ShrubSpecies[GpuFloraLayout.PineSpeciesEnd - GpuFloraLayout.OakSpeciesCount];
     [Tooltip("The olive (Task 13): young orchard trees to ancient ones, its own stand (V jumps there, Shift+V draws it on / off).")]
@@ -81,7 +91,7 @@ public partial class GpuFloraLab : MonoBehaviour
     public Material treeBarkCutMaterial;
     [Tooltip("The tree systems' settings (and, via ShrubRenderer.ApplySettings, the tree renderers'). Trees only: never the hazel / bramble.")]
     public ShrubSystemSettings treeSystemSettings = ShrubSystemSettings.TreeScale();
-    public bool oaksDrawn = true, pinesDrawn = true, olivesDrawn = true;
+    public bool oaksDrawn = true, pinesDrawn = true, olivesDrawn = true, newTreesDrawn = true;
     [Tooltip("Tree leaves drawn fast (GPU trees Task 7d), the tree systems only: F5 per-leaf work once in the cull (off = the old per-vertex path), F6 leaf LOD by pixels, F7 pad pre-cull, F8 cheap leaf shadows.")]
     public bool treeLeafPrep = true, treeLeafLod = true, treePadCull = true, treeCheapShadows = true;
     [Tooltip("Degrees from +X toward +Z the windswept pines face when the scene has no wind to read (WindField global vector, then the wind settings' globalDirection come first).")]
@@ -228,7 +238,7 @@ public partial class GpuFloraLab : MonoBehaviour
         float s = 1f / Mathf.Max(1f, hillScale);
         float h = Mathf.PerlinNoise(x * s + 11.3f, z * s + 7.1f) * 2f - 1f;
         h += (Mathf.PerlinNoise(x * s * 2.7f + 3.3f, z * s * 2.7f + 1.9f) * 2f - 1f) * 0.35f;
-        return h * hillHeight;
+        return GpuFloraLayout.Shore(x, z, h * hillHeight);   // the beach, sea floor and pond on the south side
     }
 
     Vector3 GroundNormal(float x, float z)
@@ -259,6 +269,11 @@ public partial class GpuFloraLab : MonoBehaviour
         shrubTubeMaterial = Load(shrubTubeMaterial, "Materials/ShrubTube.mat");
         oakSpecies = Load(oakSpecies, "Config/Shrub/OakTree.asset");
         oakCalmSpecies = Load(oakCalmSpecies, "Config/Shrub/OakTreeCalm.asset");
+        if (newLooks == null || newLooks.Length != kLooks.Length) System.Array.Resize(ref newLooks, kLooks.Length);
+        for (int i = 0; i < kLooks.Length; i++) newLooks[i] = Load(newLooks[i], "Config/Shrub/" + kLooks[i] + ".asset");
+        summerOakSpecies = Load(summerOakSpecies, "Config/Shrub/SummerOak.asset");
+        summerOakCalmSpecies = Load(summerOakCalmSpecies, "Config/Shrub/SummerOakCalm.asset");
+        newHighPineSpecies = Load(newHighPineSpecies, "Config/Shrub/PineHighCrownSprays.asset");
         string[] pines = { "PineFormalUpright", "PineInformalUpright", "PineSlanting", "PineWindswept", "PineLiterati", "PineAncient", "PineHighCrown" };
         if (pineSpecies == null || pineSpecies.Length != pines.Length)
         {
@@ -288,11 +303,12 @@ public partial class GpuFloraLab : MonoBehaviour
         {
             _ctl = _cam.GetComponent<GrassLabController>();
             if (_ctl == null) _ctl = _cam.gameObject.AddComponent<GrassLabController>();
-            _ctl.Init(GroundHeight, FieldHalfExtent);
+            _ctl.Init(WalkGround, -GpuFloraLayout.CoastZMin);   // LabSwimmer holds it inside GpuFloraLayout.KeepIn
             _rigBender = _cam.GetComponent<GrassBender>();
             if (_rigBender == null) _rigBender = _cam.gameObject.AddComponent<GrassBender>();
             _rigBender.groundHeight = GroundHeight;
             _rigBender.heightAboveGroundFade = 0.75f;
+            BuildSwimmer();
             JumpTo(0);
         }
         _gusts = GetComponent<WindGustParticles>();
@@ -314,6 +330,8 @@ public partial class GpuFloraLab : MonoBehaviour
         BuildGround();
         BuildBeds();
         BuildPlot();
+        BuildReeds();
+        BuildSea();
     }
 
     // ---- ground tiles: one rendered mesh each, plus two scatter-only meshes (main grass: off beds and paths; thatch: off beds) ----
@@ -345,7 +363,10 @@ public partial class GpuFloraLab : MonoBehaviour
         var all = new List<uint>(n * n * 6);
         var grass = new List<uint>(n * n * 6);
         var thatch = new List<uint>(n * n * 6);
-        for (int tz = 0; tz < tilesPerSide; tz++)
+        var shore = new List<uint>();      // all beach or mud: drawn by SeaBed.shader instead of the lawn's ground
+        var shoreEdge = new List<uint>();  // partly: SeaBed laid softly over it
+        var cover = new float[(n + 1) * (n + 1)];
+        for (int tz = 0; tz < tilesPerSide + tilesNorth; tz++)
             for (int tx = 0; tx < tilesPerSide; tx++)
             {
                 var origin = new Vector3(tx * tileSize - half, 0f, tz * tileSize - half);
@@ -358,8 +379,11 @@ public partial class GpuFloraLab : MonoBehaviour
                         verts[z * (n + 1) + x] = new Vert { pos = new Vector3(lx, y, lz), normal = GroundNormal(origin.x + lx, origin.z + lz), color = new Vector4(0f, 0f, 0f, 1f) };
                         minY = Mathf.Min(minY, y); maxY = Mathf.Max(maxY, y);
                     }
-                all.Clear(); grass.Clear(); thatch.Clear();
+                all.Clear(); grass.Clear(); thatch.Clear(); shore.Clear(); shoreEdge.Clear();
                 float cs = tileSize / n;
+                bool coastal = origin.z < GpuFloraLayout.PondCentre.y + 14f;
+                if (coastal)
+                    for (int i = 0; i < cover.Length; i++) cover[i] = Mathf.Max(GpuFloraLayout.Sand(origin.x + verts[i].pos.x, origin.z + verts[i].pos.z), GpuFloraLayout.Mud(origin.x + verts[i].pos.x, origin.z + verts[i].pos.z));
                 for (int z = 0; z < n; z++)
                     for (int x = 0; x < n; x++)
                     {
@@ -370,7 +394,10 @@ public partial class GpuFloraLab : MonoBehaviour
                         {
                             float cx = x0 + cs * (t == 0 ? 1f / 3f : 2f / 3f), cz = z0 + cs * (t == 0 ? 1f / 3f : 2f / 3f);
                             uint i0 = t == 0 ? a : b, i1 = c, i2 = t == 0 ? b : d;
+                            float least = coastal ? Mathf.Min(cover[i0], Mathf.Min(cover[i1], cover[i2])) : 0f, most = coastal ? Mathf.Max(cover[i0], Mathf.Max(cover[i1], cover[i2])) : 0f;
+                            if (least > 0.999f) { shore.Add(i0); shore.Add(i1); shore.Add(i2); continue; }
                             all.Add(i0); all.Add(i1); all.Add(i2);
+                            if (most > 0.001f) { shoreEdge.Add(i0); shoreEdge.Add(i1); shoreEdge.Add(i2); if (!GpuFloraLayout.Lawn(cx, cz)) continue; }
                             bool bed = GpuFloraLayout.InAnyBed(_plan, cx, cz, -0.15f);
                             if (!bed) { thatch.Add(i0); thatch.Add(i1); thatch.Add(i2); }
                             if (!bed && !GpuFloraLayout.OnPath(cx, cz)) { grass.Add(i0); grass.Add(i1); grass.Add(i2); }
@@ -386,6 +413,7 @@ public partial class GpuFloraLab : MonoBehaviour
                 go.AddComponent<MeshFilter>().sharedMesh = render;
                 go.AddComponent<MeshRenderer>().sharedMaterial = mat;
                 _tiles.Add(go.transform);
+                AddBedLayer(go.transform, verts, shore, shoreEdge, bounds);
             }
     }
 
@@ -442,6 +470,7 @@ public partial class GpuFloraLab : MonoBehaviour
         foreach (var bed in _plan.beds)
         {
             var src = LayerAsset(bed.layer);
+            var wild = src != null && bed.layer == GpuFloraLayout.Layer.Flower && bed.kind >= src.TypeCount ? WildFlowers.Settings(src, bed.name) : null; int kind = wild != null ? 0 : bed.kind; if (wild != null) src = wild;
             BuildSoil(bed, out Mesh render, out Mesh scatter, out Vector3 origin, out float top);
             var go = new GameObject("Bed " + bed.name);
             go.transform.SetParent(_bedRoot.transform, false);
@@ -454,10 +483,10 @@ public partial class GpuFloraLab : MonoBehaviour
                 toWorld = Matrix4x4.Translate(origin),
                 labelPos = new Vector3(bed.centre.x, top, bed.centre.y),
             };
-            if (src != null && src.compute != null && src.material != null && bed.kind < src.TypeCount)
+            if (src != null && src.compute != null && src.material != null && kind < src.TypeCount)
             {
-                run.copy = BedCopy(src, bed.kind, FillFor(bed.layer), bedFadeEnd);
-                string assetName = src.TypeAt(bed.kind).name;
+                run.copy = BedCopy(src, kind, FillFor(bed.layer), bedFadeEnd);
+                string assetName = src.TypeAt(kind).name;
                 if (!string.IsNullOrEmpty(assetName)) run.label = assetName;
                 run.labelPos.y += GrassSystem.MaxBladeHeight(run.copy) + 0.3f;
             }
@@ -468,7 +497,7 @@ public partial class GpuFloraLab : MonoBehaviour
             b.center += origin;
             if (run.copy != null) b.Expand(new Vector3(0f, 2f * GrassSystem.MaxBladeHeight(run.copy), 0f));
             run.bounds = b;
-            _beds.Add(run);
+            _beds.Add(run); if (wild != null) Destroy(wild);
         }
     }
 
@@ -579,6 +608,7 @@ public partial class GpuFloraLab : MonoBehaviour
         UpdateShrubKeys();
         if (_cam == null) return;
         UpdateViewKeys();
+        UpdateSeaKeys();
         if (KeyDown(KeyCode.L)) showLabels = !showLabels;
         if (KeyDown(KeyCode.F1)) showStats = !showStats;
         if (KeyDown(KeyCode.U)) labLight = !labLight;
@@ -615,7 +645,7 @@ public partial class GpuFloraLab : MonoBehaviour
             {
                 _coverage ??= new GrassCoverageBake();
                 float half = FieldHalfExtent;
-                _coverage.Bake(_sys, settings.groundCoverageBake, new Vector2(-half, -half), new Vector2(2f * half, 2f * half), coverageTexel);
+                _coverage.Bake(_sys, settings.groundCoverageBake, new Vector2(-half, -half), new Vector2(2f * half, 2f * half + tilesNorth * tileSize), coverageTexel);
             }
             else GrassCoverageBake.ClearGlobals();
         }
@@ -628,6 +658,7 @@ public partial class GpuFloraLab : MonoBehaviour
         UpdateThatch(biome, eye);
         foreach (var r in _beds) DrawRun(r, biome, eye, true);
         foreach (var r in _plot) DrawRun(r, biome, eye, plotEnabled);
+        UpdateSea(biome, eye);
 
         _frameMs[_frameCursor++ % _frameMs.Length] = Time.unscaledDeltaTime * 1000f;
         if (showStats) (_perf ??= new GrassLabPerf()).Tick();
@@ -724,12 +755,15 @@ public partial class GpuFloraLab : MonoBehaviour
         DisposeThatch();
         DisposeRuns(_beds);
         DisposeRuns(_plot);
+        DisposeRuns(_reeds);
         if (_bedRoot != null) Destroy(_bedRoot);
         _bedRoot = null;
         foreach (var m in _bedMeshes) if (m != null) Destroy(m);
         _bedMeshes.Clear();
         BuildBeds();
         BuildPlot();
+        BuildReeds();
+        BuildWaterPlants();
     }
 
     void SetOcclusion(bool on)
@@ -751,6 +785,11 @@ public partial class GpuFloraLab : MonoBehaviour
         // Task 13: the olive stand is group 10 (past the digit keys): V jumps there (Shift+V is its draw toggle)
         if (KeyDown(KeyCode.V) && !(Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)))
             for (int g = 0; g < n; g++) if (_plan.groups[g].name == "Olives") { JumpTo(g + 1); break; }
+        if (KeyDown(KeyCode.C) && !(Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)))
+        {   // again and again: the new trees, olives, shrubs
+            int first = _plan.groups.FindIndex(g => g.name == GpuFloraLayout.NewStands[0]), many = GpuFloraLayout.NewStands.Length, at = _view - 1 - first;
+            JumpTo(first + 1 + (at >= 0 && at < many ? (at + 1) % many : 0));
+        }
     }
 
     void JumpTo(int view)
@@ -766,12 +805,14 @@ public partial class GpuFloraLab : MonoBehaviour
             from = g.viewFrom; at = g.centre; h = g.viewHeight;
             if (g.name == "Oaks" || g.name == "Pines") aimUp = 8f;   // the crowns, not the trunks' feet
             else if (g.name == "Olives") aimUp = 3f;
+            else if (g.name == "Kelp forest") aimUp = 4f;
+            else if (view > GpuFloraLayout.FirstShoreGroup) aimUp = 0.8f;
         }
         var pos = new Vector3(from.x, GroundHeight(from.x, from.y) + h, from.y);
         var target = new Vector3(at.x, GroundHeight(at.x, at.y) + aimUp, at.y);
         Vector3 dir = (target - pos).normalized;
         float yaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg, pitch = Mathf.Asin(Mathf.Clamp(-dir.y, -1f, 1f)) * Mathf.Rad2Deg;
-        _ctl.Teleport(pos, yaw, pitch, true);
+        PlaceCamera(pos, yaw, pitch);
     }
 
     // ---- wind and far colour (as GrassLab) ----
@@ -791,7 +832,7 @@ public partial class GpuFloraLab : MonoBehaviour
             if (_gusts.settings == null) _gusts.settings = settings.wind;
             if (_gusts.target == null && _cam != null) _gusts.target = _cam.transform;
             _gusts.eyeHeight = eye;
-            _gusts.groundHeight ??= GroundHeight;
+            _gusts.groundHeight ??= GustGround;
             _gusts.grassBase = grassBase;
             _gusts.grassTip = grassTip;
         }
@@ -872,21 +913,37 @@ public partial class GpuFloraLab : MonoBehaviour
         foreach (var t in _treeSystems) if (t != null) a(t);
     }
 
-    bool SystemPath => shrubPath != GrassLab.ShrubPath.Renderers;
+    bool SystemPath => plantPath != GrassLab.ShrubPath.Renderers;
 
     void ApplyShrubPath()
     {
         bool renderers = shrubsEnabled && !SystemPath;
+        if (renderers) foreach (var t in _trees) if (t.sr == null && t.data != null) StandAlone(t);   // the old way: only built once it is asked for
+        if (_pictures != null) _pictures.on = SystemPath && farPictures;
         foreach (var s in _shrubs) if (s != null) s.drawEnabled = renderers;
         ForSystems(sys =>
         {
             sys.drawEnabled = shrubsEnabled && SystemPath;
-            sys.barkMode = shrubPath == GrassLab.ShrubPath.SystemTubes ? ShrubSystem.BarkMode.Tubes : ShrubSystem.BarkMode.Mesh;
+            sys.barkMode = plantPath == GrassLab.ShrubPath.SystemTubes ? ShrubSystem.BarkMode.Tubes : ShrubSystem.BarkMode.Mesh;
         });
         // trees: the same path, and O / P per set
         foreach (var t in _trees) if (t.sr != null) t.sr.drawEnabled = renderers && TreeDrawn(t.tree.species);
         for (int i = 0; i < _treeSystems.Length; i++)
-            if (_treeSystems[i] != null) _treeSystems[i].drawEnabled = shrubsEnabled && SystemPath && TreeDrawn(i);
+            if (_treeSystems[i] != null) _treeSystems[i].drawEnabled = shrubsEnabled && SystemPath && TreeDrawn(i) && NearEnough(i);
+    }
+
+    // The shrubs are many species of one plant each, and a system costs a little even with nothing in view: off when far
+    [Tooltip("Metres: the new shrubs are drawn within this distance.")] public float bushDrawDistance = 80f;
+    // Far plants as pictures (Shift+F3)
+    public bool farPictures = true;
+    // Beech and box: lumpy balls for the far leaves (F9) and for all their shadows (Shift+F9)
+    public bool leafBlobs = true, blobShadows = true;
+    PlantPictures _pictures;
+    bool NearEnough(int species)
+    {
+        if (_pictures != null && _pictures.on) return true;      // out of view a system costs nothing, and far off it is a picture
+        if (_cam == null || !GpuFloraLayout.IsBush(species)) return true; Vector3 e = _cam.transform.position; var at = new Vector2(e.x, e.z);
+        foreach (var s in GpuFloraLayout.NewPlants[species - GpuFloraLayout.TreeSpeciesCount].spots) if ((s - at).sqrMagnitude < bushDrawDistance * bushDrawDistance) return true; return false;
     }
 
     void SpawnShrubs()
@@ -911,22 +968,57 @@ public partial class GpuFloraLab : MonoBehaviour
         public uint seed;
         public Vector3 pos;
         public ShrubRenderer sr;
+        public ShrubData data;   // its build, shared with the system
         public int inst = -1, variant = -1;   // its ShrubSystem instance and variant (system path; Task 7f cut key)
         public Quaternion rot = Quaternion.identity;
     }
     readonly List<TreeRun> _trees = new();
-    readonly ShrubSystem[] _treeSystems = new ShrubSystem[GpuFloraLayout.TreeSpeciesCount];
-    readonly int[] _treeVisible = new int[GpuFloraLayout.TreeSpeciesCount];
-    readonly long[] _treeLeafNear = new long[GpuFloraLayout.TreeSpeciesCount], _treeLeafFar = new long[GpuFloraLayout.TreeSpeciesCount],
-                    _treeLeafShadow = new long[GpuFloraLayout.TreeSpeciesCount], _treeBark = new long[GpuFloraLayout.TreeSpeciesCount];
+    readonly ShrubSystem[] _treeSystems = new ShrubSystem[GpuFloraLayout.AllTreeSpecies];
+    readonly int[] _treeVisible = new int[GpuFloraLayout.AllTreeSpecies];
+    readonly long[] _treeLeafNear = new long[GpuFloraLayout.AllTreeSpecies], _treeLeafFar = new long[GpuFloraLayout.AllTreeSpecies],
+                    _treeLeafShadow = new long[GpuFloraLayout.AllTreeSpecies], _treeBark = new long[GpuFloraLayout.AllTreeSpecies];
     GameObject _treeRoot;
     const int NearLeafVerts = 18, FarLeafVerts = 10;   // per drawn leaf, as the harness's TREECOST row counts them
     const int OldOakVerts = 27000;                     // the old oak's LOD0 (the plan's cost reference)
 
-    ShrubSpecies TreeSpecies(int i) => i == 0 ? oakSpecies : i == 1 ? oakCalmSpecies
+    ShrubSpecies TreeSpecies(int i) => i == 0 ? (oldOaks || summerOakSpecies == null ? oakSpecies : summerOakSpecies)
+        : i == 1 ? (oldOaks || summerOakCalmSpecies == null ? oakCalmSpecies : summerOakCalmSpecies)
+        : i >= GpuFloraLayout.TreeSpeciesCount ? NewTreeSpecies(i - GpuFloraLayout.TreeSpeciesCount)
         : i >= GpuFloraLayout.PineSpeciesEnd ? oliveSpecies
+        : i == GpuFloraLayout.PineSpeciesEnd - 1 && !oldOaks && newHighPineSpecies != null ? newHighPineSpecies   // PineHighCrown
         : pineSpecies != null && i - GpuFloraLayout.OakSpeciesCount < pineSpecies.Length ? pineSpecies[i - GpuFloraLayout.OakSpeciesCount] : null;
-    bool TreeDrawn(int i) => i < GpuFloraLayout.OakSpeciesCount ? oaksDrawn : i < GpuFloraLayout.PineSpeciesEnd ? pinesDrawn : olivesDrawn;
+    bool TreeDrawn(int i) => i < GpuFloraLayout.OakSpeciesCount ? oaksDrawn : i < GpuFloraLayout.PineSpeciesEnd ? pinesDrawn : i < GpuFloraLayout.TreeSpeciesCount ? olivesDrawn : newTreesDrawn;
+
+    // The new plants: the Tree Generator's presets in the bark and leaves each names. Made once, given back in OnDestroy.
+    [Tooltip("The looks the new plants wear (Config/Shrub/New*.asset; TreeRecipe.look is the name). Empty: found in the Editor.")]
+    public ShrubSpecies[] newLooks;
+    static string[] kLooks => PlantBook.Looks;
+    readonly ShrubSpecies[] _newTrees = new ShrubSpecies[GpuFloraLayout.NewPlantCount];
+    // PlantBook's plants stand alone: lists for the plant itself, not for a grove (a grove's take about 10 MB of graphics memory each)
+    ShrubSystemSettings SettingsFor(int species, ShrubData d)
+    {
+        int i = species - GpuFloraLayout.TreeSpeciesCount; if (i < 0 || GpuFloraLayout.NewPlants[i].book == null) return treeSystemSettings.Copy().ForSize(d.Height);
+        var set = treeSystemSettings.Copy().ForSize(d.Height); int many = GpuFloraLayout.NewPlants[i].spots.Length;
+        set.leafListCapacity = Mathf.Clamp(Mathf.NextPowerOfTwo(d.Leaves.Length * many), 4096, Mathf.Max(4096, set.leafListCapacity)); set.partListCapacity = Mathf.Max(256, Mathf.NextPowerOfTwo(d.Parts.Length * many)); set.windPool = Mathf.Min(set.windPool, many + 2);
+        return set;
+    }
+    ShrubSpecies NewTreeSpecies(int i)
+    {
+        if (_newTrees[i] == null && oakSpecies != null)
+        {
+            var plant = GpuFloraLayout.NewPlants[i];
+            if (plant.book != null)
+            {
+                var m = PlantBook.Find(plant.book); if (m == null) { Debug.LogWarning("GpuFloraLab: no plant \"" + plant.book + "\" in PlantBook", this); return null; }
+                _newTrees[i] = m.Create(newLooks, oakSpecies); return _newTrees[i];
+            }
+            TreeRecipe r = TreePresets.Get(plant.preset);
+            r.age = plant.age;
+            _newTrees[i] = TreeGenerator.CreateSpecies(TreeGenerator.Look(newLooks, r.look, oakSpecies), r, plant.name);
+            _newTrees[i].variantSeeds = new[] { (uint)plant.seed, (uint)plant.seed + 1u };
+        }
+        return _newTrees[i];
+    }
 
     // The world azimuth the windswept pines face (degrees from +X toward +Z, the way the wind blows): the scene wind's
     // global vector (read once, read only), else the wind settings' globalDirection, else groveWindAzimuthDeg.
@@ -1019,8 +1111,9 @@ public partial class GpuFloraLab : MonoBehaviour
                     ref var sys = ref _treeSystems[si];
                     if (sys == null)
                     {
-                        sys = new ShrubSystem(TreeSpecies(si), shrubSystemCompute, treeBarkInstancedMaterial, treeLeafInstancedMaterial, shrubTubeMaterial, treeSystemSettings);
+                        sys = new ShrubSystem(TreeSpecies(si), shrubSystemCompute, treeBarkInstancedMaterial, treeLeafInstancedMaterial, shrubTubeMaterial, SettingsFor(si, d));
                         sys.CutBarkTemplate = treeBarkCutMaterial;
+                        sys.partMaterial = shrubPartInstancedMaterial;   // flowers and berries; nothing where a plant has none
                         sys.statsCamera = _cam;
                         sys.debugView = _shrubDebug;
                         sys.occlusionCulling = _occlusion;
@@ -1042,39 +1135,21 @@ public partial class GpuFloraLab : MonoBehaviour
             }
             throw;
         }
+        bool inst0 = system; _pictures ??= system ? PlantPictures.Make(_cam) : null;
         foreach (var (run, rot, j) in runs)
         {
             ShrubData d = j >= 0 ? built[j] : null;
-            if (d == null) { Debug.LogWarning($"GpuFloraLab: {GpuFloraLayout.TreeNames[run.tree.species]} seed {run.seed} not placed (its build failed, see the exception above)", this); continue; }
+            if (d == null) { Debug.LogWarning($"GpuFloraLab: {GpuFloraLayout.TreeName(run.tree.species)} seed {run.seed} not placed (its build failed, see the exception above)", this); continue; }
             if (system && j >= 0 && variantOf[j] >= 0)
             {
                 run.variant = variantOf[j];
                 run.rot = rot;
                 run.inst = _treeSystems[run.tree.species].AddInstance(variantOf[j], run.pos, rot, run.tree.scale);
             }
-            if (renderers)
-            {
-                var t = run.tree;
-                var go = new GameObject(GpuFloraLayout.TreeNames[t.species] + " " + run.seed);
-                go.transform.SetParent(_treeRoot.transform, false);
-                go.transform.SetPositionAndRotation(run.pos, rot);
-                go.transform.localScale = Vector3.one * t.scale;
-                go.SetActive(false);   // fields first, then OnEnable builds (here: takes the shared build)
-                var sr = go.AddComponent<ShrubRenderer>();
-                sr.species = run.species;
-                sr.seed = run.seed;
-                if (d != null) sr.SetShared(run.species, d);
-                sr.windCompute = shrubCompute;
-                sr.barkMaterial = treeBarkMaterial;
-                sr.leafMaterial = treeLeafMaterial;
-                sr.ApplySettings(treeSystemSettings);
-                sr.drawEnabled = shrubsEnabled && !SystemPath && TreeDrawn(t.species);
-                sr.debugView = _shrubDebug;
-                sr.occlusionCulling = _occlusion;
-                sr.statsCamera = _cam;
-                go.SetActive(true);
-                run.sr = sr;
-            }
+            run.rot = rot;
+            run.data = d;
+            if (inst0 && run.inst >= 0) _pictures?.Stand(_treeSystems[run.tree.species], run.inst, run.variant, run.pos, rot, run.tree.scale);
+            if (renderers && !SystemPath) StandAlone(run);
             _trees.Add(run);
         }
         watch.Stop();
@@ -1086,20 +1161,47 @@ public partial class GpuFloraLab : MonoBehaviour
         NoteStatus(msg);
     }
 
+    // The old way: a renderer for this tree alone
+    void StandAlone(TreeRun run)
+    {
+        if (shrubCompute == null || treeBarkMaterial == null || treeLeafMaterial == null || _treeRoot == null) return;
+        var t = run.tree;
+        var go = new GameObject(GpuFloraLayout.TreeName(t.species) + " " + run.seed);
+        go.transform.SetParent(_treeRoot.transform, false);
+        go.transform.SetPositionAndRotation(run.pos, run.rot);
+        go.transform.localScale = Vector3.one * t.scale;
+        go.SetActive(false);   // fields first, then OnEnable builds (here: takes the shared build)
+        var sr = go.AddComponent<ShrubRenderer>();
+        sr.species = run.species;
+        sr.seed = run.seed;
+        sr.SetShared(run.species, run.data);
+        sr.windCompute = shrubCompute;
+        sr.barkMaterial = treeBarkMaterial;
+        sr.leafMaterial = treeLeafMaterial;
+        sr.partMaterial = shrubPartMaterial;
+        sr.ApplySettings(treeSystemSettings);
+        sr.drawEnabled = shrubsEnabled && !SystemPath && TreeDrawn(t.species);
+        sr.debugView = _shrubDebug;
+        sr.occlusionCulling = _occlusion;
+        sr.statsCamera = _cam;
+        go.SetActive(true);
+        run.sr = sr;
+    }
+
     float TreeTop(TreeRun t)
     {
-        if (t.sr != null && t.sr.Data != null) return t.pos.y + t.sr.Data.Height * t.tree.scale;
+        if (t.data != null) return t.pos.y + t.data.Height * t.tree.scale;
         var b = t.species != null ? t.species.build : null;
         return t.pos.y + (b != null ? 0.5f * (b.heightRange.x + b.heightRange.y) : 15f) * t.tree.scale;
     }
 
     Vector3 TreeLabelPos(TreeRun t) => new Vector3(t.pos.x, TreeTop(t) + 1f, t.pos.z);
-    string TreeName(TreeRun t) => GpuFloraLayout.TreeNames[t.tree.species] + " seed " + t.seed;
+    string TreeName(TreeRun t) => (t.species != null && t.species == (t.tree.species == 0 ? summerOakSpecies : summerOakCalmSpecies) ? t.species.name : GpuFloraLayout.TreeName(t.tree.species)) + " seed " + t.seed;
     string TreeNoteKey(TreeRun t) => "Trees: " + TreeName(t);
 
     string TreeDamage(TreeRun t)
     {
-        var d = t.sr != null ? t.sr.Data : null;
+        var d = t.data;
         if (d == null) return "damage not known (renderer not built)";
         if (d.ShariStrips == 0 && d.BrokenBranches == 0 && d.JinBranches == 0) return "damage none";
         return $"damage shari {d.ShariStrips}, broken {d.BrokenBranches}, jin {d.JinBranches}";
@@ -1171,6 +1273,7 @@ public partial class GpuFloraLab : MonoBehaviour
 
     void DestroyShrubs()
     {
+        _pictures?.Dispose(); _pictures = null;
         if (_shrubRoot != null) Destroy(_shrubRoot);
         _shrubRoot = null;
         _shrubs.Clear();
@@ -1199,25 +1302,37 @@ public partial class GpuFloraLab : MonoBehaviour
     {
         _hazelSystem?.Tick(Time.deltaTime);
         _brambleSystem?.Tick(Time.deltaTime);
-        foreach (var t in _treeSystems) t?.Tick(Time.deltaTime);
+        _pictures?.Update();   // before the systems: who is far is known this frame
+        for (int i = 0; i < _treeSystems.Length; i++)
+        {
+            var t = _treeSystems[i]; if (t == null) continue; if (GpuFloraLayout.IsBush(i)) t.drawEnabled = shrubsEnabled && SystemPath && TreeDrawn(i) && NearEnough(i);
+            t.Tick(Time.deltaTime);
+        }
     }
 
     void UpdateShrubKeys()
     {
         if (_shrubRoot == null) return;
         if (KeyDown(KeyCode.J)) { shrubsEnabled = !shrubsEnabled; ApplyShrubPath(); }
-        if (KeyDown(KeyCode.F3)) { shrubPath = (GrassLab.ShrubPath)(((int)shrubPath + 1) % 3); ApplyShrubPath(); }
-        if (KeyDown(KeyCode.O)) { oaksDrawn = !oaksDrawn; ApplyShrubPath(); }
+        if (KeyDown(KeyCode.F3) && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))) { farPictures = !farPictures; ApplyShrubPath(); }
+        else if (KeyDown(KeyCode.F3)) { plantPath = (GrassLab.ShrubPath)(((int)plantPath + 1) % 3); ApplyShrubPath(); }
+        if (KeyDown(KeyCode.O))
+        {
+            if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) { oldOaks = !oldOaks; oaksDrawn = true; DestroyShrubs(); SpawnShrubs(); return; }   // built again, as at the start: a short wait
+            oaksDrawn = !oaksDrawn; ApplyShrubPath();
+        }
         if (KeyDown(KeyCode.P)) { pinesDrawn = !pinesDrawn; ApplyShrubPath(); }
         if (KeyDown(KeyCode.V) && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))) { olivesDrawn = !olivesDrawn; ApplyShrubPath(); }   // Task 13
+        if (KeyDown(KeyCode.C) && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))) { newTreesDrawn = !newTreesDrawn; ApplyShrubPath(); }
         // Task 7d A/B (F4 sweep rows: one toggle at a time, the HUD's verts and the GPU ms)
         if (KeyDown(KeyCode.F5)) treeLeafPrep = !treeLeafPrep;
         if (KeyDown(KeyCode.F6)) treeLeafLod = !treeLeafLod;
         if (KeyDown(KeyCode.F7)) treePadCull = !treePadCull;
         if (KeyDown(KeyCode.F8)) treeCheapShadows = !treeCheapShadows;
         UpdateCutKey();   // Shift+B: cut a limb off the nearest oak (Task 7f, GpuFloraLab.Cut.cs)
+        if (KeyDown(KeyCode.F9)) { if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) blobShadows = !blobShadows; else leafBlobs = !leafBlobs; }
         foreach (var t in _treeSystems)
-            if (t != null) { t.leafPrep = treeLeafPrep; t.leafLod = treeLeafLod; t.padCull = treePadCull; t.cheapLeafShadows = treeCheapShadows; }
+            if (t != null) { t.drawBlobs = leafBlobs; t.blobsCast = blobShadows; t.leafPrep = treeLeafPrep; t.leafLod = treeLeafLod; t.padCull = treePadCull; t.cheapLeafShadows = treeCheapShadows; }
         if (KeyDown(KeyCode.K))
         {
             _shrubDebug = (_shrubDebug + 1) % 3;
@@ -1313,12 +1428,18 @@ public partial class GpuFloraLab : MonoBehaviour
         _labLightSaved = false; _labLightApplied = false;
     }
 
+    void OnDestroy()   // after OnDisable: nothing draws them any more
+    {
+        for (int i = 0; i < _newTrees.Length; i++) { TreeGenerator.Release(_newTrees[i]); _newTrees[i] = null; }
+    }
+
     void OnDisable()
     {
         RestoreLabLight();
         NotesDisable();
         _perf?.Dispose(); _perf = null;
         ReleaseFreezeCull();
+        DestroySea();
         if (_freezeLineMat != null) { Destroy(_freezeLineMat); _freezeLineMat = null; }
         DestroyShrubs();
         _sys?.Dispose(); _sys = null;
@@ -1379,7 +1500,7 @@ public partial class GpuFloraLab : MonoBehaviour
         if (showLabels)
         {
             foreach (var r in _beds) Label(r.labelPos, Cap(r.label) + NoteSuffix(r.noteKey), labelDistance, _labelStyle, _shadowStyle);
-            for (int g = 0; g < _plan.groups.Count; g++)
+            for (int g = 0; g < _plan.groups.Count && g < GpuFloraLayout.FirstShoreGroup; g++)
             {
                 var gr = _plan.groups[g];
                 var p = GroupLabelPos(g);
@@ -1389,9 +1510,10 @@ public partial class GpuFloraLab : MonoBehaviour
                 Label(ShrubLabelPos(s), (s.bramble ? "Bramble seed " : "Hazel seed ") + SeedOf(s) + NoteSuffix(ShrubNoteKey(s)), labelDistance, _labelStyle, _shadowStyle);
             foreach (var t in _trees)
                 Label(TreeLabelPos(t), TreeName(t) + NoteSuffix(TreeNoteKey(t)), treeLabelDistance, _labelStyle, _shadowStyle);
+            DrawSeaLabels();
         }
         DrawNotes();
-        string keys = $"0 overview  1-9 groups  Tab next  L labels  U lab light  Y snow {LabSnowText}  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks  P pines  V olives (Shift+V on/off)  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
+        string keys = $"0 overview  1-9 groups  Tab next  L labels  U lab light  Y snow {LabSnowText}  F1 stats  F2 freeze  H occlusion  J shrubs+trees  K shrub debug  F3 shrub path  O oaks (Shift+O {(oldOaks ? "new" : "old")} ones)  P pines  V olives (Shift+V on/off)  C new trees, olives, shrubs (Shift+C on/off)  X sea and pond (Shift+X plants on/off; swim WASD, Space/E up, Q down)  F5-F8 tree leaf prep/LOD/pads/shadows  T thatch  M mixed plot  G gusts  R rebuild  N note  |  WASD, F fly (E/Q), Shift fast, click look, Esc cursor";
         if (!showStats)
         {
             GUI.Label(new Rect(10, Screen.height - 26, Screen.width - 20, 22), keys, _shadowStyle);
@@ -1463,13 +1585,14 @@ public partial class GpuFloraLab : MonoBehaviour
         sb.Append($"grass-type total {total / 1000}k vertices\n");
         sb.Append(ShrubLine());
         TreeLines(sb);
+        sb.Append(SeaLine());
         if (PlantCullFreeze.Active) sb.Append("\ncull frozen (F2): fly out to see what was drawn; F2 releases");
         return sb.ToString();
     }
 
     string ShrubLine()
     {
-        string path = shrubPath == GrassLab.ShrubPath.Renderers ? "renderers" : shrubPath == GrassLab.ShrubPath.SystemMesh ? "system mesh bark" : "system tubes";
+        string path = plantPath == GrassLab.ShrubPath.Renderers ? "renderers" : plantPath == GrassLab.ShrubPath.SystemMesh ? "system mesh bark" : "system tubes";
         string[] dbg = { "off", "branch level", "wind response" };
         if (!shrubsEnabled) return $"7 Shrubs off (J), path {path} (F3)";
         if (!SystemPath)
@@ -1495,15 +1618,18 @@ public partial class GpuFloraLab : MonoBehaviour
     void TreeLines(System.Text.StringBuilder sb)
     {
         if (_trees.Count == 0) { sb.Append("\n8 Oaks / 9 Pines: no trees (species or tree materials missing)"); return; }
-        sb.Append($"\n8 Oaks {(oaksDrawn ? "on" : "off")} (O), 9 Pines {(pinesDrawn ? "on" : "off")} (P), V Olives {(olivesDrawn ? "on" : "off")} (Shift+V), path as the shrubs (F3, J)");
+        sb.Append($"\n8 Oaks {(oaksDrawn ? "on" : "off")} (O), 9 Pines {(pinesDrawn ? "on" : "off")} (P), V Olives {(olivesDrawn ? "on" : "off")} (Shift+V), C New plants {(newTreesDrawn ? "on" : "off")} (Shift+C), path as the shrubs (F3, J)");
         sb.Append($"\ntree leaves: prep {(treeLeafPrep ? "on" : "off")} (F5), LOD {(treeLeafLod ? "on" : "off")} (F6), pads {(treePadCull ? "on" : "off")} (F7), cheap shadows {(treeCheapShadows ? "on" : "off")} (F8)");
+        sb.Append($"\nleaf blobs (beech far away; beech and box shadows) {(leafBlobs ? "on" : "off")} (F9), their shadows {(leafBlobs && blobShadows ? "from blobs" : "from leaves")} (Shift+F9)");
+        if (_pictures != null) sb.Append($"\nfar plants as pictures {(_pictures.on ? "on" : "off")} (Shift+F3): {_pictures.Away} of {_pictures.Plants}" + (_pictures.Waiting > 0 ? $", {_pictures.Waiting} kinds still to be photographed" : ""));
         if (!shrubsEnabled) return;
-        for (int i = 0; i < GpuFloraLayout.TreeSpeciesCount; i++)
+        for (int i = 0; i < GpuFloraLayout.AllTreeSpecies; i++)
         {
             int placed = 0;
             foreach (var t in _trees) if (t.tree.species == i) placed++;
             if (placed == 0) continue;
-            string name = GpuFloraLayout.TreeNames[i].ToLowerInvariant();
+            string name = GpuFloraLayout.TreeName(i).ToLowerInvariant();
+            if (i >= GpuFloraLayout.TreeSpeciesCount && SystemPath && (_treeSystems[i] == null || !_treeSystems[i].drawEnabled || _treeSystems[i].Stats.instancesVisible == 0)) continue;   // many: only those in view
             if (!TreeDrawn(i)) { sb.Append($"\n{name}: off"); continue; }
             int vis; long near, far, shadow, bark;
             string extra = "";

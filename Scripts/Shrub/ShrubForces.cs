@@ -108,7 +108,9 @@ public static class ShrubForces
                 if (mk.Symbol != ShrubBuild.VolumeSymbol || mk.Node < 0 || mk.Node >= nn) continue;
                 int e = endingAt[mk.Node];
                 if (e < 0 || limb[e] < 0) continue;
-                float r = Mathf.Max(0.02f, skel.GetMarkerParam(mk, 0, 0.15f) * fit * s.volumeScale);
+                float grown = skel.GetMarkerParam(mk, 2, 1f);   // V(r, e, grown): r was made this much larger for looks; 0: only for looks
+                if (grown <= 0f) continue;
+                float r = Mathf.Max(0.02f, skel.GetMarkerParam(mk, 0, 0.15f) / grown * fit * s.volumeScale);
                 if (!pts.TryGetValue(limb[e], out var l)) pts[limb[e]] = l = new List<Vector4>();
                 Vector3 q = P[mk.Node];
                 l.Add(new Vector4(q.x, q.y, q.z, r));

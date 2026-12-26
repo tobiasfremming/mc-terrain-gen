@@ -940,6 +940,7 @@ public static class ShrubBuild
             data.Cores = cores;
             data.CoreBind = coreBind;
         }
+        else if (s.leafBlobs && s.leafCrownShade > 0f && !clump) ShrubBlobs.Build(data, s, seed);
         if (grounded.Count > 0)
         {
             var gt = new int[grounded.Count];
@@ -953,6 +954,28 @@ public static class ShrubBuild
     }
 
     // ---- berries and flowers (bramble plan 2026-12-22 Task 3) ----------------------------------------------------
+    // berriesOnTwigs: the twig ends in the outer half of the crown. The share that bears is lowered until the budget holds
+    // them all: the cap in PlaceParts goes by segment order and would leave one side bare.
+    static bool[] OuterTwigs(WSeg[] S, ShrubSegment[] segs, int[] cont, ShrubBuildSettings s, ref float often, out Vector3 mid)
+    {
+        var o = new bool[S.Length];
+        Vector3 lo = Vector3.one * 1e9f, hi = -lo;
+        for (int i = 0; i < S.Length; i++) if (S[i].volumeTwig && cont[i] < 0) { lo = Vector3.Min(lo, segs[i].End); hi = Vector3.Max(hi, segs[i].End); }
+        mid = (lo + hi) * 0.5f; Vector3 half = Vector3.Max((hi - lo) * 0.5f, Vector3.one * 1e-3f);
+        int n = 0;
+        for (int i = 0; i < S.Length; i++)
+        {
+            if (!S[i].volumeTwig || cont[i] >= 0) continue;
+            Vector3 p = segs[i].End - mid;
+            o[i] = new Vector3(p.x / half.x, p.y / half.y, p.z / half.z).sqrMagnitude > 0.3f;
+            if (o[i]) n++;
+        }
+        float each = Mathf.Max(1f, 0.5f * (s.berriesPerCluster.x + s.berriesPerCluster.y)), bloom = Mathf.Clamp01(s.flowerClusterChance);
+        float room = Mathf.Min(bloom > 0f ? s.maxFlowers / (bloom * Mathf.Max(0.05f, s.flowerShare)) : 1e9f, bloom < 1f ? s.maxBerries / (1f - bloom) : 1e9f);
+        often = Mathf.Min(often, 0.95f * room / (each * Mathf.Max(1, n)));
+        return o;
+    }
+
     // A cluster per side-shoot end (a level 1 axis tip that is not a volume twig; with berryMaxLevel 2 also level 2 spur
     // tips) with probability berryClusterChance
     // (the shoot's own RNG, keyed by seed + its sorted segment index, so nothing else's random stream moves): one
@@ -975,12 +998,15 @@ public static class ShrubBuild
         float mixSum = Mathf.Max(1e-6f, mixG + mixR + mixB);
         float Ground(Vector3 p) => groundAt != null ? groundAt(p.x, p.z) : 0f;
         var chain = new List<int>();
+        float often = s.berryClusterChance; Vector3 mid = Vector3.zero;
+        bool[] outer = s.berriesOnTwigs ? OuterTwigs(S, segs, cont, s, ref often, out mid) : null;
         for (int i = 0; i < S.Length; i++)
         {
-            if (S[i].level < 1 || S[i].level > Mathf.Clamp(s.berryMaxLevel, 1, 2) || S[i].volumeTwig || cont[i] >= 0) continue;   // a side-shoot (or spur, berryMaxLevel 2) tip
+            if (outer != null) { if (!outer[i]) continue; }
+            else if (S[i].level < 1 || S[i].level > Mathf.Clamp(s.berryMaxLevel, 1, 2) || S[i].volumeTwig || cont[i] >= 0) continue;   // a side-shoot (or spur, berryMaxLevel 2) tip
             if (S[i].dead || S[i].brokenTip) continue;   // Task 5: dead wood and broken ends bear nothing
             var rng = new LRandom(Hash(seed, 0xBE77u + (uint)i), 0xBE77u + (uint)i);
-            if (rng.NextFloat() >= s.berryClusterChance) continue;
+            if (rng.NextFloat() >= often) continue;
             Vector3 tip = segs[i].End;
             if (tip.y - Ground(tip) < s.partGroundClearance + 0.03f) continue;
             // the shoot behind the tip, tip first
@@ -1016,7 +1042,7 @@ public static class ShrubBuild
                 else if (hk * mixSum < mixG) ripe = rng.Range(0f, 0.15f);
                 else if (hk * mixSum < mixG + mixR) ripe = rng.Range(0.42f, 0.62f);
                 else ripe = rng.Range(0.86f, 1f);
-                Vector3 dir = flower ? (dir0 + Vector3.up * 0.5f).normalized : (dir0 + Vector3.down * (0.35f + 0.9f * ripe)).normalized;
+                Vector3 dir = flower ? (outer != null ? dir0 * 0.5f + (tip - mid).normalized * 0.8f + Vector3.up * 0.5f : dir0 + Vector3.up * 0.5f).normalized : (dir0 + Vector3.down * (0.35f + 0.9f * ripe)).normalized;
                 float stalkLen = rng.Range(Mathf.Min(s.berryStalkLength.x, s.berryStalkLength.y), Mathf.Max(s.berryStalkLength.x, s.berryStalkLength.y)) * (q == 0 ? 0.7f : 1f);
                 float r = flower ? rng.Range(Mathf.Min(s.flowerRadius.x, s.flowerRadius.y), Mathf.Max(s.flowerRadius.x, s.flowerRadius.y))
                                  : rng.Range(Mathf.Min(s.berryRadius.x, s.berryRadius.y), Mathf.Max(s.berryRadius.x, s.berryRadius.y)) * Mathf.Lerp(0.75f, 1f, Mathf.Clamp01(ripe * 2f));

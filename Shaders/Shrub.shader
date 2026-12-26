@@ -1767,8 +1767,16 @@ Shader "MarchingCubes/Shrub"
             return 1.0 - amount * h;
         }
 
+        // Leaf blobs (ShrubBlobs.cs): the same mesh as the whole crown's lumps, lit as its leaves
+        StructuredBuffer<uint2> _ShrubCoreShape;  // a vertex: f16 metres from the middle | unorm8 baked shade | unorm8 how dense; oct normal
+        float4 _ShrubBlob;        // x 1 = blobs, y a leaf (m), z .. w they come in (m)
+        float4 _ShrubBlob2;       // x how much the baked shade dims the sun, y the crown's share of a leaf's normal, z 1 = the shadow: all there
+
         struct ShrubCoreV
         {
+            float3 geoWS;     // blobs: straight out of the lump (normalWS: the light's normal)
+            float3 blob;      // blobs: x a leaf (m), y how dense, z baked shade
+            float3 centre;    // blobs: the middle, world
             float3 posWS;
             float3 normalWS;
             float3 local;    // the vertex on the unit core in the volume's rest frame (the noise moves with the core)
@@ -1776,6 +1784,35 @@ Shader "MarchingCubes/Shrub"
             uint hash;
             float debug;
         };
+
+    #if defined(_SHRUB_INSTANCED)
+        ShrubCoreV ShrubBlobVertex(uint vid, uint ci, ShrubLeaf rec, uint seg, ShrubSegment s, float t, bool prev)
+        {
+            uint2 shape = _ShrubCoreShape[ci * SHRUB_CORE_VERTS + vid];
+            float3 d = ShrubCoreDir(vid);
+            precise float3 rest = rec.localPos + d * f16tof32(shape.x & 0xFFFFu);
+            float4 q0, q1; float3 pivot;
+            ShrubFrame(seg, prev, q0, q1, pivot);
+            precise float3 p = ShrubMovePoint(q0, q1, pivot, s, t, rest);
+            precise float3 pw = ShrubToWorld(p, prev);
+            float4 qt = ShrubFrameAt(q0, q1, t);
+            float dist = distance(ShrubToWorld(rec.localPos, false), _ShrubEye.xyz);
+            ShrubCoreV o;
+            o.posWS = pw;
+            o.centre = ShrubToWorld(ShrubMovePoint(q0, q1, pivot, s, t, rec.localPos), prev);
+            o.normalWS = ShrubToWorldDir(ShrubQRotate(qt, ShrubOctDecode(shape.y)));
+            o.geoWS = ShrubToWorldDir(ShrubQRotate(qt, d));
+            o.local = rest - rec.localPos;
+            o.fade = _ShrubBlob2.z > 0.5 ? 1.0 : smoothstep(_ShrubBlob.z, _ShrubBlob.w, dist);
+            // never leaves under 2.5 pixels: twice as large in whole steps, every blob at a distance of its own
+            float px = 2.5 * (unity_OrthoParams.w > 0.5 ? 1.0 : dist) * 2.0 / max(abs(UNITY_MATRIX_P._m11) * _ScreenParams.y, 1.0);
+            float steps = _ShrubBlob2.z > 0.5 ? 0.0 : max(0.0, floor(log2(max(px / _ShrubBlob.y, 1.0)) + ShrubHash01(rec.rollHash)));
+            o.blob = float3(_ShrubBlob.y * exp2(steps), (shape.x >> 24) * (1.0 / 255.0), ((shape.x >> 16) & 0xFFu) * (1.0 / 255.0));
+            o.hash = rec.rollHash;
+            o.debug = ShrubQAngleOf(ShrubQMul(float4(-q0.xyz, q0.w), q1));
+            return o;
+        }
+    #endif
 
         ShrubCoreV ShrubCoreVertex(ShrubVIn v, bool prev)
         {
@@ -1797,6 +1834,9 @@ Shader "MarchingCubes/Shrub"
             ShrubSegment s = _Segments[seg];
         #endif
             float t = (w >> 20) * (1.0 / 4095.0);
+        #if defined(_SHRUB_INSTANCED)
+            [branch] if (_ShrubBlob.x > 0.5) return ShrubBlobVertex(v.vid, ci, rec, seg, s, t, prev);
+        #endif
             // the takeover: the core grows toward the whole volume as the leaves fade out (the leaves' distance)
             float dist = distance(ShrubToWorld(vol.centreRadius.xyz, false), _ShrubEye.xyz);
             float fade = smoothstep(_ShrubCoreFade.x, max(_ShrubCoreFade.y, _ShrubCoreFade.x + 1e-3), dist);
@@ -1817,6 +1857,7 @@ Shader "MarchingCubes/Shrub"
             o.normalWS = ShrubToWorldDir(nO);
             o.local = d * lump;
             o.fade = fade;
+            o.geoWS = o.normalWS; o.blob = 0.0; o.centre = pw;
             o.hash = vol.hash;
             o.debug = ShrubQAngleOf(ShrubQMul(float4(-q0.xyz, q0.w), q1));
             return o;
@@ -1855,6 +1896,42 @@ Shader "MarchingCubes/Shrub"
             return ShrubCoreLeafNoise(local, hash) - cut + 1e-3;
         }
 
+        // What of a blob's crown one sees at a point of its skin: two layers of separate leaves, each turned its own way, and leaves
+        // deeper in behind them. They come in one by one with the fade, and toward the outline only the separate ones are left,
+        // so its edge is leaves against the sky.
+        struct ShrubBlobHit { precise float cov; uint leaf; float inner; };   // cov <= 0: a gap
+        ShrubBlobHit ShrubBlobAt(float3 local, float3 geoWS, float3 view, uint hash, float cell, float dense, float fade)
+        {
+            ShrubBlobHit o; o.cov = -1.0; o.leaf = 0u; o.inner = 0.0;
+            float3 a = abs(local);
+            uint side = a.y >= max(a.x, a.z) ? 1u : a.x >= a.z ? 0u : 2u;
+            precise float2 uv = (side == 0u ? local.yz : side == 1u ? local.xz : local.xy) / max(cell, 1e-3);
+            side += (side == 0u ? local.x : side == 1u ? local.y : local.z) < 0.0 ? 3u : 0u;
+            float wide = 0.62 * clamp(_WidthRatio, 0.35, 1.0);
+            // one looks through less of a ball toward its edge, and leaves hang in sprays with air between them
+            precise float through = (_ShrubBlob2.z > 0.5 ? 1.5 : 1.12) * saturate(abs(dot(normalize(geoWS), view))) * lerp(0.1, 1.9, smoothstep(0.25, 0.75, ShrubCoreValueNoise(local / max(3.0 * cell, 1e-3) + 17.0, hash)));
+            precise float cover = 1.0 - pow(max(1.0 - dense, 0.01), through);
+            dense = cover;
+            [unroll] for (uint k = 0u; k < 2u; k++)
+            {
+                precise float2 g = uv + k * float2(0.5, 0.41), f = frac(g) - 0.5;
+                int2 c = (int2)floor(g);
+                uint h = (uint)c.x * 0x8DA6B343u ^ (uint)c.y * 0xD8163841u ^ (side + 7u * k + 1u) * 0xCB1AB31Fu ^ hash;
+                precise float sn, cs;
+                sincos(6.2831853 * ShrubHash01(h * 31u + 7u), sn, cs);
+                f -= 0.25 * (float2(ShrubHash01(h * 57u + 3u), ShrubHash01(h * 17u + 5u)) - 0.5);
+                precise float2 q = float2(cs * f.x - sn * f.y, sn * f.x + cs * f.y);
+                precise float cov = wide * (1.0 - q.y * q.y * (1.0 / 0.3844)) - abs(q.x);
+                if (o.cov <= 0.0 && cov > 0.0 && ShrubHash01(h) < dense * fade) { o.cov = cov; o.leaf = h; }
+            }
+            // the rest of the cover the leaves really have
+            precise float gaps = 1.0 - min(1.3333 * wide * 0.62, 0.7) * dense, deep = saturate(1.0 - (1.0 - dense) / (gaps * gaps));
+            int2 i = (int2)floor(uv / 1.3 + 0.37);
+            uint hi = (uint)i.x * 0x8DA6B343u ^ (uint)i.y * 0xD8163841u ^ (side + 23u) * 0xCB1AB31Fu ^ hash;
+            if (o.cov <= 0.0 && ShrubHash01(hi) < deep * saturate(1.5 * fade - 0.5)) { o.cov = 0.01; o.leaf = hi; o.inner = 1.0; }
+            return o;
+        }
+
         // The varyings every camera pass shares (one layout: the same interpolation, so the clips agree).
         struct ShrubCoreVaryings
         {
@@ -1862,8 +1939,10 @@ Shader "MarchingCubes/Shrub"
             float3 posWS : TEXCOORD0;
             float3 normalWS : TEXCOORD1;
             float4 localFade : TEXCOORD2;          // xyz unit-core point, w takeover fade
-            float2 fogDebug : TEXCOORD3;           // x fog, y wind response (debug view)
+            float3 fogDebug : TEXCOORD3;           // x fog, y wind response (debug view), z blobs: the baked shade
             nointerpolation uint hash : TEXCOORD4;
+            nointerpolation float2 leaf : TEXCOORD6;   // blobs: a leaf (m), how dense
+            float3 geoWS : TEXCOORD7;
             float3 prevWS : TEXCOORD5;             // MotionVectors
         };
 
@@ -1874,7 +1953,9 @@ Shader "MarchingCubes/Shrub"
             o.posWS = b.posWS;
             o.normalWS = b.normalWS;
             o.localFade = float4(b.local, b.fade);
-            o.fogDebug = float2(ComputeFogFactor(pcs.z), b.debug);
+            o.fogDebug = float3(ComputeFogFactor(pcs.z), b.debug, b.blob.z);
+            o.leaf = b.blob.xy;
+            o.geoWS = b.geoWS;
             o.hash = b.hash;
             o.prevWS = b.posWS;
             return o;
@@ -1888,9 +1969,17 @@ Shader "MarchingCubes/Shrub"
             return unity_OrthoParams.w > 0.5 ? UNITY_MATRIX_V[2].xyz : normalize(_WorldSpaceCameraPos - posWS);
         }
 
-        void ShrubCoreClip(ShrubCoreVaryings i)
+        ShrubBlobHit ShrubCoreClip(ShrubCoreVaryings i)      // what of a blob is there (nothing for a core)
         {
+            ShrubBlobHit hit = (ShrubBlobHit)0;
+            [branch] if (_ShrubBlob.x > 0.5)
+            {
+                hit = ShrubBlobAt(i.localFade.xyz, i.geoWS, ShrubCoreView(i.posWS), i.hash, i.leaf.x, i.leaf.y, i.localFade.w);
+                clip(hit.cov);
+                return hit;
+            }
             clip(ShrubCoreCover(i.localFade.xyz, i.normalWS, ShrubCoreView(i.posWS), i.hash));
+            return hit;
         }
     #endif
 
@@ -2296,12 +2385,46 @@ Shader "MarchingCubes/Shrub"
                 return half4(rgb, 1.0h);
             }
         #elif defined(_SHRUB_CORE)
+            // A leaf of a blob, by the far leaves' own sums (the last Frag below, far 1): keep the two the same, or a crown
+            // changes brightness where it goes over to blobs
+            half4 ShrubBlobColour(ShrubCoreVaryings i, ShrubBlobHit hit)
+            {
+                float3 posWS = i.posWS, V = ShrubCoreView(posWS), geo = normalize(i.geoWS);
+                Light L = ShrubMainLight(posWS);
+                float3 Ld = L.direction;
+                float h1 = ShrubHash01(hit.leaf * 31u + 17u), h2 = ShrubHash01(hit.leaf * 57u + 3u), h3 = ShrubHash01(hit.leaf * 13u + 29u);
+                bool top = h3 > 0.4;
+                // which way this leaf faces: any, on the side one sees
+                float3 face = normalize(float3(h1, h2, ShrubHash01(hit.leaf * 7u + 41u)) - 0.5 + 1e-3);
+                face = dot(face, V) < 0.0 ? -face : face;
+                float3 n = normalize(lerp(face, normalize(i.normalWS), max((float)_VolumeNormalFar, _ShrubBlob2.y)));
+                half3 base = top ? _LeafTop.rgb : _LeafUnder.rgb;
+                half3 tintL = (half3)(lerp(0.86, 1.12, h1) * lerp(float3(1.0, 1.0, 1.0), float3(1.12, 1.05, 0.7), 0.35 * h2));
+                half3 albedo = base * tintL;
+                albedo = lerp(albedo, _LeafAutumn.rgb * tintL, (half)(h2 < _YellowFrac ? 0.5 * lerp(0.55, 1.0, h1) : 0.0));
+                albedo = lerp(albedo, base * 1.05h, 0.5h);
+                albedo *= (half3)lerp(float3(0.9, 0.9, 0.9), float3(1.75, 1.45, 1.15), 0.04 + 0.4 * h1 * h1);
+                SkyWetAlbedo(SkyWetEven(posWS, geo), 0.25, albedo);
+                half occ = (half)(i.fogDebug.z * lerp(1.0, 0.62, hit.inner));
+                half diffuse = max(saturate(((half)dot(n, Ld) + _Wrap) / (1.0h + _Wrap)), _AmbientFloor);
+                half3 sun = L.color * (L.shadowAttenuation * diffuse);
+                half backlit = (half)saturate(-dot(face, Ld)), forward = (half)pow(saturate(dot(V, -Ld)), 4.0);
+                half3 transCol = saturate(albedo * half3(1.5h, 1.75h, 0.6h) + half3(0.02h, 0.03h, 0.0h));
+                half3 trans = transCol * (_Translucency * (0.65h * backlit + 0.55h * forward)) * (L.shadowAttenuation * lerp(0.6h, 1.0h, occ));
+                float spec = top ? ShrubSpec(n, Ld, V, 0.65, 0.04, MC_NormalVariance(normalize(i.normalWS))) * _LeafSpecular * L.shadowAttenuation * occ : 0.0;
+                half sunOcc = (half)lerp(1.0 - _ShrubBlob2.x, 1.0, (float)occ);
+                half3 rgb = albedo * (sun * sunOcc + SampleSH((half3)n) * occ) + L.color * trans + (half3)(L.color * spec);
+                if (_ShrubDebug > 0.5) rgb = ShrubDebugColour(5.0, i.fogDebug.y) * (0.2h + 0.4h * (half)saturate(dot(n, Ld) * 0.5 + 0.5));
+                return half4(MixFog(rgb, i.fogDebug.x), 1.0h);
+            }
+
             // Shadowed interior foliage: the leaf colours darkened (coreDarken), AO toward the underside, leaf-noise
             // breakup of colour and occlusion, wrap-lit with the main light's shadows (the shell's leaves shadow it),
             // no translucency, no gloss. Past the takeover it lightens toward the whole volume's look.
             half4 Frag(ShrubCoreVaryings i) : SV_Target
             {
-                ShrubCoreClip(i);
+                ShrubBlobHit hit = ShrubCoreClip(i);
+                [branch] if (_ShrubBlob.x > 0.5) return ShrubBlobColour(i, hit);
                 float3 posWS = i.posWS;
                 float3 n = normalize(i.normalWS);
                 Light L = ShrubMainLight(posWS);
@@ -2745,6 +2868,7 @@ Shader "MarchingCubes/Shrub"
                 float3 normalWS : TEXCOORD1;
                 float3 local : TEXCOORD2;
                 nointerpolation uint hash : TEXCOORD3;
+                nointerpolation float2 leaf : TEXCOORD5;
                 nointerpolation float4 light : TEXCOORD4;   // xyz the light's position (w 1) or the direction toward it (w 0)
             };
 
@@ -2758,7 +2882,9 @@ Shader "MarchingCubes/Shrub"
                 float3 lightDir = _LightDirection;
                 float4 light = float4(_LightDirection, 0.0);
             #endif
-                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(b.posWS, b.normalWS, lightDir));
+                // a blob casts as a disc through its middle: the half of its leaves behind that is in shade, as among real leaves
+                if (_ShrubBlob.x > 0.5) b.posWS -= lightDir * dot(b.posWS - b.centre, lightDir);
+                float4 positionCS = TransformWorldToHClip(ApplyShadowBias(b.posWS, _ShrubBlob.x > 0.5 ? 0.0 : b.normalWS, lightDir));
             #if UNITY_REVERSED_Z
                 positionCS.z = min(positionCS.z, UNITY_NEAR_CLIP_VALUE);
             #else
@@ -2767,7 +2893,8 @@ Shader "MarchingCubes/Shrub"
                 Varyings o;
                 o.positionCS = positionCS;
                 o.posWS = b.posWS;
-                o.normalWS = b.normalWS;
+                o.normalWS = b.geoWS;
+                o.leaf = b.blob.xy;
                 o.local = b.local;
                 o.hash = b.hash;
                 o.light = light;
@@ -2777,7 +2904,8 @@ Shader "MarchingCubes/Shrub"
             half4 ShadowFrag(Varyings i) : SV_Target
             {
                 float3 toLight = i.light.w > 0.5 ? normalize(i.light.xyz - i.posWS) : i.light.xyz;
-                clip(ShrubCoreCover(i.local, i.normalWS, toLight, i.hash));
+                if (_ShrubBlob.x > 0.5) clip(ShrubBlobAt(i.local, i.normalWS, toLight, i.hash, i.leaf.x, i.leaf.y, 1.0).cov);
+                else clip(ShrubCoreCover(i.local, i.normalWS, toLight, i.hash));
                 return 0;
             }
         #else
@@ -2966,7 +3094,7 @@ Shader "MarchingCubes/Shrub"
             half4 DepthNormalsFrag(ShrubCoreVaryings i) : SV_Target
             {
                 ShrubCoreClip(i);
-                return MC_DepthNormalsOut(normalize(i.normalWS));
+                return MC_DepthNormalsOut(normalize(_ShrubBlob.x > 0.5 ? i.geoWS : i.normalWS));
             }
         #else
             struct Varyings

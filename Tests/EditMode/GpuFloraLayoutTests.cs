@@ -38,8 +38,11 @@ namespace TerrainGen.Tests
                 for (int k = 0; k < GpuFloraLayout.KindCounts[l]; k++)
                     Assert.IsTrue(seen.Contains(((GpuFloraLayout.Layer)l, k)), $"no bed for {(GpuFloraLayout.Layer)l} {k}");
             }
-            Assert.AreEqual(total, p.beds.Count);
-            Assert.AreEqual(10, p.groups.Count);   // + the olive stand (Task 13)
+            foreach (var n in WildFlowers.Names) Assert.AreEqual(1, p.beds.FindAll(b => b.name == n && b.group == GpuFloraLayout.WildGroup).Count, n);
+            Assert.AreEqual(total + WildFlowers.Names.Length, p.beds.Count);
+            Assert.AreEqual("Wild flowers", p.groups[GpuFloraLayout.WildGroup].name);
+            Assert.AreEqual(16, GpuFloraLayout.FirstShoreGroup);   // with the olive stand (Task 13) and the new trees, olives, shrubs
+            Assert.AreEqual(GpuFloraLayout.FirstShoreGroup + 3 + p.water.Count, p.groups.Count);   // beach, waterline, pond, then one per stand of water plants
             int hazels = 0, brambles = 0;
             foreach (var s in p.shrubs) if (s.bramble) brambles++; else hazels++;
             Assert.AreEqual(6, hazels);
@@ -91,9 +94,10 @@ namespace TerrainGen.Tests
             var all = new List<GpuFloraLayout.Bed>(p.beds) { p.plot };
             foreach (var t in p.trees)
             {
-                string n = GpuFloraLayout.TreeNames[t.species] + " " + t.variant;
-                foreach (var b in all) Assert.IsFalse(GpuFloraLayout.InBed(b, t.pos.x, t.pos.y, GpuFloraLayout.TreeClearance), $"{n} within 6 m of {b.name}");
-                Assert.IsFalse(GpuFloraLayout.OnPath(t.pos.x, t.pos.y, GpuFloraLayout.TreeClearance), $"{n} within 6 m of a path");
+                string n = GpuFloraLayout.TreeName(t.species) + " " + t.variant;
+                float clear = GpuFloraLayout.IsBush(t.species) ? GpuFloraLayout.TreeCrownRadius(t.species, t.variant) * t.scale + GpuFloraLayout.BushClearance : GpuFloraLayout.TreeClearance;
+                foreach (var b in all) Assert.IsFalse(GpuFloraLayout.InBed(b, t.pos.x, t.pos.y, clear), $"{n} within {clear} m of {b.name}");
+                Assert.IsFalse(GpuFloraLayout.OnPath(t.pos.x, t.pos.y, clear), $"{n} within {clear} m of a path");
             }
         }
 
@@ -116,7 +120,18 @@ namespace TerrainGen.Tests
         {
             var p = GpuFloraLayout.Build();
             var n = new int[GpuFloraLayout.TreeSpeciesCount];
-            foreach (var t in p.trees) n[t.species]++;
+            int fresh = 0;
+            foreach (var t in p.trees) if (t.species < n.Length) n[t.species]++; else fresh++;
+            int spots = 0; foreach (var q in GpuFloraLayout.NewPlants) spots += q.spots.Length;
+            Assert.AreEqual(spots, fresh);
+            Assert.AreEqual("New trees", p.groups[10].name);
+            Assert.AreEqual(GpuFloraLayout.NewPlantCount, GpuFloraLayout.NewPlants.Length);
+            var named = new HashSet<string>();
+            foreach (var n2 in GpuFloraLayout.NewPlants)
+            {
+                Assert.IsTrue(named.Add(n2.name), "two plants named " + n2.name);
+                if (n2.book != null) Assert.IsNotNull(PlantBook.Find(n2.book), n2.book); else CollectionAssert.Contains(TreePresets.Names, n2.preset);
+            }
             CollectionAssert.AreEqual(GpuFloraLayout.TreeCounts, n);
             Assert.AreEqual("Oaks", p.groups[7].name);
             Assert.AreEqual("Pines", p.groups[8].name);
@@ -134,14 +149,14 @@ namespace TerrainGen.Tests
             foreach (var t in p.trees)
             {
                 Assert.LessOrEqual(Mathf.Abs(t.pos.x), GpuFloraLayout.FieldHalf - 4f);
-                Assert.LessOrEqual(Mathf.Abs(t.pos.y), GpuFloraLayout.FieldHalf - 4f);
+                Assert.That(t.pos.y, Is.InRange(-GpuFloraLayout.FieldHalf + 4f, GpuFloraLayout.FieldNorth - 4f));
                 Assert.LessOrEqual(Mathf.Abs(t.pos.x) + 0.8f * GpuFloraLayout.TreeCrownRadius(t.species, t.variant) * t.scale, GpuFloraLayout.FieldHalf + 1e-3f);
                 Assert.That(t.scale, Is.InRange(GpuFloraLayout.TreeScaleMin, GpuFloraLayout.TreeScaleMax));
                 lo = Mathf.Min(lo, t.scale); hi = Mathf.Max(hi, t.scale);
             }
             Assert.Greater(hi - lo, 0.4f, "scales spread");
             var lab = new GameObject("lab").AddComponent<GpuFloraLab>();
-            try { Assert.GreaterOrEqual(lab.FieldHalfExtent, GpuFloraLayout.FieldHalf, "the lab's default ground holds the grove"); }
+            try { Assert.GreaterOrEqual(lab.FieldHalfExtent, GpuFloraLayout.FieldHalf, "the lab's default ground holds the grove"); Assert.GreaterOrEqual(lab.FieldHalfExtent + lab.tilesNorth * lab.tileSize, GpuFloraLayout.FieldNorth); }
             finally { Object.DestroyImmediate(lab.gameObject); }
         }
 

@@ -344,6 +344,8 @@ public class ShrubBuildSettings
     [Range(0f, 1f)] public float berryClusterChance = 0f;
     [Tooltip("Deepest grammar level whose axis tips may carry a cluster: 1 = side-shoot ends only (default); 2 also the short fruiting spurs a grammar grows off its side shoots (bramble: side clusters along the laterals). Volume twigs never carry one.")]
     [Range(1, 2)] public int berryMaxLevel = 1;
+    [Tooltip("The clusters sit on the ends of the leafy twigs on the outside of the crown, where they show, in place of the side-shoot ends (berryMaxLevel is then not read). For the generated plants (PlantBook), whose shoots end inside their leaves.")]
+    public bool berriesOnTwigs = false;
     [Tooltip("Berries / flowers per cluster: one terminal at the shoot tip, the rest on their stalks along the last clusterLength of the shoot.")]
     public Vector2Int berriesPerCluster = new Vector2Int(3, 8);
     [Tooltip("Metres of shoot behind the tip the cluster spreads over (after the height fit).")]
@@ -401,6 +403,12 @@ public class ShrubBuildSettings
     public Vector3 coreThinning = new Vector3(18f, 55f, 0.55f);
     [Tooltip("Share of the leaf shadow casters dropped (by thinning rank) while the core is on: the core casts the volume's shadow.")]
     [Range(0f, 0.9f)] public float coreShadowThin = 0.5f;
+
+    [Header("Leaf blobs (ShrubBlobs; needs leafCrownShade)")]
+    [Tooltip("The crown a second time as lumpy balls round its leaves: they cast the leaves' shadows, and far away stand for the leaves (ShrubSystemSettings.blobFrom).")] public bool leafBlobs;
+    [Tooltip("Off: they only cast. A small plant's few far leaves are cheaper than they are.")] public bool blobsSeen = true;
+    [Tooltip("Radius of a ball, as a share of the plant's height.")] [Range(0.02f, 0.3f)] public float blobSize = 0.065f;
+    [Tooltip("How closed the balls are, times what the leaves in them cover.")] [Range(0.1f, 4f)] public float blobDensity = 1f;
 
     // GPU trees plan (2026-12-23, Task 2). Every knob below defaults to OFF: the bark rings stay on their old arithmetic
     // (ShrubTrunk; hazel and bramble bit-identical). Mesh bark only (the tube path stays round).
@@ -1065,6 +1073,16 @@ public static class ShrubLook
         var b = sp.build;
         m.SetVector(kCoreFade, new Vector4(b.coreTakeover.x, Mathf.Max(b.coreTakeover.y, b.coreTakeover.x + 0.01f), Mathf.Clamp(b.coreFarScale, 0.05f, 1.5f), 0f));
         m.SetVector(kCoreLook, new Vector4(Mathf.Clamp01(b.coreDarken), Mathf.Clamp01(b.coreAo), Mathf.Clamp01(b.coreEdge), Mathf.Max(0.5f, b.coreNoiseCells)));
+    }
+
+    static readonly int kBlob = Shader.PropertyToID("_ShrubBlob"), kBlob2 = Shader.PropertyToID("_ShrubBlob2");
+    // Leaf blobs (ShrubBlobs): from .. to, metres, they come in; shadow: always all there, cut in larger leaves (a shadow map's texel)
+    public static void SetBlobs(MaterialPropertyBlock m, ShrubSpecies sp, float from, float to, bool shadow)
+    {
+        Vector2 blade = sp.build.bladeLength; Vector4 cloud = CloudVector(sp);
+        float leaf = Mathf.Max(0.01f, 0.5f * (blade.x + blade.y));
+        m.SetVector(kBlob, new Vector4(1f, shadow ? Mathf.Max(1.4f * leaf, 0.08f) : leaf, from, Mathf.Max(to, from + 0.01f)));
+        m.SetVector(kBlob2, new Vector4(cloud.y, sp.build.crownNormalBlend, shadow ? 1f : 0f, 0f));
     }
 
     public static void SetParts(MaterialPropertyBlock m, ShrubSpecies sp)

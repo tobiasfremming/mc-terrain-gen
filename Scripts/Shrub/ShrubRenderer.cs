@@ -371,15 +371,15 @@ public class ShrubRenderer : MonoBehaviour
             _mpbPartNear = new MaterialPropertyBlock(); _mpbPartFar = new MaterialPropertyBlock(); _mpbPartShadow = new MaterialPropertyBlock();
         }
 
-        if (_data.Cores.Length > 0 && coreMaterial == null)
+        if (Cores.Length > 0 && coreMaterial == null)
             Debug.LogWarning($"ShrubRenderer {name}: the species is built with a leaf shell but coreMaterial is empty (Materials/ShrubCore.mat): its cores are not drawn", this);
-        if (_data.Cores.Length > 0 && coreMaterial != null)
+        if (Cores.Length > 0 && coreMaterial != null)
         {
             if (!coreMaterial.IsKeywordEnabled("_SHRUB_CORE"))
                 Debug.LogWarning($"ShrubRenderer {name}: coreMaterial has no _SHRUB_CORE keyword (Materials/ShrubCore.mat)", this);
-            int nc = _data.Cores.Length;
+            int nc = Cores.Length;
             _cores = new GraphicsBuffer(GraphicsBuffer.Target.Structured, nc, ShrubLeaf.Stride);
-            _cores.SetData(_data.Cores);
+            _cores.SetData(Cores);
             _coreBind = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _data.CoreBind.Length, 4);
             _coreBind.SetData(_data.CoreBind);
             _coreVisible = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 3 * nc, 4);
@@ -479,7 +479,8 @@ public class ShrubRenderer : MonoBehaviour
     bool PartsActive => _parts != null && partMaterial != null;
     // Built with a leaf shell (cores in the data): the species' core thinning / takeover / shadow thinning apply (also
     // when the core material is missing), and the cores draw when they have a material.
-    bool ShellOn => _data != null && _data.Cores.Length > 0;
+    ShrubLeaf[] Cores => _data.Blobs ? System.Array.Empty<ShrubLeaf>() : _data.Cores;   // leaf blobs are ShrubSystem's only: here the leaves stay
+    bool ShellOn => _data != null && Cores.Length > 0;
     bool CoresActive => _cores != null && coreMaterial != null;
     bool CardsActive => _cards != null;
 
@@ -691,7 +692,7 @@ public class ShrubRenderer : MonoBehaviour
         // never thinned (rank 0) nor handed over (_ShrubCoreCull 0), near / far / shadow lists of the core meshes
         if (CoresActive)
         {
-            int nc = _data.Cores.Length;
+            int nc = Cores.Length;
             cmd.SetComputeIntParam(cs, kLeafCount, nc);
             _i4Core[0] = ShrubCore.NearIndexCount; _i4Core[1] = ShrubCore.FarIndexCount; _i4Core[2] = ShrubCore.NearIndexCount; _i4Core[3] = 0;
             cmd.SetComputeIntParams(cs, kIndexCounts, _i4Core);   // cached (params would allocate per call)
@@ -1008,7 +1009,7 @@ public class ShrubRenderer : MonoBehaviour
     // Volume cores: near (42 vertices) + far (26) camera lists without shadows, then the casters (far mesh); keys 2 and 3.
     void DrawCores(RenderParams rp, Vector3 eye, Matrix4x4 o2w, Matrix4x4 w2o)
     {
-        int nc = _data.Cores.Length;
+        int nc = Cores.Length;
         void Bind(MaterialPropertyBlock m, int region)
         {
             SetCommon(m, eye, o2w, w2o);

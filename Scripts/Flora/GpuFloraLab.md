@@ -19,7 +19,13 @@ Open the scene and press Play. The camera starts flying over the garden (the ove
 | F1 | stats: GPU ms (GrassLabPerf), visible plants and vertices per group, shrubs, one line per tree species |
 | F2 | freeze cull (yellow frustum), H Hi-Z occlusion (grass + shrubs) |
 | J / K / F3 | shrubs and trees on/off, shrub debug view, shrub path (renderers -> system mesh -> system tubes; trees follow) |
+| F9 / Shift+F9 | leaf blobs of the beech and the box on/off / their shadows from the blobs or from the leaves |
+| Shift+F3 | far plants as pictures on/off. The path is now `system mesh` from the start (`plantPath`); the renderers of F3 are built when first asked for |
 | O / P | oaks / pines on/off (A/B a tree set for GPU ms in F1) |
+| C / Shift+C | jump to the new trees (north-west), new olives of four ages (north-east), new shrubs (east bush strip), then the plants of `PlantBook` north of the old garden: more trees on both sides, more shrubs along the path, 34 wild flowers (`WildFlowers`), in turn / draw them on, off |
+| X / Shift+X | the sea side in turn: beach, waterline, pond, then each stand of water plants / water plants on, off |
+| in the water | WASD swim where you look, Space or E up, Q down, Shift faster; walk out where it is shallow; F flies |
+| Shift+O | the old oaks and high-crowned pine (OakTree, PineHighCrown: leaf-cluster cards) or the new (SummerOak, PineHighCrownSprays: separate leaves and needle sprays; default) in the same places; builds the shrubs and trees again (a short wait) |
 | T / M / G | thatch, mixed-meadow plot, gust particles |
 | Y | lab snow on the trees (`labSnow`, Task 7k): off / 0 / 4 / 12 / 25 kg/m2 per tree instance (ShrubSystem.SetSnow, system path); off = the global `_TreeSnow` |
 | R | rebuild every bed and the plot from the current assets (inspector edits of a layer asset show up) |
@@ -39,7 +45,33 @@ Notes go to `<project>/Captures/PlantNotes/notes.txt` (append-only, never rewrit
 the GUI in `shots/NNNN.png`, the camera position and the lab toggles. The agent reads that file and marks a note handled
 by adding a line `#NNNN what was done` to `done.txt` in the same folder; the lab rereads both every 3 s.
 
+## Sea, pond and water plants (X)
+Behind the start view the lawn runs down a beach into a bay (sea level -2 m, 13 m deep; walk in, float from 1.45 m of water,
+dive). Plan and ground: `GpuFloraLayout.Shore.cs` (pure; `Shore(x, z, h)` turns the rolling height into beach, sea floor
+and pond, one slope with no step). Lab side: `GpuFloraLab.Sea.cs`. Water: one `GemsWater` for sea and pond
+(level map `GpuFloraLayout.StillLevel`), values as in GemsWaterLab; the land is an island. `SeaLight` gives plants and bed
+their colours under water. Swimming: `LabSwimmer` beside `GrassLabController`.
+
+| Stand | Depth (m) | How |
+|---|---|---|
+| Pondweed, water lilies (pond) | 0.5-1.7 | GPU scatter / placed on the surface with stalks to the mud |
+| Bladder wrack | 0.15-2.6 | on boulders |
+| Sea lettuce, eelgrass, red feather weed | 0.45-3.4, 1.6-6, 3-9 | GPU scatter in patches |
+| Kelp forest | 6.5-15 | GPU scatter, grows to the surface, its top lies along under it |
+| Anemones, soft coral, tube sponges, sea fans, staghorn coral | 3-15 | on boulders |
+
+`WaterPlantSystem` draws them the way the grass is drawn (32-byte records, one compute for scatter and cull with Hi-Z,
+indirect draws, three levels of detail + a shadow bin); shapes in `WaterPlantMeshes`, growth, sway, colours and distances per
+kind in `Config/WaterPlants/WaterPlants.asset` (press R after an edit). The water moves them (`SeaSurge`, `SeaFlow`
+in `Shaders/WaterPlantCommon.hlsl`): GemsWater's long waves plus a 6 s swell, as strong as the smoothed wind. A stand out of its plants' range is not dispatched. Waterline: two reed beds (straw layer
+"dry reed" and "reed plume", 2.3 x the height) and two kept, labelled places: bald cypress (pond), mangrove (shore).
+Tests: `Tests/EditMode/GpuFloraSeaTests.cs`.
+
 ## Layout (`GpuFloraLayout.Build`)
+Across the garden: the meadow beds in the middle, bushes in a strip on each side (hazel and bramble west, the new shrubs
+east), the trees outside them (oaks and new trees west; pines, olives and new olives east), the sea to the south. The text
+below is older where it differs, and so is `gpu_floralab_layout.py` (it does not know the bush strips or the shore).
+
 A trial field along a gently meandering north-south path (thatch only, no tall grass) with three cross paths. West of
 the path, south to north: **Flowers** (8 beds), **Straws** (5), **Hanging-head straws** (3). East: **Weeds** (5),
 **Cereal stands** (wheat, rye, barley, bearded wheat, wild oat; larger beds), the **Mixed meadow** plot (every GrassLab

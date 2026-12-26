@@ -18,7 +18,7 @@ build, _, own = api['species_files'](os.path.abspath(a.species)); os.environ['SH
 rsp = [l.strip() for l in open(os.path.join(SH, 'h.rsp'), encoding='utf-8') if l.strip()]
 rsp = [os.path.join(H, 'Program.cs') if l == 'Program.cs' else '/out:' + os.path.join(O, 'tg.dll') if l.startswith('/out:') else '/nologo /target:exe /langversion:9 /nowarn:CS0618,CS0649' if l.startswith('/nologo') else l for l in rsp]
 rsp = [' '.join(p for p in l.split() if not p.startswith('/out:')) if l.startswith('/nologo') else l for l in rsp] + ['/out:"' + os.path.join(O, 'tg.dll') + '"']
-rsp += ['"' + p + '"' for p in glob.glob(os.path.join(H, '..', '..', '..', 'Scripts', 'TreeGen', '*.cs')) if not p.endswith('TreeLab.cs')]
+rsp += ['"' + p + '"' for p in glob.glob(os.path.join(H, '..', '..', '..', 'Scripts', 'TreeGen', '*.cs')) if not p.endswith(('TreeLab.cs', 'TreeColliders.cs'))]   # those two need Scripts/Wood
 if a.tests:
     T = os.path.join(H, '..', '..', '..'); P = os.environ.get('UNITY_PROJECT', os.path.join(T, '..', '..'))
     nunit = glob.glob(os.path.join(P, 'Library', 'PackageCache', 'com.unity.ext.nunit*', '**', 'nunit.framework.dll'), recursive=True)[0]

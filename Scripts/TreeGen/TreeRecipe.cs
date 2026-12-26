@@ -15,6 +15,7 @@ public class TreeRecipe
     public TreeTrunk trunk = TreeTrunk.Single;
     public TreeLayout layout = TreeLayout.Spiral;
     public TreeTwigs twigs = TreeTwigs.Leafy;
+    [Tooltip("Bark, leaves and colours: the species asset with this name (Config/Shrub/NewOlive ...). Empty: the lab's template.")] public string look = "";
 
     [Header("Size and age")]
     [Tooltip("Full-grown height, metres.")] [Range(1f, 40f)] public float height = 10f;
@@ -93,6 +94,7 @@ public class TreeRecipe
         r.twist = twist * (0.63f + 0.37f * mature + 0.3f * old);
         r.bend = bend * (0.51f + 0.49f * mature + 0.21f * old);
         r.droop = Mathf.Clamp01(droop + 0.09f * old);
+        r.leafSize = leafSize * height / r.height;   // a young tree has leaves as large as an old one's
         r.foliage = foliage * (0.8f + 0.2f * mature) * (1f - 0.3f * old);
         return r;
     }
