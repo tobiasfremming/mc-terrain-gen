@@ -32,6 +32,7 @@ Shader "MarchingCubes/SkyPrecip"
             float4 _PrSandLight;    // rgb what the dust round the camera sends to the eye, w what it takes of a grain's light (1 / m)
             float4 _PrSandRun;      // xy the way the sand goes, z how far it has gone (m), w how fast it goes on the whole (m/s)
             float4 _SnowVeil;       // w how much it snows
+            float4 _PrWhite;        // in a snowstorm: x 0..1 how thick it is here, y what it takes of a flake (1 / m); _PrSandLight is then the light of the blown snow
 
             static float s_grow = 0.0;     // px a quad reaches beyond the thing it shows, for FragMark
             struct Varyings
@@ -49,6 +50,8 @@ Shader "MarchingCubes/SkyPrecip"
             }
             float HG(float mu, float g) { float q = max(0.001, 1.0 + g * g - 2.0 * g * mu); return (1.0 - g * g) / (4.0 * PI * q * sqrt(q)); }
 
+            float LastOf(SkyDrop p) { return saturate(4.0 * (lerp(3.0, 7.0, Rand(p.seed, 28)) - p.age)); }      // PrLife of SkyPrecip.compute: they go softly
+
             // Sand has the light of the dust it flies in: a little lighter or darker than what is behind it, and bright only towards the sun. Most of it is too fine to be seen one by
             // one: a fifth of the particles are sheets of some twenty grains each (Grains). It comes in gusts that race by. A grain is a few times as long as it is wide: never a line
             #define SHEET 0.105
@@ -64,7 +67,7 @@ Shader "MarchingCubes/SkyPrecip"
                 float2 bent = p.pos.xz - clamp(0.45 * (p.vel.xz - _PrSandRun.xy * _PrSandRun.w), -7.0, 7.0);      // the bands bend where the wind does
                 float2 g = float2(dot(bent, _PrSandRun.xy) - _PrSandRun.z, dot(bent, float2(-_PrSandRun.y, _PrSandRun.x))); float h = p.pos.y;
                 float gust = sin(0.31 * g.x + 1.3 * sin(0.23 * g.y + 0.4 * h)) + sin(0.83 * g.y + 1.7 * h + 1.5 * sin(0.17 * g.x)) + 0.7 * sin(0.67 * g.x - 0.59 * g.y + 1.1 * h); gust = 1.15 * smoothstep(-0.5, 1.5, gust);      // in clumps, with thin air between them
-                alpha *= puff ? 0.12 * smoothstep(0.0, 0.25, age) * (1.0 - smoothstep(0.5, 1.0, age)) * smoothstep(2.5, 6.0, dist) : gust * saturate(p.age * 10.0) * (sheet ? 0.95 * smoothstep(1.0, 2.6, dist) : big ? 0.35 * smoothstep(0.5, 1.4, dist) : 0.95 * min(1.0, size / wide) * smoothstep(0.4, 1.0, dist));
+                alpha *= puff ? 0.12 * smoothstep(0.0, 0.25, age) * (1.0 - smoothstep(0.5, 1.0, age)) * smoothstep(2.5, 6.0, dist) : gust * saturate(p.age * 10.0) * LastOf(p) * (sheet ? 0.95 * smoothstep(1.0, 2.6, dist) : big ? 0.35 * smoothstep(0.5, 1.4, dist) : 0.95 * min(1.0, size / wide) * smoothstep(0.4, 1.0, dist));
                 float sun = pow(saturate(dot(-V, GetMainLight().direction)), 8.0), light = (puff ? 1.0 : sheet ? 1.1 : Rand(iid, 15) < 0.3 ? 0.5 : lerp(1.1, 1.9, Rand(iid, 16))) * (1.0 + 0.9 * sun);
                 corner *= 1.0 + s_grow * pixel / float2(wide, along); Varyings o; float3 at = p.pos + S * (corner.x * wide) + A * (corner.y * along);
                 o.positionCS = alpha > (sheet ? 0.05 : 0.002) ? TransformWorldToHClip(at) : float4(2.0, 2.0, 2.0, 1.0); o.color = half4(_PrSandLight.rgb * light * alpha, alpha);
@@ -90,11 +93,12 @@ Shader "MarchingCubes/SkyPrecip"
                 float3 across = v - V * dot(v, V); float speed = length(across), blur = 0.15 * speed * _PrDraw.z;      // m a flake moves while the shutter is open
                 float3 A = speed > 0.05 ? across / speed : normalize(UNITY_MATRIX_V[1].xyz), S = normalize(cross(A, V)); float along = sheet ? wide : wide + min(blur, 4.0 * wide);
                 float2 centre = _PrNear.xz + _PrAhead.xz * half_, off = abs(p.pos.xz - centre) / half_;
-                float alpha = (1.0 - smoothstep(0.70, 1.0, max(off.x, off.y))) * saturate(p.age * (sheet ? 2.0 : 8.0)) * saturate((_PrDraw.x - iid) / max(1.0, 0.06 * _PrDraw.x)) * _PrCamera.w;
+                float alpha = (1.0 - smoothstep(0.70, 1.0, max(off.x, off.y))) * saturate(p.age * (sheet ? 2.0 : 8.0)) * LastOf(p) * saturate((_PrDraw.x - iid) / max(1.0, 0.06 * _PrDraw.x)) * _PrCamera.w;
                 alpha *= sheet ? 0.9 * smoothstep(8.0, 13.0, dist) * _PrNear.w : big ? 0.38 * smoothstep(0.7, 1.6, dist) : 0.92 * min(1.0, size / wide) * lerp(1.0, wide / along, 0.6) * smoothstep(0.5, 1.6, dist);
                 Light sun = GetMainLight(); sun.color *= SkySunShadow(p.pos);
                 half3 light = (half3)((0.6 * _PrUpLight.rgb + 0.4 * _PrSideLight.rgb) * _PrLight) + sun.color * (half)(_PrSunLight * (0.12 + 1.2 * HG(dot(-V, sun.direction), 0.30))) + (half3)(_SkyFlash.rgb * _SkyExposure.x * 0.55);
                 light = lerp(light, dot(light, half3(0.2126, 0.7152, 0.0722)), 0.6h) * 1.85h;      // snow is white, not the blue of the sky
+                [branch] if (_PrWhite.x > 0.0) { alpha *= lerp(1.0, exp(-_PrWhite.y * dist), _PrWhite.x); light = lerp(light, (half3)_PrSandLight.rgb * (half)lerp(1.25, 1.75, Rand(p.seed, 26)), (half)_PrWhite.x); }      // with the snow it flies in, only lighter
                 corner *= 1.0 + s_grow * pixel / float2(wide, along); Varyings o; o.positionCS = alpha > 0.002 && p.age >= 0.0 ? TransformWorldToHClip(p.pos + S * (corner.x * wide) + A * (corner.y * along)) : float4(2.0, 2.0, 2.0, 1.0);
                 o.color = half4(light * alpha, alpha); o.uv = corner;
                 o.shape = half3(sheet ? 5.0 : big ? 6.0 : 1.0, wide / pixel, sheet ? floor(200.0 * Rand(p.seed, 10)) + 0.99 * saturate(blur / 0.12) : turn); return o;
@@ -179,12 +183,17 @@ Shader "MarchingCubes/SkyPrecip"
 
             // Temporal anti-aliasing blends a new picture in at a tenth. What moves by itself and has no motion vector keeps that tenth: a flake, grain or drop of a pixel or two is as
             // good as gone. So where one is seen this writes a motion vector that points out of the picture (forward, in screen widths): there URP's TAA (Medium and better) takes the new
-            // picture whole, and the next one, without the flake, clamps it away again. One pixel wider, for TAA takes the vector of the nearest of nine. SkyPrecip.Mark draws it.
-            Varyings VertMark(uint vid : SV_VertexID, uint iid : SV_InstanceID) { s_grow = 1.2; return Vert(vid, iid); }
+            // picture whole, and the next one, without the flake, clamps it away again. In a snowstorm only some of the flakes: else half the picture would be without anti-aliasing, and trees and grass would shimmer. The others blur into the driven snow. One pixel wider, for TAA takes the vector of the nearest of nine. SkyPrecip.Mark draws it.
+            Varyings VertMark(uint vid : SV_VertexID, uint iid : SV_InstanceID) 
+            {
+                s_grow = 1.2; Varyings o = Vert(vid, iid);
+                [branch] if (_PrWhite.x > 0.0) { float keep = o.shape.x > 4.5 && o.shape.x < 5.5 ? 0.12 : 0.5; if (Rand(iid, 27) > lerp(1.0, keep, _PrWhite.x)) o.positionCS = float4(2.0, 2.0, 2.0, 1.0); }
+                return o;
+            }
             float4 FragMark(Varyings i) : SV_Target
             {
-                clip(i.color.a - 0.04); float px = i.shape.y, on;
-                [branch] if (i.shape.x > 4.5 && i.shape.x < 5.5) on = Flakes(i.uv, px, i.shape.z, 1.2);
+                bool flake = i.shape.x > 0.5 && i.shape.x < 1.5 || i.shape.x > 5.5; clip(i.color.a - (flake ? lerp(0.10, 0.30, _PrWhite.x) : lerp(0.04, 0.30, _PrWhite.x))); float px = i.shape.y, on;
+                [branch] if (i.shape.x > 4.5 && i.shape.x < 5.5) { on = Flakes(i.uv, px, i.shape.z, 1.2); on = min(on, on * i.color.a - 0.30 * (1.0 - _PrWhite.x)); }      // only flakes one sees well: with the faint ones half the picture would be marked in heavy snow
                 else if (i.shape.x > 3.5 && i.shape.x < 4.5) on = Grains(i.uv, px, i.shape.z, 1.2).x;
                 else if (i.shape.x > 2.5 && i.shape.x < 3.5) on = 0.0;                     // puffs are soft: they need no help
                 else if (i.shape.x < 0.5) on = i.shape.z < 0.5 ? 1.0 : 0.0;                // half the drops: whole rain would be far heavier than it was

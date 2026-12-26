@@ -1701,6 +1701,7 @@ Shader "MarchingCubes/Grass"
             // snow: what CSCull worked out for the first blade (Snow/SnowGrass.hlsl)
             SnowOnGrass snow = (SnowOnGrass)0;
             [branch] if (_SnowHere.w > 0.0) { snow = SnowOnGrassRead(_BladeSnow[entry & ~GRASS_SECOND_BLADE]); heightScale *= snow.height; }
+            float buried = snow.lift * GrassBladeHeight(b);      // m: in a drift the root stands in its surface
 
             float ao = GrassBladeAO(b);
             float3 up = GrassUnpackOct(b.upOct);
@@ -1725,7 +1726,7 @@ Shader "MarchingCubes/Grass"
             float lean = asin(GrassBladeTilt(b)), arch = GrassBladeBend(b); float4 load = float4(0.0, 0.0, 0.0, 1.0);
             [branch] if (_SnowHere.w > 0.0) { float3 d = tiltDir; SnowBends(snow, up, d, lean, arch, load); tiltDir = d; }
             GrassBladeParams bp;
-            bp.root = b.pos;
+            bp.root = b.pos; [branch] if (buried > 0.0) bp.root.y += buried;
             bp.up = up;
             bp.facingDir = facingDir;
             bp.tiltDir = tiltDir;

@@ -45,8 +45,8 @@ public sealed class SnowLabPanel : MonoBehaviour
         GUI.Label(new Rect(b.x + 236f, b.y + 83f, 60f, 22f), now.ToString("0.0") + " cm");
         if (Mathf.Abs(n - now) > 1e-4f) SnowSystem.HandSand = n;
         if (hand >= 0f && GUI.Button(new Rect(b.x + 298f, b.y + 83f, 64f, 22f), "storm")) SnowSystem.HandSand = -1f;
-        if (snow.Sand <= 0f) return;
-        // the deepest drift of sand round here
+        if (snow.Sand <= 0f && snow.Heaped <= 0f) return;
+        // the deepest drift of a storm round here
         if (GUI.Button(new Rect(b.x + 8f, b.y - 26f, 90f, 22f), "find drift")) snow.FindDrift((p, d, way) => _drift = d <= 0f ? "none" : $"{100f * d:0} cm at x {p.x:0.0}, z {p.z:0.0}, wind to {Mathf.Repeat(Mathf.Atan2(way.x, way.y) * Mathf.Rad2Deg, 360f):0} deg");
         GUI.Label(new Rect(b.x + 104f, b.y - 26f, 262f, 22f), _drift);
     }

@@ -108,6 +108,28 @@ namespace TerrainGen.Tests
             Assert.Greater(dry, 0.4f, "a storm over the desert"); Assert.Less(wet, 0.05f, "none over the wet land"); Assert.AreEqual(0f, off, "switched off"); Assert.IsTrue(same, "dust changes no rain and no thunder");
         }
 
+        // Mild wood of the World scene, 20 January: little rain, but cool enough for an oak wood, two km from a desert. The wind brought a dust of 0.21 over it (one saw 350 m); under 0.1 nothing is drawn.
+        [Test]
+        public void Dust_IsNotRaisedOverAWood_AndSettlesThere()
+        {
+            Assert.Greater(WeatherClimate.Grown(0.19f, 7.1f, 12.3f), 0.9f, "Mild wood"); Assert.Less(WeatherClimate.Grown(0.14f, 7.5f, 12f), 0.05f, "the desert south of it"); Assert.Less(WeatherClimate.Grown(0.19f, 24f, 4f), 0.05f, "as much rain in the heat is a desert");
+            // the west a desert, the east half with a little more rain, all of it cool
+            const int w = 256, h = 143; float[] Of(Func<int, float> v) { var a = new float[w * h]; for (int c = 0; c < a.Length; c++) a[c] = v(c % w); return a; }
+            var map = new WindMapData { width = w, height = h, seaLevel = 0.67f, worldScale = 1.75f, maxCoastDistance = 0.35f, settingsHash = 9, elevation = Of(x => 0.69f), coast = Of(x => 1f), pressure = Of(x => 0.5f + 0.1f * Mathf.Sin(x * 0.05f)),
+                temperature = Of(x => 0.6f), precipitation = Of(x => x < w / 2 ? 0.10f : 0.21f), vapour = Of(x => 0.4f) };
+            var p = new WindParams { dustWind = 4f }; var m = new WindModel(map, p); var sim = new WeatherSim(m); var o = new WeatherMap(m.world.w, m.world.h); sim.Start(10 * p.DaySeconds, o); float desert = 0f, wood = 0f, border = 0f; int woods = 0;
+            for (int s = 0; s < 200; s++)
+            {
+                while (!sim.Work(o)) { }
+                for (int c = 0; c < o.dust.Length; c++)
+                {
+                    int x = c % o.w; if (m.weather.cells[c].dusty > 0.95f) desert = Mathf.Max(desert, o.dust[c]); if (m.weather.cells[c].grown < 0.95f) continue;
+                    if (x < o.w / 2 + 16) border = Mathf.Max(border, o.dust[c]); else { wood = Mathf.Max(wood, o.dust[c]); woods++; }
+                }
+            }
+            Assert.Greater(desert, 0.6f, "the desert has its storms"); Assert.Greater(woods, 0); Assert.Greater(border, 0f, "a little drifts over the edge"); Assert.Less(wood, 0.1f, "8 km into the wood");
+        }
+
         [Test]
         public void Dust_AHaboobNeedsThunder()
         {

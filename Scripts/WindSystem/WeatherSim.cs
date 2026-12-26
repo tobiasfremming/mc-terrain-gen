@@ -20,6 +20,7 @@ public sealed class WeatherSim
         kRainDries = 1.6f, kWetGives = 0.10f,           // moisture a crossing of full rain takes, of wet warm ground gives
         kSpent = 2.4f, kSpentHours = 10f,               // unrest that hours of full rain use up, and for how long
         kDustRises = 0.35f, kDustSettles = 1.6f, kDustWashed = 0.2f,    // hours of the day
+        kDustCaught = 0.3f,                             // the same over grown land: leaves and grass catch it, and none is raised anew
         kGustRuns = 1.5f, kGustHours = 1.6f,            // the cold air under a storm runs ahead of it, so much faster than the wind, so long
         kMean = -0.07f, kSpread = 1.22f;                 // of the sum: measured (Tools~/WindHarness climate), so the odds come out right
 
@@ -230,7 +231,7 @@ public sealed class WeatherSim
     {
         float clock = dayShare * 2f * Mathf.PI, warmest = Mathf.Cos(clock - 15f / 12f * Mathf.PI), noon = Mathf.Cos(clock - 15f / 12f * Mathf.PI), late = Mathf.Cos(clock - 17f / 12f * Mathf.PI), dawn = 0.5f + 0.5f * Mathf.Cos(clock - 5f / 12f * Mathf.PI);
         float tilt = 0.409f * season, grows = 1f - Mathf.Exp(-hours / 0.7f), fades = 1f - Mathf.Exp(-hours / 1.2f), shadeIn = 1f - Mathf.Exp(-hours / 2f), tire = 1f - Mathf.Exp(-hours / kSpentHours), radius = cellsPerMs * 10f * StepsPerCross;      // cells
-        float raise = 1f - Mathf.Exp(-hours / kDustRises), settles = Mathf.Exp(-hours / kDustSettles), washed = Mathf.Exp(-hours / kDustWashed);
+        float raise = 1f - Mathf.Exp(-hours / kDustRises), settled = Mathf.Exp(-hours / kDustSettles), caught = Mathf.Exp(-hours / kDustCaught), washed = Mathf.Exp(-hours / kDustWashed);
         float drying = hours / 7f, settle = Mathf.Exp(-hours / 24f * 0.12f);
         Vector2[] usualA = m.SeasonWind(seasonA), usualB = m.SeasonWind(seasonB), wind = air.wind;
         for (int j = j0; j < j1; j++)
@@ -314,7 +315,7 @@ public sealed class WeatherSim
 
                 // --- dust: from dry, bare ground, in a strong wind (more by day, when the air is mixed down to it) or where the cold air of a thunderstorm runs out
                 if (thunder > gust[c]) gust[c] = thunder;
-                float gusts = gust[c], dusts = dust[c];
+                float gusts = gust[c], dusts = dust[c], settles = settled + (caught - settled) * k.grown;
                 if (k.dusty > 0.01f && soaked < 0.5f && lies < 1f && rain < 0.12f)
                 {
                     float from = p.dustWind + 3f * (1f - Smooth(0f, 0.35f, sun)), wide = 0.75f * Smooth(from, from + 7f, speed) * k.dusty, wall = p.haboobs * Smooth(0.03f, 0.30f, gusts) * Mathf.Sqrt(k.dusty);

@@ -155,8 +155,12 @@ MonoBehaviour:
     warmer: 0
     drops: 20000
     flakes: 14000
+    nearFlakes: 15000
     dropOpacity: 1
     reach: 15
+    sandGrains: 60000
+    sandPuffs: 200
+    sandSize: 1
     shelter:
       serializedVersion: 2
       m_Bits: 4294967295
@@ -168,6 +172,8 @@ MonoBehaviour:
     lightningIntensity: 1
     lightningInterval: 9
     flashDuration: 0.045
+    boltSeconds: 0.55
+    nearStrikes: 0.125
     cloudGlow: 1.1
     airGlow: 1
     boltBrightness: 1
@@ -184,6 +190,7 @@ MonoBehaviour:
     overrideSnow: -1
     overrideFog: -1
     overrideDust: -1
+    overrideBlizzard: -1
   air:
     enabled: 1
     hazeDistanceScale: 10
@@ -224,7 +231,6 @@ MonoBehaviour:
   - {fileID: 7200000, guid: 633e747a253f41e49da5c39191f6d3ef, type: 3}
   - {fileID: 7200000, guid: 395cbe06e9a24526a896bb674b350979, type: 3}
   - {fileID: 4800000, guid: 5dd8ee9ad4614ff4eb673793adde4ced, type: 3}
-  - {fileID: 4800000, guid: 3f8a6be0d2174b9c95e1d06c4b7a82fd, type: 3}
   - {fileID: 4800000, guid: 4b6cd963773c4ea4a77450a075da7b6e, type: 3}
   - {fileID: 7200000, guid: 762f988208c13f24b889083cb7b31a33, type: 3}
   - {fileID: 7200000, guid: 50d4d5d238bffa741a5c9eea49e073d5, type: 3}
@@ -236,3 +242,4 @@ MonoBehaviour:
   - {fileID: 7200000, guid: 81883237f1a941c7954f16d7247e42f5, type: 3}
   - {fileID: 4800000, guid: 876f1d6004a04cc3b4aff7b5ce384093, type: 3}
   - {fileID: 7200000, guid: 2f85d6ce4e014f3083a625a116531c3b, type: 3}
+  - {fileID: 4800000, guid: 3f8a6be0d2174b9c95e1d06c4b7a82fd, type: 3}

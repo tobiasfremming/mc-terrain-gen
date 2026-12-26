@@ -3,6 +3,7 @@
     "rootNamespace": "TerrainGen.Tests",
     "references": [
         "TerrainGen.Runtime",
+        "TerrainGen.Fast",
         "TerrainGen.LSystem",
         "TerrainGen.WorldBuild",
         "TerrainGen.Editor",

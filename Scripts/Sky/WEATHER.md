@@ -18,13 +18,17 @@ read the same map. A place draws its weather by chance; the climate sets the odd
 | **Humidity, dew point** | the air's moisture against what it can hold (Magnus) | cloud base = 125 m for each degree between temperature and dew point |
 | **Fog** | a calm (full under 5 m/s, none over 12), clear, damp night, more in valleys and on coasts; or mild air over cold sea | from humidity 0.85; 30 to 180 m high; gone in rain or sun |
 | **Snow** | the same rain, below 2 deg C at the ground, all snow below -1 | 1 mm of water = 1 cm; melts 0.1 cm an hour for each degree |
-| **Dust** | wind aloft from `dustWind` (11 m/s, by night 14) over dry, bare ground (P under 0.26, not wet, no snow, not frozen), or the gust of a thunderstorm there | up in 20 minutes, settles in 1.6 hours, washed out by rain in 10 minutes; carried by the wind. 0.1 haze, 1 one sees some 20 m |
+| **Dust** | wind aloft from `dustWind` (11 m/s, by night 14) over dry, bare ground (P under 0.26 and too little rain for its warmth to be grown over, not wet, no snow, not frozen), or the gust of a thunderstorm there | up in 20 minutes, settles in 1.6 hours (over grown land in 0.3), washed out by rain in 10 minutes; carried by the wind. 0.1 haze, 1 one sees some 20 m |
+| **Snowstorm** | not in the weather maps: `BlizzardWeather` works it out where the sky needs it. Under 0 deg C on the ground (all of it from -3), snowfall from 0.22 (all from 0.5), wind aloft from 9 m/s (all from 14), and a chance per 60 km and half a day that is 0 most of the time | as long as all four last, two or three hours; a cold front pushes a wall before it. 48 days, two seeds: 0.6 a game year where it snows 1 to 5 % of the hours, 2 at 5 to 15 %, 6 in the snowiest places. More often: a lower `kFrom` there |
 | **Gust** of a thunderstorm | thunder; the cold air under it runs ahead 1.5 x as fast as the wind and to the sides, for 1.6 hours | with dust: a haboob, the wall before the storm. Also up to `stormGust` (7 m/s) more wind near the ground. No thunder, no gust |
 | **Wet ground** | rain and melting | dry again after 5 hours (hot sun) to 30 (cold) |
 
 A crossing is `stormCrossMinutes` = 12 minutes (was 20): the time a 10 m/s wind takes to carry weather over a storm's radius. An hour of the day is one
 minute. The weather is worked out every 28.8 s, in 21 pieces, and blended between. A jump of the clock starts it anew from the odds: it
 is right for the place and season, but not the same weather as if the clock had run there.
+
+The sky may stand on another day than the world's clock (SkyLab's sliders and presets, `SkySystem.overrideDay`). Then the air takes the sky's season, and of the snow on the ground
+only as much is left as that season would leave at the height of the place (`SkyWeatherGrid.SnowLeft`). Never more: a sky set to January brings no snow to a world in June.
 
 ## Does it hold? One game year (48 days), three seeds, the game's own world map
 
@@ -50,6 +54,9 @@ land, 2 % on the first 5 km of sea, 0.7 % at 10 km, 0.4 % at 30 km. Run it again
 | bare desert | 11 % | 3.9 % | 6.7 | 1.4 | 9 | 0.5 |
 | half bare | 12 % | 2.7 % | 6.6 | 3.7 | 8 | 1.1 |
 | its edge | 10 % | 0.7 % | 2.7 | 4.6 | 6 | 1.5 |
+
+Grown land (`WeatherClimate.Grown`: the year's rain against what the warmth could dry out, as the plants have it in `SiteRules`) raises no dust, and what drifts in settles there within a
+km or two: no sandstorm in a cool wood with little rain. A hot land with the same rain stays a desert.
 
 So a wide blow every seven game days or so in a desert, and a haboob one to five times a game year, most at the desert's edge (13 in the 5 % of places with most). There are more haboobs than days with
 thunder because the gust of a storm next door reaches a place too. Dust changes no rain and no thunder. Settings, in the wind's asset under Dust storms: `dustWind` (lower: more wide blows; 13 gives about two fewer a year), `haboobs`

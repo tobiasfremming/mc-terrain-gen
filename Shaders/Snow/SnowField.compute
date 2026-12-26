@@ -273,7 +273,7 @@ StructuredBuffer<SnFoot> _Feet;
 int2 _List;
 static float4 _Foot;       // xyz the middle of its underside, w radius
 static float4 _FootTo;     // xy from there to its two ends (a line, for long feet and bodies on the move), z how much of the snow it leaves lying, w how high the rim, share of the depth
-static float4 _FootShape;  // x 0 a round body, 1 a boot, 2 what a foot drags behind it (deepest at the first end), 3 a paw; y the side it is on, -1 left, 1 right; z toes; w a number of its own
+static float4 _FootShape;  // x 0 a round body, 1 a boot, 2 what a foot drags behind it (deepest at the first end), 3 a paw; y the side it is on, -1 left, 1 right; z toes; w a number of its own, behind the point how deep a drift could be then, s / (s + now), 0: as now
 static float4 _FootWas;    // x how deep the snow was when it was pressed (m, as _Lies.x), 0: as now; y what is left of it since then 0..1; z 1 = still going down, pressed again next frame; w how far from its middle it changes anything (m)
 
 float SnCone(float2 q, float3 a, float3 b) { float2 d = b.xy - a.xy; float t = saturate(dot(q - a.xy, d) / dot(d, d)); return length(q - a.xy - d * t) - lerp(a.z, b.z, t); }
@@ -313,7 +313,13 @@ float SnOutline(float2 p, bool fine, out float shallow)
 float SnThen(float2 p, float g)
 {
     float k = 1.0;
-    [branch] if (_FootWas.x > 0.0) { int2 t = (int2)floor(p / _SnowField.x); float sand = SandLies(p, g); k = (SnFresh(t, p, g, _FootWas.x) + sand) / max(SnFresh(t, p, g, _Lies.x) + sand, 1e-3); }
+    float s = frac(_FootShape.w); s = s > 0.0005 && s < 0.9985 ? s / (1.0 - s) : 1.0;
+    [branch] if (_FootWas.x > 0.0 || s != 1.0)
+    {
+        // what a drift had come to by then (as SandWants ends: against the most there can be, and thin at the edge)
+        int2 t = (int2)floor(p / _SnowField.x); float sand = SandLies(p, g), want = s < 1.0 ? 0.5 * (sand + sqrt(sand * sand + 0.52 * sand)) : sand, of = min(want / max(_SandWay.z, 1e-3), 1.0), was = min(want / sqrt(max(1.0 + of * of * (1.0 / (s * s) - 1.0), 0.05)), s * _SandWay.z); if (s < 1.0) was *= was / (was + 0.13);
+        k = (SnFresh(t, p, g, _FootWas.x > 0.0 ? _FootWas.x : _Lies.x) + was) / max(SnFresh(t, p, g, _Lies.x) + sand, 1e-3);
+    }
     return k;
 }
 
@@ -325,7 +331,7 @@ float SnPrint(float2 p, float now, float g, float press, bool fine)
 {
     // in thinner snow than it was made in: made in that, and the whole of it thinner by as much (SnThinner)
     float then = SnThen(p, g), thin = max(then, 1.0); now *= thin; press *= thin;
-    float fresh = now * min(then, 1.0), r = _Foot.w, own = 7.3 * _FootShape.w, shallow, d = SnOutline(p, fine, shallow);
+    float fresh = now * min(then, 1.0), r = _Foot.w, own = 7.3 * floor(_FootShape.w), shallow, d = SnOutline(p, fine, shallow);
     // what is left under it is packed; its underside, or that, whichever is higher
     // deep snow bears before one is through it: a firm floor, a little uneven
     float left = max(min(_FootTo.z * fresh, 0.5), min(clamp(0.22 * fresh, 0.015, 0.03) + max(fresh - 0.14, 0.0) * (0.22 + 0.16 * SnNoise(p * 2.6, 0, 30)), 0.6 * fresh));

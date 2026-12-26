@@ -111,6 +111,31 @@ public class SkyWeatherTests
         Assert.AreEqual(0.9f, At(0.7f, 0.6f, 0.9f).Stormiest, 1e-3f);
     }
 
+    // SkyLab holds the sky at 20 June while the world's clock stands in March: the air got June's warmth and March's snow stayed. The numbers are those of the World scene,
+    // north of Mild wood (61 deg N): cm lying, World Domain's temperature there, the height of the ground in World Domain's units over the sea (1 is 10 km).
+    [Test]
+    public void ASkyInJune_HasNoneOfMarchsSnow_WhereItIsWarm()
+    {
+        const int w = 160, h = 90; float[] Of(float v) { var a = new float[w * h]; Array.Fill(a, v); return a; }
+        float Left(float cm, float place, float up, float day)
+        {
+            float tall = up / 0.25f;     // the map's temperature has the mountains' cold in it
+            var map = new WindMapData { width = w, height = h, seaLevel = 0.67f, worldScale = 1.75f, maxCoastDistance = 0.35f, settingsHash = 7,
+                elevation = Of(0.67f + up), coast = Of(1f), pressure = Of(0.5f), temperature = Of(place - 0.85f * tall * tall * tall), precipitation = Of(0.2f), vapour = Of(0.5f) };
+            var m = new WindModel(map, new WindParams()); var st = m.NewState(); st.time = 0.5 * m.p.DaySeconds; var o = st.weather = new WeatherMap(st.w, st.h);
+            Array.Fill(o.snow, cm); Array.Fill(o.temperature, 0f); Array.Fill(o.humidity, 0.6f);
+            return Grid(new SkyWeatherSettings(), new SkyWeatherGrid.Input { model = m, state = st, originX = 0.5 * m.frame.WidthM, originZ = 0.84 * m.frame.HeightM, latitude = 61.2f, day = day, hour = 12f }).GroundAt(Vector2.zero).z;
+        }
+        Assert.Less(Left(8.2f, 0.449f, 0.0062f, 171f), 0.05f, "3 km north, 16 deg C"); Assert.Less(Left(14.5f, 0.421f, 0.0085f, 171f), 0.1f, "3.5 km, 14 deg C"); Assert.Less(Left(22f, 0.391f, 0.0111f, 171f), 0.3f, "4 km, 12 deg C");
+        // on the world's own day it is as the world has it, and a colder sky brings none
+        Assert.AreEqual(22f, Left(22f, 0.391f, 0.0111f, 83.4f), 1e-3f); Assert.AreEqual(22f, Left(22f, 0.391f, 0.0111f, 15f), 1e-3f);
+        // up a mountain more and more of it lies, without a jump
+        float last = 0f; for (float up = 0.0111f; up < 0.25f; up += 0.01f) { float cm = Left(22f, 0.391f, up, 171f); Assert.GreaterOrEqual(cm, last - 0.01f); Assert.Less(cm - last, 3f); last = cm; }
+        Assert.Greater(last, 12f);
+        // later in the spring there is less from day to day, not all of it gone at once
+        last = 22f; for (float day = 95f; day <= 171f; day += 4f) { float cm = Left(22f, 0.391f, 0.0111f, day); Assert.LessOrEqual(cm, last + 0.01f); Assert.Less(last - cm, 5f, "day " + day); last = cm; }
+    }
+
     [Test]
     public void AnUnfinishedSweep_ShowsNothingNew()
     {
@@ -273,6 +298,24 @@ public class SkyWeatherTests
             }
             Assert.That(flashes, Is.InRange(2, 3)); Assert.Less(end - first, gap - 1f, "the next strike's first flash is more than a second after this one's last");
             Assert.That(seen, Is.InRange(0.4f, 0.75f));
+        }
+    }
+
+    // The light of a strike close by on the ground: seen at 30 pictures a second, a first flash and two weaker ones, gone after half a second.
+    [Test]
+    public void ANearStrike_LightsTheLandLongEnoughToBeSeen()
+    {
+        for (int n = 0; n < 200; n++)
+        {
+            float id = 91f + 13f * n, before = 0f, last = 9f; int seen = 0, flashes = 0;
+            for (float t = -0.2f + 0.0001f * n; t < 1f; t += 1f / 30f)
+            {
+                float land = SkyLightning.At(t, 1f / 30f, 0.045f, false, 0.55f, id, true).land; if (t < 0f || t > 0.55f) Assert.AreEqual(0f, land); if (land > 0.1f) seen++;
+                if (land > before + 0.05f) { flashes++; Assert.Less(land, last, "each weaker than the one before"); last = land; }
+                before = land;
+            }
+            Assert.AreEqual(3, flashes, "never more: no strobe"); Assert.That(seen, Is.InRange(8, 15));
+            Assert.AreEqual(0f, SkyLightning.At(0.02f, 1f / 30f, 0.045f, true, 0.55f, id, true).land, "reducedFlashes");
         }
     }
 

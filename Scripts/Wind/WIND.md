@@ -143,6 +143,12 @@ Per-owner: `WindField.strengthScale`, `eyeHeight` (target height above the groun
   falloff) into the displacement spring; the grass overshoots and settles. Up to 64 per frame.
 The global wind stays the one `WindSettings`; a second, moving local field is a later refactor if more than vorticles are needed.
 
+## Explosions (`BlastWind.cs`)
+
+`BlastWind.At(point, time)` is the wind of all blasts there, m/s (time: `Time.time`); `At(point, since, time)` the mean over a frame. Add it to a CPU wind. Every `Explosion.Happened` adds a wave by itself.
+A front runs out at 340 m/s with the wind of a real blast of that energy (3 sticks: 23 m/s at 12 m, 8 at 30), blows for `Length`, then sucks back; in all the air goes nowhere. Real ones last a few ms: `Longer` (110) draws them out. `Strength` 1 is real.
+In the texture it is eight blast vorticles in one another, written anew each frame (`WindField.Blasts`), at most 45 m/s: no shader knows of it, and grass, bushes, flames, snow, sand and particles get it with the wind they read. The last ten blasts at most.
+
 ## Grass benders (`GrassBender`, look pass 1 Task 8)
 GoT tramples grass around every character, not only the hero. Anything that should push grass gets a `GrassBender`:
 - **Registry.** Enabled benders sit in a static list (`GrassBender.Active`, OnEnable / OnDisable; ExecuteAlways so edit mode
@@ -188,6 +194,7 @@ blows already. Light rain (to 0.4) and a quiet snowfall (to 0.35) are no storm. 
   `WindSystem.StormWindAt(pos)` gives the raised one, for what is only seen.
 - **Gusts** (`CSWind`, `_Storm`): squalls and lulls lie further apart, the wind swings with them, a soft ceiling holds the peaks. The pattern travels at 12 m/s at most
   (`WindStorm.Run`), or grass and trees only shake.
+- A **snowstorm of the sandstorm's kind** (`SkyDust.Blizzard`) blows as a sandstorm: all that is said here of sandstorms holds for it. The snow that falls in it drives as hard.
 - **Fluid mode** in a sandstorm: more, larger and faster eddies, stronger swirl, whirls let go in turn behind the six nearest trees and stones (`WindFluid.Shed`), and
   `FluidSettings.maxSpeed`, which also throws out anything broken. Other storms get 40 % of it.
 - **Dust devils**: up to 8, exact numbers in `_WindDevils`, so grass, fluid and sand agree. `_WindTex` has their sideways wind; for the air use `WindSample + WindDevilExtra`.

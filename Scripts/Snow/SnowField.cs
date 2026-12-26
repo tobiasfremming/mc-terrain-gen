@@ -24,7 +24,8 @@ public sealed class SnowField : ISoftGround
         public float depth, height, perMetre;   // m of snow, the world y that is meant for, how much more of it a metre higher
         public Vector2 drift;                   // where the wind blows it, length 0..1
         public float fill;                      // m that prints fill in this frame
-        public float sand, sandTop, storm, seconds;     // cm of it about, how much of the top is sand, how hard it blows now, s of the world's clock
+        public float sand, sandTop, storm, seconds;     // cm of it about, how much of the top is sand, how hard it blows now, s of the world's clock. In a snowstorm the snow for the drifts
+        public float open;                      // cm of sand alone: what makes streaks on open ground
         public Vector2 sandWay; public bool byHand;
         public int land; public bool quickly;   // SnowLandView.Step: how the wind has laid it has changed; and by much
     }
@@ -123,7 +124,7 @@ public sealed class SnowField : ISoftGround
         if (!_drifts) return;
         if (_deepEmpty) for (int i = 0; i < _sandAt.Length; i++) _sandAt[i] = _sandClock;
         _deepEmpty = false; var way = w.sandWay.sqrMagnitude > 0.5f ? w.sandWay : Vector2.right;
-        _sandWay = new Vector4(way.x, way.y, _sandMost, Mathf.Clamp01(about / 3f)); cmd.SetComputeVectorParam(_cs, kSandWay, _sandWay);
+        _sandWay = new Vector4(way.x, way.y, _sandMost, some ? Mathf.Clamp01(w.open / 3f) : 0f); cmd.SetComputeVectorParam(_cs, kSandWay, _sandWay);
         cmd.SetComputeVectorArrayParam(_cs, kPosts, _ground.Posts); cmd.SetComputeVectorArrayParam(_cs, kPostsHigh, _ground.PostsHigh); cmd.SetComputeIntParam(_cs, kPostCount, _ground.PostCount);
         cmd.SetComputeTextureParam(_cs, _kSand, kRound, _round); cmd.SetComputeTextureParam(_cs, _kSand, kSandOut, _deep); cmd.SetComputeTextureParam(_cs, _kSand, kSandSlow, _slow);
         // the wakes the fluid knows, over half a minute; without the fluid there are none in the wind's texture, and the ground and the trunks have to do
@@ -178,7 +179,7 @@ public sealed class SnowField : ISoftGround
         int n = _prints.Add(new SnowPrint
         {
             under = under, radius = Mathf.Clamp(radius, 0.03f, 3f), along = Vector2.ClampMagnitude(along, 3f), leave = leave, rim = rim, shape = (sbyte)shape, side = (sbyte)(side < 0 ? -1 : 1),
-            toes = (byte)Mathf.Clamp(toes, 0, 6), own = (byte)(_prints.Newest % 61 + 1), depth = _depth, fill = (float)_fill,
+            toes = (byte)Mathf.Clamp(toes, 0, 6), own = (byte)(_prints.Newest % 61 + 1), depth = _depth, sand = _sandMost, fill = (float)_fill,
         });
         _new[(_newFirst + _newCount++) % _new.Length] = n;
         return true;
@@ -375,7 +376,7 @@ public sealed class SnowField : ISoftGround
         if (stays * (p.depth + _sandMost) < 0.002f || _list >= MaxList) return false;
         _feet[_list++] = new Foot
         {
-            foot = new Vector4(p.under.x, p.under.y, p.under.z, p.radius), to = new Vector4(p.along.x, p.along.y, p.leave, p.rim), shape = new Vector4(p.shape, p.side, p.toes, p.own),
+            foot = new Vector4(p.under.x, p.under.y, p.under.z, p.radius), to = new Vector4(p.along.x, p.along.y, p.leave, p.rim), shape = new Vector4(p.shape, p.side, p.toes, p.own + (_sandMost > 0f && p.sand != _sandMost ? Mathf.Clamp(p.sand / (p.sand + _sandMost), 0.001f, 0.998f) : 0f)),      // behind the point: how deep the drifts could be then, s / (s + now), 0: as now
             was = new Vector4(p.depth == _depth ? 0f : p.depth, stays, goesOn ? 1f : 0f, p.ReachIn(_depth + _sandMost)),
         };
         return true;
@@ -426,9 +427,9 @@ public sealed class SnowField : ISoftGround
     {
         var f = s_active; bool on = f != null && f._has;
         cmd.SetComputeVectorParam(cs, kField, on ? new Vector4(Texel, N, 1f / Side, 1f) : Vector4.zero);
-        cmd.SetComputeFloatParam(cs, kGrassSand, on && f._drifts ? f._w.sandTop : 0f);
+        cmd.SetComputeFloatParam(cs, kGrassSand, !on || !f._drifts ? 0f : f._w.sandTop > 0f ? f._w.sandTop : -Mathf.Clamp01(f._w.sand));
         cmd.SetComputeVectorParam(cs, kFieldAt, on ? f.FieldAt(f._viewer) : Vector4.zero);
-        cmd.SetComputeTextureParam(cs, kernel, kThick, on ? f._thick : Texture2D.blackTexture);
+        cmd.SetComputeTextureParam(cs, kernel, kThick, on ? f._thick : Texture2D.blackTexture); cmd.SetComputeTextureParam(cs, kernel, kTop, on ? f._top : Texture2D.blackTexture);
         cmd.SetComputeTextureParam(cs, kernel, kPress, on ? f._press : Texture2D.blackTexture);
         cmd.SetComputeVectorParam(cs, kHere, Here); cmd.SetComputeVectorParam(cs, kLook, Look); cmd.SetComputeVectorParam(cs, kArea, Area); cmd.SetComputeVectorParam(cs, kFar, Far); cmd.SetComputeVectorParam(cs, kLandAt, Land);
         cmd.SetComputeTextureParam(cs, kernel, kMap, Map != null ? Map : Texture2D.blackTexture);

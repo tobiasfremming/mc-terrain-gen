@@ -45,7 +45,10 @@ public class WindSystem : MonoBehaviour
     const int kStormN = 9;
     StormAt[] _stormPrev = new StormAt[kStormN * kStormN], _stormNext = new StormAt[kStormN * kStormN], _stormReady = new StormAt[kStormN * kStormN];
     readonly StormAt[] _stormRow = new StormAt[kStormN];
-    int _row; bool _stormy, _hasWay; Vector2 _way;
+    // the weather was set by hand (Turn): the storms shown then, on the points of _turnAt, and how long ago, s. _onNext: the previous texture and storms lie on the next grid
+    readonly StormAt[] _stormThen = new StormAt[kStormN * kStormN]; WindWorker.Request _turnAt; float _turned = float.MaxValue; int _turns; bool _onNext;
+    WindWorker.Result Behind => _onNext ? _next : _prev;
+    int _row; bool _stormy, _hasWay, _calm; Vector2 _way;
     int _nextTex;
     readonly WindTimeline _time = new WindTimeline();
     double _cx = double.NaN, _cz;                          // grid centre, map metres
@@ -58,9 +61,9 @@ public class WindSystem : MonoBehaviour
 
     public Texture PrevTexture => _tex[_nextTex ^ 1];
     public Texture NextTexture => _tex[_nextTex];
-    public Vector4 PrevOrigin => SceneOrigin(_prev ?? _next);
+    public Vector4 PrevOrigin => SceneOrigin(Behind ?? _next);
     public Vector4 NextOrigin => SceneOrigin(_next);
-    public float Blend => _time.Blend;
+    public float Blend => _time.Shown;
 
     Vector4 SceneOrigin(WindWorker.Result r) => new Vector4((float)(r.req.x0 - r.req.originX), (float)(r.req.z0 - r.req.originZ), (float)r.req.cell, (float)(r.req.cell * r.req.nx));
 
@@ -75,7 +78,7 @@ public class WindSystem : MonoBehaviour
     {
         if (Active == this) Active = null;
         _worker?.Dispose(); _worker = null;
-        _prev = _next = _ready = null;
+        _prev = _next = _ready = null; _onNext = false; _turned = float.MaxValue;
         for (int i = 0; i < 2; i++) if (_tex[i] != null) { Destroy(_tex[i]); _tex[i] = null; }
     }
 
@@ -162,7 +165,8 @@ public class WindSystem : MonoBehaviour
         double dt = UnityEngine.Time.deltaTime, tick = Model.p.tickSeconds;
         _time.Clock += dt * timeScale;
         _time.Advance(dt, tick);
-        WindStorm.Ease((float)dt);
+        WindStorm.Look(); _turned = Mathf.Min(_turned + (float)dt, 1e6f);
+        if (SkyDust.AnyStrength <= 0.01f) _calm = true;      // the storm after it may run another way
 
         try
         {
@@ -174,8 +178,10 @@ public class WindSystem : MonoBehaviour
         }
         catch (InvalidOperationException e) { Debug.LogException(e, this); _failed = true; return; }
 
-        // a few rows a frame, in half the time there is
-        if (_ready != null && _row < GridSize) Prepare(_next == null ? GridSize : Mathf.Max(8, Mathf.CeilToInt((float)(GridSize * dt / (0.5 * Math.Max(0.02, tick))))));
+        // a slider may change the weather every frame: four times a second is enough
+        if (_turns != WindStorm.Turns && (_next == null || _turned >= 0.25f)) { _turns = WindStorm.Turns; if (_next != null) Turn(tick); }
+        // a few rows a frame, in half the time there is, or what is left of it
+        if (_ready != null && _row < GridSize) Prepare(_next == null ? GridSize : Mathf.Max(8, Mathf.CeilToInt((float)(GridSize * dt / Math.Max(0.01, tick * Math.Min(0.5, 1.0 - _time.Blend))))), tick);
         if (_ready != null && _row >= GridSize && _time.CanSwap) Swap();
         if (_ready == null && _worker.Idle) Post(tick);
     }
@@ -184,7 +190,7 @@ public class WindSystem : MonoBehaviour
     void Swap()
     {
         _worker.Recycle(_prev);
-        _prev = _next; _next = _ready; _ready = null;
+        _prev = _next; _next = _ready; _ready = null; _onNext = false;
         _time.Swapped();
         _nextTex ^= 1;
         (_pxPrev, _pxNext, _pxReady) = (_pxNext, _pxReady, _pxPrev); (_stormPrev, _stormNext, _stormReady) = (_stormNext, _stormReady, _stormPrev);
@@ -197,26 +203,54 @@ public class WindSystem : MonoBehaviour
 
     // ---- storms (WindStorm.cs): on top of what the grass gets, after all weather is worked out, so nothing of the weather, the snow's drifts or the dust hears of it
 
-    void Prepare(int rows)
+    void Prepare(int rows, double tick)
     {
-        if (_row == 0) Storms();
+        if (_row == 0) Storms(_ready, _stormReady, _time.Left(tick) + (float)tick);
         int end = Mathf.Min(GridSize, _row + rows);
         for (; _row < end; _row++)
         {
             int at = _row * GridSize;
             for (int i = 0; i < GridSize; i++) _pxReady[at + i] = ForGrass(_ready.samples[at + i]);
-            if (_stormy) Amplify(at);
+            if (_stormy) Amplify(_ready, _stormReady, _pxReady, _row);
         }
     }
 
-    void Storms()
+    // The weather was set by hand. Two grids are on their way with the old storm in them, two seconds of it: what is shown now becomes the start, the next grid is
+    // made again as it will be when it is fully shown, and the ready one too. Some 2 x 16000 pixels, in this one frame.
+    void Turn(double tick)
     {
-        var s = WindStorm.Settings; var q = _ready.req; var map = _ready.state != null ? _ready.state.weather : null; _stormy = false;
-        float strong = SkyDust.Strength;
-        if (strong <= 0.01f) _hasWay = false;
-        else if (!_hasWay && _next != null)
+        var was = Behind; var q = _next.req; float b = Blend; bool same = was != null && was.req.SameGrid(q) && was.req.originX == q.originX && was.req.originZ == q.originZ;
+        for (int j = 0, c = 0; j < kStormN; j++)
+            for (int i = 0; i < kStormN; i++, c++)
+            {
+                float x = (float)(q.x0 + i * q.cell * q.nx / (kStormN - 1) - q.originX), z = (float)(q.z0 + j * q.cell * q.nz / (kStormN - 1) - q.originZ);
+                _stormThen[c] = StormAt.Lerp(was == null ? default : same ? _stormPrev[c] : StormOf(_stormPrev, was.req, x, z), _stormNext[c], b);
+            }
+        for (int j = 0, c = 0; j < GridSize; j++)
+            for (int i = 0; i < GridSize; i++, c++)
+            {
+                var p = was == null ? Before : same ? _pxPrev[c] : Grid(was, _pxPrev, (float)(q.x0 + (i + 0.5) * q.cell - q.originX), (float)(q.z0 + (j + 0.5) * q.cell - q.originZ));
+                _pxReady[c] = Vector4.LerpUnclamped(p, _pxNext[c], b);
+            }
+        (_pxPrev, _pxReady) = (_pxReady, _pxPrev); Array.Copy(_stormThen, _stormPrev, _stormThen.Length);
+        _turnAt = q; _turned = 0f; _onNext = true; _time.Turned(); _row = 0;
+        Storms(_next, _stormNext, _time.Left(tick));
+        for (int c = 0; c < _pxNext.Length; c++) _pxNext[c] = ForGrass(_next.samples[c]);
+        if (_stormy) for (int j = 0; j < GridSize; j++) Amplify(_next, _stormNext, _pxNext, j);
+        Upload(_nextTex ^ 1, _pxPrev); Upload(_nextTex, _pxNext);
+    }
+
+    // ahead: s until that grid is fully shown
+    void Storms(WindWorker.Result r, StormAt[] grid, float ahead)
+    {
+        float since = _turned + ahead; bool turning = _turned < WindStorm.Seconds;
+        var s = WindStorm.Settings; var q = r.req; var map = r.state != null ? r.state.weather : null; _stormy = false;
+        float strong = SkyDust.AnyStrength;
+        if (strong <= 0.01f || _calm) _hasWay = false;
+        _calm = false;
+        if (strong > 0.01f && !_hasWay && _next != null)
         {
-            // the way the sand runs: the wind aloft when it began, as SkyDust has it
+            // the way the sand or snow runs: the wind aloft when it began, as SkyDust has it
             Vector3 eye = target != null ? target.position : Camera.main != null ? Camera.main.transform.position : transform.position;
             if (Sample(eye, 800f, out var high) && high.Horizontal.sqrMagnitude > 0.25f) { _way = high.Horizontal.normalized; _hasWay = true; }
         }
@@ -226,21 +260,22 @@ public class WindSystem : MonoBehaviour
                 double mx = q.x0 + i * q.cell * q.nx / (kStormN - 1), mz = q.z0 + j * q.cell * q.nz / (kStormN - 1);
                 var spot = map != null ? map.At(q.model.frame.UV(mx, mz)) : default; float drop = map != null ? WeatherRules.Lapse * 0.001f * Mathf.Max(0f, q.model.MapElevation(mx, mz)) : 0f;
                 var o = WindStorm.Of(map, spot, drop, new Vector3((float)(mx - q.originX), 0f, (float)(mz - q.originZ)), s);
-                _stormReady[j * kStormN + i] = o; _stormy |= o.share > 0f;
+                if (turning) o = WindStorm.Turning(StormOf(_stormThen, _turnAt, (float)(mx - q.originX), (float)(mz - q.originZ)), o, since);
+                grid[j * kStormN + i] = o; _stormy |= o.share > 0f;
             }
     }
 
-    void Amplify(int at)
+    void Amplify(WindWorker.Result r, StormAt[] grid, Vector4[] pixels, int row)
     {
-        const int block = GridSize / (kStormN - 1);
-        float z = (_row + 0.5f) / block; int j = Mathf.Min((int)z, kStormN - 2); z -= j;
-        for (int i = 0; i < kStormN; i++) _stormRow[i] = StormAt.Lerp(_stormReady[j * kStormN + i], _stormReady[(j + 1) * kStormN + i], z);
+        const int block = GridSize / (kStormN - 1); int at = row * GridSize;
+        float z = (row + 0.5f) / block; int j = Mathf.Min((int)z, kStormN - 2); z -= j;
+        for (int i = 0; i < kStormN; i++) _stormRow[i] = StormAt.Lerp(grid[j * kStormN + i], grid[(j + 1) * kStormN + i], z);
         for (int i = 0; i < GridSize; i++)
         {
             int k = i / block; if (_stormRow[k].share <= 0f && _stormRow[k + 1].share <= 0f) continue;
             var storm = StormAt.Lerp(_stormRow[k], _stormRow[k + 1], (i - k * block + 0.5f) / block); if (storm.share <= 0f) continue;
-            ref var p = ref _pxReady[at + i]; float speed = Mathf.Sqrt(p.x * p.x + p.y * p.y);
-            float to = storm.Raise(speed, storm.mean / WindStorm.TextureMean, _ready.samples[at + i].shelter);
+            ref var p = ref pixels[at + i]; float speed = Mathf.Sqrt(p.x * p.x + p.y * p.y);
+            float to = storm.Raise(speed, storm.mean / WindStorm.TextureMean, r.samples[at + i].shelter);
             float x = speed > 0.05f ? p.x / speed : 1f, y = speed > 0.05f ? p.y / speed : 0f;
             if (_hasWay && storm.sand > 0f)
             {
@@ -251,9 +286,9 @@ public class WindSystem : MonoBehaviour
         }
     }
 
-    static StormAt StormOf(StormAt[] grid, WindWorker.Result r, float x, float z)
+    static StormAt StormOf(StormAt[] grid, in WindWorker.Request r, float x, float z)
     {
-        float fx = Mathf.Clamp((float)((r.req.originX + x - r.req.x0) / (r.req.cell * r.req.nx)) * (kStormN - 1), 0f, kStormN - 1.001f), fz = Mathf.Clamp((float)((r.req.originZ + z - r.req.z0) / (r.req.cell * r.req.nz)) * (kStormN - 1), 0f, kStormN - 1.001f);
+        float fx = Mathf.Clamp((float)((r.originX + x - r.x0) / (r.cell * r.nx)) * (kStormN - 1), 0f, kStormN - 1.001f), fz = Mathf.Clamp((float)((r.originZ + z - r.z0) / (r.cell * r.nz)) * (kStormN - 1), 0f, kStormN - 1.001f);
         int i = (int)fx, c = (int)fz * kStormN + i; fz -= (int)fz; fx -= i;
         return StormAt.Lerp(StormAt.Lerp(grid[c], grid[c + 1], fx), StormAt.Lerp(grid[c + kStormN], grid[c + kStormN + 1], fx), fz);
     }
@@ -262,8 +297,8 @@ public class WindSystem : MonoBehaviour
     public StormAt StormHere(float x, float z)
     {
         if (_next == null) return default;
-        var b = StormOf(_stormNext, _next, x, z);
-        return StormAt.Lerp(_prev == null ? default : StormOf(_stormPrev, _prev, x, z), b, Blend);
+        var b = StormOf(_stormNext, _next.req, x, z);
+        return StormAt.Lerp(Behind == null ? default : StormOf(_stormPrev, Behind.req, x, z), b, Blend);
     }
 
     // The mean wind near the ground as one feels it, m/s, world x / z: the real wind (Sample, 2 m up), in a storm raised to what the storm blows at. Exactly the real wind
@@ -285,7 +320,7 @@ public class WindSystem : MonoBehaviour
 
     Vector4 ForGrass(in WindSample s)
     {
-        float k = WindTimeline.GrassFactor(Mathf.Sqrt(s.velocity.x * s.velocity.x + s.velocity.z * s.velocity.z), settings.grassSpeed, settings.grassResponse);
+        float u = Mathf.Sqrt(s.velocity.x * s.velocity.x + s.velocity.z * s.velocity.z), k = WindTimeline.GrassFactor(u, settings.grassSpeed, u < settings.grassSpeed ? settings.grassCalm : settings.grassResponse);
         return new Vector4(s.velocity.x * k, s.velocity.z * k, s.velocity.y, s.turbulence);
     }
 
@@ -318,7 +353,7 @@ public class WindSystem : MonoBehaviour
     {
         if (_next == null) return Vector4.zero;
         Vector4 b = Grid(_next, _pxNext, x, z);
-        return Vector4.LerpUnclamped(_prev == null ? Before : Grid(_prev, _pxPrev, x, z), b, Blend);
+        return Vector4.LerpUnclamped(Behind == null ? Before : Grid(Behind, _pxPrev, x, z), b, Blend);
     }
 
     static Vector4 Grid(WindWorker.Result r, Vector4[] pixels, float x, float z)

@@ -9,6 +9,7 @@ public struct SkyHandWeather
 {
     public float cover, storm, rain, snow, fog;
     public float dust;       // SkyDust; the other weather goes on as it is
+    public float blizzard;   // SkyDust too, with snow: one of the two at a time
     public bool Any => cover >= 0f || storm >= 0f || rain >= 0f || snow >= 0f || fog >= 0f;
     public float Falls => Mathf.Max(rain, snow);
     // The least cover that goes with the rest. A storm alone needs little: its tower may stand in a clear sky.
@@ -23,12 +24,14 @@ public struct SkyHandWeather
             SkyWeatherSettings.Choice.Storm => H(0.72f, 1f, 0.9f, 0f, 0f), SkyWeatherSettings.Choice.Snow => H(0.92f, 0f, 0f, 0.7f, 0f), SkyWeatherSettings.Choice.Fog => H(0.20f, 0f, 0f, 0f, 1f), SkyWeatherSettings.Choice.Dust => H(0.25f, 0f, 0f, 0f, 0f, 0.6f),
             _ => H(-1f, -1f, -1f, -1f, -1f, -1f),
         };
+        if (s.choice == SkyWeatherSettings.Choice.World) h.blizzard = -1f;
         if (s.overrideCoverage >= 0f) h.cover = s.overrideCoverage;
         if (s.overrideStorm >= 0f) h.storm = s.overrideStorm;
         if (s.overrideRain >= 0f) h.rain = s.overrideRain;
         if (s.overrideSnow >= 0f) h.snow = s.overrideSnow;
         if (s.overrideFog >= 0f) h.fog = s.overrideFog;
         if (s.overrideDust >= 0f) h.dust = s.overrideDust;
+        if (s.overrideBlizzard >= 0f) h.blizzard = s.overrideBlizzard;
         if (h.cover >= 0f) h.cover = Mathf.Max(h.cover, h.LeastCover);
         return h;
     }
@@ -110,7 +113,16 @@ public sealed class SkyWeatherGrid
             float cold = Mathf.Clamp(1f - (mean + anomaly - 0.2f) / 0.8f, 0f, 1.3f);
             return 28f - 50f * cold * Mathf.Sqrt(cold) + Mathf.Lerp(5f, 14f, land) * north * year + Mathf.Lerp(0.6f, 3.5f, land) * noon;
         }
+        // The same without the hour: what the last weeks were like, for 'year' is a month behind the sun.
+        public float Lately(float anomaly, float land) => At(anomaly, land) - Mathf.Lerp(0.6f, 3.5f, land) * noon;
     }
+    // How much of the snow that lies on the world's date is left on the sky's, where a lab or a slider has set another: from what the last weeks were like at that height
+    // on each of the two, deg C. Only ever less. The rule is WeatherSim.Start's, with a thin end where it is mild, so that it does not stop at a line.
+    public static float SnowLeft(float world, float sky)
+    {
+        float was = Keeps(world), now = Keeps(sky); return now >= was ? 1f : now / was;
+    }
+    static float Keeps(float degrees) => 1f - Step01(-14f, 1f, degrees) + 0.02f * (1f - Step01(0f, 8f, degrees));
     // 1 = all snow, 0 = all rain, sleet between (PRECIP_MODE 1 of the prototype). altitude in km.
     public static float SnowShare(float seaLevelTemperature, float altitude) => 1f - Step01(-1f, 2f, seaLevelTemperature - 6.5f * altitude);
 
@@ -283,7 +295,11 @@ public sealed class SkyWeatherGrid
             if (hand.storm >= 0f) { storm = hand.storm; sat = Mathf.Max(sat, 0.60f * storm); }
             if (hand.cover >= 0f) sat = hand.cover; else sat = Mathf.Max(sat, hand.LeastCover);
             if (float.IsNaN(temperature)) temperature = here.At(_warm[c], _land[c]);
-            else if (elsewhere) temperature += here.At(_warm[c], _land[c]) - there.At(_warm[c], _land[c]);
+            else if (elsewhere)
+            {
+                temperature += here.At(_warm[c], _land[c]) - there.At(_warm[c], _land[c]);
+                if (lies > 0f) { float up = WeatherRules.Lapse * 0.001f * _height[c]; lies *= SnowLeft(there.Lately(_warm[c], _land[c]) - up, here.Lately(_warm[c], _land[c]) - up); }     // else March's snow lies in June's warmth
+            }
             temperature += s.warmer;
             Vector4 cloud; float rain;
             if (plain && falls >= 0f)

@@ -4,7 +4,7 @@ using UnityEngine;
 
 public enum SnowShape { Round, Boot, Drag, Paw }
 
-// One mark in the snow, as it was made. 44 bytes; all there is to know to make it again.
+// One mark in the snow, as it was made. 48 bytes; all there is to know to make it again.
 public struct SnowPrint
 {
     public Vector3 under;           // the middle of its underside, world
@@ -15,7 +15,8 @@ public struct SnowPrint
     public byte toes, own;          // own: a number that makes it unlike the others
     public float depth;             // m of snow there was
     public float fill;              // SnowPrints.Fill then: what has filled it since is the difference
-    public float Reach => ReachIn(depth);
+    public float sand;              // m a storm's drifts could be deep then (SnowField), 0: none
+    public float Reach => ReachIn(depth + sand);
     public float ReachIn(float now) => radius + along.magnitude + 0.2f + 0.9f * Mathf.Max(depth, now);     // m from its middle: beyond, SnPrint of SnowField.compute changes nothing
 }
 
@@ -107,7 +108,7 @@ public sealed class SnowPrints
         {
             ref var s = ref _slots[_oldest % _slots.Length];
             if (s.number != _oldest) continue;
-            if (s.print.depth * Mathf.Exp((float)(s.print.fill - Fill) / fade) > least) return;
+            if ((s.print.depth + s.print.sand) * Mathf.Exp((float)(s.print.fill - Fill) / fade) > least) return;      // in a drift it is deeper than the cover: forgotten too early, half of it is missing where a tile is made again
             Remove(_oldest);
         }
     }

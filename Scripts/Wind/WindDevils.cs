@@ -48,15 +48,17 @@ public struct StormAt
     public float mean;       // m/s the storm drives at, in the open
     public float most;       // m/s of its strongest gusts
     public float share;      // 0 no storm .. 1
-    public float sand;       // 0..1 of it that is a sandstorm
+    public float sand;       // 0..1 of it that is a sandstorm, or a snowstorm of that kind (SkyDust): both blow alike
 
     // thunder, rain, snow, sand: 0..1, how much of each there is. A quiet snowfall and light rain are no storm.
-    public static StormAt Of(float thunder, float rain, float snow, float sand, WindStormSettings s)
+    // white: 0..1, the sand is snow. Then what falls belongs to that storm and drives as hard, or a snowstorm would blow less than a sandstorm.
+    public static StormAt Of(float thunder, float rain, float snow, float sand, WindStormSettings s, float white = 0f)
     {
+        white *= Mathf.Clamp01(sand);
         var o = new StormAt { sand = Mathf.Clamp01(sand) }; float gusts = 0f, best = 0f, sum = 0f;
         void Take(float share, float mean, float most) { if (share <= 0f) return; float k = share * mean; k *= k * k; k *= k; best = Mathf.Max(best, share); sum += k; o.mean += k * mean; gusts += k * most; }      // the hardest of them, without a step
         Take(Smooth(0.15f, 0.6f, thunder), s.thunder, s.gusts); Take(Smooth(0.4f, 0.75f, rain), s.rain, s.gusts);
-        Take(Smooth(0.35f, 0.7f, snow), s.snow, s.gusts); Take(o.sand, s.sand, s.sandGusts);
+        Take(Smooth(0.35f, 0.7f, snow), Mathf.Lerp(s.snow, s.sand, white), Mathf.Lerp(s.gusts, s.sandGusts, white)); Take(o.sand, s.sand, s.sandGusts);
         o.share = Mathf.Clamp01(best * s.amount);
         if (sum > 0f) { o.mean /= sum; o.most = gusts / sum; }
         return o;

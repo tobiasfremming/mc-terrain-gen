@@ -11,7 +11,14 @@ public sealed class WindTimeline
 
     // dt: seconds of play; tick: length of a blend.
     public void Advance(double dt, double tick) => Blend = (float)Math.Min(1.0, Blend + dt / Math.Max(0.02, tick));
-    public void Swapped() => Blend = 0f;
+    public void Swapped() { Blend = 0f; _from = 0f; }
+
+    // Something changed that must show at once, not two grids later: what is shown now becomes the start of the rest of this blend (Shown goes from 0 to 1 in it),
+    // and the next grid is made again for where it ends. The blend itself, and with it the grids to come, goes on as it was.
+    float _from;
+    public float Shown => _from <= 0f ? Blend : _from >= 1f ? 1f : (Blend - _from) / (1f - _from);
+    public void Turned() => _from = Blend;
+    public float Left(double tick) => (float)((1.0 - Blend) * tick);       // s until the next grid is fully shown
 
     // The moment to compute next: where the clock will be when that grid is fully shown.
     public double PostTime(double timeScale, double tick) => Clock + (2.0 - Blend) * tick * Math.Max(0.0, timeScale);

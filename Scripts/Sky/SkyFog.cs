@@ -11,7 +11,7 @@ using UnityEngine.Rendering.Universal;
 public sealed class SkyFog : IDisposable
 {
     public const int Map = WindSystem.GridSize, Weather = SkyWeatherGrid.N, Slices = 64, Pixels = 8;
-    const float kSeconds = 45f;           // from nothing to the thickest
+    const float kSeconds = 45f, kQuick = 3.5f;      // from nothing to the thickest; when the weather was set by hand
     const float kThick = 0.045f;          // 1 / m at the floor of the thickest fog: sight of some 90 m
     const float kNone = 0.01f, kReach = 2200f, kFastest = 2.5f;
 
@@ -30,7 +30,7 @@ public sealed class SkyFog : IDisposable
     Vector2[] _pixels;
     float[] _ground;
     Vector2 _corner; float _size; bool _hasFog, _hooked;
-    float _wait, _clear;
+    float _wait, _clear, _in; bool _moving;
     // what the ground was made of
     object _of; double _ofX = double.NaN, _ofZ, _ofOriginX, _ofOriginZ; int _ofRevision = -1;
     Vector4 _area, _look, _drift, _sunDir, _edge, _sun, _sky;
@@ -50,12 +50,15 @@ public sealed class SkyFog : IDisposable
     {
         var weather = sky != null ? sky.Get<SkyWeather>() : null; var grid = weather != null ? weather.Grid : null;
         if (_cs == null || grid == null || grid.Size <= 0f || s.fogAmount <= 0f) { Off(); return; }
-        // the weather's fog comes and goes slowly; a few times a second is enough
+        // the weather's fog comes and goes slowly: looked at a few times a second, but followed in every frame while it changes, or the picture steps
         _wait -= f.dt; _clear += f.dt;
-        if (f.jumped || !_hasFog) { Follow(grid.Ground, grid.Corner, grid.Size, 1f); _hasFog = true; _wait = 0f; }
-        bool renew = _wait <= 0f;
-        if (renew) { Follow(grid.Ground, grid.Corner, grid.Size, f.jumped ? 1f : 0.25f / (weather != null && weather.Hurried ? 1.5f : kSeconds)); _wait = 0.25f; }
-        On = Near(f.camera) * s.fogAmount > kNone && TakeGround(f, cmd);
+        if (f.jumped || !_hasFog) { Follow(grid.Ground, grid.Corner, grid.Size, 1f); _hasFog = true; _wait = 0f; _moving = false; }
+        bool quick = weather.Hurried, renew = _wait <= 0f || _moving || quick;
+        if (renew) { _moving = Follow(grid.Ground, grid.Corner, grid.Size, f.dt / (quick ? kQuick : kSeconds)); if (_wait <= 0f) _wait = 0.25f; }
+        float near = Near(f.camera) * s.fogAmount;
+        On = near > kNone && TakeGround(f, cmd);
+        // the last of it goes softly, too: below kNone nothing is drawn
+        float there = Mathf.Clamp01((near - kNone) / (2f * kNone)); if (there != _in) { _in = there; renew = true; }
         if (!On) { Hook(false); if (_clear > 10f) Free(); return; }
         _clear = 0f; Hook(true);
 
@@ -63,7 +66,7 @@ public sealed class SkyFog : IDisposable
         if (renew)
         {
             if (_pixels == null) _pixels = new Vector2[Weather * Weather];
-            for (int i = 0; i < _fog.Length; i++) _pixels[i] = new Vector2(_fog[i] * s.fogAmount, WeatherRules.FogHeight(_fog[i]));
+            for (int i = 0; i < _fog.Length; i++) _pixels[i] = new Vector2(_fog[i] * s.fogAmount * _in, WeatherRules.FogHeight(_fog[i]));
             _weatherTex.SetPixelData(_pixels, 0); _weatherTex.Apply(false);
         }
         Vector3 wind = Vector3.ClampMagnitude(weather.Wind(0), kFastest) * s.fogDrift;
@@ -83,10 +86,11 @@ public sealed class SkyFog : IDisposable
 
     // ---- where there is fog -------------------------------------------------------------------------------------------
 
-    // Brings the fog shown nearer to the weather's by a share of the whole. The weather's map moves by whole cells with the camera: what was shown stays in its place.
-    public void Follow(Vector4[] want, Vector2 corner, float size, float step)
+    // Brings the fog shown nearer to the weather's by a share of the whole; false: it is there. The weather's map moves by whole cells with the camera: what was shown
+    // stays in its place. By the root of it: the first fog fills a view much faster than the last.
+    public bool Follow(Vector4[] want, Vector2 corner, float size, float step)
     {
-        float cell = size / Weather;
+        float cell = size / Weather; bool still = true;
         if (size != _size || !_hasFog) step = 1f;
         else if (corner != _corner)
         {
@@ -98,11 +102,17 @@ public sealed class SkyFog : IDisposable
                     int x = i + dx, z = j + dz, c = j * Weather + i;
                     _moved[c] = x >= 0 && z >= 0 && x < Weather && z < Weather ? _fog[z * Weather + x] : Mathf.Clamp01(want[c].x);
                 }
-            Array.Copy(_moved, _fog, _fog.Length);
+            Array.Copy(_moved, _fog, _fog.Length); still = false;
         }
         _corner = corner; _size = size;
-        for (int i = 0; i < _fog.Length; i++) _fog[i] = Mathf.MoveTowards(_fog[i], Mathf.Clamp01(want[i].x), step);
+        for (int i = 0; i < _fog.Length; i++)
+        {
+            float to = Mathf.Clamp01(want[i].x), now = _fog[i]; if (now == to) continue;
+            float a = Mathf.Sqrt(now), b = Mathf.Sqrt(to); still = false;
+            if (Mathf.Abs(b - a) <= step) _fog[i] = to; else { a += b > a ? step : -step; _fog[i] = a * a; }
+        }
         _hasFog = true;
+        return !still;
     }
 
     // The thickest of the cells that can be seen as fog from here.

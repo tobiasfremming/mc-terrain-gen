@@ -13,12 +13,13 @@ public sealed class SkyLightning
         public float id, baseKm, coreKm, upperKm, radius, strength;
         public bool ground;                    // a bolt leaves the cloud
         public Vector2 at, source, upper;      // world km
-        public bool near; public Vector3 foot; // close to the camera: SkyStrike draws the bolt. Where it hits, world m
+        public bool near, high; public Vector3 foot; // close to the camera: SkyStrike draws the bolt. Where it hits, world m; high: in a tree, not on the ground
     }
 
     // The flash, that of the whole sky, the channel; how far the leader is, how far the channel has cooled, how much is left of the branches, which stroke it is
     // (0, 1, 2) and how many seconds ago that one began.
-    public struct Shape { public float power, wide, bolt, progress, warm, branch, since; public int stroke; }
+    // land: a strike close by, its light on the ground round it: up at once with every stroke, then dying away, so that it is seen for some 0.4 s.
+    public struct Shape { public float power, wide, bolt, progress, warm, branch, since, land; public int stroke; }
 
     public const int Main = 32, Branches = 6, Twigs = 9, Points = Main + 1 + Branches * (Twigs + 1);
     const float kLeader = 0.14f;               // s the leader needs to come down
@@ -35,6 +36,8 @@ public sealed class SkyLightning
     public bool Lit { get; private set; }
     public Vector3 Ground { get; private set; }        // light at the camera, radiance x albedo, before exposure
     public Vector3 ToFlash { get; private set; }
+    // For smoke: the flash's light at the camera as Ground, but exposed and not held down when it strikes close by, and where it comes from (world m). 0 between strikes, with reducedFlashes and without lightScene.
+    public static (Vector3 light, Vector3 at) Flash { get; private set; }
 
     Strike _strike;
     readonly Vector4[] _path = new Vector4[Points], _drawn = new Vector4[Points];
@@ -77,8 +80,8 @@ public sealed class SkyLightning
     }
 
     // How bright, age seconds after the return stroke began. dt widens the flash a little at low frame rates, so that none falls between two frames.
-    // The bright stroke, one or two weaker ones after it, and the channel that glows on and cools until length (s). id: the dice of the steps and the later strokes.
-    public static Shape At(float age, float dt, float duration, bool reduced, float length = 0.55f, float id = 0f)
+    // The bright stroke, one or two weaker ones after it, and the channel that glows on and cools until length (s). id: the dice of the steps and the later strokes. near: close by, it always has all three strokes.
+    public static Shape At(float age, float dt, float duration, bool reduced, float length = 0.55f, float id = 0f, bool near = false)
     {
         var o = new Shape();
         if (reduced)
@@ -95,7 +98,7 @@ public sealed class SkyLightning
         if (age < -kLeader || age >= length) return o;
         o.progress = Leader(id, age);
         float a = Step(0f, width * 0.16f, age) * (1f - Step(width * 0.32f, width, age)), second = 0.11f + 0.04f * Hash(id, 701f), third = second + 0.13f + 0.05f * Hash(id, 703f);
-        bool two = length - second >= width, three = two && length - third >= width && Hash(id, 707f) < 0.6f;
+        bool two = length - second >= width, three = two && length - third >= width && (near || Hash(id, 707f) < 0.6f);
         float b = (two ? Mathf.Lerp(0.42f, 0.55f, Hash(id, 705f)) * Again(age - second, width) : 0f) + (three ? Mathf.Lerp(0.2f, 0.3f, Hash(id, 709f)) * Again(age - third, width) : 0f);
         o.stroke = three && age >= third ? 2 : two && age >= second ? 1 : 0; o.since = age - (o.stroke == 2 ? third : o.stroke == 1 ? second : 0f);
         float tail = (age - width * 0.75f) / Mathf.Max(0.010f, width * 0.38f);
@@ -104,9 +107,11 @@ public sealed class SkyLightning
         float glows = age < 0f ? 0f : 0.42f * Mathf.Exp(-age / (0.5f * length)) * (1f - Step(0.6f * length, length, age));
         o.bolt = o.power + glows + 0.10f * Step(-kLeader, -0.8f * kLeader, age) * (1f - Step(-0.005f, 0.009f, age));
         o.warm = Step(0.02f, 0.6f * length, age) * glows / Mathf.Max(1e-5f, glows + o.power);
+        o.land = Mathf.Max(Dies(age), Mathf.Max(two ? 0.62f * Dies(age - second) : 0f, three ? 0.36f * Dies(age - third) : 0f)) * (1f - Step(0.8f * length, length, age));
         o.branch = age <= 0f ? 1f : Mathf.Exp(-age / 0.05f);
         return o;
     }
+    static float Dies(float t) => t < 0f ? 0f : Mathf.Exp(-t / 0.075f);
     // A later stroke, t seconds after it began
     static float Again(float t, float width) => Step(0f, width * 0.15f, t) * (1f - Step(width * 0.25f, width * 0.8f, t));
     // The leader comes down in steps, no two alike: how far it is, 0..1
@@ -212,22 +217,22 @@ public sealed class SkyLightning
             int i = Pick(id, towers, count);
             // a storm over the camera: now and then it is that one, and close by
             int over = -1;
-            if (!soft && close != null && close.Ready && Hash(id, 8f) >= 0.39f && SkyStrike.IsNear(id, s.nearStrikes))
+            if (close != null && close.Ready && Hash(id, 8f) >= 0.39f && SkyStrike.IsNear(id, s.nearStrikes))
                 for (int n = 0; n < count; n++) if (Over(towers[n], new Vector2(f.camera.x, f.camera.z) * 0.001f) && Hash(id, 77f) < towers[n].strength) over = n;
             Strike k = over >= 0 ? Make(id, towers[over]) : default;
             if (over >= 0 && Near(ref k, f, s, close, false)) Begin(k, -kLeader, f, close);
             else if (i >= 0) Begin(Make(id, towers[i]), -kLeader, f, close);
         }
 
-        Shape l = At(_age, f.dt, s.flashDuration, soft, s.boltSeconds, _strike.id);
-        if (_strike.near) close?.Tick(_age, soft ? default : l, s.boltBrightness * Mathf.Min(1.5f, s.lightningIntensity), rain, f.camera);
+        Shape l = At(_age, f.dt, s.flashDuration, soft, s.boltSeconds, _strike.id, _strike.near);
+        if (_strike.near) close?.Tick(_age, soft ? default : l, s.boltBrightness * Mathf.Min(1.5f, s.lightningIntensity), rain, f.camera, soft);
         Light = l;
         Lit = Mathf.Max(l.power, l.bolt) >= 0.0015f;
         bool thunder = !_struck && _age >= 0f && _age < 1f;
         if (thunder) _struck = true;
         if (!Lit)
         {
-            Ground = Vector3.zero;
+            Ground = Vector3.zero; Flash = default;
             if (!_clean) { Clear(); _clean = true; }
             return thunder;
         }
@@ -239,14 +244,14 @@ public sealed class SkyLightning
     void Begin(in Strike s, float age, in SkyFrame f, SkyStrike close)
     {
         _strike = s; _age = age; _since = 0f; _struck = false;
-        if (s.near) close.Begin(s.id, s.foot, f.seaLevel + 1000f * s.baseKm, (s.foot - f.camera).magnitude); else { close?.Off(); Path(s, _path); }
+        if (s.near) close.Begin(s.id, s.foot, f.seaLevel + 1000f * s.baseKm, (s.foot - f.camera).magnitude, s.high); else { close?.Off(); Path(s, _path); }
     }
     static bool Over(in Tower t, Vector2 here) => (t.at - here).magnitude < Mathf.Clamp(t.thickKm * 0.30f, 1.4f, 4.5f) * Mathf.Sqrt(t.scale);
     bool Near(ref Strike k, in SkyFrame f, SkyWeatherSettings s, SkyStrike close, bool asked)
     {
-        if (close == null || !close.Ready || s.reducedFlashes || !SkyStrike.Find(k.id, f, s.shelter, _yaw, _half, asked, out Vector3 foot)) return false;
+        if (close == null || !close.Ready || !SkyStrike.Find(k.id, f, s.shelter, _yaw, _half, asked, out Vector3 foot, out bool high)) return false;
         Vector2 at = new Vector2(foot.x, foot.z) * 0.001f, move = at - k.at;
-        k.near = k.ground = true; k.foot = foot; k.at = at; k.source += move; k.upper += move;
+        k.near = k.ground = true; k.high = high; k.foot = foot; k.at = at; k.source += move; k.upper += move;
         return true;
     }
 
@@ -264,6 +269,7 @@ public sealed class SkyLightning
         var off = new Vector2((float)(k.at.x - cx), (float)(k.at.y - cz));
         wide *= Around(off.magnitude);
         bool bolt = k.ground && !s.reducedFlashes, drawn = bolt && !k.near;
+        float open = power, openWide = wide;
         if (k.near)
         {
             float most = (0.018f + 0.072f) * power * s.airGlow * f.exposure, cap = Mathf.Min(1f, kNearFlash / Mathf.Max(1e-6f, most));
@@ -286,8 +292,9 @@ public sealed class SkyLightning
         }
         // lightningGround at the camera
         float spread = 5f + k.baseKm, near = Kernel(new Vector3(off.x, Mathf.Max(0.02f, k.baseKm - 0.025f) - f.cameraKm, off.y), k.radius * 1.8f);
-        Ground = new Vector3(0.66f, 0.78f, 1f) * (power * s.airGlow * (0.018f / (1f + off.sqrMagnitude / (spread * spread)) + (bolt ? 0.072f * near : 0f)))
-            + new Vector3(0.0024f, 0.0028f, 0.0035f) * (wide * s.wideFlash);
+        Vector3 direct = new Vector3(0.66f, 0.78f, 1f) * (s.airGlow * (0.018f / (1f + off.sqrMagnitude / (spread * spread)) + (bolt ? 0.072f * near : 0f))), around = new Vector3(0.0024f, 0.0028f, 0.0035f) * s.wideFlash;
+        Ground = direct * power + around * wide;
+        Flash = s.lightScene && !s.reducedFlashes ? ((direct * open + around * openWide) * f.exposure, k.near ? k.foot + Vector3.up * 120f : Where(f.seaLevel) + (k.ground ? Vector3.up * (500f * k.baseKm) : Vector3.zero)) : default;
         ToFlash = new Vector3(off.x, k.coreKm - f.cameraKm, off.y).normalized;
 
         Shader.SetGlobalVector(kNow, new Vector4(Ground.x, Ground.y, Ground.z, power));
@@ -306,7 +313,7 @@ public sealed class SkyLightning
 
     public static void Clear()
     {
-        foreach (int id in s_all) Shader.SetGlobalVector(id, Vector4.zero);
+        Flash = default; foreach (int id in s_all) Shader.SetGlobalVector(id, Vector4.zero);
     }
     static readonly int[] s_all = { kNow, kA, kB, kC, kD, kE, kF, kG, kH };
 }

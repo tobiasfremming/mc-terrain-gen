@@ -278,13 +278,16 @@ public class WindGustParticles : MonoBehaviour
 
     Bounds _bounds;
 
+    // dust: how thick the storm is, 0..1; white: 0 sand .. 1 snow
+    public static Color StormTint(Color plain, float dust, float white) => Color.Lerp(plain, Color.Lerp(new Color(0.50f, 0.32f, 0.16f), new Color(0.74f, 0.77f, 0.82f), white), dust);
+
     void Draw()
     {
         _leafMat.SetColor(kGrassBase, grassBase);
         _leafMat.SetColor(kGrassTip, grassTip);
         // ribbons are drawn after the dust of a storm: they take its colour and nearly go
-        float dust = SkyDust.Cover;
-        if (dust > 0f || _dusty) { _dusty = dust > 0f; _ribbonMat.SetFloat(kStreakAlpha, _srcMaterial.GetFloat(kStreakAlpha) * (1f - 0.85f * dust)); _ribbonMat.SetColor(kStreakTint, Color.Lerp(_srcMaterial.GetColor(kStreakTint), new Color(0.50f, 0.32f, 0.16f), dust)); }
+        float dust = SkyDust.AnyCover;
+        if (dust > 0f || _dusty) { _dusty = dust > 0f; _ribbonMat.SetFloat(kStreakAlpha, _srcMaterial.GetFloat(kStreakAlpha) * (1f - 0.85f * dust)); _ribbonMat.SetColor(kStreakTint, StormTint(_srcMaterial.GetColor(kStreakTint), dust, SkyDust.Strength > 0f ? 0f : 1f)); }
         _mpb.SetBuffer(kParticles, _particles);
         _mpb.SetBuffer(kAlive, _alive);
         _mpb.SetBuffer(kTrail, _trail);

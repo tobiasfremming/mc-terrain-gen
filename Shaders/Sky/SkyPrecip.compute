@@ -137,7 +137,7 @@ float4 _PrSand;                     // x share of the particles that are sand, y
 
 // Dust devils, if the wind has any: _WindStorm and _WindDevils of the wind (3 per devil: foot xz, core radius, spin; lean xz, height, ground y; lift), handed over by name in SkyPrecip.cs,
 // so that this works without them. Their sideways wind is in _WindTex already: only the lift is taken from here.
-float4 _PrStorm;                    // x how many devils
+float4 _PrStorm;                    // x how many devils; y 0, or in a snowstorm how much faster than the wind here flakes go
 float4 _PrDevils[24];
 float PrLift(float3 p)
 {
@@ -153,9 +153,13 @@ float PrLift(float3 p)
 // Where the wind near the ground runs together the air has nowhere to go but up: m/s, h m over the ground
 float PrRises(float3 p, float h)
 {
-    [branch] if (_WindOrigin.w <= 0.0) return 0.0;
-    const float e = 1.25; float run = WindSample(p + float3(e, 0.0, 0.0)).x - WindSample(p - float3(e, 0.0, 0.0)).x + WindSample(p + float3(0.0, 0.0, e)).z - WindSample(p - float3(0.0, 0.0, e)).z;
-    return clamp(-run / (2.0 * e) * clamp(h, 0.3, 3.0), -2.5, 7.0);
+    float up = 0.0; const float e = 1.25;
+    [branch] if (_WindOrigin.w > 0.0)
+    {
+        float run = WindSample(p + float3(e, 0.0, 0.0)).x - WindSample(p - float3(e, 0.0, 0.0)).x + WindSample(p + float3(0.0, 0.0, e)).z - WindSample(p - float3(0.0, 0.0, e)).z;
+        up = clamp(-run / (2.0 * e) * clamp(h, 0.3, 3.0), -2.5, 7.0);
+    }
+    return up;
 }
 
 float SkyRand(uint seed, uint salt)
@@ -163,6 +167,25 @@ float SkyRand(uint seed, uint salt)
     uint v = seed ^ (salt * 0x9E3779B9u), s = v * 747796405u + 2891336453u, w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
     return (((w >> 22u) ^ w) >> 8) * (1.0 / 16777216.0);
 }
+// How fast the wind there runs together, 1 / s (_WindTex, or 0). Flakes and grains go along with it and never part again: without the two things below they end as upright pillars, with
+// nearly empty air between them. So each has a life after which it goes on at a new place (PrLife), shorter where the wind runs together, just so much that they get no thicker there.
+float PrShrinks(float3 p)
+{
+    float run = 0.0; const float e = 1.25;
+    [branch] if (_WindOrigin.w > 0.0) run = WindSample(p - float3(e, 0.0, 0.0)).x - WindSample(p + float3(e, 0.0, 0.0)).x + WindSample(p - float3(0.0, 0.0, e)).z - WindSample(p + float3(0.0, 0.0, e)).z;
+    return max(0.0, run / (2.0 * e));
+}
+float PrLife(uint seed) { return lerp(3.0, 7.0, SkyRand(seed, 28)); }      // s. It fades in the last quarter: the same line in SkyPrecip.shader
+// Whoever left on one side with the wind comes in on the other only where it blows in there about as fast: else they would pile up along that side. (Left behind by the camera: always.)
+bool PrBlowsIn(float3 p, float3 vel, float3 turns)
+{
+    float left = dot(vel.xz, turns.xz); bool in_ = true;
+    [branch] if (_WindOrigin.w > 0.0 && left > 1.0) in_ = dot(WindSample(p).xz, turns.xz) > 0.5 * left;
+    return in_;
+}
+uint PrNext(uint seed) { seed = seed * 1664525u + 1013904223u; return seed + (seed == 0); }
+// A quarter of them look each frame; the chance is so much the higher
+bool PrTooMany(SkyDrop p, float dt, float faster) { bool too = false; [branch] if (SkyRand(p.seed ^ asuint(_PrMove.w), 29) < 0.25) too = SkyRand(p.seed ^ asuint(_PrMove.w), 30) < 4.0 * dt * faster * PrShrinks(p.pos); return too; }
 float PrCoverAt(float2 xz)
 {
     int2 c = (int2)floor(xz / _PrWind.w) & 31;
@@ -182,16 +205,24 @@ SkyDrop PrSandMove(uint id, SkyDrop p, float dt, bool fresh)
     p.vel = fresh ? target : lerp(target, p.vel, exp(-(puff ? 6.0 : 12.0) * dt));      // light: it turns with every whirl of the fluid
     p.pos += p.vel * dt; p.age = abs(p.age) + dt;
     float3 turns = floor((p.pos - _PrBoxMin.xyz) / _PrBoxSize.xyz);
-    if (any(turns != 0.0)) { p.pos -= turns * _PrBoxSize.xyz; p.vel = target; p.age = 0.0; }
-    float under = PrCoverAt(p.pos.xz) - p.pos.y; bool wrapped = any(turns != 0.0);
+    if (any(turns != 0.0))
+    {
+        // as high over the ground as they fly, but at another place of the side they come in on
+        p.pos -= turns * _PrBoxSize.xyz; p.vel = target; p.age = 0.0; p.seed = PrNext(p.seed); float2 to = _PrBoxMin.xz + _PrBoxSize.xz * float2(SkyRand(p.seed, 2), SkyRand(p.seed, 4)); float up = p.pos.y - PrCoverAt(p.pos.xz);
+        p.pos.xz = float2(turns.x != 0.0 ? p.pos.x : to.x, turns.z != 0.0 ? p.pos.z : to.y); if (!PrBlowsIn(p.pos, target / _PrSand.y, turns)) p.pos.xz = to; if (turns.y == 0.0 && abs(up) < 20.0) p.pos.y = clamp(PrCoverAt(p.pos.xz) + max(up, 0.02), _PrBoxMin.y, _PrBoxMin.y + _PrBoxSize.y - 0.01);
+    }
+    bool over = !puff && p.age >= PrLife(p.seed);
+    if (!puff && !over && PrLift(p.pos) < 0.3 && PrTooMany(p, dt, _PrSand.y)) p.age = max(p.age, PrLife(p.seed) - 0.25);      // not in a dust devil: there they belong together
+    float under = PrCoverAt(p.pos.xz) - p.pos.y; bool wrapped = any(turns != 0.0), devil = false;
     // a share of the grains that come in belongs to the devils: a ring round the foot, fewer higher up
     [branch] if (_PrStorm.x > 0.5 && !puff && (wrapped || fresh) && SkyRand(p.seed ^ asuint(t), 21) < 0.35)
     {
         p.seed = p.seed * 1664525u + 1013904223u; p.seed += p.seed == 0; int i = min((int)(SkyRand(p.seed, 22) * _PrStorm.x), 7); float4 a = _PrDevils[3 * i], b = _PrDevils[3 * i + 1];
         float2 off = abs(a.xy - _PrBoxMin.xz - 0.5 * _PrBoxSize.xz); float h = pow(SkyRand(p.seed, 23), 2.0) * min(b.z, 12.0), turn = 6.2831853 * SkyRand(p.seed, 24); float2 way; sincos(turn, way.y, way.x);
-        if (a.w != 0.0 && max(off.x, off.y) < 0.5 * _PrBoxSize.x - 2.0) { p.pos = float3(a.xy + b.xy * h + way * a.z * lerp(0.45, 1.4, SkyRand(p.seed, 25)) * (1.0 + 0.1 * h), clamp(b.w + 0.1 + h, _PrBoxMin.y, _PrBoxMin.y + _PrBoxSize.y - 0.1)).xzy; p.vel = target; p.age = 0.0; return p; }
+        if (a.w != 0.0 && max(off.x, off.y) < 0.5 * _PrBoxSize.x - 2.0) { p.pos = float3(a.xy + b.xy * h + way * a.z * lerp(0.45, 1.4, SkyRand(p.seed, 25)) * (1.0 + 0.1 * h), clamp(b.w + 0.1 + h, _PrBoxMin.y, _PrBoxMin.y + _PrBoxSize.y - 0.1)).xzy; p.vel = target; p.age = 0.0; devil = true; }
     }
-    if (fresh || under > 0.6 || (puff && p.age > lerp(1.2, 2.8, r)))      // new, against a stone, or blown away
+    if (devil) { }
+    else if (fresh || over || under > 0.6 || (puff && p.age > lerp(1.2, 2.8, r)))      // new, against a stone, or blown away
     {
         float2 ahead = speed > 0.1 ? go / speed * 2.4 : 0.0; float h = -1e9;
         [loop] for (int i = 0; i < 4; i++)
@@ -238,6 +269,7 @@ void CSParticles(uint3 id : SV_DispatchThreadID)
     }
     float4 w = _WindOrigin.w > 0.0 ? WindSample(p.pos) : float4(_PrWind.xyz, 0.0);
     w.y = _PrWind.y;                    // up a windward slope, down behind the ridge
+    [branch] if (snow && _PrStorm.y > 0.0) { w.xz *= _PrStorm.y; w.y += PrLift(p.pos); }
     float r = SkyRand(p.seed, 5), t = _PrMove.w;
     float3 target;
     float drag;
@@ -254,7 +286,13 @@ void CSParticles(uint3 id : SV_DispatchThreadID)
     p.pos += p.vel * dt;
     p.age = abs(p.age) + dt;
     float3 turns = floor((p.pos - low) / size);     // out on one side, in on the other: the box is always full
-    if (any(turns != 0.0)) { p.pos -= turns * size; p.vel = target; p.age = 0.0; }
+    bool out_ = any(turns != 0.0), over = snow && p.age >= PrLife(p.seed);
+    if (out_ || over)      // at another place of the side it comes in on, or anywhere
+    {
+        p.pos -= turns * size; p.seed = PrNext(p.seed); float3 to = low + size * float3(SkyRand(p.seed, 2), SkyRand(p.seed, 3), SkyRand(p.seed, 4));
+        p.pos = float3(turns.x != 0.0 ? p.pos.x : to.x, turns.y != 0.0 ? p.pos.y : to.y, turns.z != 0.0 ? p.pos.z : to.z); if (!PrBlowsIn(p.pos, p.vel / max(1.0, _PrStorm.y), turns)) p.pos = to; p.vel = target; p.age = 0.0;
+    }
+    else if (snow && PrTooMany(p, dt, max(1.0, _PrStorm.y))) p.age = max(p.age, PrLife(p.seed) - 0.25);
     float2 off = abs(p.pos.xz - _PrBoxMin.xz - 0.5 * _PrBoxSize.xz);      // the cover is known 22 m round; farther off the land itself hides them
     if (max(off.x, off.y) < 22.0 && p.pos.y < PrCoverAt(p.pos.xz))
     {

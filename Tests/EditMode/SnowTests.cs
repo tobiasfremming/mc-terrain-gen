@@ -50,6 +50,14 @@ namespace TerrainGen.Tests
             Assert.AreEqual(0, s.Count); Assert.AreEqual(0, s.Tiles);
         }
 
+        // In a drift a print is deeper than the even cover says: it must be remembered as long
+        [Test] public void Print_InADrift_IsNotForgottenWhileItShows()
+        {
+            var s = new SnowPrints(100); var thin = At(1f, 1f); thin.depth = 0.006f; var drift = At(5f, 1f); drift.depth = 0.006f; drift.sand = 0.4f; s.Add(thin); s.Add(drift);
+            s.Fill = 0.04; s.Forget(0.04f); Assert.IsFalse(s.Get(0, out _)); Assert.IsTrue(s.Get(1, out _));
+            s.Fill = 0.24; s.Forget(0.04f); Assert.AreEqual(0, s.Count);
+        }
+
         // What comes into a window counts only once it is done, and nothing near is ever taken for done that is not.
         [Test] public void Tiles_ThatCameIn_AreNotShown_BeforeTheyAreDone()
         {

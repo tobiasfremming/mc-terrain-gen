@@ -17,6 +17,8 @@ public class WindSystemSettings : ScriptableObject
     [Min(0.1f)] public float grassSpeed = 4f;
     [Tooltip("1: the grass gets the real wind (calm days only jitter, storms lie flat). 0: always grassSpeed. 0.5: 1.4 m/s feels like 2.4, 9 like 6.")]
     [Range(0f, 1f)] public float grassResponse = 0.5f;
+    [Tooltip("The same for wind below grassSpeed, so calm days are calm: at 0.8, 1.4 m/s feels like 1.7. At grassResponse's value: 2.4, as before.")]
+    [Range(0f, 1f)] public float grassCalm = 0.8f;
     [Tooltip("Where the scene's origin is, as a share of the map (0..1 east, 0..1 north), so it stays put when the map size changes. (0, 0): a hilly place is picked. Click the map in the Wind Maps window to set it.")]
     public Vector2 position;
     public WindParams wind = new WindParams();

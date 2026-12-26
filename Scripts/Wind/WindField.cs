@@ -232,6 +232,7 @@ public class WindField : MonoBehaviour
 
     void Update()
     {
+        using var clocked = BlastClock.Of("WindField.Update");
         // One field drives the globals: a second WindField in the scene stays idle instead of overwriting them.
         if (s_instance == null) s_instance = this;
         if (s_instance != this) return;
@@ -263,6 +264,25 @@ public class WindField : MonoBehaviour
         _impulses[_impulseCount * 2] = new Vector4(pos.x, pos.y, pos.z, radius);
         _impulses[_impulseCount * 2 + 1] = new Vector4(push.x, push.y, push.z, 0f);
         _impulseCount++;
+    }
+
+    // The wind of explosions (BlastWind) as blast vorticles that are written anew every frame: a front that runs outward, and the air that comes back.
+    readonly List<int> _blastSlots = new(); readonly float[] _blastRings = new float[BlastWind.Rings.Length];
+    void Blasts(float dt)
+    {
+        int used = 0; float now = UnityEngine.Time.time;
+        for (int w = BlastWind.Waves.Count - 1; w >= 0 && used < 10 * _blastRings.Length; w--)   // the last ten
+        {
+            var wave = BlastWind.Waves[w]; if (!BlastWind.Strengths(wave, now - dt, now, _blastRings)) continue;
+            for (int k = 0; k < _blastRings.Length; k++)
+            {
+                // in the middle of a very long life: at full strength, and it goes by our strength alone
+                var v = new Vorticle { pos = wave.point, radius = BlastWind.Rings[k], strength = _blastRings[k], life = 1000f, age = 500f, kind = KindBlast };
+                if (used == _blastSlots.Count) { int slot = AddVorticle(v); if (slot < 0) break; _blastSlots.Add(slot); }
+                int i = _blastSlots[used++]; _vort[i] = v; _cpuAge[i] = v.age; if (!_dirty.Contains(i)) _dirty.Add(i);
+            }
+        }
+        for (int k = _blastSlots.Count - 1; k >= used; k--) { int i = _blastSlots[k]; _blastSlots.RemoveAt(k); _vort[i].life = 0f; _cpuAge[i] = 0f; if (!_dirty.Contains(i)) _dirty.Add(i); }
     }
 
     public int AliveVorticles
@@ -464,6 +484,7 @@ public class WindField : MonoBehaviour
             _spawnAcc += s.vorticleSpawnPerSecond * dt;
             while (_spawnAcc >= 1f) { _spawnAcc -= 1f; SpawnGust(tp, dir, speed); }
         }
+        Blasts(dt);
         foreach (int i in _dirty) _vortBuf.SetData(_vort, i, i, 1);
         _dirty.Clear();
         if (_impulseCount > 0) _impulseBuf.SetData(_impulses, 0, 0, _impulseCount * 2);

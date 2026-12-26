@@ -13,6 +13,7 @@ public sealed class WeatherClimate
         public float season, day;               // deg C, half the swing over the year (north: warmest in its summer) and over the day
         public float warmX, warmY, moistX, moistY, upX, upY;    // change per cell, east and north: deg C, moisture, m
         public float dusty;                     // 0..1: dry, bare ground the wind can take dust from
+        public float grown;                     // 0..1: land with so much rain for its warmth that grass or a wood holds the soil
         public float fog;                       // -1 hilltop .. 1 valley floor or shore
         // how far above the usual (in spreads) the air's unrest must be: summer and winter
         public float cloudS, cloudW, rainS, rainW, showerS, showerW;
@@ -35,6 +36,15 @@ public sealed class WeatherClimate
     {
         float k = Mathf.Clamp01(rise / 0.25f);
         return Mathf.Clamp(temperature - Mathf.Lerp(1f, 0.2f, Mathf.Pow(Mathf.Abs(latitude), 1.2f)) + 0.85f * k * k * k, -0.15f, 0.15f);
+    }
+
+    // 0 desert .. 1 grown over: the rain of a year against what the warmth could dry out (Holdridge's 59 mm per degree above freezing), as SiteRules has it for the plants and
+    // the ground. A cool land with little rain carries a wood, a hot one with the same rain is bare. rain 0..1; mean, swing: deg C at the ground.
+    public static float Grown(float rain, float mean, float swing)
+    {
+        swing = Mathf.Abs(swing); float warm = 0.25f * (Mathf.Clamp(mean - 0.92f * swing, 0f, 32f) + Mathf.Clamp(mean - 0.38f * swing, 0f, 32f) + Mathf.Clamp(mean + 0.38f * swing, 0f, 32f) + Mathf.Clamp(mean + 0.92f * swing, 0f, 32f));
+        float moist = 1f - Mathf.Exp(-0.9f * WetShare(rain) * 8760f * 0.7f / Mathf.Max(40f, 58.9f * warm));      // 0.7 mm in an hour of rain
+        return WeatherRules.Smooth(0.28f, 0.38f, moist);        // SiteParams.desert is 0.31
     }
 
     // The share of the hours it rains or snows, from World Domain's precipitation P (0..1).
@@ -73,11 +83,13 @@ public sealed class WeatherClimate
                 int c = j * w + i, a = j * w + Math.Max(i - 1, 0), b = j * w + Math.Min(i + 1, w - 1), s = Math.Max(j - 1, 0) * w + i, o = Math.Min(j + 1, h - 1) * w + i;
                 float lat = (j + 0.5f) / h * 2f - 1f, away = Mathf.Abs(lat), polar = Mathf.Sin(lat * 0.5f * Mathf.PI);
                 ref Cell k = ref cells[c];
-                k.warm = warm[c]; k.moist = moist[c]; k.height = up[c]; k.rainfall = odds[c]; k.inland = inner[c]; k.dusty = inner[c] * (1f - WeatherRules.Smooth(0.15f, 0.26f, odds[c])); k.near = WeatherRules.Smooth(0f, 0.7f, near[c]);     // showers born over the land drift out over the water
+                k.warm = warm[c]; k.moist = moist[c]; k.height = up[c]; k.rainfall = odds[c]; k.inland = inner[c]; k.near = WeatherRules.Smooth(0f, 0.7f, near[c]);     // showers born over the land drift out over the water
                 k.warmX = 0.5f * (warm[b] - warm[a]); k.warmY = 0.5f * (warm[o] - warm[s]);
                 k.moistX = 0.5f * (moist[b] - moist[a]); k.moistY = 0.5f * (moist[o] - moist[s]);
                 k.upX = 0.5f * (up[b] - up[a]); k.upY = 0.5f * (up[o] - up[s]);
                 k.season = Mathf.Lerp(5f, 14f, k.land) * polar;
+                k.grown = k.land * Grown(wide[c], k.warm - WeatherRules.Lapse * 0.001f * k.height, k.season);     // the rain of some km round: woods are no islands of a kilometre
+                k.dusty = inner[c] * (1f - WeatherRules.Smooth(0.15f, 0.26f, odds[c])) * (1f - k.grown);
                 k.day = Mathf.Lerp(0.6f, 3.5f * (1f + 0.7f * (1f - WeatherRules.Smooth(0.15f, 0.5f, k.rainfall))), k.land) * Mathf.Lerp(1.1f, 0.6f, away);
                 k.fog = Mathf.Clamp((broad[c] - up[c]) / 250f, -1f, 1f) * k.land + 0.6f * shore[c] - 0.3f * WeatherRules.Smooth(900f, 2200f, up[c]);
 

@@ -39,9 +39,11 @@ float SandWants(int2 t, float2 p, float g)
         [branch] if (away < (far + 0.5) * (far + 0.5) && rise > -2.5 && rise < 2.5)
         {
             // a tongue: as wide as the thing at its foot, to a point; under a line that falls from the top. And a thin band where the wind meets it
-            float along = dot(q, way), across = abs(dot(q, side)), x = saturate(along / far), wide = (r + 0.06) * sqrt(1.0 - x) + 0.02; away = sqrt(away);
+            // its outline wanders, a hand here and half a metre there, and it runs out low and wide
+            float bay = (SnNoise(p * 0.55, 0, 57) - 0.5) * 1.1 + (SnNoise(p * 1.9, 0, 58) - 0.5) * 0.45;
+            float along = dot(q, way), across = abs(dot(q, side)) + bay * min(0.8 * r, 0.7), x = saturate(along / far), wide = (r + 0.06) * sqrt(1.0 - x) + 0.02; away = sqrt(away);
             float stands = smoothstep(-2.5, -1.2, rise), below = max(high * (1.0 - x) - 0.7 * max(rise, 0.0), 0.0);
-            lee = max(lee, stands * below * smoothstep(1.45 * wide, 0.35 * wide, across) * smoothstep(-0.7 * r, 0.5 * r, along));
+            lee = max(lee, stands * below * pow(smoothstep(1.55 * wide + 0.35 * min(r, 1.0), 0.25 * wide, across), 1.25) * smoothstep(-0.7 * r, 0.5 * r, along));
             arm = max(arm, stands * 0.8 * high * saturate(1.0 - along / (0.6 * far)) * smoothstep(-0.5 * r, 0.8 * r, along) * saturate(1.0 - abs(across - 1.4 * r - 0.08 * along) / (0.6 * r + 0.06)));
             foot = max(foot, stands * 0.24 * high * smoothstep(0.35, -0.35, along / max(away, 1e-3)) * saturate(1.0 - (away - r) / (0.8 * high + 0.25)));
         }

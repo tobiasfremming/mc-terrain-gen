@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -78,11 +79,15 @@ public sealed class SkyStrike
 
     // ---- its place ----
 
-    // Where strike id comes down round the camera: false where there is no ground to be found, under a roof and in thick dust. Some dozen rays, in this one frame.
-    public static bool Find(float id, in SkyFrame f, LayerMask shelter, float yaw, float half, bool asked, out Vector3 foot)
+    // What may draw a strike to itself without having a collider (trees, Scripts/Wood/TreeStrikes.cs): the strike's id, where it would come down and the camera; gives where it ends instead, null: it does not. Asked as the leader starts; the first that answers has it.
+    public static Func<float, Vector3, Vector3, Vector3?> Draws;
+    public static bool Asked { get; private set; }      // while Draws is asked: somebody pressed for this strike, it is not the weather's
+
+    // Where strike id comes down round the camera: false where there is no ground to be found, under a roof and in thick dust. Some dozen rays, in this one frame. drawn: something drew it to itself, off the ground.
+    public static bool Find(float id, in SkyFrame f, LayerMask shelter, float yaw, float half, bool asked, out Vector3 foot, out bool drawn)
     {
-        foot = default;
-        if (!asked && SkyDust.Here > kThin) return false;
+        foot = default; drawn = false;
+        if (!asked && Mathf.Max(SkyDust.Here, SkyDust.Blizzard) > kThin) return false;      // sand or driven snow
         var eye = f.camera;
         if (Top(eye.x, eye.z, eye.y, shelter, out float over, out _) && over > eye.y + 12f) return false;      // a cave, a hall
         bool found = false;
@@ -95,6 +100,7 @@ public sealed class SkyStrike
             found = true;
             if (seen) break;
         }
+        Asked = asked; if (found && Draws != null) foreach (Func<float, Vector3, Vector3, Vector3?> d in Draws.GetInvocationList()) if (d(id, foot, eye) is Vector3 to) { foot = to; drawn = true; break; }
         return found;
     }
     // The tallest thing within a few metres that has a collider; else the ground
@@ -118,13 +124,14 @@ public sealed class SkyStrike
 
     // ---- a strike ----
 
-    public void Begin(float id, Vector3 foot, float cloud, float eye)
+    // high: it ends in something above the ground, which it leaves alone.
+    public void Begin(float id, Vector3 foot, float cloud, float eye, bool high = false)
     {
-        _on = Ready; _hit = false; _foot = foot; _seed = id;
+        _on = Ready; _hit = high; _foot = foot; _seed = id;
         if (!_on) return;
-        float snow = SnowSystem.DepthAt(foot);
+        float snow = high ? 0f : SnowSystem.DepthAt(foot);
         var land = MCChunkManager.Instance != null && MCChunkManager.Instance.worldConfig != null ? MCChunkManager.Instance.worldConfig.EffectiveDensity as BiomeDensityField : null;
-        _ground = snow > 1f ? 2 : SandSystem.Softness(land, foot) > 0.05f ? 1 : 0;
+        _ground = snow > 1f ? 2 : !high && SandSystem.Softness(land, foot) > 0.05f ? 1 : 0;
         if (snow > 0f) _foot.y += 0.01f * snow;
         _seen = Mathf.Exp(-SkyWeather.FogAt(foot).x * eye / 60f);
         _drift = WindSystem.Active != null && WindSystem.Active.Sample(foot + Vector3.up * 3f, 3f, out var w) ? Vector3.ClampMagnitude(w.velocity, 15f) : Vector3.right;
@@ -132,7 +139,8 @@ public sealed class SkyStrike
         _things.SetVectorArray(kPath, _path);
     }
 
-    public void Tick(float age, in SkyLightning.Shape l, float gain, float rain, Vector3 camera)
+    // soft: for reducedFlashes, only the puff.
+    public void Tick(float age, in SkyLightning.Shape l, float gain, float rain, Vector3 camera, bool soft = false)
     {
         if (!_on) return;
         if (age > kPuff) { _on = false; return; }
@@ -145,10 +153,11 @@ public sealed class SkyStrike
         float dim = gain * _seen; var now = new Vector4(l.power * dim, l.bolt * dim, l.progress, l.warm); bool lit = l.bolt > 0.0015f;
         var at = new Vector4(_foot.x, _foot.y, _foot.z, age); var look = new Vector4(_seed, _ground, rain, _seen); var bounds = new Bounds(camera, Vector3.one * 6000f);
         int first = age < 0f ? Puffs : 0, count = lit ? age < 0f ? 1 + Glows + Lines : All : Puffs;       // the sparks are out before the channel is, or shortly after
-        if (!lit && age < 1.2f) count = All;
+        if (!lit && !soft && age < 1.2f) count = All;
         _things.SetVector(kAt, at); _things.SetVector(kNow, now); _things.SetVector(kLook, look); _things.SetVector(kWind, _drift); _things.SetVector(kMore, new Vector4(l.stroke, l.since, l.branch)); _things.SetFloat(kFirst, first);
         Graphics.RenderPrimitives(new RenderParams(_things) { worldBounds = bounds }, MeshTopology.Triangles, 6, count);
-        if (l.power * dim < 0.002f) return;
+        // on the land each stroke's light dies away slowly enough to be seen (Shape.land); the halo and the channel stay as short as they are
+        float land = l.land * Mathf.Min(1f, dim); if (land < 0.002f) return; now.x = land;
         _light.SetVector(kAt, at); _light.SetVector(kNow, now); _light.SetVector(kLook, look);
         Graphics.RenderPrimitives(new RenderParams(_light) { worldBounds = bounds }, MeshTopology.Triangles, 3);
     }

@@ -25,12 +25,12 @@ sealed class SnowBlow
     {
         var seen = WindSystem.Active != null ? WindSystem.Active.StormWindAt(at) : wind; return seen.sqrMagnitude > wind.sqrMagnitude ? seen : wind;
     }
-    // cm: at the viewer; loose: 0..1, fresh and cold; wind: at the viewer, m/s
-    public void Tick(Vector3 viewer, SnowLandView land, float cm, float loose, Vector2 wind, float dt, float t, bool plumes)
+    // cm: at the viewer; loose: 0..1, fresh and cold; storm: 0..1 of a snowstorm there, whose own streamers (SkyDust) run instead of these; wind: at the viewer, m/s
+    public void Tick(Vector3 viewer, SnowLandView land, float cm, float loose, float storm, Vector2 wind, float dt, float t, bool plumes)
     {
         float speed = wind.magnitude, ease = 1f - Mathf.Exp(-dt / 2f);
         _speed = Mathf.Lerp(_speed, speed, ease);
-        float want = loose * SnowLand.Smooth(5.5f, 13f, _speed) * SnowLand.Smooth(0.5f, 2f, cm);
+        float want = loose * SnowLand.Smooth(5.5f, 13f, _speed) * SnowLand.Smooth(0.5f, 2f, cm) * (1f - 0.9f * Mathf.Clamp01(storm));
         _streams = Mathf.Lerp(_streams, want, ease); if (_streams < 0.004f && want <= 0f) _streams = 0f;
         Crests(land, loose, dt, plumes);
         if (_streams < 0.01f && Plumes == 0) { _has = false; return; }

@@ -106,4 +106,6 @@ public class SkyWeatherSettings
     [Range(-1f, 1f)] public float overrideFog = -1f;
     [Tooltip("-1: as chosen. A storm of dust or sand; its wall comes from 2.5 km away.")]
     [Range(-1f, 1f)] public float overrideDust = -1f;
+    [Tooltip("-1: as chosen. A snowstorm, the way the storm of sand is one. If both are set, the one that blows already stays.")]
+    [Range(-1f, 1f)] public float overrideBlizzard = -1f;
 }

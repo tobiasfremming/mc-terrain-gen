@@ -17,7 +17,7 @@ namespace TerrainGen.Tests
         static float Share(SkyHandWeather h)
         {
             WindStorm.Clear();
-            try { WindStorm.Take(h, 0.1f); return Now(); } finally { WindStorm.Clear(); }
+            try { WindStorm.Take(h); return Now(); } finally { WindStorm.Clear(); }
         }
         static float Now() { var m = Pouring(); return WindStorm.Of(m, m.At(new Vector2(0.5f, 0.5f)), 0f, Vector3.zero, S).share; }
 
@@ -33,14 +33,14 @@ namespace TerrainGen.Tests
         }
 
         [Test]
-        public void FromTheWorldToADryDay_ItLiesDownInFiveSecondsWithoutAJump()
+        public void FromTheWorldToADryDay_IsOneTurn()
         {
             WindStorm.Clear();
             try
             {
-                WindStorm.Take(Hand(-1f, -1f, -1f, -1f), 0.02f); float last = Now(); Assert.Greater(last, 0.9f);
-                for (int i = 0; i < 260; i++) { WindStorm.Take(Hand(0.45f, 0f, -1f, -1f), 0.02f); float x = Now(); Assert.Less(Mathf.Abs(x - last), 0.05f); last = x; }
-                Assert.AreEqual(0f, last, 1e-4f);
+                int n = WindStorm.Turns; WindStorm.Take(Hand(-1f, -1f, -1f, -1f)); Assert.AreEqual(n, WindStorm.Turns, "the first look is no change"); Assert.Greater(Now(), 0.9f);
+                for (int i = 0; i < 3; i++) WindStorm.Take(Hand(0.45f, 0f, -1f, -1f)); Assert.AreEqual(n + 1, WindStorm.Turns); Assert.AreEqual(0f, Now(), 1e-4f);      // how it gets there: WindTurnTests
+                var sand = Hand(0.45f, 0f, -1f, -1f); sand.dust = 1f; sand.fog = 0.5f; WindStorm.Take(sand); Assert.AreEqual(n + 1, WindStorm.Turns, "sand and fog are not of it");
             }
             finally { WindStorm.Clear(); }
         }
