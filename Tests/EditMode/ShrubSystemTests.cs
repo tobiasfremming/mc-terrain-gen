@@ -94,7 +94,7 @@ namespace TerrainGen.Tests
                 }
                 Assert.That(p.segStride % 64, Is.Zero);
                 Assert.That(p.volStride % 64, Is.Zero);
-                Assert.That(p.tubes.Length, Is.Zero, "tubes come with Task 6");
+                Assert.That(p.tubes.Length, Is.EqualTo((a.Tubes?.Length ?? 0) + (b.Tubes?.Length ?? 0)));
             }
             finally { Release(a); Release(b); }
         }

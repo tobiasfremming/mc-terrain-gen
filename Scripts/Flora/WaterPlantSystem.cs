@@ -33,6 +33,7 @@ public sealed class WaterPlantSystem : IDisposable
         public float level;                  // the water's flat level over it
         public int capacity, drawn;          // drawn: only counted while countDrawn is on
         public bool visible;                 // dispatched this frame
+        internal float near, far;            // from the eye to its box (m)
         internal GraphicsBuffer plants, count, visibleIds, counters, args, pose;
         internal readonly MaterialPropertyBlock[] props = new MaterialPropertyBlock[kBins];
         internal bool counting;
@@ -239,6 +240,8 @@ public sealed class WaterPlantSystem : IDisposable
         {
             // near enough for its plants, and in view or close enough to throw a shadow into it
             float d = Mathf.Sqrt(b.bounds.SqrDistance(eye));
+            Vector3 off = eye - b.bounds.center; off = new Vector3(Mathf.Abs(off.x), Mathf.Abs(off.y), Mathf.Abs(off.z)) + b.bounds.extents;
+            b.near = d; b.far = off.magnitude;
             b.visible = d < b.look.fadeEnd && (d < b.look.shadowTo || GeometryUtility.TestPlanesAABB(_planes, b.bounds));
             any |= b.visible;
             if (!b.visible) b.drawn = 0;
@@ -298,7 +301,10 @@ public sealed class WaterPlantSystem : IDisposable
             rp.worldBounds = b.bounds;
             for (int k = 0; k < kBins; k++)
             {
-                if (k == 3 && b.look.shadowTo <= 0f) break;
+                // CSCull's own limits, its +-12 % and a little more: a level none of its plants can be in is not drawn
+                if (k == 3 && b.look.shadowTo <= Mathf.Max(b.near - 0.5f, 0f)) break;
+                float near = 0.87f * b.near - 0.5f, far = 1.13f * b.far + 0.5f;
+                if (k < 3 && ((k > 0 && far < (k == 1 ? b.look.fullTo : b.look.middleTo)) || (k < 2 && near > (k == 0 ? b.look.fullTo : b.look.middleTo)))) continue;
                 rp.shadowCastingMode = k == 3 ? ShadowCastingMode.ShadowsOnly : ShadowCastingMode.Off;
                 rp.matProps = b.props[k];
                 Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, m.indices, b.args, 1, k);

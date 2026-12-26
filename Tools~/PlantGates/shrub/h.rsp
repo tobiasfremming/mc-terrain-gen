@@ -14,6 +14,7 @@ Species.cs
 Program.cs
 ../../../Scripts/Shrub/ShrubData.cs
 ../../../Scripts/Shrub/ShrubBuild.cs
+../../../Scripts/Shrub/ShrubBlobs.cs
 ../../../Scripts/Shrub/ShrubTrunk.cs
 ../../../Scripts/Shrub/ShrubOlive.cs
 ../../../Scripts/Shrub/ShrubBraid.cs

@@ -58,17 +58,26 @@ public static class ShrubBlobs
         foreach (int v in vols) for (int i = V[v].firstLeaf; i < V[v].firstLeaf + V[v].leafCount; i++) own[of[v]].Add(i);
 
         var cores = new List<ShrubLeaf>(); var bind = new List<uint>(); var shape = new List<uint>(); var r = new float[ShrubCore.Vertices]; var ends = new List<float>();
+        // plain numbers: the loops below run 42 x every leaf
+        int widest = 0; foreach (List<int> mine in own) widest = Mathf.Max(widest, mine.Count);
+        float[] qx = new float[widest], qy = new float[widest], qz = new float[widest], qm = new float[widest], end = new float[widest], ao = new float[widest];
         foreach (List<int> mine in own)
         {
             if (mine.Count == 0) continue;
+            int many = mine.Count;
             Vector3 c = Vector3.zero; foreach (int i in mine) c += mid[i]; c /= mine.Count;
             float mean = 0f, area = 0f; foreach (int i in mine) { mean += (mid[i] - c).magnitude; area += 0.5f * L[i].BladeLength * L[i].BladeLength; } mean /= mine.Count;
             int pin = Nearest(mine, foot, c);
+            for (int k = 0; k < many; k++)
+            {
+                int i = mine[k]; Vector3 q = mid[i] - c; qx[k] = q.x; qy[k] = q.y; qz[k] = q.z; qm[k] = q.magnitude; end[k] = qm[k] + 0.25f * L[i].BladeLength; ao[k] = ShrubLeafShapes.CloudAo(L[i].Hash16);
+            }
             // out to where the leaves end, that way: the farthest seventh of them in a cone; where there are none, drawn in
             for (int vid = 0; vid < ShrubCore.Vertices; vid++)
             {
                 Vector3 dir = ShrubCore.Dir(vid); ends.Clear();
-                foreach (int i in mine) { Vector3 q = mid[i] - c; float m = q.magnitude; if (Vector3.Dot(q, dir) > 0.86f * m) ends.Add(m + 0.25f * L[i].BladeLength); }
+                float dx = dir.x, dy = dir.y, dz = dir.z;
+                for (int k = 0; k < many; k++) if (qx[k] * dx + qy[k] * dy + qz[k] * dz > 0.86f * qm[k]) ends.Add(end[k]);
                 ends.Sort(); float drawn = 0.45f * mean;
                 r[vid] = ends.Count == 0 ? drawn : Mathf.Lerp(drawn, ends[Mathf.Min(ends.Count - 1, (int)(0.86f * ends.Count))], Mathf.Clamp01(ends.Count / 4f));
             }
@@ -82,7 +91,14 @@ public static class ShrubBlobs
                 Vector3 dir = ShrubCore.Dir(vid), x = c + dir * r[vid]; int leaf = Nearest(mine, foot, x);
                 bind.Add(L[leaf].segmentT); reach = Mathf.Max(reach, (x - ride).magnitude);
                 float shade = 0f, sum = 1e-4f;
-                foreach (int i in mine) { float w = 1f / (0.02f * outline + (mid[i] - x).sqrMagnitude); w *= w; shade += w * ShrubLeafShapes.CloudAo(L[i].Hash16); sum += w; }
+                if (s.blobsSeen)      // a shadow has no shade
+                {
+                    float soft = 0.02f * outline;
+                    for (int k = 0; k < many; k++)
+                    {
+                        Vector3 p = mid[mine[k]]; float ax = p.x - x.x, ay = p.y - x.y, az = p.z - x.z, w = 1f / (soft + (ax * ax + ay * ay + az * az)); w *= w; shade += w * ao[k]; sum += w;
+                    }
+                }
                 Vector3 crown = x - lobe; crown = crown.sqrMagnitude > 1e-8f ? crown.normalized : dir;
                 Vector3 n = (dir * (1f - 0.5f * s.crownNormalBlend) + crown * s.crownNormalBlend).normalized;
                 shape.Add((uint)ShrubPack.FloatToHalf(r[vid]) | ShrubPack.Unorm(shade / sum, 8) << 16 | ShrubPack.Unorm(dense, 8) << 24); shape.Add(ShrubPack.OctEncode(n));
@@ -99,7 +115,8 @@ public static class ShrubBlobs
     static int Nearest(List<int> of, Vector3[] p, Vector3 to)
     {
         int best = of[0]; float least = float.MaxValue;
-        foreach (int i in of) { float q = (p[i] - to).sqrMagnitude; if (q < least) { least = q; best = i; } }
+        float tx = to.x, ty = to.y, tz = to.z;
+        foreach (int i in of) { float ax = p[i].x - tx, ay = p[i].y - ty, az = p[i].z - tz, q = ax * ax + ay * ay + az * az; if (q < least) { least = q; best = i; } }
         return best;
     }
 

@@ -1770,7 +1770,7 @@ Shader "MarchingCubes/Shrub"
         // Leaf blobs (ShrubBlobs.cs): the same mesh as the whole crown's lumps, lit as its leaves
         StructuredBuffer<uint2> _ShrubCoreShape;  // a vertex: f16 metres from the middle | unorm8 baked shade | unorm8 how dense; oct normal
         float4 _ShrubBlob;        // x 1 = blobs, y a leaf (m), z .. w they come in (m)
-        float4 _ShrubBlob2;       // x how much the baked shade dims the sun, y the crown's share of a leaf's normal, z 1 = the shadow: all there
+        float4 _ShrubBlob2;       // x how much the baked shade dims the sun, y the crown's share of a leaf's normal, z 1 = the shadow: all there, w how closed a camera sees them
 
         struct ShrubCoreV
         {
@@ -1909,7 +1909,7 @@ Shader "MarchingCubes/Shrub"
             side += (side == 0u ? local.x : side == 1u ? local.y : local.z) < 0.0 ? 3u : 0u;
             float wide = 0.62 * clamp(_WidthRatio, 0.35, 1.0);
             // one looks through less of a ball toward its edge, and leaves hang in sprays with air between them
-            precise float through = (_ShrubBlob2.z > 0.5 ? 1.5 : 1.12) * saturate(abs(dot(normalize(geoWS), view))) * lerp(0.1, 1.9, smoothstep(0.25, 0.75, ShrubCoreValueNoise(local / max(3.0 * cell, 1e-3) + 17.0, hash)));
+            precise float through = (_ShrubBlob2.z > 0.5 ? 1.5 : _ShrubBlob2.w) * saturate(abs(dot(normalize(geoWS), view))) * lerp(0.1, 1.9, smoothstep(0.25, 0.75, ShrubCoreValueNoise(local / max(3.0 * cell, 1e-3) + 17.0, hash)));
             precise float cover = 1.0 - pow(max(1.0 - dense, 0.01), through);
             dense = cover;
             [unroll] for (uint k = 0u; k < 2u; k++)

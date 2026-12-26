@@ -1078,6 +1078,13 @@ public sealed class GrassSystem : System.IDisposable
         cs.SetTexture(kernel, kGroundTypeMap, typeMap);
     }
 
+    public static bool skipEmpty = true;      // off: a detail level is drawn also where none of its blades can be (to compare)
+    // Can level l hold a blade (= CSCull's pick), for slots between near and far metres from the eye. Twins of short blades go to level 1 however near.
+    public static bool LevelHolds(int l, float near, float far, float high, float low, float dither, bool twins) =>
+        l == 0 ? near < high + dither : l == 1 ? near < low + dither && (twins || far > high - dither) : far > low - dither;
+    // m: how far a cluster's stems may stand outside its slot's box
+    static float BesidePatch(GrassSettings s) => 1f + 2f * Mathf.Max(1f, s.clusterRadius.y * Mathf.Max(1f, s.clusterStrayReach));
+
     // Cull and draw every slot in `slots` that is visible and inside the
     // camera's frustum and the fade distance. `eye` is where distances are
     // measured from (the player, not necessarily the camera). Wind and trample
@@ -1124,6 +1131,8 @@ public sealed class GrassSystem : System.IDisposable
         // Dispatch limit: 65535 groups of 64 threads.
         int maxSlotsPerDispatch = Mathf.Max(1, (65535 * 64) / _capacity);
         int n = 0;
+        float beside = BesidePatch(_settings);
+        float nearest = float.MaxValue, farthest = 0f; bool anyShadow = false; Bounds shadowBox = default;
         for (int i = 0; i < slots.Count && n < maxSlotsPerDispatch; i++)
         {
             var s = slots[i];
@@ -1134,6 +1143,16 @@ public sealed class GrassSystem : System.IDisposable
             if (b.SqrDistance(eye) <= fadeEnd * fadeEnd && GeometryUtility.TestPlanesAABB(_planes, b)) flags |= SlotMain;
             if (shadows && ShadowSlotVisible(_planes, b, eye, shadowReach, shadowDir, sweep)) flags |= SlotShadow;
             if (flags == 0u) continue;
+            if ((flags & SlotMain) != 0u)
+            {
+                nearest = Mathf.Min(nearest, Mathf.Sqrt(b.SqrDistance(eye)) - beside);
+                farthest = Mathf.Max(farthest, Vector3.Distance(b.center, eye) + b.extents.magnitude + beside);
+            }
+            if ((flags & SlotShadow) != 0u)
+            {
+                var c = b; c.Expand(2f * (slotPad + beside));
+                if (anyShadow) shadowBox.Encapsulate(c); else { shadowBox = c; anyShadow = true; }
+            }
             // Task 4: CSSlotCull's box = the same padded bounds (centre, extents + pad)
             _slotBoundsData[2 * n] = b.center;
             _slotBoundsData[2 * n + 1] = b.extents + new Vector3(slotPad, slotPad, slotPad);
@@ -1255,7 +1274,7 @@ public sealed class GrassSystem : System.IDisposable
         var srp = new RenderParams(_material)
         {
             camera = drawCamera,
-            worldBounds = new Bounds(eye, Vector3.one * (2f * shadowReach)),
+            worldBounds = skipEmpty && anyShadow ? shadowBox : new Bounds(eye, Vector3.one * (2f * shadowReach)),
             shadowCastingMode = ShadowCastingMode.ShadowsOnly,
             receiveShadows = false,
             layer = layer,
@@ -1265,6 +1284,8 @@ public sealed class GrassSystem : System.IDisposable
         {
             if (l == FarLevel && !_meadow) continue;   // grass / thatch: the far bin stays empty
             bool shadowBin = l == ShadowBin;
+            if (skipEmpty && (shadowBin ? !anyShadow : !LevelHolds(l, nearest, farthest, _settings.highLodDistance,
+                    _meadow ? Mathf.Max(_settings.farLodDistance, _settings.highLodDistance) : 1e30f, lodDither, _settings.shortBladeHeight > 0f))) continue;
             int level = shadowBin ? _shadowLevel : l;
             var m = _mpb[l];
             m.SetBuffer(kBlades, _blades); m.SetBuffer(kBladeSnow, _bladeSnow);

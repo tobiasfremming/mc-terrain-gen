@@ -409,6 +409,7 @@ public class ShrubBuildSettings
     [Tooltip("Off: they only cast. A small plant's few far leaves are cheaper than they are.")] public bool blobsSeen = true;
     [Tooltip("Radius of a ball, as a share of the plant's height.")] [Range(0.02f, 0.3f)] public float blobSize = 0.065f;
     [Tooltip("How closed the balls are, times what the leaves in them cover.")] [Range(0.1f, 4f)] public float blobDensity = 1f;
+    [Tooltip("The balls a camera sees, over the ones that cast: below 1 sky shows through far crowns while their shadow stays full.")] [Range(0.1f, 1f)] public float blobOpen = 1f;
 
     // GPU trees plan (2026-12-23, Task 2). Every knob below defaults to OFF: the bark rings stay on their old arithmetic
     // (ShrubTrunk; hazel and bramble bit-identical). Mesh bark only (the tube path stays round).
@@ -1082,7 +1083,7 @@ public static class ShrubLook
         Vector2 blade = sp.build.bladeLength; Vector4 cloud = CloudVector(sp);
         float leaf = Mathf.Max(0.01f, 0.5f * (blade.x + blade.y));
         m.SetVector(kBlob, new Vector4(1f, shadow ? Mathf.Max(1.4f * leaf, 0.08f) : leaf, from, Mathf.Max(to, from + 0.01f)));
-        m.SetVector(kBlob2, new Vector4(cloud.y, sp.build.crownNormalBlend, shadow ? 1f : 0f, 0f));
+        m.SetVector(kBlob2, new Vector4(cloud.y, sp.build.crownNormalBlend, shadow ? 1f : 0f, 1.12f * sp.build.blobOpen));
     }
 
     public static void SetParts(MaterialPropertyBlock m, ShrubSpecies sp)

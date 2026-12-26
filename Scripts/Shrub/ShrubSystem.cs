@@ -244,6 +244,11 @@ public sealed class ShrubSystem : IDisposable
     readonly List<Vector3> _boxCentre = new List<Vector3>(), _boxHalf = new List<Vector3>();
     readonly List<bool> _far = new List<bool>();   // SetFar: something else draws it
     int _seenFrame = -10; bool _idle; float _bladeSum; int _bladeCount;
+    float _bladeMin = float.MaxValue, _bladeMax;
+    // What this camera may see (Look): per instance bit 0 itself, bit 1 a shadow of it; the boxes of both; nearest and farthest (m); scale over distance
+    byte[] _see = new byte[0]; int[] _seenAt = new int[0];
+    Bounds _camBox, _castBox; bool _camAny, _castAny; float _nearest, _farthest, _largest, _smallest, _snowyAt = -1000f;
+    Bounds[] _listBox = new Bounds[0];
     readonly Stack<int> _free = new Stack<int>();
     readonly List<int> _dirty = new List<int>();
     int _aliveCount;
@@ -502,7 +507,7 @@ public sealed class ShrubSystem : IDisposable
         if (d == null || d.Segments == null || d.Segments.Length == 0) { Debug.LogWarning("ShrubSystem: variant " + seed + " built nothing"); return -1; }
         ShrubSystemCpu.RestBounds(d, out Vector3 c, out Vector3 e);
         _variants.Add(d);
-        if (d.Leaves != null) { foreach (ShrubLeaf l in d.Leaves) _bladeSum += l.BladeLength; _bladeCount += d.Leaves.Length; }
+        if (d.Leaves != null) { foreach (ShrubLeaf l in d.Leaves) { float bl = l.BladeLength; _bladeSum += bl; _bladeMin = Mathf.Min(_bladeMin, bl); _bladeMax = Mathf.Max(_bladeMax, bl); } _bladeCount += d.Leaves.Length; }
         _variantRest.Add(new ShrubVariant { restCentre = c, restExtents = e });
         _variantsDirty = true;
         return _variants.Count - 1;
@@ -593,21 +598,66 @@ public sealed class ShrubSystem : IDisposable
     }
     public bool Stands(int instance) => !_disposed && Alive(instance);
     // Would this camera see any of them, or a shadow of one? No wider than CSInstanceCull's own tests, so nothing is lost
+    public static bool skipEmpty = true;      // off: all draws of a system in view are sent and all its slots stepped (to compare)
+    // For each of them as well: draws that cannot hold anything are not sent, and the ones that are have a box no larger than what is in them
+    // (URP then leaves out the shadow cascades it does not touch)
     bool AnyInView(Vector3 eye)
     {
+        _camAny = _castAny = false; _nearest = float.MaxValue; _farthest = 0f; _largest = 0f; _smallest = float.MaxValue;
+        if (_see.Length < _instances.Count) { int n = Mathf.Max(16, 2 * _instances.Count); Array.Resize(ref _see, n); Array.Resize(ref _seenAt, n); }
+        int now = Time.frameCount;
         float shadow = ShadowDistance(); Vector3 sun = SunDirection();
         bool casts = _settings.shadows != ShadowCastingMode.Off && shadow > 0f && sun != Vector3.zero && (leafShadows || barkShadows);
         Vector3 sweep = 15f * sun, wide = new Vector3(Mathf.Abs(sweep.x), Mathf.Abs(sweep.y), Mathf.Abs(sweep.z));
         for (int i = 0; i < _instances.Count; i++)
         {
+            _see[i] = 0;
             if (!_alive[i] || _far[i]) continue;
             Vector3 c = _boxCentre[i], e = _boxHalf[i];
             if (_snowPad > 0f) e += _snowPad * _instances[i].posScale.w * Vector3.one;
-            if (GeometryUtility.TestPlanesAABB(_planes, new Bounds(c, 2f * e))) return true;
-            if (casts && (c - eye).magnitude < shadow + e.magnitude && GeometryUtility.TestPlanesAABB(_planes, new Bounds(c + sweep, 2f * (e + wide)))) return true;
+            e += 0.05f * Vector3.one;      // the card's floats are not these
+            var box = new Bounds(c, 2f * e); float d = (c - eye).magnitude, r = e.magnitude; int see = 0;
+            if (GeometryUtility.TestPlanesAABB(_planes, box))
+            {
+                see = 1; float near = Mathf.Max(d - r, 1e-3f), scale = _instances[i].posScale.w;
+                if (_camAny) _camBox.Encapsulate(box); else { _camBox = box; _camAny = true; }
+                _nearest = Mathf.Min(_nearest, near); _farthest = Mathf.Max(_farthest, d + r); _largest = Mathf.Max(_largest, scale / near); _smallest = Mathf.Min(_smallest, scale / (d + r));
+            }
+            if (casts && d < shadow + r && GeometryUtility.TestPlanesAABB(_planes, new Bounds(c + sweep, 2f * (e + wide))))
+            {
+                see |= 2; if (_castAny) _castBox.Encapsulate(box); else { _castBox = box; _castAny = true; }
+            }
+            if (see == 0) continue;
+            _see[i] = (byte)see; _seenAt[i] = now;
         }
-        return false;
+        if (!skipEmpty && (_camAny || _castAny))
+        {
+            // as before 2026-12-26, to compare: everything is sent, with the box of all plants
+            _castAny |= casts; _camAny = true; _camBox = _castBox = _allBounds; _nearest = 0f; _farthest = float.MaxValue; _largest = float.MaxValue; _smallest = 0f;
+            for (int i = 0; i < _instances.Count; i++) if (_alive[i] && !_far[i]) { _see[i] = 3; _seenAt[i] = now; }
+            return true;
+        }
+        // a driven plant's leaves pick their detail where they grew, not where they lie: no guess about distances then
+        if (_book.PinnedCount > 0) { _nearest = 0f; _farthest = float.MaxValue; _largest = float.MaxValue; _smallest = 0f; }
+        return _camAny || _castAny;
     }
+    // Can a list switched at z metres (dithered over +-1.5) hold a near / a far one
+    bool NearList(float z) => _nearest < z + 2f;
+    bool FarList(float z) => _farthest > z - 2f;
+    // = CSLeafCullTree's pick of 0 near, 1 far, 2 mid by the blade's pixels, dithered +-20 %; the largest that is kept grows by LeafPxGrow
+    bool LeafList(Camera cam, int lod)
+    {
+        if (!(_prepCulled && _cullLod) || cam == null) { float z = ThinParams().z; return lod == 0 ? NearList(z) : lod == 1 && FarList(z); }
+        float focal = ShrubLeafLod.FocalPixels(!cam.orthographic ? cam.fieldOfView : 60f, cam.pixelHeight);
+        Vector2 px = ShrubLeafLod.CardLodPixels(_settings.leafLodPixels, _species != null ? _species.build : null, ShrubCardKind.None);
+        float y = px.x, z2 = Mathf.Min(px.y, px.x), most = 1.02f * _bladeMax * LeafPxGrow * _largest * focal, least = 0.98f * _bladeMin * _smallest * focal;
+        return lod == 0 ? most >= 0.8f * y : lod == 1 ? least < 1.2f * z2 : most >= 0.8f * z2 && least < 1.2f * y;
+    }
+    // The blobs a camera sees: near and far mesh
+    float CoreSwitch => HasBlobs ? 90f : ThinParams().z;
+    bool CoreSeen => _camAny && (!HasBlobs || (_species.build.blobsSeen && _farthest > BlobFrom - 0.5f));
+    // Blobs cast for every leaf (= CSPadCull's blobs)
+    bool BlobsCastAll => skipEmpty && HasBlobs && blobsCast && CoresActive && _prepCulled && padCull && _book.CutsUsed == 0;
     // A slot nobody has stepped yet must be, seen or not: its frames are another's
     bool AnyFreshSlot()
     {
@@ -1406,6 +1456,9 @@ public sealed class ShrubSystem : IDisposable
     void Step(float dt)
     {
         int active = 0, segs = 0;
+        // snow coming or going bends every plant in its own time, seen or not (it must not sag when one turns round)
+        if (SnowBends > 0f && (GlobalSnowLoad > 0f || _snow.Loaded > 0)) _snowyAt = Time.time;
+        bool snowy = Time.time - _snowyAt < 30f;
         for (int s = 0; s < _instanceOfSlot.Length; s++)
         {
             int i = _instanceOfSlot[s];
@@ -1426,6 +1479,8 @@ public sealed class ShrubSystem : IDisposable
             // snow fix round 2: the frames' ease from the far pose (word 3)
             _slotDraw[s] = ShrubSystemCpu.SlotDrawStep(_slotDraw[s], _slotLeave[s], dt);
             float drawW = ShrubSystemCpu.SlotDrawWeight(_slotDraw[s]);
+            // behind one's back: now and then is enough, it goes on from there when it is seen (it or its shadow)
+            if (dt > 0f && !snowy && !_slotReset[s] && !_slotFromPose[s] && drawW >= 1f && (i >= _seenAt.Length || Time.frameCount - _seenAt[i] > 2) && ((Time.frameCount + s) & 7) != 0) continue;
             _windSlotData[4 * active + 0] = (uint)i;
             _windSlotData[4 * active + 1] = (_slotReset[s] ? ShrubDrivenBook.SlotReset : 0u)   // flags (SlotDriven: never listed)
                                           | (_slotFromPose[s] ? SlotFromPose : 0u);
@@ -1758,7 +1813,7 @@ public sealed class ShrubSystem : IDisposable
         bool leaves = drawLeaves && p.maxLeaves > 0;
         bool parts = leaves && PartsActive;   // berries and flowers go with the leaves (key 2)
         _partsCulled = parts;
-        bool coresOn = leaves && CoresActive;   // volume cores too
+        bool coresOn = leaves && CoresActive && (CoreSeen || (leafCast && _castAny && (!HasBlobs || blobsCast)));   // volume cores too
         _coresCulled = coresOn;
         bool cardsOn = drawLeaves && CardsActive;   // clump cards (key 2, with the leaves)
         _cardsCulled = cardsOn;
@@ -2120,12 +2175,12 @@ public sealed class ShrubSystem : IDisposable
         var rp = new RenderParams(_barkMat)
         {
             camera = cam,   // this camera only: its own cull (the args)
-            worldBounds = _allBounds,
+            worldBounds = _camAny ? _camBox : _castBox,
             receiveShadows = true,
             layer = _settings.layer,
             motionVectorMode = MotionVectorGenerationMode.Object,
         };
-        bool casts = _settings.shadows != ShadowCastingMode.Off;
+        bool casts = _settings.shadows != ShadowCastingMode.Off && _castAny;
         if (drawBark)
         {
             if (TubesActive) DrawTubes(rp, eye, casts && barkShadows);
@@ -2147,10 +2202,10 @@ public sealed class ShrubSystem : IDisposable
         bool prep = _prepCulled && _drawn != null;
         SetPrep(_mpbNear, prep); SetPrep(_mpbFar, prep);
         lp.matProps = _mpbNear;
-        Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafNear);
+        if (_camAny && LeafList(cam, 0)) Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafNear);
         lp.matProps = _mpbFar;
-        Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafFar);
-        if (prep && _cullLod)
+        if (_camAny && LeafList(cam, 1)) Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafFar);
+        if (prep && _cullLod && _camAny && LeafList(cam, 2))
         {
             // Task 7d: the mid LOD (6 vertices)
             SetCommon(_mpbMid, eye); _mpbMid.SetInteger(kShListOffset, _offMid);
@@ -2160,8 +2215,9 @@ public sealed class ShrubSystem : IDisposable
             lp.matProps = _mpbMid;
             Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafMid);
         }
-        if (casts && leafShadows)
+        if (casts && leafShadows && !BlobsCastAll)
         {
+            lp.worldBounds = _castBox;
             SetCommon(_mpbShadow, eye); _mpbShadow.SetInteger(kShListOffset, _offShadow);
             ShrubLook.SetTree(_mpbShadow, _species);
             ShrubLook.SetBuilt(_mpbShadow, _species, leafOffsets, cardKind, false);
@@ -2219,6 +2275,8 @@ public sealed class ShrubSystem : IDisposable
         var lp = rp;
         lp.material = _leafMat;
         lp.shadowCastingMode = ShadowCastingMode.Off;
+        if (_camAny)
+        {
         Bind(_mpbCardNear, 0);
         lp.matProps = _mpbCardNear;
         Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, DrawLeafNear);
@@ -2231,8 +2289,10 @@ public sealed class ShrubSystem : IDisposable
             lp.matProps = _mpbCardMid;
             Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, DrawLeafMid);
         }
+        }
         if (cast)
         {
+            lp.worldBounds = _castBox;
             Bind(_mpbCardShadow, 2 * cap);
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbCardShadow;
@@ -2259,14 +2319,21 @@ public sealed class ShrubSystem : IDisposable
         var cp = rp;
         cp.material = CoreMat;
         cp.shadowCastingMode = ShadowCastingMode.Off;
-        Bind(_mpbCoreNear, 0);
-        cp.matProps = _mpbCoreNear;
-        Graphics.RenderPrimitivesIndexedIndirect(cp, MeshTopology.Triangles, _coreIndices, _coreArgs, 1, DrawLeafNear);
-        Bind(_mpbCoreFar, coreCap);
-        cp.matProps = _mpbCoreFar;
-        Graphics.RenderPrimitivesIndexedIndirect(cp, MeshTopology.Triangles, _coreIndices, _coreArgs, 1, DrawLeafFar);
+        if (CoreSeen && NearList(CoreSwitch))
+        {
+            Bind(_mpbCoreNear, 0);
+            cp.matProps = _mpbCoreNear;
+            Graphics.RenderPrimitivesIndexedIndirect(cp, MeshTopology.Triangles, _coreIndices, _coreArgs, 1, DrawLeafNear);
+        }
+        if (CoreSeen && FarList(CoreSwitch))
+        {
+            Bind(_mpbCoreFar, coreCap);
+            cp.matProps = _mpbCoreFar;
+            Graphics.RenderPrimitivesIndexedIndirect(cp, MeshTopology.Triangles, _coreIndices, _coreArgs, 1, DrawLeafFar);
+        }
         if (cast && (!HasBlobs || blobsCast))
         {
+            cp.worldBounds = _castBox;
             Bind(_mpbCoreShadow, 2 * coreCap);
             if (HasBlobs) cp.material = _blobShadowMat;
             cp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
@@ -2291,14 +2358,22 @@ public sealed class ShrubSystem : IDisposable
         var pp = rp;
         pp.material = partMaterial;
         pp.shadowCastingMode = ShadowCastingMode.Off;
-        Bind(_mpbPartNear, 0);
-        pp.matProps = _mpbPartNear;
-        Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafNear);
-        Bind(_mpbPartFar, partCap);
-        pp.matProps = _mpbPartFar;
-        Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafFar);
+        float z = ThinParams().z;
+        if (_camAny && NearList(z))
+        {
+            Bind(_mpbPartNear, 0);
+            pp.matProps = _mpbPartNear;
+            Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafNear);
+        }
+        if (_camAny && FarList(z))
+        {
+            Bind(_mpbPartFar, partCap);
+            pp.matProps = _mpbPartFar;
+            Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafFar);
+        }
         if (cast)
         {
+            pp.worldBounds = _castBox;
             Bind(_mpbPartShadow, 2 * partCap);
             pp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             pp.matProps = _mpbPartShadow;
@@ -2321,29 +2396,39 @@ public sealed class ShrubSystem : IDisposable
     }
 
     bool BarkShadowApart(bool cast) => cast && _settings.barkShadowCoarser > 0;
+    void Use(int list, in Bounds box)
+    {
+        if (_listUsed[list]) _listBox[list].Encapsulate(box); else { _listUsed[list] = true; _listBox[list] = box; }
+    }
     void DrawBark(RenderParams rp, Vector3 eye, bool cast)
     {
         bool apart = BarkShadowApart(cast);   // the shadow-only lists hold every caster, the camera's draws cast none
         Array.Clear(_listUsed, 0, _listUsed.Length);
+        if (_listBox.Length < _listUsed.Length) _listBox = new Bounds[_listUsed.Length];
         Vector4 lp = BarkLodParams();
         for (int i = 0; i < _instances.Count; i++)
         {
-            if (!_alive[i] || _far[i]) continue;
+            int see = i < _see.Length ? _see[i] : 0;
+            if (!_alive[i] || _far[i] || see == 0) continue;
             int v = (int)_instances[i].variant;
             if (v >= _packed.variants.Length) continue;   // added since the last pack (uploaded with the next Tick)
             bool cutI = ShrubCut.RecordOf(_instances[i].flags) >= 0;
             if (cutI) v += _variants.Count;   // the cut lists (fix round 2)
             float d = Vector3.Distance(_boxCentre[i], eye);
+            var box = new Bounds(_boxCentre[i], 2f * (_boxHalf[i] + (0.05f + _snowPad * _instances[i].posScale.w) * Vector3.one));
             // the GPU picks from its own float distance: near a band edge (CPU vs GPU rounding, review fix 4) the
             // neighbouring LOD's lists are drawn too (an empty list is a no-op draw; a missing one would lose the shrub)
             for (int k = -1; k <= 1; k++)
             {
                 LodPick(d + k * LodEdgeEpsilon, lp, out int a, out int b);
                 if (cutI) { a = Mathf.Min(a, 1); if (b > 1) b = -1; }   // a cut instance: LOD1 at the coarsest (= CSInstanceCull)
-                _listUsed[MeshList(v, a, false)] = true;
-                if (b >= 0) _listUsed[MeshList(v, b, false)] = true;
-                else if (_settings.barkShadowCoarser > 0 && a < 2 && !cutI) _listUsed[MeshList(v, a + 1, false)] = true;   // mostly hidden: a coarser one
-                if (cast) _listUsed[MeshList(v, apart && d + k * LodEdgeEpsilon >= _settings.barkShadowNear ? Mathf.Min(a + _settings.barkShadowCoarser, cutI ? 1 : 2) : a, true)] = true;
+                if ((see & 1) != 0)
+                {
+                Use(MeshList(v, a, false), box);
+                if (b >= 0) Use(MeshList(v, b, false), box);
+                else if (_settings.barkShadowCoarser > 0 && a < 2 && !cutI) Use(MeshList(v, a + 1, false), box);   // mostly hidden: a coarser one
+                }
+                if (cast && (see & 2) != 0) Use(MeshList(v, apart && d + k * LodEdgeEpsilon >= _settings.barkShadowNear ? Mathf.Min(a + _settings.barkShadowCoarser, cutI ? 1 : 2) : a, true), box);
             }
         }
         int barkCap = Mathf.Max(1, _settings.barkListCapacity);
@@ -2362,6 +2447,7 @@ public sealed class ShrubSystem : IDisposable
             mpb.SetInteger(kShListOffset, _offBark + list * barkCap);
             mpb.SetInteger(kBarkLodIndex, lod);   // the cut variant's ring spans (fix round 3)
             rp.matProps = mpb;
+            rp.worldBounds = _listBox[list];
             rp.shadowCastingMode = shadowOnly ? ShadowCastingMode.ShadowsOnly : cast && !apart ? ShadowCastingMode.On : ShadowCastingMode.Off;
             Graphics.RenderMeshIndirect(rp, mesh, _meshArgs, 1, list);
         }
@@ -2398,7 +2484,8 @@ public sealed class ShrubSystem : IDisposable
         for (int k = 0; k < 4; k++)
         {
             bool shadow = k == DrawTubeShadow;
-            if (shadow && !cast) continue;
+            if (shadow ? !cast : !_camAny) continue;
+            rp.worldBounds = shadow ? _castBox : _camBox;
             int bin = shadow ? shadowBin : k;
             var mpb = _mpbTube[k] ??= new MaterialPropertyBlock();
             SetCommon(mpb, eye);

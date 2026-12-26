@@ -1620,7 +1620,7 @@ public partial class GpuFloraLab : MonoBehaviour
         if (_trees.Count == 0) { sb.Append("\n8 Oaks / 9 Pines: no trees (species or tree materials missing)"); return; }
         sb.Append($"\n8 Oaks {(oaksDrawn ? "on" : "off")} (O), 9 Pines {(pinesDrawn ? "on" : "off")} (P), V Olives {(olivesDrawn ? "on" : "off")} (Shift+V), C New plants {(newTreesDrawn ? "on" : "off")} (Shift+C), path as the shrubs (F3, J)");
         sb.Append($"\ntree leaves: prep {(treeLeafPrep ? "on" : "off")} (F5), LOD {(treeLeafLod ? "on" : "off")} (F6), pads {(treePadCull ? "on" : "off")} (F7), cheap shadows {(treeCheapShadows ? "on" : "off")} (F8)");
-        sb.Append($"\nleaf blobs (beech far away; beech and box shadows) {(leafBlobs ? "on" : "off")} (F9), their shadows {(leafBlobs && blobShadows ? "from blobs" : "from leaves")} (Shift+F9)");
+        sb.Append($"\nleaf blobs (dense trees far away; their and many shrubs' shadows) {(leafBlobs ? "on" : "off")} (F9), their shadows {(leafBlobs && blobShadows ? "from blobs" : "from leaves")} (Shift+F9)");
         if (_pictures != null) sb.Append($"\nfar plants as pictures {(_pictures.on ? "on" : "off")} (Shift+F3): {_pictures.Away} of {_pictures.Plants}" + (_pictures.Waiting > 0 ? $", {_pictures.Waiting} kinds still to be photographed" : ""));
         if (!shrubsEnabled) return;
         for (int i = 0; i < GpuFloraLayout.AllTreeSpecies; i++)

@@ -85,6 +85,20 @@ namespace TerrainGen.Tests
         // Review Focus 2 and the asset wiring: the thatch is gone before the main grass starts thinning, near-only,
         // no shadows, its own seed, and the main layer points at it.
         [Test]
+        public void LevelHolds_NeverDropsALevelABladeIsIn()
+        {
+            var r = new System.Random(1);
+            for (int k = 0; k < 20000; k++)
+            {
+                float near = (float)r.NextDouble() * 60f, far = near + (float)r.NextDouble() * 30f, high = 5f + (float)r.NextDouble() * 15f, low = high + (float)r.NextDouble() * 15f, dither = (float)r.NextDouble() * 3f;
+                float d = Mathf.Lerp(near, far, (float)r.NextDouble()), j = dither * ((float)r.NextDouble() - 0.5f); bool twins = r.Next(2) == 0, twin = twins && d < high && r.Next(2) == 0;
+                int l = d < high - j && !twin ? 0 : d < low - j ? 1 : 2;      // = CSCull
+                if (twin && l == 2) continue;                                // a twin beyond the far switch: high = low only
+                Assert.That(GrassSystem.LevelHolds(l, near, far, high, low, dither, twins), Is.True, "level " + l + " at " + d);
+            }
+        }
+
+        [Test]
         public void ThatchAsset_FadesBeforeMainThins()
         {
             var main = Load<GrassSettings>(kMain);

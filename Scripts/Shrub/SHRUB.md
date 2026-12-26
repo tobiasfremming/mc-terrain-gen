@@ -333,11 +333,15 @@ Nothing here has run in Unity yet; the numbers are from an offline simulation (1
 - A wood is full of pinholes: of 120 trees in view 13 had no visible pixel (the test itself found none of them), 77 showed under a tenth. So the cull also measures the share that shows
   (`ShrubHiZOpen`, bits 8-15 of the listed entry): under 0.4 the leaves get up to 2.7 x larger and fewer, under 0.3 the bark one LOD coarser (ForSize only).
 - `AnyInView`: a camera that sees none of a system's plants, nor a shadow of one, culls and draws nothing; unseen, its wind stands still.
+- What cannot hold anything is not drawn (2026-12-26): `AnyInView` notes for every plant whether this camera may see it or a shadow of it. Leaf, part, blob and bark lists that the distance rules out are not sent,
+  and `worldBounds` is the box of what is in a draw, so URP leaves out the shadow cascades it does not touch. The limits are the cull's own, with a margin: change one, change both (`LeafList`, `NearList`, `CoreSeen`).
+- Grass and beds the same way: `GrassSystem.LevelHolds` (`GrassSystem.skipEmpty` off: as before). `GrassHiZFeature.flipY` stays off: URP draws the depth into a texture, bottom row first.
+- Wind of a slot nobody sees (nor its shadow): stepped one frame in eight, not while there is snow (its droop must not catch up in view).
 - `SetFar(id, on)` + `PlantPictures`: past 8 x its height (55 .. 130 m) a plant is one card with a picture of itself (World's WorldTree.shader) and
   is not touched by the system at all. 8 sides x 2 heights, taken at the start, four a frame.
 
-### Leaf blobs (2026-12-26; beech and box)
-Offline only so far. `ShrubBuildSettings.leafBlobs` (`PlantBook`: `.Blobs(size)`) builds the crown a second time as at most 160 lumpy balls round its leaves
+### Leaf blobs (2026-12-26; dense trees, and shadows of many shrubs)
+In Unity since 2026-12-26 (beech, box); the user liked them. `ShrubBuildSettings.leafBlobs` (`PlantBook`: `.Blobs(size)`) builds the crown a second time as at most 160 lumpy balls round its leaves
 (`ShrubBlobs`; records, mesh and lists of the volume cores, plus `CoreShape`: radius, baked shade, density, normal per vertex). For crowns one cannot see through;
 not for weeping, needle or airy ones.
 - Every vertex rides on the twig of the leaf nearest it, so a blob moves in the wind as its leaves do.
@@ -346,6 +350,9 @@ not for weeping, needle or airy ones.
 - Camera: from `blobFrom` 45 to `blobTo` 62 m the blobs come in leaf by leaf and the leaves go by rank; `blobOuterLeaves` of the outer ones stay.
 - Look (`ShrubBlobAt`, `ShrubBlobColour`): leaf shapes cut out of the ball, thinner toward its edge and in sprays, never under 2.5 pixels; coloured by the far leaves' own sums.
   A change of the leaves' colours in Frag must be made in `ShrubBlobColour` too.
+- `blobDensity` over 1 fills the shadow, `blobOpen` under 1 lets sky through the balls a camera sees: without it dense small leaves (oak, cypress) become solid balls.
+- `PlantBook`: `.Blobs(size, true, dense, open)` far balls + shadow, `.Shade(dense, size)` shadow only. Chosen offline: shadow area 88-112 % of the leaves', near crown at most 14 % brighter (all but two at most 11 %),
+  at least 2.3 x fewer shadow triangles near, and still fewer at 30 m or so (a small plant's leaves thin with the distance, its balls do not). Not: maples, aspens, orange, guelder rose (crown too bright), willow, acacias, needles.
 - A plant with a cut record keeps its leaves and has no blobs. The old renderers (F3) and the far pictures show the leaves.
 
 ## Driven trees hook (GPU trees plan 2026-12-23, Task 7f; ShrubSystem only)
