@@ -116,6 +116,16 @@ public sealed class MediShores
         }
         public override float Ground(float x, float z, float land) => Lie(x, z, land, out _, out _, out _, out _);
         public override float Roof(float x, float z) => Mathf.Min(high, Mathf.Max(G(inland, x, z), Mathf.Max(0f, G(table, x, z))) + 20f);
+        // All of Rock that is the same from top to bottom of a place, for the graphics card: WorldShore.hlsl does the rest as Rock, change both
+        public RockCard.Shore Column(float x, float z, float land)
+        {
+            float ground = Lie(x, z, land, out float d, out float e, out float top, out float wall); var o = new RockCard.Shore { X = _x + x, Z = _z + z, ground = ground, top = top, wall = wall, edge = e, roof = Roof(x, z) }; if (d < -900f || d > 260f) { o.wall = 0f; o.edge = -1000f; return o; } if (d <= -75f || d >= 90f) return o;
+            Boulders(x, z, d, e, out o.great, out o.many); return o;
+        }
+        void Boulders(float x, float z, float d, float e, out float great, out float many)
+        {
+            float c = G(cliff, x, z), r = G(stones, x, z), o = S((G(own, x, z) - 0.3f) / 0.3f), wet = S((d + 70f) / 28f) * S((26f - d) / 16f), band = S((d + 60f) / 22f) * S((78f - d) / 40f), foot = c * S((e + 34f) / 14f) * S((10f - e) / 8f); many = o * Mathf.Max(band * S(1.6f * r - 0.15f), 0.75f * foot) + o * 0.05f * band; great = 0.75f * o * wet * Mathf.Max(S(1.6f * r - 0.15f), 0.5f * foot);
+        }
         public override float Rock(Vector3 p, float land, float spacing, out float leaf)
         {
             leaf = 0f; float ground = Lie(p.x, p.z, land, out float d, out float e, out float top, out float wall), rock = 8f, g = p.y - ground; if (d < -900f || g > 60f + wall || d > 260f) return rock; var q = new Vector3(_x + p.x, p.y, _z + p.z);
@@ -130,9 +140,9 @@ public sealed class MediShores
             }
             if (g < 16f && d > -75f && d < 90f)      // boulders: everywhere on their own coasts, the greatest in the water; under the cliffs what has fallen from them; on a beach one here and there
             {
-                float c = G(cliff, p.x, p.z), r = G(stones, p.x, p.z), o = S((G(own, p.x, p.z) - 0.3f) / 0.3f), wet = S((d + 70f) / 28f) * S((26f - d) / 16f), band = S((d + 60f) / 22f) * S((78f - d) / 40f), foot = c * S((e + 34f) / 14f) * S((10f - e) / 8f), many = o * Mathf.Max(band * S(1.6f * r - 0.15f), 0.75f * foot), few = o * 0.05f * band; float b = many + few; if (b > 0.01f)
+                Boulders(p.x, p.z, d, e, out float great, out float b); if (b > 0.01f)
                 {
-                    float cliff = rock; rock = Mathf.Min(rock, Stones(q, g, 27f, 0.75f * o * wet * Mathf.Max(S(1.6f * r - 0.15f), 0.5f * foot), 1120u)); rock = Mathf.Min(rock, Stones(q, g, 13f, 0.62f * b, 1121u)); if (rock < cliff && rock < 3f && rock > -4f) rock -= Mathf.Clamp(0.7f * RockLayers.Blocks(q, 6f, 1.7f, 1.3f, 3, 1126u, spacing), -0.9f, 0.8f) + (spacing < 1.2f ? 0.35f * RockLayers.Rough(q, 1127u, spacing) : 0f); if (spacing < 3f) rock = Mathf.Min(rock, Stones(q, g, 6.5f, 0.70f * b, 1122u)); if (spacing < 1.5f) rock = Mathf.Min(rock, Stones(q, g, 2.6f, 0.75f * b, 1123u)); if (rock < cliff) leaf = 0f;      // what grows on the cliff does not grow on a boulder before it
+                    float cliff = rock; rock = Mathf.Min(rock, Stones(q, g, 27f, great, 1120u)); rock = Mathf.Min(rock, Stones(q, g, 13f, 0.62f * b, 1121u)); if (rock < cliff && rock < 3f && rock > -4f) rock -= Mathf.Clamp(0.7f * RockLayers.Blocks(q, 6f, 1.7f, 1.3f, 3, 1126u, spacing), -0.9f, 0.8f) + (spacing < 1.2f ? 0.35f * RockLayers.Rough(q, 1127u, spacing) : 0f); if (spacing < 3f) rock = Mathf.Min(rock, Stones(q, g, 6.5f, 0.70f * b, 1122u)); if (spacing < 1.5f) rock = Mathf.Min(rock, Stones(q, g, 2.6f, 0.75f * b, 1123u)); if (rock < cliff) leaf = 0f;      // what grows on the cliff does not grow on a boulder before it
                 }
             }
             return rock;

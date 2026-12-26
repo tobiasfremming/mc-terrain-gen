@@ -1,6 +1,7 @@
 // The rock of the mountains (DolomiteMountains.Square.Rock) for many points at once: line by line the same as there, change both. WorldRockCard.cs asks for it, WorldRockCardTests compares them.
 #pragma kernel Grid
 #pragma kernel Tops
+#pragma kernel Shores
 #include "RockLayersGPU.hlsl"
 
 #define SIDE 129
@@ -69,3 +70,5 @@ float RockAt(Spot s, Column c, float y, float spacing, out float leaf)
     [loop] for (int i = 0; i < 700 && y > ground; i++) { float d = RockAt(s, c, y, _Spacing, leaf); if (d <= 0.0) { hit = true; break; } last = y; float over = y - ground - 16.0; y -= over > 0.0 ? min(max(large, 0.7 * d), max(over, fine)) : max(fine, 0.22 * d); }
     leaf = -1.0; [branch] if (hit) { [loop] for (int n = 0; n < 8 && last - y > step; n++) { float m = 0.5 * (last + y), t; if (RockAt(s, c, m, _Spacing, t) <= 0.0) y = m; else last = m; } o = 0.5 * (last + y); if (o - ground >= 0.7) { RockAt(s, c, o - 0.5, _Spacing, leaf); leaf = saturate(leaf); } } _Tops[id.x] = float2(o, leaf);
 }
+
+#include "WorldShore.hlsl"
