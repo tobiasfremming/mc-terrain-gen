@@ -14,6 +14,7 @@ Shader "MarchingCubes/GemsSplash"
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile_fog
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
@@ -21,7 +22,7 @@ Shader "MarchingCubes/GemsSplash"
             #include "GemsUnder.hlsl"
             struct Bit { float4 at, go, how; };
             StructuredBuffer<Bit> _GemsBits; float _GemsNow;
-            struct Varyings { float4 positionCS : SV_POSITION; float3 positionWS : TEXCOORD0; float4 uv : TEXCOORD1; nointerpolation float4 kind : TEXCOORD2; };   // uv: corner, age 0..1, fog; kind: kind, chance, strength, size
+            struct Varyings { float4 positionCS : SV_POSITION; float3 positionWS : TEXCOORD0; float4 uv : TEXCOORD1; nointerpolation float4 kind : TEXCOORD2; nointerpolation float sunny : TEXCOORD3; };   // uv: corner, age 0..1, fog; kind: kind, chance, strength, size
 
             Varyings Vert(float4 v : POSITION)
             {
@@ -45,12 +46,18 @@ Shader "MarchingCubes/GemsSplash"
                 float3 x = normalize(cross(y, toEye));
                 float longer = kind < 0.5 ? size + fast * 0.007 : kind < 1.5 ? size * (1.0 + min(fast * 0.13, 0.9)) : size;   // as a camera's shutter would draw it
                 float3 ws = at + x * (v.x * size) + y * (v.y * longer);
-                o.positionWS = ws; o.positionCS = TransformWorldToHClip(ws); o.uv = float4(v.xy, age, ComputeFogFactor(o.positionCS.z)); o.kind = float4(kind, chance, strength * smoothstep(0.15, 0.6, far), level); return o;
+                o.positionWS = ws; o.positionCS = TransformWorldToHClip(ws); o.uv = float4(v.xy, age, ComputeFogFactor(o.positionCS.z)); o.kind = float4(kind, chance, strength * smoothstep(0.15, 0.6, far), level);
+                // One look for the whole drop: in a cave its water is as dark as the fall it came from
+                o.sunny = 1.0;
+            #if defined(_MAIN_LIGHT_SHADOWS) || defined(_MAIN_LIGHT_SHADOWS_CASCADE)
+                [branch] if (kind < 2.5) o.sunny = lerp(MainLightRealtimeShadow(TransformWorldToShadowCoord(at)), 1.0, GetMainLightShadowFade(at));
+            #endif
+                return o;
             }
 
             half4 Frag(Varyings i) : SV_Target
             {
-                float kind = i.kind.x, chance = i.kind.y, age = i.uv.z, r = length(i.uv.xy), a; float3 c; Light sun = GemsSun();
+                float kind = i.kind.x, chance = i.kind.y, age = i.uv.z, r = length(i.uv.xy), a; float3 c; Light sun = GemsSun(); sun.color *= i.sunny;
                 float eyeZ = LinearEyeDepth(SampleSceneDepth(GetNormalizedScreenSpaceUV(i.positionCS)), _ZBufferParams), here = -TransformWorldToView(i.positionWS).z;
                 float3 V = normalize(_WorldSpaceCameraPos - i.positionWS), sky = GemsSkyLight(float3(0, 1, 0)); float ahead = pow(saturate(dot(-V, sun.direction)), 6.0);   // against the sun water in the air lights up
                 if (kind < 0.5)

@@ -40,7 +40,8 @@ public sealed class GemsFall : MonoBehaviour
         _mesh.bounds = new Bounds(0.5f * (_lip + _foot), new Vector3(1f, 0f, 1f) * (2f * _width + 2f * Reach(_speed * 1.3f, _drop) + 3f) + Vector3.up * (_drop + 3f));
     }
 
-    [System.NonSerialized] public bool kept; GemsFalls.Fall _is, _to; float _strong, _aim;
+    [System.NonSerialized] public bool kept, over;   // over: of the upper of two waters over each other (GemsStorey)
+    GemsFalls.Fall _is, _to; float _strong, _aim;
     public Vector3 Lip => _to.lip; public bool Gone => _strong < 0.02f && _aim <= 0f; public float Strength => _strong; public GemsFalls.Fall Shape => _is;
     readonly Vector4[] _row = new Vector4[GemsFalls.Columns];
     public void Set(GemsFalls.Fall f, float strong)

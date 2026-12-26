@@ -140,7 +140,7 @@ public sealed class GemsSplash
     {
         for (; _live > 0; _live--) { ref var b = ref _bits[(_next - _live + kMost) % kMost]; if (b.at.w + b.go.w >= now) break; }
         int from = (_next - _live + kMost) % kMost, one = Mathf.Min(_live, kMost - from); if (from == _from && _live == _drawn) return;
-        _from = from; _drawn = _live; Range(0, from, one); Range(1, 0, _live - one);
+        _from = from; _drawn = _live; Range(1, 0, 0); Range(0, from, one); Range(1, 0, _live - one);
     }
     int _from, _drawn;
     void Range(int piece, int from, int count) => _mesh.SetSubMesh(piece, new SubMeshDescriptor(from * 6, count * 6) { bounds = new Bounds(Vector3.zero, Vector3.one * 1000f), vertexCount = kMost * 4 },

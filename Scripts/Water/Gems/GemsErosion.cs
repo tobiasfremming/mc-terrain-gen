@@ -33,6 +33,19 @@ public sealed class GemsErosion
             }
     }
 
+    // The square has moved over the land (GemsFlow.Follow comes first). bare is already that of the new square, soft and bed are only read where nothing is carried over.
+    public void Follow(GemsErosion was, GemsMove m, float[] soft, bool[] bed)
+    {
+        int n = _f.n; Array.Clear(load, 0, load.Length); Array.Clear(worn, 0, worn.Length); Array.Clear(_next, 0, _next.Length); Array.Clear(_bank, 0, _bank.Length); Array.Clear(_due, 0, _due.Length); changed.Clear(); _turn = was._turn;
+        m.Take(was.load, load); m.Take(was.worn, worn); m.Take(was._bank, _bank); m.Take(was._soft, _soft); for (int k = 0; k < _due.Length; k++) _due[k] = m.KeptBlock(k) && was._due[m.WasBlock(k)];
+        for (int z = 0; z < n; z++) for (int x = 0; x < n; x++)
+        {
+            if (m.Kept(x, z)) { x = m.x1 - 1; continue; } int q = z * n + x; float by = 1f;
+            if (x > 0 && z > 0 && x < n - 1 && z < n - 1) { float a = _bare[q + 1] - _bare[q - 1], b = _bare[q + n] - _bare[q - n]; by = Mathf.Clamp01((0.8f - 0.5f * Mathf.Sqrt(a * a + b * b) / _f.cell) / 0.3f); }
+            _soft[q] = soft[q] * by; if (bed[q] && x > 2 && z > 2 && x < n - 3 && z < n - 3) for (int v = -3; v <= 3; v++) for (int u = -3; u <= 3; u++) _bank[q + v * n + u] = true;
+        }
+    }
+
     // One tick. strength: 0 nothing .. 1 as meant.
     public void Step(float strength)
     {

@@ -29,6 +29,7 @@ public sealed partial class GemsWater
             var sun = RenderSettings.sun; float up = sun == null ? 0.5f : Mathf.Max(-sun.transform.forward.y, 0.05f), side = Mathf.Min(7f * Mathf.Sqrt(1f - Mathf.Min(up * up, 1f)) / up, 40f);
             _lightSeen = bounce > 0f && caustics > 0f && _sight.Any(_planes, side, 7f, d, view);
         }
+        if (_overAt != null && _overAt.enabled && _overAt.isVisible) _seen = true;
         _unseen = _seen ? 0f : _unseen + dt; if (!was && (_seen || _lightSeen)) _causticTurn = 2;   // all three depths at once, they are old
     }
 

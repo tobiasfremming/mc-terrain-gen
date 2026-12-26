@@ -8,7 +8,7 @@ public sealed class GemsFalls
     // gives: m3/s that go over it. row: Columns places from the one side to the other: metres further out and up than the lip, speed there (m/s), share of the most water (0..1)
     public struct Fall { public Vector3 lip; public Vector2 outward; public float width, drop, speed, gives; public Vector4[] row; }
     public const int Columns = 15;
-    const float kDrop = 1.2f, kLeast = 0.03f, kDeep = 0.02f;   // m it must fall; m3/s and m of water that count
+    const float kDrop = 1.2f, kLeast = 0.03f, kDeep = 0.02f, kQuick = 3f;   // m it must fall; m3/s and m of water that count; m/s no fall leaves its edge faster
 
     readonly GemsFlow _f; readonly Vector2 _corner; readonly Dictionary<int, List<int>> _edges = new Dictionary<int, List<int>>();
     readonly List<int> _open = new List<int>(), _one = new List<int>(); readonly HashSet<int> _left = new HashSet<int>();
@@ -19,6 +19,7 @@ public sealed class GemsFalls
     Vector2 At(int q) => _corner + new Vector2(q % _f.n + 0.5f, q / _f.n + 0.5f) * _f.cell;
     float Top(int q) => _f.ground[q] + _f.depth[q];
 
+    public void Forget(int block) => _edges.Remove(block);
     // Look at one block again.
     public void Look(int block)
     {
@@ -97,6 +98,14 @@ public sealed class GemsFalls
             {
                 if (!Cell(p + way * (fast * 0.9f * t), out int o)) break;
                 float y = up - 4.905f * t * t, top = Top(o); if (y > top || t < 0.3f && y > top - 0.4f) continue;   // still skimming the edge
+                // In a hole it lands on the slope of the wall first, and shoots on down that: the same fall, that leaves the edge a little faster, or it would end on a ledge in mid-air
+                float low = top, quick = fast; int steps = 0;
+                for (float a = fast * 0.9f * t + _f.cell; steps < 24; a += _f.cell, steps++)
+                {
+                    int shelf = 0, down = 0; while (shelf < 3 && Cell(p + way * (a + shelf * _f.cell), out down) && Top(down) >= low - 1.2f * _f.cell) shelf++;   // it shoots over a narrow shelf
+                    if (shelf == 3 || Top(down) >= low - 1.2f * _f.cell) break; a += shelf * _f.cell; low = Top(down); quick = Mathf.Max(quick, a / Mathf.Sqrt((up - low) / 4.905f));
+                }
+                if (steps > 0 && quick < kQuick && up - low >= kDrop) return new Strip { out_ = s, up = up, fast = quick, gives = much, drop = up - low };
                 if (up - top >= kDrop) return new Strip { out_ = s, up = up, fast = fast, gives = much, drop = up - top };
                 if (y > top - 0.7f && Cell(p + way * (fast * 0.9f * t + 0.6f), out int next) && Top(next) < y - 0.45f) continue;   // only grazes a step in the wall
                 break;

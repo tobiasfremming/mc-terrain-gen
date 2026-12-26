@@ -29,6 +29,7 @@ public struct Spring { public int cell; public float gives; }   // m3/s
     public readonly float[] hold;    // the level (m) a pond never sinks below, NaN = none
     int BlockOf(int q) => q / n / Block * blocks + q % n / Block;
     public readonly float[] rough;   // Manning's n of the bed
+    public int[] shut = Array.Empty<int>();   // sides nothing goes through, though the ground on both would let it: there is rock between (GemsStorey). 2 x the cell, + 1 for its side in z
     public bool Awake(int block) => _awake[block];
     public Vector2 Side(int q) => new Vector2(_qx[q], _qz[q]);
     // What goes through a side (m2/s), and the current in a cell (m/s).
@@ -48,6 +49,13 @@ public struct Spring { public int cell; public float gives; }   // m3/s
 
     public bool IsSource(int q) => source[q] > ground[q];   // false for NaN
     public float Level(int q) => ground[q] + depth[q];
+    // How white the water runs, 0..0.8: where it is fast, and where it comes down steeply, though it is thin and slow there: what it loses in height goes into bubbles.
+    public float White(int q)
+    {
+        if (depth[q] <= Film) return 0f; float fast = Current(q).magnitude, here = Level(q); float L(int o) => depth[o] > Film ? Level(o) : here;
+        float x = L(q + 1) - L(q - 1), z = L(q + n) - L(q - n), falls = fast * Mathf.Sqrt(x * x + z * z) / (2f * cell);
+        return 0.8f * Mathf.Max(Mathf.Clamp01((fast - 0.9f) / 1.6f), Mathf.Clamp01((falls - 0.06f) / 0.3f));
+    }
 
     // The ground in cells x0..x1, z0..z1 has changed: water stays on top of it, and starts to move.
     public void Changed(int x0, int z0, int x1, int z1)
@@ -66,13 +74,38 @@ public struct Spring { public int cell; public float gives; }   // m3/s
     // Water that is there from the beginning, already running. It sleeps until something near it changes.
     public void Begin(int q, float deep, Vector2 run) { if (IsSource(q)) return; depth[q] = deep; _qx[q] = run.x * deep; _qz[q] = run.y * deep; _keep[q] = 1f; }
 
+    // The square has moved over the land: this one, whose ground and sources are already those of the new square, goes on where `was` is now. What was not in both starts dry, for Begin. Then Settle.
+    public void Follow(GemsFlow was, GemsMove m)
+    {
+        Array.Clear(depth, 0, depth.Length); Array.Clear(_qx, 0, _qx.Length); Array.Clear(_qz, 0, _qz.Length); Array.Clear(_keep, 0, _keep.Length); Array.Fill(rough, Sand); Array.Fill(hold, float.NaN); shut = Array.Empty<int>();
+        m.Take(was.ground, ground); m.Take(was.source, source); m.Take(was.depth, depth); m.Take(was._qx, _qx); m.Take(was._qz, _qz); m.Take(was._keep, _keep); m.Take(was.rough, rough); m.Take(was.hold, hold);
+        for (int q = 0; q < depth.Length; q++) if (IsSource(q) && !m.Kept(q % n, q / n)) depth[q] = source[q] - ground[q];
+        var on = new System.Collections.Generic.List<Spring>(); foreach (var f in was._springs) { int i = f.cell % n - m.dx, j = f.cell / n - m.dz; if (m.Kept(i, j)) on.Add(new Spring { cell = j * n + i, gives = f.gives }); } springs = on.ToArray();
+        for (int k = 0; k < _awake.Length; k++)
+        {
+            bool kept = m.KeptBlock(k); int o = kept ? m.WasBlock(k) : 0; _awake[k] = kept && was._awake[o]; _wanted[k] = false; _dry[k] = kept ? was._dry[o] : 0f; _calm[k] = kept ? was._calm[o] : 0f;
+            _held[k] = kept ? was._held[o] : 0f; _even[k] = kept ? was._even[o] : 0f; _rate[k] = kept ? was._rate[o] : 0f; _owed[k] = kept ? was._owed[o] : 0f; _wet[k] = kept ? was._wet[o] : 0; _sea[k] = kept && was._sea[o]; _stale[k] = kept && was._stale[o];
+        }
+        _known = was._known; Moving = was.Moving;
+    }
+    // The new water has been laid out: as it runs is even. So is what runs between it and the water that was there.
+    public void Settle(GemsMove m)
+    {
+        if (!_known) return;
+        for (int k = 0; k < _awake.Length; k++)
+        {
+            if (_awake[k]) continue; if (!m.KeptBlock(k)) { Count(k); _even[k] = Net(k); _rate[k] = 0f; continue; }
+            int a = k % blocks, b = k / blocks; if (a > 0 && !m.KeptBlock(k - 1) || a < blocks - 1 && !m.KeptBlock(k + 1) || b > 0 && !m.KeptBlock(k - blocks) || b < blocks - 1 && !m.KeptBlock(k + blocks)) _even[k] = Net(k) - _rate[k];
+        }
+    }
+
     // One step; dt up to 1/60 s holds for water 3 m deep in cells of 0.3 m.
     public void Step(float dt)
     {
         if (!Moving) return;
         if (!_known) Know();
         var on = new GemsFlowFast.Grid { n = n, blocks = blocks, cell = cell, dt = dt };
-        GemsFlowFast.Run(on, ground, source, depth, rough, _qx, _qz, _keep, _awake);
+        GemsFlowFast.Run(on, ground, source, depth, rough, _qx, _qz, _keep, _awake, shut);
         Array.Clear(_wanted, 0, _wanted.Length); bool drifts = Account(dt);
         GemsFlowFast.Pour(on, ground, source, depth, hold, _fed, _qx, _qz, _keep, _awake, _wanted, _dry, _calm, _held);
         Moving = drifts;

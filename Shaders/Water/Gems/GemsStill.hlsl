@@ -28,6 +28,22 @@ float GemsChurned(float2 p)
 }
 float2 GemsUv(float2 p) { return (p - _GemsGroundRect.xy) * _GemsGroundRect.z; }
 float2 GemsLevels(float2 p) { return _GemsLevels.SampleLevel(gems_linear_clamp_sampler, GemsUv(p), 0).rg; }
+// Where two waters lie over each other, a canal over a cave, the maps above have the lower one: these are the upper one's.
+Texture2D _GemsAboveLevels, _GemsAboveGround, _GemsAboveOwn, _GemsAboveFlow; float4 _GemsAbove;   // xy their lowest corner, z 1 / their size (m), w 0 = there is none
+// Does ground at p (a point on it, not only x and z) lie under the upper one, or beside it at its height? Then its level and its current.
+bool GemsUnderAbove(float3 p, out float level, out float2 flow)
+{
+    level = 0.0; flow = 0.0; bool is_ = false; float2 uv = (p.xz - _GemsAbove.xy) * _GemsAbove.z, off = abs(uv - 0.5);
+    [branch] if (_GemsAbove.w > 0.5 && max(off.x, off.y) < 0.49)
+    {
+        // Only from cells that have water, or would with a hand more: round them the maps go on with heights that mean nothing
+        int2 c = int2(floor(uv * 256.0 - 0.5)); float high = -1e3;
+        [unroll] for (int k = 0; k < 4; k++) { int3 at = int3(c + int2(k & 1, k >> 1), 0); float l = _GemsAboveLevels.Load(at).r, bed = _GemsAboveGround.Load(at).r; if (l > bed - 0.3 && p.y > bed - 0.6) high = max(high, l); }
+        float2 own = _GemsAboveOwn.SampleLevel(gems_linear_clamp_sampler, uv, 0).rg; is_ = own.r + own.g > 0.0 && high > p.y - 0.5;
+        level = min(_GemsAboveLevels.SampleLevel(gems_linear_clamp_sampler, uv, 0).r, high); flow = _GemsAboveFlow.SampleLevel(gems_linear_clamp_sampler, uv, 0).rg;
+    }
+    return is_;
+}
 // The height of the uppermost water at p over that ground.
 bool GemsUpper(float2 p, float2 levels, float ground) { return dot(p - _GemsLip.xy, _GemsLip.zw) > 0.0 && levels.y > ground && levels.y > levels.x; }
 float GemsTop(float2 p, float2 levels, float ground) { return GemsUpper(p, levels, ground) ? levels.y : levels.x; }

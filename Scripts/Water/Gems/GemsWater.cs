@@ -124,10 +124,11 @@ public sealed partial class GemsWater : MonoBehaviour
         Release(); _falls.Clear(); _first = null; _fallsDue = 0f; _causticTurn = 0;
         if (surface == null || normals == null || foamMaps == null || causticMap == null || under == null || splash == null) { Debug.LogError("GemsWater: its shaders are not set.", this); enabled = false; return; }
         _height = ground; _still = still; _edge = edge; _from = captureFrom;
-        _mat = Made(surface); _patchMat = Made(surface); _fallMat = Made(surface); _fallMat.renderQueue = (int)RenderQueue.Transparent - 9; _fallMat.SetFloat(Id("_GemsCull"), 0f); _fallMat.SetShaderPassEnabled("SRPDefaultUnlit", false); _fallMat.SetShaderPassEnabled(kUnderPass, false); _normalsMat = Made(normals); _foamMat = Made(foamMaps);
+        _mat = Made(surface); _patchMat = Made(surface); _fallMat = Made(surface); _fallMat.renderQueue = (int)RenderQueue.Transparent - 8; _fallMat.SetFloat(Id("_GemsCull"), 0f); _fallMat.SetShaderPassEnabled("SRPDefaultUnlit", false); _fallMat.SetShaderPassEnabled(kUnderPass, false); _normalsMat = Made(normals); _foamMat = Made(foamMaps);
         _slopes = Map(MapSize, RenderTextureFormat.ARGBHalf, true);
         _web = Map(512, RenderTextureFormat.R8, true);
-        var heights = Bake(size, solid ?? ground, out var stills, out int n);
+        if (moving) { _height = _ => 0f; _still = _ => new GemsStill { level = kNoWater, upper = kNoWater }; solid = _height; }   // nothing yet: Follow reads the land, while you look at it
+        var heights = Bake(size, solid ?? ground, out var stills, out int n); _height = ground; _still = still; if (moving) StartMove();
 
         int foamSize = Mathf.Clamp(Mathf.CeilToInt(foamArea.z / 0.2f), 192, 2048);
         _foamRect = new Vector4(foamArea.x - foamArea.z * 0.5f, foamArea.y - foamArea.z * 0.5f, 1f / foamArea.z, 0f);
@@ -148,7 +149,7 @@ public sealed partial class GemsWater : MonoBehaviour
 
         _sea = new GameObject("Sea") { hideFlags = HideFlags.DontSave }.transform; _sea.SetParent(transform, false);
         if (seaLevel < NoSea) Tiles(edge, fine, reach);
-        Patch(heights, stills, n, size);
+        Patch(heights, stills, n, size); StartShore();
         Bouncing(size); Near(); StartEye(_meshes.Find(m => m.name == "Whole screen")); StartStir();
 
         var pg = new GameObject("Surroundings") { hideFlags = HideFlags.DontSave };
@@ -247,7 +248,7 @@ public sealed partial class GemsWater : MonoBehaviour
     {
         bool rests = dt <= 0f && !_busy;
         if (dt > 0f) { Advance(dt); rests = StepRun(dt); StepBodies(dt); Slap(dt); if (rests) Pelt(dt); }
-        if (rests) { Upload(); if (dt > 0f) Onward(); }
+        if (rests) { Upload(); UploadStorey(); if (dt > 0f) Onward(); }
         Push(dt); _splash?.Show(_time);
     }
 
@@ -263,7 +264,7 @@ public sealed partial class GemsWater : MonoBehaviour
     public void Advance(float dt)
     {
         _time += dt;
-        Blow(dt); GemsWaves.Step(_big, waves, _random, false, dt); GemsWaves.Step(_lake, _lakeLook, _random, false, dt);
+        Blow(dt); StepShore(dt); GemsWaves.Step(_big, waves, _random, false, dt); GemsWaves.Step(_lake, _lakeLook, _random, false, dt);
         GemsWaves.Step(_small, waves, _random, true, dt);
     }
 
@@ -300,11 +301,12 @@ public sealed partial class GemsWater : MonoBehaviour
         _bouncing = bounce > 0f && caustics > 0f && _lightSeen;
         if (_bouncing) { FillGround(_bounceMat); _bounceMat.SetTexture(kGround, _ground); _bounceMat.SetFloat(kBounce, bounce); }
         Fill(_mat); Fill(_patchMat); _patchMat.SetFloat(kStill, 1f); Fill(_nearMat); _nearMat.SetFloat(kStill, 2f); Fill(_fallMat); _fallMat.SetFloat(kStill, 1f);
+        if (_overMat != null) { Fill(_overMat); FillStorey(_overMat); Fill(_overFallMat); FillStorey(_overFallMat); }
     }
 
     void Waves(Material m)
     {
-        m.SetFloat(kWalls, slop);
+        m.SetFloat(kWalls, slop); FillShore(m);
         m.SetVectorArray(kA, _a); m.SetVectorArray(kB, _b); m.SetVectorArray(kD, _d); m.SetVectorArray(kLa, _la); m.SetVectorArray(kLb, _lb); m.SetVectorArray(kLd, _ld); m.SetVector(kBlow, new Vector4(_blowTo.x, _blowTo.y, LakeGrowth, 0f));
         Place(m); m.SetTexture(kGround, _ground); m.SetVector(kFoamRect, _foamRect); m.SetVector(kFoamAt, new Vector4(landing.x, landing.y, _first == null ? landing.z : _first.Strength > 0.05f ? landing.z * Mathf.Sqrt(_first.Strength) : 0f, 0f));
         float a = waves.windAngle * Mathf.Deg2Rad; m.SetVector(kWind, new Vector4(Mathf.Cos(a), Mathf.Sin(a), _time, 0f));
@@ -368,7 +370,7 @@ public sealed partial class GemsWater : MonoBehaviour
     // The caustics, for the material of the ground under the water.
     public void FillGround(Material ground)
     {
-        Place(ground); ground.SetTexture(kCaustics, _caustic); ground.SetFloat(kTint, 1f + 1.6f * causticColour);
+        Place(ground); Above(ground, _storey != null && _storey.Any); ground.SetTexture(kCaustics, _caustic); ground.SetFloat(kTint, 1f + 1.6f * causticColour);
         ground.SetVector(kCausticLook, new Vector4(1f / Mathf.Max(waves.tileMetres, 0.1f), caustics, secondSample, _time));
     }
 
@@ -419,10 +421,10 @@ public sealed partial class GemsWater : MonoBehaviour
         Keep(n, size, h, level, flow, g); for (int q = 0; q < s.Length; q++) if (s[q].pond && !float.IsNaN(Bed(q))) _run.hold[q] = Bed(q); stills = s; cells = n; return g;
     }
 
-    static Texture2D Texture<T>(int n, TextureFormat format, T[] data) where T : struct
+    static Texture2D Texture<T>(int n, TextureFormat format, T[] data, bool final = true) where T : struct
     {
         var t = new Texture2D(n, n, format, false, true) { wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear, hideFlags = HideFlags.HideAndDontSave };
-        t.SetPixelData(data, 0); t.Apply(false, true); return t;
+        t.SetPixelData(data, 0); t.Apply(false, final); return t;
     }
 
     void Draw(string name, Transform under, Material mat, Vector3[] v, Vector2[] uv, int[] t, float raise = 0f)
@@ -493,7 +495,7 @@ public sealed partial class GemsWater : MonoBehaviour
 
     void Release()
     {
-        Dismiss(); _worn.Clear(); _hits.Clear(); _bare0.Clear(); _showing = false;
+        Dismiss(); EndMove(); CloseStorey(); _storey = null; EndShore(); _worn.Clear(); _hits.Clear(); _bare0.Clear(); _showing = false;
         for (int i = transform.childCount - 1; i >= 0; i--) Kill(transform.GetChild(i).gameObject);
         foreach (var m in new[] { _slopes, _env, _sky, _web, _caustic, _foam[0], _foam[1], _poolEnv[0], _poolEnv[1], _spare[0], _spare[1], _spare[2], _spare[3] }) if (m != null) { m.Release(); Kill(m); }
         Kill(_ground); Kill(_levels); Kill(_flow); foreach (var m in _rays) Kill(m); Kill(_mat); Kill(_patchMat); Kill(_fallMat); Kill(_bounceMat); Kill(_normalsMat); Kill(_foamMat); foreach (var m in _causticMat) Kill(m);

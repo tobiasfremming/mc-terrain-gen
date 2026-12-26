@@ -13,10 +13,10 @@ public static unsafe class GemsFlowFast
         internal float* ground, source, depth, rough, hold, fed, qx, qz, keep, dry, calm, held; internal bool* awake, wanted;
     }
 
-    public static void Run(Grid g, float[] ground, float[] source, float[] depth, float[] rough, float[] qx, float[] qz, float[] keep, bool[] awake)
+    public static void Run(Grid g, float[] ground, float[] source, float[] depth, float[] rough, float[] qx, float[] qz, float[] keep, bool[] awake, int[] shut)
     {
-        fixed (float* a = ground, b = source, c = depth, d = rough, e = qx, f = qz, h = keep) fixed (bool* w = awake)
-        { g.ground = a; g.source = b; g.depth = c; g.rough = d; g.qx = e; g.qz = f; g.keep = h; g.awake = w; Runs(ref g); }
+        fixed (float* a = ground, b = source, c = depth, d = rough, e = qx, f = qz, h = keep) fixed (bool* w = awake) fixed (int* s = shut)
+        { g.ground = a; g.source = b; g.depth = c; g.rough = d; g.qx = e; g.qz = f; g.keep = h; g.awake = w; Runs(ref g, s, shut.Length); }
     }
     public static void Pour(Grid g, float[] ground, float[] source, float[] depth, float[] hold, float[] fed, float[] qx, float[] qz, float[] keep, bool[] awake, bool[] wanted, float[] dry, float[] calm, float[] held)
     {
@@ -28,7 +28,7 @@ public static unsafe class GemsFlowFast
     static float4 At(float* p) => *(float4*)p;
 
     // How the water gets moving: every side of the blocks that are awake; then what each cell can pay for.
-    [BurstCompile] static void Runs(ref Grid g)
+    [BurstCompile] static void Runs(ref Grid g, int* shut, int shuts)
     {
         int m = g.blocks * g.blocks, n = g.n;
         for (int k = 0; k < m; k++)
@@ -52,6 +52,7 @@ public static unsafe class GemsFlowFast
             if (x0 > 0 && !g.awake[k - 1]) for (int z = z0; z < z1; z++) { int q = z * n + x0 - 1; float f = g.qx[q]; if (x0 - 1 < n - 2) f = Calmed(f, g.qx[q - 1], g.qx[q + 1], g.depth[q]); g.qx[q] = Through1(g, q, q + 1, f); }
             if (z0 > 0 && !g.awake[k - g.blocks]) for (int x = x0; x < x1; x++) { int q = (z0 - 1) * n + x; float f = g.qz[q]; if (z0 - 1 < n - 2) f = Calmed(f, g.qz[q - n], g.qz[q + n], g.depth[q]); g.qz[q] = Through1(g, q, q + n, f); }
         }
+        for (int k = 0; k < shuts; k++) { int s = shut[k]; if ((s & 1) == 0) g.qx[s >> 1] = 0f; else g.qz[s >> 1] = 0f; }   // rock between them
         // No cell gives more than it has.
         for (int k = 0; k < m; k++)
         {

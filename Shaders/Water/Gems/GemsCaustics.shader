@@ -94,29 +94,31 @@ Shader "Hidden/MarchingCubes/GemsCaustics"
                 if (raw == UNITY_RAW_FAR_CLIP_VALUE) return 0; float z = LinearEyeDepth(raw, _ZBufferParams);   // the depth goes along: the full-size pass only takes light from its own surface
                 float3 p = ComputeWorldSpacePosition(suv, raw, UNITY_MATRIX_I_VP);
                 float2 inside = abs(GemsUv(p.xz) - 0.5); float near = 1.0 - smoothstep(60.0, 90.0, distance(p, _WorldSpaceCameraPos));
-                if (near <= 0.0 || max(inside.x, inside.y) > 0.49) return float2(0, z);
+                near *= smoothstep(0.49, 0.45, max(inside.x, inside.y)); if (near <= 0.0) return float2(0, z);
                 float3 sun = GetMainLight().direction, up = float3(-sun.x, sun.y, -sun.z);
                 // up = towards where the light comes from, mirrored. Any of the four pixels that take their light from here will do
                 float facing = 0.0; [unroll] for (int m = 0; m < 4; m++) facing = max(facing, Facing(LoadSceneNormals(min(at0 + int2(m & 1, m >> 1), int2(_GemsHalfSize.xy) - 1)), sun));
                 if (facing <= 0.0 || sun.y < 0.05) return float2(0, z);
 
-                // Back down the ray: the first water it meets, unless the ground is in the way.
-                float t = 0.0, was = 0.0, reach = GEMS_BOUNCE_UP / up.y, lit = 0.0, level = 0.0, over = 1.0;
+                // Back down the ray: the first water it meets, less for as much ground as is in the way. Ground close to the pixel does not count: at a wall the map's cells
+                // stand out in front of the rock itself, and would cut their shape out of the light.
+                float t = 0.0, was = 0.0, reach = GEMS_BOUNCE_UP / up.y, lit = 0.0, level = 0.0, over = 1.0, rock = 0.0;
                 [loop] for (int i = 1; i <= 10; i++)
                 {
                     float next = reach * pow(abs(i / 10.0), 1.6); float3 at = p - up * next;
                     float2 levels = GemsLevels(at.xz); float ground = _GemsGround.SampleLevel(gems_linear_clamp_sampler, GemsUv(at.xz), 0).r;
-                    float l = GemsTop(at.xz, levels, ground), above = at.y - max(l, ground);
-                    if (above < 0.0)
+                    float l = GemsTop(at.xz, levels, ground), above = at.y - l;
+                    rock = max(rock, (ground - at.y) * smoothstep(0.3, 1.1, next)); if (rock > 0.9) break;
+                    if (above < 0.0 && l > ground)
                     {
                         t = lerp(was, next, over / max(over - above, 1e-3)); level = l; lit = 1.0; break;
                     }
-                    was = next; over = above;
+                    was = next; over = max(above, 1e-3);
                 }
                 if (lit <= 0.0) return float2(0, z);
                 float3 from = p - up * t; float2 q = from.xz;
                 float bed = _GemsGround.SampleLevel(gems_linear_clamp_sampler, GemsUv(q), 0).r;
-                lit = smoothstep(0.0, 0.12, level - bed) * smoothstep(0.02, 0.12, p.y - level) * (1.0 - smoothstep(0.55, 1.0, t / reach)) * exp(-0.22 * t);
+                lit = smoothstep(0.0, 0.12, level - bed) * smoothstep(0.02, 0.12, p.y - level) * (1.0 - smoothstep(0.55, 1.0, t / reach)) * exp(-0.22 * t) * smoothstep(0.9, 0.1, rock);
                 if (lit <= 0.0) return float2(0, z);
 
                 float open = GemsOpen(level), size = clamp(0.8 * log(max(0.55 * t, 1.0)), 0.0, 1.5);   // chosen by eye: a net that opens up with the distance
@@ -208,7 +210,7 @@ Shader "Hidden/MarchingCubes/GemsCaustics"
                 Light here = GetMainLight(TransformWorldToShadowCoord(p));
                 float3 bounce = here.color * (light * _GemsBounce * _GemsCausticLook.y * Facing(N, here.direction));
                 float3 has = Around(N) + here.color * (here.shadowAttenuation * saturate(dot(N, here.direction)));
-                return half4(LoadSceneColor(at) * min(bounce / max(has, 0.02), 30.0), 0);
+                return half4(SampleSceneColor(suv) * min(bounce / max(has, 0.02), 30.0), 0);
             }
             ENDHLSL
         }

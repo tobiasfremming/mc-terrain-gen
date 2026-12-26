@@ -13,6 +13,7 @@ Shader "Hidden/MarchingCubes/GemsFoam"
         #include "UnityCG.cginc"
         #include "GemsWaves.hlsl"
         #include "GemsStill.hlsl"
+        #include "GemsShore.hlsl"
         v2f_img Vert(appdata_img v) { return vert_img(v); }
         ENDCG
 
@@ -62,6 +63,7 @@ Shader "Hidden/MarchingCubes/GemsFoam"
                 if (level - ground.x < -0.9) return 0.0;   // dry land, beyond the reach of the waves
                 float open = GemsOpen(level); float4 current = GemsFlow(p);
                 float dug = current.w; float calm = saturate((level - ground.x - dug - _GemsDepths.x) / max(_GemsDepths.y - _GemsDepths.x, 1e-4)) * open;
+                float2 shore = GemsShoreAt(p); shore.y *= open * (1.0 - upper); float broken, surf = GemsSurf(p, level - ground.x, shore, broken); calm *= GemsHush(shore, level - ground.x);
                 float3 B = float3(1, 0, 0), T = float3(0, 0, 1), at = float3(p.x, 0, p.y);
                 [branch] if (calm > 0.001) at = GemsDisplace(p, calm, 0.0, B, T);
                 float bunch = 1.0 - (B.x * T.z - B.z * T.x);   // how much narrower the patch of water has become
@@ -73,12 +75,16 @@ Shader "Hidden/MarchingCubes/GemsFoam"
                 const float w = 0.7; float4 top = float4(tex2D(_GemsGround, GemsUv(p + float2(w, 0))).g, tex2D(_GemsGround, GemsUv(p - float2(w, 0))).g, tex2D(_GemsGround, GemsUv(p + float2(0, w))).g, tex2D(_GemsGround, GemsUv(p - float2(0, w))).g);
                 float wall = dot(step(level + 0.45, top), 0.4) * calm * _GemsWalls;
                 float2 under = tex2D(_GemsGround, GemsUv(at.xz)).rg;
-                float depth = level + at.y - under.g, n = GemsNoise(p * 0.55) * 0.6 + GemsNoise(p * 1.9 + 7.0) * 0.4;
+                at.y += surf; float depth = level + at.y - under.g, n = GemsNoise(p * 0.55) * 0.6 + GemsNoise(p * 1.9 + 7.0) * 0.4;
                 float make = _GemsFoamMake.y * open * smoothstep(0.42, 0.04, depth) * smoothstep(-0.12, 0.0, depth) * smoothstep(0.2, 0.75, n + 0.35 * saturate(at.y * 4.0)) * (1.0 - 0.9 * smoothstep(0.02, 0.25, dug));   // no surf runs up the side of a hole
+                make *= (1.0 - 0.75 * shore.y) * (1.0 - 0.8 * smoothstep(0.12, 0.5, length(current.xy)));   // nor against a stream that comes out
+                make = max(make, _GemsFoamMake.y * 1.25 * broken * smoothstep(0.10, 0.55, n + 0.35 * broken));   // on a beach: the front that breaks, and the rim of the sheet that runs up the sand
                 make = max(make, saturate(wall) * smoothstep(0.02, 0.30, at.y) * smoothstep(0.30, 0.72, n + 0.25 * GemsNoise(p * 4.3)));
                 [branch] if (open < 0.999)
                 {
-                    float speed = length(current.xy), churn = GemsNoise(p * 1.7 - current.xy * _GemsWind.z * 0.35);
+                    float speed = length(current.xy), keep;
+                    // it drifts with the stream, slower than the water. In two takes that start over again: speed x all the time gone by would pull it to ever finer stripes, as each place has its own speed
+                    float2 qa, qb; GemsCarry(p, current.xy * 0.35, _GemsWind.z, qa, qb, keep); float churn = 0.5 + (lerp(GemsNoise(qa * 1.7), GemsNoise(qb * 1.7), keep) - 0.5) / sqrt(keep * keep + (1.0 - keep) * (1.0 - keep));
                     float rapid = 0.75 * current.z * smoothstep(0.42, 0.85, churn);   // in patches, or the whole stream turns white
                     float rock = saturate((under.g - under.r) * 6.0) * smoothstep(0.16, 0.02, depth) * smoothstep(-0.25, -0.05, depth) * saturate(speed - 0.5);
                     make = max(make, max(rapid, rock) * smoothstep(0.0, 0.08, depth + 0.2 * rock) * (1.0 - open));
@@ -90,6 +96,8 @@ Shader "Hidden/MarchingCubes/GemsFoam"
                 }
                 make = max(make, 0.8 * GemsChurned(p) * smoothstep(0.25, 0.7, GemsNoise(p * 6.0) * 0.6 + GemsNoise(p * 2.1) * 0.4));   // what bodies beat up
                 float2 last = p - _GemsFoamStep.y * (current.xy + _GemsWind.xy * (open * calm * _GemsFoamMake.w + 0.55 * _GemsFoamMake.z * fresh));
+                // on a beach it goes up the sand with the sheet, and back with it
+                [branch] if (shore.y > 0.01 && shore.x < 1.5 && level + surf > ground.x) { float run, pace; float2 inland = GemsWash(p, shore, run, pace); last -= inland * (_GemsFoamStep.y * shore.y * clamp((1.5 - shore.x) * pace, -2.0, 3.0)); }
                 float had = tex2D(_MainTex, (last - _GemsFoamRect.xy) * _GemsFoamRect.z).r;
                 return float4(max(had * lerp(_GemsFoamStay, _GemsFoamStep.x, open), saturate(max(make, fresh))), fresh, 0, 0);
             }

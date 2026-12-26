@@ -90,19 +90,19 @@ public sealed partial class GemsWater
     const string kUnderPass = "UniversalForwardOnly";
 
     // ---- the maps, kept here too so that they can change
-    int _n; float _cell; Vector2[] _gd, _lv; ushort[] _fl; float[] _base, _rock, _dug; bool[] _live, _dirty, _patched, _up; int[] _show; int _tiles;
+    int _n; float _cell; Vector2[] _gd, _lv; ushort[] _fl; float[] _stony, _base, _rock, _dug; bool[] _live, _dirty, _patched, _up; int[] _show; int _tiles;
     GemsErosion _wear; float _wearDue, _hurry; readonly Queue<int> _reshaped = new Queue<int>();
     GemsFlow _run; float _runDue, _showDue; bool _anyDirty; int _stage; readonly Texture2D[] _stageG = new Texture2D[kStages], _stageL = new Texture2D[kStages], _stageF = new Texture2D[kStages]; const int kStages = 6;   // in turn: writing to one the GPU still reads from would make it wait
 
     void Keep(int n, float size, Vector2[] ground, Vector2[] levels, ushort[] flow, float[] bare)
     {
-        _n = n; _cell = size / n; _gd = ground; _lv = levels; _fl = flow; _base = bare; _rock = new float[n * n]; _dug = new float[n * n]; _new = new bool[n * n]; _anyNew = false; _live = new bool[n * n]; _up = new bool[n * n]; var bed = new bool[n * n];
+        _n = n; _cell = size / n; _gd = ground; _lv = levels; _fl = flow; _stony = new float[n * n]; for (int q = 0; q < _stony.Length; q++) _stony[q] = Mathf.HalfToFloat(flow[q * 4 + 2]); _base = bare; _rock = new float[n * n]; _dug = new float[n * n]; _new = new bool[n * n]; _anyNew = false; _live = new bool[n * n]; _up = new bool[n * n]; var bed = new bool[n * n];
         var source = new float[n * n]; var g = new float[n * n];
         for (int j = 0, q = 0; j < n; j++)
             for (int i = 0; i < n; i++, q++)
             {
                 g[q] = bare[q]; _rock[q] = ground[q].y; bool above = Above(Middle(i, j)) && levels[q].y > bare[q];
-                float level = above ? levels[q].y : levels[q].x; bool wet = level > bare[q]; bool out_ = wet && !Sea(level) && leaves != null && leaves(Middle(i, j)); source[q] = out_ ? level : wet && Sea(level) ? seaLevel : float.NaN;   // the sea never runs dry
+                float level = above ? levels[q].y : levels[q].x; bool wet = level > bare[q]; bool out_ = wet && !Sea(level) && (Held(i, j) || leaves != null && leaves(Middle(i, j))); source[q] = out_ ? level : wet && Sea(level) ? seaLevel : float.NaN;   // the sea never runs dry
                 _up[q] = above; bed[q] = wet && !Sea(level) && !out_; _live[q] = above || !Sea(levels[q].x);
             }
         var give = new float[n * n]; if (soft == null) Array.Fill(give, 1f); else Rows(n, j => { for (int i = 0; i < n; i++) give[j * n + i] = soft(Middle(i, j)); });
@@ -155,18 +155,19 @@ public sealed partial class GemsWater
     {
         const int more = 12; Finish(); CellOf(new Vector2(b.min.x, b.min.z), out float x, out float z); int x0 = Mathf.Max(Mathf.FloorToInt(x), more + 1), z0 = Mathf.Max(Mathf.FloorToInt(z), more + 1);
         CellOf(new Vector2(b.max.x, b.max.z), out x, out z); int x1 = Mathf.Min(Mathf.CeilToInt(x), _n - more - 2), z1 = Mathf.Min(Mathf.CeilToInt(z), _n - more - 2); if (x1 <= x0 || z1 <= z0) return null;
-        return new GemsRebed(_run.ground, _run.depth, _n, x0, z0, x1 - x0 + 1, z1 - z0 + 1, more, Middle(0, 0), _cell, b);
+        return new GemsRebed(_run.ground, _run.depth, _n, x0, z0, x1 - x0 + 1, z1 - z0 + 1, more, Middle(0, 0), _cell, b, _storey) { era = _era };
     }
-    public void Lay(GemsRebed r)
+    public bool Lay(GemsRebed r)   // false: the square has moved on since it was asked for, ask again
     {
-        const int rim = 3; if (r == null || r.n != _n) return; Finish(); bool any = false;
+        const int rim = 3; if (r == null || r.n != _n) return true; Finish(); if (r.era != _era) return false; bool any = r.Both; var had = _storey; var was = GemsStorey.Before(r, _run, ref _storey); if (_storey != had) OpenStorey();
         for (int k = 0; k < r.floor.Length; k++)
         {
             int q = (r.z0 + k / r.w) * _n + r.x0 + k % r.w; if (Mathf.Abs(r.floor[k] - _run.ground[q]) < 0.01f) continue; any = true; _base[q] = _rock[q] = r.floor[k]; _dug[q] = 0f; _run.ground[q] = r.floor[k];
         }
-        if (!any) return; _anyNew = true; _hurry = 3f; _changed = true; int x0 = r.x0 - rim, z0 = r.z0 - rim, x1 = r.x0 + r.w - 1 + rim, z1 = r.z0 + r.h - 1 + rim;
+        if (_storey != null && _storey.Holds(r)) _storey.Take(r, was);
+        if (!any) return true; Reshore(_run.ground[(r.z0 + r.h / 2) * _n + r.x0 + r.w / 2]); _anyNew = true; _hurry = 3f; _changed = true; int x0 = r.x0 - rim, z0 = r.z0 - rim, x1 = r.x0 + r.w - 1 + rim, z1 = r.z0 + r.h - 1 + rim;
         for (int j = z0; j <= z1; j++) for (int i = x0; i <= x1; i++) { int q = j * _n + i; _new[q] = true; Mapped(q); Dirty(i, j); }
-        _run.Changed(x0, z0, x1, z1); Wake(x0, z0, x1, z1);
+        _run.Changed(x0, z0, x1, z1); Wake(x0, z0, x1, z1); return true;
     }
 
     // Take `metres` out of the ground round p (below 0: build it up, to kHighest over what it was). Whoever draws the ground redraws it within radius + 1 m.
@@ -202,7 +203,7 @@ public sealed partial class GemsWater
     // The ground within r cells of a place has changed: the maps, and the water on it.
     void Dugout(int i0, int j0, int r)
     {
-        _hurry = 3f; _changed = true;
+        _hurry = 3f; _changed = true; Reshore(_run.ground[j0 * _n + i0]);
         for (int j = j0 - r; j <= j0 + r; j++)
             for (int i = i0 - r; i <= i0 + r; i++)
             {
@@ -224,9 +225,10 @@ public sealed partial class GemsWater
             _begin.WaitOne(); if (_quit) return;
             try
             {
-                for (int k = 0; k < _steps; k++) _run.Step(1f / 60f);
+                for (int k = 0; k < _steps; k++) { _run.Step(1f / 60f); StepStorey(1f / 60f); }
                 for (int k = 0; k < _ticks; k++) { _wear.Step(_strength); foreach (int c in _wear.changed) { if (_worn.Add(c)) _show[c] = 20; } }
-                Shown(); if (_look) for (int k = 0; k < _show.Length; k++) if (_show[k] > 0) { _edge0.Look(k); FindHits(k); }
+                Shown(); ShowStorey(); if (_look) LookStorey(); if (_look) for (int k = 0; k < _show.Length; k++) if (_show[k] > 0) { _edge0.Look(k); FindHits(k); }
+                if (_unlooked.Count > 0) LookAhead(); Carry();
             }
             catch (Exception e) { _trouble = e; }
             _ended.Set();
@@ -237,7 +239,7 @@ public sealed partial class GemsWater
         if (_hand == null) { _quit = false; _hand = new System.Threading.Thread(Hand) { IsBackground = true, Name = "Gems water" }; _hand.Start(); }
         _steps = steps; _ticks = ticks; _strength = erosion; _busy = true; _begin.Set();
     }
-    void Finish() { if (!_busy) return; _ended.WaitOne(); _busy = false; if (_trouble != null) { Debug.LogException(_trouble, this); _trouble = null; } }
+    void Finish() { if (!_busy) return; _ended.WaitOne(); _busy = false; if (_trouble != null) { Debug.LogException(_trouble, this); _trouble = null; } Arrive(); }
     void Dismiss() { Finish(); if (_hand == null) return; _quit = true; _begin.Set(); _hand.Join(); _hand = null; }
 
     // What the water has done to its bed goes into the maps.
@@ -278,7 +280,7 @@ public sealed partial class GemsWater
     void Onward()
     {
         int steps = Mathf.FloorToInt(_runDue * 60f + 1e-3f), ticks = Mathf.FloorToInt(_wearDue / GemsErosion.Tick + 1e-3f);
-        _runDue -= steps / 60f; _wearDue -= ticks * GemsErosion.Tick; if ((_run.Moving || _showing) && steps + ticks > 0) Begin(steps * (int)(_hurry > 0f ? kHaste : kSteady), ticks);
+        _runDue -= steps / 60f; _wearDue -= ticks * GemsErosion.Tick; if ((_run.Moving || _showing || _storey != null && _storey.Moving || _unlooked.Count > 0 || _next != null && _next.carries) && steps + ticks > 0) Begin(steps * (int)(_hurry > 0f ? kHaste : kSteady), ticks);
     }
     void Shown()
     {
@@ -301,7 +303,7 @@ public sealed partial class GemsWater
     {
         _first = NewFall(true); _first.Set(new GemsFalls.Fall { lip = at, outward = outward, width = width, drop = drop, speed = speed, gives = 1f }, 1f); _lipGave = OverLip(); for (int k = 0; k < _show.Length; k++) FindHits(k); return _first;
     }
-    GemsFall NewFall(bool upper = false) { var go = new GameObject("Waterfall") { hideFlags = HideFlags.DontSave }; go.transform.SetParent(transform, false); var f = go.AddComponent<GemsFall>(); f.Build(this, _fallMat, upper); return f; }
+    GemsFall NewFall(bool upper = false, bool over = false) { var go = new GameObject("Waterfall") { hideFlags = HideFlags.DontSave }; go.transform.SetParent(transform, false); var f = go.AddComponent<GemsFall>(); f.over = over; f.Build(this, over ? _overFallMat : _fallMat, upper); return f; }
     float OverLip()   // m3/s that leave the upper storey between the shoulders of the lip
     {
         Vector2 back = new Vector2(lip.z, lip.w), side = new Vector2(-back.y, back.x); float sum = 0f;
@@ -318,6 +320,8 @@ public sealed partial class GemsWater
     {
         int col = q % _n; if (col == 0 || col == _n - 1 || q < _n || q >= _n * (_n - 1)) return 0f;
         var g = _run.ground; float steep = Mathf.Max(Mathf.Abs(g[q + 1] - g[q - 1]), Mathf.Abs(g[q + _n] - g[q - _n])) / (2f * _cell); if (steep < 0.7f) return 0f;   // a pool behind the fall is level: that stays
+        // It is the water that has to go down steeply, not only the ground: beside an overhang the ground's map jumps to the top of the rock, and the still water along that wall is no trickle
+        float top = _run.Level(q); steep = Mathf.Min(steep, (top - Mathf.Min(Mathf.Min(_run.Level(q - 1), _run.Level(q + 1)), Mathf.Min(_run.Level(q - _n), _run.Level(q + _n)))) / _cell); if (steep < 0.7f) return 0f;
         // the last trickle down a wall only wets it
         float most = Mathf.SmoothStep(0f, 1f, steep - 1.2f) * (1f - Mathf.SmoothStep(0f, 1f, (_run.Current(q).magnitude * _run.depth[q] - 0.015f) * 30f)); if (_veiled == 0) return most;
         Vector2 at = Middle(q % _n, q / _n);
@@ -348,14 +352,14 @@ public sealed partial class GemsWater
         _look = false; if (!_run.Moving && _fallsDue <= 0f) return;
         _fallsDue += dt; if (_fallsDue < 0.2f) return;
         _fallsDue = _run.Moving ? 1e-4f : 0f;   // once more after it has come to rest
-        _look = true; _edge0.Gather();   // from what it saw last time; it looks again now
+        _look = true; _edge0.Gather(); if (_storey != null && _storey.Any) { _overEdge.Gather(); _storey.Looked(); } int lower = _edge0.found.Count; if (_overEdge != null) _edge0.found.AddRange(_overEdge.found);   // from what it saw last time; it looks again now
         if (_first != null) { float share = _lipGave > 0f ? Mathf.Clamp01(OverLip() / _lipGave) : 1f; _first.Aim(share); float up = LevelsAt(new Vector2(lip.x, lip.y) + new Vector2(lip.z, lip.w) * (1.5f * _cell), out _).y; if (Mathf.Abs(up - _first.Lip.y) < 0.6f) _first.Stand(up); }
         foreach (var f in _falls) f.kept = false;
-        foreach (var e in _edge0.found)
+        for (int at = 0; at < _edge0.found.Count; at++)
         {
-            if (_first != null && (new Vector2(e.lip.x, e.lip.z) - new Vector2(lip.x, lip.y)).magnitude < falls.x + 0.6f) continue;
-            GemsFall best = null; float near = 2f; foreach (var f in _falls) { float d = (f.Lip - e.lip).magnitude; if (!f.kept && d < near) { near = d; best = f; } }
-            if (best == null) { if (_falls.Count >= kFalls) continue; _falls.Add(best = NewFall()); best.Set(e, 0f); }
+            var e = _edge0.found[at]; bool over = at >= lower; if (!over && _first != null && (new Vector2(e.lip.x, e.lip.z) - new Vector2(lip.x, lip.y)).magnitude < falls.x + 0.6f) continue;
+            GemsFall best = null; float near = 2f; foreach (var f in _falls) { float d = (f.Lip - e.lip).magnitude; if (!f.kept && f.over == over && d < near) { near = d; best = f; } }
+            if (best == null) { if (_falls.Count >= kFalls) continue; _falls.Add(best = NewFall(false, over)); best.Set(e, 0f); }
             best.kept = true; best.Move(e); best.Aim(Mathf.Clamp01(e.gives / e.width / 0.35f));
         }
         for (int i = _falls.Count - 1; i >= 0; i--) { if (_falls[i].kept) continue; _falls[i].Aim(0f); if (_falls[i].Gone) { Kill(_falls[i].gameObject); _falls.RemoveAt(i); } }
@@ -363,7 +367,7 @@ public sealed partial class GemsWater
     }
 
     // Put one block's water into the maps. Beside the water the level goes on a few cells under the ground: so its edge is where two smooth surfaces meet, not a cell's.
-    const int kWin = GemsFlow.Block + 6; int _showTurn; readonly float[] _winLevel = new float[kWin * kWin]; readonly float[] _winHas = new float[kWin * kWin]; readonly byte[] _win = new byte[kWin * kWin];   // the block and 3 cells round it: 0 dry, 1 dry and dug, 2 running water, 3 a source
+    const int kWin = GemsFlow.Block + 6; int _showTurn; readonly float[] _winLevel = new float[kWin * kWin]; readonly float[] _winHas = new float[kWin * kWin]; readonly bool[] _winSeam = new bool[kWin * kWin]; readonly byte[] _win = new byte[kWin * kWin];   // the block and 3 cells round it: 0 dry, 1 dry and dug, 2 running water, 3 a source
     static readonly float[] kWeights = Weights();
     static float[] Weights() { var w = new float[49]; for (int v = -3, k = 0; v <= 3; v++) for (int u = -3; u <= 3; u++, k++) { float a = 1f / (0.5f + u * u + v * v); w[k] = a * a; } return w; }
     const float kFull = 0.006f;   // m: with this much water a place counts as wet
@@ -377,22 +381,23 @@ public sealed partial class GemsWater
             w = (j - z0 + 3) * kWin;
             for (int i = x0 - 3, o = j * _n + i; i < x1 + 3; i++, o++, w++)
             {
-                float d = f.depth[o]; bool src = f.IsSource(o);
-                if (src || d > GemsFlow.Film) { _win[w] = src ? (byte)3 : (byte)2; _winLevel[w] = f.ground[o] + d; _winHas[w] = src ? 1f : Mathf.SmoothStep(0f, 1f, d / kFull) * (1f - Behind(o)); } else _win[w] = Shaped(o) ? (byte)1 : (byte)0;
+                float d = f.depth[o], bed = f.ground[o]; bool src = f.IsSource(o); int c = _storey == null ? -1 : _storey.Seam(o); _winSeam[w] = c >= 0; if (c >= 0) { d = _storey.flow.depth[c]; bed = _storey.flow.ground[c]; }
+                if (src || d > GemsFlow.Film) { _win[w] = src ? (byte)3 : (byte)2; _winLevel[w] = bed + d; _winHas[w] = src ? 1f : Mathf.SmoothStep(0f, 1f, d / kFull) * (c >= 0 ? 1f : 1f - Behind(o)); } else _win[w] = Shaped(o) ? (byte)1 : (byte)0;
             }
         }
         for (int j = z0; j < z1; j++)
             for (int i = x0; i < x1; i++)
             {
-                int q = j * _n + i, m = (j - z0 + 3) * kWin + i - x0 + 3; bool source = _win[m] == 3, wet = _win[m] == 2; float level = 0f, full = wet ? Mathf.SmoothStep(0f, 1f, (f.depth[q] - GemsFlow.Film) / (kFull - GemsFlow.Film)) * (1f - Behind(q)) : 0f;
+                int q = j * _n + i, m = (j - z0 + 3) * kWin + i - x0 + 3; bool source = _win[m] == 3, wet = _win[m] == 2; int c0 = _storey == null ? -1 : _storey.Seam(q); float deep = c0 >= 0 ? _storey.flow.depth[c0] : f.depth[q], level = 0f, full = wet ? Mathf.SmoothStep(0f, 1f, (deep - GemsFlow.Film) / (kFull - GemsFlow.Film)) * (c0 >= 0 ? 1f : 1f - Behind(q)) : 0f;
                 if (full >= 1f) level = _winLevel[m];
                 else   // the last millimetres sink into the ground little by little: a cell that is now wet, now dry must not show
                 {
-                    float sum = 0f, of = 0f; bool loose = Shaped(q);
+                    float sum = 0f, of = 0f, bed = c0 >= 0 ? _storey.flow.ground[c0] : f.ground[q]; bool loose = Shaped(q), over = c0 < 0 && _storey != null && _storey.Cell(q) >= 0;
                     for (int v = 0, c = m - 3 * kWin - 3, k = 0; v < 7; v++, c += kWin - 7)
                         for (int u = 0; u < 7; u++, c++, k++)
                         {
                             byte is_ = _win[c]; if (is_ < 2) { loose |= is_ == 1; continue; }
+                            if (c0 >= 0 ? _winLevel[c] < bed - 1.5f : _winSeam[c] && (over || _winLevel[c] > bed + 1.5f)) continue;   // of two waters over each other: the other one
                             float w = kWeights[k] * _winHas[c]; sum += w * _winLevel[c]; of += w; loose |= is_ == 2;
                         }
                     if (of < 1e-5f) of = 0f;
@@ -401,13 +406,15 @@ public sealed partial class GemsWater
                     else level = Mathf.Min(of > 0f ? sum / of : _still(Middle(i, j)).level, f.ground[q] - (of > 0f ? 0.02f + 0.16f * Mathf.Max(Mathf.Pow(of, -0.25f) - 1f, 0f) : _dug[q] <= 0.01f ? 0.02f : 0.5f));
                     if (wet) level = Mathf.Lerp(level, _winLevel[m], full);   // deeper down the further from the water: damp sand fades out, with no edge of cells
                 }
-                float had = _up[q] ? _lv[q].y : _lv[q].x; bool was = _live[q]; _live[q] = true; float calm = share * Mathf.Lerp(0.2f, 1f, Mathf.Clamp01(f.depth[q] * 20f)); if (was) level = Mathf.Lerp(had, level, calm);
+                float had = _up[q] ? _lv[q].y : _lv[q].x; bool was = _live[q]; _live[q] = true; float calm = share * Mathf.Lerp(0.2f, 1f, Mathf.Clamp01(deep * 20f)); if (was) level = Mathf.Lerp(had, level, calm);
                 Vector2 now = _up[q] ? new Vector2(level - 0.03f, level) : new Vector2(level, _lv[q].y);   // the lower storey comes up under the upper one: never at the same height, or both would show
                 if (!_up[q] && (wet || Shaped(q)) && now.y > f.ground[q] - 1f && now.y > now.x - 0.05f) now.y = Mathf.Min(f.ground[q], now.x) - 1f;   // here the lower storey has it
                 _lv[q] = now; some = true; Dirty(i, j);
                 if (source) continue;
-                Vector2 run = !wet ? Vector2.zero : 0.5f * (f.Side(q) + new Vector2(f.Side(q - 1).x, f.Side(q - _n).y)) / Mathf.Max(f.depth[q], 0.05f); float speed = run.magnitude;
-                Ease(q * 4, run.x, calm); Ease(q * 4 + 1, run.y, calm); Ease(q * 4 + 2, 0.8f * Mathf.Clamp01((speed - 0.9f) / 1.6f) * full, calm);
+                Vector2 run = !wet ? Vector2.zero : c0 >= 0 ? _storey.flow.Current(c0) : 0.5f * (f.Side(q) + new Vector2(f.Side(q - 1).x, f.Side(q - _n).y)) / Mathf.Max(f.depth[q], 0.05f); float speed = run.magnitude;
+                Ease(q * 4, run.x, calm); Ease(q * 4 + 1, run.y, calm); 
+                // Stones in the bed that the map is too coarse for keep a stream white where it was from the start, as long as it runs there and nobody has dug
+                float white = c0 >= 0 ? _storey.flow.White(c0) : wet ? f.White(q) : 0f; if (c0 < 0 && !_new[q]) white = Mathf.Max(white, _stony[q] * Mathf.SmoothStep(0f, 1f, (speed - 0.1f) / 0.4f)); Ease(q * 4 + 2, white * full, calm);
             }
         if (some) _sight.Look(block, _gd, _lv);
         if (some && !_patched[block]) { _patched[block] = true; _bare0.Add(block); }
@@ -416,6 +423,7 @@ public sealed partial class GemsWater
     // A piece of inland surface over a block that had none.
     void Cover(int block)
     {
+        if (moving) { Piece(block); return; }
         const int s = GemsFlow.Block, w = s + 1; int x0 = block % _run.blocks * s, z0 = block / _run.blocks * s; if (x0 + s >= _n || z0 + s >= _n) return;
         var v = new Vector3[w * w]; var uv = new Vector2[w * w]; var t = new int[s * s * 6]; float high = float.MinValue;
         for (int j = 0, k = 0; j < w; j++)
@@ -435,16 +443,20 @@ public sealed partial class GemsWater
         for (int k = 0; k < _dirty.Length; k++)
         {
             if (!_dirty[k]) continue;
-            _stage = (_stage + 1) % kStages; Texture2D sg = _stageG[_stage], sl = _stageL[_stage], sf = _stageF[_stage]; var g = sg.GetRawTextureData<Vector2>(); var l = sl.GetRawTextureData<Vector2>(); var f = sf.GetRawTextureData<ushort>();
-            _dirty[k] = false; int x0 = k % _tiles * kPage, z0 = k / _tiles * kPage, w = Mathf.Min(kPage, _n - x0), h = Mathf.Min(kPage, _n - z0);
-            for (int j = 0; j < h; j++)
-            {
-                int from = (z0 + j) * _n + x0, to = j * kPage;
-                Unity.Collections.NativeArray<Vector2>.Copy(_gd, from, g, to, w); Unity.Collections.NativeArray<Vector2>.Copy(_lv, from, l, to, w); Unity.Collections.NativeArray<ushort>.Copy(_fl, from * 4, f, to * 4, w * 4);
-            }
-            sg.Apply(false); sl.Apply(false); sf.Apply(false);
-            Graphics.CopyTexture(sg, 0, 0, 0, 0, w, h, _ground, 0, 0, x0, z0); Graphics.CopyTexture(sl, 0, 0, 0, 0, w, h, _levels, 0, 0, x0, z0); Graphics.CopyTexture(sf, 0, 0, 0, 0, w, h, _flow, 0, 0, x0, z0);
+            _dirty[k] = false; Page(k, _gd, _lv, _fl, _ground, _levels, _flow);
         }
+    }
+    void Page(int k, Vector2[] ground, Vector2[] levels, ushort[] flow, Texture2D toGround, Texture2D toLevels, Texture2D toFlow)
+    {
+        _stage = (_stage + 1) % kStages; Texture2D sg = _stageG[_stage], sl = _stageL[_stage], sf = _stageF[_stage]; var g = sg.GetRawTextureData<Vector2>(); var l = sl.GetRawTextureData<Vector2>(); var f = sf.GetRawTextureData<ushort>();
+        int x0 = k % _tiles * kPage, z0 = k / _tiles * kPage, w = Mathf.Min(kPage, _n - x0), h = Mathf.Min(kPage, _n - z0);
+        for (int j = 0; j < h; j++)
+        {
+            int from = (z0 + j) * _n + x0, to = j * kPage;
+            Unity.Collections.NativeArray<Vector2>.Copy(ground, from, g, to, w); Unity.Collections.NativeArray<Vector2>.Copy(levels, from, l, to, w); Unity.Collections.NativeArray<ushort>.Copy(flow, from * 4, f, to * 4, w * 4);
+        }
+        sg.Apply(false); sl.Apply(false); sf.Apply(false);
+        Graphics.CopyTexture(sg, 0, 0, 0, 0, w, h, toGround, 0, 0, x0, z0); Graphics.CopyTexture(sl, 0, 0, 0, 0, w, h, toLevels, 0, 0, x0, z0); Graphics.CopyTexture(sf, 0, 0, 0, 0, w, h, toFlow, 0, 0, x0, z0);
     }
 
     // ---- where the water is
@@ -459,15 +471,21 @@ public sealed partial class GemsWater
     // Of two storeys, the one that `at` is near.
     public bool WaterAt(Vector3 at, out float height, out float level, out Vector2 flow)
     {
+        if (OverAt(at, out level, out flow)) { height = level; return true; }
         var p = new Vector2(at.x, at.z); float ground = GroundAt(p); Vector2 l = LevelsAt(p, out bool live);
         CellOf(p, out float x, out float z); int q = Mathf.Clamp(Mathf.RoundToInt(z), 0, _n - 1) * _n + Mathf.Clamp(Mathf.RoundToInt(x), 0, _n - 1);
         flow = new Vector2(Mathf.HalfToFloat(_fl[q * 4]), Mathf.HalfToFloat(_fl[q * 4 + 1]));
-        if (Above(p) && l.y > ground && l.y > l.x) { level = l.y; height = level + LakeWave(p, level); return true; }
-        level = live ? l.x : _still(p).level; height = Waved(p, level) + LakeWave(p, level); return level > ground;
+        bool inRock = at.y < ground - 0.6f;   // under the bed: in a tunnel below this water, or in the rock
+        if (!inRock && Above(p) && l.y > ground && l.y > l.x) { level = l.y; height = level + LakeWave(p, level); return true; }
+        level = live ? l.x : _still(p).level; height = Waved(p, level) + LakeWave(p, level); return !inRock && level > ground;
     }
 
     float Waved(Vector2 p, float level) => _big == null || GemsWaves.Open(level - seaLevel) <= 0f ? level
-        : level + GemsWaves.HeightAt(_big, SeaLook, p, o => GemsWaves.DepthFade(level - _height(o), calmDepth, fullWaveDepth) * GemsWaves.Open(level - seaLevel));
+        : level + OnBeach(p, level, out float hush) + GemsWaves.HeightAt(_big, SeaLook, p, o => GemsWaves.DepthFade(level - _height(o), calmDepth, fullWaveDepth) * GemsWaves.Open(level - seaLevel) * hush);
+    float OnBeach(Vector2 p, float level, out float hush)
+    {
+        hush = 1f; if (_shore == null) return 0f; Vector2 shore = _shore.At(p); float deep = level - GroundAt(p); shore.y *= GemsWaves.Open(level - seaLevel); hush = GemsShore.Hush(shore, deep); return GemsShore.Surf(p, deep, shore, SurfLook, out _);
+    }
 
     // ---- bodies in the water
     sealed class Body { public Vector3 was, now, last; public float radius, tall, gone, spray; public int seen; public bool fresh = true; }
@@ -661,6 +679,8 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
     void FollowNear(Vector3 eye)
     {
         var p = new Vector3(Mathf.Round(eye.x / _edge) * _edge, eye.y, Mathf.Round(eye.z / _edge) * _edge); _near.position = p; _nearAt = new Vector4(p.x, p.z, kNearHalf, 0f);
+        // The materials were filled before the camera moved: they would leave out the square where it was the last frame, and behind you a strip of sea would be drawn by nobody
+        _mat.SetVector(kNear, _nearAt); _patchMat.SetVector(kNear, _nearAt); _nearMat.SetVector(kNear, _nearAt); _fallMat.SetVector(kNear, _nearAt);
         bool up = false;   // is there any of the upper storey here?
         for (int j = -4; j <= 4 && !up; j++) for (int i = -4; i <= 4 && !up; i++) { var o = new Vector2(p.x + 2f * i, p.z + 2f * j); up = Above(o) && LevelsAt(o, out _).y > _height(o) - 0.3f; }
         if (_nearUpper.activeSelf != up) _nearUpper.SetActive(up);
@@ -677,7 +697,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
         Ask(at); _under = there ? h + _washed - at.y : -10f; bool close = _under > -0.9f;
         if (close != _close || _underTri.activeSelf != close)
         {
-            _close = close; _underTri.SetActive(close); foreach (var m in new[] { _mat, _patchMat, _nearMat }) m.SetShaderPassEnabled(kUnderPass, close);
+            _close = close; _underTri.SetActive(close); foreach (var m in _mats) m.SetShaderPassEnabled(kUnderPass, close);
         }
         const float d = 0.12f; Vector3 up = Vector3.up;
         if (close && _under < 0.6f && WaterAt(at + Vector3.right * d, out float x1, out _, out _) && WaterAt(at - Vector3.right * d, out float x0, out _, out _) && WaterAt(at + Vector3.forward * d, out float z1, out _, out _) && WaterAt(at - Vector3.forward * d, out float z0, out _, out _))
@@ -688,11 +708,12 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
         const float cell = kShaftReach / kShaftSize; var rect = new Vector4(Mathf.Round(at.x / cell) * cell - 0.5f * kShaftReach, Mathf.Round(at.z / cell) * cell - 0.5f * kShaftReach, 1f / kShaftReach, _time);
         if (_shaftMap == null) { _shaftMap = Map(kShaftSize, RenderTextureFormat.RHalf, false); _shaftMap.wrapMode = TextureWrapMode.Clamp; }
         if (close && shafts > 0f) { _normalsMat.SetVector(kShaftRect, rect); _normalsMat.SetFloat(kShaftTime, _time); Blit(null, _shaftMap, _normalsMat, 2); }
-        foreach (var m in new[] { _mat, _patchMat, _nearMat, _underMat })
+        for (int k = 0; k <= _mats.Length; k++)
         {
+            var m = k < _mats.Length ? _mats[k] : _underMat;
             m.SetVector(kEye, _eyePlane); m.SetVector(kDim, new Vector4(dim.x, dim.y, dim.z, level)); m.SetVector(kDeepColour, deep); m.SetFloat(kShafts, shafts); m.SetTexture(kShaftMap, _shaftMap); m.SetVector(kShaftRect, rect);
         }
-        FillGround(_underMat);
+        FillGround(_underMat); if (close) { foreach (var m in _mats) FillGround(m); FillStorey(_overMat); }   // for the mirror
         if (_splash != null) { var m = _splash.Look; m.SetFloat(kDark, dark); m.SetVector(kEye, _eyePlane); m.SetVector(kDim, new Vector4(dim.x, dim.y, dim.z, level)); m.SetVector(kDeepColour, deep); }
 
         bool under = _under > 0.02f; if (under && !_wasUnder) _bubbles = Mathf.Max(_bubbles, 1f - 0.8f * Mathf.InverseLerp(0.6f, 1f, _wet)); _wasUnder = under;   // bobbing up and down is not diving in
@@ -705,7 +726,7 @@ if (Mathf.Max(Mathf.Abs(a - b), Mathf.Abs(c - d)) < 0.1f) continue;
     {
         _underMat = Made(under); _underTri = new GameObject("Under water") { layer = WaterLayer, hideFlags = HideFlags.DontSave }; _underTri.transform.SetParent(transform, false);
         _underTri.AddComponent<MeshFilter>().sharedMesh = screen; var r = _underTri.AddComponent<MeshRenderer>(); r.sharedMaterial = _underMat; r.shadowCastingMode = ShadowCastingMode.Off; _underTri.SetActive(false);
-        foreach (var m in new[] { _mat, _patchMat, _nearMat }) m.SetShaderPassEnabled(kUnderPass, false);
+        _mats = new[] { _mat, _patchMat, _nearMat }; foreach (var m in _mats) m.SetShaderPassEnabled(kUnderPass, false);
         _close = _wasUnder = false; _wet = _bubbles = 0f; _lensPass = new LensPass { material = _underMat, renderPassEvent = RenderPassEvent.AfterRenderingTransparents, requiresIntermediateTexture = true };
     }
 
