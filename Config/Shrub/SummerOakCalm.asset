@@ -1,0 +1,213 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 5d870be16b91315f4879489f9c8472ff, type: 3}
+  m_Name: SummerOakCalm
+  m_EditorClassIdentifier: 
+  grammar: {fileID: 11400000, guid: 9d42c8f5a1764be3907f5e2c18b6da40, type: 2}
+  iterationsOverride: -1
+  variantSeeds:
+  - 1
+  - 2
+  - 3
+  - 4
+  build:
+    heightRange: {x: 12, y: 24}
+    ringSidesByLevel:
+    - 32
+    - 12
+    - 7
+    - 4
+    - 3
+    ringSpacingMin: 0.05
+    ringSpacingRadii: 0.6
+    maxRingsPerSegment: 8
+    minRadius: 0.002
+    lumpAmplitude: 0.06
+    lumpLength: 0.9
+    ovality: 0.08
+    collar: 0.45
+    collarLength: 2
+    rootFlare: 0.5
+    rootSink: 0.15
+    straightBelowRadius: 0.01
+    smoothCentreline: 1
+    volumeFlatten: 0.9
+    volumeAhead: 0.3
+    volumeLift: 0.2
+    twigsPerVolume: {x: 12, y: 16}
+    volumeTwigRadius: {x: 0.012, y: 0.004}
+    maxLeaves: 45000
+    leavesPerTwigMetre: 16
+    leafCrownShade: 0.9
+    leavesPerSquareMetre: 60
+    minLeavesPerVolume: 2
+    bladeLength: {x: 0.19, y: 0.34}
+    petioleLength: {x: 0.003, y: 0.008}
+    leafSpread: {x: 40, y: 75}
+    faceOutward: 0.45
+    faceJitter: 25
+    windBendByLevel: {x: 0.05, y: 0.035, z: 0.03, w: 0.25}
+    windFrequencyByLevel: {x: 0.45, y: 0.6, z: 0.8, w: 1}
+    windTurbulenceByLevel: {x: 0.5, y: 0.7, z: 1, w: 1.2}
+    windLeafGain: 1
+    ridgeCount: {x: 4, y: 5}
+    ridgeDepth: 0.08
+    ridgeSharpness: 0.6
+    ridgeMaxLevel: 1
+    buttressCount: {x: 3, y: 4}
+    buttressFlare: 0.45
+    buttressHeightRadii: 2.5
+    forkSwell: 0.1
+    forkSwellLengthRadii: 2.5
+    ringSidesLod1:
+    - 20
+    - 8
+    - 4
+    - 3
+    - 3
+    ringSidesLod2:
+    - 12
+    - 4
+    - 3
+    - 3
+    - 3
+    gnarlTwistTurnsPerMetre: 0.03
+    gnarlTwistBark: 0.8
+    gnarlTwistJitter: 0.5
+    gnarlTwistVariation: 0.3
+    gnarlTwistWavelength: 3
+    gnarlNoise: 0.15
+    gnarlNoiseRadii: 3.5
+    gnarlWarp: 0.4
+    gnarlLowHeightFraction: 0.35
+    gnarlTopFactor: 0.55
+    gnarlLimbFactor: 0.6
+    gnarlRadiusExponent: 0.2
+    gnarlHollows: 0.5
+    gnarlMinRadius: 0.04
+    gnarlMaxLevel: 2
+    knotsPerMetre: 0.3
+    knotBranchBase: 0.35
+    knotScarsPerMetre: 0.15
+    knotHeight: 0.35
+    knotSunkenShare: 0.5
+    sinew: 0.4
+    shariChance: 0.05
+    shariStrips: {x: 1, y: 1}
+    shariWidth: {x: 0.08, y: 0.2}
+    shariLength: {x: 1, y: 3}
+    shariMaxLevel: 1
+    shariMinRadius: 0.08
+    shariDepth: 0.05
+    callusLift: 0.12
+    callusWidth: 0.35
+    shariRagged: 0.55
+    shariRaggedLength: 0.18
+    brokenChance: 0.05
+    brokenPerTree: {x: 1, y: 1}
+    brokenMinRadius: 0.05
+    brokenMaxLevel: 2
+    brokenKeep: {x: 0.2, y: 0.6}
+    breakJag: 0.9
+    jinChance: 0.03
+    jinPerTree: {x: 1, y: 1}
+    jinMinRadius: 0.03
+    jinKeep: {x: 0.5, y: 0.9}
+    jinVein: 3
+    jointFillet: 1
+    jointBlend: 0.8
+    jointBarkBand: 1.8
+    prunedKnotChance: 0.6
+    prunedKnotSize: {x: 0.6, y: 1.1}
+    prunedKnotHeight: 0.35
+    prunedKnotHealed: 0.55
+    prunedBurlShare: 0.12
+    prunedBurlSize: 2.5
+    prunedBurlHeight: 0.22
+    prunedKnotMaxLevel: 1
+    forceAttract: 0.6
+    forceLobeScale: 1.2
+    forceMaxTurnDeg: 12
+    ringOptimizeAngle: 8
+    ringOptimizeTolerance: 0.03
+    ringOptimizeMaxGapRadii: 2
+    clumpCards: 0
+    clumpCardSize: {x: 0.7, y: 1.1}
+    clumpCoverage: 1.9
+    clumpCardFill: 0.38
+    clumpUnderside: 0.5
+    leavesOverClumps: 10000
+    maxClumpCards: 3000
+    frondLength: {x: 0.8, y: 1.1}
+    frondCoverage: 2.6
+    frondFill: 0.3
+    frondDroop: 0.08
+    frondYoungDroop: 0.04
+    frondYoungShare: 0.25
+    frondFold: 0.1
+    frondFan: {x: 15, y: 40}
+    frondRoll: 80
+    frondLevel: 0
+    maxFrondCards: 3200
+    crownField: 0
+    crownTwigBlob: {x: 0.55, y: 1.15}
+    crownNoise: 0.75
+    crownLeafBand: {x: -0.25, y: 0.1}
+    crownLeafReach: 1
+    twigCards: 0
+    twigOutward: 0.7
+    twigHideBark: 1
+    twigLodPixelScale: 1.8
+    crownNormalBlend: 0.55
+    crownPuffiness: 0.35
+    crownNormalLocal: 0.5
+    crownLobeRadius: 0
+  barkTileMetres: 1
+  barkTint: {r: 0.86, g: 0.82, b: 0.78, a: 1}
+  youngBarkTint: {r: 0.62, g: 0.56, b: 0.46, a: 1}
+  barkAlbedo: {fileID: 2800000, guid: 8a7f8c601d83649384a67d1006c6567f, type: 3}
+  barkNormal: {fileID: 2800000, guid: 82f4cb8561141e848c95c5a98affcb18, type: 3}
+  barkMask: {fileID: 2800000, guid: e5fe2a7dd8e752bb7660051d1b1d5bdb, type: 3}
+  barkDesaturate: 0.1
+  dryAlbedo: {fileID: 2800000, guid: 12850407cd34d318b31c56e25152f4ae, type: 3}
+  dryNormal: {fileID: 2800000, guid: c4b871e4439ffac0241d243dee5b6f1c, type: 3}
+  dryMask: {fileID: 2800000, guid: 1b077693b6f2b4ade6bc5253895c270f, type: 3}
+  dryTileMetres: 0.5
+  dryTint: {r: 0.72, g: 0.7, b: 0.66, a: 1}
+  dryTintJitter: 0.3
+  barkDisplace: 0.15
+  barkHeightMean: 0.7415
+  barkDisplaceFade: {x: 3, y: 8}
+  barkDisplaceMinRadius: 0.06
+  barkParallax: 0.05
+  barkParallaxFade: {x: 2, y: 5}
+  barkParallaxSteps: 12
+  barkParallaxShadow: 0.85
+  jointBarkHeight: 1
+  jointBarkSoftness: 0.15
+  leafTop: {r: 0.17, g: 0.3, b: 0.08, a: 1}
+  leafUnder: {r: 0.34, g: 0.43, b: 0.22, a: 1}
+  leafAutumn: {r: 0.58, g: 0.46, b: 0.15, a: 1}
+  yellowingFraction: 0.12
+  damageFraction: 0.15
+  translucency: 0.45
+  bladeWidthRatio: 0.6
+  teethPerSide: 0
+  leafShape: 1
+  lobesPerSide: 4
+  lobeDepth: 0.6
+  clusterCard: {fileID: 2800000, guid: bff4ca122fb22a5d4362300b6013ec39, type: 3}
+  clumpFacing: {x: 0, y: 0.45}
+  clumpUnderAo: 0.5
+  clumpCrownBlend: 0.35
+  snowBends: 0.55
+  snowHolds: 24

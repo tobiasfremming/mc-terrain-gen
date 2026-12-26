@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Azalea
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Azalea
+  mapColour: {r: 0.9412, g: 0.4784, b: 0.1647, a: 1}
+  tree: 0
+  low: 0
+  leads: 1
+  standsWind: 70
+  asks:
+    summer: {x: 12, y: 16, z: 26, w: 31}
+    winter: {x: -18, y: -6, z: 11, w: 18}
+    moisture: {x: 0.42, y: 0.54, z: 0.82, w: 0.94}
+    depth: {x: 0.06, y: 0.3}
+    rich: {x: 0.05, y: 0.25}
+    salt: {x: 0.05, y: 0.3}
+    slope: {x: 45, y: 65}
+    crowds: 0.6
+  form:
+    least: 0.6
+    height: 1.5
+    crown: 0.8
+    casts: 0.6
+    stands: 0.65

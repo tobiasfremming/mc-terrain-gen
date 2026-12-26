@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Sunflower
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Sunflower
+  mapColour: {r: 0.9608, g: 0.7216, b: 0.1098, a: 1}
+  tree: 0
+  low: 1
+  leads: 0.15
+  asks:
+    summer: {x: 17, y: 20, z: 32, w: 38}
+    winter: {x: -18, y: -6, z: 14, w: 22}
+    moisture: {x: 0.22, y: 0.34, z: 0.64, w: 0.8}
+    depth: {x: 0.15, y: 0.5}
+    rich: {x: 0.15, y: 0.42}
+    salt: {x: 0.1, y: 0.45}
+    slope: {x: 25, y: 45}
+    crowds: 0.4
+  form:
+    least: 0.8
+    height: 1.5
+    crown: 0.3
+    casts: 0.25
+    stands: 0.05

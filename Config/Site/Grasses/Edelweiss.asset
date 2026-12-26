@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Edelweiss
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Edelweiss
+  mapColour: {r: 0.9137, g: 0.9255, b: 0.8745, a: 1}
+  tree: 0
+  low: 1
+  leads: 0.06
+  asks:
+    summer: {x: 5, y: 8, z: 16, w: 21}
+    winter: {x: -34, y: -18, z: 1, w: 7}
+    moisture: {x: 0.18, y: 0.3, z: 0.64, w: 0.82}
+    depth: {x: 0.01, y: 0.06}
+    rich: {x: -0.05, y: 0.06}
+    salt: {x: 0.05, y: 0.25}
+    slope: {x: 60, y: 80}
+    crowds: 0.3
+  form:
+    least: 0.05
+    height: 0.13
+    crown: 0.1
+    casts: 0.03
+    stands: 0.05

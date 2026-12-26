@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: HorseChestnut
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Horse chestnut
+  mapColour: {r: 0.3608, g: 0.5412, b: 0.1725, a: 1}
+  tree: 1
+  low: 0
+  leads: 1
+  standsWind: 44
+  asks:
+    summer: {x: 14, y: 17, z: 25, w: 31}
+    winter: {x: -20, y: -8, z: 8, w: 15}
+    moisture: {x: 0.34, y: 0.48, z: 0.78, w: 0.92}
+    depth: {x: 0.3, y: 0.85}
+    rich: {x: 0.22, y: 0.55}
+    salt: {x: 0.05, y: 0.3}
+    slope: {x: 25, y: 45}
+    crowds: 0.4
+  form:
+    least: 7
+    height: 18
+    crown: 6.8
+    casts: 0.8
+    stands: 0.4

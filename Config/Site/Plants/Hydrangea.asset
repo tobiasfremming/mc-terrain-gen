@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Hydrangea
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Hydrangea
+  mapColour: {r: 0.4353, g: 0.5608, b: 0.8784, a: 1}
+  tree: 0
+  low: 0
+  leads: 1
+  standsWind: 70
+  asks:
+    summer: {x: 14, y: 17, z: 26, w: 31}
+    winter: {x: -10, y: -1, z: 12, w: 18}
+    moisture: {x: 0.48, y: 0.6, z: 0.88, w: 0.98}
+    depth: {x: 0.15, y: 0.45}
+    rich: {x: 0.22, y: 0.5}
+    salt: {x: 0.15, y: 0.5}
+    slope: {x: 30, y: 50}
+    crowds: 0.4
+  form:
+    least: 0.7
+    height: 1.6
+    crown: 0.9
+    casts: 0.65
+    stands: 0.6

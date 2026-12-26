@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Broom
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Broom
+  mapColour: {r: 0.9020, g: 0.7529, b: 0.1647, a: 1}
+  tree: 0
+  low: 0
+  leads: 1
+  standsWind: 70
+  asks:
+    summer: {x: 11, y: 15, z: 26, w: 32}
+    winter: {x: -18, y: -6, z: 11, w: 17}
+    moisture: {x: 0.12, y: 0.24, z: 0.6, w: 0.78}
+    depth: {x: 0.03, y: 0.2}
+    rich: {x: -0.05, y: 0.06}
+    salt: {x: 0.2, y: 0.6}
+    slope: {x: 45, y: 65}
+    crowds: 0.6
+  form:
+    least: 0.9
+    height: 2
+    crown: 1
+    casts: 0.35
+    stands: 0.08
