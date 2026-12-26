@@ -1,0 +1,48 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: BarkOak
+  m_Shader: {fileID: 4800000, guid: a44502d55a644dbfbc3b6cca4962635c, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: -1
+  stringTagMap: {}
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BarkAlbedo:
+        m_Texture: {fileID: 2800000, guid: 8a7f8c601d83649384a67d1006c6567f, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BarkMask:
+        m_Texture: {fileID: 2800000, guid: e5fe2a7dd8e752bb7660051d1b1d5bdb, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BarkNormal:
+        m_Texture: {fileID: 2800000, guid: 82f4cb8561141e848c95c5a98affcb18, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _BarkTile: 1
+    - _EmberLight: 1
+    m_Colors:
+    - _BarkMean: {r: 0.2289, g: 0.2212, b: 0.2022, a: 0}
+    - _ItemAir: {r: 0, g: 0, b: 0, a: 0}
+    - _ItemState: {r: 0, g: 15, b: 0, a: 0}
+    - _ItemTint: {r: 1, g: 1, b: 1, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1
