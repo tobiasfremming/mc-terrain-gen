@@ -1,8 +1,9 @@
 # World Build
 
-`Marching Cubes / World Build` makes a whole world, 267 x 149 km, and saves it where WorldLab reads it. **Nothing in the game's own terrain changes yet.**
+`Marching Cubes / World Build` makes a whole world, 267 x 149 km unless you choose another size, and saves it where WorldLab reads it. **Nothing in the game's own terrain changes yet.**
 
 1. Pick a seed. 0 is the chosen world, made from its saved land. "New seed" gives other plates, continents, volcanoes, climate and rivers. The same seed and settings give the same bytes every time.
+   "World size" 1 is 267 x 149 km, 0.5 half of that each way. The continents and climate belts stay the same and lie closer; mountains get lower by the root of it (0.5: 0.7 as high) and a little steeper; rivers and valleys are made anew at their true size, so there are fewer large rivers. Things measured in metres (atolls, real islands such as Tjøme) keep their size, so real islands may need a new place in `Config/Site/Site.asset`.
 2. Build. It runs beside the Editor; scripts you save meanwhile are compiled when it ends. For a quick look set Cell to 300: a few seconds, but no fine valleys.
 3. Look at the map: layers, wheel zoom, drag, values under the pointer.
 4. Save to WorldLab, run `Marching Cubes / World Lab` once, press Play.

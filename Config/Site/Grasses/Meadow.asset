@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Meadow
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Meadow grass
+  mapColour: {r: 0.69803923, g: 0.3137255, b: 0.3137255, a: 1}
+  tree: 0
+  low: 1
+  leads: 1
+  asks:
+    summer: {x: 7, y: 13, z: 25, w: 33}
+    winter: {x: -40, y: -22, z: 12, w: 24}
+    moisture: {x: 0.22, y: 0.4, z: 0.75, w: 0.95}
+    depth: {x: 0.03, y: 0.15}
+    rich: {x: 0.05, y: 0.35}
+    salt: {x: 0.1, y: 0.5}
+    slope: {x: 40, y: 60}
+    crowds: 0.3
+  form:
+    least: 0.25
+    height: 0.5
+    crown: 0.2
+    casts: 0.1
+    stands: 0.35

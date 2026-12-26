@@ -1,0 +1,245 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 44f352bd2e114d85a03458b117f5e4e6, type: 3}
+  m_Name: WorldLabSky
+  m_EditorClassIdentifier: TerrainGen.Runtime::SkySettings
+  atmosphere:
+    enabled: 1
+    compute: {fileID: 7200000, guid: 633e747a253f41e49da5c39191f6d3ef, type: 3}
+    background: {fileID: 4800000, guid: 4b6cd963773c4ea4a77450a075da7b6e, type: 3}
+    haze: 1.25
+    hazeHeight: 1.5
+    hazeForward: 0.82
+    air: 1
+    ozone: 1
+    groundAlbedo: {x: 0.12, y: 0.13, z: 0.1}
+    sunSize: 3
+    moonSize: 4
+    starBrightness: 1
+    starDensity: 1
+    starTwinkle: 0.48
+    meteorRate: 1
+    noonSun: 1.4
+    gain: {x: 0.84, y: 1.6, z: 32}
+    adaptSpeed: 3
+    dayOnScene: 0.22
+    daySkyOnScene: 0.65
+    dayShadeNeutral: 0.4
+    dayShadeMuted: 0.15
+    nightOnScene: 4
+    nightColourLoss: 0.7
+    nightLandDim: 0.35
+    driveLight: 1
+    moonlight: {x: 0.00065, y: 0.00094, z: 0.00145}
+    driveAmbient: 1
+    ambientStrength: 1.6
+    driveFogColor: 1
+    driveReflections: 1
+    dayMinutes: 24
+    yearDays: 48
+    startHour: 11
+    latitude: 59.9139
+    longitude: 0
+    utcOffset: 0
+  clouds:
+    enabled: 1
+    low:
+      kind: 0
+      coverage: 0.25
+      density: 1.25
+      scale: 0.75
+      autoHeight: 1
+      baseKm: 1.6
+      thicknessKm: 3.2
+      heading: 70
+      wind: 0.025
+    high:
+      kind: 5
+      coverage: 0.24
+      density: 0.44
+      scale: 1.1
+      autoHeight: 1
+      baseKm: 7
+      thicknessKm: 1.1
+      heading: 100
+      wind: 0.035
+    third:
+      kind: 4
+      coverage: 0
+      density: 0.85
+      scale: 0.95
+      autoHeight: 1
+      baseKm: 3.8
+      thicknessKm: 1
+      heading: 40
+      wind: 0.02
+    billow: 0.75
+    erosion: 0.65
+    detail: 0.72
+    turbulence: 0.48
+    topVariation: 0.72
+    lightGain: 0.82
+    silver: 0.8
+    glow: 0.72
+    skyLight: 0.85
+    lifeAmount: 0.42
+    lifePeriod: 360
+    lifeScaleKm: 48
+    lifeGrowth: 0.72
+    lifeErosion: 0.7
+    weather: 0
+    weatherStrength: 0.88
+    humidity: 0.56
+    instability: 0.45
+    mapSizeKm: 180
+    seed: 3
+    weatherHeading: 90
+    weatherSpeed: 0.12
+    frontDistance: 12
+    frontWidth: 24
+    frontStrength: 0.85
+    steps: 48
+    shadowFrames: 96
+    reference: 0
+  aurora:
+    enabled: 1
+    form: -1
+    seed: 7
+    overrideActivity: 0
+    activity: 0.2
+    kp: -1
+    speed: 1.65
+    turbulence: 0.65
+    pulsation: 0.62
+    softness: 0.68
+    patchiness: 0.72
+    gain: 1
+    diffuseGain: 0.68
+    stormGain: 0.7
+    distanceKm: 900
+    fadeDepth: 0.9
+    fadePeriod: 12
+    ground: 1
+    longitude: 18.96
+    steps: 28
+    threshold: 0.01
+  weather:
+    enabled: 1
+    areaKm: 200
+    moistureBias: 0
+    mountainEffect: 1
+    cloudGain: {x: 1, y: 1}
+    changeSeconds: 12
+    driftGain: 1
+    overcastDims: 0.75
+    windEase: 8
+    shearPerKm: 0.09
+    veerPerKm: 3
+    precipitation: 1
+    strength: 1
+    readiness: 0.72
+    evaporation: 0.35
+    virgaKm: 1.8
+    fallSpeed: 0.006
+    snowPatchiness: 0.9
+    snowFlurryScale: 1
+    warmer: 0
+    drops: 20000
+    flakes: 14000
+    nearFlakes: 15000
+    dropOpacity: 1
+    reach: 15
+    sandGrains: 60000
+    sandPuffs: 200
+    sandSize: 1
+    shelter:
+      serializedVersion: 2
+      m_Bits: 4294967295
+    wetness: 1
+    wetDarkening: 0.9
+    wetGloss: 0.6
+    puddles: 0.35
+    lightning: 1
+    lightningIntensity: 1
+    lightningInterval: 9
+    flashDuration: 0.045
+    boltSeconds: 0.55
+    nearStrikes: 0.125
+    cloudGlow: 1.1
+    airGlow: 1
+    boltBrightness: 1
+    wideFlash: 1.25
+    reducedFlashes: 0
+    lightScene: 1
+    cloudiness: 0.45
+    storminess: 0
+    wind: {x: 8, y: 3}
+    choice: 0
+    overrideCoverage: -1
+    overrideStorm: -1
+    overrideRain: -1
+    overrideSnow: -1
+    overrideFog: -1
+    overrideDust: -1
+    overrideBlizzard: -1
+  air:
+    enabled: 1
+    hazeDistanceScale: 1
+    hazeGain: 0.7
+    fadeWorldEdge: 1
+    worldEnd: 62000
+    rays: 1
+    rayStrength: 1
+    beamLift: 0.12
+    shaftContrast: 0
+    rayDistanceKm: 90
+    moonGain: 1
+    raySteps: 12
+    fogAmount: 1
+    fogHeight: 1
+    fogDrift: 1
+    dustAmount: 1
+    dustSteps: 64
+    leafRays: 1
+    leafDamp: 1
+    leafReach: 50
+    sunGlare: 1
+    cloudShadows: 0.85
+    coverGrey: 0.75
+    coverStructure: 0.6
+    optics: 1
+    halo: 1
+    sunDogs: 1
+    corona: 1
+    rainbow: 1
+    moon: 1
+    dropRadius: 8
+    dropSpread: 0.1
+    alexanderBand: 0.32
+  post: {fileID: 11400000, guid: 27741e9c3b3a44f4dad2690ee1bf6312, type: 2}
+  shaders:
+  - {fileID: 7200000, guid: b1f06ef179b879c43a98d44e6ddb0d4a, type: 3}
+  - {fileID: 7200000, guid: 633e747a253f41e49da5c39191f6d3ef, type: 3}
+  - {fileID: 7200000, guid: 395cbe06e9a24526a896bb674b350979, type: 3}
+  - {fileID: 4800000, guid: 5dd8ee9ad4614ff4eb673793adde4ced, type: 3}
+  - {fileID: 4800000, guid: 4b6cd963773c4ea4a77450a075da7b6e, type: 3}
+  - {fileID: 7200000, guid: 762f988208c13f24b889083cb7b31a33, type: 3}
+  - {fileID: 7200000, guid: 50d4d5d238bffa741a5c9eea49e073d5, type: 3}
+  - {fileID: 7200000, guid: 91a07d80b770fcd4fb7faaa2e4c4be3b, type: 3}
+  - {fileID: 4800000, guid: af69b4faa191c89499131c4dfc525c43, type: 3}
+  - {fileID: 7200000, guid: 4fbdce83969447b6853a52620bf6c522, type: 3}
+  - {fileID: 7200000, guid: c167fd0f1c3f4dfa83438df1d57e316f, type: 3}
+  - {fileID: 7200000, guid: 7d1c5e0a94b84f3d8a6f20c3b9e4d571, type: 3}
+  - {fileID: 7200000, guid: 81883237f1a941c7954f16d7247e42f5, type: 3}
+  - {fileID: 4800000, guid: 876f1d6004a04cc3b4aff7b5ce384093, type: 3}
+  - {fileID: 7200000, guid: 2f85d6ce4e014f3083a625a116531c3b, type: 3}
+  - {fileID: 4800000, guid: 3f8a6be0d2174b9c95e1d06c4b7a82fd, type: 3}

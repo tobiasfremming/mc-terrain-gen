@@ -10,6 +10,12 @@ public sealed class WorldData : IDisposable
     public Texture2D height, a, b;      // a: rain, temperature, volcanism, sand; b: water, canyon, dolomite, river flow
     ushort[] _h; byte[] _water, _layers;
     public float valleys = 1f, bumps = 1f;
+    public Islands islands { get; private set; }        // not in the file and not in WorldHeight.hlsl: World Lab does not show them yet
+    public Shores shores { get; private set; }          // the same
+    public Rivers rivers { get; private set; }          // the same: their beds
+    public WorldData With(Rivers on) { var d = (WorldData)MemberwiseClone(); d.rivers = on; return d; }
+    public WorldData With(Shores on) { var d = (WorldData)MemberwiseClone(); d.shores = on; return d; }
+    public WorldData With(Islands on) { var d = (WorldData)MemberwiseClone(); d.islands = on; return d; }
 
     public float SizeX => width * cell;
     public float SizeZ => depth * cell;
@@ -74,17 +80,29 @@ public sealed class WorldData : IDisposable
     };
     static float Smooth(float a, float b, float x) { x = Mathf.Clamp01((x - a) / (b - a)); return x * x * (3f - 2f * x); }
 
+    // What the shore here is made of; nothing (on 0) away from the coasts
+    public Shores.Shape ShoreAt(double mx, double mz) => shores == null ? default : shores.At(mx, mz, Plain(mx, mz, 4));
+
+    // spacing: m between the points asked for; what is finer fades out (TerrainNoise.DetailFade). 0: all of it
+    public float Height(double mx, double mz, int octaves = 7, float spacing = 0f)
+    {
+        float h = Plain(mx, mz, octaves, spacing); if (shores != null) h = shores.At(mx, mz, h).height; if (islands != null) h = islands.On(mx, mz, h); h -= Mathf.Clamp01(-h); if (rivers == null) return h; var r = rivers.At(mx, mz); return r.near ? Rivers.Ground(r, h) : h;
+    }
+
     // WorldHeight of WorldHeight.hlsl, as the finest ring has it: change both
-    public float Height(double mx, double mz, int octaves = 7)
+    static readonly bool s_fades = TerrainNoise.DetailFade(1e6f, 1f) < 1f;      // whether noise fades with the spacing at all: TerrainNoise.kBandLimit
+    // The land as it would be without shores, islands and rivers
+    public float Inland(double mx, double mz) => Plain(mx, mz, 4);
+    float Plain(double mx, double mz, int octaves, float spacing = 0f)
     {
         var b = Base(mx, mz); float h = b.x, steep = Mathf.Sqrt(b.y * b.y + b.z * b.z), dry = Smooth(1f, 15f, b.x) * (1f - Mathf.Clamp01(2f * Water(mx, mz)));
         if (dry > 0f)
         {
             var p = kValleys; p.octaves = octaves; float k = dry * Smooth(0.03f, 0.35f, steep);
-            h += ErosionNoise.Filter((float)mx, (float)mz, b, 0f, p, 7u, 0f, out _).x * k * valleys
-                + TerrainNoise.Fbm((float)mx / 60f, (float)mz / 60f, Mathf.Max(octaves - 1, 1), 11u) * dry * (0.8f + 2.5f * Smooth(0.1f, 0.5f, steep)) * bumps * Mathf.Clamp01(octaves - 2f);
+            h += (ErosionFast.On ? ErosionFast.Height((float)mx, (float)mz, b.x, b.y, b.z, 0f, ref p, 7u, s_fades ? spacing : 0f) : ErosionNoise.Filter((float)mx, (float)mz, b, 0f, p, 7u, spacing, out _).x) * k * valleys
+                + TerrainNoise.Fbm((float)mx / 60f, (float)mz / 60f, Mathf.Max(octaves - 1, 1), 11u, spacing / 60f) * dry * (0.8f + 2.5f * Smooth(0.1f, 0.5f, steep)) * bumps * Mathf.Clamp01(octaves - 2f);
         }
-        return h - Mathf.Clamp01(-h);
+        return h;
     }
 
     // A small picture of the whole world, north up

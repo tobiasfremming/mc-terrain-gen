@@ -1,0 +1,27 @@
+// The rings of ground round the camera (WorldLab): heights, then their normals. One slice a ring.
+#pragma kernel CSHeight
+#pragma kernel CSNormal
+#include "WorldHeight.hlsl"
+RWTexture2DArray<float2> _HeightOut;    // m above the sea, ridge -1..1
+Texture2DArray<float2> _HeightIn;
+RWTexture2DArray<float2> _NormalOut;    // dh/dx, dh/dz
+float4 _Tile;                           // map metres of texel 0, metres a texel
+int _Slice, _Octaves, _Size;
+
+[numthreads(8, 8, 1)]
+void CSHeight(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_Size)) return;
+    float ridge, h = WorldHeight(_Tile.xy + (float2)id.xy * _Tile.z, _Octaves, ridge);
+    _HeightOut[uint3(id.xy, _Slice)] = float2(h, ridge);
+}
+
+[numthreads(8, 8, 1)]
+void CSNormal(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_Size)) return;
+    int2 p = (int2)id.xy, a = max(p - 1, 0), b = min(p + 1, _Size - 1);
+    float x = (_HeightIn.Load(int4(b.x, p.y, _Slice, 0)).x - _HeightIn.Load(int4(a.x, p.y, _Slice, 0)).x) / (float)(b.x - a.x);
+    float z = (_HeightIn.Load(int4(p.x, b.y, _Slice, 0)).x - _HeightIn.Load(int4(p.x, a.y, _Slice, 0)).x) / (float)(b.y - a.y);
+    _NormalOut[uint3(id.xy, _Slice)] = float2(x, z) / _Tile.z;
+}

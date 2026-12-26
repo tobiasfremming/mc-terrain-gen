@@ -17,6 +17,8 @@ public sealed class WorldBuildWindow : EditorWindow
     static Row R(string path, string label, float min, float max, string tip) => new Row { path = path, label = label, min = min, max = max, tip = tip };
     public static readonly Row[] Rows =
     {
+        H("Size"),
+        R("world.worldSize", "World size", 0.25f, 1.5f, "1 is 267 x 149 km. 0.5 is half as wide and half as high: the same continents with half the way between them, mountains 0.7 as high, rivers and valleys made anew. Works for every seed."),
         H("A new world (not used by seed 0)"),
         R("plates.landShare", "Land", 0.2f, 0.7f, "Share of the map that is land."),
         R("plates.continentShare", "Plates with land", 0.2f, 1f, "Share of the plates that carry a continent."),

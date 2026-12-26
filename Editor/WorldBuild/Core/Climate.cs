@@ -26,7 +26,7 @@ namespace WorldBuild
 
         public static ClimateMaps FromHeight(float[] E, Land land)
         {
-            Size size = land.size; int W = size.W, H = size.H, n = size.N; float N = kUnit / land.cell; float[] heat = land.noiseHeat, wet = land.noiseRain, press = land.noisePressure;
+            Size size = land.size; int W = size.W, H = size.H, n = size.N; float N = kUnit * land.scale / land.cell; float[] heat = land.noiseHeat, wet = land.noiseRain, press = land.noisePressure;
             void Cells(Action<int, int, int> body) => Rows.Run(H, (a, b) => { for (int z = a; z < b; z++) for (int x = 0; x < W; x++) body(z * W + x, x, z); });
             float Lat(int z) => Math.Abs(2f * (z + 0.5f) / H - 1f);
             var sea = new bool[n]; var dry = new bool[n]; var h = new float[n]; for (int i = 0; i < n; i++) { h[i] = E[i] * 314f / 1e6f; sea[i] = E[i] < 0f; dry[i] = !sea[i]; }

@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Rowan
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Rowan
+  mapColour: {r: 0.8510, g: 0.3490, b: 0.2392, a: 1}
+  tree: 1
+  low: 0
+  leads: 1
+  standsWind: 52
+  asks:
+    summer: {x: 8, y: 12, z: 20, w: 26}
+    winter: {x: -34, y: -18, z: 5, w: 13}
+    moisture: {x: 0.22, y: 0.36, z: 0.75, w: 0.92}
+    depth: {x: 0.06, y: 0.35}
+    rich: {x: 0.03, y: 0.2}
+    salt: {x: 0.2, y: 0.5}
+    slope: {x: 40, y: 60}
+    crowds: 0.25
+  form:
+    least: 3
+    height: 8
+    crown: 2.6
+    casts: 0.4
+    stands: 0.4

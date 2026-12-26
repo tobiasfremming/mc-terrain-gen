@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: WoodAnemone
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Wood anemone
+  mapColour: {r: 0.9686, g: 0.9686, b: 0.9490, a: 1}
+  tree: 0
+  low: 1
+  leads: 0.25
+  standsWind: 0
+  asks:
+    summer: {x: 7, y: 11, z: 21, w: 27}
+    winter: {x: -32, y: -14, z: 6, w: 14}
+    moisture: {x: 0.32, y: 0.45, z: 0.78, w: 0.92}
+    depth: {x: 0.05, y: 0.22}
+    rich: {x: 0.12, y: 0.4}
+    salt: {x: 0.03, y: 0.2}
+    slope: {x: 40, y: 60}
+    crowds: 0.3
+  form:
+    least: 0.09
+    height: 0.18
+    crown: 0.2
+    casts: 0.1
+    stands: 0.85

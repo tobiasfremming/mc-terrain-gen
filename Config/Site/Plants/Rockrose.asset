@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Rockrose
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Rockrose
+  mapColour: {r: 0.9569, g: 0.9333, b: 0.8667, a: 1}
+  tree: 0
+  low: 0
+  leads: 1
+  standsWind: 70
+  asks:
+    summer: {x: 16, y: 20, z: 34, w: 41}
+    winter: {x: -3, y: 2, z: 15, w: 23}
+    moisture: {x: 0.05, y: 0.12, z: 0.45, w: 0.65}
+    depth: {x: 0.02, y: 0.15}
+    rich: {x: -0.05, y: 0.1}
+    salt: {x: 0.35, y: 0.85}
+    slope: {x: 45, y: 65}
+    crowds: 0.4
+  form:
+    least: 0.5
+    height: 1
+    crown: 0.7
+    casts: 0.4
+    stands: 0.2

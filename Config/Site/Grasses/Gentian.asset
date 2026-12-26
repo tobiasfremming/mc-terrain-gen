@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Gentian
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Gentian
+  mapColour: {r: 0.1647, g: 0.2471, b: 0.8157, a: 1}
+  tree: 0
+  low: 1
+  leads: 0.22
+  standsWind: 0
+  asks:
+    summer: {x: 4, y: 7, z: 16, w: 22}
+    winter: {x: -42, y: -26, z: 1, w: 9}
+    moisture: {x: 0.26, y: 0.4, z: 0.8, w: 0.95}
+    depth: {x: 0.02, y: 0.1}
+    rich: {x: -0.05, y: 0.08}
+    salt: {x: 0.05, y: 0.25}
+    slope: {x: 50, y: 70}
+    crowds: 0.3
+  form:
+    least: 0.06
+    height: 0.12
+    crown: 0.2
+    casts: 0.1
+    stands: 0.1

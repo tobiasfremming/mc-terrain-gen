@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Timothy
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Timothy
+  mapColour: {r: 0.5372549, g: 0.69803923, b: 0.3137255, a: 1}
+  tree: 0
+  low: 1
+  leads: 1
+  asks:
+    summer: {x: 8, y: 14, z: 23, w: 30}
+    winter: {x: -38, y: -20, z: 8, w: 17}
+    moisture: {x: 0.3, y: 0.45, z: 0.75, w: 0.92}
+    depth: {x: 0.08, y: 0.3}
+    rich: {x: 0.15, y: 0.45}
+    salt: {x: 0.05, y: 0.3}
+    slope: {x: 30, y: 50}
+    crowds: 0.3
+  form:
+    least: 0.4
+    height: 0.8
+    crown: 0.2
+    casts: 0.1
+    stands: 0.3

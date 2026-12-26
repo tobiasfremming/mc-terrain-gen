@@ -13,6 +13,14 @@ public class SiteParams
     [Range(0f, 0.6f), Tooltip("Moisture under which the land is desert. More: larger deserts.")] public float desert = 0.31f;
     [Range(0.1f, 0.9f), Tooltip("Moisture over which the ground is closed turf. Between the two lies half-dry, open soil.")] public float meadow = 0.52f;
     [Range(0f, 1f), Tooltip("How much of the dry, flat land is dunes; the rest is bare desert rock.")] public float dunes = 0.55f;
+    [Range(0f, 1f), Tooltip("How many warm oases volcanic land has.")] public float oases = 0.6f;
+    [Range(5f, 30f), Tooltip("Deg C in summer in the middle of an oasis, however cold it is round it. Where it is warmer anyway nothing changes.")] public float oasisSummer = 17f;
+    [Range(-10f, 25f), Tooltip("The same for the winter.")] public float oasisWinter = 2f;
+    [Range(0f, 300f), Tooltip("Cold coasts: metres above the sea that were sea floor after the ice age, now rock with soil in the cracks. 0: none.")] public float raised = 130f;
+    [Range(200f, 20000f), Tooltip("Metres from the sea at which that rock gives way to the clay of the old sea floor.")] public float raisedReach = 2500f;
+    [Range(12f, 120f), Tooltip("Metres between the cracks of that rock.")] public float crackSpacing = 36f;
+    [Range(0f, 1f), Tooltip("Islands and skerries off cold coasts. 0: only the real ones.")] public float islands = 0.5f;
+    [Range(0f, 1f), Tooltip("Beaches with dunes, cliffs with stacks, reefs and basalt on coasts that had no ice. 0: the plain ground of the map.")] public float shores = 0.7f;
     public SiteParams Copy() => (SiteParams)MemberwiseClone();
 }
 

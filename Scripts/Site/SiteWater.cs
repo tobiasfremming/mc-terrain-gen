@@ -8,6 +8,7 @@ public sealed class SiteWater
     public readonly byte[] kind;                // 0 land, 1 open sea, 2 inland sea, 3 lake, 4 river, 5 delta channel
     readonly byte[] _wide;                      // m, of rivers and channels
     readonly ushort[] _fresh, _salt, _level;    // tenths of a cell; the level of that fresh water as in the file
+    public Rivers rivers { get; private set; }  // the courses to the metre; null for water made without currents
     readonly float _low, _high; const int kFar = 60000;
 
     public static SiteWater Load(byte[] b)
@@ -15,13 +16,23 @@ public sealed class SiteWater
         if (b == null || b.Length < 24 || b[0] != 'W' || b[1] != 'W' || b[2] != 'T' || b[3] != '1') return null;
         int w = BitConverter.ToInt32(b, 4), d = BitConverter.ToInt32(b, 8); if (w < 2 || d < 2 || b.Length < 24 + 9L * w * d) return null;
         int n = w * d; var kind = new byte[n]; Buffer.BlockCopy(b, 24, kind, 0, n); var level = new ushort[n]; Buffer.BlockCopy(b, 24 + n, level, 0, 2 * n); var wide = new byte[n]; Buffer.BlockCopy(b, 24 + 7 * n, wide, 0, n);
-        return new SiteWater(w, d, BitConverter.ToSingle(b, 12), BitConverter.ToSingle(b, 16), BitConverter.ToSingle(b, 20), kind, level, wide);
+        return new SiteWater(w, d, BitConverter.ToSingle(b, 12), BitConverter.ToSingle(b, 16), BitConverter.ToSingle(b, 20), kind, level, wide) { rivers = Rivers.Load(b) };
     }
 
     public SiteWater(int width, int depth, float cell, float low, float high, byte[] kind, ushort[] level, byte[] wide)
     {
         this.width = width; this.depth = depth; this.cell = cell; _low = low; _high = high; this.kind = kind; _wide = wide; _level = (ushort[])level.Clone();
         _fresh = Spread(k => k >= 3, _level); _salt = Spread(k => k == 1 || k == 2, null);
+    }
+
+    // The same water where the sea of these cells has become land. Its coast moves; rivers and lakes stay
+    public SiteWater Without(bool[] dry) { var k = (byte[])kind.Clone(); for (int i = 0; i < k.Length; i++) if (dry[i] && (k[i] == 1 || k[i] == 2)) k[i] = 0; return new SiteWater(this, k); }
+    SiteWater(SiteWater a, byte[] k) { width = a.width; depth = a.depth; cell = a.cell; _low = a._low; _high = a._high; _wide = a._wide; _level = a._level; _fresh = a._fresh; rivers = a.rivers; kind = k; _salt = Spread(q => q == 1 || q == 2, null); }
+
+    // m from the shore line between the cells, the land positive, no more than most
+    public short[] Offshore(float most)
+    {
+        var land = Spread(k => k != 1 && k != 2, null); var o = new short[kind.Length]; for (int i = 0; i < o.Length; i++) { float v = land[i] == 0 ? _salt[i] * 0.1f * cell - 0.5f * cell : 0.5f * cell - land[i] * 0.1f * cell; o[i] = (short)Mathf.Clamp(v, -most, most); } return o;
     }
 
     // Two sweeps over the map: each cell takes the nearest water of its neighbours (a diagonal step counts 1.4)
@@ -55,10 +66,25 @@ public sealed class SiteWater
     public float SaltMetres(in Spot s) => Metres(_salt, s);
     byte Nearest(in Spot s) => kind[s.c + (s.x >= 0.5f ? 1 : 0) + (s.z >= 0.5f ? width : 0)];
 
-    // What water stands or runs here. A river is a line from cell to cell, as wide as it is, not a row of squares
+    // A lake is flat in the saved world, so its shore is not in the heights: it is a smooth line round the cells, a little crooked
+    bool Lake(in Spot s)
+    {
+        int x0 = s.c % width, z0 = s.c / width; float sum = 0f; for (int j = -1; j < 3; j++) for (int i = -1; i < 3; i++) if (kind[Mathf.Clamp(z0 + j, 0, depth - 1) * width + Mathf.Clamp(x0 + i, 0, width - 1)] == 3) sum += Bell(s.x - i) * Bell(s.z - j);
+        return sum > 0.02f && sum + 0.14f * TerrainNoise.Fbm((x0 + s.x) * cell / 70f, (z0 + s.z) * cell / 70f, 3, 73u) > 0.36f;
+    }
+    static float Bell(float t) { t = Mathf.Abs(t); return t < 1f ? (4f - 6f * t * t + 3f * t * t * t) / 6f : t < 2f ? (2f - t) * (2f - t) * (2f - t) / 6f : 0f; }
+
+    // The sea by a coast (1 open, 2 inland), 0 where the cells round here are all sea or none is: at a coast the ground's own height says where the water ends
+    public byte Coast(in Spot s)
+    {
+        int x0 = s.c % width, z0 = s.c / width, sea = 0, all = 0; byte what = 0; for (int z = Math.Max(z0 - 1, 0); z <= Math.Min(z0 + 2, depth - 1); z++) for (int x = Math.Max(x0 - 1, 0); x <= Math.Min(x0 + 2, width - 1); x++) { byte k = kind[z * width + x]; all++; if (k == 1 || k == 2) { sea++; what = k; } } return sea == all ? (byte)0 : what;
+    }
+
+    // What water stands or runs here, the sea by its cells (SiteModel.WaterAt: by the ground). A river is a line from cell to cell, as wide as it is, not a row of squares
     public byte KindAt(in Spot s)
     {
-        byte k = Nearest(s); if (k != 0 && k < 4) return k; int x0 = s.c % width, z0 = s.c / width; byte found = 0;
+        byte k = Nearest(s); if (k == 1 || k == 2) return k; if (Lake(s)) return 3; int x0 = s.c % width, z0 = s.c / width; byte found = 0;
+        if (rivers != null) return rivers.At((x0 + s.x + 0.5) * cell, (z0 + s.z + 0.5) * cell).edge <= 0f ? k == 5 ? k : (byte)4 : (byte)0;
         for (int z = Math.Max(z0 - 1, 0); z <= Math.Min(z0 + 2, depth - 1); z++)
             for (int x = Math.Max(x0 - 1, 0); x <= Math.Min(x0 + 2, width - 1); x++)
             {

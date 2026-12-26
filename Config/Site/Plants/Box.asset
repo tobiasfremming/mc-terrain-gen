@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Box
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Box
+  mapColour: {r: 0.2431, g: 0.4196, b: 0.1647, a: 1}
+  tree: 0
+  low: 0
+  leads: 1
+  standsWind: 70
+  asks:
+    summer: {x: 12, y: 16, z: 27, w: 34}
+    winter: {x: -16, y: -5, z: 11, w: 19}
+    moisture: {x: 0.2, y: 0.32, z: 0.65, w: 0.85}
+    depth: {x: 0.05, y: 0.25}
+    rich: {x: 0.08, y: 0.3}
+    salt: {x: 0.1, y: 0.45}
+    slope: {x: 40, y: 60}
+    crowds: 0.45
+  form:
+    least: 0.7
+    height: 1.6
+    crown: 0.9
+    casts: 0.7
+    stands: 0.75

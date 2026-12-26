@@ -15,8 +15,15 @@ namespace WorldBuild
         // Seed 0: the saved land of the chosen world. Any other seed: new plates, continents and climate, as large as the saved one.
         public static Land MakeLand(WorldSettings s, Land saved, PlateSettings p, Action<float, string> progress, CancellationToken stop)
         {
-            if (s.seed == 0) return saved ?? throw new ArgumentException("The saved land of the chosen world is missing (Config/WorldLab/Land.bytes).");
-            return Continents.Make(s.seed, saved?.size ?? new Size(1200, 672), saved?.cell ?? kLandCell, p, progress, stop);
+            if (s.seed == 0) return Sized(saved ?? throw new ArgumentException("The saved land of the chosen world is missing (Config/WorldLab/Land.bytes)."), s.worldSize);
+            return Sized(Continents.Make(s.seed, saved?.size ?? new Size(1200, 672), saved?.cell ?? kLandCell, p, progress, stop), s.worldSize);
+        }
+
+        // The same land with all distances k times as long. Heights follow by the root of it: half the size has mountains 0.7 as high, a little steeper.
+        public static Land Sized(Land l, float k)
+        {
+            if (k == 1f) return l; float up = (float)Math.Sqrt(k); var h = (float[])l.height.Clone(); for (int i = 0; i < h.Length; i++) h[i] *= up;
+            return new Land { size = l.size, cell = l.cell * k, scale = l.scale * k, tall = l.tall * up, height = h, rain = l.rain, temperature = l.temperature, volcanism = l.volcanism, noiseHeat = l.noiseHeat, noiseRain = l.noiseRain, noisePressure = l.noisePressure, plate = l.plate };
         }
 
         // Everything from the land on. Runs on the calling thread and its row threads; touches nothing but its arguments.

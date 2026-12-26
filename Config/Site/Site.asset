@@ -32,3 +32,10 @@ MonoBehaviour:
   - {fileID: 11400000, guid: dd94cc403c2bec0fb3f8fc7a19a73bf4, type: 2}
   - {fileID: 11400000, guid: 14c8ebc863acd97db45007175cf2ac49, type: 2}
   - {fileID: 11400000, guid: b85a7a97a877f956231626d81a100af9, type: 2}
+  islands:
+  - name: Tjome
+    file: {fileID: 4900000, guid: 2a8cd7a660aa4ed6bc340fe876a8c031, type: 3}
+    at: {x: 0.354, y: 0.79}
+    size: 1
+    tall: 1
+    ice: {x: -0.26, y: -0.966}

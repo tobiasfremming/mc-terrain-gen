@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Primrose
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Primrose
+  mapColour: {r: 0.9490, g: 0.9098, b: 0.5412, a: 1}
+  tree: 0
+  low: 1
+  leads: 0.12
+  standsWind: 0
+  asks:
+    summer: {x: 7, y: 11, z: 21, w: 27}
+    winter: {x: -26, y: -10, z: 8, w: 16}
+    moisture: {x: 0.34, y: 0.46, z: 0.8, w: 0.94}
+    depth: {x: 0.06, y: 0.25}
+    rich: {x: 0.15, y: 0.42}
+    salt: {x: 0.08, y: 0.35}
+    slope: {x: 45, y: 65}
+    crowds: 0.3
+  form:
+    least: 0.1
+    height: 0.2
+    crown: 0.2
+    casts: 0.1
+    stands: 0.5

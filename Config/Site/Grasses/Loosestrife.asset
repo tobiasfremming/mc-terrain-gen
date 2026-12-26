@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6c985fbae21843c1b6c026e6fa1994ce, type: 3}
+  m_Name: Loosestrife
+  m_EditorClassIdentifier: TerrainGen.Runtime::PlantNeeds
+  displayName: Purple loosestrife
+  mapColour: {r: 0.7608, g: 0.2353, b: 0.5961, a: 1}
+  tree: 0
+  low: 1
+  leads: 0.22
+  standsWind: 0
+  asks:
+    summer: {x: 10, y: 15, z: 27, w: 33}
+    winter: {x: -28, y: -11, z: 12, w: 21}
+    moisture: {x: 0.58, y: 0.72, z: 1.08, w: 1.18}
+    depth: {x: 0.08, y: 0.3}
+    rich: {x: 0.12, y: 0.38}
+    salt: {x: 0.12, y: 0.45}
+    slope: {x: 24, y: 44}
+    crowds: 0.3
+  form:
+    least: 0.55
+    height: 1.1
+    crown: 0.2
+    casts: 0.1
+    stands: 0.2
