@@ -1,0 +1,71 @@
+// The rock of the mountains (DolomiteMountains.Square.Rock) for many points at once: line by line the same as there, change both. WorldRockCard.cs asks for it, WorldRockCardTests compares them.
+#pragma kernel Grid
+#pragma kernel Tops
+#include "RockLayersGPU.hlsl"
+
+#define SIDE 129
+StructuredBuffer<float> _Squares;       // per square eight maps of SIDE x SIDE: own, foot, plan, slab, scree, roof, green, (free)
+struct Spot { float x, z, ground, pond; int slot; float X0, Z0, at; };      // x, z: from the middle of its square; ground: how high the ground lies; pond: how far out of a pond (Column.u); slot: its square, below 0: no rock; X0, Z0: the middle of the square in the world; at: how far apart its maps' points are
+StructuredBuffer<Spot> _Spots;
+RWStructuredBuffer<uint> _Rock;         // half: m outside the rock, half: what grows on it
+RWStructuredBuffer<float2> _Tops;       // how high you stand there, what grows there
+int4 _Many;         // Grid: points along x, y, z of one, how many; Tops: how many
+float4 _Step[32];   // Grid: the lowest point, m between points
+float _Spacing;
+
+float L(int slot, int map, float at, float px, float pz)
+{
+    float h = 64.0 * at, a = clamp((px + h) / at, 0.0, SIDE - 1.001), b = clamp((pz + h) / at, 0.0, SIDE - 1.001); int i = (int)a, j = (int)b, k = (slot * 8 + map) * SIDE * SIDE + j * SIDE + i; a -= i; b -= j;
+    float p = _Squares[k] + (_Squares[k + 1] - _Squares[k]) * a, q = _Squares[k + SIDE] + (_Squares[k + SIDE + 1] - _Squares[k + SIDE]) * a; return p + (q - p) * b;
+}
+float N3(float x, float z, uint s) { return MC_Fbm(x, z, 3, s, 0.0); }
+float Ease(float t) { t = saturate(t); return t * t * (3.0 - 2.0 * t); }
+float Bear(float a, float b, float over) { return lerp(0.5, 1.0, Ease(-min(a, b) / over)); }
+float Towers(float X, float Z, float high, float d, out float bulk)
+{
+    float t = high / 62.0 + 0.5 * N3(X * 0.008, Z * 0.008, 22), f = t - floor(t), side = d + 0.05 * high + 7.0 * (floor(t) + Ease((f - 0.86) / 0.14));
+    float sx = X / 46.0 + 0.2 * N3(X * 0.03, Z * 0.03, 23), sz = Z / 46.0 + 0.2 * N3(Z * 0.03, X * 0.03, 24), f1 = 9.0, f2 = 9.0, H = 0.0; int ci = (int)floor(sx), cj = (int)floor(sz);
+    [loop] for (int n = 0; n < 9; n++) { int a = ci + n % 3 - 1, b = cj + n / 3 - 1; uint h = MC_Hash((uint)a, (uint)b, 77u); float dx = a + 0.15 + 0.7 * float(h & 255u) / 255.0 - sx, dz = b + 0.15 + 0.7 * float((h >> 8) & 255u) / 255.0 - sz, e = dx * dx + dz * dz; if (e < f1) { f2 = f1; f1 = e; H = float((h >> 16) & 255u) / 255.0; } else if (e < f2) f2 = e; }
+    f1 = sqrt(f1); f2 = sqrt(f2); float inward = saturate(-d / 45.0), lid = high - (70.0 + 60.0 * inward + 190.0 * H * H * H * (0.2 + 0.8 * inward)) + 95.0 * f1 * f1 + 70.0 * max(0.0, 0.16 - (f2 - f1)) / 0.16; bulk = Bear(side, 0.55 * lid, 22.0); return max(side, 0.55 * lid);
+}
+float Tiers(float X, float Z, float high, float d, out float bulk, out bool top)
+{
+    high += 40.0 + 14.0 * N3(X * 0.009, Z * 0.009, 27); float t1 = Ease((high - 62.0) / 14.0), t2 = Ease((high - 128.0) / 9.0), some = N3(X * 0.015, Z * 0.015, 28), notch = 16.0 * saturate(3.0 * (N3(X * 0.028, Z * 0.028, 29) - 0.12)), side = d + 0.05 * high + t1 * (24.0 + 26.0 * some) + t2 * (13.0 + 16.0 * some) + notch * (0.4 + 0.6 * t1), lid = 0.8 * (high - 168.0);
+    top = lid > side; bulk = Bear(side, lid, 14.0); return max(side, lid);
+}
+
+struct Column { float own, foot, plan, slab, scree; };
+Column Of(Spot s) { Column c; c.own = L(s.slot, 0, s.at, s.x, s.z); c.foot = L(s.slot, 1, s.at, s.x, s.z); c.plan = L(s.slot, 2, s.at, s.x, s.z); c.slab = L(s.slot, 3, s.at, s.x, s.z); c.scree = L(s.slot, 4, s.at, s.x, s.z); return c; }
+float RockAt(Spot s, Column c, float y, float spacing, out float leaf)
+{
+    leaf = 0.0; if (c.own <= 0.0) return 1e6; float X = s.X0 + s.x, Z = s.Z0 + s.z; float3 q = float3(X, y, Z); float d = c.plan, g = 0.75 * (y - s.ground), o = 1e6, near = max(1.0, 1.36 * g + 0.02);
+    [branch] if (c.scree > 2.0 && g < 12.0 && spacing < 8.0) { o = near; if (g > -12.0) { float w = saturate(c.scree / 30.0); o = RL_Stones(q, g, 15.0, w * 0.22, 61u); float thick = saturate((c.scree - 40.0) / 30.0); if (spacing < 3.0 && thick > 0.0) o = min(o, RL_Stones(q, g, 5.0, 0.5 * thick, 62u)); if (spacing < 0.4 && thick > 0.0) o = min(o, RL_Stones(q, g, 1.9, 0.7 * thick, 63u)); if (o > g - 0.01) o = near; } }
+    if (g >= 12.0 && g < 60.0 && spacing < 8.0) { if (c.scree > 2.0) o = g - 6.0; if (s.pond < 1.9 && g >= 16.0) o = min(o, g - 12.0); }
+    [branch] if (s.pond < 1.7 && g < 16.0 && spacing < 8.0) { float n = o < 1e5 ? o : near; if (g > -14.0) { float by = saturate((1.7 - s.pond) * 3.0), t = min(RL_Stones(q, g, 26.0, 0.5 * by, 71u), RL_Stones(q, g, 11.0, 0.32 * by, 72u)); if (t < g - 0.01) n = min(n, t); } o = n; }
+    if (d > 60.0) return min(o, max(d - 40.0, 4.0)); float hi = y - c.foot - 40.0, sl = c.slab, a = 1e6, b = 1e6, ba = 1.0, bb = 1.0; bool top = false;
+    [branch] if (sl < 0.98) a = Towers(X, Z, hi + 130.0 * sl * sl, d, ba); [branch] if (sl > 0.02) b = Tiers(X, Z, hi + 130.0 * (1.0 - sl) * (1.0 - sl), d, bb, top); if (a < b) top = false; float r = min(a, b), bulk = a < b ? ba : bb; if (r > 16.0) return min(r - 13.0, o);
+    float r0 = r; [branch] if (r <= -25.0) r += 14.0;
+    else
+    {
+        // one call for both kinds: it is most of the work
+        r -= (top ? saturate(1.1 + d / 45.0) : bulk) * RL_Blocks(top ? float3(X, 0.3 * y, Z) : q, top ? 26.0 : 42.0, top ? 4.5 : 17.0, top ? 1.0 : 3.2, top ? 3 : 4, top ? 45u : 41u, spacing);
+        [branch] if (top) leaf = L(s.slot, 6, s.at, s.x, s.z) * max(saturate(0.7 + 1.6 * MC_Fbm(X * 0.05, Z * 0.05, 3, 6u, 0.0)) * saturate(1.1 + d / 45.0), saturate(-d / 25.0 - 0.5));
+        else { RockLook k; k.seed = 5; k.big = 0.0; k.push = 0.0; k.tall = 0.0; k.thick = 5.0; k.vary = 0.9; k.reach = 1.3; k.soft = 0.25; k.block = 11.0; k.crack = 0.6; k.deep = 1.1; k.bend = 1.5; k.dip = float2(0.05, 0.02); k.chip = 0.8; r -= bulk * RL_Out(q, k, spacing); }
+    }
+    if (r0 > -25.0) r = max(r, -12.0); return min(r, o);
+}
+
+// Chunks of the terrain: every point of _Many.w grids; x runs first, then y, then z
+[numthreads(64, 1, 1)] void Grid(uint3 id : SV_GroupThreadID, uint3 grp : SV_GroupID)
+{
+    uint n = (grp.y * 1024u + grp.x) * 64u + id.x, one = (uint)(_Many.x * _Many.y * _Many.z), of = n / one; if (of >= (uint)_Many.w) return; uint k = n - of * one; int ix = k % (uint)_Many.x, iy = (k / (uint)_Many.x) % (uint)_Many.y, iz = k / (uint)(_Many.x * _Many.y); float4 at = _Step[of]; float y = at.y + iy * at.w;
+    Spot s = _Spots[of * _Many.x * _Many.z + iz * _Many.x + ix]; float r = 6e4, leaf = 0.0; [branch] if (s.slot >= 0 && y <= L(s.slot, 5, s.at, s.x, s.z) + 2.0) r = RockAt(s, Of(s), y, at.w, leaf); _Rock[n] = f32tof16(clamp(r, -6e4, 6e4)) | f32tof16(leaf) << 16;
+}
+
+// The land far off: the top of the rock at each spot, as RockForm.Top, from the roof down. _Spacing: 2 m and more
+[numthreads(64, 1, 1)] void Tops(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_Many.x) return; Spot s = _Spots[id.x]; if (s.slot < 0) { _Tops[id.x] = float2(s.ground, -1.0); return; } Column c = Of(s); float y = L(s.slot, 5, s.at, s.x, s.z), step = 0.3 * _Spacing, fine = 2.0 * step, large = 1.5 * _Spacing, last = y, leaf, o = s.ground, ground = s.ground; bool hit = false;
+    [loop] for (int i = 0; i < 700 && y > ground; i++) { float d = RockAt(s, c, y, _Spacing, leaf); if (d <= 0.0) { hit = true; break; } last = y; float over = y - ground - 16.0; y -= over > 0.0 ? min(max(large, 0.7 * d), max(over, fine)) : max(fine, 0.22 * d); }
+    leaf = -1.0; [branch] if (hit) { [loop] for (int n = 0; n < 8 && last - y > step; n++) { float m = 0.5 * (last + y), t; if (RockAt(s, c, m, _Spacing, t) <= 0.0) y = m; else last = m; } o = 0.5 * (last + y); if (o - ground >= 0.7) { RockAt(s, c, o - 0.5, _Spacing, leaf); leaf = saturate(leaf); } } _Tops[id.x] = float2(o, leaf);
+}

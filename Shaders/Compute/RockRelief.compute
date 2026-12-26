@@ -1,0 +1,59 @@
+#pragma kernel CSStand
+#pragma kernel CSLean
+// Baked once by Scripts/World/RockRelief.cs and read by WorldGround.shader. The face of a rock wall as a picture that repeats: u along the wall, v up. How far the rock stands out there (m), as RockLayers has it, with its blocks and small broken faces
+#include "RockLayersGPU.hlsl"
+// great: the picture for walls far off, whose blocks are tens of metres; else the one for near by
+float Relief(float2 at, RockLook l, float spacing, bool great)
+{
+    float3 p = float3(at.x, at.y, 0.37 * at.x + 0.11 * at.y + 5.0);
+    // upright faces and clefts carry the look; the beds are ledges in them that come and go along the wall, or it would look like laid bricks
+    float come = RL_S(-0.22, 0.22, MC_Fbm(p.x * (great ? 0.021 : 0.13), p.y * (great ? 0.034 : 0.21), 3, l.seed + 81u, 0.0));
+    return great ? RL_Blocks(p, 34.0, 9.0, 2.6, 5, l.seed + 71u, spacing) + come * RL_Out(p, l, spacing) : RL_Blocks(p, 5.2, 1.0, 1.9, 5, l.seed + 71u, spacing) + 0.55 * come * RL_Out(p, l, spacing);
+}
+// In a strip at its edges it goes over into what lies one tile further, so the tiles join
+float Tiled(float2 at, float side, RockLook l, float spacing, bool great)
+{
+    const float strip = 0.16; float2 u = at / side, w = smoothstep(1.0 - strip, 1.0, u); float a = Relief(at, l, spacing, great);
+    [branch] if (w.x > 0.0) a = lerp(a, Relief(at - float2(side, 0.0), l, spacing, great), w.x);
+    [branch] if (w.y > 0.0) { float b = Relief(at - float2(0.0, side), l, spacing, great); [branch] if (w.x > 0.0) b = lerp(b, Relief(at - side, l, spacing, great), w.x); a = lerp(a, b, w.y); }
+    return a;
+}
+
+// Fallen stones seen from above, one size of them: each an angular block with its own turn, slant and height, lying on what is under it
+float Stones(float2 at, float size, float share, float more, uint seed)
+{
+    float2 q = at / size; int2 i = (int2)floor(q); float o = -1.0;
+    [loop] for (int n = 0; n < 25; n++)
+    {
+        int2 c = i + int2(n % 5, n / 5) - 2; uint h = MC_Hash((uint)c.x, (uint)c.y, seed), g = h * 2654435769u; if (float(g >> 24) / 255.0 > share + (more > 0.0 ? more * MC_Fbm(c.x * size * 0.31, c.y * size * 0.31, 2, 95u, 0.0) : 0.0)) continue;
+        float2 d = q - (float2)c - float2(h & 255u, (h >> 8) & 255u) / 255.0; float a = 6.283 * float((h >> 16) & 255u) / 255.0, u = float(h >> 24) / 255.0, v = float(g & 255u) / 255.0, w = float((g >> 8) & 255u) / 255.0; d = float2(cos(a) * d.x + sin(a) * d.y, cos(a) * d.y - sin(a) * d.x);
+        float r = 0.42 + 0.5 * u * u, top = 0.55 * r + 0.3 * v + d.x * 0.7 * (v - 0.5) + d.y * 0.7 * (w - 0.5);       // its upper face, and the sides that cut it off
+        float side = min(min(r - abs(d.x), r * (0.6 + 0.3 * w) - abs(d.y)), r * (1.02 + 0.2 * v) - 0.75 * (abs(d.x) + abs(d.y)) + 0.12 * r); if (side > 0.0) o = max(o, min(top, 0.18 * v + 2.2 * side));
+    }
+    return o * size;
+}
+float Scree(float2 at, float spacing)
+{
+    float o = Stones(at, 0.11, 1.0, 0.0, 91u); o = max(o, Stones(at, 0.27, 0.8, 0.0, 92u) - 0.02); o = max(o, Stones(at, 0.62, 0.42, 0.6, 93u) - 0.06); o = max(o, Stones(at, 1.4, 0.1, 0.3, 94u) - 0.2);
+    return o + 0.012 * RL_Cells(float3(at.x, 0.4, at.y) / 0.09, 96u, 0.1, 0.0);
+}
+float ScreeTiled(float2 at, float side, float spacing)
+{
+    const float strip = 0.1; float2 w = smoothstep(1.0 - strip, 1.0, at / side); float a = Scree(at, spacing); if (w.x > 0.0) a = lerp(a, Scree(at - float2(side, 0.0), spacing), w.x);
+    if (w.y > 0.0) { float b = Scree(at - float2(0.0, side), spacing); if (w.x > 0.0) b = lerp(b, Scree(at - side, spacing), w.x); a = lerp(a, b, w.y); } return a;
+}
+
+RWTexture2D<float> _Stand; Texture2D<float> _Stood; RWTexture2D<float4> _Lean; int _Size; float _Side, _Great;
+[numthreads(8, 8, 1)] void CSStand(uint3 id : SV_DispatchThreadID)
+{
+    bool great = _Great > 0.5; RockLook l; l.seed = 5; l.big = 0.0; l.push = 0.0; l.tall = 0.0; l.thick = great ? 7.0 : 5.0; l.vary = 0.9; l.reach = 1.3; l.soft = 0.25; l.block = great ? 26.0 : 11.0; l.crack = great ? 0.8 : 0.6; l.deep = 1.1; l.bend = 1.5; l.dip = float2(0.05, 0.02); l.chip = 0.0;
+    if (_Great > 1.5) { _Stand[id.xy] = ScreeTiled(((float2)id.xy + 0.5) * _Side / _Size, _Side, _Side / _Size); return; }
+    _Stand[id.xy] = Tiled(((float2)id.xy + 0.5) * _Side / _Size, _Side, l, _Side / _Size, great);
+}
+// xy: how it leans, m per m along u and v; z: how far it stands out, m; w: 0 deep in a cleft, 0.8 on a plain face, 1 on an edge
+float At(int2 p) { return _Stood[(p + _Size) % _Size]; }
+[numthreads(8, 8, 1)] void CSLean(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = (int2)id.xy; float d = _Side / _Size, h = At(p), about = 0.0; [unroll] for (int k = 0; k < 8; k++) { float a = 0.7854 * k; int2 o = (int2)round(float2(cos(a), sin(a)) * (k % 2 ? 6.0 : 14.0)); about += At(p + o) / 8.0; }
+    _Lean[id.xy] = float4(At(p + int2(1, 0)) - At(p - int2(1, 0)), At(p + int2(0, 1)) - At(p - int2(0, 1)), 0.0, 0.0) / (2.0 * d) + float4(0.0, 0.0, h, saturate(0.8 - (about - h) / ((_Great > 1.5 ? 9.0 : 4.0) * d)));
+}
