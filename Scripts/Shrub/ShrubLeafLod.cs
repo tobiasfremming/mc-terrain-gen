@@ -224,17 +224,19 @@ public static class ShrubLeafShade
     // The same for a plant of few, large leaves (ShrubBuildSettings.placedLeaves): a leaf is dark by what hangs right over it.
     public static void BakeFew(ShrubLeaf[] leaves, ShrubLeafVolume[] vols)
     {
-        var mid = new Vector3[leaves.Length];
+        var mid = new Vector3[leaves.Length]; var blade = new float[leaves.Length]; var dims = new float[leaves.Length];   // read once: bamboo has 6,000 leaves
+        for (int i = 0; i < leaves.Length; i++) { blade[i] = leaves[i].BladeLength; dims[i] = vols[leaves[i].Volume].leafCount > 1 ? 0.12f : 0.8f; }
         for (int i = 0; i < leaves.Length; i++) mid[i] = vols[leaves[i].Volume].AttachPoint + leaves[i].localPos + leaves[i].Tip * (leaves[i].PetioleLength + 0.5f * leaves[i].BladeLength);
         for (int i = 0; i < leaves.Length; i++)
         {
             float over = 0f;
-            for (int j = 0; j < leaves.Length; j++)
+            Vector3 at = mid[i];
+            for (int j = 0; j < mid.Length; j++)
             {
-                float up = mid[j].y - mid[i].y, len = leaves[j].BladeLength;
+                float up = mid[j].y - at.y, len = blade[j];
                 if (up < 0.15f * len) continue;
-                float dx = mid[j].x - mid[i].x, dz = mid[j].z - mid[i].z, d2 = dx * dx + dz * dz, reach = 0.6f * len;
-                if (d2 < reach * reach) over += (1f - (float)System.Math.Sqrt(d2) / reach) * (vols[leaves[j].Volume].leafCount > 1 ? 0.12f : 0.8f);
+                float dx = mid[j].x - at.x, dz = mid[j].z - at.z, d2 = dx * dx + dz * dz, reach = 0.6f * len;
+                if (d2 < reach * reach) over += (1f - (float)System.Math.Sqrt(d2) / reach) * dims[j];
             }
             float shade = (0.36f + 0.64f * (float)System.Math.Exp(-0.75f * over)) * (0.86f + 0.14f * Tone((uint)i * 0x9E3779B1u + 77u));
             leaves[i].rollHash = (leaves[i].rollHash & 0x03FFFFFFu) | (ShrubPack.Unorm(shade, 6) << 26);

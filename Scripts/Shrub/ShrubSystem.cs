@@ -1257,7 +1257,7 @@ public sealed class ShrubSystem : IDisposable
                 // the geometry of the mesh BarkMesh draws for this LOD
                 ShrubBarkGeometry g = lod > 0 && d.BarkLods != null && lod - 1 < d.BarkLods.Length && d.BarkLods[lod - 1] != null
                                       && d.BarkLodGeometry != null && lod - 1 < d.BarkLodGeometry.Length ? d.BarkLodGeometry[lod - 1] : d.BarkGeometry;
-                var r = ShrubCut.RingSpans(g, nk);
+                var r = d.KeptRings != null ? d.KeptRings[Mathf.Min(lod, d.KeptRings.Length - 1)] : ShrubCut.RingSpans(g, nk);
                 for (int j = 0; j < nk; j++) rings[(f + j) * BarkLods + lod] = r[j];
             }
         }
@@ -2210,9 +2210,9 @@ public sealed class ShrubSystem : IDisposable
         bool prep = _prepCulled && _drawn != null;
         SetPrep(_mpbNear, prep); SetPrep(_mpbFar, prep);
         lp.matProps = _mpbNear;
-        if (_camAny && LeafList(cam, 0)) Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafNear);
+        if (_camAny && LeafList(cam, 0)) Send(0, lp, _leafIndices, _args, DrawLeafNear);
         lp.matProps = _mpbFar;
-        if (_camAny && LeafList(cam, 1)) Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafFar);
+        if (_camAny && LeafList(cam, 1)) Send(0, lp, _leafIndices, _args, DrawLeafFar);
         if (prep && _cullLod && _camAny && LeafList(cam, 2))
         {
             // Task 7d: the mid LOD (6 vertices)
@@ -2221,7 +2221,7 @@ public sealed class ShrubSystem : IDisposable
             ShrubLook.SetBuilt(_mpbMid, _species, leafOffsets, cardKind, false);
             SetPrep(_mpbMid, true);
             lp.matProps = _mpbMid;
-            Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafMid);
+            Send(0, lp, _leafIndices, _args, DrawLeafMid);
         }
         if (casts && leafShadows && !BlobsCastAll)
         {
@@ -2232,7 +2232,7 @@ public sealed class ShrubSystem : IDisposable
             SetPrep(_mpbShadow, prep);
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbShadow;
-            Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _args, 1, DrawLeafShadow);
+            Send(0, lp, _leafIndices, _args, DrawLeafShadow);
         }
         if (PartsActive) DrawParts(rp, eye, casts && leafShadows);
         if (CoresActive && _coresCulled) DrawCores(rp, eye, casts && leafShadows);
@@ -2287,15 +2287,15 @@ public sealed class ShrubSystem : IDisposable
         {
         Bind(_mpbCardNear, 0);
         lp.matProps = _mpbCardNear;
-        Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, DrawLeafNear);
+        Send(1, lp, _leafIndices, _cardArgs, DrawLeafNear);
         Bind(_mpbCardFar, cap);
         lp.matProps = _mpbCardFar;
-        Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, DrawLeafFar);
+        Send(1, lp, _leafIndices, _cardArgs, DrawLeafFar);
         if (_prepCulled && _drawn != null && _cullLod)
         {
             Bind(_mpbCardMid, 3 * cap);   // Task 7d: the cards' mid LOD
             lp.matProps = _mpbCardMid;
-            Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, DrawLeafMid);
+            Send(1, lp, _leafIndices, _cardArgs, DrawLeafMid);
         }
         }
         if (cast)
@@ -2304,7 +2304,7 @@ public sealed class ShrubSystem : IDisposable
             Bind(_mpbCardShadow, 2 * cap);
             lp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             lp.matProps = _mpbCardShadow;
-            Graphics.RenderPrimitivesIndexedIndirect(lp, MeshTopology.Triangles, _leafIndices, _cardArgs, 1, DrawLeafShadow);
+            Send(1, lp, _leafIndices, _cardArgs, DrawLeafShadow);
         }
     }
 
@@ -2331,13 +2331,13 @@ public sealed class ShrubSystem : IDisposable
         {
             Bind(_mpbCoreNear, 0);
             cp.matProps = _mpbCoreNear;
-            Graphics.RenderPrimitivesIndexedIndirect(cp, MeshTopology.Triangles, _coreIndices, _coreArgs, 1, DrawLeafNear);
+            Send(2, cp, _coreIndices, _coreArgs, DrawLeafNear);
         }
         if (CoreSeen && FarList(CoreSwitch))
         {
             Bind(_mpbCoreFar, coreCap);
             cp.matProps = _mpbCoreFar;
-            Graphics.RenderPrimitivesIndexedIndirect(cp, MeshTopology.Triangles, _coreIndices, _coreArgs, 1, DrawLeafFar);
+            Send(2, cp, _coreIndices, _coreArgs, DrawLeafFar);
         }
         if (cast && (!HasBlobs || blobsCast))
         {
@@ -2346,7 +2346,7 @@ public sealed class ShrubSystem : IDisposable
             if (HasBlobs) cp.material = _blobShadowMat;
             cp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             cp.matProps = _mpbCoreShadow;
-            Graphics.RenderPrimitivesIndexedIndirect(cp, MeshTopology.Triangles, _coreIndices, _coreArgs, 1, DrawLeafShadow);
+            Send(2, cp, _coreIndices, _coreArgs, DrawLeafShadow);
         }
     }
 
@@ -2371,13 +2371,13 @@ public sealed class ShrubSystem : IDisposable
         {
             Bind(_mpbPartNear, 0);
             pp.matProps = _mpbPartNear;
-            Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafNear);
+            Send(3, pp, _partIndices, _partArgs, DrawLeafNear);
         }
         if (_camAny && FarList(z))
         {
             Bind(_mpbPartFar, partCap);
             pp.matProps = _mpbPartFar;
-            Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafFar);
+            Send(3, pp, _partIndices, _partArgs, DrawLeafFar);
         }
         if (cast)
         {
@@ -2385,7 +2385,7 @@ public sealed class ShrubSystem : IDisposable
             Bind(_mpbPartShadow, 2 * partCap);
             pp.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
             pp.matProps = _mpbPartShadow;
-            Graphics.RenderPrimitivesIndexedIndirect(pp, MeshTopology.Triangles, _partIndices, _partArgs, 1, DrawLeafShadow);
+            Send(3, pp, _partIndices, _partArgs, DrawLeafShadow);
         }
     }
 
@@ -2457,9 +2457,26 @@ public sealed class ShrubSystem : IDisposable
             rp.matProps = mpb;
             rp.worldBounds = _listBox[list];
             rp.shadowCastingMode = shadowOnly ? ShadowCastingMode.ShadowsOnly : cast && !apart ? ShadowCastingMode.On : ShadowCastingMode.Off;
-            Graphics.RenderMeshIndirect(rp, mesh, _meshArgs, 1, list);
+            Count(4, rp); Graphics.RenderMeshIndirect(rp, mesh, _meshArgs, 1, list);
         }
     }
+
+    // What is sent to Unity, by kind (F1): each is drawn once for every pass of the camera, or for every shadow cascade its box touches
+    public static readonly string[] SentKinds = { "leaves", "cards", "blobs", "flowers and fruit", "bark", "tubes" };
+    static readonly int[,] s_sent = new int[6, 2], s_sentLast = new int[6, 2];
+    static int s_sentFrame = -1;
+    static void Count(int kind, in RenderParams rp)
+    {
+        if (s_sentFrame != Time.frameCount) { Array.Copy(s_sent, s_sentLast, s_sent.Length); Array.Clear(s_sent, 0, s_sent.Length); s_sentFrame = Time.frameCount; }
+        s_sent[kind, rp.shadowCastingMode == ShadowCastingMode.ShadowsOnly ? 1 : 0]++;
+    }
+    static void Send(int kind, in RenderParams rp, GraphicsBuffer indices, GraphicsBuffer args, int command)
+    {
+        Count(kind, rp);
+        Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, indices, args, 1, command);
+    }
+    // The whole last frame, all systems and cameras: seen, shadow
+    public static Vector2Int SentLastFrame(int kind) => new Vector2Int(s_sentLast[kind, 0], s_sentLast[kind, 1]);
 
     // The cut bark material asset (fix round 3: Materials/TreeBarkInstancedCut.mat, _SHRUB_DRYWOOD + _SHRUB_INSTANCED +
     // _SHRUB_CUT). Its only job is to keep the cut variant in a player build (shader_feature_local: a build keeps the
@@ -2505,7 +2522,7 @@ public sealed class ShrubSystem : IDisposable
             mpb.SetInteger(kShListOffset, _offTube + k * tubeCap);
             rp.matProps = mpb;
             rp.shadowCastingMode = shadow ? ShadowCastingMode.ShadowsOnly : ShadowCastingMode.Off;
-            Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, _tubeIdx[bin], _args, 1, DrawTube0 + k);
+            Send(5, rp, _tubeIdx[bin], _args, DrawTube0 + k);
         }
     }
 

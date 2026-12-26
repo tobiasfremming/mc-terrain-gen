@@ -102,6 +102,14 @@ philodendrons, elephant ears, gingers, heliconias, ferns, bromeliads, and the tr
 breadfruit, rainbow eucalyptus, frangipani, cacao); coconut palms at the north beach. The spots were packed by a tool and written
 down; `GpuFloraLayoutTests` checks them. The Python plan does not know the areas.
 
+### Built as you come near (2026-12-26, `GpuFloraLab.Grow.cs`)
+Trees and shrubs are no longer built at Play. A kind is built in the background when you are within `growDistance` (trees 150 m, bushes
+90 m) of one of its plants, nearest first, `growThreads` (3) at a time; its meshes are made one tree a frame. The Console says how long a
+batch took, the longest step on the main thread and the memory scripts use; F1 says how many kinds wait. What is built stays.
+`ShrubData.LetGoOfBark` then gives the bark's arrays and the meshes' own copies back (about 20 MB for a big tree).
+The tropics' floor is a picture of fallen leaves drawn at Play (`Litter`). Pale threads and dark specks in the air are the wind's
+ribbons and leaves (G), not plants.
+
 ## How a single-kind bed works
 Each bed is its own `GrassSystem` over its own raised soil mesh (rendered with a plain lit soil material; the scatter
 uses the same mesh minus its skirt). Its settings are a runtime copy of the layer asset (`GpuFloraLab.BedCopy`,
@@ -113,8 +121,7 @@ the layer's own. No shader or compute change. The source assets are never writte
 ## Cost (rough, offline estimate; F1 shows the live numbers)
 - Systems: 1 main grass + 1 thatch + 26 beds + 6 plot layers = 34 GrassSystems (a bed builds on first sight, draws
   only within its fadeEnd), + 10 ShrubRenderers (or 2 ShrubSystems on F3), + 12 tree ShrubRenderers (or 6 tree
-  ShrubSystems on F3). Both paths are built at Start: 12 renderer builds + 12 variant builds = 24 tree builds (a startup wait;
-  the Console and the status line print "grove built 24 trees in X s").
+  ShrubSystems on F3). The numbers here are from before the kinds were built in the background (see above).
 - Trees (offline TREECOST, Task 10): ~250-270k camera vertices per oak at 15 m (leaves dominate), ~70-80k at 50 m;
   F1 prints the live "verts per visible tree" per species against the old oak's 27k; O / P give the GPU ms A/B.
 - Main grass since the 8 x 8 field: 64 tiles scattered (was 36; F1 "main grass ... tiles"), so +78 % scatter work at

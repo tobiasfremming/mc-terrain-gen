@@ -269,11 +269,16 @@ public static class ShrubJoint
         hit.d = float.MaxValue;
         bool any = false;
         i0 = Mathf.Max(0, i0); i1 = Mathf.Min(L.Count - 1, i1);
-        for (int i = i0; i < i1; i++)
+        if (i0 >= i1) return false;
+        // the side of each ring's plane the point is on is worked out once: this loop is most of a tree's building time
+        float sa = Vector3.Dot(p - L[i0].c, L[i0].T), sb;
+        for (int i = i0; i < i1; i++, sa = sb)
         {
-            RingGeo A = L[i], B = L[i + 1];
-            float sa = Vector3.Dot(p - A.c, A.T), sb = Vector3.Dot(p - B.c, B.T);
+            RingGeo B = L[i + 1];
+            Vector3 bc = B.c, bT = B.T;
+            sb = (p.x - bc.x) * bT.x + (p.y - bc.y) * bT.y + (p.z - bc.z) * bT.z;
             if (!(sa >= 0f && sb <= 0f) || sa - sb < 1e-9f) continue;
+            RingGeo A = L[i];
             float f = sa / (sa - sb);
             Vector3 c = Vector3.LerpUnclamped(A.c, B.c, f);
             Vector3 T = Vector3.LerpUnclamped(A.T, B.T, f);
@@ -319,9 +324,10 @@ public static class ShrubJoint
             float ex = bx - ax, ey = by - ay;
             float den = dx * ey - dy * ex;
             if (Mathf.Abs(den) < 1e-12f) continue;
-            float s = (ax * ey - ay * ex) / den;
             float w = (ax * dy - ay * dx) / den;
-            if (s <= 0f || w < -1e-5f || w > 1f + 1e-5f) continue;
+            if (w < -1e-5f || w > 1f + 1e-5f) continue;
+            float s = (ax * ey - ay * ex) / den;
+            if (s <= 0f) continue;
             if (best < 0f || s < best) { best = s; k = q; fr = Mathf.Clamp01(w); }
         }
         if (best < 0f)

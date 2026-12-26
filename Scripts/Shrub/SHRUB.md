@@ -351,6 +351,10 @@ leaflets on both sides of the piece of stalk before it. No volume twigs, no leaf
 - Few leaves are the plant's shape: 80 % or more stay far away, the coarse strip starts at 35 blade lengths, and they never turn to the eye.
 - Baked shade: `ShrubLeafShade.BakeFew` (a leaf is dark by the leaves right over it).
 
+### Building faster (2026-12-26)
+`ShrubJoint.Query` was half of a big tree's building time; it now works out each ring's side once and big trees take about a third
+less in all. The meshes are the same to the bit (digests of 14 plants, all bark LODs). `BakeFew` reads each leaf once: bamboo 1.7 s -> 0.5 s.
+
 ### Leaf blobs (2026-12-26; dense trees, and shadows of many shrubs)
 In Unity since 2026-12-26 (beech, box); the user liked them. `ShrubBuildSettings.leafBlobs` (`PlantBook`: `.Blobs(size)`) builds the crown a second time as at most 160 lumpy balls round its leaves
 (`ShrubBlobs`; records, mesh and lists of the volume cores, plus `CoreShape`: radius, baked shade, density, normal per vertex). For crowns one cannot see through;

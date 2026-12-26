@@ -33,6 +33,20 @@ public sealed class ShrubData
     // streams as Bark (UV1 = segment id, t), so the wind moves every LOD the same way. Meshes null without createMesh.
     public ShrubBarkGeometry[] BarkLodGeometry;
     public Mesh[] BarkLods;
+    // Main memory given back once the meshes are made: a big tree's bark lies there twice, some 20 MB in all. The graphics card keeps
+    // its copy; what ShrubSystem still reads of the geometry (the rings of each segment, per LOD) stays. Only for an owner that
+    // never asks for the geometry or the meshes' vertices again.
+    public Vector2[][] KeptRings;
+    public void LetGoOfBark()
+    {
+        if (KeptRings != null || Bark == null || BarkGeometry == null || Segments == null) return;
+        var kept = new Vector2[1 + (BarkLodGeometry != null ? BarkLodGeometry.Length : 0)][];
+        kept[0] = ShrubCut.RingSpans(BarkGeometry, Segments.Length);
+        for (int l = 1; l < kept.Length; l++) kept[l] = ShrubCut.RingSpans(BarkLodGeometry[l - 1], Segments.Length);
+        KeptRings = kept; BarkGeometry = null; BarkLodGeometry = null;
+        Bark.UploadMeshData(true);
+        if (BarkLods != null) foreach (var m in BarkLods) if (m != null) m.UploadMeshData(true);
+    }
 
     // Bark tube strands (shrub GPU system plan, Task 6; ShrubTubeCpu mirrors the tube vertex shader): every axis chain cut
     // into runs of <= ShrubTubeCpu.MaxStrandSegments consecutive segments, axis by axis in segment order. Filled by every

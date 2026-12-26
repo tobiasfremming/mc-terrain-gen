@@ -368,7 +368,7 @@ public static partial class GpuFloraLayout   // the shore, the sea and the pond:
         p.groups.Add(new Group { name = NewStands[4], centre = new Vector2(-7f, 84f), viewFrom = new Vector2(PathX(56f), 56f), viewHeight = 5f });
         p.groups.Add(new Group { name = NewStands[5], centre = new Vector2(7f, 72f), viewFrom = new Vector2(PathX(54f), 54f), viewHeight = 5f });
         p.groups.Add(new Group { name = NewStands[6], centre = new Vector2(7f, 97f), viewFrom = new Vector2(PathX(80f), 80f), viewHeight = 5f });
-        p.groups.Add(new Group { name = NewStands[7], centre = new Vector2(0f, 164f), viewFrom = new Vector2(PathX(128f), 128f), viewHeight = 12f });
+        p.groups.Add(new Group { name = NewStands[7], centre = new Vector2(0f, 164f), viewFrom = new Vector2(PathX(108f), 108f), viewHeight = 13f });
         p.groups.Add(new Group { name = NewStands[8], centre = new Vector2(0f, 150f), viewFrom = new Vector2(PathX(130f), 130f), viewHeight = 3.5f });
         p.groups.Add(new Group { name = NewStands[9], centre = new Vector2(PathX(44f), 44f), viewFrom = new Vector2(PathX(27f), 27f), viewHeight = 4.5f });
         AddShore(p);
