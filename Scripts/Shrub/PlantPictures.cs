@@ -20,7 +20,7 @@ public sealed class PlantPictures : IDisposable
         public Spot[] spots = new Spot[64]; public int count; public GraphicsBuffer buffer; public bool changed; public readonly Stack<int> free = new Stack<int>();
         public void Dispose() { buffer?.Dispose(); foreach (var t in new[] { film, pictures }) if (t != null) { t.Release(); UnityEngine.Object.Destroy(t); } UnityEngine.Object.Destroy(card); }
     }
-    sealed class Shape { public ShrubSystem system; public int variant, layer, taken; public Album album; public bool ready; }
+    sealed class Shape { public ShrubSystem system; public object owner; public bool shown = true; public int variant, layer, taken; public Album album; public bool ready; }      // no system: asleep
     sealed class Plant { public Shape shape; public int id, spot; public Vector3 middle; public float from; public bool away; }
 
     readonly Shader _far, _lay; readonly Material _laying; readonly Camera _cam, _eye; readonly Pass _pass; bool _taking; int _standing = -1; Shape _now;
@@ -55,6 +55,21 @@ public sealed class PlantPictures : IDisposable
         for (int i = _plants.Count - 1; i >= 0; i--) if (_plants[i].shape.system == system) { Leave(_plants[i]); _plants.RemoveAt(i); }
         for (int i = _shapes.Count - 1; i >= 0; i--) if (_shapes[i].system == system) { if (_shapes[i] == _now) { _standing = -1; _now = null; } _shapes[i].album.used[_shapes[i].layer] = false; _shapes.RemoveAt(i); }
     }
+    // Every plant of the system is a picture now
+    public bool AllAway(ShrubSystem system)
+    {
+        bool any = false; foreach (var s in _shapes) if (s.system == system) { if (!s.ready) return false; any = true; }
+        if (any) foreach (var p in _plants) if (p.shape.system == system && !p.away) return false; return any && on;
+    }
+    // The system goes, its plants stay as pictures until owner wakes them with another one: the same variants in the same order, ids in the order
+    // the plants were given to Stand
+    public void Sleep(ShrubSystem system, object owner) { foreach (var s in _shapes) if (s.system == system) { s.system = null; s.owner = owner; s.shown = true; } }
+    public void Show(object owner, bool shown) { foreach (var s in _shapes) if (s.system == null && s.owner == owner) s.shown = shown; }
+    public void Wake(object owner, ShrubSystem system, List<int> ids)
+    {
+        int n = 0; foreach (var p in _plants) if (p.shape.system == null && p.shape.owner == owner && n < ids.Count) p.id = ids[n++];
+        foreach (var s in _shapes) if (s.system == null && s.owner == owner) { s.system = system; s.owner = null; }
+    }
     static void Leave(Plant p) { var a = p.shape.album; a.spots[p.spot] = default; a.free.Push(p.spot); a.changed = true; }
 
     void Place(Shape s, Bounds b, float high)
@@ -75,6 +90,10 @@ public sealed class PlantPictures : IDisposable
         Vector3 you = _cam.transform.position; Away = 0;
         foreach (var p in _plants)
         {
+            if (p.shape.system == null)      // asleep: a picture however near, until its owner has built it again
+            {
+                bool seen = p.shape.shown; if (seen) Away++; if (seen == p.away) continue; p.away = seen; ref var v = ref p.shape.album.spots[p.spot].what; v = seen ? v & 0x7fffffffu : v | 0x80000000u; p.shape.album.changed = true; continue;
+            }
             float d = (p.middle - you).sqrMagnitude, f = p.away ? 0.96f * p.from : p.from; bool there = p.shape.system.Stands(p.id), away = there && on && p.shape.ready && p.shape.system.drawEnabled && d > f * f;      // a little nearer on the way back: no flicker at the edge
             if (there) away = p.shape.system.SetFar(p.id, away); if (away) Away++; if (away == p.away) continue; p.away = away; ref var w = ref p.shape.album.spots[p.spot].what; w = away ? w & 0x7fffffffu : w | 0x80000000u; p.shape.album.changed = true;
         }
@@ -91,7 +110,7 @@ public sealed class PlantPictures : IDisposable
         }
     }
 
-    // ---- taking the pictures: one plant after the other is set up far below the ground, four sides a frame
+    // ---- taking the pictures: one plant after the other is set up far below the ground, eight sides a frame
     void Picture(Shape s)
     {
         var sys = s.system; bool drew = sys.drawEnabled, blobs = sys.drawBlobs, extra = ShrubRenderer.ExtraCameras; sys.drawEnabled = true; sys.drawBlobs = false;      // of the leaves themselves
@@ -99,7 +118,7 @@ public sealed class PlantPictures : IDisposable
         try
         {
             if (_standing < 0) { _standing = sys.AddInstance(s.variant, kStudio, Quaternion.identity, 1f); s.taken = 0; if (_standing < 0) { _shapes.Remove(s); _shapes.Add(s); return; } _now = s; sys.Tick(0f); }
-            else Take(s, 4);
+            else Take(s, 8);
             if (s.taken < Views * Rows) return; sys.RemoveInstance(_standing); _standing = -1; _now = null; sys.Tick(0f); s.album.pictures.GenerateMips(); s.ready = true;
             if (Waiting == 1) foreach (var a in _albums) if (a.film != null) { a.film.Release(); UnityEngine.Object.Destroy(a.film); a.film = null; }      // large, and only for this
         }

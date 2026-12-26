@@ -107,6 +107,27 @@ namespace TerrainGen.Tests
             Assert.Throws<System.ArgumentException>(() => ShrubSystemCpu.Pack(new[] { big }));
         }
 
+        // Built without its finest bark a plant is whole but for that one mesh; its rings are kept, and the numbers outlive the arrays
+        [Test]
+        public void Bark_NearMeshCanWait()
+        {
+            var sp = AssetDatabase.LoadAssetAtPath<ShrubSpecies>("Assets/TerrainGen/Config/Shrub/HazelShrub.asset");
+            ShrubData d = ShrubBuild.BuildMaths(ShrubBuild.Job(sp, 11u)), all = Build(11u);
+            try
+            {
+                var want = ShrubCut.RingSpans(d.BarkGeometry, d.Segments.Length);
+                ShrubBuild.CreateMeshes(d, "test", false);
+                Assert.That(d.Bark == null, Is.True); Assert.That(d.BarkLods.Length, Is.EqualTo(all.BarkLods.Length));
+                Assert.That(d.BarkLods[0].vertexCount, Is.EqualTo(all.BarkLods[0].vertexCount));
+                d.LetGoOfBark();
+                Assert.That(d.BarkGeometry, Is.Null); Assert.That(d.KeptRings[0], Is.EqualTo(want)); Assert.That(d.BarkLods[0].isReadable, Is.False);
+                Assert.That(ShrubSystemCpu.Pack(new[] { d }).leaves.Length, Is.EqualTo(all.Leaves.Length), "it can still be packed");
+                var n = d.NumbersOnly();
+                Assert.That(n.Height, Is.EqualTo(d.Height)); Assert.That(n.Segments, Is.Null); Assert.That(d.Segments, Is.Not.Null);
+            }
+            finally { Release(d); Release(all); }
+        }
+
         // Review Focus 3: a shrub at the screen edge in a gust must not be instance-culled while a tip is on screen.
         [Test]
         public void InstanceBounds_HoldWindPose()

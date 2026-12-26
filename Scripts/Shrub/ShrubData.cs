@@ -37,14 +37,22 @@ public sealed class ShrubData
     // its copy; what ShrubSystem still reads of the geometry (the rings of each segment, per LOD) stays. Only for an owner that
     // never asks for the geometry or the meshes' vertices again.
     public Vector2[][] KeptRings;
+    // For labels once nothing draws the plant itself: the numbers without the arrays
+    public ShrubData NumbersOnly()
+    {
+        var d = (ShrubData)MemberwiseClone();
+        d.Segments = null; d.DepthStart = null; d.Volumes = null; d.Leaves = null; d.BarkGeometry = null; d.BarkLodGeometry = null; d.Bark = null; d.BarkLods = null; d.KeptRings = null;
+        d.Tubes = null; d.Parts = null; d.Cores = null; d.CoreBind = null; d.CoreShape = null; d.Cards = null; d.VolumeLobes = null;
+        return d;
+    }
     public void LetGoOfBark()
     {
-        if (KeptRings != null || Bark == null || BarkGeometry == null || Segments == null) return;
+        if (KeptRings != null || BarkGeometry == null || Segments == null) return;
         var kept = new Vector2[1 + (BarkLodGeometry != null ? BarkLodGeometry.Length : 0)][];
         kept[0] = ShrubCut.RingSpans(BarkGeometry, Segments.Length);
         for (int l = 1; l < kept.Length; l++) kept[l] = ShrubCut.RingSpans(BarkLodGeometry[l - 1], Segments.Length);
         KeptRings = kept; BarkGeometry = null; BarkLodGeometry = null;
-        Bark.UploadMeshData(true);
+        if (Bark != null) Bark.UploadMeshData(true);
         if (BarkLods != null) foreach (var m in BarkLods) if (m != null) m.UploadMeshData(true);
     }
 

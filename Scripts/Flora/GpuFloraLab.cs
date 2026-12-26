@@ -930,7 +930,7 @@ public partial class GpuFloraLab : MonoBehaviour
     void ApplyShrubPath()
     {
         bool renderers = shrubsEnabled && !SystemPath;
-        if (renderers) foreach (var t in _trees) if (t.sr == null && t.data != null) StandAlone(t);   // the old way: only built once it is asked for
+        if (renderers) foreach (var t in _trees) if (t.sr == null && t.data != null && t.data.Segments != null) StandAlone(t);   // the old way: only built once it is asked for
         if (_pictures != null) _pictures.on = SystemPath && farPictures;
         foreach (var s in _shrubs) if (s != null) s.drawEnabled = renderers;
         ForSystems(sys =>
@@ -1006,12 +1006,14 @@ public partial class GpuFloraLab : MonoBehaviour
     public ShrubSpecies[] newLooks;
     static string[] kLooks => PlantBook.Looks;
     readonly ShrubSpecies[] _newTrees = new ShrubSpecies[GpuFloraLayout.NewPlantCount];
-    // PlantBook's plants stand alone: lists for the plant itself, not for a grove (a grove's take about 10 MB of graphics memory each)
-    ShrubSystemSettings SettingsFor(int species, ShrubData d)
+    // Lists as long as its own plants can fill them (and one more: the one that stands for its picture, or a cut piece), not a wood's
+    ShrubSystemSettings SettingsFor(int species, ShrubData[] built, int many)
     {
-        int i = species - GpuFloraLayout.TreeSpeciesCount; if (i < 0 || GpuFloraLayout.NewPlants[i].book == null) return treeSystemSettings.Copy().ForSize(d.Height);
-        var set = treeSystemSettings.Copy().ForSize(d.Height); int many = GpuFloraLayout.NewPlants[i].spots.Length;
-        set.leafListCapacity = Mathf.Clamp(Mathf.NextPowerOfTwo(d.Leaves.Length * many), 4096, Mathf.Max(4096, set.leafListCapacity)); set.partListCapacity = Mathf.Max(256, Mathf.NextPowerOfTwo(d.Parts.Length * many)); set.windPool = Mathf.Min(set.windPool, many + 2); set.instanceCapacity = Mathf.Max(256, 4 * many);   // its flags take a word for each instance and leaf volume
+        float high = 0f; int leaves = 0, parts = 0; foreach (var d in built) if (d != null) { high = Mathf.Max(high, d.Height); leaves = Mathf.Max(leaves, d.Leaves.Length); parts = Mathf.Max(parts, d.Parts.Length); }
+        var set = treeSystemSettings.Copy().ForSize(high); bool book = species >= GpuFloraLayout.TreeSpeciesCount && GpuFloraLayout.NewPlants[species - GpuFloraLayout.TreeSpeciesCount].book != null;
+        set.leafListCapacity = Mathf.Clamp((leaves * (book ? many : many + 1) + 1023) / 1024 * 1024, 4096, Mathf.Max(4096, set.leafListCapacity)); set.instanceCapacity = Mathf.Max(256, 4 * many);   // its flags take a word for each instance and leaf volume
+        if (!book) return set;
+        set.partListCapacity = Mathf.Max(256, Mathf.NextPowerOfTwo(parts * many)); set.windPool = Mathf.Min(set.windPool, many); set.tubeListCapacity = 0; set.drawnPoolScale = 1.05f;      // F3's tubes are for the old groves
         return set;
     }
     ShrubSpecies NewTreeSpecies(int i)
@@ -1509,8 +1511,8 @@ public partial class GpuFloraLab : MonoBehaviour
     // visible tree (bark + 18 per near leaf + 10 per far leaf, as TREECOST) against the old oak's 27k.
     void TreeLines(System.Text.StringBuilder sb)
     {
-        if (_toGrow.Count + _growing.Count > 0) sb.Append($"\nplants: {_growing.Count} kinds being built, {_toGrow.Count} wait until you are nearer (growDistance)");
-        if (_trees.Count == 0) { if (_toGrow.Count + _growing.Count == 0) sb.Append("\n8 Oaks / 9 Pines: no trees (species or tree materials missing)"); return; }
+        if (_kinds.Count > 0) sb.Append($"\nplants: {_busy} kinds being built; {KindsText()}");
+        if (_trees.Count == 0) { if (_kinds.Count == 0) sb.Append("\n8 Oaks / 9 Pines: no trees (species or tree materials missing)"); return; }
         sb.Append($"\n8 Oaks {(oaksDrawn ? "on" : "off")} (O), 9 Pines {(pinesDrawn ? "on" : "off")} (P), V Olives {(olivesDrawn ? "on" : "off")} (Shift+V), C New plants {(newTreesDrawn ? "on" : "off")} (Shift+C), path as the shrubs (F3, J)");
         sb.Append($"\ntree leaves: prep {(treeLeafPrep ? "on" : "off")} (F5), LOD {(treeLeafLod ? "on" : "off")} (F6), pads {(treePadCull ? "on" : "off")} (F7), cheap shadows {(treeCheapShadows ? "on" : "off")} (F8)");
         sb.Append("\ndraws sent, seen + shadow:");

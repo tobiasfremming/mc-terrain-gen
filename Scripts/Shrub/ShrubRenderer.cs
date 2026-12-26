@@ -906,7 +906,7 @@ public class ShrubRenderer : MonoBehaviour
     }
 
     Mesh BarkMesh(int lod) =>
-        lod <= 0 ? _data.Bark : (_data.BarkLods != null && lod - 1 < _data.BarkLods.Length ? _data.BarkLods[lod - 1] : _data.Bark);
+        lod <= 0 ? (_data.Bark != null || _data.BarkLods == null || _data.BarkLods.Length == 0 ? _data.Bark : _data.BarkLods[0]) : (_data.BarkLods != null && lod - 1 < _data.BarkLods.Length ? _data.BarkLods[lod - 1] : _data.Bark);
 
     // stats: this is the stats camera (BarkVertsSubmitted / BarkShadowCasters); _planes hold its frustum.
     // frozen (F2): Unity culls the bark against the live camera, so outside the frozen frustum (_planes) the bark draws

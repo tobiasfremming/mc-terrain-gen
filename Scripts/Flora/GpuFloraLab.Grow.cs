@@ -3,15 +3,20 @@ using System.Threading;
 using UnityEngine;
 
 // The trees and shrubs are built as you come near them, nearest first, on a few threads, while the lab runs: all kinds at once took
-// over a minute at Play and more memory than there was. Each kind (species with all its seeds) is built once; its meshes are made one
-// tree a frame on the main thread, then it gets its ShrubSystem and all its plants. What is built stays.
+// over a minute at Play and more memory than there was. A kind (a species with the seeds that stand here) goes through:
+//   waiting   you have not been near
+//   standing  a ShrubSystem draws its plants. Its finest bark, the largest thing on the graphics card, is there only while you are near one
+//   asleep    all its plants are far-off pictures (PlantPictures): the system is gone, the pictures stand, until you come back
+// Each build is maths on a thread, then one mesh step a frame on the main thread. The same seed gives the same plant every time.
 public partial class GpuFloraLab
 {
     [Header("Building the trees and shrubs")]
-    [Tooltip("Metres: a tree kind is built when you are this near to one of them (x), a bush kind (y).")]
+    [Tooltip("Metres: a tree kind is built the first time you are this near to one of them (x), a bush kind (y).")]
     public Vector2 growDistance = new Vector2(150f, 90f);
     [Tooltip("Kinds built at the same time. More is faster and takes more memory while it lasts.")]
     [Range(1, 8)] public int growThreads = 3;
+    [Tooltip("Kinds that are only pictures from here are taken off the graphics card, and built again when you come back.")]
+    public bool farKindsSleep = true;
 
     sealed class Kind
     {
@@ -20,6 +25,10 @@ public partial class GpuFloraLab
         public ShrubSpecies wears;
         public readonly List<(TreeRun run, Quaternion rot, int job)> runs = new();
         public readonly List<ShrubBuild.BuildJob> jobs = new();
+        public int[] variantOf;      // job -> variant of the system
+        public bool standing, asleep, failed, busy;
+        public bool near, onlyBark;  // its finest bark is there; this build is for that alone
+        public float at, pictureFrom;        // metres from you to the nearest of them; from where the last of them is a picture
         public ShrubData[] built;
         public System.Exception[] errors;
         public volatile bool done, stop;
@@ -33,14 +42,15 @@ public partial class GpuFloraLab
             done = true;
         }
     }
-    readonly List<Kind> _toGrow = new(), _growing = new();
+    readonly List<Kind> _kinds = new();
     bool _growRenderers, _growSystem;
     float _growWind;
-    // one batch: from the first kind that starts until none near is left
+    int _busy;
+    // one batch: from the first kind that starts until none is wanted
     readonly System.Diagnostics.Stopwatch _growWatch = new();
     int _grownTrees; double _growWorst; ShrubBuildTimes _growTimes;
 
-    bool Growing => _growing.Count > 0;
+    int CountKinds(System.Predicate<Kind> of) { int n = 0; foreach (var k in _kinds) if (of(k)) n++; return n; }
 
     void SpawnTrees()
     {
@@ -54,58 +64,102 @@ public partial class GpuFloraLab
         var of = new Dictionary<int, Kind>();
         foreach (var t in _plan.trees)
         {
-            if (!of.TryGetValue(t.species, out var k)) { of[t.species] = k = new Kind { species = t.species }; _toGrow.Add(k); }
+            if (!of.TryGetValue(t.species, out var k)) { of[t.species] = k = new Kind { species = t.species }; _kinds.Add(k); }
             k.trees.Add(t);
         }
     }
 
-    // Every frame: a step of a kind that is ready, and the next kind to build
+    bool Pictured => _pictures != null && _pictures.on && SystemPath;
+    // Within this many metres of a plant its finest bark may be drawn (ShrubSystemSettings.barkLodDistances.x and its fade)
+    float NearBark(Kind k) { var sys = _treeSystems[k.species]; var set = sys != null ? sys.Settings : treeSystemSettings; return sys != null ? set.barkLodDistances.x + set.barkLodFade : 30f; }
+
+    // Every frame: a step of a kind that is ready, then the next kind to build, and who may go
     void UpdateGrove()
     {
         if (_treeRoot == null || _cam == null) return;
         double at = Time.realtimeSinceStartupAsDouble; bool stepped = false;
-        foreach (var k in _growing)
+        Vector3 e = _cam.transform.position; var eye = new Vector2(e.x, e.z);
+        foreach (var k in _kinds) { k.at = float.MaxValue; foreach (var t in k.trees) k.at = Mathf.Min(k.at, (t.pos - eye).magnitude); }
+        foreach (var k in _kinds)
         {
-            if (!k.done) continue;
+            if (!k.busy || !k.done) continue;
             stepped = true;
-            if (k.meshed < k.built.Length) MeshOne(k); else { _growing.Remove(k); Plant(k); }
+            if (k.meshed < k.built.Length) MeshOne(k); else { k.busy = false; _busy--; if (k.onlyBark) k.near = true; else Plant(k); k.built = null; }
             break;
         }
         if (stepped) _growWorst = System.Math.Max(_growWorst, Time.realtimeSinceStartupAsDouble - at);
-        while (_growing.Count < Mathf.Max(1, growThreads))
+        while (_busy < Mathf.Max(1, growThreads))
         {
             var next = NextKind();
             if (next == null) break;
-            _toGrow.Remove(next);
-            if (!Growing && !_growWatch.IsRunning) { _growWatch.Restart(); _grownTrees = 0; _growWorst = 0; _growTimes = default; }
+            if (!_growWatch.IsRunning) { _growWatch.Restart(); _grownTrees = 0; _growWorst = 0; _growTimes = default; }
             StartKind(next);
         }
-        if (Growing) { float left = _noteStatusUntil - Time.unscaledTime; if (left <= 0f || left < 3.5f && _noteStatus.StartsWith("Growing")) NoteStatus($"Growing the plants near you: {_growing.Count} kinds now, {_toGrow.Count} not yet"); }
+        LetGo();
+        int waiting = CountKinds(k => !k.standing && !k.asleep && !k.failed);
+        if (_busy > 0) { float left = _noteStatusUntil - Time.unscaledTime; if (left <= 0f || left < 3.5f && _noteStatus.StartsWith("Growing")) NoteStatus($"Growing the plants near you: {_busy} kinds now, {waiting} not yet"); }
         else if (_growWatch.IsRunning)
         {
             _growWatch.Stop();
-            Debug.Log($"GpuFloraLab: {_grownTrees} trees and shrubs built in {_growWatch.Elapsed.TotalSeconds:F1} s in the background on {growThreads} threads, longest step on the main thread {1000 * _growWorst:F0} ms; {_toGrow.Count} kinds further away wait. Scripts use {UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong() / 1048576} MB. Stages, summed: {_growTimes}", this);
+            Debug.Log($"GpuFloraLab: {_grownTrees} trees and shrubs built in {_growWatch.Elapsed.TotalSeconds:F1} s in the background on {growThreads} threads, longest step on the main thread {1000 * _growWorst:F0} ms; {KindsText()}. Scripts use {UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong() / 1048576} MB, graphics {UnityEngine.Profiling.Profiler.GetAllocatedMemoryForGraphicsDriver() / 1048576} MB. Stages, summed: {_growTimes}", this);
         }
     }
 
-    // The nearest kind within its distance
+    string KindsText() => $"{CountKinds(k => k.standing)} kinds stand ({CountKinds(k => k.standing && k.near)} with their finest bark), {CountKinds(k => k.asleep)} are only pictures, {CountKinds(k => !k.standing && !k.asleep && !k.failed)} wait until you are nearer";
+
+    // The nearest kind that something is missing of
     Kind NextKind()
     {
-        Kind best = null; float least = float.MaxValue; Vector3 e = _cam.transform.position; var eye = new Vector2(e.x, e.z);
-        foreach (var k in _toGrow)
+        Kind best = null; bool queue = Pictured && _pictures.Waiting >= 6;      // plants that will only be pictures wait until the last ones are taken
+        foreach (var k in _kinds)
         {
-            float d = float.MaxValue, reach = GpuFloraLayout.IsBush(k.species) ? growDistance.y : growDistance.x;
-            foreach (var t in k.trees) d = Mathf.Min(d, (t.pos - eye).magnitude);
-            if (d <= reach && d < least) { least = d; best = k; }
+            if (k.busy || k.failed || best != null && k.at >= best.at) continue;
+            bool want;
+            if (k.standing) want = !k.near && _growSystem && k.at < NearBark(k) + 15f;
+            else if (k.asleep) want = k.at < (Pictured ? k.pictureFrom + 10f : GpuFloraLayout.IsBush(k.species) ? growDistance.y : growDistance.x);
+            else want = k.at <= (GpuFloraLayout.IsBush(k.species) ? growDistance.y : growDistance.x) && !(queue && k.at > (GpuFloraLayout.IsBush(k.species) ? 55f : 130f));
+            if (want) best = k;
         }
         return best;
     }
 
-    // Where its plants stand, and a build job for each seed (main thread: ground, assets); then its thread
+    void LetGo()
+    {
+        foreach (var k in _kinds)
+        {
+            if (k.asleep) { _pictures?.Show(k, shrubsEnabled && TreeDrawn(k.species)); continue; }
+            if (!k.standing || k.busy) continue;
+            var sys = _treeSystems[k.species]; if (sys == null) continue;
+            if (_cutRun != null && _cutRun.tree.species == k.species) continue;      // cut: its pieces are this system's
+            if (k.near && k.at > NearBark(k) + 25f)
+            {
+                foreach (int v in k.variantOf) if (v >= 0) sys.SetNearBark(v, null);
+                k.near = false;
+            }
+            if (!farKindsSleep || !Pictured || k.at < k.pictureFrom + 20f || !_pictures.AllAway(sys)) continue;
+            bool alone = false; foreach (var (run, _, _) in k.runs) alone |= run.sr != null; if (alone) continue;      // F3 has been here: renderers borrow its build
+            _pictures.Sleep(sys, k); sys.Dispose(); _treeSystems[k.species] = null;
+            foreach (var (run, _, _) in k.runs) { run.inst = run.variant = -1; run.data = run.data?.NumbersOnly(); }
+            k.standing = k.near = false; k.asleep = true;
+        }
+    }
+
+    // The first time: where its plants stand, and a build job for each seed (main thread: ground, assets). Then its thread
     void StartKind(Kind k)
     {
-        var sp = k.wears = TreeSpecies(k.species);
-        if (sp == null || sp.grammar == null) return;
+        if (k.wears == null && !Prepare(k)) { k.failed = true; return; }
+        k.onlyBark = k.standing; k.done = false; k.meshed = 0;
+        k.built = new ShrubData[k.jobs.Count]; k.errors = new System.Exception[k.jobs.Count];
+        k.busy = true; _busy++;
+        // a dedicated thread (never Task.Run, see ShrubBuild.BuildMany), its stack as deep as the main thread's
+        new Thread(k.Build, 16 * 1024 * 1024) { IsBackground = true, Name = "Plants: " + k.wears.name, Priority = System.Threading.ThreadPriority.BelowNormal }.Start();
+    }
+
+    bool Prepare(Kind k)
+    {
+        var sp = TreeSpecies(k.species);
+        if (sp == null || sp.grammar == null) return false;
+        k.wears = sp;
         var seeds = sp.variantSeeds != null && sp.variantSeeds.Length > 0 ? sp.variantSeeds : new[] { 23u };
         var jobOf = new Dictionary<uint, int>();
         foreach (var t in k.trees)
@@ -129,10 +183,7 @@ public partial class GpuFloraLab
             }
             k.runs.Add((new TreeRun { tree = t, species = sp, seed = seed, pos = new Vector3(t.pos.x, y, t.pos.y), rot = rot }, rot, j));
         }
-        k.built = new ShrubData[k.jobs.Count]; k.errors = new System.Exception[k.jobs.Count];
-        _growing.Add(k);
-        // a dedicated thread (never Task.Run, see ShrubBuild.BuildMany), its stack as deep as the main thread's
-        new Thread(k.Build, 16 * 1024 * 1024) { IsBackground = true, Name = "Plants: " + sp.name, Priority = System.Threading.ThreadPriority.BelowNormal }.Start();
+        return true;
     }
 
     void MeshOne(Kind k)
@@ -140,57 +191,75 @@ public partial class GpuFloraLab
         int j = k.meshed++; var d = k.built[j];
         if (k.errors[j] != null) { Debug.LogException(k.errors[j], this); k.built[j] = null; return; }
         if (d == null) return;
-        try { ShrubBuild.CreateMeshes(d, k.jobs[j].name); d.LetGoOfBark(); _growTimes.Add(d.Times); _grownTrees++; }
-        catch (System.Exception e) { Debug.LogException(e, this); DropMeshes(d); k.built[j] = null; }
+        try
+        {
+            if (k.onlyBark)
+            {
+                var bark = ShrubBuild.CreateBarkMesh(d.BarkGeometry); bark.name = "ShrubBark " + k.jobs[j].name + " #" + d.Seed; bark.UploadMeshData(true);
+                if (_treeSystems[k.species] != null && k.variantOf[j] >= 0) _treeSystems[k.species].SetNearBark(k.variantOf[j], bark); else DestroyGroveMesh(bark);
+            }
+            else
+            {
+                if (j == 0) k.near = !_growSystem || !SystemPath || k.at < 1.25f * Mathf.Clamp(1.5f * d.Height, 8f, 24f) + 15f;      // all its trees with the finest bark, or none (= NextKind's, ShrubSystemSettings.ForSize)
+                ShrubBuild.CreateMeshes(d, k.jobs[j].name, k.near); d.LetGoOfBark(); _grownTrees++;
+            }
+            _growTimes.Add(d.Times);
+        }
+        catch (System.Exception e) { Debug.LogException(e, this); if (!k.onlyBark) DropMeshes(d); k.built[j] = null; }
     }
 
     // The variants (the system owns them), the plants, and on the old path a renderer for each
     void Plant(Kind k)
     {
-        var variantOf = new int[k.built.Length]; int si = k.species;
+        int si = k.species; bool back = k.asleep; k.asleep = false; k.standing = true;
+        k.variantOf = new int[k.built.Length];
         for (int j = 0; j < k.built.Length; j++)
         {
-            variantOf[j] = -1; var d = k.built[j];
+            k.variantOf[j] = -1; var d = k.built[j];
             if (d == null) continue;
             if (_growSystem)
             {
                 ref var sys = ref _treeSystems[si];
-                sys ??= new ShrubSystem(k.wears, shrubSystemCompute, treeBarkInstancedMaterial, treeLeafInstancedMaterial, shrubTubeMaterial, SettingsFor(si, d))
+                sys ??= new ShrubSystem(k.wears, shrubSystemCompute, treeBarkInstancedMaterial, treeLeafInstancedMaterial, shrubTubeMaterial, SettingsFor(si, k.built, k.trees.Count))
                 {
                     CutBarkTemplate = treeBarkCutMaterial,
                     partMaterial = shrubPartInstancedMaterial,   // flowers and berries; nothing where a plant has none
                     statsCamera = _cam, debugView = _shrubDebug, occlusionCulling = _occlusion,
                 };
-                variantOf[j] = sys.AddVariant(d);
+                k.variantOf[j] = sys.AddVariant(d);
             }
-            if (variantOf[j] < 0) _groveBuilds.Add(d);   // no system took it: the lab destroys its meshes
+            if (k.variantOf[j] < 0) _groveBuilds.Add(d);   // no system took it: the lab destroys its meshes
         }
+        var ids = new List<int>();
         foreach (var (run, rot, j) in k.runs)
         {
             ShrubData d = j >= 0 ? k.built[j] : null;
-            if (d == null) { Debug.LogWarning($"GpuFloraLab: {GpuFloraLayout.TreeName(si)} seed {run.seed} not placed (its build failed, see the exception above)", this); continue; }
+            if (d == null) { if (!back) Debug.LogWarning($"GpuFloraLab: {GpuFloraLayout.TreeName(si)} seed {run.seed} not placed (its build failed, see the exception above)", this); continue; }
             run.data = d;
-            if (variantOf[j] >= 0)
+            if (k.variantOf[j] >= 0)
             {
-                run.variant = variantOf[j];
-                run.inst = _treeSystems[si].AddInstance(variantOf[j], run.pos, rot, run.tree.scale);
-                if (run.inst >= 0) _pictures?.Stand(_treeSystems[si], run.inst, run.variant, run.pos, rot, run.tree.scale);
+                run.variant = k.variantOf[j];
+                run.inst = _treeSystems[si].AddInstance(run.variant, run.pos, rot, run.tree.scale);
+                if (run.inst >= 0) { if (back) ids.Add(run.inst); else _pictures?.Stand(_treeSystems[si], run.inst, run.variant, run.pos, rot, run.tree.scale); }
             }
+            k.pictureFrom = Mathf.Max(k.pictureFrom, PlantPictures.From(d.Height * run.tree.scale));
             if (_growRenderers && !SystemPath) StandAlone(run);
-            _trees.Add(run);
+            if (!back) _trees.Add(run);
         }
+        if (back) _pictures?.Wake(k, _treeSystems[si], ids);
         ApplyShrubPath();
     }
 
     // Threads end after the tree they are at; nobody asks for what they made
     void StopGrowing()
     {
-        foreach (var k in _growing)
+        foreach (var k in _kinds)
         {
+            if (!k.busy) continue;
             k.stop = true;
-            for (int j = 0; j < k.meshed; j++) DropMeshes(k.built[j]);
+            if (!k.onlyBark) for (int j = 0; j < k.meshed; j++) DropMeshes(k.built[j]);
         }
-        _growing.Clear(); _toGrow.Clear(); _growWatch.Reset();
+        _kinds.Clear(); _busy = 0; _growWatch.Reset();
     }
 
     static void DropMeshes(ShrubData d)

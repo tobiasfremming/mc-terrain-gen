@@ -159,14 +159,15 @@ public static class ShrubBuild
 
     // The bark meshes from the build's streams (main thread: Mesh is a Unity object). name: the species', for the mesh
     // name (null = unnamed, as BuildFromSkeleton(createMesh: true) leaves them).
-    public static void CreateMeshes(ShrubData d, string name = null)
+    // near false: without the finest bark (ShrubSystem draws the next one until SetNearBark brings it)
+    public static void CreateMeshes(ShrubData d, string name = null, bool near = true)
     {
         if (d == null || d.BarkGeometry == null) return;
         long t0 = Stopwatch.GetTimestamp();
-        d.Bark = CreateBarkMesh(d.BarkGeometry);
+        d.Bark = near || d.BarkLodGeometry.Length == 0 ? CreateBarkMesh(d.BarkGeometry) : null;
         d.BarkLods = new Mesh[d.BarkLodGeometry.Length];
         for (int l = 0; l < d.BarkLodGeometry.Length; l++) d.BarkLods[l] = CreateBarkMesh(d.BarkLodGeometry[l]);
-        if (name != null) d.Bark.name = "ShrubBark " + name + " #" + d.Seed;
+        if (name != null && d.Bark != null) d.Bark.name = "ShrubBark " + name + " #" + d.Seed;
         long dt = Stopwatch.GetTimestamp() - t0;
         d.Times.mesh += dt;
         d.Times.total += dt;

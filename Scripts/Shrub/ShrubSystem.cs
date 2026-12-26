@@ -1293,24 +1293,8 @@ public sealed class ShrubSystem : IDisposable
         _cells = new GraphicsBuffer(GraphicsBuffer.Target.Structured, cells.Length, 16);
         _cells.SetData(cells);
 
-        // mesh-bark args: per list (index count, 0, start index, base vertex, 0) of its LOD mesh's submesh 0
         int words = _meshLists * DrawWords;
-        var init = new uint[words];
-        _meshVerts = new int[_meshLists];
-        for (int v = 0; v < 2 * _variants.Count; v++)
-            for (int lod = 0; lod < BarkLods; lod++)
-            {
-                Mesh m = BarkMesh(v % _variants.Count, lod);
-                for (int kind = 0; kind < 2; kind++)
-                {
-                    int list = MeshList(v, lod, kind == 1);
-                    if (m == null) continue;
-                    init[list * DrawWords + 0] = m.GetIndexCount(0);
-                    init[list * DrawWords + 2] = m.GetIndexStart(0);
-                    init[list * DrawWords + 3] = m.GetBaseVertex(0);
-                    _meshVerts[list] = m.vertexCount;
-                }
-            }
+        var init = MeshArgs();
         _meshInit = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words, 4);
         _meshInit.SetData(init);
         _meshCounters = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, words, 4);
@@ -1347,8 +1331,43 @@ public sealed class ShrubSystem : IDisposable
     Mesh BarkMesh(int v, int lod)
     {
         var d = _variants[v];
-        if (lod <= 0 || d.BarkLods == null || lod - 1 >= d.BarkLods.Length || d.BarkLods[lod - 1] == null) return d.Bark;
+        if (lod <= 0 || d.BarkLods == null || lod - 1 >= d.BarkLods.Length || d.BarkLods[lod - 1] == null)
+            return d.Bark != null || d.BarkLods == null || d.BarkLods.Length == 0 ? d.Bark : d.BarkLods[0];   // the finest is not here now
         return d.BarkLods[lod - 1];
+    }
+
+    // The finest bark is the largest thing a tree has on the graphics card and is only seen within the first of barkLodDistances: the
+    // owner may build without it (ShrubBuild.CreateMeshes near: false), bring it when somebody comes near, and take it away (null).
+    // The system owns the mesh. Until it is there the next LOD is drawn in its place.
+    public void SetNearBark(int variant, Mesh mesh)
+    {
+        if (_disposed || variant < 0 || variant >= _variants.Count) { DestroyMesh(mesh); return; }
+        var d = _variants[variant]; if (d.Bark == mesh) return;
+        if (mesh == null && (d.BarkLods == null || d.BarkLods.Length == 0 || d.BarkLods[0] == null)) return;   // nothing else to draw
+        DestroyMesh(d.Bark); d.Bark = mesh;
+        if (_meshInit != null && !_variantsDirty) _meshInit.SetData(MeshArgs());
+    }
+
+    // mesh-bark args: per list (index count, 0, start index, base vertex, 0) of its LOD mesh's submesh 0
+    uint[] MeshArgs()
+    {
+        var init = new uint[_meshLists * DrawWords];
+        _meshVerts = new int[_meshLists];
+        for (int v = 0; v < 2 * _variants.Count; v++)
+            for (int lod = 0; lod < BarkLods; lod++)
+            {
+                Mesh m = BarkMesh(v % _variants.Count, lod);
+                for (int kind = 0; kind < 2; kind++)
+                {
+                    int list = MeshList(v, lod, kind == 1);
+                    if (m == null) continue;
+                    init[list * DrawWords + 0] = m.GetIndexCount(0);
+                    init[list * DrawWords + 2] = m.GetIndexStart(0);
+                    init[list * DrawWords + 3] = m.GetBaseVertex(0);
+                    _meshVerts[list] = m.vertexCount;
+                }
+            }
+        return init;
     }
 
     void RecomputeBounds()

@@ -105,8 +105,12 @@ down; `GpuFloraLayoutTests` checks them. The Python plan does not know the areas
 ### Built as you come near (2026-12-26, `GpuFloraLab.Grow.cs`)
 Trees and shrubs are no longer built at Play. A kind is built in the background when you are within `growDistance` (trees 150 m, bushes
 90 m) of one of its plants, nearest first, `growThreads` (3) at a time; its meshes are made one tree a frame. The Console says how long a
-batch took, the longest step on the main thread and the memory scripts use; F1 says how many kinds wait. What is built stays.
+batch took, the longest step on the main thread and the memory in use; F1 says how many kinds stand, sleep and wait.
 `ShrubData.LetGoOfBark` then gives the bark's arrays and the meshes' own copies back (about 20 MB for a big tree).
+Graphics memory (4 GB on the user's card): the finest bark, the largest thing a tree has there, is only loaded while you are within some
+25-45 m of one (`ShrubSystem.SetNearBark`; the next LOD is drawn until it is there). A kind whose plants are all far-off pictures
+sleeps (`farKindsSleep`): its system goes, the pictures stay (`PlantPictures.Sleep / Wake`), and it is built again when you are back
+within 10 m of where the pictures begin. O, P, J and Shift+C hide sleeping kinds too; Shift+F3 (no pictures) wakes those near you.
 The tropics' floor is a picture of fallen leaves drawn at Play (`Litter`). Pale threads and dark specks in the air are the wind's
 ribbons and leaves (G), not plants.
 

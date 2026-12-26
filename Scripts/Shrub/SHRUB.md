@@ -355,6 +355,12 @@ leaflets on both sides of the piece of stalk before it. No volume twigs, no leaf
 `ShrubJoint.Query` was half of a big tree's building time; it now works out each ring's side once and big trees take about a third
 less in all. The meshes are the same to the bit (digests of 14 plants, all bark LODs). `BakeFew` reads each leaf once: bamboo 1.7 s -> 0.5 s.
 
+### Less graphics memory (2026-12-26; not yet run in Unity)
+Estimated for the 121 PlantBook kinds of GpuFloraLab, all loaded: 1.8 GB, of it finest bark 745 MB, drawn-leaf records 319, lists 194,
+wind 192, coarser bark 217, leaf and segment records 153. `CreateMeshes(near: false)` + `SetNearBark` keep the finest bark away until
+somebody is near; `PlantPictures.Sleep / Wake` let a system go while its pictures stand. Both are the owner's choice: other scenes are
+as before. In the tropics' view the estimate is now 1.1 GB, at the start 0.1 GB.
+
 ### Leaf blobs (2026-12-26; dense trees, and shadows of many shrubs)
 In Unity since 2026-12-26 (beech, box); the user liked them. `ShrubBuildSettings.leafBlobs` (`PlantBook`: `.Blobs(size)`) builds the crown a second time as at most 160 lumpy balls round its leaves
 (`ShrubBlobs`; records, mesh and lists of the volume cores, plus `CoreShape`: radius, baked shade, density, normal per vertex). For crowns one cannot see through;
