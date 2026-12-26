@@ -36,6 +36,28 @@ Shader "MarchingCubes/Rock"
         _EdgeWear ("Edge wear lightening", Range(0, 1)) = 0.4
         _DetailScale ("Detail noise scale (object space)", Float) = 6
         _DetailStrength ("Detail noise strength", Range(0, 0.5)) = 0.15
+        [Header(Warped rock (a rock type, by place))]
+        [NoScaleOffset] _WarpedTex ("Pattern masks (Tools~/RockTextures/bake.py)", 2D) = "gray" {}
+        [NoScaleOffset] [Normal] _WarpedNormal ("Warped rock normal", 2D) = "bump" {}
+        _WarpedChance ("How much of a fitting biome is this rock (0 = none, 1 = all)", Range(0, 1)) = 0
+        _WarpedPatch ("Size of the areas (m)", Range(10, 1000)) = 160
+        _WarpedSchemeA ("Scheme 1-4, 0 = none: Sand, Canyon, Alien, Frost", Vector) = (1, 2, 0, 0)
+        _WarpedSchemeB ("Scheme: Dolomite, Mountain, Desert Mtn, Pebble Canyon", Vector) = (4, 3, 2, 2)
+        _Warped1Light ("1 brown: light", Color) = (1, 1, 1, 1)
+        _Warped1Mid ("1 brown: middle", Color) = (0.647, 0.490, 0.349, 1)
+        _Warped1Dark ("1 brown: dark", Color) = (0.158, 0.183, 0.180, 1)
+        _Warped2Light ("2 red sandstone: light", Color) = (1, 0.86, 0.68, 1)
+        _Warped2Mid ("2 red sandstone: middle", Color) = (0.78, 0.43, 0.27, 1)
+        _Warped2Dark ("2 red sandstone: dark", Color) = (0.30, 0.13, 0.10, 1)
+        _Warped3Light ("3 grey: light", Color) = (0.95, 0.97, 1, 1)
+        _Warped3Mid ("3 grey: middle", Color) = (0.53, 0.53, 0.52, 1)
+        _Warped3Dark ("3 grey: dark", Color) = (0.17, 0.19, 0.22, 1)
+        _Warped4Light ("4 pale limestone: light", Color) = (1, 0.98, 0.93, 1)
+        _Warped4Mid ("4 pale limestone: middle", Color) = (0.80, 0.74, 0.65, 1)
+        _Warped4Dark ("4 pale limestone: dark", Color) = (0.46, 0.43, 0.41, 1)
+        _WarpedTile ("Tile size (m)", Range(0.2, 20)) = 3
+        _WarpedNormalStrength ("Bump strength", Range(0, 3)) = 1
+        _WarpedBiomeTint ("Colour: 0 = the texture's own, 1 = the biome's rock colour", Range(0, 1)) = 0.25
         [HideInInspector] _RockFadeEye ("Distance fade eye (the scatter's viewer, set per draw by PlantScatter)", Vector) = (0, 0, 0, 0)
         [HideInInspector] _RockFadeEnd ("Distance fade end (m; 0 = no fade, set per draw by PlantScatter)", Float) = 0
         [HideInInspector] _CaveTexture ("Terrain layer texture (caves: dripstones; 1 = on, set per draw)", Float) = 0
@@ -126,6 +148,16 @@ Shader "MarchingCubes/Rock"
         half _EdgeWear;
         float _DetailScale;
         half _DetailStrength;
+        half _WarpedChance;
+        float _WarpedPatch;
+        float4 _WarpedSchemeA, _WarpedSchemeB;
+        half4 _Warped1Light, _Warped1Mid, _Warped1Dark;
+        half4 _Warped2Light, _Warped2Mid, _Warped2Dark;
+        half4 _Warped3Light, _Warped3Mid, _Warped3Dark;
+        half4 _Warped4Light, _Warped4Mid, _Warped4Dark;
+        float _WarpedTile;
+        half _WarpedNormalStrength;
+        half _WarpedBiomeTint;
         float _RockFadeEnd;
         float4 _RockFadeEye;
         half _CaveV;   // caves Task 7: sky visibility of this draw (CaveDripstones), 1 elsewhere
@@ -271,6 +303,8 @@ Shader "MarchingCubes/Rock"
                 nointerpolation float3 tabDomSteep : TEXCOORD8;
                 nointerpolation float3 tabSecFlat  : TEXCOORD9;
                 nointerpolation float3 tabSecSteep : TEXCOORD10;
+                nointerpolation float4 axisX : TEXCOORD12;        // the rock's x and y axes in the world, length = its scale; w = warped rock scheme
+                nointerpolation float3 axisY : TEXCOORD13;
                 half4  vcol       : COLOR;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
@@ -348,6 +382,56 @@ Shader "MarchingCubes/Rock"
                 return c.z * lerp(float3(1, 1, 1), saturate(p - 1.0), c.y);
             }
 
+            // ---- warped rock texture: the user's domain-warp shader, baked still and seamless ----
+
+            TEXTURE2D(_WarpedTex);
+            TEXTURE2D(_WarpedNormal);
+            SAMPLER(sampler_WarpedTex);
+            #define WARPED_MEAN_MASKS half3(0.4526h, 0.7281h, 0.4776h)   // printed by bake.py
+
+            // The rock type of a place: 0 = not this rock, else its colour scheme 1-4. By biome style, in patches of
+            // _WarpedPatch metres, so neighbouring rocks are the same rock.
+            float RockWarpedScheme(int style, float3 pivot)
+            {
+                float k = style < 4 ? _WarpedSchemeA[max(style, 0)] : (style < 8 ? _WarpedSchemeB[style - 4] : 0.0);
+                float r = RockVNoise3(pivot / max(_WarpedPatch, 1.0)) * 0.7 + RockVNoise3(pivot * 2.7 / max(_WarpedPatch, 1.0) + 31.7) * 0.3;
+                // the noise gathers round 0.5: stretch it so the share is about _WarpedChance
+                return _WarpedChance > 0.999 || smoothstep(0.2, 0.8, r) < _WarpedChance ? k : 0.0;
+            }
+
+            // pattern()'s colour mix, in display space as on Shadertoy
+            half3 RockWarpedColour(half3 m, int scheme)
+            {
+                half3 a = scheme == 1 ? _Warped1Light.rgb : (scheme == 2 ? _Warped2Light.rgb : (scheme == 3 ? _Warped3Light.rgb : _Warped4Light.rgb));
+                half3 b = scheme == 1 ? _Warped1Mid.rgb : (scheme == 2 ? _Warped2Mid.rgb : (scheme == 3 ? _Warped3Mid.rgb : _Warped4Mid.rgb));
+                half3 c = scheme == 1 ? _Warped1Dark.rgb : (scheme == 2 ? _Warped2Dark.rgb : (scheme == 3 ? _Warped3Dark.rgb : _Warped4Dark.rgb));
+                return SRGBToLinear(lerp(lerp(m.r * LinearToSRGB(a), LinearToSRGB(b), m.g), LinearToSRGB(c), m.b));
+            }
+
+            // Triplanar in the rock's own axes, in metres, so it neither swims nor stretches with the rock's size.
+            // p, dpx, dpy: rock-space metres and their screen derivatives; nR: the normal in the same axes.
+            void RockWarpedSurface(float3 p, float3 dpx, float3 dpy, float3 nR, out half3 masks, out float3 nOut)
+            {
+                float3 w = pow(abs(nR), 4.0);
+                w /= max(w.x + w.y + w.z, 1e-4);
+                masks = 0;
+                float3 d = 0;
+                [loop] for (int a = 0; a < 3; a++)
+                {
+                    float wa = a == 0 ? w.x : (a == 1 ? w.y : w.z);
+                    if (wa < 0.02) continue;
+                    float2 uv = a == 0 ? p.zy : (a == 1 ? p.xz : p.xy);
+                    float2 gx = a == 0 ? dpx.zy : (a == 1 ? dpx.xz : dpx.xy);
+                    float2 gy = a == 0 ? dpy.zy : (a == 1 ? dpy.xz : dpy.xy);
+                    masks += (half3)(wa * SAMPLE_TEXTURE2D_GRAD(_WarpedTex, sampler_WarpedTex, uv, gx, gy).rgb);
+                    float3 t = UnpackNormal(SAMPLE_TEXTURE2D_GRAD(_WarpedNormal, sampler_WarpedTex, uv, gx, gy));
+                    float2 s = wa * t.xy / max(t.z, 0.2);
+                    d += a == 0 ? float3(0, s.y, s.x) : (a == 1 ? float3(s.x, 0, s.y) : float3(s.xy, 0));
+                }
+                d -= nR * dot(d, nR);   // bumps tilt the normal, never shorten it
+                nOut = normalize(nR + d * _WarpedNormalStrength);
+            }
+
             Varyings Vert(Attributes v)
             {
                 Varyings o = (Varyings)0;
@@ -362,6 +446,7 @@ Shader "MarchingCubes/Rock"
                 o.positionOS = v.positionOS.xyz;
                 float4x4 m = GetObjectToWorldMatrix();
                 o.pivotWS = m._m03_m13_m23;
+                o.axisY = m._m01_m11_m21;
                 o.fade = RockFadeAt(GetObjectToWorldMatrix()._m03_m13_m23);
                 o.fogFactor = ComputeFogFactor(o.positionCS.z);
 
@@ -370,6 +455,7 @@ Shader "MarchingCubes/Rock"
                 int domStyle, domCover;
                 MC_BiomeTableColoursAt(o.pivotWS, mixFlat, mixSteep, domFlat, domSteep, domStyle, domCover, secFlat, secSteep);
                 o.tabMixFlat = float4((float3)mixFlat, (float)domCover);
+                o.axisX = float4(m._m00_m10_m20, RockWarpedScheme(domStyle, o.pivotWS));
                 o.tabMixSteep = (float3)mixSteep;
                 o.tabDomFlat = (float3)domFlat;
                 o.tabDomSteep = (float3)domSteep;
@@ -421,6 +507,24 @@ Shader "MarchingCubes/Rock"
                 // object-space detail (does not swim)
                 float detail = RockFbm3F(pOS * _DetailScale + h1 * 37.0, fp * _DetailScale);
                 col *= 1.0h + (half)(detail - 0.5) * 2.0h * _DetailStrength;
+
+                // --- warped rock, where the place has this rock type ---
+                float3 warpDx = ddx(pOS), warpDy = ddy(pOS);   // before the branch
+                int scheme = (int)round(i.axisX.w);
+                [branch] if (scheme > 0 && _CaveTexture < 0.5h)
+                {
+                    // rock scales are uniform, so x and y give the whole frame
+                    float size = max(length(i.axisX.xyz), 1e-4), k = size / max(_WarpedTile, 0.01);
+                    float3 ax = i.axisX.xyz / size, ay = normalize(i.axisY), az = cross(ax, ay);
+                    float3 nR = float3(dot(n, ax), dot(n, ay), dot(n, az));
+                    half3 masks;
+                    float3 nT;
+                    RockWarpedSurface(pOS * k + h2 * 7.0, warpDx * k, warpDy * k, nR, masks, nT);
+                    half3 tex = RockWarpedColour(masks, scheme);
+                    half3 own = tex * (half)lerp(_ValueRange.x, _ValueRange.y, h0.x);
+                    col = lerp(own, col * clamp(tex / max(RockWarpedColour(WARPED_MEAN_MASKS, scheme), 0.01h), 0.0h, 3.0h), _WarpedBiomeTint);
+                    n = normalize(ax * nT.x + ay * nT.y + az * nT.z);
+                }
 
                 // --- mode: two-tone / banded / streaked / plain ---
                 float mode = h1.x;
