@@ -1,0 +1,501 @@
+// A 3D fluid that burns, in a small box round a fire. Scripts/Fire/FireFluid3D.cs runs the kernels; Scripts/Fire/FIRE.md says why.
+// The method is GPU Gems 3, chapter 30 (advect, forces, pressure, project), written anew; radiative cooling and expansion after Nguyen, Fedkiw and Jensen 2002.
+//   Velocity on a coarse grid, gas (fuel, heat, smoke) on a finer one. Fuel is lost at a constant rate, so thin parts vanish first: tongues get points.
+//   Open sides and top: pressure 0, the wind blows in. The floor is a wall when _Floor > 0.5. Solids: a signed distance, < 0 inside.
+#pragma kernel CSNoise
+#pragma kernel CSSolids
+#pragma kernel CSStart
+#pragma kernel CSShift
+#pragma kernel CSShiftPressure
+#pragma kernel CSAdvectVelocity
+#pragma kernel CSCurl
+#pragma kernel CSForces
+#pragma kernel CSDivergence
+#pragma kernel CSPressure
+#pragma kernel CSProject
+#pragma kernel CSRest
+#pragma kernel CSGasPredict
+#pragma kernel CSGasCorrect
+#pragma kernel CSGasPredictTiles
+#pragma kernel CSGasCorrectTiles
+#pragma kernel CSTilesClear
+#pragma kernel CSTiles
+#pragma kernel CSSeen
+#pragma kernel CSLiveAll
+#pragma kernel CSMeasureClear
+#pragma kernel CSMeasure
+#pragma kernel CSRiseStart
+#pragma kernel CSRiseAdvect
+#pragma kernel CSRiseCurl
+#pragma kernel CSRiseForces
+#pragma kernel CSRiseDivergence
+#pragma kernel CSRisePressure
+#pragma kernel CSRiseProject
+#pragma kernel CSRiseRest
+#pragma kernel CSRisePredict
+#pragma kernel CSRiseCorrect
+#pragma kernel CSRiseSeen
+#pragma kernel CSRiseLight
+#pragma kernel CSRiseMeasure
+#pragma kernel CSRiseMeasureClear
+
+#define WIND_NO_BASE   // its textures are bound by hand
+#include "../Compute/WindCommon.hlsl"
+#include "FireCommon.hlsl"
+
+#define MAX_SOLIDS 48
+#define MAX_EMITTERS 48
+#define MEASURE_HEAD 16
+
+Texture3D<float4> _Vel, _Gas, _GasNew, _Curl, _Rest, _From;
+Texture3D<float> _Flags; RWTexture3D<float> _FlagsOut, _LiveOut;
+StructuredBuffer<uint> _TileList; RWStructuredBuffer<uint> _TileListOut, _TileCount;     // x y z of a tile, 10 bits each; top bit: write zeros. Count: 3 words for the dispatch
+Texture3D<float> _Pressure, _Divergence, _Solid;
+Texture3D<float2> _Noise;
+RWTexture3D<float4> _Out4;
+RWTexture3D<float> _Out1;
+RWTexture3D<float2> _Out2;
+RWStructuredBuffer<uint> _Measure;    // red light, red x position (box uvw), x 4096; the wind outside, x 256; green, blue, x 4096; unused; [8] smoke that leaves the box a second, x 256, [9-11] x its place (box uvw), [12-13] x its distance squared from the box's upright middle line, and from its floor (m^2); from MEASURE_HEAD on the wind that reaches each emitter, x 256
+
+float _Dt, _FireTime;
+float _Floor;
+float4 _BoxAt;           // xyz world position of the box's corner
+float4 _WindOwn;         // xyz a wind besides the scene's (m/s, 10 m up), w the ground's height above the box's corner
+float4 _WindWent;        // xyz how far that wind has blown (m): carries its gusts, so they do not jump when the wind changes
+float4 _WindShape;       // x share of the scene's wind, y gustiness, z 1 / gust size (m), w exponent of the wind's rise with height
+float4 _Shelter; float _ShelterScene;   // share of the wind left by what stands to windward outside the box, 0.15, 0.5, 1 and 1.8 m above the ground; whether the scene's own wind needs it too
+float4 _Lift;            // x acceleration of the hottest gas (m/s^2), y swirl given back, z top speed (m/s), w weight of smoke
+float4 _Push;            // xyz a gust that takes hold of all the air in the box at once (m/s, 2 m up), w its speed
+float4 _Burn;            // x fuel lost per s, y heat per fuel, z radiative cooling (/s at heat 1), w other cooling (/s)
+float4 _Burn2;           // x smoke per fuel, y smoke lost per s, z expansion (/s), w extra loss of fuel where wind tears at the flame
+float4 _Turb;            // x turbulence (m/s^2), y its size (1/m)
+float4 _Blow;            // xyz the wind at the flames (m/s), w its speed: what follows from it is 0 in calm air
+float4 _Blown;           // xyz how far the gas has gone with it (m), wrapped to the noise
+float4 _Tear;            // in wind: x stirring (share of speed^2 / size), y how unevenly the gas burns, z cooling of stretched gas, w share of the source that is blown off
+int _Colour;
+float _Over;
+int3 _ShiftBy; int _ShiftFill; float3 _ShiftAdd; int3 _ShiftSize, _FromSize;
+int _SolidCount, _EmitterCount; float _EmitSpeed;    // how fast the burning patches move on (m/s)
+float4 _SolidA[MAX_SOLIDS], _SolidB[MAX_SOLIDS];      // a capsule: xyz end, w radius; xyz other end
+float4 _EmitA[MAX_EMITTERS], _EmitB[MAX_EMITTERS];    // xyz end, w radius; xyz other end, w how much of it burns 0..1
+float4 _EmitC[MAX_EMITTERS];                          // x depth of the burning skin (m), y 1 / size of the burning patches (1/m), z speed of the gas that leaves it (m/s), w only its upper side 0..1
+
+float3 CellAt(int3 id) { return (id + 0.5) * _Cell; }
+bool Outside(int3 p) { return any(p < 0) || any(p >= _N); }
+bool Wall(int3 p) { return p.y < 0 ? _Floor > 0.5 : Outside(p) ? false : _Solid[p] < 0.0; }
+
+float Capsule(float3 p, float3 a, float3 b, out float along)
+{
+    float3 ab = b - a, ap = p - a;
+    along = saturate(dot(ap, ab) / max(1e-8, dot(ab, ab)));
+    return length(ap - ab * along);
+}
+
+// ---- noise, once: 64^3, repeats. r two octaves of gradient noise, g a third, finer one with another seed; about -1..1
+uint3 Pcg(uint3 v) { v = v * 1664525u + 1013904223u; v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y; v ^= v >> 16u; v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y; return v; }
+float Grad(int3 c, float3 f, int per, uint seed)
+{
+    uint3 h = Pcg((uint3)c % (uint)per + seed * 131u);
+    float3 g = (h & 0xffffu) / 32767.5 - 1.0;
+    return dot(g * rsqrt(max(dot(g, g), 1e-4)), f);
+}
+float Perlin(float3 u, int per, uint seed)
+{
+    float3 x = u * per; int3 i = (int3)floor(x); float3 f = x - i, w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float4 a, b; 
+    a.x = Grad(i, f, per, seed); a.y = Grad(i + int3(1, 0, 0), f - float3(1, 0, 0), per, seed); a.z = Grad(i + int3(0, 1, 0), f - float3(0, 1, 0), per, seed); a.w = Grad(i + int3(1, 1, 0), f - float3(1, 1, 0), per, seed);
+    b.x = Grad(i + int3(0, 0, 1), f - float3(0, 0, 1), per, seed); b.y = Grad(i + int3(1, 0, 1), f - float3(1, 0, 1), per, seed); b.z = Grad(i + int3(0, 1, 1), f - float3(0, 1, 1), per, seed); b.w = Grad(i + int3(1, 1, 1), f - float3(1, 1, 1), per, seed);
+    float4 z = lerp(a, b, w.z); float2 y = lerp(z.xy, z.zw, w.y); return 1.4 * lerp(y.x, y.y, w.x);
+}
+[numthreads(4, 4, 4)]
+void CSNoise(uint3 id : SV_DispatchThreadID)
+{
+    float3 u = (id + 0.5) / 64.0;
+    _Out2[id] = float2(Perlin(u, 5, 1u) + 0.45 * Perlin(u, 11, 2u), Perlin(u, 9, 3u) + 0.5 * Perlin(u, 19, 4u));
+}
+float NoiseAt(float3 u) { return _Noise.SampleLevel(fire_linear_repeat_sampler, u, 0.0).x; }
+// Smoke thins out over the upper part of the box and a good way in from its sides, per metre it goes there, and unevenly: no line where the box ends. Per second.
+float SmokeLeaves(float3 p, float3 v)
+{
+    float3 o = (_BoxAt.xyz + p) * 0.45 - float3(_Blown.x, 0.5 * _FireTime + _Blown.y, _Blown.z) * 0.45; float n = NoiseAt(o * 0.5) + 0.5 * NoiseAt(o.zxy * 1.3 + 0.4);
+    float2 w = min(p.xz, _Box.xz - p.xz) / (0.30 * min(_Box.x, _Box.z)); float up = smoothstep(0.42, 0.92, p.y / _Box.y + 0.22 * n), out_ = smoothstep(1.0, 0.1, min(w.x, w.y) + 0.5 * n);
+    return (0.4 + length(v)) * (7.0 / max(0.5, 0.4 * _Box.y) * up + 9.0 * out_ * out_);
+}
+
+// ---- wind: the scene's at the fire, and one of the fire's own; slower near the ground
+float ShelterAt(float y)
+{
+    float s = lerp(_Shelter.x, _Shelter.y, saturate((y - 0.15) / 0.35)); s = lerp(s, _Shelter.z, saturate((y - 0.5) / 0.5)); s = lerp(s, _Shelter.w, saturate((y - 1.0) / 0.8)); return lerp(s, 1.0, saturate(y - 1.8));
+}
+float3 WindAt(float3 p)
+{
+    float3 at = _BoxAt.xyz + p; float shelter = ShelterAt(p.y - _WindOwn.w);
+    float3 w = WindSample(at).xyz * _WindShape.x * lerp(1.0, shelter, _ShelterScene);
+    float own = length(_WindOwn.xyz) * shelter;
+    if (own > 0.0)
+    {
+        // gusts are carried by the wind itself
+        float3 g = (at - _WindWent.xyz) * _WindShape.z;
+        float n = NoiseAt(g * 0.2) , m = NoiseAt(g.zxy * 0.2 + 0.37);
+        float3 d = normalize(_WindOwn.xyz);
+        w += d * own * max(0.0, 1.0 + _WindShape.y * 1.6 * n) + float3(-d.z, 0.0, d.x) * (own * 0.8 * _WindShape.y * m);
+    }
+    return w * pow(saturate((p.y - _WindOwn.w + 0.03) * 0.5), _WindShape.w);
+}
+
+[numthreads(4, 4, 4)]
+void CSSolids(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _N)) return;
+    float3 p = CellAt(id); float d = 10.0, t;
+    for (int i = 0; i < _SolidCount; i++) d = min(d, Capsule(p, _SolidA[i].xyz, _SolidB[i].xyz, t) - _SolidA[i].w);
+    _Out1[id] = d;
+}
+
+// _ShiftFill: 0 nothing, 1 the wind, 2 its own place
+float4 Fresh(float3 p) { return _ShiftFill == 1 ? float4(WindAt(p), 0.0) : _ShiftFill == 2 ? float4(p, 0.0) : 0.0; }
+[numthreads(4, 4, 4)]
+void CSStart(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _ShiftSize)) return;
+    _Out4[id] = Fresh((id + 0.5) * _Box / _ShiftSize);
+}
+// The box moves by whole cells, or a box of another size takes over: the gas stays where it is.
+[numthreads(4, 4, 4)]
+void CSShift(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _ShiftSize)) return;
+    int3 q = (int3)id + _ShiftBy;
+    _Out4[id] = any(q < 0) || any(q >= _FromSize) ? Fresh((id + 0.5) * _Box / _ShiftSize) : _From[q] + float4(_ShiftAdd, 0.0);
+}
+[numthreads(4, 4, 4)]
+void CSShiftPressure(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _N)) return;
+    int3 q = (int3)id + _ShiftBy;
+    _Out1[id] = any(q < 0) || any(q >= _FromSize) ? 0.0 : _Pressure[q];
+}
+
+// ---- velocity
+float4 VelocitySpin(float3 p) { return _Vel.SampleLevel(fire_linear_clamp_sampler, BoxUv(p), 0.0); }     // w: how fast it turns, 1/s
+float3 VelocityAt(float3 p) { return _Vel.SampleLevel(fire_linear_clamp_sampler, BoxUv(p), 0.0).xyz; }
+float3 BackTrace(float3 p) { float3 v = VelocityAt(p); return p - _Dt * VelocityAt(p - 0.5 * _Dt * v); }
+
+// Catmull-Rom from 8 linear reads: keeps small whirls that a linear read wears down. Held within the nearest cells' range.
+float3 SharpVelocity(float3 p)
+{
+    float3 q = p / _Cell - 0.5, i = floor(q), f = q - i;
+    float3 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    float3 s = 1.0 / _N, c0 = (i - 0.5) * s, c12 = (i + 0.5 + w2 / w12) * s, c3 = (i + 2.5) * s;
+    #define AT(x, y, z) _Vel.SampleLevel(fire_linear_clamp_sampler, float3(x, y, z), 0.0).xyz
+    float3 mid = AT(c12.x, c12.y, c12.z); float wm = w12.x * w12.y * w12.z;
+    float3 sum = mid * wm; float all = wm, w;
+    w = w0.x * w12.y * w12.z; sum += w * AT(c0.x, c12.y, c12.z); all += w;   w = w3.x * w12.y * w12.z; sum += w * AT(c3.x, c12.y, c12.z); all += w;
+    w = w12.x * w0.y * w12.z; sum += w * AT(c12.x, c0.y, c12.z); all += w;   w = w12.x * w3.y * w12.z; sum += w * AT(c12.x, c3.y, c12.z); all += w;
+    w = w12.x * w12.y * w0.z; sum += w * AT(c12.x, c12.y, c0.z); all += w;   w = w12.x * w12.y * w3.z; sum += w * AT(c12.x, c12.y, c3.z); all += w;
+    float3 plain = AT((q.x + 0.5) * s.x, (q.y + 0.5) * s.y, (q.z + 0.5) * s.z), v = sum / all, room = 0.35 * abs(plain) + 0.15;
+    #undef AT
+    return clamp(v, plain - room, plain + room);
+}
+
+[numthreads(4, 4, 4)]
+void CSAdvectVelocity(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _N)) return;
+    if (_Solid[id] < 0.0) { _Out4[id] = 0.0; return; }
+    float3 p = CellAt(id), q = BackTrace(p);
+    bool out_ = any(q.xz < 0.0) || any(q.xz > _Box.xz) || q.y > _Box.y || q.y < 0.0 && _Floor < 0.5;
+    _Out4[id] = float4(out_ ? WindAt(clamp(q, 0.0, _Box)) : SharpVelocity(clamp(q, 0.5 * _Cell, _Box - 0.5 * _Cell)), 0.0);
+}
+
+// Walls are smooth: the flow slides along them. Outside: as here.
+float3 VelNext(int3 p, float3 here, float3 n) { return Wall(p) ? here - 2.0 * n * dot(n, here) : Outside(p) ? here : _Vel[p].xyz; }
+void Around(int3 id, float3 c, out float3 l, out float3 r, out float3 b, out float3 t, out float3 k, out float3 f)
+{
+    l = VelNext(id - int3(1, 0, 0), c, float3(1, 0, 0)); r = VelNext(id + int3(1, 0, 0), c, float3(1, 0, 0));
+    b = VelNext(id - int3(0, 1, 0), c, float3(0, 1, 0)); t = VelNext(id + int3(0, 1, 0), c, float3(0, 1, 0));
+    k = VelNext(id - int3(0, 0, 1), c, float3(0, 0, 1)); f = VelNext(id + int3(0, 0, 1), c, float3(0, 0, 1));
+}
+
+[numthreads(4, 4, 4)]
+void CSCurl(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _N)) return;
+    float3 l, r, b, t, k, f; Around(id, _Vel[id].xyz, l, r, b, t, k, f);
+    float3 g = 0.5 / _Cell;
+    float3 w = float3((t.z - b.z) * g.y - (f.y - k.y) * g.z, (f.x - k.x) * g.z - (r.z - l.z) * g.x, (r.y - l.y) * g.x - (t.x - b.x) * g.y);
+    _Out4[id] = _Solid[id] < 0.0 ? 0.0 : float4(w, length(w));
+}
+float Spin(int3 p) { return _Curl[clamp(p, 0, _N - 1)].w; }
+
+[numthreads(4, 4, 4)]
+void CSForces(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _N)) return;
+    if (_Solid[id] < 0.0) { _Out4[id] = 0.0; return; }
+    float3 p = CellAt(id), v = _Vel[id].xyz; float4 w = _Curl[id];
+    float4 gas = _Gas.SampleLevel(fire_linear_clamp_sampler, BoxUv(p), 0.0);
+    float3 n = float3(Spin(id + int3(1, 0, 0)) - Spin(id - int3(1, 0, 0)), Spin(id + int3(0, 1, 0)) - Spin(id - int3(0, 1, 0)), Spin(id + int3(0, 0, 1)) - Spin(id - int3(0, 0, 1))) / _Cell;
+    n *= rsqrt(max(dot(n, n), 1e-6));
+    float hot = saturate(gas.y * 4.0);
+    float3 a = _Lift.y * _Cell.x * cross(n, w.xyz) * (0.35 + 0.65 * hot);
+    a.y += _Lift.x * gas.y - _Lift.w * gas.z;
+    // the small stirring that air always has, where it is hot
+    float3 q = p * _Turb.y; q.y -= _FireTime * 0.9;
+    a += _Turb.x * hot * float3(NoiseAt(q), 0.4 * NoiseAt(q.yzx + 0.31), NoiseAt(q.zxy + 0.67));
+    // wind breaks up what it carries, the more the faster it is; the whirls go with it
+    [branch] if (_Blow.w > 0.05 && hot > 0.0)
+    {
+        float3 o = (_BoxAt.xyz + p - _Blown.xyz) * _Turb.y;
+        a += min(120.0, _Tear.x * _Blow.w * _Blow.w * 5.0 * _Turb.y) * hot * float3(NoiseAt(o + 0.13), NoiseAt(o.yzx + 0.41), NoiseAt(o.zxy + 0.77));
+    }
+    v += _Dt * a;
+    // what leaves burning things
+    for (int i = 0; i < _EmitterCount; i++)
+    {
+        float t, d = Capsule(p, _EmitA[i].xyz, _EmitB[i].xyz, t) - _EmitA[i].w, k = saturate(1.0 - d / (_EmitC[i].x + _Cell.x)) * _EmitB[i].w;
+        v.y += k * max(0.0, _EmitC[i].z - v.y) * min(1.0, 8.0 * _Dt);
+    }
+    [branch] if (_Push.w > 0.1) v.xz += (_Push.xz * pow(saturate((p.y - _WindOwn.w + 0.03) * 0.5), _WindShape.w) - v.xz) * min(1.0, 14.0 * _Dt * saturate(_Push.w * 0.4));
+    // near the open sides the wind has its way
+    float side = min(min(p.x, _Box.x - p.x), min(p.z, _Box.z - p.z)) / (3.0 * _Cell.x);
+    v = lerp(v, WindAt(p), saturate(1.0 - side) * min(1.0, 4.0 * _Dt));
+    float s2 = dot(v, v) / (_Lift.z * _Lift.z);
+    v = (asuint(s2) & 0x7F800000u) == 0x7F800000u ? 0.0 : v * rsqrt(sqrt(1.0 + s2 * s2));     // the bits, not isnan: the compiler takes that away
+    _Out4[id] = float4(v, 0.0);
+}
+
+// ---- pressure: what flows into a cell must flow out, but for the gas that swells as it burns
+[numthreads(4, 4, 4)]
+void CSDivergence(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _N)) return;
+    float3 l, r, b, t, k, f; Around(id, _Vel[id].xyz, l, r, b, t, k, f);
+    float4 gas = _Gas.SampleLevel(fire_linear_clamp_sampler, BoxUv(CellAt(id)), 0.0);
+    float swell = _Burn2.z * smoothstep(0.05, 0.4, gas.x);
+    _Out1[id] = _Solid[id] < 0.0 ? 0.0 : dot(float3(r.x - l.x, t.y - b.y, f.z - k.z), 0.5 / _Cell) - swell;
+}
+
+// Red-black over-relaxation in place: half the cells a dispatch. Starts from the last step's pressure.
+[numthreads(4, 4, 4)]
+void CSPressure(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = int3(tid.x * 2 + ((tid.y + tid.z + (uint)_Colour) & 1u), tid.yz);
+    if (any(id >= _N)) return;
+    if (_Solid[id] < 0.0) { _Out1[id] = 0.0; return; }
+    float3 w = 1.0 / (_Cell * _Cell); float sum = 0.0, all = 0.0, here = _Out1[id];
+    [unroll] for (int a = 0; a < 3; a++)
+        [unroll] for (int s = -1; s <= 1; s += 2)
+        {
+            int3 q = id; q[a] += s;
+            if (Wall(q)) continue;
+            all += w[a]; if (!Outside(q)) sum += w[a] * _Out1[q];
+        }
+    _Out1[id] = all > 0.0 ? lerp(here, (sum - _Divergence[id]) / all, _Over) : 0.0;
+}
+float PressureNext(int3 p, float here) { return Wall(p) ? here : Outside(p) ? 0.0 : _Pressure[p]; }
+
+[numthreads(4, 4, 4)]
+void CSProject(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _N)) return;
+    float c = _Pressure[id];
+    float3 g = float3(PressureNext(id + int3(1, 0, 0), c) - PressureNext(id - int3(1, 0, 0), c), PressureNext(id + int3(0, 1, 0), c) - PressureNext(id - int3(0, 1, 0), c), PressureNext(id + int3(0, 0, 1), c) - PressureNext(id - int3(0, 0, 1), c)) * 0.5 / _Cell;
+    _Out4[id] = _Solid[id] < 0.0 ? 0.0 : float4(_Vel[id].xyz - g, _Curl[id].w);
+}
+
+// ---- the detail's places
+[numthreads(4, 4, 4)]
+void CSRest(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _N)) return;
+    float3 q = BackTrace(CellAt(id)), c = clamp(q, 0.5 * _Cell, _Box - 0.5 * _Cell);
+    // w: 0 good .. 1 pulled so long by the flow that the noise there would be finer than a cell of the picture
+    int3 lo = max(id - 1, 0), hi = min(id + 1, _N - 1);
+    float3 x = (_Rest[int3(hi.x, id.yz)].xyz - _Rest[int3(lo.x, id.yz)].xyz) / ((hi.x - lo.x) * _Cell.x), y = (_Rest[int3(id.x, hi.y, id.z)].xyz - _Rest[int3(id.x, lo.y, id.z)].xyz) / ((hi.y - lo.y) * _Cell.y), z = (_Rest[int3(id.xy, hi.z)].xyz - _Rest[int3(id.xy, lo.z)].xyz) / ((hi.z - lo.z) * _Cell.z);
+    float pulled = sqrt(max(dot(x, x), max(dot(y, y), dot(z, z))));
+    _Out4[id] = float4(_Rest.SampleLevel(fire_linear_clamp_sampler, BoxUv(c), 0.0).xyz + (q - c), smoothstep(2.5, 6.0, pulled));
+}
+
+// ---- the gas
+int3 GasSize() { return _N * _Fine; }
+int3 TileSize() { return (int3)((uint3)(_N * _Fine) / 4u); }
+void Predict(int3 id)
+{
+    int3 n = GasSize(); if (any(id >= n)) return;
+    float3 q = BackTrace((id + 0.5) * _Box / n);
+    _Out4[id] = any(q.xz < 0.0) || any(q.xz > _Box.xz) || q.y > _Box.y ? 0.0 : _Gas.SampleLevel(fire_linear_clamp_sampler, BoxUv(q), 0.0);
+}
+
+// MacCormack's second half: how far off the way there and back is, taken off again; held within the cells it came from. Then it burns.
+float4 Correct(int3 id)
+{
+    int3 n = GasSize();
+    float3 h = _Box / n, p = (id + 0.5) * h, q = BackTrace(p); float4 v = VelocitySpin(p);
+    float4 g = _GasNew[id];
+    float solid = _Solid.SampleLevel(fire_linear_clamp_sampler, BoxUv(p), 0.0);
+    [branch] if (g.x + g.y + g.z > 1e-4 && all(q > h) && all(q < _Box - h))
+    {
+        float4 back = _GasNew.SampleLevel(fire_linear_clamp_sampler, BoxUv(p + (p - q)), 0.0);
+        int3 b = (int3)floor(q / h - 0.5); float4 lo = 1e9, hi = -1e9;
+        [unroll] for (int i = 0; i < 8; i++) { float4 s = _Gas[b + int3(i & 1, i >> 1 & 1, i >> 2)]; lo = min(lo, s); hi = max(hi, s); }
+        g = clamp(g + 0.5 * (_Gas[id] - back), lo, hi);
+    }
+    // burning
+    // it burns as fast as air gets in: in wind faster where the flow shears (the outside: so it tapers) and unevenly (so it tears, instead of all going out at one distance)
+    float wind = length(v.xz), blows = saturate(_Blow.w * 0.4), shear = v.w * 0.02, rate = 1.0;
+    [branch] if (blows > 0.0 && g.x > 0.0)
+    {
+        float3 o = (_BoxAt.xyz + p - _Blown.xyz) * _Turb.y;
+        rate = exp2(blows * _Tear.y * (NoiseAt(o * 1.3 + 0.2) + 0.7 * NoiseAt(o.zxy * 3.1 + 0.6))) * lerp(1.0, 0.45 + shear, 0.6 * blows);
+    }
+    // off the ground: a small smooth flame would otherwise run out of fuel at one height, as if cut. The pattern goes with the wind, or it stands there as upright fingers;
+    // and in strong wind the gas burns up before the box ends.
+    [branch] if (_Floor < 0.5 && g.x > 0.0) { float3 o = (_BoxAt.xyz + p - 1.4 * _Blown.xyz) * 1.6; o.y -= 2.4 * _FireTime; rate = max(rate, 0.55 * _Blow.w / (0.6 * min(_Box.x, _Box.z) * _Burn.x)); rate *= exp2(1.1 * (NoiseAt(o) + 0.7 * NoiseAt(o.zxy * 2.3 + 0.3))); }
+    float lost = min(g.x, _Dt * _Burn.x * (1.0 + _Burn2.w * (1.0 - 0.7 * blows) * wind) * rate);
+    g.x -= lost;
+    g.y += _Burn.y * lost;
+    float t2 = g.y * g.y;
+    g.y -= min(g.y, _Dt * (_Burn.z * t2 * t2 / (1.0 + _Dt * _Burn.z * t2 * g.y * 3.0) + _Burn.w * (1.0 + _Tear.z * blows * shear) * g.y));
+    g.z = (g.z + _Burn2.x * lost * smoothstep(0.45, 0.0, g.x)) * exp(-_Dt * _Burn2.y);
+    // thins out before the open sides and the top, or a flame in the wind ends as if cut
+    float3 side = min(p, _Box - p) / (4.0 * _Cell); float leave = saturate(1.0 - min(min(side.x, side.z), (_Box.y - p.y) / (4.0 * _Cell.y)));
+    g.xyz *= exp(-60.0 * _Dt * leave * leave);
+    [branch] if (g.z > 0.002) g.z *= exp(-_Dt * SmokeLeaves(p, v.xyz));
+    // burning skins
+    for (int i = 0; i < _EmitterCount; i++)
+    {
+        float along, d = Capsule(p, _EmitA[i].xyz, _EmitB[i].xyz, along) - _EmitA[i].w; float4 c = _EmitC[i];
+        [branch] if (d < c.x && d > -0.5 * _Cell.x)
+        {
+            float3 at = lerp(_EmitA[i].xyz, _EmitB[i].xyz, along); float up = (p.y - at.y) / max(1e-3, _EmitA[i].w + max(d, 0.0));
+            float3 u = (_BoxAt.xyz + p) * c.y; u.y -= _FireTime * _EmitSpeed * c.y; u -= 0.12 * _Blown.xyz * c.y;
+            float patch = NoiseAt(u * 0.2) * 0.75 + NoiseAt(u * 0.43 + 0.5) * 0.35, burns = _EmitB[i].w * (1.0 - _Tear.w * blows);
+            float k = smoothstep(-0.12, 0.12, patch + (burns * 2.0 - 1.0) * 0.62) * smoothstep(c.x, 0.55 * c.x, d) * lerp(1.0, smoothstep(-0.35, 0.35, up), c.w) * step(1e-3, burns);
+            // little burns at the sawn ends
+            float3 ab = _EmitB[i].xyz - _EmitA[i].xyz; float whole = dot(ab, ab), past = whole > 1e-4 ? abs(dot(p - _EmitA[i].xyz, ab) / whole - 0.5) - 0.5 : 0.0; k *= lerp(1.0, 0.4, smoothstep(0.2 * _EmitA[i].w, 0.6 * _EmitA[i].w, past * sqrt(whole)));
+            g.x = max(g.x, k); g.y = max(g.y, 0.55 * k);
+        }
+    }
+    if (solid < -0.25 * _Cell.x) g = 0.0;
+    g = min(max(g, 0.0), float4(1.0, 2.0, 8.0, 1.0));
+    return (asuint(g.x + g.y + g.z) & 0x7F800000u) == 0x7F800000u ? 0.0 : g;
+}
+
+// Tiles of 4 cells of gas. _Flags: 1 where the last step left gas worth keeping. Before the gas moves, CSTiles lists the tiles that it can reach or that burn;
+// only those are computed. One that falls empty is written as zeros twice more, once for each texture of the pair.
+groupshared uint gsGas;
+void Flag(int3 id, float4 g, uint i, uint3 group)
+{
+    if (i == 0) gsGas = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (g.x > 0.002 || g.y > 0.015 || g.z > 0.005) { uint o; InterlockedOr(gsGas, 1u, o); }
+    GroupMemoryBarrierWithGroupSync();
+    if (i == 0) _FlagsOut[group] = gsGas;
+}
+[numthreads(4, 4, 4)]
+void CSGasPredict(uint3 id : SV_DispatchThreadID) { if (all((int3)id < GasSize())) Predict(id); }
+[numthreads(4, 4, 4)]
+void CSGasCorrect(uint3 id : SV_DispatchThreadID, uint i : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    float4 g = 0.0; if (all((int3)id < GasSize())) { g = Correct(id); _Out4[id] = g; }
+    Flag(id, g, i, group);
+}
+uint3 Tile(uint code) { return uint3(code & 0x3FFu, code >> 10 & 0x3FFu, code >> 20 & 0x3FFu); }
+[numthreads(4, 4, 4)]
+void CSGasPredictTiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID)
+{
+    uint code = _TileList[group.x]; int3 id = Tile(code) * 4 + at;
+    if (code >> 31) _Out4[id] = 0.0; else Predict(id);
+}
+[numthreads(4, 4, 4)]
+void CSGasCorrectTiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint i : SV_GroupIndex)
+{
+    uint code = _TileList[group.x]; uint3 tile = Tile(code); int3 id = tile * 4 + at; float4 g = 0.0;
+    [branch] if (!(code >> 31)) g = Correct(id);
+    _Out4[id] = g; Flag(id, g, i, tile);
+}
+bool GasNear(float3 u, int3 tiles)
+{
+    int3 c = (int3)floor(u * tiles); bool any_ = false;
+    [loop] for (uint k = 0; k < 27; k++) { int3 q = c + (int3)uint3(k % 3u, k / 3u % 3u, k / 9u) - 1; if (all(q >= 0) && all(q < tiles) && _Flags[q] > 0.5) any_ = true; }
+    return any_;
+}
+// Can gas be in this tile a time dt later: by the way the air here has come
+bool Reached(int3 id, float dt)
+{
+    int3 tiles = TileSize(); float3 u = (id + 0.5) / tiles, back = VelocityAt(u * _Box) * dt / _Box;
+    return GasNear(u, tiles) || any(abs(back) * tiles > 0.5) && (GasNear(u - 0.5 * back, tiles) || GasNear(u - back, tiles));
+}
+[numthreads(1, 1, 1)]
+void CSTilesClear() { _TileCount[0] = 0; _TileCount[1] = 1; _TileCount[2] = 1; }
+[numthreads(4, 4, 4)]
+void CSTiles(uint3 id : SV_DispatchThreadID)
+{
+    int3 tiles = TileSize(); if (any((int3)id >= tiles)) return;
+    bool on = Reached(id, _Dt); float3 p = (id + 0.5) * _Box / tiles; float half_ = 0.5 * length(_Box / tiles);
+    for (int i = 0; i < _EmitterCount && !on; i++) { float t; on = Capsule(p, _EmitA[i].xyz, _EmitB[i].xyz, t) - _EmitA[i].w < _EmitC[i].x + half_; }
+    float left = on ? 3.0 : max(0.0, _LiveOut[id] - 1.0); _LiveOut[id] = left;
+    if (left > 0.0) { uint n; InterlockedAdd(_TileCount[0], 1u, n); _TileListOut[n] = id.x | id.y << 10 | id.z << 20 | (on ? 0u : 1u << 31); }
+}
+// After a step of the whole box: every tile may hold gas in either texture
+[numthreads(4, 4, 4)]
+void CSLiveAll(uint3 id : SV_DispatchThreadID) { if (all((int3)id < TileSize())) _LiveOut[id] = 3.0; }
+// For the march: 1 where there may be gas until the next step
+[numthreads(4, 4, 4)]
+void CSSeen(uint3 id : SV_DispatchThreadID) { if (all((int3)id < TileSize())) _Out1[id] = Reached(id, _Dt) ? 1.0 : 0.0; }
+
+// ---- how bright it is and where, for its lamp
+[numthreads(1, 1, 1)]
+void CSMeasureClear()
+{
+    for (uint i = 0; i < MEASURE_HEAD; i++) _Measure[i] = 0;
+    _Measure[4] = (uint)(256.0 * length(WindAt(_EmitterCount > 0 ? lerp(_EmitA[0].xyz, _EmitB[0].xyz, 0.5) : 0.5 * _Box)));
+    // the wind that gets through to each: the mean of the air round it, so what the fire itself draws in from all sides cancels
+    for (int e = 0; e < MAX_EMITTERS; e++)
+    {
+        float3 sum = 0.0;
+        [branch] if (e < _EmitterCount)
+        {
+            float3 a = _EmitA[e].xyz, b = _EmitB[e].xyz; float r = _EmitA[e].w + _EmitC[e].x + 1.5 * _Cell.x;
+            for (uint k = 0; k < 12; k++) { float w = k * 1.5707963; sum += VelocityAt(lerp(a, b, (k / 4u + 0.5) / 3.0) + float3(cos(w) * r, 0.5 * r, sin(w) * r)); }
+        }
+        _Measure[MEASURE_HEAD + e] = (uint)(256.0 * length(sum.xz) / 12.0);
+        // the gas round it: how hot at four places along it (x 4096, two in a word), and from which side (world axes, -1..1 as 0..65535)
+        float4 hot = 0.0; float3 from = 0.0;
+        [branch] if (e < _EmitterCount)
+        {
+            float3 a = _EmitA[e].xyz, b = _EmitB[e].xyz, n = normalize(b - a + float3(1e-5, 0.0, 0.0)), x = normalize(cross(n, abs(n.y) < 0.8 ? float3(0, 1, 0) : float3(1, 0, 0))), y = cross(n, x); float r = _EmitA[e].w + _EmitC[e].x + 0.75 * _Cell.x;
+            for (uint k = 0; k < 24; k++) { uint place = k / 6u; float w = (k % 6u) * 1.0471976; float3 out_ = x * cos(w) + y * sin(w); float h = _Gas.SampleLevel(fire_linear_clamp_sampler, (lerp(a, b, 0.125 + 0.25 * place) + out_ * r) / _Box, 0.0).y; hot += (place == uint4(0, 1, 2, 3)) * (h / 6.0); from += out_ * h; }
+        }
+        float sides = max(1.0, 6.0 * dot(hot, 1.0)); uint4 q = (uint4)min(65535.0, hot * 4096.0); uint3 s = (uint3)((clamp(1.6 * from / sides, -1.0, 1.0) * 0.5 + 0.5) * 65535.0); uint at = MEASURE_HEAD + MAX_EMITTERS + 4 * e;
+        _Measure[at] = q.x | q.y << 16; _Measure[at + 1] = q.z | q.w << 16; _Measure[at + 2] = s.x | s.y << 16; _Measure[at + 3] = s.z;
+    }
+}
+groupshared uint gs[12];
+// The light the flame sends out, by the same band as its picture: red x 4096 in [0], red x place in [1-3], green in [5], blue in [6]. The smoke that the column outside the box (SmokeColumn.cs) takes over in [8-13]
+[numthreads(4, 4, 4)]
+void CSMeasure(uint3 id : SV_DispatchThreadID, uint i : SV_GroupIndex)
+{
+    if (i < 12) gs[i] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all((int3)id < _N))
+    {
+        float3 u = (id + 0.5) / _N; float4 g = _Gas.SampleLevel(fire_linear_clamp_sampler, u, 0.0);
+        [branch] if (g.x > 0.5 * _Colours.z)
+        {
+            float3 l; float soot; Glow(g.x, saturate(g.y), l, soot);
+            uint4 q = (uint4)(4096.0 * min(l.r, 4.0) * float4(1.0, u) + 0.5); uint2 c = (uint2)(4096.0 * min(l.gb, 4.0) + 0.5); uint o;
+            InterlockedAdd(gs[0], q.x, o); InterlockedAdd(gs[1], q.y, o); InterlockedAdd(gs[2], q.z, o); InterlockedAdd(gs[3], q.w, o); InterlockedAdd(gs[4], c.x, o); InterlockedAdd(gs[5], c.y, o);
+        }
+        [branch] if (g.z > 0.004)
+        {
+            float3 p = u * _Box; float2 off = p.xz - 0.5 * _Box.xz; float gone = min(200.0, 256.0 * g.z * SmokeLeaves(p, VelocityAt(p))); uint4 q = (uint4)(gone * float4(1.0, u) + 0.5); uint2 c = (uint2)(gone * float2(dot(off, off), p.y * p.y) + 0.5); uint o;
+            InterlockedAdd(gs[6], q.x, o); InterlockedAdd(gs[7], q.y, o); InterlockedAdd(gs[8], q.z, o); InterlockedAdd(gs[9], q.w, o); InterlockedAdd(gs[10], c.x, o); InterlockedAdd(gs[11], c.y, o);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (i < 12) { uint o; InterlockedAdd(_Measure[i < 4 ? i : i < 6 ? i + 1 : i + 2], gs[i], o); }
+}
+
+#include "FireRise.hlsl"

@@ -1,0 +1,37 @@
+// The smoke's noise, made once: x heaps 0..1 (round, with sharp folds between them), yzw a flow that whirls and never piles up (the curl of three noises), 0.5 is still. Repeats every 64.
+#pragma kernel CSSmokeNoise
+RWTexture3D<unorm float4> _Out2;
+uint Mix(int3 c, uint seed) { uint h = (uint)c.x * 0x8DA6B343u ^ (uint)c.y * 0xD8163841u ^ (uint)c.z * 0xCB1AB31Fu ^ seed * 0x9E3779B9u; h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; return h ^ h >> 15; }
+int3 Wrap(int3 c, int per) { return (int3)((uint3)(c + per * 4) % (uint)per); }
+float Heaps(float3 u, int per, uint seed)
+{
+    float3 x = u * per; int3 i = (int3)floor(x); float3 f = x - i; float best = 9.0;
+    for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int k = -1; k <= 1; k++)
+    {
+        int3 g = int3(k, y, z); uint h = Mix(Wrap(i + g, per), seed); float3 r = g + float3(h & 1023u, h >> 10 & 1023u, h >> 20 & 1023u) / 1023.0 - f; best = min(best, dot(r, r));
+    }
+    return saturate(1.0 - best * 0.95);
+}
+float Value(float3 u, int per, uint seed)
+{
+    float3 x = u * per; int3 i = (int3)floor(x); float3 f = x - i; f = f * f * (3.0 - 2.0 * f); float s = 0.0;
+    for (int k = 0; k < 8; k++) { int3 g = int3(k & 1, k >> 1 & 1, k >> 2); float3 w = lerp(1.0 - f, f, g); s += w.x * w.y * w.z * (Mix(Wrap(i + g, per), seed) >> 8) / 16777215.0; }
+    return s * 2.0 - 1.0;
+}
+float3 Flow(float3 u)
+{
+    const float e = 1.0 / 64.0; float3 d[3];
+    [unroll] for (int i = 0; i < 3; i++)
+    {
+        float3 o = 0.0; o[i] = e; float3 a, b;
+        [unroll] for (uint k = 0; k < 3; k++) { a[k] = Value(u + o, 4, 21u + k) + 0.35 * Value(u + o, 9, 31u + k); b[k] = Value(u - o, 4, 21u + k) + 0.35 * Value(u - o, 9, 31u + k); }
+        d[i] = (a - b) / (2.0 * e);
+    }
+    return float3(d[1].z - d[2].y, d[2].x - d[0].z, d[0].y - d[1].x);
+}
+[numthreads(4, 4, 4)]
+void CSSmokeNoise(uint3 id : SV_DispatchThreadID)
+{
+    float3 u = (id + 0.5) / 64.0, flow = Flow(u), w = u + 0.006 * flow;
+    _Out2[id] = float4(saturate(0.52 * Heaps(w, 4, 1u) + 0.30 * Heaps(w, 9, 2u) + 0.18 * Heaps(w, 19, 3u) + 0.10), saturate(0.5 + flow / 16.0));
+}

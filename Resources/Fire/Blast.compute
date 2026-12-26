@@ -1,0 +1,236 @@
+// The cloud of an explosion as a small fluid (Scripts/Fire/Blast.cs). Everything here is in the blast's own units: length L (the fireball's radius), time T = sqrt(L / g), origin at the charge.
+// So a stick of dynamite and a ton of it run the same cells; only how long the fire lasts, the wind and the ground differ. The box grows and drifts with the cloud: each step
+// looks things up where they were in the last box.
+//   The burst: gas that is made to swell (a source of divergence, Feldman, O'Brien, Arikan 2003). It then rises by its warmth, rolls in and cools.
+#pragma kernel CSBlastStart
+#pragma kernel CSBlastAdvect
+#pragma kernel CSBlastCurl
+#pragma kernel CSBlastForces
+#pragma kernel CSBlastDivergence
+#pragma kernel CSBlastPressure
+#pragma kernel CSBlastProject
+#pragma kernel CSBlastRest
+#pragma kernel CSBlastPredict
+#pragma kernel CSBlastCorrect
+#pragma kernel CSBlastSeen
+#pragma kernel CSBlastLight
+#pragma kernel CSBlastAdd
+#pragma kernel CSBlastLamps
+#pragma kernel CSBlastBurn
+#include "FireSmokeFlow.hlsl"
+
+Texture3D<float4> _BVel, _BCurl, _BRest, _BGas, _BNew;      // gas: x heat 0..1, y soot, z dust of the ground, w what still burns
+Texture3D<float> _BP, _BDiv, _BSeen; Texture3D<float4> _BLitWas;
+Texture2D<float2> _BGround;         // height of the ground and of walls, in units, 0 at the charge; 1 / height of the roof over it, 0 none
+RWTexture3D<float4> _Out4; RWTexture3D<float> _Out1;
+int3 _BN; int _BFine, _BFill, _BColour; float _BDt, _BTime, _BYoung;        // _BYoung: 1 at the bang, falling: dust is torn up by the first gusts
+float4 _BAt, _BAtWas;               // corner, w cell; now and at the last step
+float4 _BGroundAt;                  // corner xz of the height map, z 1 / its size, w height of a ceiling
+float4 _BWind;                      // xyz, w how strongly the first gust sweeps the ground
+float4 _BHow;                       // x swelling (1/T) now, y lift, z swirl, w cooling of what glows
+float4 _BHow2;                      // x dust the wind picks up, y soot that fire makes, z loss, w stirring
+float4 _BSun;                       // xyz to it, w hiding
+float4 _BFlash;                     // xyz to a stroke of lightning, w 1 while there is one
+int _BMores; float4 _BMore[4], _BAdd;  // blasts that join this one, just now swelling: place, how far they reach | how fast (1/T) in _BMoreHow; the one that joins now: place, size against the first
+float4 _BMoreHow[4]; float _BSeed;
+int _BLamps; float _BLampMost; float4 _BLampAt[4], _BLampLight[4], _BLampWay[4];      // lamps near by: place, 1 / reach squared | light at 1 unit, spot | way it shines, spot. Most: no smoke gets more light than this
+float4 _BAxis[3], _BAxisWas[3];     // the box's own x, y, z in the world, now and at the last step: that of a burning crown lies along the way its smoke goes. Speeds and places are the world's; only the cells are turned
+int _BOpen;                         // 1: a steady fire's box (FirePlume): air comes in from below too, and the ground may cut through it anywhere
+int _BFeeds; StructuredBuffer<float4> _BFeed; float4 _BFeedLo, _BFeedHi, _BFeedLook;      // what burns, two each: place, radius | how strongly 0..1, its own number, how far up its flame reaches; all of them lie between Lo and Hi | x how much of the way _BBurn goes to them in a step, y heat, z what still burns there, w how much comes a unit of time
+Texture3D<float> _BBurn;            // how strongly it burns at each place, 0..1: the feeds, followed softly
+float4 _BGrain;                     // x: 1 / the size of whirls, lumps and folds against an explosion's (a steady fire's box may be much wider in its units); y how far the lumps have risen; z hottest; w how much quicker fire cools in a gale
+float4 _BDrift;                     // how far the wind has taken the lumps, x and z; the same for this step alone. _BFeedLo.w: how far they rose in it
+SamplerState blast_linear_clamp_sampler;
+#define SAMPLE(t, u) t.SampleLevel(blast_linear_clamp_sampler, u, 0.0)
+
+float3 BBox() { return _BN * _BAt.w; }
+float3 BToBox(float3 v) { return float3(dot(v, _BAxis[0].xyz), dot(v, _BAxis[1].xyz), dot(v, _BAxis[2].xyz)); }
+float3 BToAir(float3 v) { return v.x * _BAxis[0].xyz + v.y * _BAxis[1].xyz + v.z * _BAxis[2].xyz; }
+float3 BPlace(int3 id) { return _BAt.xyz + BToAir((id + 0.5) * _BAt.w); }
+float3 BPlaceFine(uint3 id) { return _BAt.xyz + BToAir((id + 0.5) * (_BAt.w / _BFine)); }
+float3 BIn(float3 p) { return BToBox(p - _BAt.xyz) / BBox(); }
+float3 BWas(float3 p) { p -= _BAtWas.xyz; return float3(dot(p, _BAxisWas[0].xyz), dot(p, _BAxisWas[1].xyz), dot(p, _BAxisWas[2].xyz)) / (_BN * _BAtWas.w); }
+bool BOut(float3 u) { return any(u < 0.0) || any(u > 1.0); }
+float BHeight(float2 p) { return SAMPLE(_BGround, (p - _BGroundAt.xy) * _BGroundAt.z).x; }
+bool BSolid(float3 p) { float2 h = SAMPLE(_BGround, (p.xz - _BGroundAt.xy) * _BGroundAt.z); return p.y < h.x || p.y * h.y > 1.0 || p.y > _BGroundAt.w; }
+float3 BAir(float3 p) { return _BWind.xyz * pow(saturate((p.y - BHeight(p.xz) + 0.1) * 0.4), 0.25); }
+float3 BBackWas(float3 p) { float3 v = SAMPLE(_BVel, BWas(p)).xyz; return p - _BDt * SAMPLE(_BVel, BWas(p - 0.5 * _BDt * v)).xyz; }
+float3 BBack(float3 p) { float3 v = SAMPLE(_BVel, BIn(p)).xyz; return p - _BDt * SAMPLE(_BVel, BIn(p - 0.5 * _BDt * v)).xyz; }
+float BNoise(float3 p) { return 2.0 * SAMPLE_FLOW(p).x - 1.0; }
+
+[numthreads(4, 4, 4)]
+void CSBlastStart(uint3 id : SV_DispatchThreadID)
+{
+    int3 n = _BFill >= 2 ? _BN * _BFine : _BN; if (any((int3)id >= n)) return; float3 p = _BFill >= 2 ? BPlaceFine(id) : BPlace(id);
+    if (_BFill == 0) { _Out4[id] = float4(p, 0.0); return; }
+    if (_BFill == 1) { _Out4[id] = float4(BAir(p), 0.0); return; }
+    if (_BFill == 3) { _Out4[id] = 0.0; return; }
+    // a lumpy ball of hot gas, and the ground that it tears up
+    float r = length(p), lump = 0.5 * BNoise(p * 0.55 + _BWind.w) + 0.3 * BNoise(p * 1.4 + 0.3), ball = smoothstep(0.56, 0.44, r * (1.0 + 0.6 * lump)), h = p.y - BHeight(p.xz), low = smoothstep(0.28, 0.0, h) * smoothstep(0.85, 0.35, length(p.xz)) * step(0.0, h);
+    _Out4[id] = BSolid(p) ? 0.0 : float4(ball, ball * 0.8, low * _BHow2.x * (0.7 + lump), ball);
+}
+[numthreads(4, 4, 4)]
+void CSBlastAdvect(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _BN)) return; float3 q = BBackWas(BPlace(id)), u = BWas(q); if (BOut(u)) { _Out4[id] = float4(BAir(q), 0.0); return; }
+    // Catmull-Rom from few reads, held near the plain value: keeps the whirls
+    float3 x = u * _BN - 0.5, i = floor(x), f = x - i, w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), m = w1 + w2, s = 1.0 / _BN, a = (i - 0.5) * s, b = (i + 0.5 + w2 / m) * s, c = (i + 2.5) * s;
+    float all = m.x * m.y * m.z, k; float3 sum = SAMPLE(_BVel, b).xyz * all;
+    k = w0.x * m.y * m.z; sum += k * SAMPLE(_BVel, float3(a.x, b.yz)).xyz; all += k; k = w3.x * m.y * m.z; sum += k * SAMPLE(_BVel, float3(c.x, b.yz)).xyz; all += k; k = m.x * w0.y * m.z; sum += k * SAMPLE(_BVel, float3(b.x, a.y, b.z)).xyz; all += k;
+    k = m.x * w3.y * m.z; sum += k * SAMPLE(_BVel, float3(b.x, c.y, b.z)).xyz; all += k; k = m.x * m.y * w0.z; sum += k * SAMPLE(_BVel, float3(b.xy, a.z)).xyz; all += k; k = m.x * m.y * w3.z; sum += k * SAMPLE(_BVel, float3(b.xy, c.z)).xyz; all += k;
+    float3 plain = SAMPLE(_BVel, u).xyz, room = 0.35 * abs(plain) + 0.05; _Out4[id] = float4(clamp(sum / all, plain - room, plain + room), 0.0);
+}
+float3 BV(int3 p) { return BToBox(_BVel[clamp(p, 0, _BN - 1)].xyz); }      // along the box
+[numthreads(4, 4, 4)]
+void CSBlastCurl(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _BN)) return; float g = 0.5 / _BAt.w; float3 x = (BV(id + int3(1, 0, 0)) - BV(id - int3(1, 0, 0))) * g, y = (BV(id + int3(0, 1, 0)) - BV(id - int3(0, 1, 0))) * g, z = (BV(id + int3(0, 0, 1)) - BV(id - int3(0, 0, 1))) * g;
+    float3 c = float3(y.z - z.y, z.x - x.z, x.y - y.x); _Out4[id] = float4(c, length(c));
+}
+// between cells: smooth, or the swirl would build steps along the grid
+float BSpin(int3 p) { return SAMPLE(_BCurl, (p + 0.5 + 0.5 * float3(1.0, 1.0, 1.0)) / _BN).w + SAMPLE(_BCurl, (p + 0.5 - 0.5 * float3(1.0, 1.0, 1.0)) / _BN).w; }
+[numthreads(4, 4, 4)]
+void CSBlastForces(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _BN)) return; float3 p = BPlace(id), v = _BVel[id].xyz; if (BSolid(p)) { _Out4[id] = 0.0; return; } float4 gas = SAMPLE(_BGas, BWas(p));
+    float3 n = float3(BSpin(id + int3(2, 0, 0)) - BSpin(id - int3(2, 0, 0)), BSpin(id + int3(0, 2, 0)) - BSpin(id - int3(0, 2, 0)), BSpin(id + int3(0, 0, 2)) - BSpin(id - int3(0, 0, 2))); n *= rsqrt(max(dot(n, n), 1e-6));
+    float there = saturate(3.0 * (gas.x + gas.y + gas.z)); float3 a = BToAir(cross(n, _BCurl[id].xyz)) * (_BHow.z * _BAt.w * there);
+    a.y += _BHow.y * gas.x - 0.25 * gas.z; float3 q = p * _BGrain.x; q.y -= 0.8 * _BTime; float boil = 0.35 + 1.6 * gas.x;     // hot gas boils
+    a += _BHow2.w * there * boil * ((SAMPLE_FLOW(q * 0.22 + 0.05 * _BTime).yzw - 0.5) * 1.3 + (SAMPLE_FLOW(q * 0.55 + 0.3).yzw - 0.5) * 3.0 + (SAMPLE_FLOW(q * 1.2 + 0.6).yzw - 0.5) * 2.5);
+    // the first gust runs out along the ground
+    float h = p.y - BHeight(p.xz), r = length(p.xz); a.xz += p.xz / max(r, 0.2) * (_BWind.w * smoothstep(0.45, 0.05, h) * smoothstep(0.2, 0.7, r) * smoothstep(3.2, 1.6, r));
+    v += _BDt * a; v *= rsqrt(1.0 + dot(v, v) / 400.0); float3 u = BIn(p), e = min(u, 1.0 - u); float rim = saturate(1.0 - min(min(e.x, e.z), _BOpen ? u.y : 1.0) * 16.0) * min(1.0, 4.0 * _BDt); float3 air = BAir(p);
+    // a steady fire draws in air from all sides: only what would go out through a side is held back
+    [branch] if (_BOpen) { float3 b = BToBox(v - air); b.x = b.x * (u.x - 0.5) > 0.0 ? b.x : 0.0; b.z = b.z * (u.z - 0.5) > 0.0 ? b.z : 0.0; v -= rim * BToAir(b); } else v = lerp(v, air, rim); _Out4[id] = float4(v, 0.0);
+}
+float BFace(int3 q, int axis) { return BSolid(BPlace(clamp(q, 0, _BN - 1))) ? 0.0 : BV(q)[axis]; }
+[numthreads(4, 4, 4)]
+void CSBlastDivergence(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _BN)) return; float3 p = BPlace(id); if (BSolid(p)) { _Out1[id] = 0.0; return; } float d = 0.0;
+    [unroll] for (int a = 0; a < 3; a++) { int3 o = 0; o[a] = 1; d += BFace(id + o, a) - BFace(id - o, a); }
+    float4 g = SAMPLE(_BGas, BWas(p)); float made = _BHow.x * smoothstep(0.1, 0.6, g.w) ; [loop] for (int m = 0; m < _BMores; m++) made += _BMoreHow[m].x * smoothstep(0.1, 0.6, g.w) * smoothstep(1.25, 0.8, length(p - _BMore[m].xyz) / _BMore[m].w);
+    made *= 1.0 + 0.6 * BNoise(p * _BGrain.x * 0.7 + 0.15) + 1.0 * BNoise(p * _BGrain.x * 1.9 + 0.5); _Out1[id] = (d * 0.5 / _BAt.w - max(0.0, made)) * _BAt.w * _BAt.w;
+}
+[numthreads(4, 4, 4)]
+void CSBlastPressure(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = int3(tid.x * 2 + ((tid.y + tid.z + (uint)_BColour) & 1u), tid.yz); if (any(id >= _BN)) return; float sum = 0.0, own = _Out1[id];
+    [unroll] for (int a = 0; a < 3; a++) [unroll] for (int s = -1; s <= 1; s += 2) { int3 q = id; q[a] += s; if (any(q < 0) || any(q >= _BN)) sum += a == 1 && s < 0 && !_BOpen ? own : 0.0; else sum += (a == 1 && s < 0 || _BOpen) && BSolid(BPlace(q)) ? own : _Out1[q]; }
+    _Out1[id] = lerp(own, (sum - _BDiv[id]) / 6.0, 1.7);
+}
+float BPr(int3 q, float own) { if (any(q < 0) || any(q >= _BN)) return q.y < 0 && !_BOpen ? own : 0.0; return BSolid(BPlace(q)) ? own : _BP[q]; }
+[numthreads(4, 4, 4)]
+void CSBlastProject(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _BN)) return; float3 p = BPlace(id); if (BSolid(p)) { _Out4[id] = 0.0; return; } float o = _BP[id];
+    float3 was = BToBox(_BVel[id].xyz), v = was - float3(BPr(id + int3(1, 0, 0), o) - BPr(id - int3(1, 0, 0), o), BPr(id + int3(0, 1, 0), o) - BPr(id - int3(0, 1, 0), o), BPr(id + int3(0, 0, 1), o) - BPr(id - int3(0, 0, 1), o)) * (0.5 / _BAt.w);
+    // nothing goes into the ground or a wall
+    [unroll] for (int a = 0; a < 3; a++) { int3 s = 0; s[a] = v[a] > 0.0 ? 1 : -1; if (BSolid(BPlace(id + s))) v[a] = 0.0; }
+    float3 round_ = (BV(id + int3(1, 0, 0)) + BV(id - int3(1, 0, 0)) + BV(id + int3(0, 1, 0)) + BV(id - int3(0, 1, 0)) + BV(id + int3(0, 0, 1)) + BV(id - int3(0, 0, 1))) / 6.0; v += 0.04 * (round_ - was); v = BToAir(v);     // against a chequered pattern
+    _Out4[id] = (asuint(dot(v, v)) & 0x7F800000u) == 0x7F800000u ? 0.0 : float4(v, 0.0);
+}
+
+// ---- from here on _BVel is of the new box; gas and places are of the last one
+[numthreads(4, 4, 4)]
+void CSBlastRest(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _BN)) return; float3 q = BBack(BPlace(id)), u = BWas(q), c = clamp(u, 0.5 / _BN, 1.0 - 0.5 / _BN); int3 at = clamp((int3)(c * _BN), 1, _BN - 2); float g = 0.5 / _BAtWas.w;
+    float3 x = (_BRest[at + int3(1, 0, 0)].xyz - _BRest[at - int3(1, 0, 0)].xyz) * g, y = (_BRest[at + int3(0, 1, 0)].xyz - _BRest[at - int3(0, 1, 0)].xyz) * g, z = (_BRest[at + int3(0, 0, 1)].xyz - _BRest[at - int3(0, 0, 1)].xyz) * g;
+    _Out4[id] = float4(SAMPLE(_BRest, c).xyz + ((u.x - c.x) * _BN.x * _BAxisWas[0].xyz + (u.y - c.y) * _BN.y * _BAxisWas[1].xyz + (u.z - c.z) * _BN.z * _BAxisWas[2].xyz) * _BAtWas.w, smoothstep(2.5, 6.0, sqrt(max(dot(x, x), max(dot(y, y), dot(z, z))))));
+}
+// Where it burns: flames that stand on their clumps, each flickering a little by itself.
+[numthreads(4, 4, 4)]
+void CSBlastBurn(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _BN)) return; float3 p = BPlace(id), u = BWas(p); float left = 1.0;
+    [branch] if (all(p > _BFeedLo.xyz) && all(p < _BFeedHi.xyz)) [loop] for (int f = 0; f < _BFeeds; f++)
+    {
+        float4 a = _BFeed[2 * f], b = _BFeed[2 * f + 1]; float3 d = p - a.xyz; d.y *= d.y > 0.0 ? 1.0 / b.z : 1.3; float r = dot(d, d) / (a.w * a.w); [branch] if (r < 1.0) left *= 1.0 - (1.0 - r) * (1.0 - r) * b.x * (1.0 + 0.45 * BNoise(float3(0.37 * b.y, 0.55 * _BTime, 0.11 * b.y)));
+    }
+    float was = BOut(u) ? 0.0 : SAMPLE(_BBurn, u); _Out1[id] = lerp(was, 1.0 - left, _BFeedLook.x);
+}
+bool BNear(float3 p) { return _BFeeds > 0 && all(p > _BFeedLo.xyz) && all(p < _BFeedHi.xyz); }
+bool BEmpty(float3 p) { return !BNear(p) && SAMPLE(_BSeen, BWas(p)) < 1e-3 && p.y - BHeight(p.xz) > 0.35; }
+[numthreads(4, 4, 4)]
+void CSBlastPredict(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _BN * _BFine)) return; float3 p = BPlaceFine(id); [branch] if (BEmpty(p)) { _Out4[id] = 0.0; return; } float3 u = BWas(BBack(p)); _Out4[id] = BOut(u) ? 0.0 : SAMPLE(_BGas, u);
+}
+[numthreads(4, 4, 4)]
+void CSBlastCorrect(uint3 id : SV_DispatchThreadID)
+{
+    int3 n = _BN * _BFine; if (any((int3)id >= n)) return; float3 p = BPlaceFine(id); [branch] if (BEmpty(p)) { _Out4[id] = 0.0; return; }
+    float4 g = _BNew[id]; float3 q = BBack(p), u = BWas(q), there = BIn(2.0 * p - q), at = BIn(p);
+    [branch] if (dot(g, 1.0) > 1e-4 && !BOut(u) && !BOut(there))
+    {
+        float4 back = SAMPLE(_BNew, there), lo = 1e9, hi = -1e9; int3 b = (int3)floor(u * n - 0.5); [unroll] for (int i = 0; i < 8; i++) { float4 s = _BGas[clamp(b + int3(i & 1, i >> 1 & 1, i >> 2), 0, n - 1)]; lo = min(lo, s); hi = max(hi, s); }
+        g = clamp(g + 0.5 * (SAMPLE(_BGas, BWas(p)) - back), lo, hi);
+    }
+    // where two fireballs swell against each other a thin cold wall would stand between them: what has fire on both sides fills up
+    [branch] if (_BMores > 0)
+    {
+        float close = 0.0; [loop] for (int m = 0; m < _BMores; m++) close = max(close, smoothstep(3.2, 1.8, length(p - _BMore[m].xyz) / _BMore[m].w)); float4 fill = 0.0;
+        [branch] if (close > 0.0) { [unroll] for (int k = 0; k < 2; k++) { float r = (k ? 5.0 : 2.5) * _BAt.w / _BFine; [unroll] for (int a = 0; a < 3; a++) { float3 o = 0.0; o[a] = r; if (a != 1) o[2 - a] = k ? 0.7 * r : 0.0; fill = max(fill, min(SAMPLE(_BGas, BWas(q + o)), SAMPLE(_BGas, BWas(q - o)))); } } g = lerp(g, max(g, fill), min(1.0, 14.0 * _BDt) * close); }
+    }
+    float height = p.y - BHeight(p.xz); if (BSolid(p)) { _Out4[id] = 0.0; return; } float3 v = SAMPLE(_BVel, at).xyz;
+    // a steady fire: gas comes out of what burns in lumps that rise, now here, now there; so billows form there and roll up
+    // In a gale the air goes further in a step than a flame is wide: put in all at once, the gas would stand in a row of equal puffs. So it is put in along the way it has gone since, the oldest first, and what is older has cooled for longer.
+    float3 went = float3(_BWind.x, 0.0, _BWind.z); float ww = dot(went, went); went *= ww > 1e-6 ? _BDt * saturate(dot(v, went) / ww) : 0.0; float cell = _BAt.w / _BFine; int parts = _BFeeds > 0 && dot(went, went) > 0.36 * cell * cell ? 5 : 1; float cools = exp(-_BDt * _BGrain.w / parts);
+    [branch] if (!BNear(p)) g.x *= exp(-_BDt * _BGrain.w);
+    else [loop] for (int part = parts - 1; part >= 0; part--)
+    {
+        g.x *= cools; float ago = parts > 1 ? (part + 0.5) / parts : 0.0; float3 from = p - went * ago; float burn = SAMPLE(_BBurn, BIn(from)); [branch] if (burn > 0.01)
+        {
+            // drawn out upwards, with gaps between: thin tongues where little burns, closed only where much does. The gaps drift with the wind
+            float3 q2 = from * _BGrain.x; q2.xz -= _BDrift.xy - _BDrift.zw * ago; q2.y -= _BGrain.y - _BFeedLo.w * ago; q2.y *= 0.4; float lump = 0.6 * BNoise(q2 * 1.1 + 0.2) + 0.7 * BNoise(q2 * 2.9 + 0.7), in_ = saturate((lump + 1.3 * burn - 0.78) * 2.4);
+            float4 to = in_ * float4(_BFeedLook.y * (0.78 + 0.3 * burn + 0.25 * lump), 0.05, 0.0, _BFeedLook.z); g = max(g, lerp(g, max(g, to), 1.0 - exp(-_BDt / parts * in_ * _BFeedLook.w)));
+        }
+    }
+    // what still burns keeps it hot for a while and turns to soot; hot gas glows its heat away quickly, warm gas slowly
+    float burnt = g.w * (1.0 - exp(-_BDt * 1.4 * _BHow.w)); g.w -= burnt; g.x = min(max(g.x, _BGrain.z), g.x + 0.75 * burnt); g.y += _BHow2.y * burnt; float t2 = g.x * g.x; g.x -= min(g.x, _BDt * (1.6 * _BHow.w * t2 * t2 / (1.0 + _BDt * 5.0 * _BHow.w * t2 * g.x) + 0.09 * g.x));
+    // fast air over the ground lifts dust, unevenly
+    float fast = length(v.xz - _BWind.xz * 0.5); [branch] if (height < 1.6 * _BAt.w && _BHow2.x > 0.0) g.z += _BDt * _BHow2.x * 2.4 * smoothstep(0.8, 2.8, fast) * _BYoung * saturate(1.0 + 1.6 * BNoise(p * 1.1 + 0.4)) * saturate(1.2 - g.z);
+    float3 e = min(at, 1.0 - at); float gone = _BHow2.z + (0.5 + length(v)) * 2.5 * smoothstep(0.10, 0.01, min(min(e.x, e.z), 1.0 - at.y)); g.yzw *= exp(-_BDt * float3(gone, gone + 0.32, gone)); g.x *= exp(-_BDt * (gone - _BHow2.z)); _Out4[id] = max(g, 0.0);
+}
+[numthreads(4, 4, 4)]
+void CSBlastSeen(uint3 id : SV_DispatchThreadID)
+{
+    int3 n = _BN * _BFine; if (any((int3)id * 4 >= n)) return; float most = 0.0; [loop] for (int z = -1; z < 3; z++) [loop] for (int y = -1; y < 3; y++) [loop] for (int x = -1; x < 3; x++) { float4 g = SAMPLE(_BGas, (id * 4.0 + 2.0 * float3(x, y, z) + 1.0) / n); most = max(most, g.x + g.y + g.z); } _Out1[id] = most;
+}
+// x what is left of the sun's light, y of the sky's, w of the lightning's; z light of the fire inside, which soaks through the smoke from cell to cell
+[numthreads(4, 4, 4)]
+void CSBlastLight(uint3 tid : SV_DispatchThreadID)
+{
+    int3 id = tid; if (any(id >= _BN)) return; float3 box = BBox(), at = (id + 0.5) / _BN; float a = 0.0, b = 0.0, d = 0.6 * _BAt.w, t = 0.0;
+    [loop] for (int i = 0; i < 7; i++) { float3 u = at + BToBox(_BSun.xyz) * (t + 0.5 * d) / box; if (BOut(u)) break; float4 g = SAMPLE(_BGas, u); a += d * (g.y + g.z); t += d; d *= 1.45; }
+    d = 0.8 * _BAt.w; t = 0.0; [loop] for (int j = 0; j < 4; j++) { float3 u = at + BToBox(float3(0.0, t + 0.5 * d, 0.0)) / box; if (BOut(u)) break; float4 g = SAMPLE(_BGas, u); b += d * (g.y + g.z); t += d; d *= 1.8; }
+    float3 w = BWas(BPlace(id)), s = 1.0 / _BN; float glow = 0.0; [branch] if (!BOut(w)) { [unroll] for (int k = 0; k < 3; k++) { float3 o = 0.0; o[k] = s[k]; glow += SAMPLE(_BLitWas, w + o).z + SAMPLE(_BLitWas, w - o).z; } }
+    float4 own = SAMPLE(_BGas, at); float h = max(0.0, own.x - 0.22); glow = glow / 6.0 * 0.95 / (1.0 + 0.10 * _BSun.w * _BAt.w * (own.y + own.z)); glow = max(glow, 6.0 * h * h);
+    float f = 0.0; [branch] if (_BFlash.w > 0.0) { d = 0.6 * _BAt.w; t = 0.0; [loop] for (int l = 0; l < 7; l++) { float3 u = at + BToBox(_BFlash.xyz) * (t + 0.5 * d) / box; if (BOut(u)) break; float4 g = SAMPLE(_BGas, u); f += d * (g.y + g.z); t += d; d *= 1.45; } }
+    _Out4[id] = float4(exp(-_BSun.w * a), exp(-0.55 * _BSun.w * b), glow, exp(-_BSun.w * f));
+}
+// Light of the lamps near by that is left at a cell, all of them together: lost with distance and in the smoke on the way. Only where there is smoke.
+[numthreads(4, 4, 4)]
+void CSBlastLamps(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _BN)) return; float3 at = (id + 0.5) / _BN, s = 1.0 / _BN, box = BBox(), p = BPlace(id), sum = 0.0; float seen = 0.0; [unroll] for (int c = 0; c < 8; c++) seen = max(seen, SAMPLE(_BSeen, at + s * (float3(c & 1, c >> 1 & 1, c >> 2) * 2.0 - 1.0)));
+    [branch] if (seen > 0.002) [loop] for (int i = 0; i < _BLamps; i++)
+    {
+        float3 l = _BLampAt[i].xyz - p; float dd = max(dot(l, l), 1e-6), far = sqrt(dd), edge = saturate(1.0 - dd * dd * _BLampAt[i].w * _BLampAt[i].w), spot = saturate(_BLampLight[i].w - _BLampWay[i].w * dot(l, _BLampWay[i].xyz) / far); l /= far;
+        float3 e = _BLampLight[i].rgb * (edge * edge * spot * spot * 0.75 / (dd * (1.0 + 0.04 * dd) + 0.25)); [branch] if (max(e.r, max(e.g, e.b)) < 0.002 * _BLampMost) continue;
+        float a = 0.0, d = 0.6 * _BAt.w, t = 0.0; [loop] for (int j = 0; j < 7 && t < far; j++) { float go = min(d, far - t); float3 u = at + BToBox(l) * (t + 0.5 * go) / box; if (BOut(u)) break; float4 g = SAMPLE(_BGas, u); a += go * (g.y + g.z); t += d; d *= 1.45; }
+        float left = exp(-_BSun.w * a); sum += e * (0.8 * left + 0.2 * sqrt(sqrt(left)));
+    }
+    _Out4[id] = float4(sum * (0.65 * _BLampMost / (0.65 * _BLampMost + max(sum.r, max(sum.g, sum.b)))), 0.0);
+}
+// another charge goes off in the same cloud: its ball of hot gas and the ground it tears up. All in the box of now
+[numthreads(4, 4, 4)]
+void CSBlastAdd(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int3)id >= _BN * _BFine)) return; float4 g = _BGas[id]; float3 p = BPlaceFine(id); if (BSolid(p)) { _Out4[id] = 0.0; return; }
+    float3 q = (p - _BAdd.xyz) / _BAdd.w; float r = length(q), lump = 0.5 * BNoise(q * 0.55 + _BSeed) + 0.3 * BNoise(q * 1.4 + 0.3), ball = smoothstep(0.56, 0.44, r * (1.0 + 0.6 * lump)), h = (p.y - BHeight(p.xz)) / _BAdd.w, low = smoothstep(0.28, 0.0, h) * smoothstep(0.85, 0.35, length(q.xz)) * step(abs(q.y), 1.2);
+    // the smoke already there takes fire again where the new ball comes through: else the two push a dark wall up between them
+    float again = smoothstep(1.9, 0.8, r * (1.0 + 0.9 * lump)) * saturate(2.5 * g.y); g.x = max(g.x, 0.85 * again); g.w = max(g.w, 0.30 * again);
+    _Out4[id] = max(g, float4(ball, ball * 0.8, low * _BHow2.x * (0.7 + lump), ball));
+}

@@ -1,0 +1,133 @@
+// The picture of a fire: a march through its box (Scripts/Fire/FireRenderer.cs, Scripts/Fire/FIRE.md).
+//   Sharp from a coarse grid: the glow is a thin band of the FUEL value, not a density. Between two samples the fuel runs from one value to another; the
+//   light of all values it passes is known beforehand (_Table holds the running sum), so a sheet thinner than a step still has its full light and a clean edge.
+//   Fine detail moves the fuel value up and down before the table is read. It is looked up at the gas's own place (_Rest0/1), so it never slides through the flame.
+#pragma kernel CSTable
+#pragma kernel CSMarch
+#include "FireCommon.hlsl"
+
+#define TABLE_X 256
+#define TABLE_Y 16
+
+Texture3D<float4> _Gas, _Vel, _Rest0, _Rest1;
+Texture3D<float> _Seen;      // 0: no gas in this tile (4 cells of gas) until the next step
+Texture3D<float2> _Noise;
+Texture2D<float4> _Table;
+Texture2D<float> _FireDepth;         // the camera's
+RWTexture2D<float4> _TableOut, _FireOut;
+RWTexture2D<float> _FireFarOut;      // eye depth the march stopped at
+
+float4 _Detail;      // x how far it moves the fuel value, y 1 / size (1/m), z weight of phase 0, w of phase 1
+float4 _DetailAt;    // xyz the box's corner in the noise's own tile (m), w s since the last step of the fluid
+float4 _SmokeLight;  // rgb what smoke sends to the eye by the light of the sky
+float4 _SmokeLamp, _SmokeLampLight;     // the fire's own light on it, as on the column outside (FireSmoke.hlsl): place from the box's corner, and light x colour
+// Of a candela at the fire, what lights its smoke; as SmokeColumn.FireLight.
+float SmokeFireLight(float3 to) { float d = dot(to, to), k = saturate(1.0 - d / 16.0); return k * k / (1.6 * d + 2.2); }
+float4 _Look2;       // x a step, in cells of the gas; y how much neighbouring pixels' steps are set off 0..1
+float4 _Eye;         // the camera from the box's corner (m); w steps at most
+float4 _RayO, _RayX, _RayY;     // a pixel's ray (1 along the view axis) = O + X px + Y py, px py whole pixels of the full picture
+float4 _DepthParams; // eye depth = 1 / (x d + y); w the depth of the empty sky
+int4 _Rect;          // xy the first full pixel, zw size of the output
+int _Scale; uint _Frame;
+float _Leap;                    // 1: leap over empty tiles
+float _DetailMove, _Smooth;     // m the detail pushes the flame about; 1 = read the gas smoothly
+
+[numthreads(1, 16, 1)]
+void CSTable(uint3 id : SV_DispatchThreadID)
+{
+    float heat = id.y / (TABLE_Y - 1.0); float4 sum = 0.0;
+    for (uint x = 0; x < TABLE_X; x++)
+    {
+        _TableOut[uint2(x, id.y)] = sum;                       // up to the value x / (TABLE_X - 1)
+        float3 l; float s;
+        [unroll] for (int k = 0; k < 4; k++) { Glow((x + (k + 0.5) / 4.0) / (TABLE_X - 1.0), heat, l, s); sum += float4(l, s) / (4.0 * (TABLE_X - 1.0)); }
+    }
+}
+float4 Sum(float f, float heat) { return _Table.SampleLevel(fire_linear_clamp_sampler, float2((saturate(f) * (TABLE_X - 1.0) + 0.5) / TABLE_X, (saturate(heat) * (TABLE_Y - 1.0) + 0.5) / TABLE_Y), 0.0); }
+// the mean light and soot of all values between a and b
+float4 Between(float a, float b, float heat)
+{
+    float m = 0.5 * (a + b), r = max(0.004, 0.5 * abs(a - b));
+    return (Sum(m + r, heat) - Sum(m - r, heat)) / (2.0 * r);
+}
+
+// rg about -1..1, carried by the gas
+float2 DetailAt(float3 u)
+{
+    float2 n = 0.0;
+    [branch] if (_Detail.z > 0.01) { float4 r = _Rest0.SampleLevel(fire_linear_clamp_sampler, u, 0.0); n += _Detail.z * (1.0 - r.w) * _Noise.SampleLevel(fire_linear_repeat_sampler, (r.xyz + _DetailAt.xyz) * _Detail.y, 0.0); }
+    [branch] if (_Detail.w > 0.01) { float4 r = _Rest1.SampleLevel(fire_linear_clamp_sampler, u, 0.0); n += _Detail.w * (1.0 - r.w) * _Noise.SampleLevel(fire_linear_repeat_sampler, (r.xyz + _DetailAt.xyz) * _Detail.y + 0.37, 0.0); }
+    return n;
+}
+// Smooth (cubic B-spline) read from 8 linear ones: a linear read shows the grid as flat facets and square corners.
+float4 Smooth(float3 u)
+{
+    float3 n = _N * _Fine, q = u * n - 0.5, i = floor(q), f = q - i, g = 1.0 - f;
+    float3 w0 = g * g * g / 6.0, w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f), w2 = 2.0 / 3.0 - 0.5 * g * g * (2.0 - g), w3 = f * f * f / 6.0;
+    float3 a = w0 + w1, b = w2 + w3, p = (i - 0.5 + w1 / a) / n, r = (i + 1.5 + w3 / b) / n;
+    #define G(x, y, z) _Gas.SampleLevel(fire_linear_clamp_sampler, float3(x, y, z), 0.0)
+    return a.z * (a.y * (a.x * G(p.x, p.y, p.z) + b.x * G(r.x, p.y, p.z)) + b.y * (a.x * G(p.x, r.y, p.z) + b.x * G(r.x, r.y, p.z)))
+         + b.z * (a.y * (a.x * G(p.x, p.y, r.z) + b.x * G(r.x, p.y, r.z)) + b.y * (a.x * G(p.x, r.y, r.z) + b.x * G(r.x, r.y, r.z)));
+    #undef G
+}
+
+[numthreads(8, 8, 1)]
+void CSMarch(uint3 tid : SV_DispatchThreadID)
+{
+    int2 id = tid.xy; if (any(id >= _Rect.zw)) return;
+    int2 full = _Rect.xy + id * _Scale + (_Scale >> 1);
+    float3 ray = _RayO.xyz + _RayX.xyz * (full.x + 0.5) + _RayY.xyz * (full.y + 0.5);
+    float d = _FireDepth[full], far = d == _DepthParams.w ? 1e6 : 1.0 / max(1e-7, _DepthParams.x * d + _DepthParams.y);
+    float3 inv = 1.0 / (abs(ray) < 1e-6 ? 1e-6 : ray), t0 = -_Eye.xyz * inv, t1 = (_Box - _Eye.xyz) * inv, lo = min(t0, t1), hi = max(t0, t1);
+    float a = max(0.0, max(lo.x, max(lo.y, lo.z))), b = min(hi.x, min(hi.y, hi.z));
+    _FireFarOut[id] = min(far, max(b, a)); b = min(b, far);
+    float3 light = 0.0; float left = 1.0;
+    [branch] if (b > a)
+    {
+        float len = length(ray), wide = _Look2.x * _Cell.x / _Fine / len;       // a step in clear air, along the view axis; half of it in the flame
+        wide = max(wide, 1.6 * (b - a) / _Eye.w);
+        float jitter = 0.5 + _Look2.y * (frac(52.9829189 * frac(dot(float2(id), float2(0.06711056, 0.00583715)))) - 0.5);
+        float before = -1.0, t = a + jitter * wide, last = a;
+        float3 tile = _Cell * 4.0 / _Fine;
+        [loop] for (int i = 0; i < (int)_Eye.w && last < b && left > 0.01; i++)
+        {
+            [branch] if (_Leap > 0.5)
+            {
+                float3 at = (_Eye.xyz + ray * min(t, b)) / tile; int3 c = clamp((int3)floor(at), 0, (int3)((uint3)(_N * _Fine) / 4u) - 1);
+                [branch] if (_Seen[c] < 0.5)
+                {
+                    float3 edge = ((c + (ray > 0.0 ? 1.0 : 0.0)) * tile - _Eye.xyz) * inv; float leave = min(edge.x, min(edge.y, edge.z));
+                    before = 0.0; last = max(last, max(leave, t)); t = max(leave, t) + 0.5 * wide; continue;
+                }
+            }
+            t = min(t, b); float step_ = (t - last) * len; last = t;
+            float3 u = BoxUv(_Eye.xyz + ray * t);
+            // the fluid steps less often than the picture: the gas has gone on since
+            [branch] if (_DetailAt.w > 0.0) u -= _Vel.SampleLevel(fire_linear_clamp_sampler, u, 0.0).xyz * _DetailAt.w / _Box;
+            float4 g = _Gas.SampleLevel(fire_linear_clamp_sampler, u, 0.0);
+            float f = g.x, folds = 1.0;
+            // smoke in curls: the carried detail bites into it, as the heaps do in the column above
+            [branch] if (g.z > 0.01 && f <= 0.004 && _Detail.x > 0.0) { float2 n = DetailAt(u); float m = n.x + 0.6 * n.y; folds = saturate(0.9 + 0.8 * n.y); g.z *= saturate(0.95 + 1.6 * m) * 1.25; }
+            [branch] if (f > 0.004)
+            {
+                float2 n = 0.0;
+                [branch] if (_Detail.x + _DetailMove > 0.0) n = DetailAt(u);
+                float3 w = u + _DetailMove * float3(n.x, 0.5 * (n.x + n.y), n.y) / _Box;
+                [branch] if (_Smooth > 0.5) g = Smooth(w); else g = _Gas.SampleLevel(fire_linear_clamp_sampler, w, 0.0);
+                f = saturate(g.x + _Detail.x * n.y * smoothstep(0.0, 0.25, g.x) * (1.0 - 0.7 * smoothstep(0.7, 1.0, g.x)));
+            }
+            if (before < 0.0) before = f;
+            [branch] if (max(f, before) > 0.004 || g.z > 0.002)
+            {
+                float4 glow = Between(before, f, g.y);
+                float k = glow.a * _Look.y + g.z * _Look.z, gone = 1.0 - exp(-k * step_);
+                float3 sent = glow.rgb * _Look.x + g.z * _Look.z * (_SmokeLight.rgb + _SmokeLampLight.rgb * SmokeFireLight(_Eye.xyz + ray * t - _SmokeLamp.xyz)) * folds;
+                light += left * sent * (k > 1e-4 ? gone / k : step_);
+                left *= 1.0 - gone;
+            }
+            before = f;
+            t += f > 0.004 ? 0.5 * wide : wide;
+        }
+    }
+    _FireOut[id] = float4(light, left);
+}
