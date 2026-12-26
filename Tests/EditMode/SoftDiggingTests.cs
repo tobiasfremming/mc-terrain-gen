@@ -27,5 +27,28 @@ public class SoftDiggingTests
         var f = Make(1f); var c = new TerrainModificationCache(0.5f); Hold(c, f, new Vector3(0f, 6f, 0f), Vector3.down, 1.5f, -2.2f); float top = 6f - Hit(c, f, new Vector3(0f, 6f, 0f), Vector3.down); Assert.Greater(top, 1f); Assert.Less(top, 4.5f);
         Assert.AreEqual(0f, 6f - Hit(c, f, new Vector3(2.5f, 6f, 0f), Vector3.down), 0.05f);
     }
+
+    [Test]
+    public void ABoxOfVoxels_IsWrittenOnce_AndWaitsWhileHeld()
+    {
+        var mods = new TerrainModificationSystem(0.5f, 20f); int told = 0; Bounds where = default;
+        mods.RegionModified += (b, physical) => { told++; where = b; Assert.IsTrue(physical); };
+        var min = new Vector3Int(-3, 4, 15); var box = new float[2 * 3 * 4];
+        for (int i = 0; i < box.Length; i++) box[i] = -i;
+        box[5] = float.NaN;
+        mods.Hold(); mods.SetVoxels(min, 2, 3, 4, box);
+        Assert.AreEqual(0, told); Assert.IsTrue(mods.physical.IsEmpty);
+        box[1] = 99f;                                            // the caller's array is free again
+        mods.Release();
+        Assert.AreEqual(1, told);
+        for (int z = 0, i = 0; z < 4; z++) for (int y = 0; y < 3; y++) for (int x = 0; x < 2; x++, i++)
+        {
+            Vector3 p = (Vector3)(min + new Vector3Int(x, y, z)) * 0.5f;
+            Assert.AreEqual(i == 5 ? 0f : -i, mods.physical.SampleDelta(p), 1e-4f, "voxel " + i);
+            Assert.IsTrue(where.Contains(p));
+        }
+        mods.SetVoxels(min, 1, 1, 1, new[] { 2f }); Assert.AreEqual(2f, mods.physical.SampleDelta((Vector3)min * 0.5f), 1e-4f, "in place of the old value");
+        mods.MarkChanged(new Bounds(Vector3.zero, Vector3.one)); Assert.AreEqual(3, told);
+    }
 }
 }

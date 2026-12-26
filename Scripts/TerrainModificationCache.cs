@@ -218,6 +218,46 @@ public class TerrainModificationCache
         } }
     }
 
+    // Write a whole box of voxels at once: nx * ny * nz values from the voxel `min` on, x fastest, then y, then z. Each value is what
+    // the edits add to the ground there in all (below 0: less rock), in place of what was there; NaN leaves the voxel as it is.
+    public void SetVoxels(Vector3Int min, int nx, int ny, int nz, float[] totals, float now)
+    {
+        if (totals == null || nx < 1 || ny < 1 || nz < 1 || totals.Length < (long)nx * ny * nz) throw new System.ArgumentException("SetVoxels: the box needs nx * ny * nz values");
+        lock (_sync)
+        {
+            int at = 0;
+            for (int z = 0; z < nz; z++) for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++, at++)
+            {
+                float total = totals[at]; if (float.IsNaN(total)) continue;
+                var v = new Vector3Int(min.x + x, min.y + y, min.z + z);
+                float persist = _persistent.TryGetValue(v, out var pv) ? pv : 0f;
+                if (total == 0f && persist == 0f && !_shortTerm.ContainsKey(v)) continue;
+                _shortTerm[v] = new ShortEntry { delta = total - persist, lastTouch = now };
+                _regions.Add(RegionOf(v));
+                if (total < _minDelta) _minDelta = total;
+                if (total > _maxDelta) _maxDelta = total;
+            }
+            _regionCountFast = _regions.Count;
+        }
+    }
+
+    // Add to a box of voxels: nx * ny * nz values from the voxel `min` on, x fastest, then y, then z (below 0: less rock; 0 leaves the voxel alone).
+    // For whoever works out by themselves how the ground changes, such as running water.
+    public void AddVoxels(Vector3Int min, int nx, int ny, int nz, float[] adds, float now)
+    {
+        lock (_sync)
+        {
+            int at = 0;
+            for (int z = 0; z < nz; z++) for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++, at++)
+            {
+                if (adds[at] == 0f) continue;
+                var v = new Vector3Int(min.x + x, min.y + y, min.z + z); _shortTerm.TryGetValue(v, out var e); e.delta += adds[at]; e.lastTouch = now; _shortTerm[v] = e; _regions.Add(RegionOf(v));
+                float total = e.delta + (_persistent.TryGetValue(v, out var kept) ? kept : 0f); if (total < _minDelta) _minDelta = total; if (total > _maxDelta) _maxDelta = total;
+            }
+            _regionCountFast = _regions.Count;
+        }
+    }
+
     // Consolidate short-term entries that haven't been touched recently into
     // the persistent store. Call every few seconds.
     public void Flush(float now)

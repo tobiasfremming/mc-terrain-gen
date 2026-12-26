@@ -64,7 +64,7 @@ public class MCChunkManager : MonoBehaviour
     [Tooltip("Max milliseconds per frame spent uploading finished chunk meshes (colliders included). At least one is applied per frame while results are pending.")]
     public float generationBudgetMs = 6f;
     [Tooltip("Background mesh-building threads. 0 = auto (cores - 2, clamped 1..6).")]
-    [Range(0, 8)] public int workerThreads = 0;
+    [Range(0, 16)] public int workerThreads = 0;
 
     [Header("Terrain modification")]
     [Tooltip("Maximum accumulated lowering per voxel, in meters.")]
@@ -118,6 +118,7 @@ public class MCChunkManager : MonoBehaviour
         public ChunkMeshJob job;
         public Task task;
         public bool fromDirty;
+        public int round; // the edit round it belongs to (StepEditRound), 0 = none
         public bool structural; // true if the chunk itself changed (new/LOD/needs) -- false means this rebuild is edit-only, base terrain unchanged; see _densityCache
         public bool countedInFlightDirty; // true only once PumpMeshingQueue actually incremented _inFlightDirty for this job -- see ApplyBuildResult's decrement
     }
@@ -335,7 +336,8 @@ public class MCChunkManager : MonoBehaviour
     public float ChunkWorldSize => CellsPerChunk.x * CellSize;   // LOD0 chunk edge in metres (also the tile-grid debug view)
     float LevelChunkSize(int k) => ChunkWorldSize * (1 << k);
 
-    int WorkerCount => Mathf.Clamp(workerThreads > 0 ? workerThreads : SystemInfo.processorCount - 2, 1, 8);
+    MeshWorkers _workers;   // only with workerThreads set: a field that waits for the graphics card lends its place to another chunk
+    int WorkerCount => workerThreads > 0 ? Mathf.Clamp(workerThreads, 1, 16) : Mathf.Clamp(SystemInfo.processorCount - 2, 1, 8);
 
     DensityField BaseField
     {
@@ -1211,6 +1213,7 @@ public class MCChunkManager : MonoBehaviour
     {
         DestroyRuntimeMaterial();
         // Let in-flight tasks finish so pooled jobs aren't mutated mid-build.
+        _workers?.Dispose(); _workers = null;   // chunks not begun are dropped
         foreach (var f in _inFlight)
         {
             try { f.task?.Wait(1000); } catch { }
@@ -1366,7 +1369,7 @@ public class MCChunkManager : MonoBehaviour
                         // without this the edit is silently lost for that
                         // chunk: a permanent crack.
                         if (!_generatedNeeds.ContainsKey(key) && !IsPendingAnywhere(key)) continue;
-                        if (affectsPhysics) _dirtyPhysics.Add(key);
+                        if (affectsPhysics) { _dirtyPhysics.Add(key); if (Application.isPlaying) _editKeys.Add(key); }
                         if (_dirty.Add(key))
                         {
                             _dirtyJobs.Add(key);
@@ -1873,6 +1876,8 @@ public class MCChunkManager : MonoBehaviour
         for (int i = 0; i < _readyForMeshing.Count; i++)
             if (_readyForMeshing[i].key.Equals(key)) return true;
         if (_heldBuilds.ContainsKey(key)) return true; // parked, not lost
+        for (int i = 0; i < _roundBuilt.Count; i++)
+            if (_roundBuilt[i].key.Equals(key)) return true;
         if (_stagedMasks.ContainsKey(key)) return true; // staged, waiting for its commit
         for (int i = 0; i < _gpuMeshPending.Count; i++)
             if (_gpuMeshPending[i].key.Equals(key)) return true;
@@ -1895,6 +1900,92 @@ public class MCChunkManager : MonoBehaviour
 
     ChunkMeshJob GetMeshJob() => _meshJobPool.Count > 0 ? _meshJobPool.Pop() : new ChunkMeshJob();
 
+    // Sends a prepared build down the way it has to go.
+    void Route(InFlight inflight)
+    {
+        var key = inflight.key;
+        // Hoisted empty-chunk skip (used to run only inside
+        // ChunkMesher.Build): finishing here means a provably-empty
+        // chunk never costs a GPU batch slot at all.
+        if (TryFastEmptySkip(inflight))
+        {
+            FinishEmptyBuild(inflight);
+        }
+        else if (!inflight.structural && KnowsItsRock(inflight.job) &&
+                 _densityCache.TryGetValue(key, out var cached) && cached.needsMask == inflight.needsMask)
+        {
+            // Edit-only rebuild (footprint/dig) with a matching cached
+            // base density already in hand -- skip the GPU dispatch
+            // entirely. (Digging too: see KnowsItsRock.)
+            ApplyDensityCache(inflight.job, cached);
+            _readyForMeshing.Add(inflight);
+        }
+        else if (UseGpuMeshing && !_forceCpuMesh.Contains(key) && TerrainGpuMesher.CanMesh(inflight.job))
+        {
+            // Skips the density readback AND ChunkMesher entirely.
+            _gpuMeshPending.Add(inflight);
+        }
+        else if (_gpuSampler != null && _gpuSampler.IsWorldGpuCapable && !_slowCycles.ContainsKey(key))
+        {
+            // (A key in slow retry samples on the CPU too: the GPU
+            // sampling may be what fails.)
+            _gpuPending.Add(inflight);
+        }
+        else
+        {
+            _readyForMeshing.Add(inflight);
+        }
+    }
+
+    // ---- THE EDIT ROUND. Chunks that lie side by side and are changed by one edit are built from the same ground and shown in the same
+    // frame. One by one, as each is ready, a crack opens between them for a frame or more, again at every bite. While a round is on its
+    // way, further digging waits in the TerrainModificationSystem. A round that does not come to an end is let go after kRoundSeconds.
+    readonly HashSet<ChunkKey> _editKeys = new();                // dug, not yet in a round
+    readonly HashSet<ChunkKey> _roundWaits = new();              // of the round on its way: not built yet
+    readonly List<InFlight> _roundBuilt = new();                 // of the round on its way: built, not shown yet
+    readonly List<ChunkKey> _editScratch = new();
+    int _round; bool _roundOpen; float _roundSince, _editsSince = -1f; const float kRoundSeconds = 0.5f;
+    internal int roundsShown, roundsLetGo;                       // for tests and measuring
+
+    void StepEditRound()
+    {
+        float now = Time.realtimeSinceStartup;
+        if (_roundOpen) { if (_roundWaits.Count == 0) ShowRound(); else if (now - _roundSince > kRoundSeconds) { roundsLetGo++; ShowRound(); } else return; }
+        if (_editKeys.Count == 0) { _editsSince = -1f; return; }
+        if (_editsSince < 0f) _editsSince = now;
+        // a chunk that is still being built for another reason would be left out: wait for it, but not for ever
+        if (now - _editsSince < kRoundSeconds) foreach (var key in _editKeys) if (IsDesired(key) && IsPendingAnywhere(key)) return;
+        _editScratch.Clear(); foreach (var key in _editKeys) if (!IsPendingAnywhere(key)) _editScratch.Add(key);
+        _editKeys.Clear(); _editsSince = -1f;                    // (one that is still being built follows by itself: it is dirty)
+        _round++; _roundOpen = true; _roundSince = now; _modSystem.Hold();
+        foreach (var key in _editScratch)
+        {
+            var f = PrepareBuild(key); if (f == null) continue;
+            f.fromDirty = true; f.round = _round; _roundWaits.Add(key); Route(f);
+        }
+        if (_roundWaits.Count == 0) ShowRound();
+    }
+
+    // A build of the round is ready: kept until all of them are. True if it was taken.
+    bool TakeForRound(InFlight f)
+    {
+        if (!_roundOpen || f.round != _round || !_roundWaits.Remove(f.key)) return false;
+        _roundBuilt.Add(f); return true;
+    }
+    void LeaveRound(InFlight f) { if (_roundOpen && f.round == _round) _roundWaits.Remove(f.key); }
+
+    void ShowRound()
+    {
+        _roundOpen = false; _roundWaits.Clear(); roundsShown++;
+        foreach (var f in _roundBuilt) ApplyBuildResult(f);      // (the round is closed: they are not taken again)
+        _roundBuilt.Clear(); _modSystem.Release();
+    }
+    void DropRound()
+    {
+        foreach (var f in _roundBuilt) { f.job.ReleaseGpuMesh(); f.job.ReleaseArenaRange(); }
+        _roundOpen = false; _roundWaits.Clear(); _roundBuilt.Clear(); _editKeys.Clear(); _editsSince = -1f; _modSystem?.Release();
+    }
+
     // Admission only: pulls keys off the pre-sorted priority/nearest-first
     // queues (unchanged) and routes each into the pipeline. Deliberately NOT
     // gated by the dirty/regular WorkerCount ratio here -- GPU dispatch
@@ -1904,6 +1995,7 @@ public class MCChunkManager : MonoBehaviour
     // the scarce WorkerCount slots.
     void DispatchBuilds()
     {
+        StepEditRound();
         int pipelineDepth = _gpuPending.Count + _readyForMeshing.Count + _inFlight.Count +
                             _gpuMeshPending.Count + _readyToApply.Count;
         foreach (var batch in _gpuInFlightBatches) pipelineDepth += batch.jobs.Count;
@@ -1929,6 +2021,7 @@ public class MCChunkManager : MonoBehaviour
             }
             else break;
 
+            if (fromDirty && _editKeys.Contains(key)) { _dirtyDeferred.Add(key); continue; }   // dug: goes with its neighbours (StepEditRound)
             if (IsPendingAnywhere(key))
             {
                 // A dirty (edit) request for a chunk whose EARLIER rebuild is
@@ -1956,37 +2049,7 @@ public class MCChunkManager : MonoBehaviour
             inflight.fromDirty = fromDirty;
             pipelineDepth++;
 
-            // Hoisted empty-chunk skip (used to run only inside
-            // ChunkMesher.Build): finishing here means a provably-empty
-            // chunk never costs a GPU batch slot at all.
-            if (TryFastEmptySkip(inflight))
-            {
-                FinishEmptyBuild(inflight);
-            }
-            else if (!inflight.structural && KnowsItsRock(inflight.job) &&
-                     _densityCache.TryGetValue(key, out var cached) && cached.needsMask == inflight.needsMask)
-            {
-                // Edit-only rebuild (footprint/dig) with a matching cached
-                // base density already in hand -- skip the GPU dispatch
-                // entirely. (Digging too: see KnowsItsRock.)
-                ApplyDensityCache(inflight.job, cached);
-                _readyForMeshing.Add(inflight);
-            }
-            else if (UseGpuMeshing && !_forceCpuMesh.Contains(key) && TerrainGpuMesher.CanMesh(inflight.job))
-            {
-                // Skips the density readback AND ChunkMesher entirely.
-                _gpuMeshPending.Add(inflight);
-            }
-            else if (_gpuSampler != null && _gpuSampler.IsWorldGpuCapable && !_slowCycles.ContainsKey(key))
-            {
-                // (A key in slow retry samples on the CPU too: the GPU
-                // sampling may be what fails.)
-                _gpuPending.Add(inflight);
-            }
-            else
-            {
-                _readyForMeshing.Add(inflight);
-            }
+            Route(inflight);
         }
 
         // Splice deferred dirty collisions back in for next frame's pass --
@@ -2125,6 +2188,7 @@ public class MCChunkManager : MonoBehaviour
     // always repopulate _jobs/_dirtyJobs for anything still desired.
     void RequeueOrDrop(InFlight f)
     {
+        LeaveRound(f);
         var job = f.job;
         job.ResetOutputs();
         ClearGpuRaw(job);
@@ -2287,7 +2351,8 @@ public class MCChunkManager : MonoBehaviour
     // place that still needs that ratio (see DispatchBuilds' comment).
     void PumpMeshingQueue()
     {
-        int max = WorkerCount;
+        if (workerThreads > 0 && Application.isPlaying) _workers ??= new MeshWorkers(WorkerCount, WorkerCount * 2);
+        int max = _workers != null ? _workers.Threads + _workers.Places / 2 : WorkerCount;   // a few wait in line, so no thread is idle until the next frame
         // Edit rebuilds may not crowd out streaming work (new terrain, LOD
         // swaps): while regular jobs are pending, dirty jobs get half the
         // slots at most. Without this, sprinting (a continuous footprint
@@ -2315,7 +2380,7 @@ public class MCChunkManager : MonoBehaviour
                 _lastDirtyDispatch[f.key] = Time.time;
             }
             var job = f.job;
-            f.task = Task.Run(() => ChunkMesher.Build(job));
+            f.task = _workers != null ? _workers.Run(() => ChunkMesher.Build(job)) : Task.Run(() => ChunkMesher.Build(job));
             _inFlight.Add(f);
         }
     }
@@ -2453,6 +2518,7 @@ public class MCChunkManager : MonoBehaviour
         // decrementing based on fromDirty alone would corrupt the count.
         if (f.countedInFlightDirty) _inFlightDirty = Mathf.Max(0, _inFlightDirty - 1);
         f.countedInFlightDirty = false;
+        if (TakeForRound(f)) return; // shown together with its neighbours
 
         bool parked = false;
         try
@@ -3018,6 +3084,7 @@ public class MCChunkManager : MonoBehaviour
     [ContextMenu("Clear All Chunks")]
     public void ClearAllChunks()
     {
+        _workers?.Dispose(); _workers = null;   // chunks not begun are dropped
         foreach (var f in _inFlight)
         {
             try { f.task?.Wait(1000); } catch { }
@@ -3037,6 +3104,7 @@ public class MCChunkManager : MonoBehaviour
         _gpuMeshPending.Clear();
         _gpuMeshBatches.Clear();
         _readyToApply.Clear();
+        DropRound();
         foreach (var kv in _heldBuilds) { kv.Value.job.ReleaseGpuMesh(); kv.Value.job.ReleaseArenaRange(); }
         _heldBuilds.Clear();
         _stagedMasks.Clear(); // the chunks themselves are released below

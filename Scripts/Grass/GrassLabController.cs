@@ -24,10 +24,11 @@ public class GrassLabController : MonoBehaviour
 
     public struct Input { public Vector2 move; public float vertical; public bool jump; public bool run; public float yaw; }
 
-    const float kFlyFloor = 0.3f;
+    const float kFlyFloor = 0.3f, kLedge = 0.6f;   // m: with walls, a drop higher than this is fallen down
 
     // One fixed step. move.x strafes right, move.y goes forward, both on the yaw plane.
-    public static State Step(State s, Input i, float dt, Func<float, float, float> ground, float halfExtent, Settings k)
+    // walls: null where the ground is one height at each place. Else (from, to) -> how far the eye gets, in ground with cliffs, roofs and tunnels.
+    public static State Step(State s, Input i, float dt, Func<float, float, float> ground, float halfExtent, Settings k, Func<Vector3, Vector3, Vector3> walls = null)
     {
         float yr = i.yaw * Mathf.Deg2Rad;
         var fwd = new Vector3(Mathf.Sin(yr), 0f, Mathf.Cos(yr));
@@ -62,6 +63,7 @@ public class GrassLabController : MonoBehaviour
 
         p.x = Mathf.Clamp(p.x, -halfExtent, halfExtent);
         p.z = Mathf.Clamp(p.z, -halfExtent, halfExtent);
+        if (walls != null) { Vector3 q = walls(s.pos, p); if (q.y < p.y - 1e-4f && s.vel.y > 0f) s.vel.y = 0f; p = q; }
         float g = ground(p.x, p.z);
         if (s.flying)
         {
@@ -70,6 +72,7 @@ public class GrassLabController : MonoBehaviour
         else
         {
             float floor = g + k.eyeHeight;
+            if (walls != null && s.grounded && floor < p.y - kLedge) s.grounded = false;
             if (s.grounded || (p.y <= floor && s.vel.y <= 0f))
             {
                 // Glued to the ground while walking, which also follows downhill slopes.
@@ -85,7 +88,7 @@ public class GrassLabController : MonoBehaviour
 
     State _s;
     float _yaw, _pitch;
-    Func<float, float, float> _ground;
+    Func<float, float, float> _ground; Func<Vector3, Vector3, Vector3> _walls;
     float _half;
 
     public bool Flying => _s.flying;
@@ -99,9 +102,9 @@ public class GrassLabController : MonoBehaviour
         return false;
     }
 
-    public void Init(Func<float, float, float> ground, float halfExtent)
+    public void Init(Func<float, float, float> ground, float halfExtent, Func<Vector3, Vector3, Vector3> walls = null)
     {
-        _ground = ground; _half = halfExtent;
+        _ground = ground; _half = halfExtent; _walls = walls;
         var t = transform;
         var e = t.eulerAngles;
         _yaw = e.y; _pitch = e.x > 180f ? e.x - 360f : e.x;
@@ -142,7 +145,7 @@ public class GrassLabController : MonoBehaviour
             run = UnityEngine.Input.GetKey(KeyCode.LeftShift),
             yaw = _yaw,
         };
-        _s = Step(_s, inp, Mathf.Min(Time.unscaledDeltaTime, 0.1f), _ground, _half, settings);
+        _s = Step(_s, inp, Mathf.Min(Time.unscaledDeltaTime, 0.1f), _ground, _half, settings, _walls);
 
         transform.SetPositionAndRotation(_s.pos, Quaternion.Euler(_pitch, _yaw, 0f));
     }
