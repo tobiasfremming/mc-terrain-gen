@@ -69,7 +69,7 @@ Shader "MarchingCubes/GemsGround"
                 c = lerp(c, rock, max(max(_Rock, smoothstep(0.80, 0.65, N.y)), smoothstep(0.35, 0.65, i.wet.x + 0.5 * (n - 0.5))));
                 float dug = i.wet.z * (1.0 - smoothstep(0.35, 0.65, i.wet.x)); c = lerp(c, lerp(float3(0.13, 0.085, 0.05), float3(0.27, 0.19, 0.12), n), dug * step(_Rock, 0.5) * smoothstep(1.2, 2.2, p.y + 1.5 * dug + n)); c *= 1.0 - 0.28 * dug * step(_Rock, 0.5) * smoothstep(2.2, 1.2, p.y + 1.5 * dug + n); c = lerp(c, _Paint.rgb, _Paint.a);   // sand dug or washed open is darker
                 float dry = min(smoothstep(0.15, 0.55, p.y + 0.2 * n - 0.35 * _Rock * smoothstep(0.3, 0.7, Noise(p.xz * 0.9 + p.y))), lerp(1.0, smoothstep(0.05, 0.4, p.y - i.wet.y + 0.2 * n), smoothstep(0.05, 0.6, i.wet.x)));
-                float wets; float2 run_; if (!GemsUnderAbove(p, wets, run_)) wets = GemsLevels(p.xz).x; dry = min(dry, smoothstep(0.02, 0.22, p.y - wets + 0.08 * n));   // and where dug ground has let it in
+                float wets, share_; float2 run_; bool above_ = GemsUnderAbove(p, wets, run_, share_); float dug_ = smoothstep(0.02, 0.22, p.y - GemsLevels(p.xz).x + 0.08 * n); if (above_) dug_ = lerp(dug_, smoothstep(0.02, 0.22, p.y - wets + 0.08 * n), smoothstep(0.0, 0.8, share_)); dry = min(dry, dug_);   // and where dug ground has let it in
                 c *= lerp(0.5, 1.0, dry);   // wet where the waves and the streams reach
                 Light sun = GetMainLight(TransformWorldToShadowCoord(p));
                 c *= SampleSH(N) + sun.color * (sun.shadowAttenuation * saturate(dot(N, sun.direction)) * Caustics(p, N, sun.direction));

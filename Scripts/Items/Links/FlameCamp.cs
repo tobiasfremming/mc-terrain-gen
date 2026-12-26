@@ -24,7 +24,10 @@ public sealed class FlameCamp : MonoBehaviour
         var go = new GameObject("Camp"); go.SetActive(false); go.transform.SetParent(transform, false); var camp = go.AddComponent<CampLab>(); camp.ground = FlameLab.Ground; camp.fire = _fire; camp.middle = middle; go.SetActive(true);
         for (int i = 0; i < bottles; i++) { float a = 0.9f + 0.55f * i; Vector3 p = middle + new Vector3(1.5f * Mathf.Sin(a), 0f, 1.5f * Mathf.Cos(a)); p.y = FlameLab.Ground(p.x, p.z) + 0.5f * Bottle.Height + 0.003f; items.Spawn(Item.GlassBottle((uint)i + 1u), p, ItemMath.Turn(Vector3.up, 70f * i)); }
         _stage = new GameObject("Trees to break").AddComponent<WoodStage>(); _stage.transform.SetParent(transform, false); _stage.ground = FlameLab.Ground; _stage.wind = p => Wind() * Mathf.Clamp01(0.35f + 0.1f * p.y); if (_stage.world == null) return; _link = new WoodLink(_stage.world, items);
-        if (tree == null) tree = WoodStage.Find("OakTree"); if (tree == null) { Debug.LogWarning("FlameCamp: no tree species (Config/Shrub/OakTree.asset); only the loose wood is there."); return; }
+#if UNITY_EDITOR
+        if (tree == null) tree = WoodStage.Find("OakTree");
+#endif
+        if (tree == null) { Debug.LogWarning("FlameCamp: no tree species (Config/Shrub/OakTree.asset); only the loose wood is there."); return; }
         Plant(middle + new Vector3(4f, 0f, -11f), default); Plant(middle + new Vector3(-6f, 0f, -10f), new WoodCondition { dry = 1f, dead = 1f });
     }
     // It stands there when a thread has grown it, a second or so after the start. Gone with the camp before that: the stage forgets it.

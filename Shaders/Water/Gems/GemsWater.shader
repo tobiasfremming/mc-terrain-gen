@@ -447,6 +447,12 @@ Shader "MarchingCubes/GemsWater"
                 depth = max(depth, f.thick);
                 float seen = (over ? sheet : max(bentZ / here - 1.0, 0.0) * lerp(drop, max(drop, far), 0.3 * open)) * (1.0 + 0.8 * (1.0 - NoV)); seen = max(seen, f.thick);
                 // Over the edge of a hole you look through a hand of water at the cave's floor metres below: only what the water itself is deep counts
+                [branch] if (_GemsOver < 0.5 && _GemsAbove.w > 0.5 && !over)
+                {
+                    // the canal's own surface too reaches a little past the lip
+                    float2 uv = (i.rest.xy - _GemsAbove.xy) * _GemsAbove.z, off = abs(uv - 0.5);
+                    [branch] if (max(off.x, off.y) < 0.49) { float s = _GemsAboveLevels.SampleLevel(gems_linear_clamp_sampler, uv, 0).r, bed = _GemsAboveGround.SampleLevel(gems_linear_clamp_sampler, uv, 0).r; float own = clamp(s - bed, 0.02, 20.0); if (abs(level - s) < 0.5 && depth > own + 0.8) { float most = 1.5 * own; seen = min(seen, most); depth = min(depth, most); } }
+                }
                 [branch] if (_GemsOver > 0.5 && !over) { float most = 3.0 * clamp(level - SAMPLE_TEXTURE2D_LOD(_GemsGround, sampler_GemsGround, GemsUv(i.rest.xy), 0).r, 0.03, 20.0); seen = min(seen, most); depth = min(depth, most); }
                 float past = 0.0, sunny = Sunny(i.positionWS, N);
                 if (i.more.z > 0.5 && !over)
