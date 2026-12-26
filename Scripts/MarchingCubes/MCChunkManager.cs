@@ -1474,6 +1474,19 @@ public class MCChunkManager : MonoBehaviour
         return d.x >= 0 && d.x < E && d.y >= 0 && d.y < E && d.z >= 0 && d.z < E;
     }
 
+    // Is the land drawn at this place, as fine as it belongs there now? For what lies on it (WorldRocks): until then it would
+    // hang in the air. Outside all boxes nothing is ever built here: true.
+    public bool ShowsLandAt(Vector3 worldPos)
+    {
+        if (!_boxesValid || _boxMin == null || _boxMin.Length != Levels) return false;
+        for (int k = 0; k < Levels; k++)
+        {
+            var key = new ChunkKey { level = k, coord = FloorCoord(worldPos, LevelChunkSize(k)) };
+            if (InBox(k, key.coord)) return _generatedNeeds.ContainsKey(key) && _chunks.TryGetValue(key, out var c) && c != null && c.IsVisible;
+        }
+        return true;
+    }
+
     // Is this level-k cell covered by the finer level's box?
     bool CoveredByFiner(int level, Vector3Int q)
     {

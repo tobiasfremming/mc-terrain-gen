@@ -97,7 +97,7 @@ public sealed class WorldVillages : IDisposable
     public static WorldMasonry.Pile House(Standing s, int i, bool big, out Data slabs)
     {
         var h = s.v.plan.houses[i]; float floor = s.floor[i]; float Ground(Vector3 p) { var q = Standing.Turn(h.turn, p); return s.Ground(q.x + h.at.x, q.z + h.at.y) - floor; } var with = Mason(s); var l = new List<StoneSet.Stone>(); var mid = s.at + new Vector3(h.at.x, floor, h.at.y);
-        StoneSet.Get(with).Fill(l, p => { float d = h.hut.Inside(p); return p.y > 0.4f || d < 0f ? d : Mathf.Min(d, p.y - Ground(p) + 0.3f); }, h.hut.Box, big ? 1 : 0, h.seed, s.v.rock, big ? 0.5f : 0.6f, big ? 0.6f : 0.34f, null, p => mid + Standing.Turn(h.turn, p), h.turn, p => Room(h.hut, p)); var pile = new WorldMasonry.Pile(); pile.Add(with, l);
+        StoneSet.Get(with).Fill(l, p => { float d = h.hut.Inside(p); return p.y > 0.4f || d < 0f ? d : Mathf.Min(d, p.y - Ground(p) + 0.3f); }, h.hut.Box, big ? 1 : 0, h.seed, s.v.rock, big ? 0.5f : 0.6f, big ? 0.6f : 0.34f, null, p => mid + Standing.Turn(h.turn, p), h.turn, p => Room(h.hut, p)); if (!big) StoneSight.Mark(l, StoneSet.Get(with), h.hut, p => mid + Standing.Turn(h.turn, p)); var pile = new WorldMasonry.Pile(); pile.Add(with, l);
         var o = new Pile(s.v.rock); uint k = h.seed; foreach (var (at, turn, half) in h.hut.Slabs()) o.Add(RockTiles.Slab(at, turn, half, k++, big ? 1 : 3), h, floor); slabs = o.Done(); return pile;
     }
     public static WorldMasonry.Pile Wall(Standing s, int i, bool big)

@@ -10,10 +10,12 @@ public sealed class WorldBuilt : IDisposable
     // Pieces that stand together: a house
     public sealed class Pile
     {
-        public readonly BuiltSet.Piece[][] kinds = new BuiltSet.Piece[BuiltSet.Kinds][]; public Bounds box; public int Count { get { int n = 0; foreach (var k in kinds) n += k.Length; return n; } }
+        public readonly BuiltSet.Piece[][] kinds = new BuiltSet.Piece[BuiltSet.Kinds][]; public Bounds box; internal WorldBuiltLists.Parted parted; public int Count { get { int n = 0; foreach (var k in kinds) n += k.Length; return n; } }
         public Pile(BuiltWork w) { for (int k = 0; k < kinds.Length; k++) kinds[k] = w.pieces[k].ToArray(); box = w.box; }
     }
-    public const int Most = 262144; const int kGroups = BuiltSet.Kinds * BuiltSet.Details * 2; const float kFine = 6.5f, kPlain = 26f, kStraw = 0.55f, kReach = 3000f; sealed class Buffers { public GraphicsBuffer corners, tris; public int each, count; }
+    public const int Most = 262144; const int kGroups = BuiltSet.Kinds * BuiltSet.Details * 2; internal const float kFine = 6.5f, kPlain = 26f, kStraw = 0.55f, kReach = 3000f; sealed class Buffers { public GraphicsBuffer corners, tris; public int each, count; }
+    // To turn off and on while you look. On: the shadows a house for itself and in simpler shapes, houses out of the view not drawn, nothing sorted or sent while you stand still (WorldBuiltLists). Off: as before 27 December 2026
+    public static bool Lists = true; readonly WorldBuiltLists _lists = new WorldBuiltLists(); readonly List<MaterialPropertyBlock> _blocks = new List<MaterialPropertyBlock>(); public int Draws { get; private set; } public int Shades { get; private set; } public int Sent { get; private set; } bool _by;
     readonly Material _mat; readonly List<BuiltSet.Piece[]>[] _add = new List<BuiltSet.Piece[]>[kGroups]; readonly List<BuiltSet.Piece>[] _own = new List<BuiltSet.Piece>[kGroups]; readonly MaterialPropertyBlock[] _props = new MaterialPropertyBlock[kGroups]; readonly Buffers[] _looks = new Buffers[BuiltSet.Kinds * BuiltSet.Details]; readonly Plane[] _view = new Plane[6]; GraphicsBuffer _pieces; BuiltSet.Piece[] _all = new BuiltSet.Piece[8192]; Thread _work; volatile string _wrong; int _n; bool _began;
     public string Wrong => _wrong; public int Pieces { get; private set; } public int Triangles { get; private set; }
     static class Id { public static readonly int Corners = Shader.PropertyToID("_Corners"), Pieces = Shader.PropertyToID("_Pieces"), First = Shader.PropertyToID("_First"), Each = Shader.PropertyToID("_Each"), Kind = Shader.PropertyToID("_Kind"); }
@@ -30,7 +32,7 @@ public sealed class WorldBuilt : IDisposable
     // away: metres from you, to the nearest of them
     public void Add(Camera cam, Pile p, float away, bool shadow)
     {
-        if (p == null) return; if (!_began) { _began = true; GeometryUtility.CalculateFrustumPlanes(cam, _view); } if (away > 30f && !GeometryUtility.TestPlanesAABB(_view, p.box)) return;      // what is just behind you still throws its shadow
+        if (p == null) return; if (!_began && Lists) Begin(cam); if (_by) { _lists.Add(p, cam.transform.position, away, shadow); return; } if (!_began) { _began = true; GeometryUtility.CalculateFrustumPlanes(cam, _view); } if (away > 30f && !GeometryUtility.TestPlanesAABB(_view, p.box)) return;      // what is just behind you still throws its shadow
         var you = cam.transform.position; int side = shadow ? 1 : 0; for (int k = 0; k < p.kinds.Length; k++)
         {
             var s = p.kinds[k]; if (s.Length == 0) continue; if (_n + s.Length > Most) return; int a = Best(k, 0); if (a < 0) continue; _n += s.Length; if (away > kPlain + 2f) { _add[a * 2 + side].Add(s); continue; }
@@ -45,9 +47,22 @@ public sealed class WorldBuilt : IDisposable
         _looks[kind * BuiltSet.Details + d] = b; return true;
     }
 
+    void Begin(Camera cam) { _began = _by = true; _lists.Begin(cam); for (int k = 0; k < BuiltSet.Kinds; k++) while (_lists.finest[k] < BuiltSet.Details - 1 && Ready(k, _lists.finest[k] + 1)) _lists.finest[k]++; }
+    void DrawLists(Camera cam)
+    {
+        _began = _by = false; bool other = _lists.Done(); int count = _lists.count; Pieces = _lists.seen; Triangles = Draws = Shades = Sent = 0; if (count == 0) return;
+        if (_pieces == null || _pieces.count < count) { _pieces?.Dispose(); _pieces = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _lists.all.Length, 32); other = true; } if (other || !_mine) { _pieces.SetData(_lists.all, 0, 0, count); Sent = 32 * count; _mine = true; }
+        var round = new Bounds(cam.transform.position, Vector3.one * 2f * kReach); foreach (var d in _lists.draws)
+        {
+            if (Draws == _blocks.Count) _blocks.Add(new MaterialPropertyBlock()); var l = _looks[d.look]; var p = _blocks[Draws++]; p.SetBuffer(Id.Corners, l.corners); p.SetBuffer(Id.Pieces, _pieces); p.SetInteger(Id.First, d.first); p.SetInteger(Id.Each, l.each); p.SetInteger(Id.Kind, d.look / BuiltSet.Details); if (d.shade) Shades++; else Triangles += d.n * (l.count / 3);
+            Graphics.RenderPrimitivesIndexed(new RenderParams(_mat) { matProps = p, worldBounds = d.shade ? d.box : round, receiveShadows = true, shadowCastingMode = d.shade ? ShadowCastingMode.ShadowsOnly : ShadowCastingMode.Off, lightProbeUsage = LightProbeUsage.BlendProbes }, MeshTopology.Triangles, l.tris, l.count, 0, d.n);
+        }
+    }
+    bool _mine;      // what is on the card is from the lists
+
     public void Draw(Camera cam)
     {
-        _began = false; Pieces = _n; Triangles = 0; if (_n == 0) return; if (_all.Length < _n) _all = new BuiltSet.Piece[Mathf.Min(Most, 2 * _n)]; if (_pieces == null || _pieces.count < _n) { _pieces?.Dispose(); _pieces = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _all.Length, 32); }
+        if (!_began && Lists) Begin(cam); if (_by) { DrawLists(cam); return; } _mine = false; _began = false; Pieces = _n; Triangles = 0; if (_n == 0) return; if (_all.Length < _n) _all = new BuiltSet.Piece[Mathf.Min(Most, 2 * _n)]; if (_pieces == null || _pieces.count < _n) { _pieces?.Dispose(); _pieces = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _all.Length, 32); }
         int at = 0; for (int g = 0; g < kGroups; g++) { foreach (var s in _add[g]) { Array.Copy(s, 0, _all, at, s.Length); at += s.Length; } _own[g].CopyTo(_all, at); at += _own[g].Count; } _pieces.SetData(_all, 0, 0, at); int first = 0; var box = new Bounds(cam.transform.position, Vector3.one * 2f * kReach);
         for (int g = 0; g < kGroups; g++)
         {

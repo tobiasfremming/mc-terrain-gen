@@ -18,9 +18,9 @@ public sealed class StoneSet
     public readonly StoneForm kind; public readonly Vector3 cell; public readonly float reach; readonly bool _ragged;       // laid slabs: some stand out further than others, and few places in the face stay empty
     readonly RockTiles _tiles; readonly Vector3[] _at; readonly Vector3[][] _rough; readonly Vector4[] _bed; readonly Look[] _looks = new Look[Details]; readonly object[] _locks = { new object(), new object(), new object() };
 
-    public enum Of { Field, Slab, Paving } static readonly StoneSet[] s_all = new StoneSet[3]; static readonly object s_lock = new object();
-    public static StoneSet Get(Of w) { lock (s_lock) return s_all[(int)w] ??= new StoneSet(w); }
-    public static StoneSet Known(Of w) { lock (s_lock) return s_all[(int)w]; }       // without making it
+    public enum Of { Field, Slab, Paving } static readonly StoneSet[] s_all = new StoneSet[3]; static readonly object[] s_making = { new object(), new object(), new object() };
+    public static StoneSet Get(Of w) { var s = Known(w); if (s != null) return s; lock (s_making[(int)w]) { s = Known(w); if (s == null) Volatile.Write(ref s_all[(int)w], s = new StoneSet(w)); return s; } }
+    public static StoneSet Known(Of w) => Volatile.Read(ref s_all[(int)w]);       // without making it, and without waiting for the one who is (that takes seconds)
     StoneSet(Of w)
     {
         var p = RockTileParams.Of(w == Of.Field ? StoneForm.Fieldstone : StoneForm.Slab, 5u + (uint)w, w == Of.Field ? 0.36f : w == Of.Slab ? 0.42f : 0.55f); if (w == Of.Paving) { p.cell = new Vector3(0.55f, 0.15f, 0.75f * 0.55f); p.fitted = false; p.gap = 0.04f; p.rough = 0.05f; }      // a path has grass between its stones

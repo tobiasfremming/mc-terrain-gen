@@ -4,6 +4,7 @@ Piles of rocks that touch, without a simulation, after Peytavie, Galin, Grosjean
 
 - `RockTiles.cs`: space is filled with rocks, each the cell of a seed point under its own stretched distance (the paper's section 4). `Fill(inside, box, detail)` returns the rocks of a shape; `inside` is metres to its surface, above 0 inside. `RockTileParams` has size, mix of sizes, flatness, wear.
 - `StoneHut.cs`: the shape of a borie (dry stone hut). `StoneVillage.cs`: huts round a yard, walls, a pen, an open way in.
+- `StoneSight.cs`: a hut's stones that show from the room between those in front of them, or through its door and window from outside. They are marked and always drawn; other stones whose outer side looks away from you are left out (`WorldPick.compute`, `WorldMasonry.Level`). Without it the sky shows through the upper wall.
 - `../World/Villages.cs`: where in the world settlements are. `../World/WorldVillages.cs`: draws them and gives their walls to your feet. `Shaders/World/WorldStone.shader`.
 
 ## Shapes and loose rocks

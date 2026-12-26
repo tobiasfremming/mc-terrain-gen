@@ -82,6 +82,32 @@ namespace TerrainGen.Tests
             }
         }
 
+        // From the room no sky shows between the stones: those that look away from you are not drawn, but for the few that show through the gaps (StoneSight)
+        [Test]
+        public void Hut_NoSkyThroughTheWall()
+        {
+            foreach (var of in new[] { StoneSet.Of.Field, StoneSet.Of.Slab })
+            {
+                var hut = StoneHut.Usual; hut.window = 0f; var l = new List<StoneSet.Stone>(); StoneSet.Get(of).Fill(l, hut.Inside, hut.Box, 0, 77u, SiteGround.Dolomite, 0.6f, 0.34f); var look = StoneSet.Get(of).At(1); var eye = new Vector3(0.2f, 1.3f, -0.1f); float before = Out(), all = l.Count; StoneSight.Mark(l, StoneSet.Get(of), hut, p => p); float after = Out(); int marked = 0; foreach (var s in l) if ((s.what & StoneSight.Through) != 0u) marked++;
+                Assert.Greater(before, 0.008f, of + ": the gaps this is about"); Assert.Less(after, 0.002f, of + ": sky through the wall"); Assert.Less(marked, 0.3f * all, of + ": stones drawn for it");
+                float Out()
+                {
+                    int o = 0, n = 0; var seen = new List<(Vector3 at, Vector4 q, int shape)>(); foreach (var s in l) { WorldMasonry.Level(s, eye, out bool hidden); if (hidden) continue; float S(uint v) => (short)(ushort)v / 32767f; seen.Add((s.at - eye, new Vector4(-S(s.turnA), -S(s.turnA >> 16), -S(s.turnB), S(s.turnB >> 16)).normalized, (int)(s.what & 1023u))); }
+                    Vector3 Turn(Vector4 q, Vector3 v) { var u = new Vector3(q.x, q.y, q.z); return v + 2f * Vector3.Cross(u, Vector3.Cross(u, v) + q.w * v); } float reach = StoneSet.Get(of).reach;
+                    for (uint k = 0; k < 4000; k++)
+                    {
+                        float a = 0.6f + 5.08f * k / 4000f, up = (5f + 75f * (TerrainNoise.Hash(k, 3u, 5u) >> 8) / 16777216f) * Mathf.Deg2Rad; var d = new Vector3(Mathf.Cos(up) * Mathf.Sin(a), Mathf.Sin(up), Mathf.Cos(up) * Mathf.Cos(a)); n++; bool hit = false; foreach (var s in seen)
+                        {
+                            float far = Vector3.Dot(s.at, d); if (far < 0f || (s.at - far * d).sqrMagnitude > reach * reach) continue; Vector3 e = Turn(s.q, -s.at), w = Turn(s.q, d); for (int t = s.shape * look.each; t < (s.shape + 1) * look.each && !hit; t += 3)
+                            {
+                                Vector3 x = look.corners[look.tris[t]].p, y = look.corners[look.tris[t + 1]].p - x, z = look.corners[look.tris[t + 2]].p - x, h = Vector3.Cross(w, z); float v = Vector3.Dot(y, h); if (Mathf.Abs(v) < 1e-12f) continue; var c = e - x; float i = Vector3.Dot(c, h) / v; if (i < 0f || i > 1f) continue; var r = Vector3.Cross(c, y); float j = Vector3.Dot(w, r) / v; hit = j >= 0f && i + j <= 1f && Vector3.Dot(z, r) / v > 0f;
+                            } if (hit) break;
+                        } if (!hit) o++;
+                    } return o / (float)n;
+                }
+            }
+        }
+
         // The pattern of the laid stones comes again after a set's sides, and still every stone is the one the tiling would have made there
         [Test] public void LaidStonesAreThoseOfTheTiling()
         {

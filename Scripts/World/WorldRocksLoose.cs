@@ -18,7 +18,7 @@ public sealed partial class WorldRocks
     // ---- what you look at: the nearest rock before `reach`
     public bool Aim(Vector3 from, Vector3 way, float reach, out Spot spot)
     {
-        spot = default; float best = reach; foreach (var kv in _tiles) { var t = kv.Value; if (t.rocks.Length == 0 || t.box.SqrDistance(from) > reach * reach || !t.box.IntersectRay(new Ray(from, way))) continue; for (int i = 0; i < t.rocks.Length; i++) { ref var r = ref t.rocks[i]; if (r.size <= 0f || (r.at - from).sqrMagnitude > (reach + r.size) * (reach + r.size)) continue; float d = Meets(from - r.at, way, t.src[i].turn, Half(t.src[i])); if (d >= 0f && d < best) { best = d; spot = Of(kv.Key, t, i); } } }
+        spot = default; float best = reach; foreach (var kv in _tiles) { var t = kv.Value; if (!t.Shown || t.rocks.Length == 0 || t.box.SqrDistance(from) > reach * reach || !t.box.IntersectRay(new Ray(from, way))) continue; for (int i = 0; i < t.rocks.Length; i++) { ref var r = ref t.rocks[i]; if (r.size <= 0f || (r.at - from).sqrMagnitude > (reach + r.size) * (reach + r.size)) continue; float d = Meets(from - r.at, way, t.src[i].turn, Half(t.src[i])); if (d >= 0f && d < best) { best = d; spot = Of(kv.Key, t, i); } } }
         spot.far = best; spot.at = from + way * best; return spot.size > 0f;
     }
     Spot Of((int, int, int) key, Tile t, int i) { var s = t.src[i]; return new Spot { tile = key, i = i, kind = s.kind, rock = s.rock, id = s.id, size = s.size, middle = s.at, turn = s.turn }; }
@@ -33,7 +33,7 @@ public sealed partial class WorldRocks
     // ---- hold the key on a rock: true when there was one, so the ground behind it is left alone
     public bool Strike(Vector3 from, Vector3 way, float reach)
     {
-        if (_ground == null || _lib == null) return false; bool body = Physics.Raycast(from, way, out var hit, reach) && hit.rigidbody != null; if (body) reach = hit.distance; bool still = Aim(from, way, reach, out var s); WorldSlides.Spot h = default; bool heaped = heaps != null && heaps.Aim(from, way, still ? s.far : reach, out h); if (!still && !body && !heaped) return false; if (Time.time - _struck < BlowEvery) return true; _struck = Time.time;
+        if (_ground == null || _lib == null) return false; bool body = Physics.Raycast(from, way, out var hit, reach) && hit.rigidbody != null; if (body) reach = hit.distance; bool still = Aim(from, way, reach, out var s); WorldSlides.Spot h = default; bool heaped = heaps != null && heaps.Aim(from, way, still ? s.far : reach, out h); if (!still && !body && !heaped) return false; if (Time.time - _struck < BlowEvery) return true; _struck = Time.time; if ((heaped || still) && !Physics.Raycast(heaped ? h.middle : s.middle, Vector3.down, 300f)) return true;      // just arrived: the ground has no collider yet, the rock would fall through it
         if (heaped) { heaps.Out(h); var f = Take(h); if (h.size > 0.6f) Blow(f, h.at, way); else f.body.AddForceAtPosition((Vector3.up * 2f + way) * f.body.mass, h.at, ForceMode.Impulse); return true; }
         if (still) { var f = Take(s); if (s.size > 0.6f) Blow(f, s.at, way); else if (f != null) f.body.AddForceAtPosition((Vector3.up * 2f + way) * f.body.mass, s.at, ForceMode.Impulse); return true; }      // a small one comes out of the ground first
         foreach (var f in _free) if (f.body == hit.rigidbody) { Blow(f, hit.point, way); return true; } BreakThing.Of(hit.collider)?.Hit(hit.point, way, BlowMass, BlowSpeed, 2f); return true;
@@ -52,7 +52,7 @@ public sealed partial class WorldRocks
 
     Free Take(in Spot s)
     {
-        if (!_tiles.TryGetValue(s.tile, out var t) || t.rocks[s.i].size <= 0f) return null; t.rocks[s.i].size = 0f; lock (_lock) _gone.Add((s.tile.Item1, s.tile.Item2, s.tile.Item3, s.id)); if (s.size > kBig) { var middle = s.middle; t.big = t.big.FindAll(b => b.at != middle); Close(); }
+        if (!_tiles.TryGetValue(s.tile, out var t) || t.rocks[s.i].size <= 0f) return null; t.rocks[s.i].size = 0f; Gone(t, s.i); lock (_lock) _gone.Add((s.tile.Item1, s.tile.Item2, s.tile.Item3, s.id)); if (s.size > kBig) { var middle = s.middle; t.big = t.big.FindAll(b => b.at != middle); Close(); }
         Room(s.middle); var o = new Free { s = s, go = new GameObject($"Loose {s.kind}") { hideFlags = HideFlags.DontSave } };
         o.go.transform.SetPositionAndRotation(s.middle, s.turn); o.mesh = Own(s); o.go.AddComponent<MeshFilter>().sharedMesh = o.mesh; var m = o.go.AddComponent<MeshRenderer>(); m.sharedMaterial = _plain ??= Plain();
         var c = new GameObject("Hull").transform; c.SetParent(o.go.transform, false); c.localScale = Vector3.one * s.size; int shape = (int)s.kind * Shapes + (int)Shape(s.id); if (_hulls[shape] == null) { var r = LooseRocks.Make(s.kind, Shape(s.id) + 1u, 0); _hulls[shape] = new Mesh { name = "Rock hull", hideFlags = HideFlags.HideAndDontSave, vertices = r.points, triangles = r.triangles }; } var k = c.gameObject.AddComponent<MeshCollider>(); k.convex = true; k.sharedMesh = _hulls[shape];
@@ -84,7 +84,7 @@ public sealed partial class WorldRocks
     public void Step(System.Func<Vector3, float> solid)
     {
         if (solid != null) for (int i = _dug.Count - 1; i >= 0; i--) if (Time.time >= _dug[i].when) { var d = _dug[i]; _dug.RemoveAt(i); Fall(d, solid); }
-        var big = new List<Big>(); for (int i = _free.Count - 1; i >= 0; i--)
+        if (_free.Count == 0) { if (_moved.Length > 0) _moved = new Big[0]; return; } var big = new List<Big>(); for (int i = _free.Count - 1; i >= 0; i--)
         {
             var f = _free[i]; if (f.go == null || !f.go.activeSelf || f.go.transform.position.y < f.s.middle.y - 200f) { Lose(i); continue; }      // to pieces: they are BreakWorld's now
             if (f.s.size > kBig) big.Add(new Big { at = f.go.transform.position, turn = f.go.transform.rotation, half = f.half });

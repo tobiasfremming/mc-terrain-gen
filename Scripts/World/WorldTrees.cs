@@ -8,7 +8,7 @@ using UnityEngine.Rendering;
 [Serializable]
 public sealed class WorldTreeKit
 {
-    public PlantNeeds[] plants; public ShrubSpecies[] oaks, pines, olives, hazels, brambles; public ComputeShader shrubSystem; public Material treeBark, treeLeaf, treeBarkCut, shrubBark, shrubLeaf, shrubPart, shrubCore, shrubTube; public Shader far, picture;
+    public PlantNeeds[] plants; public ShrubSpecies[] oaks, pines, olives, hazels, brambles; public ComputeShader shrubSystem, pick; public Material treeBark, treeLeaf, treeBarkCut, shrubBark, shrubLeaf, shrubPart, shrubCore, shrubTube; public Shader far, picture;
     [Range(10f, 120f), Tooltip("Metres to where the trees are the real ones. They cost much, their pictures next to nothing.")] public float near = 45f;
     [Range(4, 200), Tooltip("No more real trees than this at once, the nearest first.")] public int most = 36;
     [Range(5f, 80f), Tooltip("Metres to where there are bushes.")] public float bushes = 32f; [Range(10, 600)] public int mostBushes = 120;
@@ -20,7 +20,7 @@ public sealed class WorldTreeKit
 #if UNITY_EDITOR
         const string root = "Assets/TerrainGen/"; T L<T>(T now, string path) where T : UnityEngine.Object => now != null ? now : UnityEditor.AssetDatabase.LoadAssetAtPath<T>(root + path);
         T[] All<T>(T[] now, params string[] names) where T : UnityEngine.Object { if (now != null && now.Length > 0) return now; var l = new List<T>(); foreach (var s in names) { var a = L<T>(null, s + ".asset"); if (a != null) l.Add(a); } return l.ToArray(); }
-        string p = "Config/Site/Plants/", s2 = "Config/Shrub/", m = "Materials/"; plants = All(plants, p + "Pine", p + "Oak", p + "Olive", p + "Hazel", p + "Bramble"); shrubSystem = L(shrubSystem, "Shaders/Compute/ShrubSystem.compute"); far = L(far, "Shaders/World/WorldTree.shader"); picture = L(picture, "Shaders/World/WorldTreePicture.shader");
+        string p = "Config/Site/Plants/", s2 = "Config/Shrub/", m = "Materials/"; plants = All(plants, p + "Pine", p + "Oak", p + "Olive", p + "Hazel", p + "Bramble"); shrubSystem = L(shrubSystem, "Shaders/Compute/ShrubSystem.compute"); pick = L(pick, "Shaders/Compute/WorldPick.compute"); far = L(far, "Shaders/World/WorldTree.shader"); picture = L(picture, "Shaders/World/WorldTreePicture.shader");
         oaks = All(oaks, s2 + "OakTree", s2 + "OakTreeCalm"); olives = All(olives, s2 + "OliveTree"); hazels = All(hazels, s2 + "HazelShrub"); brambles = All(brambles, s2 + "BrambleShrub"); pines = All(pines, s2 + "PineFormalUpright", s2 + "PineInformalUpright", s2 + "PineSlanting", s2 + "PineWindswept", s2 + "PineLiterati", s2 + "PineAncient");
         treeBark = L(treeBark, m + "TreeBarkInstanced.mat"); treeLeaf = L(treeLeaf, m + "TreeLeafInstanced.mat"); treeBarkCut = L(treeBarkCut, m + "TreeBarkInstancedCut.mat"); shrubBark = L(shrubBark, m + "ShrubBarkInstanced.mat"); shrubLeaf = L(shrubLeaf, m + "ShrubLeafInstanced.mat"); shrubPart = L(shrubPart, m + "ShrubPartInstanced.mat"); shrubCore = L(shrubCore, m + "ShrubCoreInstanced.mat"); shrubTube = L(shrubTube, m + "ShrubTube.mat");
 #endif
@@ -51,7 +51,7 @@ public sealed class WorldTrees : IDisposable
     {
         _kit = kit; _sites = sites; _cam = cam; _solver = new PlantSolver(Array.ConvertAll(kit.plants, q => q.Kind), new WorldSites(sites), p); _names = Array.ConvertAll(kit.plants, q => q.name); _isTree = Array.ConvertAll(kit.plants, q => q.tree);
         void Add(ShrubSpecies[] of, bool tree) { if (of == null) return; foreach (var s in of) { if (s == null || _byName.ContainsKey(s.name)) continue; var seeds = s.variantSeeds != null && s.variantSeeds.Length > 0 ? s.variantSeeds : new[] { 23u }; int n = of.Length > 3 ? 1 : kit.variants; if (seeds.Length > n) { seeds = (uint[])seeds.Clone(); Array.Resize(ref seeds, n); } _byName[s.name] = _models.Count; _models.Add(new Model { species = s, tree = tree, seeds = seeds, jobs = Array.ConvertAll(seeds, q => ShrubBuild.Job(s, q)) }); } }
-        Add(kit.oaks, true); Add(kit.pines, true); Add(kit.olives, true); Add(kit.hazels, false); Add(kit.brambles, false); int layers = 0; foreach (var m in _models) { m.layer = layers; if (m.tree) layers += m.seeds.Length; } _pictures = new WorldTreePictures(kit.far, kit.picture, layers, cam); for (int i = _pictures.Tiles - 1; i >= 0; i--) _free.Push(i);
+        Add(kit.oaks, true); Add(kit.pines, true); Add(kit.olives, true); Add(kit.hazels, false); Add(kit.brambles, false); int layers = 0; foreach (var m in _models) { m.layer = layers; if (m.tree) layers += m.seeds.Length; } _pictures = new WorldTreePictures(kit.far, kit.picture, layers, cam, kit.pick); for (int i = _pictures.Tiles - 1; i >= 0; i--) _free.Push(i);
         _grow = new Thread(() =>
         {
             try

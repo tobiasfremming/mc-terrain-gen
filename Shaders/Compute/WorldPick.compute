@@ -1,0 +1,141 @@
+// Which of many small things (stones of WorldMasonry.cs) are drawn this frame, and how: out of the view, behind something else, in what detail. WorldPick.cs holds them and asks; what is chosen lies in _Out, one group behind the other, and _Counts are the arguments of the draws
+#pragma kernel PickStones
+#pragma kernel PickRocks
+#pragma kernel PickPictures
+#pragma kernel NearFirst
+#pragma kernel NearNext
+#pragma target 4.5
+
+#define GROUP 64
+StructuredBuffer<uint2> _Asked;       // one block a thread group: its number; then x: see WorldPick.Ask
+StructuredBuffer<float4> _Boxes;      // two a block: middle, how many things; half its size
+StructuredBuffer<uint> _Starts;        // where a group starts in _Out
+RWStructuredBuffer<uint> _Counts;     // five a group, IndirectDrawIndexedArgs; after them: hidden, outside the view
+uint _Groups;
+float4 _Eye;                          // w: nearer than this nothing counts as hidden
+float4 _Planes[6];
+
+// ---- behind something? Last frame's depth (GrassHiZFeature: the farthest of ever larger squares), seen from where you were then
+Texture2D<float> _HiZ;
+float4x4 _HiZViewProj;
+float4 _HiZSize;                      // xy: the finest level, z: levels, w: 0 none there: nothing is hidden
+float4 _HiZMips[16];
+float4 _HiZHow;                       // x reversed, y m it has to be behind, z rows upside down, w pixels a gap may open
+float4 _HiZFwd;
+float4 _HiZPad;                       // xy: wider on every side, in screens of -1..1: for what moves in the wind or walks; z: 1 you have moved since
+// The nearest of ever larger squares, from squares of TILE x TILE of the finest level on
+#define TILE 4
+StructuredBuffer<float> _Near;
+int4 _NearLevels[14];                 // where a level starts, how wide, how high; w of the first: levels
+
+float Farther(float a, float b, bool rev) { return rev ? min(a, b) : max(a, b); }
+float Nearer(float a, float b, bool rev) { return rev ? max(a, b) : min(a, b); }
+// A rectangle of the screen (-1..1) in squares of the finest level. False: some of it was not on the screen
+bool Squares(float2 mn, float2 mx, out float2 t0, out float2 t1)
+{
+    mn -= _HiZPad.xy; mx += _HiZPad.xy; t0 = t1 = 0.0; if (any(mn < -1.0) || any(mx > 1.0)) return false; if (_HiZHow.z > 0.5) { float y = mn.y; mn.y = -mx.y; mx.y = -y; }
+    t0 = max((mn * 0.5 + 0.5) * _HiZSize.xy - 0.5, 0.0); t1 = min((mx * 0.5 + 0.5) * _HiZSize.xy + 0.5, _HiZMips[0].zw - 0.001); return true;
+}
+float Farthest(float2 t0, float2 t1, bool rev)
+{
+    uint l = min((uint)ceil(log2(max(max(t1.x - t0.x, t1.y - t0.y), 1.0))), (uint)_HiZSize.z - 1u); float4 m = _HiZMips[l]; float s = 1.0 / (float)(1u << l); int2 hi = (int2)m.zw - 1, p = clamp((int2)floor(t0 * s), 0, hi), q = clamp((int2)floor(t1 * s), 0, hi), o = (int2)m.xy;
+    return Farther(Farther(_HiZ.Load(int3(o + p, 0)), _HiZ.Load(int3(o + int2(q.x, p.y), 0)), rev), Farther(_HiZ.Load(int3(o + int2(p.x, q.y), 0)), _HiZ.Load(int3(o + q, 0)), rev), rev);
+}
+float Nearest(float2 t0, float2 t1, bool rev)
+{
+    t0 /= TILE; t1 /= TILE; uint l = min((uint)ceil(log2(max(max(t1.x - t0.x, t1.y - t0.y), 1.0))), (uint)_NearLevels[0].w - 1u); int4 m = _NearLevels[l]; float s = 1.0 / (float)(1u << l); int2 hi = m.yz - 1, p = clamp((int2)floor(t0 * s), 0, hi), q = clamp((int2)floor(t1 * s), 0, hi);
+    return Nearer(Nearer(_Near[m.x + p.y * m.y + p.x], _Near[m.x + p.y * m.y + q.x], rev), Nearer(_Near[m.x + q.y * m.y + p.x], _Near[m.x + q.y * m.y + q.x], rev), rev);
+}
+// On the old screen: the place on the line from your eye now (a) to a point (b) that is as deep as z
+float2 On(float4 a, float4 b, float z) { float4 d = b - a; float t = (z * a.w - a.z) / (d.z - z * d.w); t = t > 0.0 && t < 1.0 ? t : 1.0; float4 h = a + d * t; return h.xy / max(h.w, 1e-4); }
+
+// A step can uncover what was hidden. What covered a box seems to slide on the old screen along the lines from the box to where your eye is now, the further the nearer it was. So all from the box to there has to have been covered, down to the nearest thing found on the way; and if what covers it lies in several depths, no gap may open between them
+bool Hidden(float3 c, float3 e)
+{
+    if (_HiZSize.w <= 0.0) return false;
+    bool rev = _HiZHow.x > 0.5; float2 mn = 1e30, mx = -1e30, t0, t1; float deep = rev ? 0.0 : 1.0; float4 h[8]; uint k;
+    [unroll] for (k = 0u; k < 8u; k++) { h[k] = mul(_HiZViewProj, float4(c + e * float3((k & 1u) != 0u ? 1.0 : -1.0, (k & 2u) != 0u ? 1.0 : -1.0, (k & 4u) != 0u ? 1.0 : -1.0), 1.0)); if (h[k].w <= 1e-4) return false; float3 n = h[k].xyz / h[k].w; mn = min(mn, n.xy); mx = max(mx, n.xy); deep = Nearer(deep, n.z, rev); }
+    float4 b = mul(_HiZViewProj, float4(c - _HiZFwd.xyz * (dot(abs(_HiZFwd.xyz), e) + _HiZHow.y), 1.0)); if (b.w <= 1e-4) return false; deep = Nearer(deep, b.z / b.w, rev);
+    if ((rev ? deep >= 1.0 : deep <= 0.0) || !Squares(mn, mx, t0, t1)) return false; float d = Farthest(t0, t1, rev); if (rev ? deep >= d : deep <= d) return false; if (_HiZPad.z < 0.5) return true;
+    float4 you = mul(_HiZViewProj, float4(_Eye.xyz, 1.0)); float z = Nearest(t0, t1, rev); bool whole = false;
+    [loop] for (uint i = 0u; i < 4u && !whole; i++) { float2 lo = mn, up = mx; [unroll] for (k = 0u; k < 8u; k++) { float2 n = On(you, h[k], z); lo = min(lo, n); up = max(up, n); } if (!Squares(lo, up, t0, t1)) return false; float nearer = Nearest(t0, t1, rev); whole = nearer == z; z = nearer; }
+    if (!whole) return false; d = Farthest(t0, t1, rev); if (rev ? deep >= d : deep <= d) return false;
+    float4 m = mul(_HiZViewProj, float4(c, 1.0)); return all(abs(On(you, m, z) - On(you, m, d)) * _HiZSize.xy < _HiZHow.w);
+}
+bool Outside(float3 c, float3 e) { [unroll] for (uint i = 0u; i < 6u; i++) if (dot(_Planes[i].xyz, c) + _Planes[i].w < -dot(abs(_Planes[i].xyz), e)) return true; return false; }
+uint Place(uint group) { uint n; InterlockedAdd(_Counts[group * 5u + 1u], 1u, n); return _Starts[group] + n; }
+
+// ---- the stones of huts, walls, terraces and paths
+struct Stone { float3 at; uint lean; uint2 turn; uint tint, what; };        // StoneSet.Stone
+StructuredBuffer<Stone> _Things;
+RWStructuredBuffer<Stone> _Out;
+StructuredBuffer<uint2> _Shapes;      // a kind's shapes: half size along its own axes, 3 x 16 bits in 1/8192 m; then which sort of strip it has in detail 1 (2 bits) and 2 (2)
+int4 _Finest;                         // the finest detail of a kind there is by now, -1 none
+float4 _Details;                      // WorldMasonry: kFine, kPlain, kBehind, kShade
+#define SHAPES 1024u                  // as many places for each kind
+#define SORTS 4u
+#define LOOKS 9u
+#define SEEN 27u
+#define THROUGH (1u << 20)            // StoneSight.cs, as there: shows between the stones of a hut, so it is drawn though it looks away from you, up to THROUGH_FAR m
+#define THROUGH_FAR 9.0
+float Snorm16(uint v) { return max((float)((int)(v << 16) >> 16) / 32767.0, -1.0); }
+float Snorm8(uint v) { return (float)((int)(v << 24) >> 24) / 127.0; }
+float3 Turn(float4 q, float3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+uint Look(uint detail, uint sort) { return detail == 0u ? 0u : 1u + (detail - 1u) * SORTS + sort; }
+
+// x: 0-1 kind, 2 near: each stone its own detail, and none on the far side; 3 to be seen, 4 throws a shadow, 5 each stone may be hidden, 6 only all of the block together; 8-11 the square round you it stands in
+[numthreads(GROUP, 1, 1)] void PickStones(uint3 g : SV_GroupID, uint i : SV_GroupIndex)
+{
+    uint2 a = _Asked[g.x]; float4 b = _Boxes[2u * a.x]; if (i >= (uint)b.w) return; Stone s = _Things[a.x * GROUP + i]; uint x = a.y, kind = x & 3u, shape = s.what & 1023u; uint2 own = _Shapes[kind * SHAPES + shape]; uint detail = 0u; float3 to = s.at - _Eye.xyz; float d = length(to);
+    // WorldMasonry.Level
+    if ((x & 4u) != 0u) { if (d > 1.5 && ((s.what & THROUGH) == 0u || d > THROUGH_FAR) && dot(to, float3(Snorm8(s.lean), Snorm8(s.lean >> 8), Snorm8(s.lean >> 16))) < -_Details.z * d) return; detail = min(d < _Details.x ? 2u : d < _Details.y ? 1u : 0u, (uint)_Finest[kind]); }
+    if ((x & 16u) != 0u) { uint l = detail > 0u && d < _Details.w ? 1u : 0u; _Out[Place(SEEN * (1u + (x >> 8 & 15u)) + kind * LOOKS + Look(l, SORTS - 1u))] = s; }
+    if ((x & 8u) == 0u) return;
+    uint size = s.what >> 18 & 3u; float3 h = float3(own.x & 0xffffu, own.x >> 16, own.y & 0xffffu) / 8192.0 * (size == 1u ? 2.0 : size == 2u ? 0.75 : 1.0); float4 q = normalize(float4(Snorm16(s.turn.x), Snorm16(s.turn.x >> 16), Snorm16(s.turn.y), Snorm16(s.turn.y >> 16)));
+    float3 e = abs(Turn(q, float3(1, 0, 0))) * h.x + abs(Turn(q, float3(0, 1, 0))) * h.y + abs(Turn(q, float3(0, 0, 1))) * h.z; uint none;
+    if (Outside(s.at, e)) { InterlockedAdd(_Counts[_Groups * 5u + 1u], 1u, none); return; }
+    bool each = (x & 32u) != 0u; if ((each ? d > _Eye.w : (x & 64u) != 0u) && Hidden(each ? s.at : b.xyz, each ? e : _Boxes[2u * a.x + 1u].xyz)) { InterlockedAdd(_Counts[_Groups * 5u], 1u, none); return; }
+    _Out[Place(kind * LOOKS + Look(detail, own.y >> (14u + 2u * detail) & 3u))] = s;       // detail 1: bits 16 and 17, 2: 18 and 19
+}
+
+// ---- loose rocks (WorldRocks.Laid): the same 32 bytes, but lean is its size, and what: shape (8 bits), its own number (8), kind (3)
+#define ROCK_SHAPES 8u
+#define ROCK_LEVELS 4u
+#define ROCK_GROUPS 20u
+float4 _Sizes;                        // WorldRocks.Level: from which size over distance on it is of level 3, 2, 1; w: how far you see shadows
+float4 _ToSun;                        // w: how far a shadow of something 1 m high reaches, and 1 m
+// Groups: kind * 4 + level, those you see; the same again for shadows, which the smallest in sight do not throw
+[numthreads(GROUP, 1, 1)] void PickRocks(uint3 g : SV_GroupID, uint i : SV_GroupIndex)
+{
+    uint2 a = _Asked[g.x]; if (i >= (uint)_Boxes[2u * a.x].w) return; Stone s = _Things[a.x * GROUP + i]; float size = asfloat(s.lean); if (size <= 0.0) return; float3 to = s.at - _Eye.xyz; float d = length(to), seen = size / max(d, 0.1); uint kind = s.what >> 16 & 7u, level = seen > _Sizes.x ? 3u : seen > _Sizes.y ? 2u : seen > _Sizes.z ? 1u : 0u, group = kind * ROCK_LEVELS + level;
+    uint2 own = _Shapes[kind * ROCK_SHAPES + (s.what & 255u)]; float3 h = float3(own.x & 0xffffu, own.x >> 16, own.y & 0xffffu) / 8192.0 * size; float4 q = normalize(float4(Snorm16(s.turn.x), Snorm16(s.turn.x >> 16), Snorm16(s.turn.y), Snorm16(s.turn.y >> 16)));
+    float3 e = abs(Turn(q, float3(1, 0, 0))) * h.x + abs(Turn(q, float3(0, 1, 0))) * h.y + abs(Turn(q, float3(0, 0, 1))) * h.z, c = s.at + float3(0.0, 0.15 * size, 0.0); e.y += 0.15 * size; uint none;        // snow lifts its top by up to 0.3 of its size
+    // a shadow counts out of the view too: near you, for lamps, and where the sun carries it into the view
+    if (level > 0u && d < _Sizes.w + size * _ToSun.w) { bool can = d < 30.0; if (!can) { can = true; [unroll] for (uint k = 0u; k < 6u; k++) if (dot(_Planes[k].xyz, c) + _Planes[k].w + max(0.0, -(d + _Sizes.w) * dot(_Planes[k].xyz, _ToSun.xyz)) < -dot(abs(_Planes[k].xyz), e)) can = false; } if (can) _Out[Place(ROCK_GROUPS + group)] = s; }
+    if (Outside(c, e)) { InterlockedAdd(_Counts[_Groups * 5u + 1u], 1u, none); return; }
+    if (d > _Eye.w + size && Hidden(c, e)) { InterlockedAdd(_Counts[_Groups * 5u], 1u, none); return; }
+    _Out[Place(group)] = s;
+}
+
+// ---- pictures of far trees and of bushes (WorldTreePictures.Spot): only what is in the view and near enough. One group
+struct Spot { float3 at; float scale; uint what; };
+StructuredBuffer<Spot> _ThingsSpot; RWStructuredBuffer<Spot> _OutSpot;
+float4 _Frame[64]; float _Reach;      // as in WorldTree.shader
+[numthreads(GROUP, 1, 1)] void PickPictures(uint3 g : SV_GroupID, uint i : SV_GroupIndex)
+{
+    uint2 a = _Asked[g.x]; if (i >= (uint)_Boxes[2u * a.x].w) return; Spot s = _ThingsSpot[a.x * GROUP + i]; if (s.scale <= 0.0 || (s.what >> 31) != 0u) return; float4 f = _Frame[min(s.what & 0xffffu, 63u)]; float3 c = s.at + float3(0.0, f.y * s.scale, 0.0); uint none;
+    // a card turns to you: the ball round it, whichever of its pictures it shows (0.65 > sin 40 degrees)
+    if (distance(c, _Eye.xyz) > _Reach + 1.0 || Outside(c, 1.06 * s.scale * length(float2(f.x, 0.5 * f.z + 0.65 * f.x)))) { InterlockedAdd(_Counts[_Groups * 5u + 1u], 1u, none); return; }
+    _OutSpot[Place(0u)] = s;
+}
+
+// ---- the nearest of ever larger squares
+RWStructuredBuffer<float> _NearOut; int4 _NearFrom, _NearTo;       // as _NearLevels
+[numthreads(8, 8, 1)] void NearFirst(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _NearTo.yz)) return; bool rev = _HiZHow.x > 0.5; float o = rev ? 0.0 : 1.0; int2 hi = (int2)_HiZMips[0].zw - 1; [unroll] for (int y = 0; y < TILE; y++) [unroll] for (int x = 0; x < TILE; x++) o = Nearer(o, _HiZ.Load(int3(min((int2)id.xy * TILE + int2(x, y), hi), 0)), rev); _NearOut[_NearTo.x + id.y * _NearTo.y + id.x] = o;
+}
+[numthreads(8, 8, 1)] void NearNext(uint3 id : SV_DispatchThreadID)
+{
+    if (any((int2)id.xy >= _NearTo.yz)) return; bool rev = _HiZHow.x > 0.5; int2 hi = _NearFrom.yz - 1, p = min((int2)id.xy * 2, hi), q = min(p + 1, hi); int f = _NearFrom.x, w = _NearFrom.y; _NearOut[_NearTo.x + id.y * _NearTo.y + id.x] = Nearer(Nearer(_NearOut[f + p.y * w + p.x], _NearOut[f + p.y * w + q.x], rev), Nearer(_NearOut[f + q.y * w + p.x], _NearOut[f + q.y * w + q.x], rev), rev);
+}
