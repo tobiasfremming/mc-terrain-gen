@@ -1,0 +1,424 @@
+// The water plants on the GPU (Scripts/Flora/WaterPlantSystem.cs; same order of work as the grass, GrassScatter.compute):
+//   CSScatter  once: one thread per cell of a world grid over a stand; a plant grows there or not (the stand's soft uneven
+//              edge, the depth it lives at, patches), written into _Plants
+//   CSClear    per camera frame: the draw args of the four bins (three levels of detail, shadow casters)
+//   CSCull     thins with distance, frustum, last frame's Hi-Z, then the bin
+//   CSPose     how the water has each plant that is left, now and last frame: the vertices only read it (WaterPlantCommon.hlsl)
+//   CSWind     per frame near the sea (SeaSurge.cs): the wind field over the water, slowed and smoothed: what drives the surge
+//   CSPush     and the bodies' trampling out of the grass's spring, without the wind lean that is in it too
+//   CSSurface  and the height of the water round the camera as GemsWater draws it: what the plants have to stay under
+// The args are copied from _Counters with CopyBuffer: on D3D11 an args buffer has no structured view.
+#pragma kernel CSScatter
+#pragma kernel CSClear
+#pragma kernel CSCull
+#pragma kernel CSPose
+#pragma kernel CSWind
+#pragma kernel CSPush
+#pragma kernel CSSurface
+
+#define WIND_NO_BASE   // the wind field's textures are bound by hand (SeaSurge.cs)
+#include "WindCommon.hlsl"
+#include "../WaterPlantCommon.hlsl"
+#include "../Water/Gems/GemsShore.hlsl"
+
+RWStructuredBuffer<WPPlant> _Plants;
+RWStructuredBuffer<uint> _Count;          // [0] plants written
+StructuredBuffer<float> _Heights;         // the sea floor on a grid
+float4 _HeightRect;                       // xy the first point, z spacing (m), w unused
+int4 _HeightSize;                         // xy points
+int4 _Grid;                               // xy the first cell, zw cells
+float4 _Scatter;                          // x cell (m), y smallest size, z largest, w how far a plant leans with the ground
+float4 _Stand;                            // xy centre, zw half axes
+float4 _Depths;                           // x least, y most, z sea level, w 1 = grows up to the surface, 2 = on a stalk of its own height (_Stalk)
+float4 _Stalk;                            // xy that height, least and most (m), z which of the kind's meshes this is, w how many there are
+float4 _Patches;                          // x patch frequency (1 / m), y, z noise from .. to full, w density between the patches
+int _Capacity, _Salt;
+
+uint Mix(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+uint Hash(int2 c, int s) { return Mix(asuint(c.x) * 73856093u ^ Mix(asuint(c.y) * 19349663u ^ asuint(s) * 83492791u)); }
+float U(uint h) { return (h & 0xFFFFFFu) / 16777216.0; }
+float Noise(float2 p, int s)
+{
+    float2 i = floor(p), f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    int2 c = (int2)i;
+    return lerp(lerp(U(Hash(c, s)), U(Hash(c + int2(1, 0), s)), f.x), lerp(U(Hash(c + int2(0, 1), s)), U(Hash(c + int2(1, 1), s)), f.x), f.y);
+}
+float Point(int2 c) { c = clamp(c, 0, _HeightSize.xy - 1); return _Heights[c.y * _HeightSize.x + c.x]; }
+// The mesh's own height: its two triangles per cell, (0,0) (0,1) (1,0) and (1,0) (0,1) (1,1).
+float Ground(float2 p)
+{
+    float2 q = (p - _HeightRect.xy) / _HeightRect.z, i = floor(q), f = q - i;
+    int2 c = (int2)i;
+    float a = Point(c), b = Point(c + int2(1, 0)), d = Point(c + int2(0, 1)), e = Point(c + 1);
+    return f.x + f.y <= 1.0 ? a + (b - a) * f.x + (d - a) * f.y : e + (d - e) * (1.0 - f.x) + (b - e) * (1.0 - f.y);
+}
+[numthreads(8, 8, 1)]
+void CSScatter(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _Grid.z || (int)id.y >= _Grid.w) return;
+    int2 c = _Grid.xy + (int2)id.xy;
+    uint h0 = Hash(c, _Salt), h1 = Mix(h0 + 1u), h2 = Mix(h0 + 2u), h3 = Mix(h0 + 3u), h4 = Mix(h0 + 4u);
+    float2 p = ((float2)c + 0.5 + 0.92 * (float2(U(h0), U(h1)) - 0.5)) * _Scatter.x;
+    float2 r = (p - _Stand.xy) / _Stand.zw;
+    float e = length(r);
+    if (e >= 1.0) return;
+    e += 0.34 * (Noise(p * 0.33, _Salt + 11) - 0.35) + 0.14 * (Noise(p * 1.1, _Salt + 12) - 0.5);
+    float n = 0.62 * Noise(p * _Patches.x, _Salt + 13) + 0.38 * Noise(p * _Patches.x * 2.3 + 7.7, _Salt + 14);
+    float dense = lerp(_Patches.w, 1.0, smoothstep(_Patches.y, _Patches.z, n)), stand = 1.0 - smoothstep(0.7, 0.98, e);
+    float y = Ground(p), deep = _Depths.z - y;
+    float live = smoothstep(_Depths.x, _Depths.x + 0.4, deep) * (1.0 - smoothstep(_Depths.y - 0.6, _Depths.y, deep));
+    if (U(h2) >= dense * stand * live) return;
+    if (_Stalk.w > 1.5 && Mix(h0 + 5u) % (uint)_Stalk.w != (uint)_Stalk.z) return;
+    uint i;
+    InterlockedAdd(_Count[0], 1u, i);
+    if ((int)i >= _Capacity) return;
+    const float s = 0.3;
+    float3 g = float3(Ground(p - float2(s, 0)) - Ground(p + float2(s, 0)), 2.0 * s, Ground(p - float2(0, s)) - Ground(p + float2(0, s)));
+    WPPlant w;
+    w.pos = float3(p.x, y - 0.01, p.y);
+    w.height = _Depths.w > 1.5 ? lerp(_Stalk.x, _Stalk.y, U(h4)) * lerp(0.75, 1.0, stand) : _Depths.w > 0.5 ? max(0.5, deep * lerp(0.86, 1.04, U(h4))) : 0.0;
+    w.up = WPOctPack(normalize(lerp(float3(0, 1, 0), normalize(g), _Scatter.w)));
+    float size = lerp(_Scatter.y, _Scatter.z, U(h3)) * lerp(0.72, 1.08, stand * saturate(0.4 + 0.6 * dense));   // lower at the edge of a patch
+    if (_Depths.w > 0.5) size *= clamp(deep / 1.4, 0.4, 1.0);     // a stem no longer than the water is deep carries smaller leaves
+    w.yawSize = (h1 >> 8 & 0xFFFFu) | ((uint)round(saturate(size / 4.0) * 65535.0) << 16);
+    w.seed = h4;
+    w.pad = 0u;
+    _Plants[i] = w;
+}
+
+// ---- per frame ----
+StructuredBuffer<WPPlant> _PlantsIn;
+StructuredBuffer<uint> _CountIn;
+RWStructuredBuffer<uint> _Visible;        // 5 x _Capacity: id | growth << 24; the last list: every plant in any of the bins once, for CSPose
+RWStructuredBuffer<uint> _Counters;       // 4 x 5 draw args, then CSPose's groups, 1, 1 and its plants
+#define POSE_GROUP 64u
+float4 _BinIndex[4];                      // x index count, y first index
+float4 _Eye;                              // xyz, w 1 = there is a Hi-Z pyramid
+float4 _Planes[6];
+float4 _Lod;                              // x full detail to, y middle to, z shadows to, w unused
+float4 _Fade;                             // x thinning starts, y gone, z share kept just before that, w reach of the shape past its size
+float4 _Bend;                             // x 1 = floats, y 1 = it moves at all, z the water's flat level
+float4 _LightDir;                         // xyz the way the sunlight goes
+
+[numthreads(1, 1, 1)]
+void CSClear(uint3 id : SV_DispatchThreadID)
+{
+    for (uint b = 0u; b < 4u; b++)
+    {
+        _Counters[b * 5u] = (uint)_BinIndex[b].x; _Counters[b * 5u + 1u] = 0u; _Counters[b * 5u + 2u] = (uint)_BinIndex[b].y;
+        _Counters[b * 5u + 3u] = 0u; _Counters[b * 5u + 4u] = 0u;
+    }
+    _Counters[20] = 0u; _Counters[21] = 1u; _Counters[22] = 1u; _Counters[23] = 0u;
+}
+
+// Hi-Z: GrassScatter.compute's GrassHiZOccludedCore line for line, on the same pyramid (GrassHiZFeature.Pyramid).
+Texture2D<float> _GrassHiZ;
+float4x4 _GrassHiZViewProj;
+float4 _GrassHiZSize, _GrassHiZParams, _GrassHiZCamFwd;
+float4 _GrassHiZMips[16];
+float Farther(float a, float b, bool rev) { return rev ? min(a, b) : max(a, b); }
+bool Hidden(float3 c, float3 e)
+{
+    if (_GrassHiZSize.x <= 0.0) return false;
+    bool rev = _GrassHiZParams.x > 0.5;
+    float2 mn = 1e30, mx = -1e30;
+    float nearD = rev ? 0.0 : 1.0, pull = dot(abs(_GrassHiZCamFwd.xyz), e) + _GrassHiZParams.y;
+    [unroll] for (uint k = 0u; k < 9u; k++)
+    {
+        float3 q = k < 8u ? c + e * float3((k & 1u) != 0u ? 1.0 : -1.0, (k & 2u) != 0u ? 1.0 : -1.0, (k & 4u) != 0u ? 1.0 : -1.0) : c - _GrassHiZCamFwd.xyz * pull;
+        float4 h = mul(_GrassHiZViewProj, float4(q, 1.0));
+        if (h.w <= 1e-4) return false;
+        float nz = h.z / h.w;
+        nearD = rev ? max(nearD, nz) : min(nearD, nz);
+        if (k < 8u)
+        {
+            float2 nxy = h.xy / h.w;
+            if (_GrassHiZParams.z > 0.5) nxy.y = -nxy.y;
+            mn = min(mn, nxy);
+            mx = max(mx, nxy);
+        }
+    }
+    if (rev ? nearD >= 1.0 : nearD <= 0.0) return false;
+    if (any(mn < -1.0) || any(mx > 1.0)) return false;
+    float4 m0 = _GrassHiZMips[0];
+    float2 t0 = max((mn * 0.5 + 0.5) * _GrassHiZSize.xy - 0.5, 0.0);
+    float2 t1 = min((mx * 0.5 + 0.5) * _GrassHiZSize.xy + 0.5, m0.zw - 0.001);
+    float ext = max(t1.x - t0.x, t1.y - t0.y);
+    uint lvl = min((uint)ceil(log2(max(ext, 1.0))), (uint)_GrassHiZSize.z - 1u);
+    float4 m = _GrassHiZMips[lvl];
+    float sc = 1.0 / (float)(1u << lvl);
+    int2 hi = (int2)m.zw - 1;
+    int2 a = clamp((int2)floor(t0 * sc), 0, hi), b = clamp((int2)floor(t1 * sc), 0, hi);
+    if (b.x - a.x > 1 || b.y - a.y > 1) return false;
+    int2 o = (int2)m.xy;
+    float d = Farther(Farther(_GrassHiZ.Load(int3(o + int2(a.x, a.y), 0)), _GrassHiZ.Load(int3(o + int2(b.x, a.y), 0)), rev),
+                      Farther(_GrassHiZ.Load(int3(o + int2(a.x, b.y), 0)), _GrassHiZ.Load(int3(o + int2(b.x, b.y), 0)), rev), rev);
+    return rev ? nearD < d : nearD > d;
+}
+
+// A box (centre, half sizes), and all the way it takes along 'way' too.
+bool Outside(float3 c, float3 e, float3 way)
+{
+    [unroll] for (uint k = 0u; k < 6u; k++) if (dot(_Planes[k].xyz, c) + max(dot(_Planes[k].xyz, way), 0.0) + _Planes[k].w < -dot(abs(_Planes[k].xyz), e)) return true;
+    return false;
+}
+
+void Put(uint bin, uint v)
+{
+    uint i;
+    InterlockedAdd(_Counters[bin * 5u + 1u], 1u, i);
+    _Visible[bin * (uint)_Capacity + i] = v;
+}
+
+[numthreads(64, 1, 1)]
+void CSCull(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= min(_CountIn[0], (uint)_Capacity)) return;
+    WPPlant w = _PlantsIn[id.x];
+    float size = (w.yawSize >> 16) / 65535.0 * 4.0, d = distance(_Eye.xyz, w.pos + float3(0, clamp(_Eye.y - w.pos.y, 0.0, _Bend.x > 0.5 ? 0.0 : w.height), 0));
+    if (d >= _Fade.y) return;
+    // thinning: a plant's own rank decides when it goes, and it shrinks away over the last part instead of popping
+    float rank = (w.seed & 0xFFFFu) / 65535.0, other = (w.seed >> 16) / 65535.0;
+    float keep = lerp(1.0, _Fade.z, saturate((d - _Fade.x) / max(_Fade.y - _Fade.x, 0.01)));
+    float grow = saturate((keep - rank * 0.999) / 0.1 + (keep >= 1.0 ? 1.0 : 0.0)) * saturate((_Fade.y - d) / (0.15 * _Fade.y));
+    if (grow <= 0.02) return;
+    uint v = id.x | ((uint)round(grow * 255.0) << 24);
+    // the box (WaterPlantSystem.Swing). A low plant keeps its length and stays over its bed: half a ball about the way it stands.
+    // A tall one swings and lies over at the surface, and is never higher than a wave. What floats has its stalk below it
+    float3 lo, hi;
+    float reach = size * (_Fade.w + 0.15 * _Bend.y);
+    if (_Bend.x > 0.5) { reach += 0.3; lo = float3(-reach, -w.height - 0.1, -reach); hi = reach; }
+    else if (w.height > 0.0) { reach += 0.35 * w.height + 1.0; lo = float3(-reach, -0.3 * size, -reach); hi = float3(reach, min(w.height + size * _Fade.w, max(_Bend.z + 1.5 - w.pos.y, 0.5)), reach); }
+    else
+    {
+        float3 up = WPOct(w.up), rim = reach * sqrt(saturate(1.0 - up * up)) + 0.2 * size;
+        lo = -min(up > 0.0 ? rim : reach, reach); hi = min(up < 0.0 ? rim : reach, reach);
+    }
+    float3 e = 0.5 * (hi - lo), c = w.pos + 0.5 * (hi + lo);
+    bool shown = false;
+    if (d < _Lod.z && _BinIndex[3].x > 0.0)
+    {
+        // a caster out of view still throws its shadow in: the box and the way its shadow goes down to the bed. Nothing of that in view, or all of it hidden: no caster
+        float3 way = _LightDir.xyz * min((2.0 * e.y) / max(-_LightDir.y, 0.2), 12.0);
+        if (!Outside(c, e, way) && !(_Eye.w > 0.5 && Hidden(c + 0.5 * way, e + 0.5 * abs(way)))) { Put(3u, v); shown = true; }
+    }
+    if (!Outside(c, e, 0.0) && !(_Eye.w > 0.5 && Hidden(c, e)))
+    {
+        float dl = d * (0.88 + 0.24 * other);   // no ring where the detail changes
+        Put(dl < _Lod.x ? 0u : dl < _Lod.y ? 1u : 2u, v);
+        shown = true;
+    }
+    if (!shown) return;
+    uint i, was;
+    InterlockedAdd(_Counters[23], 1u, i);
+    _Visible[4u * (uint)_Capacity + i] = v;
+    if (i % POSE_GROUP == 0u) InterlockedAdd(_Counters[20], 1u, was);
+}
+
+// ---- how the water has each plant (words: WaterPlantCommon.hlsl) ----
+StructuredBuffer<uint> _Shown, _ShownCount;
+RWStructuredBuffer<uint4> _PoseOut;
+float4 _Sway, _Shape;                     // as in WaterPlant.shader
+float4 _Strands[8];                       // a stem: w its share of the plant's height; a frond: xyz the way it grows, w its length (x size)
+float4 _StrandAcross[8];                  // a frond: the way across it
+float4 _StrandFoot[48];                   // a stem: how far to a side it stands at each of its points (x size), stem after stem
+
+// far: 0 = from its foot anew to each point, in small steps; 1 = walked along once, every point on the way to the next; between them a mix.
+void Pose(uint id, float grow, float far, bool prev)
+{
+    WPPlant p = _PlantsIn[id];
+    uint to = (2u * id + (prev ? 1u : 0u)) * (uint)_PoseHow.z;
+    [branch] if (_Shape.x > 0.5)
+    {
+        float2 slope;
+        float3 on = SeaLake(p.pos.xz, prev, slope);
+        _PoseOut[to] = asuint(float4(on, slope.x)); _PoseOut[to + 1u] = asuint(float4(slope.y, 0, 0, 0)); _PoseOut[to + 2u] = 0u;
+        return;
+    }
+    float size = (p.yawSize >> 16) / 65535.0 * 4.0 * grow, yaw = (p.yawSize & 0xFFFFu) / 65536.0 * 6.2831853, sy, cy, st, ct;
+    sincos(yaw, sy, cy);
+    float3 U = WPOct(p.up), R = normalize(float3(cy, 0, -sy) - U * dot(float3(cy, 0, -sy), U)), F = cross(R, U);
+    bool tall = _PoseHow.y == 1.0;
+    float len = tall ? p.height * grow : size, r = WPHash(p.seed + 5u), give = saturate(1.6 * _Sway.x / _Sway.y), per = 3.4 * _Sway.x / (_Sway.y * _Sway.y);
+    float2 f0 = SeaFlow(p.pos.xz, p.pos.y, p.pos.y, _Shape.y, 0.0, prev), f1 = SeaFlow(p.pos.xz, p.pos.y + len, p.pos.y, _Shape.y, len * _Sway.z, prev);
+    float2 push = tall ? 0.0 : SeaPush(p.pos.xz, p.pos.y + 0.5 * len, prev) * (2.0 * give / clamp(len, 0.2, 1.2));
+    SeaStalk k = (SeaStalk)0;
+    k.k0 = f0 * per + push; k.k1 = f1 * per + push;
+    float bend = length(k.k0 + k.k1) * 0.5 * len / 1.35;
+    bend = 1.0 / sqrt(1.0 + bend * bend);
+    k.k0 *= bend; k.k1 *= bend;
+    k.len = max(len, 1e-3);
+    float2 k0 = k.k0, k1 = k.k1, way = 0.0;
+    uint many = (uint)_PoseHow.w;
+    for (uint j = 0u; j <= (uint)_PoseHow.x; j++)
+    {
+        // where it lies over at the surface: along the waves and down the rock's side, each plant and each stem its own way
+        bool strand = j < (uint)_PoseHow.x;
+        float turn = tall ? (j - 1.0) * 0.55 + (r - 0.5) * 0.9 : (r - 0.5) * 2.4;
+        sincos(turn, st, ct);
+        way = float2(_SeaSurgeDir.x * ct - _SeaSurgeDir.y * st, _SeaSurgeDir.x * st + _SeaSurgeDir.y * ct) + 1.5 * U.xz;
+        way /= max(length(way), 0.3);
+        if (!strand) break;
+        uint head = to + 3u + j * (many + 1u), i;
+        [branch] if (tall)
+        {
+            k.way = way; k.under = 0.10 + 0.10 * r; k.turn = min(1.5, 0.3 * p.height);
+            _PoseOut[head] = asuint(float4(way, _Strands[j].w, 0));
+            float3 on = p.pos;
+            float2 ahead = way / max(length(way), 1e-3);
+            [loop] for (i = 0u; i < many; i++)
+            {
+                float stalk = _Strands[j].w * len * SeaStemAt(i / (many - 1.0)), next = _Strands[j].w * len * SeaStemAt((i + 1.0) / (many - 1.0)) - stalk;
+                float3 at = p.pos, up = 0.0, away, f = _StrandFoot[j * many + i].xyz * size, foot = R * f.x + U * f.y + F * f.z;
+                [branch] if (far < 1.0) SeaWalk(at, float3(0, 1, 0), stalk, k, 10u, true, _Shape.y, prev, up);
+                [branch] if (far > 0.0)
+                {
+                    float3 lean = SeaLean(on, p.pos, float3(0, 1, 0), stalk + 0.5 * next, max(next, 0.1 * stalk), k, ahead, true, _Shape.y, prev);
+                    at = lerp(at, on, far);
+                    up = normalize(lerp(up, lean, far) + float3(0, 1e-4, 0));
+                    on += lean * next;
+                }
+                at.xz += SeaPush(at.xz, at.y, prev) * (min(stalk, 1.2) * give);
+                // short stems lie over side by side, not one above the other
+                foot.xz -= way * (dot(foot.xz, way) / max(dot(way, way), 1e-4) * saturate(2.0 - 0.5 * p.height));
+                foot = SeaTurn(float3(0, 1, 0), up, foot);
+                // out to the stem's own place
+                SeaStalk o = k;
+                o.k0 = o.k1 = 0.0; o.turn = 0.3 * size; o.len = size;
+                float s = length(foot);
+                float3 beside = at + foot;
+                [branch] if (far < 1.0) SeaWalk(at, s > 1e-4 ? foot / s : up, s, o, 3u, true, _Shape.y, prev, away);
+                at = far > 0.0 ? lerp(at, beside, far) : at;
+                _PoseOut[head + 1u + i] = uint4(asuint(at - p.pos), WPOctPack(up));
+            }
+        }
+        else
+        {
+            // a frond that forks. Paper bends over its flat side only: rolled about its axis until the way across it is level, it can lie
+            // down under the surface without a stretch. What the water pushes over the edge swings it whole, from the foot
+            float3 a = _Strands[j].xyz, b = _StrandAcross[j].xyz, e = R * a.x + U * a.y + F * a.z, across = R * b.x + U * b.y + F * b.z, level = float3(-e.z, 0, e.x);
+            float some = 0.5 + 0.5 * sin(dot(e, float3(3.1, 4.3, 5.2) + 5.0 * r)), free = saturate(1.5 * dot(e, U)), flat01 = length(level), sa, ca;
+            k.under = 0.05 + 0.14 * size * some; k.turn = 0.35 * size;
+            k.bed = U * step(1e-3, dot(e, U));
+            k.k0 = k0 * free; k.k1 = k1 * free;
+            k.way = way * 0.3 + e.xz * 2.0;                  // over at the surface it goes on the way it grows
+            level = flat01 > 0.05 ? level / flat01 : normalize(float3(across.x, 0, across.z) + float3(1e-4, 0, 0));
+            level = normalize(level - e * dot(level, e));
+            if (dot(level, across) < 0.0) level = -level;
+            float over = clamp(dot(k.k0 + k.k1, level.xz) * 0.25 * len, -0.7, 0.7);
+            float room = saturate((SeaSurface(p.pos.xz, _Shape.y, prev) - p.pos.y) / size - 1.0);   // close under the surface it only turns, level as it is
+            sincos(over * min(flat01 * 1.5, 1.0), sa, ca);
+            sa *= e.x * level.z - e.z * level.x < 0.0 ? -1.0 : 1.0;
+            e.xz = float2(e.x * ca - e.z * sa, e.x * sa + e.z * ca);
+            level.xz = float2(level.x * ca - level.z * sa, level.x * sa + level.z * ca);
+            e = normalize(e + level * (over * (1.0 - flat01) * room));
+            level = normalize(level - e * dot(level, e));
+            float2 on = float2(-level.z, level.x) / max(length(level.xz), 1e-3);
+            k.k0 = on * dot(k.k0, on); k.k1 = on * dot(k.k1, on);
+            k.way = dot(on, k.way) < 0.0 ? -on : on;
+            k.edge = level;
+            float longest = max(_Strands[j].w * size, 1e-3);
+            _PoseOut[head] = uint4(WPOctPack(e), WPOctPack(level), asuint(longest), 0u);
+            float3 walk = p.pos;
+            float next = longest / (many - 1.0);
+            [loop] for (i = 0u; i < many; i++)
+            {
+                float3 at = p.pos, dir = 0.0;
+                [branch] if (far < 1.0) SeaWalk(at, e, longest * i / (many - 1.0), k, 6u, true, _Shape.y, prev, dir);
+                [branch] if (far > 0.0)
+                {
+                    float3 lean = SeaLean(walk, p.pos, e, (i + 0.5) * next, next, k, k.way, true, _Shape.y, prev);
+                    at = lerp(at, walk, far);
+                    dir = normalize(lerp(dir, lean, far) + float3(0, 1e-4, 0));
+                    walk += lean * next;
+                }
+                _PoseOut[head + 1u + i] = uint4(asuint(at - p.pos), WPOctPack(dir));
+            }
+        }
+    }
+    _PoseOut[to] = asuint(float4(f0, f1)); _PoseOut[to + 1u] = asuint(float4(k0, k1));
+    _PoseOut[to + 2u] = asuint(float4(way, SeaSurface(p.pos.xz, _Shape.y, prev), 0));
+}
+
+[numthreads(64, 1, 1)]
+void CSPose(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ShownCount[23]) return;
+    uint v = _Shown[4u * (uint)_Capacity + id.x];
+    float far = saturate((distance(_Eye.xz, _PlantsIn[v & 0xFFFFFFu].pos.xz) / max(_Lod.y, 0.01) - 1.1) * 4.0);   // from a little past the change to the far mesh
+    Pose(v & 0xFFFFFFu, (v >> 24) / 255.0, far, false);
+    Pose(v & 0xFFFFFFu, (v >> 24) / 255.0, far, true);
+}
+
+// ---- what the wind and the bodies do to the water (SeaSurge.cs) ----
+Texture2D<float4> _MapIn;
+RWTexture2D<float4> _MapOut;
+float4 _MapRect;                          // xy lowest corner, z one cell (m)
+int4 _MapShift;                           // xy last frame's cell = this one's + shift, z cells
+float4 _MapBlend;                         // x share of the new, rising, y falling
+
+// Gusts reach the water as slow swells: a mean over some metres, followed over seconds.
+[numthreads(8, 8, 1)]
+void CSWind(uint3 id : SV_DispatchThreadID)
+{
+    float3 p = float3(_MapRect.x + (id.x + 0.5) * _MapRect.z, 0, _MapRect.y + (id.y + 0.5) * _MapRect.z);
+    const float r = 3.0;
+    float2 w = (2.0 * WindSample(p).xz + WindSample(p + float3(r, 0, 0)).xz + WindSample(p - float3(r, 0, 0)).xz + WindSample(p + float3(0, 0, r)).xz + WindSample(p - float3(0, 0, r)).xz) / 6.0;
+    _MapOut[id.xy] = float4(lerp(_MapIn[id.xy].rg, w, _MapBlend.x), 0, 0);
+}
+
+[numthreads(8, 8, 1)]
+void CSPush(uint3 id : SV_DispatchThreadID)
+{
+    float3 p = float3(_MapRect.x + (id.x + 0.5) * _MapRect.z, 0, _MapRect.y + (id.y + 0.5) * _MapRect.z);
+    int2 src = (int2)id.xy + _MapShift.xy;
+    float2 had = all(src >= 0) && all(src < _MapShift.z) ? _MapIn[src].rg : 0.0;
+    float4 s = WindInteractSample(p);
+    float2 now = (s.xz - WindLeanPush(WindSample(p).xz, _WindGrass.x, _WindGrass.y)) * s.w;
+    // aside at once, back slowly: water is thick. The spring's own swinging after a gust averages out
+    _MapOut[id.xy] = float4(lerp(had, now, dot(now, now) > dot(had, had) ? _MapBlend.x : _MapBlend.y), 0, 0);
+}
+
+// The water's height at a place, the way Vert in GemsWater.shader makes it (keep in step). The waves carry the surface sideways
+// too: a few steps back find the point that ends up here.
+float4 _GemsDepths, _GemsNear;
+RWTexture2D<float> _SurfOut;
+
+float LakePeak(float2 p, float level, float deep)
+{
+    const float at[5] = { 1.0, 2.5, 5.0, 10.0, 20.0 };
+    float fetch = 0.0, wet = 1.0, was = 0.0;
+    [unroll] for (int i = 0; i < 5; i++)
+    {
+        float2 o = p - _GemsBlow.xy * at[i];
+        float there = GemsLevels(o).x;
+        wet *= smoothstep(0.02, 0.4, there - _GemsGround.SampleLevel(gems_linear_clamp_sampler, GemsUv(o), 0).r) * smoothstep(0.5, 0.2, abs(there - level));
+        fetch += wet * (at[i] - was);
+        was = at[i];
+    }
+    return min(_GemsBlow.z * sqrt(fetch), max(deep, 0.0) * 5.0);
+}
+
+[numthreads(8, 8, 1)]
+void CSSurface(uint3 id : SV_DispatchThreadID)
+{
+    float2 here = _MapRect.xy + (id.xy + 0.5) * _MapRect.z, p = here;
+    float y = 0.0;
+    [loop] for (int i = 0; i < 4; i++)
+    {
+        float level = GemsLevels(p).x, deep = level - _GemsGround.SampleLevel(gems_linear_clamp_sampler, GemsUv(p), 0).r, open = GemsOpen(level), white;
+        float2 shore = GemsShoreAt(p) * float2(1.0, open);
+        float calm = saturate((deep - GemsFlow(p).w - _GemsDepths.x) / max(_GemsDepths.y - _GemsDepths.x, 1e-4)) * open * GemsHush(shore, deep);
+        float3 B, T, at = GemsDisplace(p, calm, 0.4, B, T);
+        [branch] if (open < 0.99)
+        {
+            float peak = LakePeak(p, level, deep) * (1.0 - open);
+            if (peak > 0.3) at += GemsDisplaceLake(p, peak, 0.3, B, T) - float3(p.x, 0.0, p.y);
+        }
+        y = at.y + level + GemsSurf(p, deep, shore, white);
+        p += here - at.xz;
+    }
+    float2 rim = abs(here - _GemsNear.xy);
+    _SurfOut[id.xy] = y + GemsStirred(here).x * smoothstep(_GemsNear.z - 0.3, _GemsNear.z - 2.0, max(rim.x, rim.y));
+}
