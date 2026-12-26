@@ -1,0 +1,27 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: ce85a46edcb849b68b945fdb5adc1bea, type: 3}
+  m_Name: Glass
+  m_EditorClassIdentifier: TerrainGen.Runtime::BreakMaterial
+  look: 6
+  stuff:
+    pull: 40
+    press: 400
+    shear: 40
+    tough: 8
+    stiff: 70
+    density: 2500
+    across: 1
+    crumble: 0
+    cell: 0.12
+    lasts: 0.5
+  tint: {r: 0.75, g: 0.88, b: 0.85, a: 1}

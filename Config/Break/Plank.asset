@@ -1,0 +1,27 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: ce85a46edcb849b68b945fdb5adc1bea, type: 3}
+  m_Name: Plank
+  m_EditorClassIdentifier: TerrainGen.Runtime::BreakMaterial
+  look: 4
+  stuff:
+    pull: 28
+    press: 25
+    shear: 4.5
+    tough: 3500
+    stiff: 9
+    density: 520
+    across: 0.1
+    crumble: 0.2
+    cell: 0.4
+    lasts: 2
+  tint: {r: 0.55, g: 0.41, b: 0.26, a: 1}
